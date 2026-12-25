@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    discovered_codex_model, normalize_model_id, openai_uses_responses, ListedModel, ProviderId,
+    discovered_codex_model, normalize_model_id, openai_uses_responses, ListedModel, PriceChange,
+    ProviderId,
 };
 use PromptCache::{Automatic, Keyed, Marked, Unknown};
 use ThinkingLevel::{High, Low, Max, Medium, Minimal, Off, Xhigh};
@@ -144,6 +145,53 @@ pub struct Price {
     pub output: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub long_prompt: Option<LongPrompt>,
+    #[serde(skip)]
+    pub changes: Option<PriceChange>,
+    /// `None` for a price that a gateway lists itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<PriceSource>,
+}
+
+/// Where Ocean has the prices of a provider from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PriceSource {
+    /// The provider's own page.
+    pub page: &'static str,
+    pub read_on: &'static str,
+}
+
+/// The page with the prices of `provider`'s rows, and the day it was read. Whoever
+/// changes a price reads the whole page and moves the day: a request keeps the day
+/// of the price it was counted with.
+const fn price_source(provider: &ProviderId) -> Option<PriceSource> {
+    let (page, read_on) = match provider {
+        ProviderId::DeepSeek => (
+            "https://api-docs.deepseek.com/quick_start/pricing",
+            "2026-12-25",
+        ),
+        ProviderId::OpenAi | ProviderId::OpenAiCodex => (
+            "https://developers.openai.com/api/docs/pricing",
+            "2026-12-25",
+        ),
+        ProviderId::ClaudeCode => (
+            "https://platform.claude.com/docs/en/about-claude/pricing",
+            "2026-12-25",
+        ),
+        ProviderId::MiniMax => (
+            "https://platform.minimax.io/docs/pricing/overview",
+            "2026-12-25",
+        ),
+        ProviderId::Kimi | ProviderId::KimiCoding => {
+            ("https://platform.kimi.ai/docs/pricing/chat", "2026-12-25")
+        }
+        ProviderId::Glm => ("https://docs.z.ai/guides/overview/pricing", "2026-12-25"),
+        ProviderId::Google => ("https://aistudio.google.com/docs/pricing", "2026-12-25"),
+        ProviderId::Xai | ProviderId::Grok => {
+            ("https://docs.grok.com/developers/pricing", "2026-12-25")
+        }
+        _ => return None,
+    };
+    Some(PriceSource { page, read_on })
 }
 
 /// The higher rate of a whole request whose prompt is long.
@@ -164,6 +212,8 @@ const fn usd(input: f64, cached_input: f64, cache_write: f64, output: f64) -> Pr
         cache_write,
         output,
         long_prompt: None,
+        changes: None,
+        source: None,
     }
 }
 
@@ -175,6 +225,13 @@ impl Price {
                 input_factor,
                 output_factor,
             }),
+            ..self
+        }
+    }
+
+    const fn changing(self, changes: PriceChange) -> Self {
+        Self {
+            changes: Some(changes),
             ..self
         }
     }
@@ -433,8 +490,8 @@ impl NamedModel {
 /// must have the model it names is refused. Where the provider itself still
 /// answers the id with a newer model, the id is an alias of that one.
 ///
-/// Limits, levels and prices are from the page named at each provider, read on
-/// 2026-12-23.
+/// Limits and levels are from the page named at each provider, read on 2026-12-23,
+/// and prices from its [`price_source`].
 pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
     (
         ProviderId::Grok,
@@ -485,9 +542,8 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             ANTIGRAVITY,
         )],
     ),
-    // https://api-docs.deepseek.com/quick_start/pricing. The prices hold off-peak
-    // and are twice as high on weekdays from 01:00 to 04:00 and from 06:00 to
-    // 10:00 UTC.
+    // https://api-docs.deepseek.com/quick_start/pricing. The prices are the ones off
+    // peak.
     (
         ProviderId::DeepSeek,
         &[
@@ -495,7 +551,7 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
                 "deepseek-v4-pro",
                 "DeepSeek V4 Pro",
                 &["deepseek-pro", "v4-pro"],
-                DEEPSEEK.costs(usd(0.66, 0.022, 0.66, 1.98)),
+                DEEPSEEK.costs(usd(0.66, 0.022, 0.66, 1.98).changing(PriceChange::DeepSeekPeak)),
             ),
             on_menu(
                 "deepseek-flash",
@@ -511,14 +567,15 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
                     "deepseek-v4-flash-vision-exp",
                     "deepseek-pro-flash",
                 ],
-                DEEPSEEK.images(true).costs(usd(0.15, 0.003, 0.15, 0.60)),
+                DEEPSEEK
+                    .images(true)
+                    .costs(usd(0.15, 0.003, 0.15, 0.60).changing(PriceChange::DeepSeekPeak)),
             )
             .replacing(&["deepseek-chat", "deepseek-reasoner", "deepseek-r1"]),
         ],
     ),
     // Windows and levels on a Codex plan; the OpenAI API has the same models with
-    // its own window. https://developers.openai.com/api/docs/models/all and
-    // https://developers.openai.com/api/docs/pricing
+    // its own window. https://developers.openai.com/api/docs/models/all
     (
         ProviderId::OpenAiCodex,
         &[
@@ -715,8 +772,7 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
     ),
     // A Claude name without a provider uses the Claude Code login, and
     // `anthropic/<id>` an API key. A family name means its newest model.
-    // https://platform.claude.com/docs/en/about-claude/models/overview and
-    // https://platform.claude.com/docs/en/about-claude/pricing
+    // https://platform.claude.com/docs/en/about-claude/models/overview
     (
         ProviderId::ClaudeCode,
         &[
@@ -963,9 +1019,8 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             off_menu("glm-4.5-flash", &[], GLM_4_5.costs(usd(0.0, 0.0, 0.0, 0.0))),
         ],
     ),
-    // https://aistudio.google.com/docs/pricing. These are the prices of
-    // January 2027: until then a Gemini 4 model charges nothing extra for a cache
-    // write, and a 3.x Flash model half of these.
+    // https://aistudio.google.com/docs/pricing. A Gemini 4 model charges extra for a
+    // cache write from 2027-01-12 on, but Google does not report those tokens.
     (
         ProviderId::Google,
         &[
@@ -1004,7 +1059,7 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
                 "gemini-3.8-flash",
                 "Gemini 3.8 Flash",
                 &[],
-                GEMINI.costs(usd(1.50, 0.15, 1.50, 7.50)),
+                GEMINI.costs(usd(1.50, 0.15, 1.50, 7.50).changing(PriceChange::HalfIn2026)),
             ),
             // Google shut 2.0 Flash down on 2026-06-01 and names 3.6 Flash as
             // its replacement.
@@ -1013,7 +1068,7 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
                 &[],
                 GEMINI
                     .thinks(&[Minimal, Low, Medium, High])
-                    .costs(usd(1.50, 0.15, 1.50, 7.50)),
+                    .costs(usd(1.50, 0.15, 1.50, 7.50).changing(PriceChange::HalfIn2026)),
             )
             .replacing(&["gemini-2.0-flash"]),
         ],
@@ -1108,10 +1163,14 @@ pub fn undated(id: &str) -> &str {
 /// with or without a release date. `None` for one that Ocean has never heard of.
 pub fn named_model_facts(provider: &str, id: &str) -> Option<ModelFacts> {
     let (owner, model) = named_model(Some(provider), undated(id))?;
-    if *owner == ProviderId::OpenAiCodex && provider != "openai-codex" {
-        return Some(model.facts.window(GPT_API_WINDOW));
+    let mut facts = model.facts;
+    if let Some(price) = &mut facts.price {
+        price.source = price_source(owner);
     }
-    Some(model.facts)
+    if *owner == ProviderId::OpenAiCodex && provider != "openai-codex" {
+        facts = facts.window(GPT_API_WINDOW);
+    }
+    Some(facts)
 }
 
 /// What Ocean knows about `id` at `provider`. An id without a row counts as a
@@ -1441,6 +1500,17 @@ mod tests {
                 "context_window": window, "max_output_tokens": longest_reply,
             }));
             assert_eq!((facts.context_window, facts.max_output_tokens), expected);
+        }
+    }
+
+    #[test]
+    fn every_price_has_the_page_and_the_day_it_was_read() {
+        for (route, _) in priced() {
+            let source = facts_of(&route).price.unwrap().source;
+            let source = source.unwrap_or_else(|| panic!("{route} has no source"));
+            assert!(source.page.starts_with("https://"), "{route}");
+            let day = source.read_on.parse::<chrono::NaiveDate>();
+            assert!(day.is_ok(), "{route}: {}", source.read_on);
         }
     }
 

@@ -287,6 +287,18 @@ mod tests {
         assert!(TranscriptCursor::try_from("7".to_string()).is_err());
     }
 
+    /// As it was live.
+    #[test]
+    fn what_a_hook_told_the_model_is_not_what_the_tool_said() {
+        let mut answer = result("c", "bash", "built");
+        if let Message::ToolResult(answer) = &mut answer {
+            let hook = ocean_agent_sdk::turn_notes::hook_context(&["not formatted".into()]);
+            answer.content.push(Content::text(hook));
+        }
+        let session = session(vec![call("c", "bash", json!({})), answer]);
+        assert_eq!(texts(&session_window(session, newest(9))), ["", "built"]);
+    }
+
     /// Earlier versions kept only the newest messages, so a cursor can be from
     /// before a cut: the row that it names then holds another message.
     #[test]

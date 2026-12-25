@@ -106,6 +106,15 @@ impl ProviderLogins {
         }
     }
 
+    /// Finds the programs of plans in `folder` and nowhere else.
+    #[cfg(test)]
+    pub(crate) fn with_programs_in(folder: &std::path::Path) -> Self {
+        let mut logins = Self::default();
+        let path = folder.to_string_lossy().into_owned();
+        logins.provider_env.vars.insert("PATH".into(), path);
+        logins
+    }
+
     fn operation(&self, provider: OAuthProvider) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             &self.operations[match provider {

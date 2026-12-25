@@ -54,8 +54,8 @@ mod update;
 pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
-pub(crate) use unsent::{tab_storage, Stand, UnsentHere};
-use unsent::{uuid, Outbox, Reply, Unsent};
+use unsent::{new_id, Outbox, Reply, Unsent};
+pub(crate) use unsent::{tab_storage, UnsentHere};
 use update::AppUpdate;
 pub use update::UpdateNotice;
 
@@ -954,6 +954,14 @@ pub enum AgentEvent {
         #[serde(default)]
         elapsed_s: u64,
     },
+    /// One of the owner's hooks stopped something in this turn or failed. `message`
+    /// is a whole line, shown as it is where it happened.
+    HookRan {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        message: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1010,6 +1018,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "account_switched",
     "provider_retrying",
     "provider_waiting",
+    "hook_ran",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -1083,7 +1092,8 @@ impl AgentEvent {
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
-            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -1573,6 +1583,9 @@ pub struct ToolResult {
 struct RequestCancelResponse {
     #[serde(default)]
     ok: bool,
+    /// What the request does now.
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     message: String,
 }
@@ -4606,9 +4619,15 @@ impl Daemon {
         let decision_token = mint_decision_token();
         self.active_decision_token.set(Some(decision_token.clone()));
         let Some(session_id) = session_id else {
-            let id = uuid(&mint_decision_token()).unwrap_or_default();
-            let message = Unsent::first(id, &prompt, client_type, pending_images, echo, is_retry);
-            let (id, _) = self.outbox.begin(message);
+            let id = new_id();
+            self.outbox.begin(Unsent::first(
+                id.clone(),
+                &prompt,
+                client_type,
+                pending_images,
+                echo,
+                is_retry,
+            ));
             let daemon = self.clone();
             spawn_local(async move {
                 let title_hint = session_title_hint(&prompt);
@@ -4721,8 +4740,7 @@ impl Daemon {
                 })
                 .structural_edit_previews = true;
         }
-        // A new message has a new id, even with the words of an older one.
-        let message_id = uuid(&mint_decision_token()).unwrap_or_default();
+        let message_id = new_id();
         let body = AgentTurnRequest {
             message_id: Some(&message_id),
             prompt: &prompt,
@@ -5199,6 +5217,12 @@ impl Daemon {
                 }
             }
         });
+    }
+
+    /// Whether [`Self::halt`] has something to stop in the open chat: a turn, or a
+    /// message on its way, which can be there although the turn before has ended.
+    pub(crate) fn can_stop(&self) -> bool {
+        self.streaming.get() || self.unsent_here().is_some_and(|unsent| unsent.sending)
     }
 
     /// Halt the focused in-flight turn, if any. The composer and Island share
@@ -7575,6 +7599,14 @@ fn apply_event(
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
             }
+        }
+        AgentEvent::HookRan {
+            turn_id, message, ..
+        } => {
+            turns.update(|t| {
+                let turn = ensure_assistant_turn(t, turn_id);
+                turn.blocks.push(Block::Notice(message.clone()));
+            });
         }
         AgentEvent::ProviderWaiting { turn_id, .. } => {
             // Same live-turn gate as `ProviderRetrying`: a stale frame from an
@@ -13699,7 +13731,7 @@ mod tests {
             "prompt": "and now?", "client_type": "surface-web", "decision_token": "secret",
         });
         let daemon = wrapper_daemon();
-        daemon.outbox.put(Unsent::new(
+        daemon.outbox.begin(Unsent::new(
             id.into(),
             "s1".into(),
             body.to_string(),
@@ -13745,7 +13777,7 @@ mod tests {
         daemon.streaming.set(true);
         let (body, words) = (body.to_string(), "and now?".to_string());
         let message = Unsent::new(id.into(), "s1".into(), body, words, false);
-        daemon.outbox.put(message);
+        daemon.outbox.begin(message);
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
@@ -13760,7 +13792,7 @@ mod tests {
                         "event_id_prefix": "p", "message_id": id,
                     });
                     let answer = serde_json::from_value(answer).unwrap();
-                    daemon.answered(id, Reply::Ocean(answer));
+                    daemon.answered(&daemon, id, Reply::Ocean(answer));
                 } else {
                     detail.transcript.push(user_entry("and now?"));
                     detail.active_requests = vec![id.into()];
@@ -13802,7 +13834,8 @@ mod tests {
         daemon.streaming.set(true);
         // A retry waits for a timer, which only a browser has.
         daemon.queue_retry_pending.set(true);
-        let (id, _) = daemon.outbox.begin(first_message());
+        daemon.outbox.begin(first_message());
+        let id = daemon.unsent_untracked().unwrap().id;
         (daemon, id)
     }
 
@@ -13812,7 +13845,7 @@ mod tests {
         daemon.halt();
         assert!(!daemon.streaming.get_untracked());
         let unsent = daemon.unsent_untracked().expect("not sent, and it says so");
-        assert_eq!((&unsent.id, unsent.stand), (&id, Stand::Stopped));
+        assert_eq!((&unsent.id, unsent.sending), (&id, false));
         // The request for the chat fails, or it comes back with one.
         daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
         assert_eq!(daemon.take_first(&id), None);
@@ -15547,6 +15580,42 @@ mod tests {
     fn notice_frame(json: serde_json::Value) -> AgentEvent {
         // Exact daemon wire shape: internally tagged by `type`.
         serde_json::from_str(&json.to_string()).expect("daemon frame parses")
+    }
+
+    #[test]
+    fn a_hook_that_stopped_something_gets_a_line_where_it_happened() {
+        let daemon = Daemon::dummy();
+        daemon.session_id.set(Some("s1".into()));
+        let delta = |text: &str| {
+            notice_frame(serde_json::json!({
+                "type": "assistant_text_delta", "session_id": "s1", "turn_id": "t1", "delta": text
+            }))
+        };
+        apply_test_event(&daemon, delta("Before."));
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "hook_ran", "session_id": "s1", "turn_id": "t1", "hook": "block-rm",
+                "event": "PreToolUse", "result": "blocked",
+                "message": "Hook `block-rm` stopped Bash"
+            })),
+        );
+        apply_test_event(&daemon, delta("After."));
+
+        let turns = daemon.turns.get_untracked();
+        let [turn] = &turns[..] else {
+            panic!("one turn: {turns:?}");
+        };
+        assert!(
+            matches!(
+                &turn.blocks[..],
+                [Block::Text(before), Block::Notice(line), Block::Text(after)]
+                    if before == "Before."
+                        && line == "Hook `block-rm` stopped Bash"
+                        && after == "After."
+            ),
+            "{turn:?}"
+        );
     }
 
     fn reroute_frame(turn: &str) -> AgentEvent {

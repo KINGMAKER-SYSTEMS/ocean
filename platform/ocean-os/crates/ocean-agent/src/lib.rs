@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
+use ocean_core::usage::{Asker, Purpose};
 use ocean_core::{
     clients::{self, HarnessProfile, ProfileSource},
     HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
@@ -49,7 +50,7 @@ use tracing::Instrument;
 mod account_pool;
 mod config;
 pub use config::{
-    DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
+    DaemonConfig, DeleteGuardSection, GithubSection, McpSection, OffshoreSection, SearchAdapter,
     SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 mod settings;
@@ -64,17 +65,24 @@ pub mod agentdir;
 mod context_record;
 mod durable;
 pub use durable::replace as replace_file;
+mod folder_rules;
+mod git_project;
+pub use git_project::ProjectIndex;
 mod failover;
 mod handoff;
+mod hook_log;
 pub use handoff::HandoffError;
+pub use hook_log::{Hooks, NotedRun};
 mod memory_tools;
+mod meter;
 pub mod settings_file;
+mod step_hooks;
 mod turn_hooks;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
-pub use ocean_hooks::turn::Outcome as TurnEnding;
+pub use ocean_hooks::payload::Outcome as TurnEnding;
 pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
@@ -673,6 +681,7 @@ pub struct AgentRuntime {
     config_dir: PathBuf,
     /// Answers for the whole session store without reading every file.
     session_index: Arc<session::SessionIndex>,
+    git_projects: Arc<git_project::GitProjects>,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -689,6 +698,8 @@ pub struct AgentRuntime {
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     /// Where turns record what they change (see [`Self::with_undo`]).
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
+    /// See [`Self::with_meter`].
+    meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
     /// capabilities are assembled.
     tool_servers: Option<Arc<ConfiguredServers>>,
@@ -707,15 +718,6 @@ pub struct AgentRuntime {
     steering: SteeringRegistry,
     titles: Arc<session::Titles>,
     /// `<config_dir>/ocean.toml` as it was when the runtime was built.
-    ///
-    /// Its `[[hooks.Stop]]` are the plugin-agnostic wake/engagement seam: at
-    /// turn end the runtime fires the configured `Stop` hook subprocesses (ocean-hooks contract —
-    /// `{cwd, session_id, stop_hook_active}` on stdin, optional
-    /// `{"decision":"block","reason":…}` on stdout) and a blocking decision
-    /// continues the turn with `reason` as the next user message. Ocean core
-    /// knows nothing about any specific consumer (stitchpad, notifiers, audit
-    /// loggers); those live entirely in operator config. Empty config → zero
-    /// cost, zero behavior change.
     settings: Arc<Settings>,
     turn_hooks: TurnHooks,
     /// Test-only override for the per-turn environment snapshot used by provider
@@ -800,6 +802,7 @@ impl AgentRuntime {
         let runtime = Self {
             config_dir: config_dir.clone(),
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
+            git_projects: Arc::default(),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
@@ -808,6 +811,7 @@ impl AgentRuntime {
             browser: None,
             memory_factory: None,
             undo: None,
+            meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
@@ -932,7 +936,9 @@ impl AgentRuntime {
         let built = build_capability_registry(
             &self.config_dir,
             &self.settings,
-            longhouse,
+            longhouse.map(|board| {
+                ocean_longhouse::LonghouseProvider::new(board).with_meter(self.meter.clone())
+            }),
             &self.owned_plugins,
         )
         .await;
@@ -1432,7 +1438,8 @@ impl AgentRuntime {
     ///
     /// This is the seam the daemon's advisor observer runs on: it deliberately
     /// does not touch the runtime's global state, so an advisor pass is a pure
-    /// side call that can never perturb an operator turn. Errors (bad alias,
+    /// side call that can never perturb an operator turn. `asker` says whose call it
+    /// is. Errors (bad alias,
     /// missing credential, provider failure) are returned to the caller, which
     /// logs and drops them — the advisor is fully best-effort.
     pub async fn complete_once(
@@ -1440,6 +1447,7 @@ impl AgentRuntime {
         model_spec: &str,
         system_prompt: &str,
         user_text: &str,
+        asker: Asker,
     ) -> anyhow::Result<(String, String)> {
         let state = self
             .state_with_fresh_login(Some(model_spec), &self.turn_env())
@@ -1456,7 +1464,7 @@ impl AgentRuntime {
             dynamic_tool_declarations: Vec::new(),
             tool_choice: ocean_protocol::ToolChoice::Auto,
         };
-        let options = self.request_options(&state);
+        let options = self.request_options(&state, asker);
         let stream = self.stream_once(&state, &ctx, &options).await?;
         let (text, _usage) = read_reply(stream).await?;
         Ok((text, state.model.id))
@@ -1478,7 +1486,7 @@ impl AgentRuntime {
     }
 
     /// The address and credentials of a request outside the agent loop.
-    fn request_options(&self, state: &RuntimeState) -> ocean_protocol::StreamOptions {
+    fn request_options(&self, state: &RuntimeState, asker: Asker) -> ocean_protocol::StreamOptions {
         let provider = &state.provider_config.selection.provider;
         let mut options = ocean_protocol::StreamOptions {
             api_key: state.api_key.clone(),
@@ -1488,6 +1496,7 @@ impl AgentRuntime {
                 provider.clone(),
                 false,
             )),
+            meter: self.meter_for(state, asker),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
             auth: AuthMethod::of(state.provider_config.credential.as_ref()),
@@ -1556,24 +1565,29 @@ impl AgentRuntime {
         let mut req = req;
         req.request_id = Some(request_id);
 
-        if let Some(reason) = self.settings.refusal() {
-            tracing::error!(%reason, "turn refused");
-            return PromptResponse {
-                request_id: Some(request_id),
-                ok: false,
-                session_id: req.session_id,
-                code: Some(403),
-                stop_reason: "policy_hook_broken".into(),
-                model_rounds: 0,
-                wall_ms: 0,
-                stdout: String::new(),
-                terminal_error: None,
-                stderr: reason,
-                cwd: req.cwd,
-                usage: TokenUsage::default(),
-                tool_activity: String::new(),
-            };
-        }
+        let hooks = self.step_hooks(&req, request_id, lease.id, &control).await;
+        let (hooks, source) = match hooks {
+            Ok(Some((hooks, source))) => (Some(Arc::new(hooks)), source),
+            Ok(None) => (None, None),
+            Err(reason) => {
+                tracing::error!(%reason, "turn refused");
+                return PromptResponse {
+                    request_id: Some(request_id),
+                    ok: false,
+                    session_id: req.session_id,
+                    code: Some(403),
+                    stop_reason: "policy_hook_broken".into(),
+                    model_rounds: 0,
+                    wall_ms: 0,
+                    stdout: String::new(),
+                    terminal_error: None,
+                    stderr: reason,
+                    cwd: req.cwd,
+                    usage: TokenUsage::default(),
+                    tool_activity: String::new(),
+                };
+            }
+        };
 
         let start = Instant::now();
         // Report the turn/session cwd the daemon resolved from the client request,
@@ -1750,20 +1764,39 @@ impl AgentRuntime {
             tried.push(requested);
         }
 
+        let opened = match &hooks {
+            Some(hooks) => {
+                let model = &effective.model;
+                hooks.runs_on(&model.id);
+                let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
+                let outside = (model.api == "native-cli").then_some(model.provider.as_str());
+                hooks.open_turn(source, prompt, outside).await
+            }
+            None => Ok(()),
+        };
+        if opened.is_ok() {
+            self.turn_hooks.started(lease.id);
+        }
+        control.hooks = hooks.clone();
         let mut failure = FailedTurnOutput::default();
-        let result = self
-            .run_turn_with_failover(
-                req.clone(),
-                control,
-                effective,
-                tried,
-                &env,
-                lease,
-                &mut failure,
-            )
-            .await;
+        let result = match opened {
+            Ok(()) => {
+                let req = req.clone();
+                self.run_turn_with_failover(
+                    req,
+                    control,
+                    effective,
+                    tried,
+                    &env,
+                    lease,
+                    &mut failure,
+                )
+                .await
+            }
+            Err(refused) => Err(refused),
+        };
 
-        let response = match result {
+        let mut response = match result {
             Ok((session_id, stdout, stderr, usage, stop_reason, model_rounds, activity)) => {
                 // Bounded view of the tool calls the completed turn made, for
                 // the daemon's post-turn advisor observer (OMP/AD01). Only a
@@ -1816,6 +1849,9 @@ impl AgentRuntime {
                 }
             }
         };
+        if let Some(hooks) = hooks {
+            response.stderr.insert_str(0, &hooks.take_reports());
+        }
         // Publish only after the dispatch path, including terminal errors.
         // The persistence helper still requires the matching unfinished identity.
         if let Err(error) = self.record_turn_completed_with_lease(lease, &response) {
@@ -1824,18 +1860,13 @@ impl AgentRuntime {
         response
     }
 
-    /// Fire `Stop` hooks for a just-completed turn and run bounded continuation
-    /// turns while a hook blocks the stop.
+    /// Ask the `Stop` hooks about a turn that went well, and go on with the turn while
+    /// one of them does not let it stop.
     ///
-    /// Contract (mirrors the de-facto local-agent Stop-hook protocol):
-    /// - each hook gets `{cwd, session_id, stop_hook_active}` on stdin;
-    /// - `{"decision":"block","reason":…}` continues the session with `reason`
-    ///   as the next user message; anything else stops normally;
-    /// - continuation turns fire the hooks again with `stop_hook_active: true`,
-    ///   so a well-behaved hook (e.g. stitchpad's) self-limits to one block;
-    /// - a hard iteration bound protects against a hook that always blocks;
-    /// - everything is fail-open: hook warnings and continuation failures are
-    ///   appended to stderr and never fail the already-completed turn.
+    /// - The hook's reason is the next user message of the session.
+    /// - A turn that goes on tells its hooks `stop_hook_active: true`, so that a
+    ///   sensible hook asks for more only once.
+    /// - What fails here never fails the turn, which is saved already.
     async fn run_stop_hook_continuations(
         &self,
         turn: TurnOutcome,
@@ -1843,17 +1874,17 @@ impl AgentRuntime {
         control: &PromptControl,
         state: &RuntimeState,
     ) -> TurnOutcome {
-        use ocean_hooks::{HookEvent, HookOutcome};
-
-        /// Hard upper bound on hook-driven continuation turns per operator
-        /// prompt, independent of hook behavior — a misconfigured hook that
-        /// blocks unconditionally must not spin the session forever.
+        /// How often a turn can go on. A hook that always objects must not keep it at
+        /// work forever.
         const MAX_STOP_HOOK_CONTINUATIONS: usize = 4;
 
-        let hooks = &self.settings.config.hooks;
-        if hooks.count_for(HookEvent::Stop) == 0 {
+        let Some(hooks) = control
+            .hooks
+            .as_ref()
+            .filter(|hooks| hooks.listen_to_stop())
+        else {
             return turn;
-        }
+        };
         let (
             session_id,
             mut stdout,
@@ -1864,19 +1895,10 @@ impl AgentRuntime {
             mut activity,
         ) = turn;
         let turn_budget = effective_max_turns(req.max_turns);
-        let context = ocean_hooks::HookContext::new(req.cwd.clone(), session_id.to_string());
-        let mut stop_hook_active = false;
-        for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
-            let result =
-                ocean_hooks::run_hooks(hooks, HookEvent::Stop, &context, stop_hook_active).await;
-            for warning in result.warnings {
-                tracing::warn!(%session_id, %warning, "stop hook warning");
-                stderr.push_str(&format!("stop-hook: {warning}\n"));
-            }
-            let reason = match result.outcome {
-                HookOutcome::Continue => break,
-                HookOutcome::Block { reason } if reason.trim().is_empty() => break,
-                HookOutcome::Block { reason } => reason,
+        for round in 0..MAX_STOP_HOOK_CONTINUATIONS {
+            let said = self.last_reply(session_id);
+            let Some(reason) = hooks.stop(round > 0, &said).await else {
+                break;
             };
             let remaining = turn_budget.saturating_sub(model_rounds);
             if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
@@ -1902,8 +1924,6 @@ impl AgentRuntime {
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
             follow.max_turns = Some(remaining);
-            // Continuations fire the hooks with `stop_hook_active: true`.
-            stop_hook_active = true;
             match self
                 .dispatch_turn(follow, control.clone(), state, None)
                 .await
@@ -1980,6 +2000,9 @@ impl AgentRuntime {
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
+        if let Some(hooks) = &control.hooks {
+            hooks.runs_on(&snapshot.model.id);
+        }
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
         #[cfg(test)]
         self.test_dispatch_attempts
@@ -2093,8 +2116,9 @@ impl AgentRuntime {
 
     /// Every registered project, newest-first (`updated_ms DESC, id DESC`).
     ///
-    /// The on-disk index is an unordered array; this returns it in a stable,
-    /// deterministic order so clients (and the cursor in [`Self::list_projects_page`])
+    /// Without the repositories that nobody registered. The on-disk index is an
+    /// unordered array; this returns it in a stable, deterministic order so
+    /// clients (and the cursor in [`Self::list_projects_page`])
     /// see a consistent sequence rather than filesystem/insertion order.
     pub fn list_projects(&self) -> anyhow::Result<Vec<Project>> {
         let mut projects = project::load_all(&self.config_dir)?;
@@ -2102,29 +2126,8 @@ impl AgentRuntime {
         Ok(projects)
     }
 
-    /// One bounded page of projects (OCEAN-250).
-    ///
-    /// Projects are ordered newest-first (`updated_ms DESC, id DESC`) — the same
-    /// stable order [`Self::list_projects`] returns — then sliced by the `after`
-    /// cursor (a project id) and capped via [`clamp_list_limit`]. The returned
-    /// [`Page`] carries `next_cursor` (the last returned project's id) and
-    /// `has_more`; page to the end by repeating with `after = next_cursor`.
-    pub fn list_projects_page(
-        &self,
-        after: Option<&str>,
-        limit: Option<usize>,
-    ) -> anyhow::Result<Page<Project>> {
-        let all = self.list_projects()?;
-        Ok(paginate_by_id(all, after, limit, |p| p.id.to_string()))
-    }
-
-    /// One project by id.
-    pub fn find_project(&self, id: ProjectId) -> anyhow::Result<Option<Project>> {
-        project::find_by_id(&self.config_dir, id)
-    }
-
-    /// The project that owns a given workspace directory, if any project claims
-    /// it. This is the reverse of [`Self::find_project`] → `workspace_root`: it
+    /// The project registered for a given workspace directory, if any claims it.
+    /// This is the reverse of [`Self::find_project`] → `workspace_root`: it
     /// maps a session's bound `workspace_root` back to its owning project, so a
     /// client viewing a session can see (and link to) the project it belongs to
     /// without scanning the project list itself. `None` ⇒ the directory is not a
@@ -2133,7 +2136,7 @@ impl AgentRuntime {
         project::find_by_workspace(&self.config_dir, workspace_root)
     }
 
-    /// Resolve the project that owns a session's workspace, following git
+    /// Resolve the registered project that owns a session's workspace, following git
     /// worktrees back to their main checkout. First tries an exact stored-root
     /// match, then compares canonical roots (so macOS `/var` ↔ `/private/var`
     /// aliases do not lose ownership), and finally resolves the git common-dir's
@@ -2179,38 +2182,9 @@ impl AgentRuntime {
             }
         }
 
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(workspace_root)
-            .arg("rev-parse")
-            .arg("--path-format=absolute")
-            .arg("--git-common-dir")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-
-        let common_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if common_dir.is_empty() {
-            return None;
-        }
-
-        let common_dir = PathBuf::from(common_dir);
-        let common_dir = if common_dir.is_absolute() {
-            common_dir
-        } else {
-            Path::new(workspace_root).join(common_dir)
-        };
-        let common_dir = common_dir.canonicalize().ok()?;
-        let main_root = common_dir.parent()?.canonicalize().ok()?;
-        let main_root_str = main_root.to_string_lossy();
-        let main_root_str = main_root_str.trim_end_matches(std::path::MAIN_SEPARATOR);
-        if main_root_str.is_empty() {
-            return None;
-        }
-
-        exact_owner(main_root_str).or_else(|| canonical_owner(&main_root))
+        let checkout = git_project::Checkout::of(&workspace_canonical)?;
+        let mut homes = checkout.homes().into_iter();
+        homes.find_map(canonical_owner)
     }
 
     fn local_memory_scope(&self, cwd: &str) -> ocean_memory::SessionMemoryScope {
@@ -2222,29 +2196,6 @@ impl AgentRuntime {
             .map_or(SessionMemoryScope::Operator, |project| {
                 SessionMemoryScope::for_project(project.id)
             })
-    }
-
-    /// A cheap owning-project index: each project's `workspace_root` → the
-    /// project, first-match-wins in stored order (mirrors
-    /// [`Self::project_for_workspace`]'s exact-root semantics). Built from ONE
-    /// `projects.json` read so a caller resolving many sessions' owners does a
-    /// single load + O(1) lookups instead of one disk read AND a `git` spawn
-    /// per session — the fix for `GET /v1/agent/sessions` taking ~10s to list
-    /// a few hundred sessions (the per-row `owning_project_for_root` spawned a
-    /// `git rev-parse` for every session that was not an exact project root).
-    /// Exact-root grouping is all the session panel needs; worktree→main-repo
-    /// resolution stays in the single-session detail path.
-    pub fn owning_project_index(&self) -> anyhow::Result<HashMap<String, Project>> {
-        let mut index: HashMap<String, Project> = HashMap::new();
-        for project in project::load_all(&self.config_dir)? {
-            if project.workspace_root.is_empty() {
-                continue;
-            }
-            index
-                .entry(project.workspace_root.clone())
-                .or_insert(project);
-        }
-        Ok(index)
     }
 
     /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`.
@@ -2930,7 +2881,7 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         let lease = self.session_operation(id).await;
-        self.compact_session_with_lease(&lease).await
+        self.compact_session_with_lease(&lease, false).await
     }
 
     /// Non-blocking compact admission. `Err(SessionOperationBusy)` means some
@@ -2940,12 +2891,14 @@ impl AgentRuntime {
         id: SessionId,
     ) -> Result<anyhow::Result<ocean_core::CompactResponse>, SessionOperationBusy> {
         let lease = self.try_session_operation(id)?;
-        Ok(self.compact_session_with_lease(&lease).await)
+        Ok(self.compact_session_with_lease(&lease, false).await)
     }
 
+    /// `for_person` as in [`PromptControl::with_person`].
     pub async fn compact_session_with_lease(
         &self,
         lease: &SessionOperationLease,
+        for_person: bool,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
@@ -3002,8 +2955,8 @@ impl AgentRuntime {
                 replaced_tokens,
             ))
         };
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let limit = std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let mut deadline = tokio::time::Instant::now() + limit;
         let mut plan = plan_for(snapshot.model.context_window);
         if plan.is_some() {
             // The summary needs the model anyway, and its window is known for
@@ -3037,6 +2990,13 @@ impl AgentRuntime {
         if let Some(reason) = Self::preflight_error_for(&snapshot) {
             return Ok(fail(reason, &start));
         }
+        let hooks_started = tokio::time::Instant::now();
+        let (wishes, notices) = match self.before_summary(&session).await {
+            Ok(said) => said,
+            Err(reason) => return Ok(fail(format!("compact: {reason}"), &start)),
+        };
+        // The hooks have limits of their own.
+        deadline += hooks_started.elapsed();
 
         // Shape the transcript for the one-shot summarize call exactly like a
         // real turn would: strip stored assistant thinking on routes that must
@@ -3055,9 +3015,8 @@ impl AgentRuntime {
             "Summarize the conversation above now, following the system instructions.",
         ));
 
-        let ctx = Context {
-            system_prompt: Some(
-                "You summarize a conversation between a user and an AI agent, so that the \
+        let mut instructions =
+            "You summarize a conversation between a user and an AI agent, so that the \
                  agent can go on with the work from your summary and the newest messages. \
                  Include, as far as the conversation has them: the user's goal; the user's \
                  instructions that are still in force; decisions and their reasons; the files \
@@ -3066,8 +3025,12 @@ impl AgentRuntime {
                  summary. Be concise, but keep exact names, paths, numbers and error messages. \
                  Do not continue the work and do not answer the user. Output plain text \
                  without markdown formatting."
-                    .into(),
-            ),
+                .to_owned();
+        if !wishes.is_empty() {
+            instructions += &format!("\n\nThe user also wants this from the summary:\n{wishes}");
+        }
+        let ctx = Context {
+            system_prompt: Some(instructions),
             messages: summarize_messages,
             tools: Vec::new(),
             dynamic_tool_declarations: Vec::new(),
@@ -3099,7 +3062,11 @@ impl AgentRuntime {
             ));
         }
 
-        let mut options = self.request_options(&snapshot);
+        let asker = Asker {
+            for_person,
+            ..meter::about_chat(Purpose::Summary, id, session.client_type.as_deref())
+        };
+        let mut options = self.request_options(&snapshot, asker);
         options.max_tokens = Some(summary_max_tokens);
         // Keeps provider prompt-cache routing stable for the session.
         options.session_id = Some(id.to_string());
@@ -3180,7 +3147,7 @@ impl AgentRuntime {
             session_id: id,
             wall_ms: start.elapsed().as_millis() as u64,
             elided_messages: elided_messages as u64,
-            stderr: String::new(),
+            stderr: notices,
             sync: Some(sync),
             fence: None,
         })
@@ -3392,7 +3359,8 @@ impl AgentRuntime {
         let turn_start = match carried {
             Some(_) => session.turn_start()?,
             None => {
-                session.messages.push(Message::user_text(req.prompt));
+                let message = hook_context_of(&control) + &req.prompt;
+                session.messages.push(Message::user_text(message));
                 session.messages.len()
             }
         };
@@ -3626,7 +3594,17 @@ impl AgentRuntime {
         let notes = if carried.is_some() {
             String::new()
         } else {
-            session.next_goal_block() + &session.next_undone_block() + &session.workspace_line()
+            session.next_goal_block()
+                + &session.next_undone_block()
+                + &hook_context_of(&control)
+                + &session.workspace_line()
+        };
+        let skill_hint = if carried.is_none() && !native_cli && control.wants_skill_hints() {
+            let client = req.client_type.as_deref();
+            let asked = display_title.as_deref().unwrap_or(&req.prompt);
+            skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
+        } else {
+            None
         };
         let user_text = {
             let flag = client.flag;
@@ -3636,6 +3614,10 @@ impl AgentRuntime {
             }
             out.push_str(&format!("[{flag}] "));
             out.push_str(&notes);
+            if let Some(hint) = skill_hint {
+                out.push_str(&hint);
+                out.push_str("\n\n");
+            }
             out.push_str(&req.prompt);
             out
         };
@@ -3799,9 +3781,11 @@ impl AgentRuntime {
             code_intelligence,
             command_output_minimization,
             structural_edits,
+            for_person,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
+            skill_hints: _,
             agent_instructions,
             extra_tools,
             requested_model: _,
@@ -3810,6 +3794,8 @@ impl AgentRuntime {
             reroute_notice: _,
             steering,
             notices,
+            permission_mode: _,
+            hooks,
             jobs,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
@@ -3826,6 +3812,7 @@ impl AgentRuntime {
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
             mutation_sink: undo.clone().map(|undo| undo as _),
+            resources: skills::addresses(&self.config_dir, &req.cwd),
             jobs: jobs.clone(),
         };
         let mut missing_tools = std::collections::BTreeSet::new();
@@ -4056,11 +4043,18 @@ impl AgentRuntime {
         cfg.undo = undo;
         cfg.jobs = jobs.clone();
         cfg.rounds_done = earlier_rounds;
+        cfg.tool_hooks = hooks
+            .filter(|hooks| hooks.listen_to_tools())
+            .map(|hooks| hooks as _);
         // Without `read` the model could not follow a link into the store.
         if cfg.tools.iter().any(|tool| tool.name() == "read") {
             cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);
         }
         cfg.checkpoint_tools = checkpoint_tools;
+        let window = snapshot.model.context_window;
+        let rules_of_folders =
+            folder_rules::FolderRules::listener(&req.cwd, &self.config_dir, window);
+        cfg.listeners.push(rules_of_folders);
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
         }
@@ -4111,6 +4105,14 @@ impl AgentRuntime {
             snapshot.provider_config.selection.provider.clone(),
             true,
         ));
+        cfg.stream_options.meter = self.meter_for(
+            snapshot,
+            Asker {
+                turn: req.request_id.map(|id| id.to_string()),
+                for_person,
+                ..meter::about_chat(Purpose::Turn, session_id, req.client_type.as_deref())
+            },
+        );
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
         cfg.stream_options.auth = AuthMethod::of(snapshot.provider_config.credential.as_ref());
@@ -4170,8 +4172,11 @@ impl AgentRuntime {
         // drop, allowing ghost tools to keep running after the session lock and
         // persistence owner disappear.
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
-            async move { run_agent_with_history(&cfg_cloned, history, Some(tx)).await }
-                .instrument(tracing::Span::current()),
+            async move {
+                let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                ocean_spawn::giving_way(!for_person, turn).await
+            }
+            .instrument(tracing::Span::current()),
         ));
 
         // Whether the round under way has shown anything: assistant text, thinking, a
@@ -4568,6 +4573,9 @@ fn take_turn_failure(err: anyhow::Error, output: &mut FailedTurnOutput) -> anyho
 }
 
 fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
+    if error.is::<step_hooks::Refused>() {
+        return (403, "hook_blocked");
+    }
     match error.downcast_ref::<AgentError>() {
         Some(AgentError::Cancelled) => (1, "cancelled"),
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
@@ -4778,6 +4786,8 @@ pub struct PromptControl {
     pub command_output_minimization: bool,
     /// Daemon opt-in for clients that show exact structural edit previews.
     structural_edits: bool,
+    /// See [`PromptControl::with_person`].
+    for_person: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -4788,6 +4798,9 @@ pub struct PromptControl {
     /// don't set it; the read side then derives and cleans the label from the
     /// first user message. Set via [`PromptControl::with_display_title`].
     pub display_title: Option<String>,
+    /// Tell the agent of the skills that the prompt names, as somebody wrote it
+    /// ([`Self::display_title`]).
+    skill_hints: bool,
     /// A folder-as-agent's resolved `instructions.md`, delivered as SYSTEM-level
     /// context for this turn (framed by the same `[folder-agent instructions]`
     /// sentinels the daemon used to prepend to the user message). The system
@@ -4826,8 +4839,18 @@ pub struct PromptControl {
     /// Tells the `Notification` hooks when this turn needs a person. `None` for
     /// direct callers.
     notices: Option<TurnNotices>,
+    /// How the turn asks for approval, for the hooks. The policy decides about it.
+    permission_mode: Option<ocean_core::PermissionMode>,
+    /// The hooks that the turn waits for, if there are any.
+    hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+}
+
+/// What the hooks add to the message that starts a turn.
+fn hook_context_of(control: &PromptControl) -> String {
+    let hooks = control.hooks.as_ref();
+    hooks.map_or_else(String::new, |hooks| hooks.take_context())
 }
 
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
@@ -5136,7 +5159,9 @@ impl PromptControl {
             code_intelligence: true,
             command_output_minimization: false,
             structural_edits: false,
+            for_person: false,
             display_title: None,
+            skill_hints: false,
             agent_instructions: None,
             extra_tools: Vec::new(),
             requested_model: None,
@@ -5145,8 +5170,16 @@ impl PromptControl {
             reroute_notice: None,
             steering: None,
             notices: None,
+            permission_mode: None,
+            hooks: None,
             jobs: None,
         }
+    }
+
+    /// Tell the hooks how this turn asks for approval.
+    pub fn with_permission_mode(mut self, mode: ocean_core::PermissionMode) -> Self {
+        self.permission_mode = Some(mode);
+        self
     }
 
     /// Tell this turn about the jobs of its chat, and let its commands be jobs if they
@@ -5194,6 +5227,14 @@ impl PromptControl {
     /// the surface's effective `HarnessProfile` capabilities on the daemon side.
     pub fn with_code_intelligence(mut self, on: bool) -> Self {
         self.code_intelligence = on;
+        self
+    }
+
+    /// Whether a person waits for this turn, of which the daemon needs proof. Its
+    /// requests then go first at a login that was just rate limited. The commands of
+    /// every other turn give way to other programs.
+    pub fn with_person(mut self, for_person: bool) -> Self {
+        self.for_person = for_person;
         self
     }
 
@@ -5372,6 +5413,21 @@ impl PromptControl {
         self
     }
 
+    /// Tell the agent of the skills that the prompt names.
+    pub fn with_skill_hints(mut self, skill_hints: bool) -> Self {
+        self.skill_hints = skill_hints;
+        self
+    }
+
+    /// Whether this turn's agent can open what a hint names.
+    fn wants_skill_hints(&self) -> bool {
+        let named = [&self.tool_allowlist, &self.strict_tool_allowlist];
+        let mut named = named.into_iter().flatten();
+        self.skill_hints
+            && !self.tools_disabled
+            && named.all(|names| names.iter().any(|name| name == "read"))
+    }
+
     /// Deliver a folder-as-agent's instructions as system-level context for
     /// this turn (see [`PromptControl::agent_instructions`]). Blank is `None`.
     pub fn with_agent_instructions(mut self, instructions: Option<String>) -> Self {
@@ -5517,7 +5573,7 @@ fn search_engine(setting: &str) -> SearchEngine {
 async fn build_capability_registry(
     config_dir: &Path,
     settings: &Settings,
-    longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
+    longhouse: Option<ocean_longhouse::LonghouseProvider>,
     owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
     let cfg = &settings.config;
@@ -5624,8 +5680,8 @@ async fn build_capability_registry(
     // daemon's PermissionPolicy exactly like bash/write/edit and MCP/plugin
     // tools — agents never bypass the gate (post-OCEAN-54). When no handle is
     // supplied (tests / non-daemon embedders) the provider is simply omitted.
-    if let Some(registry) = longhouse {
-        providers.push(Arc::new(ocean_longhouse::LonghouseProvider::new(registry)));
+    if let Some(longhouse) = longhouse {
+        providers.push(Arc::new(longhouse));
     }
 
     BuiltCapabilities {
@@ -6524,13 +6580,19 @@ mod tests {
     mod context_checkpoint;
     mod cut_results;
     mod failover;
+    mod folder_rules;
+    mod git_projects;
     mod logins;
+    mod meter;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
     mod session_goal;
     mod session_inspect;
+    mod skills;
     mod steady_prompt;
+    #[cfg(unix)]
+    mod step_hooks;
     #[cfg(unix)]
     mod tool_servers;
     #[cfg(unix)]
@@ -7989,6 +8051,7 @@ mod tests {
             config: Default::default(),
             created_ms: 0,
             updated_ms: 0,
+            implicit: false,
         };
         assert_eq!(
             runtime.local_memory_scope(workspace_root),
@@ -8107,23 +8170,14 @@ mod tests {
         build_capability_registry(config_dir, &settings, None, &OwnedPlugins::default()).await
     }
 
-    /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
-    /// process has just written directly can fail with ETXTBSY on Linux while
-    /// another test forks, and a hook that fails to start is ignored.
-    fn stop_hook(script: &Path, args: &[&Path]) -> Arc<Settings> {
-        let mut settings = Settings::default();
-        settings.config.hooks = ocean_hooks::HooksConfig {
-            stop: vec![ocean_hooks::HookCommand {
-                args: std::iter::once(&script)
-                    .chain(args)
-                    .map(|path| path.display().to_string())
-                    .collect(),
-                timeout_secs: 10,
-                ..ocean_hooks::HookCommand::new("/bin/sh")
-            }],
-            ..Default::default()
-        };
-        Arc::new(settings)
+    /// Settings with a Stop hook that runs `script` through `/bin/sh`. Running a
+    /// script this process has just written directly can fail with ETXTBSY on Linux
+    /// while another test forks, and a hook that fails to start is ignored.
+    fn write_stop_hook(config_dir: &Path, script: &Path, args: &[&Path]) {
+        let args: Vec<_> = std::iter::once(&script).chain(args).collect();
+        let hook =
+            format!("[[hooks.Stop]]\ncommand = '/bin/sh'\nargs = {args:?}\ntimeout_secs = 10\n");
+        std::fs::write(config_dir.join("ocean.toml"), hook).unwrap();
     }
 
     /// Build a `Some(ttl)` from a day count for the GC tests. The GC takes its
@@ -9463,7 +9517,7 @@ mod tests {
                 config_dir.clone(),
                 provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
             );
-            runtime.settings = stop_hook(&hook_path, &[&hook_log]);
+            write_stop_hook(&config_dir, &hook_path, &[&hook_log]);
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9762,7 +9816,7 @@ mod tests {
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
         );
-        runtime.settings = stop_hook(&hook_path, &[]);
+        write_stop_hook(&config_dir, &hook_path, &[]);
 
         let round = |content: Vec<Content>, stop_reason, total_tokens: u64| {
             ocean_protocol::AssistantMessage {
@@ -12059,6 +12113,7 @@ done
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
+            git_projects: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -12067,6 +12122,7 @@ done
             browser: None,
             memory_factory: None,
             undo: None,
+            meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
@@ -13396,7 +13452,7 @@ done
     async fn a_policy_hook_that_is_not_in_effect_refuses_the_turn() {
         let config_dir = temp_config_dir("policy-hook-broken");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let mut runtime = runtime(
+        let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
@@ -13408,7 +13464,6 @@ done
 
         let rule = "[[hooks.Stopp]]\ncommand = 'check'\non_failure = 'block'\n";
         std::fs::write(config_dir.join("ocean.toml"), rule).unwrap();
-        runtime.settings = Arc::new(Settings::load(&config_dir));
         let refused = runtime.prompt(request(), control()).await;
         assert!(!refused.ok);
         assert_eq!(refused.stop_reason, "policy_hook_broken");
@@ -13441,11 +13496,11 @@ done
         )
         .unwrap();
 
-        let mut runtime = runtime(
+        let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
-        runtime.settings = stop_hook(&hook_path, &[]);
+        write_stop_hook(&config_dir, &hook_path, &[]);
 
         let res = runtime
             .prompt(
@@ -13488,9 +13543,8 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
-    /// TASK-40 (prompt path / `POST /v1/prompt` + `POST /v1/requests`): the daemon
-    /// prepends the Longhouse advisory to `req.prompt` before the runtime persists
-    /// the turn, but threads the ORIGINAL prompt through `PromptControl` as the
+    /// TASK-40 (prompt path / `POST /v1/prompt` + `POST /v1/requests`): `req.prompt`
+    /// can open with injected text, but the daemon threads the ORIGINAL prompt through `PromptControl` as the
     /// display title. The persisted session `title` must be the original — not the
     /// injected boilerplate that made every session share one label — while the
     /// stored first message still carries the composed prompt the model saw.
@@ -13769,7 +13823,12 @@ done
 
             // A title or the advisor knows the refusal too.
             let (text, _) = runtime
-                .complete_once("openai-codex/gpt-6-astra", "", "third")
+                .complete_once(
+                    "openai-codex/gpt-6-astra",
+                    "",
+                    "third",
+                    Asker::new(Purpose::Advisor),
+                )
                 .await
                 .unwrap();
             assert!(text.contains("backup served"));
@@ -14621,6 +14680,7 @@ done
             config: ProjectConfig::default(),
             created_ms: 0,
             updated_ms: updated,
+            implicit: false,
         };
         let mut projects = vec![mk(100), mk(300), mk(200)];
         sort_projects_newest_first(&mut projects);
@@ -14706,6 +14766,7 @@ done
                     config: ocean_core::ProjectConfig::default(),
                     created_ms: 10,
                     updated_ms: 10,
+                    implicit: false,
                 },
                 20,
             )
@@ -14736,11 +14797,10 @@ done
     }
 
     #[test]
-    fn owning_project_index_maps_each_distinct_root_to_its_project() {
-        // Two projects at distinct roots → the index holds both, each root keyed
-        // to its own project by id. No git is involved: owning_project_index
-        // reads projects.json once (the perf fix for the sessions endpoint).
-        let config_dir = temp_config_dir("owning-project-index-distinct");
+    fn project_index_keeps_first_stored_project_for_a_duplicate_root() {
+        // Two projects claim the SAME workspace_root. The index and
+        // project_for_workspace, which rooms use, must name the same owner.
+        let config_dir = temp_config_dir("project-index-duplicate-root");
         let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
@@ -14753,55 +14813,7 @@ done
             config: ocean_core::ProjectConfig::default(),
             created_ms: ts,
             updated_ms: ts,
-        };
-
-        let alpha_id = uuid::Uuid::new_v4();
-        let beta_id = uuid::Uuid::new_v4();
-        // upsert appends distinct-id projects in insertion order.
-        runtime
-            .upsert_project(mk(alpha_id, "alpha", "/srv/alpha", 100), 100)
-            .unwrap();
-        runtime
-            .upsert_project(mk(beta_id, "beta", "/srv/beta", 200), 200)
-            .unwrap();
-
-        let index = runtime.owning_project_index().unwrap();
-        assert_eq!(index.len(), 2, "both distinct-root projects are present");
-        assert_eq!(
-            index.get("/srv/alpha").map(|p| p.id),
-            Some(alpha_id),
-            "alpha's root maps to alpha"
-        );
-        assert_eq!(
-            index.get("/srv/beta").map(|p| p.id),
-            Some(beta_id),
-            "beta's root maps to beta"
-        );
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
-    fn owning_project_index_keeps_first_stored_project_for_a_duplicate_root() {
-        // Two projects claim the SAME workspace_root. owning_project_index walks
-        // projects in stored order and is first-match-wins (entry().or_insert),
-        // exactly mirroring project_for_workspace / find_by_workspace
-        // (load_all().into_iter().find). The batch path and the per-session
-        // detail path MUST resolve a duplicate root to the same owner, so we
-        // assert agreement between the two here.
-        let config_dir = temp_config_dir("owning-project-index-duplicate-root");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-
-        let mk = |id: uuid::Uuid, name: &str, root: &str, ts: i64| Project {
-            id,
-            name: name.into(),
-            workspace_root: root.into(),
-            config: ocean_core::ProjectConfig::default(),
-            created_ms: ts,
-            updated_ms: ts,
+            implicit: false,
         };
 
         let shared_root = "/srv/shared";
@@ -14815,38 +14827,30 @@ done
             .upsert_project(mk(second_id, "second", shared_root, 200), 200)
             .unwrap();
 
-        let index = runtime.owning_project_index().unwrap();
-        assert_eq!(
-            index.len(),
-            1,
-            "a duplicate root collapses to a single entry"
-        );
-        let indexed = index
-            .get(shared_root)
-            .expect("the shared root is present once");
+        let index = runtime.project_index().unwrap();
+        let indexed = index.project_of(shared_root).unwrap();
         assert_eq!(
             indexed.id, first_id,
             "the first-stored project wins for a duplicate root"
         );
 
-        // Consistency: the single-root lookup the detail path uses agrees.
         let lookup = runtime
             .project_for_workspace(shared_root)
             .unwrap()
             .expect("project_for_workspace resolves the shared root");
         assert_eq!(
             lookup.id, first_id,
-            "project_for_workspace and owning_project_index agree on duplicate roots"
+            "project_for_workspace and project_index agree on duplicate roots"
         );
 
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
     #[test]
-    fn owning_project_index_skips_empty_root_and_misses_unregistered_roots() {
+    fn project_index_skips_empty_root_and_misses_unregistered_roots() {
         // A project whose workspace_root is the empty string is skipped (never
         // keyed), and a root no project claims is simply absent from the map.
-        let config_dir = temp_config_dir("owning-project-index-empty-and-miss");
+        let config_dir = temp_config_dir("project-index-empty-and-miss");
         let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
@@ -14862,6 +14866,7 @@ done
                     config: ocean_core::ProjectConfig::default(),
                     created_ms: 100,
                     updated_ms: 100,
+                    implicit: false,
                 },
                 100,
             )
@@ -14875,29 +14880,22 @@ done
                     config: ocean_core::ProjectConfig::default(),
                     created_ms: 200,
                     updated_ms: 200,
+                    implicit: false,
                 },
                 200,
             )
             .unwrap();
 
-        let index = runtime.owning_project_index().unwrap();
+        let index = runtime.project_index().unwrap();
+        assert!(index.project_of("").is_none(), "an empty root owns nothing");
         assert_eq!(
-            index.len(),
-            1,
-            "only the project with a non-empty root is indexed"
-        );
-        assert!(
-            !index.contains_key(""),
-            "an empty workspace_root is never a key"
-        );
-        assert_eq!(
-            index.get("/srv/claimed").map(|p| p.id),
+            index.project_of("/srv/claimed").map(|p| p.id),
             Some(claimed_id),
             "the claimed root maps to its project"
         );
         assert!(
-            !index.contains_key("/srv/nobody-claims-this"),
-            "an unregistered root is absent"
+            index.project_of("/srv/nobody-claims-this").is_none(),
+            "a folder in no repository has no project"
         );
 
         let _ = std::fs::remove_dir_all(config_dir);
@@ -14920,6 +14918,7 @@ done
                 config: ocean_core::ProjectConfig::default(),
                 created_ms: 1000 + i,
                 updated_ms: 1000 + i,
+                implicit: false,
             };
             runtime.upsert_project(p, 1000 + i).unwrap();
         }
@@ -15155,11 +15154,11 @@ mod client_text;
 pub mod project_command;
 pub mod project_instruction;
 mod project_mcp;
+pub mod skills;
 mod system_prompt;
 mod tool_servers;
 mod undo;
 pub use config::{ProjectCompatibility, ProjectSource};
-pub use project_instruction::project_skill_markdown;
 use tool_servers::ConfiguredServers;
 pub use tool_servers::{without_value, ToolServers};
 

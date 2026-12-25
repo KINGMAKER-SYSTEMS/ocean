@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 tempfile = "3"
 libc.workspace = true
+ocean-core.workspace = true
 ocean-providers = { path = "../ocean-providers" }
 async-stream = "0.3"
 async-trait.workspace = true

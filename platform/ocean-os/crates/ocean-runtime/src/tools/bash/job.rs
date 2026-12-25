@@ -178,13 +178,13 @@ async fn go_on(job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
         }
     };
     job.goes_on().await?;
-    let line_break = if printed.is_empty() || printed.ends_with('\n') {
-        ""
-    } else {
-        "\n"
+    let gap = match printed.as_str() {
+        "" => "",
+        printed if printed.ends_with('\n') => "\n",
+        _ => "\n\n",
     };
     let mut result = AgentToolResult::text(format!(
-        "{printed}{line_break}\n[{note}; {log}; you get its result between two steps or with \
+        "{printed}{gap}[{note}; {log}; you get its result between two steps or with \
          the next message of this chat, so do not wait with sleep; `jobs` shows and stops it]"
     ));
     result.details = json!({ "job": number, "exit_code": exit });

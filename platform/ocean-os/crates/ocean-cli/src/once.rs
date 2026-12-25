@@ -13,7 +13,7 @@ use ocean_agent_sdk::{AgentTurnId, AgentTurnRequest, AgentTurnResponse};
 use ocean_core::{
     PermissionStatus, SessionDetail, SessionId, SessionResponse, TokenUsage, NOBODY_CAN_APPROVE,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -94,12 +94,31 @@ pub async fn send(
     request: &AgentTurnRequest,
     on_retry: impl FnMut(usize, usize),
 ) -> Result<AgentTurnResponse, SendError> {
-    send_with_pauses(http, base, request, on_retry, &PAUSES).await
+    let post = http.post(turns_at(base));
+    send_by(http, base, post, request, on_retry).await
+}
+
+/// Where a turn goes.
+pub fn turns_at(base: &str) -> String {
+    format!("{base}/v1/agent/turns")
+}
+
+/// [`send`] with a POST to [`turns_at`] that the caller has begun, which can prove who
+/// sends the turn.
+pub async fn send_by(
+    http: &Client,
+    base: &str,
+    post: RequestBuilder,
+    request: &AgentTurnRequest,
+    on_retry: impl FnMut(usize, usize),
+) -> Result<AgentTurnResponse, SendError> {
+    send_with_pauses(http, base, post, request, on_retry, &PAUSES).await
 }
 
 async fn send_with_pauses(
     http: &Client,
     base: &str,
+    post: RequestBuilder,
     request: &AgentTurnRequest,
     mut on_retry: impl FnMut(usize, usize),
     pauses: &[Duration],
@@ -107,7 +126,8 @@ async fn send_with_pauses(
     let mut sent = false;
     let mut next_pause = pauses.iter().enumerate();
     loop {
-        let why = match try_once(http, base, request, &mut sent).await {
+        let begun = post.try_clone().expect("nothing has been written into it");
+        let why = match try_once(http, base, begun, request, &mut sent).await {
             Ok(turn) => return Ok(turn),
             Err(Failure::Final(error)) => return Err(error),
             Err(Failure::Lost(why)) => why,
@@ -128,6 +148,7 @@ async fn send_with_pauses(
 async fn try_once(
     http: &Client,
     base: &str,
+    post: RequestBuilder,
     request: &AgentTurnRequest,
     sent: &mut bool,
 ) -> Result<AgentTurnResponse, Failure> {
@@ -144,7 +165,6 @@ async fn try_once(
     if !once && request.on_restart.is_some() {
         return Err(Failure::Final(SendError::TooOld));
     }
-    let post = http.post(format!("{base}/v1/agent/turns"));
     let post = if once {
         let body = serde_json::to_vec(request).expect("a turn request is JSON");
         // Even a slow connection carries 50 bytes in a millisecond.
@@ -392,7 +412,9 @@ mod tests {
         };
         let mut tries = 1;
         let count = |_, _| tries += 1;
-        let sent = send_with_pauses(&Client::new(), base, &request, count, &SOON).await;
+        let http = Client::new();
+        let post = http.post(turns_at(base));
+        let sent = send_with_pauses(&http, base, post, &request, count, &SOON).await;
         (sent, tries)
     }
 

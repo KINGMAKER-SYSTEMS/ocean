@@ -54,6 +54,10 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   while `counted`; `parts` is always an estimate, and a client must mark an
   estimate as one. `context` is null until something was measured, and only an
   older daemon leaves it out.
+- `src/usage.rs` is what one request to a model leaves behind. `None` there means
+  unknown, never zero, and no field may hold text of a request, a key or an account
+  name. `Asker::for_person` is set only with proof and is not saved.
+  `src/usage_answers.rs` is what `GET /v1/usage` and `GET /v1/limits` answer.
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.

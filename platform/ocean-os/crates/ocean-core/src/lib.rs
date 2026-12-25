@@ -13,6 +13,8 @@ mod inspect;
 mod permission;
 mod permission_card;
 pub mod speech;
+pub mod usage;
+pub mod usage_answers;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
@@ -184,6 +186,10 @@ pub struct Project {
     pub config: ProjectConfig,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Nobody registered it: it is the Git repository of some chats. Registering
+    /// its folder puts a project with an id of its own in its place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
 }
 
 /// Response for `GET /v1/projects`.
@@ -292,6 +298,8 @@ pub struct CompactResponse {
     /// saved. `0` on failure and on the "nothing to compact" no-op.
     #[serde(default)]
     pub elided_messages: u64,
+    /// Why it failed or did nothing. After a summary, a line about each hook that
+    /// failed.
     pub stderr: String,
     /// Authoritative visible transcript captured by the successful/no-op
     /// compaction while the per-session operation lease was still held.

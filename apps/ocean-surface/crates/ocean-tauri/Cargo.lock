@@ -2789,6 +2789,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocean-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "ocean-observatory"
 version = "0.1.0"
 dependencies = [
@@ -2814,8 +2824,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "fs2",
  "libc",
+ "ocean-core",
  "ocean-observatory",
  "reqwest 0.12.28",
  "rustls",

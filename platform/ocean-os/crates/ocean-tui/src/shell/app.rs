@@ -40,7 +40,7 @@ use ocean_agent_sdk::{
 };
 use ocean_core::{
     HandoffFile, PermissionDecision, PermissionId, PermissionMode, PermissionSettingsResponse,
-    RequestId, SessionGoal, SessionGoalUpdate,
+    RequestId, SessionGoal, SessionGoalUpdate, UntrustedSkills,
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -74,7 +74,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    inspect::{self, Answer, Topic},
+    inspect::{self, spend, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
     running::{self, FlowPoll},
@@ -770,6 +770,9 @@ pub struct App {
     /// A replay reset or session-changed event arrived while compact held the
     /// daemon lease; follow the compact response with refresh-only sync.
     compact_invalidation_pending: bool,
+    /// What the hooks have to say about the summary, a line each. The chat shows it
+    /// once no further sync replaces what is there.
+    compact_notices: String,
     /// Binding generation captured by the active compact/sync operation.
     compact_binding_generation: u64,
     /// Monotonic identity for compact/sync completions within one binding.
@@ -1094,6 +1097,7 @@ impl App {
             compact_refresh_required: false,
             compact_request_in_flight: false,
             compact_invalidation_pending: false,
+            compact_notices: String::new(),
             compact_binding_generation: 0,
             compact_operation_generation: 0,
             sessions_requiring_sync: HashSet::new(),
@@ -1771,6 +1775,14 @@ impl App {
         // The panel of `inspect.rs` is modal and has no text sink, so a paste must
         // not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
+            let trusted = match &evt {
+                CrosstermEvent::Key(key) => panel.trusted_by(key),
+                _ => None,
+            };
+            if let Some(skills) = trusted {
+                self.trust_project(skills);
+                return;
+            }
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
                 CrosstermEvent::Mouse(mouse) => panel.mouse(mouse),
@@ -1831,8 +1843,8 @@ impl App {
                 _ => {}
             }
         }
-        // The startup chooser is modal and owns input until the operator selects
-        // a destination. Resume is its nested modal.
+        // The startup chooser is modal until the operator selects a destination or
+        // begins to type. Resume is its nested modal.
         if self.resume_open {
             match evt {
                 CrosstermEvent::Key(k) => self.resume_key(k),
@@ -1851,11 +1863,17 @@ impl App {
         }
         if self.launch_open {
             match evt {
-                CrosstermEvent::Key(k) => self.launch_key(k),
-                CrosstermEvent::Mouse(m) => self.launch_mouse(m),
-                _ => {}
+                // Whoever types or pastes here writes a message.
+                CrosstermEvent::Paste(_) => self.launch_open = false,
+                CrosstermEvent::Key(k) if quits(&k) => {
+                    self.should_quit = true;
+                    return;
+                }
+                CrosstermEvent::Key(k) if starts_a_message(&k) => self.launch_open = false,
+                CrosstermEvent::Key(k) => return self.launch_key(k),
+                CrosstermEvent::Mouse(m) => return self.launch_mouse(m),
+                _ => return,
             }
-            return;
         }
         // `/permissions` is a daemon-owned modal picker. No input leaks to the
         // composer while the current mode is loading or a selection is saving.
@@ -2142,7 +2160,7 @@ impl App {
                     return;
                 }
             }
-            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+            if quits(&k) {
                 self.should_quit = true;
                 return;
             }
@@ -3376,6 +3394,10 @@ impl App {
                 self.compact_request_in_flight = false;
                 match result {
                     Ok(response) => {
+                        // Without a summary this only says that there was nothing to do.
+                        if response.elided_messages > 0 {
+                            self.compact_notices.clone_from(&response.stderr);
+                        }
                         let (installed, model_follow_up) =
                             match response.sync.as_ref().zip(response.fence.as_ref()) {
                                 Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3395,7 +3417,7 @@ impl App {
                                 "compact committed · reconciling post-fence invalidation…",
                             );
                         } else if installed {
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             if response.elided_messages == 0 {
@@ -3481,7 +3503,7 @@ impl App {
                         self.settle_opening();
                         if installed {
                             settle_interrupt_send_after_update = true;
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             self.set_notice("synchronized session context reloaded".into());
@@ -5834,11 +5856,9 @@ impl App {
 
     fn launch_key(&mut self, k: crossterm::event::KeyEvent) {
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.launch_open = false,
-            KeyCode::Up | KeyCode::Char('k') => self.launch_sel = self.launch_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1)
-            }
+            KeyCode::Esc => self.launch_open = false,
+            KeyCode::Up => self.launch_sel = self.launch_sel.saturating_sub(1),
+            KeyCode::Down => self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1),
             KeyCode::Enter | KeyCode::Char(' ') => self.launch_apply(),
             _ => {}
         }
@@ -6764,8 +6784,13 @@ impl App {
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
+            let show = |answer: Result<Answer, String>| {
+                let answer = answer.map(Arc::new);
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
             let answer = match (topic, session_id) {
                 (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
+                (Topic::Spend, _) => return spend::ask(&client, session_id, show).await,
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -6778,7 +6803,23 @@ impl App {
                     return
                 }
             };
-            let answer = answer.map(Arc::new);
+            show(answer);
+        });
+    }
+
+    /// Trust the project that the open `/rules` panel shows, then show its rules
+    /// again.
+    fn trust_project(&mut self, skills: UntrustedSkills) {
+        let request = self.inspect_request;
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let cwd = self.workspace_root.clone();
+        tokio::spawn(async move {
+            let answer = match client.trust_project(&skills).await {
+                Ok(()) => client.rules(&cwd).await,
+                Err(error) => Err(error.to_string()),
+            };
+            let answer = answer.map(|rules| Arc::new(Answer::Rules(rules)));
             let _ = tx.send(Action::InspectLoaded { request, answer });
         });
     }
@@ -8203,6 +8244,15 @@ impl App {
         self.compact_refresh_required = false;
         self.compact_request_in_flight = false;
         self.compact_invalidation_pending = false;
+        self.compact_notices.clear();
+    }
+
+    /// The chat shows what the daemon has now.
+    fn end_compact(&mut self) {
+        for line in self.compact_notices.lines() {
+            self.chat.push_line(line);
+        }
+        self.clear_compact_hold();
     }
 
     fn compact_completion_matches(
@@ -9103,6 +9153,17 @@ fn truncate_cells(raw: &str, max_width: usize) -> String {
     }
     out.push_str(suffix);
     out
+}
+
+fn quits(key: &crossterm::event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q')
+}
+
+/// Whether this key on the start card is the beginning of a message. A space is not: it
+/// opens the chosen line.
+fn starts_a_message(key: &crossterm::event::KeyEvent) -> bool {
+    let shortcut = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+    matches!(key.code, KeyCode::Char(c) if c != ' ') && !key.modifiers.intersects(shortcut)
 }
 
 /// Does `pos` (col, row) fall inside `r`?
@@ -12230,6 +12291,34 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn whoever_types_on_the_start_card_writes_a_message() {
+        let mut typed = launch_app();
+        for ch in "just /go".chars() {
+            typed.on_crossterm(key_event(KeyCode::Char(ch)));
+        }
+        assert!(!typed.launch_open);
+        assert_eq!(typed.chat.composer_text(), "just /go");
+
+        let mut pasted = launch_app();
+        pasted.on_crossterm(CrosstermEvent::Paste("a pasted line".into()));
+        assert!(!pasted.launch_open);
+        assert_eq!(pasted.chat.composer_text(), "a pasted line");
+
+        let mut chosen = launch_app();
+        chosen.on_crossterm(key_event(KeyCode::Down));
+        chosen.on_crossterm(key_event(KeyCode::Char(' ')));
+        assert!(chosen.resume_open, "a space opens the chosen line");
+        assert_eq!(chosen.chat.composer_text(), "");
+
+        let mut left = launch_app();
+        left.on_crossterm(CrosstermEvent::Key(key_with_modifiers(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(left.should_quit);
     }
 
     #[test]
@@ -16225,12 +16314,10 @@ mod tests {
             session_id,
             binding_generation,
             operation_generation,
-            result: Ok(compact_success(
-                session_id,
-                "compacted before follow-up sync",
-                4,
-                5007,
-            )),
+            result: Ok(ocean_core::CompactResponse {
+                stderr: "Hook `keep` for PreCompact failed: it did not start".into(),
+                ..compact_success(session_id, "compacted before follow-up sync", 4, 5007)
+            }),
         });
 
         assert_eq!(
@@ -16250,6 +16337,11 @@ mod tests {
             result: Ok(sync_success(session_id, "post-compact authority", 5008)),
         });
         assert_eq!(app.compacting_session, None);
+        // The follow-up sync does not take it away.
+        assert_eq!(
+            app.chat.last_line_for_test(),
+            Some("Hook `keep` for PreCompact failed: it did not start")
+        );
         assert!(!app.sessions_requiring_sync.contains(&session_id));
         assert_eq!(
             app.chat.last_reply_for_test().as_deref(),

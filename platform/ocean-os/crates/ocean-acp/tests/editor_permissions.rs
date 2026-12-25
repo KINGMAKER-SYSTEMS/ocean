@@ -1,9 +1,10 @@
 //! What the editor sees of a permission question and what the daemon hears back,
 //! with the real `ocean-acp` between them over stdio.
 
-use std::{convert::Infallible, process::Stdio, time::Duration};
+use std::{convert::Infallible, path::Path, process::Stdio, time::Duration};
 
 use axum::{
+    http::HeaderMap,
     response::sse::{Event, Sse},
     routing::{get, post},
     Json, Router,
@@ -66,10 +67,14 @@ impl Daemon {
             .route(
                 "/v1/agent/turns",
                 // Like the daemon, which answers only when the turn is over.
-                post(move |Json(turn): Json<Value>| async move {
-                    turn_tx.send(turn).unwrap();
-                    std::future::pending::<()>().await
-                }),
+                post(
+                    move |headers: HeaderMap, Json(mut turn): Json<Value>| async move {
+                        let key = headers.get("x-ocean-operator");
+                        turn["owner_key"] = key.map(|key| key.to_str().unwrap()).into();
+                        turn_tx.send(turn).unwrap();
+                        std::future::pending::<()>().await
+                    },
+                ),
             )
             .route(
                 "/v1/permissions/{id}/decision",
@@ -124,10 +129,11 @@ struct Editor {
 }
 
 impl Editor {
-    fn start(url: &str) -> Self {
+    fn start(url: &str, config: &Path) -> Self {
         let mut bridge = Command::new(env!("CARGO_BIN_EXE_ocean-acp"))
             .args(["--daemon-url", url])
             .env("NO_PROXY", "*")
+            .env("OCEAN_CONFIG_DIR", config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -178,7 +184,15 @@ impl Editor {
 #[tokio::test]
 async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     let mut daemon = Daemon::start().await;
-    let mut editor = Editor::start(&daemon.url);
+    let config = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = config.path().join("operator.key");
+        std::fs::write(&file, "the-key-of-the-owner").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut editor = Editor::start(&daemon.url, config.path());
     editor
         .call(
             1,
@@ -201,6 +215,9 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
         }}))
         .await;
     let turn = soon(daemon.turns.recv()).await.unwrap();
+    // It proves that a person waits for this turn.
+    #[cfg(unix)]
+    assert_eq!(turn["owner_key"], "the-key-of-the-owner");
     let (session_id, turn_id) = (AgentSessionId(SESSION), AgentTurnId(TURN));
     // The stream starts with a command of a turn that somebody else began.
     let running = AgentTurnEvent::ToolCallStarted {

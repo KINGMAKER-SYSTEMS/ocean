@@ -19,6 +19,13 @@ pub fn is_loopback_url(url: &reqwest::Url) -> bool {
     loopback && matches!(url.scheme(), "http" | "https")
 }
 
+/// The key in `file` for a request to `url`. `None` when that is another machine, or
+/// when this account has no key.
+pub fn operator_key_for(url: &str, file: &Path) -> Option<String> {
+    let here = reqwest::Url::parse(url).is_ok_and(|url| is_loopback_url(&url));
+    here.then(|| read_operator_key(file).ok())?
+}
+
 /// Open and validate the named key itself. On Unix `O_NOFOLLOW` closes the
 /// check/open race for symlinks; metadata comes from the opened descriptor so
 /// a rename between path inspection and read cannot substitute another file.

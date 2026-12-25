@@ -81,7 +81,7 @@ pub struct Device {
     lost: RwSignal<Option<String>>,
     looking: RwSignal<bool>,
     /// Counts how often the person or the network came back.
-    returns: RwSignal<u32>,
+    pub(crate) returns: RwSignal<u32>,
     /// Nobody sees this page now.
     hidden: RwSignal<bool>,
 }

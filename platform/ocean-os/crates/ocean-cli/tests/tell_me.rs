@@ -2,11 +2,11 @@
 //! place of the program that shows alerts, so nothing appears on a screen.
 #![cfg(unix)]
 
-use ocean_cli::{call_for_permission, Call};
+use ocean_cli::{call_for_permission, AskingChat, Call};
 use ocean_core::SessionKind;
 use ocean_hooks::{
-    turn::{tell, News, Outcome, TurnPayload, Waiting},
-    HooksConfig,
+    payload::{About, News, Outcome, Payload, Waiting},
+    HookEvent, HooksConfig,
 };
 use std::{
     fs,
@@ -73,7 +73,7 @@ impl Home {
 
     /// Show the alert for a payload and return the lines the stand-in got after
     /// the fixed ones.
-    fn notify(&self, payload: &TurnPayload) -> Vec<String> {
+    fn notify(&self, payload: &Payload) -> Vec<String> {
         let shown = self.path().join("shown");
         let _ = fs::remove_file(&shown);
         let mut child = self
@@ -91,10 +91,8 @@ impl Home {
     }
 }
 
-fn payload(news: News, title: &str) -> TurnPayload {
-    TurnPayload {
-        version: 1,
-        news,
+fn payload(news: News, title: &str) -> Payload {
+    let about = About {
         cwd: "/".into(),
         session_id: "session".into(),
         session_title: title.into(),
@@ -103,6 +101,14 @@ fn payload(news: News, title: &str) -> TurnPayload {
         kind: SessionKind::Chat,
         agent: None,
         model: "model".into(),
+        permission_mode: None,
+    };
+    Payload::new(news, about)
+}
+
+fn ended(outcome: Outcome) -> News {
+    News::TurnEnd {
+        outcome,
         duration_ms: 125_000,
     }
 }
@@ -117,11 +123,11 @@ fn one_command_adds_both_hooks_and_one_removes_them() {
         assert!(added.status.success(), "{added:?}");
     }
     let config = home.config();
-    let [other, end] = &config.turn_end[..] else {
-        panic!("{:?}", config.turn_end);
+    let [other, end] = config.commands_for(HookEvent::TurnEnd) else {
+        panic!("{config:?}");
     };
-    let [waiting] = &config.notification[..] else {
-        panic!("{:?}", config.notification);
+    let [waiting] = config.commands_for(HookEvent::Notification) else {
+        panic!("{config:?}");
     };
     assert_eq!(other.name.as_deref(), Some("other"));
     assert_eq!((end.min_secs, waiting.min_secs), (60, 0));
@@ -140,19 +146,24 @@ fn one_command_adds_both_hooks_and_one_removes_them() {
 #[test]
 fn the_terminal_calls_only_where_the_hook_does_not() {
     let home = Home::new();
-    let chat = Some((SessionKind::Chat, 0));
-    let factory = Some((SessionKind::Factory, 0));
+    let of_kind = |kind| {
+        let cwd = "/work/app".to_string();
+        let ran_ms = 0;
+        Some(AskingChat { kind, cwd, ran_ms })
+    };
+    let chat = || of_kind(SessionKind::Chat);
+    let factory = || of_kind(SessionKind::Factory);
     let call = |told| call_for_permission(home.path(), "Fix\n the \u{1b}]9;build\u{7}", told);
     let both = Some(Call {
         bell: true,
         desktop: Some("Ocean needs you: Fix the ]9;build".into()),
     });
-    assert_eq!(call(chat), both);
+    assert_eq!(call(chat()), both);
 
     assert!(home.hooks(&["add", "tell-me"]).status.success());
-    assert_eq!(call(chat), None);
+    assert_eq!(call(chat()), None);
     // The hook hears nothing of this chat, or alerts on another computer.
-    assert_eq!(call(factory), both);
+    assert_eq!(call(factory()), both);
     assert_eq!(call(None), both);
 
     let settings = home.path().join("ocean.toml");
@@ -162,25 +173,27 @@ fn the_terminal_calls_only_where_the_hook_does_not() {
         ("enabled = false", false),
         ("match = [\"question\"]", false),
         ("min_secs = 60", false),
+        ("projects = [\"/work\"]", true),
+        ("projects = [\"/home\"]", false),
     ] {
         fs::write(&settings, format!("{hook}{more}\n")).unwrap();
-        assert_eq!(call(chat).is_none(), speaks, "{more}");
+        assert_eq!(call(chat()).is_none(), speaks, "{more}");
     }
     // What another program does with the news is its own affair.
     fs::write(&settings, "[[hooks.Notification]]\ncommand = \"x\"\n").unwrap();
-    assert_eq!(call(chat), both);
+    assert_eq!(call(chat()), both);
 
     for (alerts, bell, desktop) in [
         ("desktop = false", true, false),
         ("bell = false", false, true),
     ] {
         fs::write(&settings, format!("[alerts]\n{alerts}\n")).unwrap();
-        let call = call_for_permission(home.path(), " ", chat).unwrap();
+        let call = call_for_permission(home.path(), " ", chat()).unwrap();
         let text = desktop.then_some("Ocean needs you");
         assert_eq!((call.bell, call.desktop.as_deref()), (bell, text));
     }
     fs::write(&settings, "[alerts]\nbell = false\ndesktop = false\n").unwrap();
-    assert_eq!(call(chat), None);
+    assert_eq!(call(chat()), None);
 }
 
 #[test]
@@ -201,8 +214,10 @@ fn a_computer_without_alerts_gets_no_hook() {
 #[test]
 fn an_alert_says_which_chat_and_what_happened() {
     let home = Home::new();
-    let ended = |outcome| News::TurnEnd { outcome };
-    let waits = |notification_type| News::Notification { notification_type };
+    let waits = |notification_type| News::Notification {
+        notification_type,
+        duration_ms: 125_000,
+    };
     for (news, message) in [
         (ended(Outcome::Completed), "Finished after 2 min"),
         (ended(Outcome::Failed), "Failed after 2 min"),
@@ -235,11 +250,9 @@ async fn the_added_hook_shows_the_alert() {
         "PATH",
         format!("{}/bin:/usr/bin:/bin", home.path().display()),
     );
-    let news = News::TurnEnd {
-        outcome: Outcome::Completed,
-    };
-    let warnings = tell(&home.config(), &payload(news, "Fix the build")).await;
-    assert_eq!(warnings, Vec::<String>::new());
+    let told = payload(ended(Outcome::Completed), "Fix the build");
+    let verdict = ocean_hooks::run(&home.config(), &told).await;
+    assert_eq!(verdict.reports, Vec::<String>::new());
     let shown = fs::read_to_string(home.path().join("shown")).unwrap();
     assert!(shown.ends_with("--\nFix the build\nFinished after 2 min\n"));
 }

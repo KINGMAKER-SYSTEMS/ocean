@@ -3153,9 +3153,22 @@ impl ChatComponent {
         matches.into_iter().map(|(command, _)| command).collect()
     }
 
+    /// Show one line that nobody in the chat has said.
+    pub(crate) fn push_line(&mut self, line: &str) {
+        self.turns.push(Turn::Notice(sanitize_line(line)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_line_for_test(&self) -> Option<&str> {
+        match self.turns.last() {
+            Some(Turn::Notice(line)) => Some(line),
+            _ => None,
+        }
+    }
+
     pub fn set_project_commands(&mut self, catalog: ocean_agent_sdk::ProjectCommandCatalog) {
         for diagnostic in &catalog.diagnostics {
-            self.turns.push(Turn::Notice(sanitize_line(diagnostic)));
+            self.push_line(diagnostic);
         }
         self.project_commands = catalog;
     }
@@ -3658,6 +3671,7 @@ impl ChatComponent {
                 },
                 _ => Action::Status("usage: /jobs or /jobs stop <number>".into()),
             }),
+            "/spend" => Some(Action::Inspect(Topic::Spend)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/mcp" => Some(Action::Mcp(args.to_string())),
@@ -5505,6 +5519,9 @@ impl Component for ChatComponent {
                 } => {
                     let line = notices::account_switched(provider, from, to, reason);
                     self.turns.push(Turn::Aside(line));
+                }
+                AgentTurnEvent::HookRan { message, .. } => {
+                    self.push_line(message);
                 }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
@@ -9556,6 +9573,32 @@ mod tests {
             turn_id: AgentTurnId(Uuid::nil()),
             delta: delta.to_string(),
         }))
+    }
+
+    #[test]
+    fn a_hook_that_stopped_something_gets_one_line_beside_the_reply() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&text_delta("Before."));
+        chat.update(&Action::AgentEvent(Box::new(AgentTurnEvent::HookRan {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            hook: "block-rm".into(),
+            event: "PreToolUse".into(),
+            result: "blocked".into(),
+            message: "Hook `block-rm` stopped\nBash".into(),
+        })));
+        chat.update(&text_delta("After."));
+
+        let [Turn::Assistant(before), Turn::Notice(line), Turn::Assistant(after)] = &chat.turns[..]
+        else {
+            panic!("the line stands between two parts of the reply");
+        };
+        assert_eq!((&**before, &**after), ("Before.", "After."));
+        assert!(line.starts_with("Hook `block-rm` stopped"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]

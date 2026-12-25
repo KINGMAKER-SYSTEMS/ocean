@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use ocean_cli::Call;
+use ocean_cli::{AskingChat, Call};
 use ocean_core::{PermissionId, RequestId, SessionKind};
 
 use super::{Action, App};
@@ -64,9 +64,11 @@ impl App {
             let kind = running.as_ref().and_then(|turn| turn.kind);
             let started_ms = running.as_ref().and_then(|turn| turn.started_ms);
             let ran_ms = started_ms.map_or(0, |ms| chrono::Utc::now().timestamp_millis() - ms);
-            let told = hook_reaches_them.then(|| {
-                let kind = kind.unwrap_or(SessionKind::Chat);
-                (kind, u64::try_from(ran_ms).unwrap_or_default())
+            let folder = running.as_ref().and_then(|turn| turn.folder.as_ref());
+            let told = hook_reaches_them.then(|| AskingChat {
+                kind: kind.unwrap_or(SessionKind::Chat),
+                cwd: folder.map_or(String::new(), |folder| folder.display().to_string()),
+                ran_ms: u64::try_from(ran_ms).unwrap_or_default(),
             });
             let title = running.map(|turn| turn.title).unwrap_or_default();
             let call = tokio::task::spawn_blocking(move || {

@@ -8,12 +8,12 @@ use std::{
     process::Command,
 };
 
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use ocean_agent::Settings;
 use ocean_core::SessionKind;
 use ocean_hooks::{
-    turn::{News, Outcome, TurnPayload, Waiting},
-    HookCommand,
+    payload::{About, News, Outcome, Payload, Waiting},
+    HookCommand, HookEvent,
 };
 
 const MAX_TITLE: usize = 100;
@@ -47,11 +47,11 @@ pub(crate) fn run() -> anyhow::Result<()> {
         !stdin.is_terminal(),
         "`ocean notify` reads what a hook is told; add it with `ocean hooks add tell-me`"
     );
-    let payload: TurnPayload =
+    let payload: Payload =
         serde_json::from_reader(stdin.lock()).context("read the hook payload from stdin")?;
     let status = Command::new(PROGRAM)
         .args(ARGUMENTS)
-        .args([title(&payload.session_title), message(&payload)])
+        .args([title(&payload.about.session_title), message(&payload.news)?])
         .status()
         .with_context(|| format!("start {PROGRAM}"))?;
     ensure!(status.success(), "{PROGRAM} ended with {status}");
@@ -66,27 +66,34 @@ pub struct Call {
     pub desktop: Option<String>,
 }
 
+/// The chat whose tool waits, as far as the settings of a hook ask.
+#[derive(Debug, Clone)]
+pub struct AskingChat {
+    pub kind: SessionKind,
+    pub cwd: String,
+    /// For how long its turn has run.
+    pub ran_ms: u64,
+}
+
 /// The terminal's call for a tool that waits for a permission, as `[alerts]` in
 /// `ocean.toml` says now.
 ///
 /// One question makes one alert. A hook that runs `ocean notify` alerts for every
 /// screen, so there is no call from the terminal when one hears of this question.
-/// `told` is the kind of the chat and for how long its turn has run, in
-/// milliseconds; it is `None` when the alert of a hook would appear on another
-/// computer than the one the person sits at.
+/// `told` is `None` when the alert of a hook would appear on another computer than the
+/// one the person sits at.
 pub fn call_for_permission(
     config_dir: &Path,
     title: &str,
-    told: Option<(SessionKind, u64)>,
+    told: Option<AskingChat>,
 ) -> Option<Call> {
     let config = Settings::load(config_dir).config;
-    let news = News::Notification {
-        notification_type: Waiting::PermissionPrompt,
-    };
+    let told = told.map(payload_for);
     let speaks = |hook: &HookCommand| {
-        hook.args == HOOK_ARGS && told.is_some_and(|(kind, ran_ms)| hook.wants(news, kind, ran_ms))
+        hook.args == HOOK_ARGS && told.as_ref().is_some_and(|told| hook.wants(told))
     };
-    if config.hooks.notification.iter().any(speaks) {
+    let hooks = config.hooks.commands_for(HookEvent::Notification);
+    if hooks.iter().any(speaks) {
         return None;
     }
     let alerts = config.alerts?;
@@ -98,6 +105,26 @@ pub fn call_for_permission(
         bell: alerts.bell,
         desktop,
     })
+}
+
+/// What the hooks for a question of this chat hear, without what none of them asks for.
+fn payload_for(chat: AskingChat) -> Payload {
+    let news = News::Notification {
+        notification_type: Waiting::PermissionPrompt,
+        duration_ms: chat.ran_ms,
+    };
+    let about = About {
+        cwd: chat.cwd,
+        session_id: String::new(),
+        session_title: String::new(),
+        turn_id: String::new(),
+        client_type: None,
+        kind: chat.kind,
+        agent: None,
+        model: String::new(),
+        permission_mode: None,
+    };
+    Payload::new(news, about)
 }
 
 /// Whether this computer can show an alert.
@@ -137,26 +164,32 @@ fn one_line(title: &str) -> String {
     }
 }
 
-fn message(payload: &TurnPayload) -> String {
-    let ended = match payload.news {
-        News::TurnEnd { outcome } => match outcome {
-            Outcome::Completed => "Finished",
-            Outcome::Failed => "Failed",
-            Outcome::Cancelled => "Stopped",
-            Outcome::MaxTurns => "Reached its limit of rounds",
-            Outcome::Repeat => "Stopped because it repeated itself",
-            Outcome::Interrupted => return "Interrupted: Ocean was restarted".into(),
-        },
-        News::Notification { notification_type } => {
-            let message = match notification_type {
-                Waiting::PermissionPrompt => "Waits for your permission",
-                Waiting::Question => "Waits for your answer",
-                Waiting::Silent => "Has been silent for a long time",
+fn message(news: &News) -> anyhow::Result<String> {
+    Ok(match news {
+        News::TurnEnd {
+            outcome,
+            duration_ms,
+        } => {
+            let ended = match outcome {
+                Outcome::Completed => "Finished",
+                Outcome::Failed => "Failed",
+                Outcome::Cancelled => "Stopped",
+                Outcome::MaxTurns => "Reached its limit of rounds",
+                Outcome::Repeat => "Stopped because it repeated itself",
+                Outcome::Interrupted => return Ok("Interrupted: Ocean was restarted".into()),
             };
-            return message.into();
+            format!("{ended} after {}", length(*duration_ms))
         }
-    };
-    format!("{ended} after {}", length(payload.duration_ms))
+        News::Notification {
+            notification_type, ..
+        } => match notification_type {
+            Waiting::PermissionPrompt => "Waits for your permission",
+            Waiting::Question => "Waits for your answer",
+            Waiting::Silent => "Has been silent for a long time",
+        }
+        .into(),
+        other => bail!("there is no alert for `{}`", other.event().as_str()),
+    })
 }
 
 fn length(ms: u64) -> String {

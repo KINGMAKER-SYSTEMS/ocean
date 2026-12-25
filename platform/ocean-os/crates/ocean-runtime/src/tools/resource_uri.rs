@@ -1,8 +1,8 @@
 //! Typed resource URIs behind the existing `read`/`write`/`edit` tools (RS01).
 //!
-//! A resource URI (`artifact://<id>`, and in future `session://`, `worker://`,
-//! `skill://`, `pr://`) is parsed here into a [`ResourceUri`] **before** any
-//! tool performs I/O with it. Resolution then goes through a
+//! A resource URI (`artifact://<id>`, `skill://<name>`, and in future
+//! `session://`, `worker://`, `pr://`) is parsed here into a [`ResourceUri`]
+//! **before** any tool performs I/O with it. Resolution then goes through a
 //! [`ResourceResolver`] chosen by the declared resource type, so a tool never
 //! decides by string prefix what a path means.
 //!
@@ -194,7 +194,8 @@ fn supported_schemes() -> &'static str {
 fn max_path_segments(kind: ResourceKind) -> usize {
     match kind {
         ResourceKind::Artifact | ResourceKind::Session | ResourceKind::Worker => 0,
-        ResourceKind::Skill | ResourceKind::PullRequest => 2,
+        ResourceKind::Skill => 8,
+        ResourceKind::PullRequest => 2,
     }
 }
 
@@ -434,7 +435,8 @@ pub trait ResourceResolver: Send + Sync {
 type Entry = (Arc<dyn ResourceResolver>, ResourceAccess);
 
 /// Session-scoped registry of resource resolvers. One resolver per resource
-/// type; the artifact store is the first and today only registration.
+/// type: the artifact store, and what the turn brings in
+/// [`SessionContext::resources`](crate::capability::SessionContext::resources).
 ///
 /// The registry is the single place a tool asks "is this a resource, who owns
 /// it, and may this tool touch it?" Resolution precedes I/O: a tool that
@@ -468,6 +470,11 @@ impl ResourceRegistry {
     pub fn with(mut self, resolver: Arc<dyn ResourceResolver>) -> Self {
         self.register(resolver);
         self
+    }
+
+    /// Take over every resolver of `other`.
+    pub fn extend(&mut self, other: &Self) {
+        self.entries.extend(other.entries.clone());
     }
 
     /// The resolver for a resource type, when registered.
@@ -647,7 +654,7 @@ mod tests {
         assert_eq!(max_path_segments(ResourceKind::Artifact), 0);
         assert_eq!(max_path_segments(ResourceKind::Session), 0);
         assert_eq!(max_path_segments(ResourceKind::Worker), 0);
-        assert_eq!(max_path_segments(ResourceKind::Skill), 2);
+        assert_eq!(max_path_segments(ResourceKind::Skill), 8);
         assert_eq!(max_path_segments(ResourceKind::PullRequest), 2);
     }
 

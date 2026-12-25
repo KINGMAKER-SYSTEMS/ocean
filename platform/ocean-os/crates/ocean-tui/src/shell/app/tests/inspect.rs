@@ -30,7 +30,10 @@ async fn each_command_asks_the_daemon_for_its_own_part() {
 
     assert_eq!(client.session_context(id).await, Ok(None));
     assert_eq!(client.session_diff(id).await.unwrap().root, "/w");
-    assert_eq!(client.rules("/w").await.unwrap()[0].path, "/w/AGENTS.md");
+    assert_eq!(
+        client.rules("/w").await.unwrap().files[0].path,
+        "/w/AGENTS.md"
+    );
     assert_eq!(client.lsp("/w").await.unwrap()[0].name, "gopls");
     let written = client.write_handoff(id, Some("then ship".into())).await;
     assert_eq!(written.unwrap().path, "/w/h.handoff.md");
@@ -136,6 +139,7 @@ async fn only_the_session_commands_need_a_session() {
         (Topic::Changes, true),
         (Topic::Extensions, false),
         (Topic::Jobs, true),
+        (Topic::Spend, false),
         (Topic::Rules, false),
         (Topic::LanguageServers, false),
     ] {
@@ -345,4 +349,133 @@ async fn a_new_chat_continues_from_the_newest_handover() {
     app.session_id = Some(id(2));
     app.dispatch(finished(None, "", Ok(Some(handover()))));
     assert_eq!(app.chat.composer_text(), "");
+}
+
+/// The sums are on the screen before the limits, which can take seconds.
+#[tokio::test]
+async fn spend_shows_what_was_used_and_then_what_is_left() {
+    let sums = |requests: u64, nano_usd: i64| {
+        json!({
+            "requests": requests, "failed": 0, "unknown_tokens": 0, "unknown_cost": 0,
+            "tokens": {"fresh": 1, "cached": 0, "written": 0, "output": 0, "reasoning": 0},
+            "nano_usd": nano_usd, "total_ms": 1,
+        })
+    };
+    let report = |total: Value| {
+        let usage = json!({
+            "by": "login", "since_ms": 0, "total": total, "groups": [], "left_out": 0,
+        });
+        ("200 OK", json!({"ok": true, "usage": usage}).to_string())
+    };
+    let limits = json!({"ok": true, "limits": [
+        {"provider": "claude-code", "login": "main", "windows": [
+            {"name": "5h", "used_percent": 42.0, "resets_at_ms": null, "seconds": 18000,
+             "read_at_ms": 0},
+        ]},
+    ]});
+    let (client, server) = prepared_daemon(vec![
+        report(sums(12, 1_230_000_000)),
+        report(sums(12, 1_230_000_000)),
+        report(sums(12, 1_230_000_000)),
+        ("200 OK", limits.to_string()),
+    ])
+    .await;
+    let mut app = offline_app();
+    app.client = client;
+    app.session_id = Some(id(7));
+    app.dispatch(Action::Inspect(Topic::Spend));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 40);
+    for text in ["This chat ", "Today ", "Seven days ", "$1.23", "asking…"] {
+        assert!(shown.contains(text), "{text}\n{shown}");
+    }
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 40);
+    assert!(shown.contains("42% used  5h"), "{shown}");
+    assert!(!shown.contains("asking…"), "{shown}");
+
+    let mut requests: Vec<String> = server.await.unwrap().into_iter().map(|it| it.0).collect();
+    assert_eq!(requests.pop().unwrap(), "GET /v1/limits HTTP/1.1");
+    // The three questions about sums arrive in any order.
+    requests.sort();
+    let of_chat = format!("GET /v1/usage?by=login&since=0&session={} HTTP/1.1", id(7));
+    assert_eq!(requests.remove(0), of_chat);
+    let since = |line: &str| -> i64 {
+        let line = line.strip_prefix("GET /v1/usage?by=login&since=").unwrap();
+        line.strip_suffix(" HTTP/1.1").unwrap().parse().unwrap()
+    };
+    let (week, today) = (since(&requests[0]), since(&requests[1]));
+    let now = chrono::Utc::now().timestamp_millis();
+    let day = 24 * 60 * 60 * 1_000;
+    assert!(
+        (now - 7 * day - 120_000..=now - 7 * day).contains(&week),
+        "{week}"
+    );
+    // A day is an hour longer when the clocks go back.
+    assert!(
+        (now - day - 60 * 60 * 1_000..=now).contains(&today),
+        "{today}"
+    );
+}
+
+#[tokio::test]
+async fn spend_says_that_the_daemon_is_too_old() {
+    let (client, server) = prepared_daemon(vec![("404 Not Found", String::new()); 2]).await;
+    let mut app = offline_app();
+    app.client = client;
+    app.dispatch(Action::Inspect(Topic::Spend));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    let too_old = "this daemon does not support /spend yet";
+    assert!(shown.contains(too_old), "{shown}");
+    server.abort();
+}
+
+/// `y` sends what the panel shows, with the owner's key, and shows the rules
+/// again. Any other time it does nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_rules_panel_trusts_the_project_it_shows() {
+    let skills = json!({"root": "/w", "count": 6, "sources": ["claude"]});
+    let answers = [
+        json!({"files": [], "untrusted_skills": skills}),
+        json!({"ok": true}),
+        json!({"files": []}),
+    ];
+    let answers = answers.map(|body| ("200 OK", body.to_string()));
+    let (mut client, server) = prepared_daemon(answers.to_vec()).await;
+    let key = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(key.path(), "test-operator-key").unwrap();
+    client.owner_key = key.path().to_owned();
+    let mut app = offline_app();
+    app.client = client;
+    app.workspace_root = "/w".into();
+
+    app.dispatch(Action::Inspect(Topic::Rules));
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(
+        shown.contains("Trust this project's 6 skills? y"),
+        "{shown}"
+    );
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(shown.contains("No instruction files"), "{shown}");
+    assert!(!shown.contains("Trust this"), "{shown}");
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    assert!(app.inspect.is_some());
+
+    let requests = server.await.unwrap();
+    let rules = "GET /v1/agent/rules?cwd=%2Fw&client_type=tui HTTP/1.1".to_string();
+    let trust = json!({"root": "/w", "sources": ["claude"]});
+    assert_eq!(
+        requests,
+        [
+            (rules.clone(), Value::Null),
+            ("POST /v1/agent/rules/trust HTTP/1.1".into(), trust),
+            (rules, Value::Null),
+        ]
+    );
 }

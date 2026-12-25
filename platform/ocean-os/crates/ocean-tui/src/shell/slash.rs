@@ -218,6 +218,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         desc: "what this session changed in its folder",
         group: "context",
     },
+    SlashCommand {
+        name: "/spend",
+        desc: "tokens and cost of this chat, today and seven days, and what is left",
+        group: "context",
+    },
     // ── intel ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/lsp",
@@ -231,7 +236,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/rules",
-        desc: "which instruction files are loaded, in order",
+        desc: "which instruction files are loaded; trust a project's skills",
         group: "intel",
     },
     // ── agent ──────────────────────────────────────────────────────────────

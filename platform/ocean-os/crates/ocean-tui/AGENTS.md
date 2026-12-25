@@ -130,6 +130,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   Verify with `cargo test --locked -p ocean-tui -- logout`.
 - Requests that need the owner's key go through `DaemonClient::owner`
   (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
+  Turns and `/compact` go through `post_for_person` there, which adds the key as
+  proof of a person where it can and works without one.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
@@ -379,13 +381,19 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and commands come from `ocean_core::extensions`; the web client shows the same.
   ↑ and ↓ select one, and Enter copies its command. The panel sends one GET and
   never a change. Tool servers are another thing and do not belong in it.
-- `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
+- `/context`, `/diff`, `/spend`, `/rules` and `/lsp` open one read-only panel
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
-  panel is dropped. A number that the provider did not count carries `~`. Long
+  panel is dropped. `/rules` is the one that can change something: `y` trusts the
+  project whose skills it counts, with the owner's key. A number that the provider
+  did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/spend` (`src/shell/inspect/spend.rs`) answers twice: the sums at once, and the
+  limits when the daemon has asked the programs that know them. "Today" begins at
+  midnight here, so this client says when. What is not known is shown as `no price`
+  or `unknown`, never as zero. Verify `cargo test --locked -p ocean-tui spend`.
 - `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
   and shows its text in the same panel. A command goes on when the panel is
   closed, and its last line is also a notice. Add a command there, not here.
@@ -809,7 +817,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
-  `editor` (which reveals files), or `open graph`. Startup never auto-resumes;
+  `editor` (which reveals files), or `open graph`. A letter or a paste closes it and
+  goes into the message box. Startup never auto-resumes;
   explicit `--session` remains direct opt-in. Resume is a nested picker
   (interactive sessions by default, `Ctrl+a` for every client, type-to-filter
   on title, cwd, and id prefix, global
