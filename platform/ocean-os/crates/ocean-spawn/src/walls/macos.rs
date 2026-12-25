@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ocean_core::private_files::{PRIVATE_ENDINGS, PRIVATE_NAMES, PUBLIC_ENV_FILES};
 
-use super::{Mode, Network, Places, Wall, DOORS_IN_TEMP};
+use super::{Access, Mode, Network, Places, Wall, DOORS_IN_TEMP};
 
 /// Longer than a busy computer needs to start a program.
 const TRIAL_LIMIT: Duration = Duration::from_secs(20);
@@ -162,9 +162,14 @@ impl Rules {
         );
 
         let everything = format!("{READ} {WRITE}");
-        self.forbid(&everything, &below(&places.private));
-        self.allow(&everything, &below(&places.exceptions));
-        self.allow(READ, &below(&places.logins));
+        for (place, access) in &places.private {
+            let place = below([place]);
+            match access {
+                Access::None => self.forbid(&everything, &place),
+                Access::Read => self.allow(READ, &place),
+                Access::Write => self.allow(&everything, &place),
+            }
+        }
 
         let git = &places.git;
         // Moving a folder away counts as removing it.

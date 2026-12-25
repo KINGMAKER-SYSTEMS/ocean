@@ -15,12 +15,15 @@
 //! builds a sandbox of its own. On Linux a program that a signal ended has an exit code
 //! above 128.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ocean_core::private_files::PRIVATE_FOLDERS;
 
 #[cfg(target_os = "linux")]
@@ -35,6 +38,7 @@ mod system;
 
 /// Folders under home where build tools keep what they download. A program outside the
 /// wall may run what is in them, so none is here that holds whole programs or settings.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CACHES: &[&str] = &[
     ".bun/install/cache",
     ".cache/go-build",
@@ -190,14 +194,22 @@ struct Places {
     temp: Vec<PathBuf>,
     /// With `temp`.
     writable: Vec<PathBuf>,
-    private: Vec<PathBuf>,
-    /// What of `writable` is in a private folder.
-    exceptions: Vec<PathBuf>,
-    logins: Vec<PathBuf>,
+    /// The private folders and what is open in them. One in another decides for what it
+    /// holds, and it comes later here.
+    private: BTreeMap<PathBuf, Access>,
     git: Git,
     /// The folders above what is fixed in `git`, as far as they are writable. Another
     /// one in the place of one of them would have another `.git`.
     held: Vec<PathBuf>,
+}
+
+/// What a program behind the wall can do with a place, whatever the folder around it says.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy)]
+enum Access {
+    None,
+    Read,
+    Write,
 }
 
 /// Git runs programs that its files name, for everybody who uses the repository later.
@@ -242,16 +254,18 @@ impl Places {
         writable.extend(project.into_iter().chain(repository));
 
         // Both the name and what a link there leads to.
-        let private = PRIVATE_FOLDERS.iter().map(|name| home.join(name));
-        let mut private: Vec<PathBuf> = private
-            .chain(wall.private.iter().cloned())
-            .flat_map(|folder| [real(&folder), folder])
-            .collect();
-        private.sort_unstable();
-        private.dedup();
-        let is_private = |place: &&PathBuf| private.iter().any(|folder| place.starts_with(folder));
-        let mut exceptions: Vec<PathBuf> = writable.iter().filter(is_private).cloned().collect();
-        exceptions.extend(wall.writable.iter().map(|place| real(place)));
+        let folders = PRIVATE_FOLDERS.iter().map(|name| home.join(name));
+        let folders = folders.chain(wall.private.iter().cloned());
+        let folders: Vec<PathBuf> = folders.flat_map(|it| [real(&it), it]).collect();
+        let is_private = |place: &&PathBuf| folders.iter().any(|folder| place.starts_with(folder));
+        let open = writable.iter().filter(is_private).cloned();
+        let open = open.chain(wall.writable.iter().map(|place| real(place)));
+        let logins = wall.logins.iter().map(|place| real(place));
+        // The last one counts for a place that is here twice.
+        let mut private = BTreeMap::new();
+        private.extend(folders.iter().map(|folder| (folder.clone(), Access::None)));
+        private.extend(logins.map(|place| (place, Access::Read)));
+        private.extend(open.map(|place| (place, Access::Write)));
 
         let is_writable = |place: &&Path| writable.iter().any(|folder| place.starts_with(folder));
         let above = git.fixed.iter().flat_map(|place| place.ancestors().skip(1));
@@ -265,8 +279,6 @@ impl Places {
             temp,
             writable,
             private,
-            exceptions,
-            logins: wall.logins.iter().map(|place| real(place)).collect(),
             git,
             held,
         }

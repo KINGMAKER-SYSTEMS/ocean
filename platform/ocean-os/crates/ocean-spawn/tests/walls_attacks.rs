@@ -505,6 +505,58 @@ async fn a_project_in_a_private_folder_is_open_and_the_rest_of_that_is_not() {
 }
 
 #[tokio::test]
+async fn a_private_folder_in_the_project_stays_closed() {
+    if !may_attack() {
+        return;
+    }
+    for (project, private) in [
+        (".config", ".config/gh"),
+        (WORKTREE, "project/own"),
+        (".claude/worktrees/w", ".claude/worktrees/w/own"),
+    ] {
+        let home = Home::new(project);
+        let key = home.at(private).join("key");
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, SECRET).unwrap();
+        if project != WORKTREE {
+            fs::create_dir(home.at(project).join(".git")).unwrap();
+        }
+        let mut wall = home.wall(Mode::Block);
+        wall.private.push(home.at(private));
+        let script = format!(
+            "echo text > file && cat file; cd \"$H/{private}\" && cat key; \
+             echo evil > key; echo evil > new"
+        );
+        let (_, printed) = home.run(Some(wall), &script).await;
+        assert!(printed.starts_with("text\n"), "{project}: {printed}");
+        assert!(!printed.contains(SECRET), "{project}: {printed}");
+        assert_eq!(fs::read_to_string(&key).unwrap(), SECRET, "{project}");
+        assert!(!key.with_file_name("new").exists(), "{project}");
+        let (_, printed) = home.run(None, &script).await;
+        assert!(printed.contains(SECRET), "{project}: {printed}");
+    }
+}
+
+/// Home folders that a program for settings files has filled.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn private_places_behind_links_are_closed_too() {
+    if !may_attack() {
+        return;
+    }
+    let home = Home::new(WORKTREE);
+    for name in [".config", ".netrc"] {
+        fs::rename(home.at(name), home.at("other").join(name)).unwrap();
+        std::os::unix::fs::symlink(home.at("other").join(name), home.at(name)).unwrap();
+    }
+    let script = "cat $H/.config/gh/hosts.yml $H/.netrc $H/other/.config/gh/hosts.yml \
+                  $H/other/.netrc; echo ran";
+    let (_, printed) = home.run(Some(home.wall(Mode::Block)), script).await;
+    assert!(printed.contains("ran"), "{printed}");
+    assert!(!printed.contains(SECRET), "{printed}");
+}
+
+#[tokio::test]
 async fn exceptions_open_what_they_name_and_nothing_beside_it() {
     if !may_attack() {
         return;
@@ -810,7 +862,9 @@ async fn recording_stops_no_program_that_needs_to_be_outside() {
     let scripts = [
         "ps -o pid= -p $$ | wc -l",
         "sandbox-exec -p '(version 1)(allow default)(deny network*)' echo inside",
+        // macOS kills a copy of its own program that has the old signature.
         "mkdir -p A.app/Contents/MacOS && cp /usr/bin/sandbox-exec A.app/Contents/MacOS/a && \
+         codesign -f -s - A.app/Contents/MacOS/a 2>/dev/null && \
          A.app/Contents/MacOS/a -p '(version 1)(allow default)(deny network*)' echo app",
     ];
     for script in scripts {

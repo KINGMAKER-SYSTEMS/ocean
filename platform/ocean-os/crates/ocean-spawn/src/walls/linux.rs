@@ -1,14 +1,15 @@
 //! The wall as arguments for `bwrap`. It gives the program a view of the disk in which
 //! only some folders can be written and the private ones are empty, and processes of its
 //! own, or it could reach the whole disk through those of others. A later mount lies on
-//! top of an earlier one.
+//! top of an earlier one, so a folder is mounted before what is in it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use ocean_core::private_files::PRIVATE_NAMES;
 
-use super::{Mode, Network, Places, Wall, DOORS_IN_TEMP, NO_SANDBOX};
+use super::{real, Access, Mode, Network, Places, Wall, DOORS_IN_TEMP, NO_SANDBOX};
 
 /// Where every distribution has it. Looking for it could find one that a program
 /// behind an earlier wall has put there.
@@ -44,70 +45,114 @@ pub(super) fn sandbox(wall: &Wall) -> Vec<OsString> {
     if cannot || wall.mode == Mode::Record {
         return vec![NO_SANDBOX.into()];
     }
-    let places = Places::of(wall);
-    let mut view = View(vec![BWRAP.into()]);
-    view.arguments(["--unshare-pid", "--ro-bind", "/", "/"]);
-    view.arguments(["--dev", "/dev", "--proc", "/proc"]);
+    let mut arguments: Vec<OsString> = vec![BWRAP.into()];
+    arguments.extend(["--unshare-pid", "--ro-bind", "/", "/"].map(Into::into));
+    arguments.extend(["--dev", "/dev", "--proc", "/proc"].map(Into::into));
     if wall.network == Network::None {
-        view.arguments(["--unshare-net"]);
+        arguments.push("--unshare-net".into());
     }
-    let mut hidden = vec![PathBuf::from("/run")];
-    hidden.extend(places.private.iter().cloned());
-    hidden.extend(CONTAINERS.iter().map(|name| places.home.join(name)));
-    hidden.retain(|folder| folder.is_dir() && !folder.is_symlink());
-    for folder in &hidden {
-        view.mount("--tmpfs", folder);
+    let view = view(&Places::of(wall));
+    for (place, shown) in &view {
+        let (how, from) = match shown {
+            Shown::Nothing | Shown::Fresh => ("--tmpfs", None),
+            Shown::EmptyFile => ("--ro-bind", Some(Path::new("/dev/null"))),
+            Shown::Same(how) => (*how, Some(place.as_path())),
+        };
+        arguments.push(how.into());
+        arguments.extend(from.map(Into::into));
+        arguments.push(place.into());
     }
-    for folder in RUN {
-        view.same("--ro-bind-try", Path::new(folder));
+    // Only now, because the mounts above need folders in there.
+    for (place, _) in view.iter().filter(|(_, shown)| **shown == Shown::Nothing) {
+        arguments.extend(["--remount-ro".into(), place.into()]);
     }
-    let names = PRIVATE_NAMES.iter().map(|name| places.home.join(name));
-    for file in names.filter(|file| file.is_file()) {
-        view.nothing_at(&file);
+    arguments.push("--".into());
+    arguments
+}
+
+/// What a program behind the wall finds in a place.
+#[derive(PartialEq, Eq)]
+enum Shown {
+    /// An empty folder.
+    Nothing,
+    /// An empty folder that it can fill.
+    Fresh,
+    EmptyFile,
+    /// What the disk has there, mounted like this. One that ends in `-try` may be gone.
+    Same(&'static str),
+}
+
+const WRITE: Shown = Shown::Same("--bind-try");
+const READ: Shown = Shown::Same("--ro-bind-try");
+
+/// Every place that is not as the read-only disk has it, all without links. A folder
+/// comes before what is in it, or its mount would cover those. Of two for the same place
+/// the later one here counts.
+fn view(places: &Places) -> BTreeMap<PathBuf, Shown> {
+    let mut view = BTreeMap::from([(PathBuf::from("/run"), Shown::Nothing)]);
+    view.extend(RUN.iter().map(|folder| (folder.into(), READ)));
+    let mut hide = |folder: &Path| {
+        // Behind a link is a folder that is here under its own name.
+        if folder.is_dir() && real(folder) == folder {
+            view.insert(folder.to_owned(), Shown::Nothing);
+        }
+    };
+    for name in CONTAINERS {
+        hide(&real(&places.home.join(name)));
     }
-    for place in places.writable.iter().chain(&places.exceptions) {
-        view.same("--bind-try", place);
-    }
-    for place in &places.logins {
-        view.same("--ro-bind-try", place);
+    for place in places.private.keys() {
+        hide(place);
     }
     // One that comes later is not closed, and neither is one that a program outside
     // makes while this one runs.
     for door in places.temp.iter().flat_map(|temp| doors(temp)) {
-        match door.is_dir() {
-            true => view.mount("--tmpfs", &door),
-            false => view.nothing_at(&door),
-        }
+        let shown = if door.is_dir() {
+            Shown::Fresh
+        } else {
+            Shown::EmptyFile
+        };
+        view.insert(door, shown);
     }
+    let is_open = |file: &PathBuf| places.writable.iter().any(|open| file.starts_with(open));
+    let names = PRIVATE_NAMES.iter();
+    let names = names.map(|name| real(&places.home.join(name)));
+    let names = names.filter(|file| file.is_file() && !is_open(file));
+    view.extend(names.map(|file| (file, Shown::EmptyFile)));
+
+    view.extend(places.writable.iter().map(|place| (place.clone(), WRITE)));
+    for (place, access) in &places.private {
+        match access {
+            Access::None => continue,
+            Access::Read => view.insert(place.clone(), READ),
+            Access::Write => view.insert(place.clone(), WRITE),
+        };
+    }
+
     // What something is mounted on cannot be moved or replaced.
-    for place in &places.held {
-        view.same("--bind", place);
+    let same = |how| move |place: &PathBuf| (place.clone(), Shown::Same(how));
+    let git = &places.git;
+    let (folders, files): (Vec<_>, Vec<_>) = git.fixed.iter().partition(|place| place.is_dir());
+    view.extend(places.held.iter().chain(folders).map(same("--bind")));
+    view.extend(files.into_iter().map(same("--ro-bind")));
+    for place in git.closed.iter().chain(&git.closed_in_state) {
+        make(place);
+        view.insert(place.clone(), READ);
     }
-    for place in &places.git.fixed {
-        view.same(
-            if place.is_dir() {
-                "--bind"
-            } else {
-                "--ro-bind"
-            },
-            place,
-        );
+    view.extend(git.state.iter().map(same("--bind")));
+    view
+}
+
+/// Only a place of Git's that is there can be closed, so an empty one is made first,
+/// which means the same to Git.
+fn make(place: &Path) {
+    if place.exists() {
+        return;
     }
-    for place in &places.git.closed {
-        view.close(place);
-    }
-    if let Some(state) = &places.git.state {
-        view.same("--bind", state);
-    }
-    for place in &places.git.closed_in_state {
-        view.close(place);
-    }
-    // Only now, because the mounts above need folders in there.
-    for folder in &hidden {
-        view.mount("--remount-ro", folder);
-    }
-    view.arguments(["--"]);
-    view.0
+    // If this fails, a program behind the wall cannot make it either.
+    let _ = match place.file_name() == Some("config.worktree".as_ref()) {
+        true => std::fs::File::create_new(place).map(drop),
+        false => std::fs::create_dir(place),
+    };
 }
 
 fn doors(temp: &Path) -> Vec<PathBuf> {
@@ -118,42 +163,4 @@ fn doors(temp: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| !path.is_symlink())
         .collect()
-}
-
-/// The arguments so far.
-struct View(Vec<OsString>);
-
-impl View {
-    fn arguments<const N: usize>(&mut self, arguments: [&str; N]) {
-        self.0.extend(arguments.map(Into::into));
-    }
-
-    fn mount(&mut self, how: &str, place: &Path) {
-        self.0.extend([how.into(), place.into()]);
-    }
-
-    /// Show what the disk has at `place`, or go on without it for one that ends in
-    /// `-try`.
-    fn same(&mut self, how: &str, place: &Path) {
-        self.0.extend([how.into(), place.into(), place.into()]);
-    }
-
-    /// Show a place of Git's that cannot be written. Only one that is there can be
-    /// closed, so an empty one is made first, which means the same to Git.
-    fn close(&mut self, place: &Path) {
-        if !place.exists() {
-            let is_file = place.file_name() == Some("config.worktree".as_ref());
-            // If this fails, a program behind the wall cannot make it either.
-            let _ = match is_file {
-                true => std::fs::File::create_new(place).map(drop),
-                false => std::fs::create_dir(place),
-            };
-        }
-        self.same("--ro-bind-try", place);
-    }
-
-    fn nothing_at(&mut self, file: &Path) {
-        self.0
-            .extend(["--ro-bind".into(), "/dev/null".into(), file.into()]);
-    }
 }
