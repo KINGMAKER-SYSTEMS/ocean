@@ -512,8 +512,9 @@ transcripts by session id.
   before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
   can be on a disk that does not answer. So only `GitProjects::read` looks at one, on a
   thread of its own: what says nothing for 3 seconds is left out until it answers, and
-  one that has never answered beside one that hangs is not asked. It still blocks for that
-  long, so call it off the async threads, and never at the start of the daemon. A
+  those that wait behind it get more threads, so a dead disk takes nothing away from the
+  others. It still blocks for that long, so call it off the async threads, and never at
+  the start of the daemon. What was not heard of is not gone. A
   `ProjectIndex` is made for the folders that somebody asks about and does not look again.
   `delete_project` lets the chats of the folder keep all notes that they could use, when
   another project is registered for the same folder. Extension scope and the folder of a voice
