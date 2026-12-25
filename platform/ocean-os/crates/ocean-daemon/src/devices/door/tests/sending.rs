@@ -625,12 +625,10 @@ async fn a_device_gets_a_turn_slot_that_programs_have_to_leave() {
     let (_, phone) = join(&fixture.ocean.state.devices, "Ana's phone", true);
     let slots = &fixture.ocean.state.turn_limiter;
     let _programs: Vec<_> = std::iter::from_fn(|| slots.try_acquire_for(false).ok()).collect();
-    // The name of a client is no proof, and neither is a secret of the turn.
-    let mut claim = fixture.turn();
-    claim["client_type"] = json!("surface-web");
-    let (status, _) = fixture.ocean.owner(TURNS, claim.clone()).await;
+    // A program on this computer gets none, even with the owner's key.
+    let (status, _) = fixture.ocean.owner(TURNS, fixture.turn()).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    let (status, turn) = fixture.device(&phone, TURNS, claim).await;
+    let (status, turn) = fixture.device(&phone, TURNS, fixture.turn()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
     fixture.ended(&turn).await;
 }

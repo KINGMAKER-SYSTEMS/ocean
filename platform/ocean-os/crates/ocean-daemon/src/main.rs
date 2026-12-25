@@ -20819,15 +20819,8 @@ esac
         let state = capped_turn_state(cap);
 
         // Simulate `cap` turns already in flight by holding their permits.
-        let held: Vec<_> = (0..cap)
-            .map(|_| {
-                state
-                    .turn_limiter
-                    .clone()
-                    .try_acquire_owned()
-                    .expect("permit available up to the cap")
-            })
-            .collect();
+        let limiter = state.turn_limiter.clone();
+        let held = limiter.acquire_many_owned(cap as u32).await.unwrap();
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
         // The next intake must be rejected immediately with 429 + ok:false.
