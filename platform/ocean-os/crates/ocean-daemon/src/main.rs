@@ -274,6 +274,8 @@ mod voice_stt_fallback_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/tts_chain.rs"]
 mod voice_tts_chain_tests;
+/// Turns that Ocean starts in a chat when something that it waited for has ended.
+mod wakes;
 /// Ends a supervised daemon that hangs, so that its supervisor starts a new one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod watchdog;
@@ -7510,6 +7512,7 @@ pub(crate) async fn agent_turn_admission(
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
     let ocean_starts_it = held_lease.is_some();
+    let is_wake = wakes::is_wake(ocean_starts_it, client_type.as_deref());
     let agent = named_agent(agent);
     let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
         Ok(resolved) => resolved,
@@ -7654,7 +7657,10 @@ pub(crate) async fn agent_turn_admission(
     });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
     let continues = ocean_starts_it && !message.as_ref().is_some_and(MessageClaim::is_queued);
-    let turn_origin = continues.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
+    let turn_origin = match is_wake {
+        true => Some(ocean_core::TURN_ORIGIN_WAKE.to_string()),
+        false => continues.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string()),
+    };
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
         images,
@@ -7866,6 +7872,9 @@ pub(crate) async fn agent_turn_admission(
             model: Some(model_resolution.announced_model.clone()),
         },
     );
+    if is_wake {
+        wakes::announce(&state, session_id, turn_id, &prompt).await;
+    }
 
     // Wire up the runtime → bus streaming bridge. Every TextDelta /
     // ThinkingDelta / ToolExecution* event the agent emits gets forwarded
@@ -8380,12 +8389,11 @@ pub(crate) async fn agent_turn_admission(
         .as_ref()
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
     // A named agent has only the tools that it lists, and `jobs` is one of them.
-    let lists_jobs = |tools: &Vec<String>| tools.iter().any(|tool| tool == "jobs");
     let with_jobs = client.person
         && [&agent_tool_allowlist, &saved_tools]
             .into_iter()
             .flatten()
-            .all(lists_jobs);
+            .all(|tools| jobs::lists_jobs(tools));
     let control = match (agent_tool_allowlist, saved_tools) {
         // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
         (Some(tools), _) if tools.is_empty() => control.without_tools(),
@@ -8485,6 +8493,8 @@ pub(crate) async fn agent_turn_admission(
         let durable = turn_guard.durable.as_mut().unwrap();
         durable.finish(&session_lease, &res);
         let settled_message = durable.finish_message(&res).await;
+        let session = session_lease.session_id();
+        wakes::ended(&bg_state, session, request_id, is_wake, &res).await;
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and
         // post-processing so the gauge reflects only executing turns, then fold
@@ -12185,6 +12195,7 @@ mod tests {
                 started_at: Some(Utc::now()),
                 updated_at: Some(Utc::now()),
                 finished_at: None,
+                wake: false,
             },
             cancel: CancellationToken::new(),
             handle: None,
@@ -12229,6 +12240,7 @@ mod tests {
                 started_at: Some(finished_at),
                 updated_at: Some(finished_at),
                 finished_at: Some(finished_at),
+                wake: false,
             },
             cancel: CancellationToken::new(),
             handle: None,
@@ -16182,6 +16194,7 @@ mod tests {
             started_at: Some(Utc::now()),
             updated_at: Some(Utc::now()),
             finished_at: None,
+            wake: false,
         }
     }
 

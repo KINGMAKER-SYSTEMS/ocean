@@ -179,6 +179,10 @@ fn FloatTurn(idx: usize, turns: RwSignal<Vec<Turn>>) -> impl IntoView {
     view! {
         {move || match role() {
             Some(Role::User) => view! { <FloatUser idx=idx turns=turns /> }.into_any(),
+            Some(Role::Ocean) => {
+                let why = turns.with(|t| t.get(idx).map(Turn::text)).unwrap_or_default();
+                view! { <p class="turn--ocean">"Ocean goes on: " {why}</p> }.into_any()
+            }
             Some(Role::Assistant) => view! { <FloatAssistant idx=idx turns=turns /> }.into_any(),
             None => ().into_any(),
         }}
@@ -187,7 +191,7 @@ fn FloatTurn(idx: usize, turns: RwSignal<Vec<Turn>>) -> impl IntoView {
 
 #[component]
 fn FloatUser(idx: usize, turns: RwSignal<Vec<Turn>>) -> impl IntoView {
-    let text = move || turn_text(&turns.with(|t| t.get(idx).cloned()));
+    let text = move || turns.with(|t| t.get(idx).map(Turn::text).unwrap_or_default());
     view! {
         <div class="ocean-float__msg ocean-float__msg--user">
             <div class="ocean-float__bubble">
@@ -272,21 +276,6 @@ fn FloatAssistant(idx: usize, turns: RwSignal<Vec<Turn>>) -> impl IntoView {
             />
         </div>
     }
-}
-
-fn turn_text(turn: &Option<Turn>) -> String {
-    turn.as_ref()
-        .map(|t| {
-            t.blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Text(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
 }
 
 /// Recession into the invisible corridor vanishing point (top fade only).

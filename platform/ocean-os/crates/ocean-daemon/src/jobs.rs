@@ -9,7 +9,8 @@
 //!   session file has that result.
 //! - A command that goes on gets a second row, in `session_messages`. Its result is
 //!   `owed` there until the session file has the note that holds it. A turn takes
-//!   such notes when it starts and between two rounds. Nothing wakes an idle chat.
+//!   such notes when it starts and between two rounds. An idle chat is woken for them
+//!   (`wakes.rs`).
 //! - One thread per job waits for the end of its runner, also when an earlier daemon
 //!   started that. A runner that is gone without a word is `lost`.
 //! - What a connected device has in the background ends when the device is removed.
@@ -116,8 +117,9 @@ impl Place {
 
 pub(crate) struct Jobs {
     store: Arc<Mutex<SessionMessageStore>>,
-    /// Wakes those who wait for a message to end.
+    /// Wakes those who wait for a message to end, and the dispatcher.
     changed: Arc<Notify>,
+    news: Arc<Notify>,
     place: Option<Place>,
     /// The jobs whose end nobody has seen to yet.
     running: Mutex<HashMap<RequestId, Arc<Running>>>,
@@ -149,13 +151,14 @@ enum Whose {
 impl Jobs {
     pub(crate) fn new(
         store: Arc<Mutex<SessionMessageStore>>,
-        changed: Arc<Notify>,
+        [changed, news]: [Arc<Notify>; 2],
         place: Option<Place>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
             changed,
+            news,
             place,
             running: Mutex::default(),
             shutdown,
@@ -183,7 +186,11 @@ impl Jobs {
             message,
             device,
             inbox,
-            told: Arc::default(),
+            told: Arc::new(Mutex::new(Told {
+                // An earlier turn can have ended without an answer.
+                unanswered: true,
+                ..Told::default()
+            })),
         }))
     }
 
@@ -337,7 +344,8 @@ impl Jobs {
         let mut delay = FIRST_RETRY;
         loop {
             // Everybody else needs the store while this one waits.
-            let saved = lock(&self.store).finish_job(job.id, &end);
+            let now = Utc::now().timestamp_millis();
+            let saved = lock(&self.store).finish_job(job.id, &end, now);
             let Err(error) = saved else { break };
             tracing::warn!(job = job.number, %error, "could not save the end of a job; retrying");
             thread::sleep(delay);
@@ -346,6 +354,7 @@ impl Jobs {
         lock(&self.running).remove(&job.id);
         running.ended.cancel();
         self.changed.notify_waiters();
+        self.news.notify_one();
     }
 
     /// Forget a job that nobody waits for.
@@ -643,6 +652,8 @@ struct Told {
     returned: Vec<Arc<Running>>,
     /// Commands whose calls returned and said that they go on.
     gone_on: Vec<Arc<Running>>,
+    /// Whether the session file may have results that no model has read.
+    unanswered: bool,
     /// Calls of the tool `jobs` that returned the result of a job.
     stopped: Vec<(String, RequestId)>,
     notes: Vec<Note>,
@@ -813,8 +824,11 @@ impl JobHost for TurnJobs {
 
     async fn saved(&self, rows: &[Message]) {
         let (mut returned, mut results, mut known) = (Vec::new(), Vec::new(), Vec::new());
-        {
+        // An answer comes before whatever else is saved with it, and does not know it.
+        let has_answer = rows.iter().any(|row| matches!(row, Message::Assistant(_)));
+        let answered = {
             let mut told = lock(&self.told);
+            let answered = has_answer && mem::take(&mut told.unanswered);
             for row in rows {
                 if let Message::ToolResult(result) = row {
                     let its = |running: &mut Arc<Running>| running.job.call == result.tool_call_id;
@@ -829,17 +843,27 @@ impl JobHost for TurnJobs {
                     }
                 }
             }
-        }
-        if returned.is_empty() && results.is_empty() && known.is_empty() {
+            told.unanswered |= !results.is_empty();
+            answered
+        };
+        if !answered && returned.is_empty() && results.is_empty() && known.is_empty() {
             return;
         }
-        let jobs = Arc::clone(&self.jobs);
+        let (jobs, session, turn) = (Arc::clone(&self.jobs), self.session, self.turn);
         let saved = spawn_blocking(move || {
             returned.iter().for_each(|running| jobs.discard(running));
-            let told = lock(&jobs.store).told_about_jobs(&results, &known);
+            let now = Utc::now().timestamp_millis();
+            let store = lock(&jobs.store);
+            let read = match answered {
+                true => store.answered(session, turn),
+                false => Ok(()),
+            };
+            let told = read.and(store.told_about_jobs(turn, &results, &known, now));
             if let Err(error) = told {
                 tracing::warn!(%error, "a chat may be told about its jobs twice");
             }
+            // One of those that ran may have ended meanwhile.
+            jobs.news.notify_one();
         });
         let _ = saved.await;
     }
@@ -852,7 +876,13 @@ fn user_text(row: &Message) -> Option<&str> {
     }
 }
 
-fn result_text(result: &str) -> String {
+/// Whether an agent with these tools has jobs, and hears of them.
+pub(crate) fn lists_jobs(tools: &[String]) -> bool {
+    tools.iter().any(|tool| tool == "jobs")
+}
+
+/// What the saved result of a job says.
+pub(crate) fn result_text(result: &str) -> String {
     let result: Value = serde_json::from_str(result).unwrap_or_default();
     result["text"].as_str().unwrap_or_default().to_owned()
 }

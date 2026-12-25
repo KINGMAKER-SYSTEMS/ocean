@@ -165,14 +165,15 @@ runtime-to-daemon MPSC remains a separate live-queue design concern tracked in
 A turn's `client_type` names the program that sent it. What a name means is one
 row in `ocean_core::clients`: its flag, whether a person types there, where its
 chats stand in a list, its harness profile, whether anybody can answer a
-question, and what the agent is told about it. Titles, chat lists, tools and the
-prompt all read that row. A name is only what the sender calls itself, so no
-permission depends on it.
+question, whether Ocean may go on with its chats by itself, and what the agent is
+told about it. Titles, chat lists, tools and the prompt all read that row. A name is
+only what the sender calls itself, so no permission depends on it.
 
 A chat keeps the name of the client it belongs to. Only a client that a person
-types in takes over a person's chat. A wake (`agentsworld-wake`, and
-`ocean-daemon-restart` for a turn the daemon carries on after a restart) runs as
-the chat it arrives in: name, client text and tools stay, and so does the cached
+types in takes over a person's chat. A wake (`agentsworld-wake`,
+`ocean-daemon-restart` for a turn the daemon carries on after a restart, and
+`ocean-wake` for one it starts because a [job of the chat has
+ended](SESSION_MESSAGES.md#wakes)) runs as the chat it arrives in: name, client text and tools stay, and so does the cached
 start of the prompt. Structural edits are the exception: a Surface chat has them
 only in turns the person sent, because each needs that person's preview and click.
 `GET /health` reports the level of names a daemon knows as `clients`.

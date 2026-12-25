@@ -27,12 +27,20 @@ struct Model {
     calls: usize,
     /// The messages of the latest request.
     asked: Vec<Value>,
+    /// Whether it never answers when Ocean wakes the chat.
+    ignores_wakes: bool,
 }
 
 type SharedModel = Arc<Mutex<Model>>;
 
 async fn answer(State(model): State<SharedModel>, Json(request): Json<Value>) -> impl IntoResponse {
-    let mut model = model.lock().unwrap();
+    let Some(body) = reply(&mut model.lock().unwrap(), &request) else {
+        return std::future::pending().await;
+    };
+    ([(CONTENT_TYPE, "text/event-stream")], body)
+}
+
+fn reply(model: &mut Model, request: &Value) -> Option<String> {
     let messages = request["messages"].as_array().unwrap().clone();
     // Ocean asks for a title too, without tools.
     let is_turn = request["tools"].is_array();
@@ -41,6 +49,9 @@ async fn answer(State(model): State<SharedModel>, Json(request): Json<Value>) ->
         model.asked = messages;
     }
     let text = last["content"].to_string();
+    if is_turn && model.ignores_wakes && text.contains(ocean_core::wake::MARKER) {
+        return None;
+    }
     let commands = text.split_once("RUN").map(|(_, commands)| commands);
     // The prompt that goes on with a turn after a restart quotes the first one.
     let quotes = text.contains(ocean_core::CONTINUATION_MARKER);
@@ -64,11 +75,8 @@ async fn answer(State(model): State<SharedModel>, Json(request): Json<Value>) ->
         }
         _ => json!({"delta": {"content": "done"}, "finish_reason": "stop"}),
     };
-    let body = format!(
-        "data: {}\n\ndata: [DONE]\n\n",
-        json!({ "choices": [choice] })
-    );
-    ([(CONTENT_TYPE, "text/event-stream")], body)
+    let body = json!({ "choices": [choice] });
+    Some(format!("data: {body}\n\ndata: [DONE]\n\n"))
 }
 
 struct Fixture {
@@ -135,6 +143,16 @@ impl Fixture {
     /// Everything that the model was sent last.
     fn asked(&self) -> String {
         Value::from(self.model.lock().unwrap().asked.clone()).to_string()
+    }
+
+    /// Wait until the chat has gone on by itself and the model knows these words.
+    async fn hears(&self, daemon: &Daemon, chat: &str, words: &[String]) -> String {
+        wait_for("a wake", async || {
+            let asked = self.asked();
+            let is_over = status(daemon, chat).await == "completed";
+            (is_over && words.iter().all(|words| asked.contains(words))).then_some(asked)
+        })
+        .await
     }
 
     async fn line(&self, file: &str) -> String {
@@ -226,19 +244,16 @@ async fn fifty_results_survive_a_kill_and_each_comes_once() {
     drop(daemon);
 
     let daemon = fixture.daemon().await;
-    wait_for("the end of all jobs", async || {
-        (jobs_in(&daemon, &chat, "ended").await == 50).then_some(())
-    })
-    .await;
-    start_turn(&daemon, &fixture.root, Some(&chat), json!([])).await;
-    wait_until_completed(&daemon, &chat).await;
+    let printed: Vec<_> = (0..50)
+        .map(|number| format!("{}-printed", 1000 + number))
+        .collect();
     let once = |asked: String| {
-        for number in 0..50 {
-            let printed = format!("{}-printed", 1000 + number);
-            assert_eq!(asked.matches(&printed).count(), 1, "{printed}: {asked}");
+        for printed in &printed {
+            assert_eq!(asked.matches(printed).count(), 1, "{printed}: {asked}");
         }
     };
-    once(fixture.asked());
+    once(fixture.hears(&daemon, &chat, &printed).await);
+    assert_eq!(jobs_in(&daemon, &chat, "ended").await, 50);
 
     // Neither another turn nor another daemon tells them again.
     drop(daemon);
@@ -277,13 +292,8 @@ async fn a_command_that_a_restart_cuts_off_goes_on_and_its_turn_knows() {
         assert!(asked.contains("do not start them again"), "{asked}");
         assert!(asked.contains("- job 1: `echo $$ > pid;"), "{asked}");
         std::fs::write(fixture.root.join("go"), "").unwrap();
-        wait_for("the end of the job", async || {
-            (jobs_in(&daemon, &chat, "ended").await == 1).then_some(())
-        })
-        .await;
-        start_turn(&daemon, &fixture.root, Some(&chat), json!([])).await;
-        wait_until_completed(&daemon, &chat).await;
-        let asked = fixture.asked();
+        let printed = ["42-printed".to_owned()];
+        let asked = fixture.hears(&daemon, &chat, &printed).await;
         assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
         assert_eq!(asked.matches("do not start them again").count(), 1);
     }
@@ -333,6 +343,35 @@ async fn a_message_is_read_while_a_command_runs_and_stop_comes_in_two_steps() {
     .await;
 }
 
+/// A chat that waits for a command goes on by itself when that has ended, also when
+/// Ocean is killed before the command ends and once more while the chat is woken.
+#[tokio::test]
+async fn a_chat_goes_on_by_itself_whenever_the_daemon_is_killed() {
+    let fixture = Fixture::new().await;
+    let daemon = fixture.daemon().await;
+    let command = "until [ -e go ]; do sleep 0.1; done; echo $((40 + 2))-printed";
+    let commands = json!([{"command": command, "background": true}]);
+    let (chat, _) = start_turn(&daemon, &fixture.root, None, commands).await;
+    wait_until_completed(&daemon, &chat).await;
+    drop(daemon);
+    std::fs::write(fixture.root.join("go"), "").unwrap();
+    fixture.model.lock().unwrap().ignores_wakes = true;
+    let daemon = fixture.daemon().await;
+    wait_for("the first wake", async || {
+        fixture.asked().contains("42-printed").then_some(())
+    })
+    .await;
+    assert_eq!(status(&daemon, &chat).await, "running");
+    drop(daemon);
+
+    fixture.model.lock().unwrap().ignores_wakes = false;
+    let daemon = fixture.daemon().await;
+    let again = ["check what is already done".to_owned()];
+    let asked = fixture.hears(&daemon, &chat, &again).await;
+    assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
+    assert!(!asked.contains(ocean_core::CONTINUATION_MARKER), "{asked}");
+}
+
 /// Its own commands end with their calls, but it goes on with the chat.
 #[tokio::test]
 async fn a_client_without_jobs_hears_of_those_of_its_chat() {
@@ -342,11 +381,6 @@ async fn a_client_without_jobs_hears_of_those_of_its_chat() {
     let commands = json!([{"command": command, "background": true}]);
     let (chat, _) = start_turn(&daemon, &fixture.root, None, commands).await;
     wait_until_completed(&daemon, &chat).await;
-    std::fs::write(fixture.root.join("go"), "").unwrap();
-    wait_for("the end of the job", async || {
-        (jobs_in(&daemon, &chat, "ended").await == 1).then_some(())
-    })
-    .await;
     let turn = json!({
         "prompt": "is it done?",
         "cwd": fixture.root,
@@ -355,7 +389,9 @@ async fn a_client_without_jobs_hears_of_those_of_its_chat() {
     });
     send(&daemon, "/v1/agent/turns", turn).await;
     wait_until_completed(&daemon, &chat).await;
-    let asked = fixture.asked();
+    std::fs::write(fixture.root.join("go"), "").unwrap();
+    let printed = ["42-printed".to_owned()];
+    let asked = fixture.hears(&daemon, &chat, &printed).await;
     assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
 }
 

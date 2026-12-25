@@ -7,10 +7,10 @@ A session or a program gives work to a session, waits for it, reads how it ended
 and stops it through one saved message. The daemon keeps every message in one
 table, `session_messages`, and delivers it. So far this works for programs and for
 the web app: a turn that is sent with a `message_id` is such a message. A command
-that goes on in the background of a chat is one too, and its result reaches that
-chat once. Ocean can also queue work for a session, and stop a message with
-everything beneath it. Sessions cannot send each other messages yet, so nothing uses
-the queue so far.
+that goes on in the background of a chat is one too. Its result reaches that chat
+once, and Ocean [wakes](#wakes) the chat for it. Ocean can also queue work for a
+session, and stop a message with everything beneath it. Sessions cannot send each
+other messages yet, so nothing uses the queue so far.
 
 ## The decision
 
@@ -43,6 +43,8 @@ gate of either.
 - **Task**: a message that gets exactly one result.
 - **Job**: a shell command that goes on after its tool call. Its message has no turn.
   See [Jobs](#jobs).
+- **Wake**: a turn that Ocean starts in an idle chat, because a result has come that the
+  chat waited for. Nobody wrote its message. See [Wakes](#wakes).
 - **Helper** (`planned`): a session that works on another session's task.
 - **Question** (`planned`): a message from a helper to whoever gave it the task.
 - **Note** (`planned`): a message that expects nothing back. The receiver reads it
@@ -51,8 +53,8 @@ gate of either.
   result has not reached it, or its question has no answer.
 
 Nobody waits by asking again and again. A program waits with one request that
-Ocean holds until something changes (`built`). A session waits by ending its
-turn, and Ocean starts a new one when there is news (`planned`).
+Ocean holds until something changes. A session waits by ending its turn, and Ocean
+starts a new one when there is news: for jobs `built`, for helpers `planned`.
 
 ## The record
 
@@ -83,10 +85,10 @@ whoever was told that a turn started finds its message again after a power cut.
 | `depth` | How many messages are above it | `built` |
 | `deadline_ms` | When it has to be finished | `built` |
 | `not_before_ms` | When it may start. Until then it keeps its place, and what was queued later for its session waits behind it. Nothing sets it yet | `built` |
-| `reply` | Whether its result has reached the sending session: `owed`, then `seen`. So far only a job sets it | `built` |
-| `reply_turn` | The turn that carries the result there | `planned` |
-| `reply_tries` | How often Ocean has tried | `planned` |
-| `reply_after_ms` | When Ocean tries again | `planned` |
+| `reply` | Whether its result has reached the sending session: `owed`, then `seen` once a model has answered in a turn that has it. So far only a job sets it | `built` |
+| `reply_turn` | The turn whose session file has the result. A result with one is not told again | `built` |
+| `reply_tries` | How often Ocean has woken the session for it | `built` |
+| `reply_after_ms` | When Ocean wakes the session for it. Without one, the result waits for the session's next turn | `built` |
 
 ## States
 
@@ -101,6 +103,8 @@ whoever was told that a turn started finds its message again after a power cut.
 | `interrupted` | A restart cut it off, and Ocean does not run it again | `built` |
 
 The last four are final, and the first of them that a message gets stays.
+
+A second table, `stopped_chats`, has the time when somebody last stopped a session.
 
 ## Calls for programs
 
@@ -147,13 +151,14 @@ room.
 | An accepted message is saved. Its row is written before the sender gets an answer, and without a row there is no turn | `built` |
 | The same request with the same id gets the first answer and starts nothing. Another request with that id is refused. This holds for as long as Ocean keeps the message | `built` |
 | A refused turn leaves no message, so its id can be used again | `built` |
+| The result of a job is owed until a model has answered in a turn that has it. Until then Ocean wakes the chat for it, a limited number of times, and after that it waits for the next turn | `built` |
 | A task gets one result. It is saved while the turn still holds the session | `built` |
 | A restart resumes a task at most once, with the settings of its request, and only when its sender asked for that or a person wrote it | `built` |
 | Only a saved request to cancel counts as somebody's wish | `built` |
 | The messages queued for a session start one after the other, oldest first, also after a restart | `built` |
 | A message that ends cancelled, interrupted or out of time takes everything beneath it along. That is saved at once for all of them. A job goes on when its message is only interrupted, or when only its turn was stopped | `built` |
 | The result of a job is saved until the session file of its chat has it. After a crash it can come twice, under the same id | `built` |
-| The result of a task reaches the sending session at least once, or is marked `undelivered`. After a crash it can come twice, under the same id | `planned` |
+| The same for the result of a task and the session that sent it. After a crash it can come twice, under the same id | `planned` |
 
 Ocean does not promise that something outside it happens only once. A resumed
 turn could repeat a push, so it is told to check first what is already done.
@@ -161,12 +166,12 @@ turn could repeat a push, so it is told to check first what is already done.
 ## Delivery
 
 One task in the daemon, the dispatcher, acts on the rows. It sleeps until a message
-is queued, is stopped or ends, a deadline or a start is due, a session or a turn
-slot that a message waits for is free, or the daemon starts. Then it
+is queued, is stopped or ends, a deadline, a start or a wake is due, a session or a
+turn slot that one of them waits for is free, or the daemon starts. Then it
 
 1. ends messages that are past their deadline (`built`);
 2. wakes each idle session that is owed results, with all of them in one turn
-   (`planned`);
+   (`built` for jobs);
 3. starts the oldest queued message of each idle session, and keeps some turn
    slots free for people (`built`);
 4. tells the turns of messages that were stopped (`built`).
@@ -175,18 +180,58 @@ A queued message starts like any other turn, with the settings that were saved
 with it. A person who is faster takes the session, and the message goes on
 waiting. When its agent or its model is gone, it ends as `failed` with that
 reason, and the next one has its chance. A chat that a restart cut off first goes
-on with its own turn. The rest of this section is `planned`.
-
-A wake goes on with the same task and the settings that its sender saved. A result
-has arrived once the model has answered the wake. When the model cannot be
-reached, Ocean tries again a few times and then marks the result `undelivered`;
-`session_list` still shows it. No wake starts once the daemon shuts down.
+on with its own turn.
 
 What a person types into a waiting session is an ordinary turn and does not
-finish the task. When a person stops a session, everything that it has running or
-waiting stops too, with all tasks beneath (`built`).
+finish the task (`planned`). When a person stops a session, everything that it has
+running or waiting stops too, with all tasks beneath.
 
-This is what a woken session reads. A closing tag inside the text is escaped.
+## Wakes
+
+When a job has ended and its chat is idle, Ocean starts a turn there. It takes the
+result as any turn does, as a note from the runtime, and its own message says why it
+runs, that nobody wrote it, that it approves nothing, and how many jobs still run.
+
+- Only the chat of a person is woken, and only where that person sees turns that the
+  client did not send, what they ask and how to stop them: `tui`, `agentsworld-chat`,
+  the three Surface clients, `surface-mobile`, and connected devices. Zed shows only its
+  own turns, so its chats wait for the next message. A chat whose last turn came from a
+  room is not woken either.
+- The chat must know that the command goes on. That is so once its session file says
+  it, in the result of the call or in the note about a restart.
+- Results that come within three seconds of the first one share its wake. A result
+  that comes while a turn runs goes into that turn, between two steps.
+- The wake has the settings of the chat's last turn: folder, named agent with its tool
+  list, exact model, connected device. When the agent is gone or lists no `jobs`, or
+  the device is no longer connected, there is no wake.
+- It approves nothing. A call that needs a permission waits for the person, as in a
+  turn that he sent.
+- A result has arrived once the model has answered. If it never does, Ocean tries
+  again. The time counts from the beginning of the try before.
+- What somebody stopped wakes nobody: a job that was killed on request, and any job of
+  a chat where somebody stopped the last turn or the chat itself. Such a chat rests
+  until somebody writes to it.
+- After 20 wakes in a row without a message from anybody, the chat rests too. The last
+  one tells the model so.
+- Ocean cut off a wake, in a crash or because it stopped: the next daemon does not
+  continue that turn, but wakes the chat again. That counts as one more try.
+- No wake starts once the daemon shuts down.
+
+What a chat is not woken for is not lost: its next turn gets it.
+
+Everybody can see that a turn is a wake. Its message starts with
+`[Ocean woke this chat]`; the terminal and the web app show the first line as Ocean's
+own, not as a message of the person, and it never becomes a title. The event
+`ocean.chat_woken` tells it while the turn begins, with `turn_id` and `why`.
+`GET /v1/requests` and `GET /v1/running` have `wake: true`, and what needs a person
+says "Ocean woke this chat". Stop ends a wake like any turn.
+
+Helpers will use the same columns and the same wake (`planned`): the end of a task
+makes its result `owed`. For a session that works on a task itself, the wake goes on
+with that task and the settings that its sender saved.
+
+This is what a session will read that a helper has woken (`planned`). A closing tag
+inside the text is escaped.
 
 ```text
 <session_message id="91aa…" kind="result" from="researcher" session="c0d4…" state="done">
@@ -212,9 +257,8 @@ whole output is. If the model did not ask for the job, the other commands of the
 step do not start, because they may need this one to be done.
 
 The result is `owed` to the chat when the command ends. The chat gets it as a runtime
-note between two steps of its turn, or at the start of the next turn that a person
-sends from any client, also one without jobs. **Nothing wakes a chat for it yet**: that comes with the wakes for helpers, and
-until then no text for a model may promise it.
+note between two steps of its turn, or at the start of the next one: a [wake](#wakes),
+or what a person sends from any client, also one without jobs.
 
 A small program of Ocean's, the runner, starts the command and watches it. The daemon
 only reads what it writes, so a job survives the daemon. The next one waits for the
@@ -223,7 +267,7 @@ on. A runner that was killed leaves its job `lost`.
 
 | Who stops | What happens to jobs |
 | --- | --- |
-| A person stops a turn | The command that its call waits for is killed. Jobs go on |
+| A person stops a turn | The command that its call waits for is killed. Jobs go on, but do not wake the chat before he writes |
 | A person stops a chat where no turn runs (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
 | A message is cancelled or runs out of time | Jobs that its turns started are killed |
 | `/jobs stop`, the tool `jobs`, `POST /v1/jobs/{n}/stop` | That job is killed |
@@ -252,7 +296,8 @@ their middle.
 | Rule | Status |
 | --- | --- |
 | A turn that Ocean resumes for a program or starts from the queue has nobody to ask, so whatever needs an approval is denied at once. What a person wrote asks that person | `built` |
-| The same holds for a wake | `planned` |
+| A wake runs in the chat of a person, so what needs a permission waits for that person. Where only a call with its sender's secret counts as an approval, it is denied | `built` |
+| A wake of a session that works on a task has nobody to ask, like the task itself | `planned` |
 | A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device while a turn of the message runs cancels it with everything beneath it. After that Ocean neither resumes the message nor starts it from the queue, where it ends as `failed` with `device_not_connected` | `built` |
 | Removing the device also cancels its `waiting` messages with everything beneath them | `planned` |
 | Work can be queued with a list of tools. It holds for the first turn and a resume, whatever the agent lists by then, and what the agent has lost since is lost. No call over HTTP can set it | `built` |
@@ -285,7 +330,9 @@ guesses. The time that a task waits for an answer does not count against it.
 | Time to answer a question | 24 h | `planned` |
 | Time for a queued room mention | 1 h | `planned` |
 | Time for a note to be read | 7 days | `planned` |
-| More tries to wake a session | after 1, 5 and 15 min | `planned` |
+| More tries to wake a session | after 1, 5 and 15 min | `built` |
+| Results that share a wake | 3 s apart | `built` |
+| Wakes in a row without a message from anybody | 20 | `built` |
 
 ## When things go wrong
 
@@ -299,8 +346,9 @@ guesses. The time that a task waits for an answer does not count against it.
 | Ocean stops after the turn, before its message says so | The next start takes the end from the session file | `built` |
 | The end of a turn cannot be saved | It stays in memory and is tried again. `/health` counts it in `message_writes_pending` | `built` |
 | The daemon is too old for a field | It ignores the field and does not echo it. `session_messages` in `/health` says what it knows | `built` |
-| Ocean stops while it wakes a session | The results are owed again and come with the next wake | `planned` |
-| The model cannot be reached for any wake | The results become `undelivered`. If the sender has a task of its own, that ends as `failed` with `wake_failed` | `planned` |
+| Ocean stops while it wakes a session | The results are owed again and come with the next wake | `built` |
+| The model cannot be reached for any wake | The results stay `owed` and come with the next turn | `built` |
+| The same, and the session works on a task of its own | That ends as `failed` with `wake_failed` | `planned` |
 | The turn that sent helpers fails | Its task stays `waiting`. The helpers go on and wake it | `planned` |
 | A task is cancelled, runs out of time or is interrupted | Everything beneath it is cancelled | `built` |
 | Ocean stops while messages are queued | The next start goes on with them. What ran out of time meanwhile ends as `failed` with `deadline` | `built` |
@@ -379,6 +427,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Ids, waiting, results, cancel, restarts | [`ocean-daemon/src/session_messages.rs`](../crates/ocean-daemon/src/session_messages.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` |
 | Jobs of a chat | [`ocean-daemon/src/jobs.rs`](../crates/ocean-daemon/src/jobs.rs), [`ocean-store/src/jobs.rs`](../crates/ocean-store/src/jobs.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon jobs::` and `--test jobs` |
 | The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
+| Wakes | [`ocean-daemon/src/wakes.rs`](../crates/ocean-daemon/src/wakes.rs), [`ocean-store/src/wakes.rs`](../crates/ocean-store/src/wakes.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon wakes::` and `-p ocean-store --lib wakes` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |
 

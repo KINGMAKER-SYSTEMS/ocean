@@ -70,6 +70,7 @@ pub use handoff::HandoffError;
 mod memory_tools;
 pub mod settings_file;
 mod turn_hooks;
+mod wakes;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
@@ -78,6 +79,7 @@ pub use ocean_hooks::turn::Outcome as TurnEnding;
 pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
+pub use wakes::RestingChat;
 mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};

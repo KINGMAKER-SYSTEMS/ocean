@@ -16239,6 +16239,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_retirement.rs"),
             include_str!("../../ocean-store/src/session_messages.rs"),
             include_str!("../../ocean-store/src/snapshot.rs"),
+            include_str!("../../ocean-store/src/wakes.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

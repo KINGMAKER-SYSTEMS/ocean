@@ -581,6 +581,15 @@
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
+/* Ocean went on by itself: a quiet line where a message of the person would be. */
+.turn--ocean {
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* Below the last message until Ocean answers it. A quick answer comes before
    "Sending…" shows. */
 .unsent {

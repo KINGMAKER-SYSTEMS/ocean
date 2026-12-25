@@ -59,6 +59,9 @@ mod tts;
 mod voice;
 mod wait_notice;
 mod waiting;
+/// How the daemon marks a turn that nobody sent, so every screen shows it as one.
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/wake.rs"]
+mod wake;
 mod widget;
 mod workspace;
 mod workspace_browser;

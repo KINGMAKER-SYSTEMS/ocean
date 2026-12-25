@@ -60,6 +60,15 @@ the daemon PATCH; Surface never supplies an inferred directory.
 Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui`
 and `env -u NO_COLOR trunk build --locked` from `apps/ocean-surface`.
 
+## Turns that nobody sent
+
+When a command in the background has ended, the daemon goes on with an idle chat by
+itself. Such a turn starts with `Role::Ocean`, a quiet line that says why, never with a
+message of the person. Live it comes from the extension event `wake::EVENT`, and in a
+loaded transcript from the marker of the message; `ocean-core/src/wake.rs`, which this
+crate includes by path, has both. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui a_wake`.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule

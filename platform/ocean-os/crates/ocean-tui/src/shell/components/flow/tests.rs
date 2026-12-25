@@ -95,6 +95,17 @@ fn a_narrow_rail_names_what_waits_and_what_runs() {
 }
 
 #[test]
+fn a_turn_that_ocean_started_says_so() {
+    let mut flow = FlowComponent::default();
+    let mut woken = turn("Fix the build", 5);
+    woken["wake"] = json!(true);
+    flow.set_running(list(json!({ "needs_you": [], "running": [woken] })));
+    let screen = drawn(&mut flow, 60, 10);
+    let detail = "glm-5.4 · woken by Ocean, bash · app";
+    assert!(screen.contains(&detail.to_owned()), "{screen:#?}");
+}
+
+#[test]
 fn a_running_chat_that_needs_somebody_is_listed_once() {
     let mut asking = turn("Write my plan", 9);
     asking["chat"] = json!(CHAT);

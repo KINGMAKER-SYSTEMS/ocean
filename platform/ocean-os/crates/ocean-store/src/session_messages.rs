@@ -17,7 +17,7 @@ use rusqlite::{
     params, Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
 };
 
-use super::{apply_durability_pragmas, enforce_owner_only_db_mode, Result, RoomStoreError};
+use super::{apply_durability_pragmas, enforce_owner_only_db_mode, wakes, Result, RoomStoreError};
 
 const SESSION_MESSAGES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS session_messages (
@@ -43,7 +43,10 @@ const SESSION_MESSAGES_DDL: &str = "
         depth         INTEGER NOT NULL DEFAULT 0,
         deadline_ms   INTEGER,
         not_before_ms INTEGER,
-        reply         TEXT
+        reply         TEXT,
+        reply_turn     TEXT,
+        reply_tries    INTEGER NOT NULL DEFAULT 0,
+        reply_after_ms INTEGER
     );
     CREATE INDEX IF NOT EXISTS session_messages_running
         ON session_messages (turn_id) WHERE state = 'running';
@@ -52,7 +55,7 @@ const SESSION_MESSAGES_DDL: &str = "
 ";
 
 /// The columns that the first version of the table did not have.
-const ADDED_COLUMNS: [(&str, &str); 12] = [
+const ADDED_COLUMNS: [(&str, &str); 15] = [
     ("result", "TEXT"),
     ("body", "TEXT"),
     ("cancel_ms", "INTEGER"),
@@ -65,6 +68,9 @@ const ADDED_COLUMNS: [(&str, &str); 12] = [
     ("deadline_ms", "INTEGER"),
     ("not_before_ms", "INTEGER"),
     ("reply", "TEXT"),
+    ("reply_turn", "TEXT"),
+    ("reply_tries", "INTEGER NOT NULL DEFAULT 0"),
+    ("reply_after_ms", "INTEGER"),
 ];
 
 /// Run once the table has every column. A row of an older version, which knows
@@ -123,6 +129,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     tx.execute_batch(COMPLETE)?;
     tx.execute_batch(super::jobs::DDL)?;
+    tx.execute_batch(wakes::DDL)?;
     tx.commit()?;
     // If this fails, nothing of it stays, the store opens all the same, and the
     // next one that opens it tries again.
@@ -316,7 +323,9 @@ pub struct DueMessages {
     pub stopped: Vec<SessionMessage>,
     /// The next message of each session that has nothing else to do.
     pub ready: Vec<(RequestId, SessionId)>,
-    /// The nearest deadline or start.
+    /// The sessions that wait for a result which has come.
+    pub wakes: Vec<SessionId>,
+    /// The nearest deadline, start or wake.
     pub next_ms: Option<i64>,
 }
 
@@ -554,14 +563,19 @@ impl SessionMessageStore {
             tx.commit()?;
             due.next_ms = deadline()?;
         }
+        let mut later = |at: i64| due.next_ms = Some(due.next_ms.map_or(at, |next| next.min(at)));
+        for (session, at) in wakes::due_on(&self.conn)? {
+            match at > now {
+                true => later(at),
+                false => due.wakes.push(session),
+            }
+        }
         let mut statement = self.conn.prepare(NEXT_OF_EACH_SESSION)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let not_before: Option<i64> = row.get("not_before_ms")?;
             match not_before.filter(|start| *start > now) {
-                Some(start) => {
-                    due.next_ms = Some(due.next_ms.map_or(start, |next| next.min(start)));
-                }
+                Some(start) => later(start),
                 None => due.ready.push((
                     parse_id(&row.get::<_, String>("id")?)?,
                     parse_id(&row.get::<_, String>("to_session")?)?,
@@ -626,6 +640,7 @@ impl SessionMessageStore {
         };
         let tx = self.write()?;
         let stopped = stop_on(&tx, top, beneath, id.to_string(), now)?;
+        wakes::stopped_on(&tx, which, now)?;
         tx.commit()?;
         Ok(stopped)
     }
@@ -688,13 +703,16 @@ impl SessionMessageStore {
     }
 
     /// Clear results that finished before `results_from`, unless a session still
-    /// waits for them, and remove rows that finished before `rows_from`. A turn that has not ended keeps its row.
+    /// waits for them, and remove rows that finished before `rows_from`. A turn that
+    /// has not ended keeps its row.
     /// Clears the request too, which an older daemon leaves on a row it ends.
     pub fn clean_up(&self, results_from: i64, rows_from: i64) -> Result<()> {
         self.conn.execute(
             "DELETE FROM session_messages WHERE finished_ms < ?1",
             [rows_from],
         )?;
+        self.conn
+            .execute("DELETE FROM stopped_chats WHERE at_ms < ?1", [rows_from])?;
         self.conn.execute(
             "UPDATE session_messages SET result = NULL, body = NULL
              WHERE coalesce(result, body) IS NOT NULL AND finished_ms < ?1

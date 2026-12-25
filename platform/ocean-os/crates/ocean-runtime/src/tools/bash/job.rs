@@ -184,8 +184,10 @@ async fn go_on(job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
         "\n"
     };
     let mut result = AgentToolResult::text(format!(
-        "{printed}{line_break}\n[{note}; {log}; you get its result between two steps or with \
-         the next message of this chat, so do not wait with sleep; `jobs` shows and stops it]"
+        "{printed}{line_break}\n[{note}; {log}; you get its result when it ends: between two \
+         steps, in a turn that starts by itself, or with the next message of this chat. So do not \
+         wait with sleep: when nothing else is left to do, end your turn; `jobs` shows and stops \
+         it]"
     ));
     result.details = json!({ "job": number, "exit_code": exit });
     result.goes_on = Some(GoesOn { ended, cut_off });

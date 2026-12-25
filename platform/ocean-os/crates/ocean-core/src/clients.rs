@@ -54,6 +54,10 @@ pub struct Client {
     /// Its commands may go on in the background when their call or turn is over.
     /// Only where a person comes back to the chat and reads how they ended.
     pub jobs: bool,
+    /// Ocean may go on with its chats by itself when something that they waited for has
+    /// ended. Only where a person sees turns that the client did not send, what they
+    /// ask and how to stop them.
+    pub woken: bool,
     /// Its turns only carry on the chat they arrive in. See [`turn_client`].
     pub wakes: bool,
     /// What the agent is told about it: who reads the chat, on what screen, and
@@ -70,6 +74,7 @@ const PERSON: Client = Client {
     harness: Cli,
     answers: true,
     jobs: false,
+    woken: false,
     wakes: false,
     text: "This client is new to Ocean. Use plain text.",
 };
@@ -95,13 +100,13 @@ const UNNAMED: Client = Client {
 /// Every client Ocean knows. A row holds what sets it apart from its group.
 #[rustfmt::skip]
 pub const CLIENTS: &[Client] = &[
-    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, text: include_str!("clients/tui.md"), ..PERSON },
+    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, woken: true, text: include_str!("clients/tui.md"), ..PERSON },
     Client { name: "acp-zed", flag: "ACP", harness: Acp, jobs: true, text: include_str!("clients/acp-zed.md"), ..PERSON },
-    Client { name: "agentsworld-chat", harness: Tui, jobs: true, text: include_str!("clients/agentsworld-chat.md"), ..PERSON },
-    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, text: include_str!("clients/surface-web.md"), ..PERSON },
-    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
-    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
-    Client { name: "surface-mobile", flag: "MOBL", text: include_str!("clients/surface-mobile.md"), ..PERSON },
+    Client { name: "agentsworld-chat", harness: Tui, jobs: true, woken: true, text: include_str!("clients/agentsworld-chat.md"), ..PERSON },
+    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, woken: true, text: include_str!("clients/surface-web.md"), ..PERSON },
+    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, woken: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
+    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, woken: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
+    Client { name: "surface-mobile", flag: "MOBL", woken: true, text: include_str!("clients/surface-mobile.md"), ..PERSON },
     Client { name: "surface-canvas", flag: "CNVS", text: include_str!("clients/surface-canvas.md"), ..PERSON },
     Client { name: "surface-slack", flag: "SLACK", text: include_str!("clients/surface-slack.md"), ..PERSON },
     Client { name: "leo-voice", flag: "VOX", harness: Voice, text: include_str!("clients/leo-voice.md"), ..PERSON },
@@ -127,6 +132,7 @@ pub const CLIENTS: &[Client] = &[
     Client { name: "headless", text: "", ..UNKNOWN },
     // Older daemons gave this name to every chat they continued after a restart.
     Client { name: "ocean-daemon-restart", wakes: true, ..UNNAMED },
+    Client { name: "ocean-wake", wakes: true, ..UNNAMED },
 ];
 
 /// Which text about its client a turn's agent was given.
@@ -290,6 +296,24 @@ mod tests {
         assert!(!client(Some("somebody-else")).jobs && !client(None).jobs);
     }
 
+    /// The bridge to Zed shows only the turns that it sends, and nobody hears what a
+    /// call says after it is over.
+    #[test]
+    fn a_chat_goes_on_by_itself_only_where_a_person_would_see_it() {
+        let woken = CLIENTS.iter().filter(|client| client.woken);
+        let woken: Vec<_> = woken.map(|client| client.name).collect();
+        let expected = [
+            "tui",
+            "agentsworld-chat",
+            "surface-web",
+            "surface-tauri",
+            "surface-extension",
+            "surface-mobile",
+        ];
+        assert_eq!(woken, expected);
+        assert!(CLIENTS.iter().all(|client| client.person || !client.woken));
+    }
+
     #[test]
     fn a_name_with_a_slash_is_found_by_its_first_part() {
         assert_eq!(client(Some("ocean-room/planning/2")).name, "ocean-room");
@@ -312,7 +336,7 @@ mod tests {
     fn every_client_has_a_short_text_of_its_own() {
         for (at, row) in CLIENTS.iter().enumerate() {
             let name = row.name;
-            if ["headless", "ocean-daemon-restart"].contains(&name) {
+            if ["headless", "ocean-daemon-restart", "ocean-wake"].contains(&name) {
                 assert_eq!(row.text, "", "{name} stands for no client");
                 continue;
             }
@@ -369,7 +393,7 @@ mod tests {
 
     #[test]
     fn a_wake_runs_as_the_chat_it_arrives_in_and_renames_nothing() {
-        for wake in ["agentsworld-wake", "ocean-daemon-restart"] {
+        for wake in ["agentsworld-wake", "ocean-daemon-restart", "ocean-wake"] {
             for chat in [None, Some("tui"), Some("agentsworld-thread"), Some("mine")] {
                 assert_eq!(turn_client(chat, Some(wake)), chat);
                 assert_eq!(chat_client(chat, Some(wake)), chat);

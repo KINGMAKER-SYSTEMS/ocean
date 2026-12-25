@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{turn_hooks, HistorySearchHit};
 use anyhow::{anyhow, Context};
-use ocean_core::{RequestId, SessionId, SessionSummary};
+use ocean_core::{RequestId, SessionId, SessionSummary, TURN_ORIGIN_WAKE};
 use ocean_hooks::turn::Outcome;
 use rusqlite::{
     ffi, params, types::Type, Connection, OptionalExtension as _, Row, Transaction,
@@ -87,6 +87,9 @@ pub struct BadEnding {
     /// What `last_turn_error` of the session says.
     pub error: Option<String>,
     pub ended_ms: i64,
+    /// Ocean had started the turn by itself.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 /// What a list of the running turns needs to know about their sessions, and
@@ -646,6 +649,7 @@ fn bad_ending(session: &Session) -> Option<BadEnding> {
         outcome,
         error: session.last_turn_error.clone(),
         ended_ms: turn.finished_ms?,
+        wake: turn.origin.as_deref() == Some(TURN_ORIGIN_WAKE),
     })
 }
 

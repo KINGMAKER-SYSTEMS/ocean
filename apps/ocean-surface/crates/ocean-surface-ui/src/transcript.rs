@@ -20,7 +20,7 @@ use crate::components::ComponentView;
 use crate::daemon::{Daemon, Stand, UnsentHere};
 use crate::icons::WaveBadge;
 use crate::live_output::LiveCall;
-use crate::model::{Block, Role, ToolStatus};
+use crate::model::{Block, Role, ToolStatus, Turn};
 use crate::older::{OlderRows, ReadBack};
 use crate::room_work_card::elapsed_label;
 
@@ -111,7 +111,7 @@ fn reduce_live_activity(
         return LiveActivity::Hidden;
     };
     match tail.role {
-        Role::User => return LiveActivity::GettingStarted,
+        Role::User | Role::Ocean => return LiveActivity::GettingStarted,
         Role::Assistant => {}
     }
     // Reverse-scan for newest Running ToolCall (priority 4).
@@ -590,6 +590,10 @@ fn TurnView(
         <div class="turn" class:is-new=move || is_new>
             {move || match role() {
                 Some(Role::User) => view! { <UserTurn idx=idx turns=turns /> }.into_any(),
+                Some(Role::Ocean) => {
+                    let why = turns.with(|t| t.get(idx).map(Turn::text)).unwrap_or_default();
+                    view! { <p class="turn--ocean">"Ocean goes on: " {why}</p> }.into_any()
+                }
                 Some(Role::Assistant) => view! { <AssistantTurn idx=idx turns=turns daemon=daemon.clone() detached=detached /> }.into_any(),
                 None => ().into_any(),
             }}
@@ -709,22 +713,7 @@ fn QueuedPrompts(daemon: Daemon) -> impl IntoView {
 
 #[component]
 fn UserTurn(idx: usize, turns: RwSignal<Vec<crate::model::Turn>>) -> impl IntoView {
-    let text = move || {
-        turns.with(|t| {
-            t.get(idx)
-                .map(|turn| {
-                    turn.blocks
-                        .iter()
-                        .filter_map(|b| match b {
-                            Block::Text(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
-        })
-    };
+    let text = move || turns.with(|t| t.get(idx).map(Turn::text).unwrap_or_default());
     view! {
         <div class="turn--user">
             <div class="turn__body">{text}</div>

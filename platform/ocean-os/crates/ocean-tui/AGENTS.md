@@ -177,7 +177,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - In those files, a user row that is a runtime note (`is_runtime_note`, the rule
   of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
   message or a history row. A message that carries
-  `ocean_core::CONTINUATION_MARKER` was not typed and does not count as one.
+  `ocean_core::CONTINUATION_MARKER` or `ocean_core::wake::MARKER` was not typed and does
+  not count as one. Chat shows a wake as `Turn::Woken`, live from the extension event
+  `ocean_core::wake::EVENT` and in history from the marker.
 - `--session` (`resolve`) matches an id or its prefix against the names of the
   session files and reads only the files that match.
 - Those files are the daemon's own store: `sessions_dir()` is the daemon config

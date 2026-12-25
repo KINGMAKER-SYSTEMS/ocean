@@ -107,6 +107,7 @@ mod room_resources;
 mod room_retirement;
 mod session_messages;
 pub mod snapshot;
+mod wakes;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
 pub use jobs::{Job, JobEnd, JobNews, JobState};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
@@ -129,6 +130,7 @@ pub use room_retirement::{
 pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
 };
+pub use wakes::{Wake, WAKE_AGAIN_AFTER_MINUTES, WAKE_GATHERS_MS};
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///

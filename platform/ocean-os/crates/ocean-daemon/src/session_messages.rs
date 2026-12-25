@@ -458,8 +458,9 @@ pub(crate) struct SessionMessages {
     /// Wakes the held requests when a turn has started or ended or its permissions
     /// change, and when a job has ended.
     changed: Arc<Notify>,
-    /// Wakes the dispatcher when a message was queued or stopped or has ended.
-    news: Notify,
+    /// Wakes the dispatcher when a message was queued or stopped or has ended, or a
+    /// chat is owed a result.
+    news: Arc<Notify>,
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
     /// The commands that go on in the background. Each is a message too.
@@ -474,9 +475,10 @@ impl SessionMessages {
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         let (store, changed) = (Arc::new(Mutex::new(store)), Arc::new(Notify::new()));
+        let news = Arc::new(Notify::new());
         let jobs = Jobs::new(
             Arc::clone(&store),
-            Arc::clone(&changed),
+            [&changed, &news].map(Arc::clone),
             jobs,
             shutdown.clone(),
         );
@@ -488,7 +490,7 @@ impl SessionMessages {
             interrupted_sessions: Mutex::default(),
             stopping: Mutex::default(),
             changed,
-            news: Notify::new(),
+            news,
             #[cfg(test)]
             looks: Default::default(),
             jobs,
@@ -518,11 +520,15 @@ impl SessionMessages {
             messages: Vec::new(),
             continuations: Vec::new(),
         };
-        // A turn with a row continues by its row or not at all.
+        // A turn with a row continues by its row or not at all. After a wake comes
+        // another one.
         for (session_id, continuation) in runtime.pending_continuations() {
             let turn_id = continuation.request_id;
             let row = messages.with_store(move |store| store.get(turn_id)).await;
-            if row.context("reading a session message")?.is_none() {
+            if runtime.was_wake(session_id, turn_id) {
+                let again = messages.wake_again(session_id, turn_id).await;
+                again.context("planning to wake a chat again")?;
+            } else if row.context("reading a session message")?.is_none() {
                 lock(&messages.interrupted_sessions).insert(session_id);
                 owed.continuations.push((session_id, continuation));
                 continue;
@@ -560,7 +566,7 @@ impl SessionMessages {
         lock(&self.unsaved).len()
     }
 
-    async fn with_store<T: Send + 'static>(
+    pub(crate) async fn with_store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&SessionMessageStore) -> Result<T, RoomStoreError> + Send + 'static,
     ) -> anyhow::Result<T> {
@@ -3592,6 +3598,7 @@ mod tests {
             .map(|row| (row[0], row[1].to_string()))
             .collect();
         let kib = RESULT_TEXT_LIMIT / 1024;
+        let [first, second, third] = ocean_store::WAKE_AGAIN_AFTER_MINUTES;
         let limits = [
             ("Text in a result", format!("{kib} KiB")),
             ("One held request", format!("{LONGEST_WAIT_SECS} s")),
@@ -3602,6 +3609,18 @@ mod tests {
             (
                 "Turn slots kept free for people",
                 DISPATCH_RESERVED_SLOTS.to_string(),
+            ),
+            (
+                "More tries to wake a session",
+                format!("after {first}, {second} and {third} min"),
+            ),
+            (
+                "Results that share a wake",
+                format!("{} s apart", ocean_store::WAKE_GATHERS_MS / 1_000),
+            ),
+            (
+                "Wakes in a row without a message from anybody",
+                crate::wakes::MOST_IN_A_ROW.to_string(),
             ),
         ];
         assert_eq!(documented, limits);

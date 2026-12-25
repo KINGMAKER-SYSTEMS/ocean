@@ -1,6 +1,6 @@
 use super::*;
 use ocean_agent_sdk::turn_notes;
-use ocean_core::{clients::ClientProfile, ContextBreakdown, SessionGoal, SessionId};
+use ocean_core::{clients::ClientProfile, wake, ContextBreakdown, SessionGoal, SessionId};
 use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
 use ocean_protocol::call_tool::with_targets;
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
@@ -566,7 +566,8 @@ impl Session {
     /// title whose [`Session::title_source`] is [`TitleSource::User`] is never
     /// overwritten. Blank or preamble-only input is ignored.
     pub fn ensure_title(&mut self, original: &str) {
-        if self.title_source == Some(TitleSource::User) || self.title.is_some() {
+        let is_named = self.title_source == Some(TitleSource::User) || self.title.is_some();
+        if is_named || original.starts_with(wake::MARKER) {
             return;
         }
         let cleaned = strip_continuation_preamble(original);
@@ -1098,8 +1099,8 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>
 
 /// Whether a person asked for this, as far as the latest request goes that a
 /// handover, a compaction and a hide step repeat. Advice from the runtime, the
-/// notice of an earlier compaction and the daemon's continuation of a turn are no
-/// requests, except a continuation that holds the only copy of one.
+/// notice of an earlier compaction, a wake and the daemon's continuation of a turn
+/// are no requests, except a continuation that holds the only copy of one.
 pub(crate) fn is_request(message: &Message) -> bool {
     let Message::User { content, .. } = message else {
         return false;
@@ -1110,6 +1111,20 @@ pub(crate) fn is_request(message: &Message) -> bool {
     !message.is_runtime_note()
         && text != COMPACTED_NOTICE
         && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
+        && !asked.starts_with(wake::MARKER)
+}
+
+/// How often Ocean woke a session by itself since somebody last wrote to it.
+pub(crate) fn wakes_in_a_row(messages: &[Message]) -> usize {
+    let is_wake = |message: &&Message| {
+        let Message::User { content, .. } = message else {
+            return false;
+        };
+        let text = content.first().and_then(Content::as_text);
+        strip_injected_turn_prep(text.unwrap_or_default()).starts_with(wake::MARKER)
+    };
+    let since = messages.iter().rev().take_while(|row| !is_request(row));
+    since.filter(is_wake).count()
 }
 
 /// How many messages carry what a person or a program typed. Feeds the message
@@ -1119,10 +1134,10 @@ pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
 }
 
 /// What was typed in a user message, without the surface flag and the injected
-/// turn-prep. `None` when that is nothing, agent-injected context or the daemon's
-/// own continuation of a turn.
+/// turn-prep. `None` when that is nothing, agent-injected context, a wake or the
+/// daemon's own continuation of a turn.
 fn real_user_text(message: &Message) -> Option<String> {
-    const NOISE: [&str; 7] = [
+    const NOISE: [&str; 8] = [
         "<environment_context",
         "<user_instructions",
         "<cwd>",
@@ -1130,6 +1145,7 @@ fn real_user_text(message: &Message) -> Option<String> {
         "<system",
         "Caveat:",
         CONTINUATION_MARKER,
+        wake::MARKER,
     ];
     let Message::User { content, .. } = message else {
         return None;

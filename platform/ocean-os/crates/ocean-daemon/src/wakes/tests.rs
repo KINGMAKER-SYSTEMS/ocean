@@ -1,0 +1,569 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::extract::State;
+use ocean_agent_sdk::AgentTurnStatus;
+use ocean_core::RequestState;
+use ocean_protocol::{
+    AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, StopReason,
+};
+use ocean_store::{Job, JobEnd, JobState, SessionMessageState};
+use serde_json::Value;
+use tokio::{task::JoinHandle, time::timeout};
+
+use super::*;
+use crate::{
+    agent_turn,
+    jobs::{tests::this_program, Place},
+    message_dispatcher,
+    tests::{
+        canonical_test_workspace, isolated_room_fixture_state, process_env_guard_async,
+        write_agent_fixture, TestEnvRestore,
+    },
+};
+
+const ENV: &[&str] = &[
+    "OCEAN_AGENTS_DIR",
+    "OCEAN_AUTH_FILE",
+    "OCEAN_CODEX_AUTH_FILE",
+    "OCEAN_CONFIG_DIR",
+    "OCEAN_LONGHOUSE_PREPARE",
+    "OCEAN_MODEL",
+    "OCEAN_YOLO",
+];
+
+enum Answer {
+    Fails,
+    Never,
+    Calls(&'static str, Value),
+}
+
+/// A model that says "done", unless it is told otherwise.
+#[derive(Default)]
+struct Model {
+    next: Mutex<VecDeque<Answer>>,
+    /// The tools that came with each request.
+    asked: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ocean_protocol::Provider for Model {
+    async fn stream(
+        &self,
+        _: &ocean_protocol::Model,
+        context: &ocean_protocol::Context,
+        _: &ocean_protocol::StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let mut tools: Vec<_> = context.tools.iter().map(|tool| tool.name.clone()).collect();
+        tools.sort();
+        self.asked.lock().unwrap().push(tools);
+        let next = self.next.lock().unwrap().pop_front();
+        let (content, reason) = match next {
+            None => (Content::text("done"), StopReason::Stop),
+            Some(Answer::Never) => std::future::pending().await,
+            Some(Answer::Fails) => {
+                return Err(ocean_protocol::Error::ProviderError {
+                    status: 400,
+                    body: "no".into(),
+                })
+            }
+            Some(Answer::Calls(name, arguments)) => {
+                let call = Content::ToolCall {
+                    id: "call-1".into(),
+                    name: name.into(),
+                    arguments,
+                    thought_signature: None,
+                };
+                (call, StopReason::ToolUse)
+            }
+        };
+        let message = AssistantMessage {
+            content: vec![content],
+            api: "fake".into(),
+            provider: "fake".into(),
+            model: ocean_runtime::FAKE_TOOL_MODEL.into(),
+            usage: Default::default(),
+            stop_reason: reason,
+            error_message: None,
+            timestamp: 0,
+        };
+        let done = AssistantMessageEvent::Done { reason, message };
+        Ok(Box::pin(tokio_stream::iter([Ok(done)])))
+    }
+}
+
+/// A daemon with one chat, whose jobs are only rows.
+struct Fixture {
+    state: AppState,
+    model: Arc<Model>,
+    chat: SessionId,
+    dispatcher: JoinHandle<()>,
+    dir: tempfile::TempDir,
+    _env: TestEnvRestore,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let guard = process_env_guard_async().await;
+        let env = TestEnvRestore::capture(ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::default();
+        let (state, dispatcher) = daemon(&dir, &model).await;
+        Self {
+            state,
+            model,
+            chat: SessionId::new_v4(),
+            dispatcher,
+            dir,
+            _env: env,
+            _guard: guard,
+        }
+    }
+
+    /// The next daemon on the same files. The turns of this one stop where they are.
+    async fn restart(&mut self) {
+        self.dispatcher.abort();
+        (self.state, self.dispatcher) = daemon(&self.dir, &self.model).await;
+    }
+
+    fn next(&self, answer: Answer) {
+        self.model.next.lock().unwrap().push_back(answer);
+    }
+
+    /// A turn that somebody sends to the chat, once it has ended.
+    async fn say(&self, fields: Value) {
+        let mut request = json!({
+            "prompt": "go on",
+            "cwd": canonical_test_workspace(self.dir.path()),
+            "session_id": self.chat,
+            "create_if_missing": true,
+            "client_type": "tui",
+        });
+        let fields = fields.as_object().unwrap().clone();
+        request.as_object_mut().unwrap().extend(fields);
+        let request: AgentTurnRequest = serde_json::from_value(request).unwrap();
+        let asked = self.asked();
+        let (_, answer) = agent_turn(State(self.state.clone()), request.into()).await;
+        assert_eq!(answer.0.status, AgentTurnStatus::Running, "{answer:?}");
+        self.asked_again(asked).await;
+        self.is_free().await;
+    }
+
+    fn asked(&self) -> usize {
+        self.model.asked.lock().unwrap().len()
+    }
+
+    async fn asked_again(&self, before: usize) {
+        wait_for("a request to the model", async || {
+            (self.asked() > before).then_some(())
+        })
+        .await;
+    }
+
+    /// The tools that the last request offered.
+    fn offered(&self) -> Vec<String> {
+        self.model.asked.lock().unwrap().last().unwrap().clone()
+    }
+
+    /// All that the session file has, as one text.
+    fn saved(&self) -> String {
+        let session = self.state.runtime.session_write_for_test(self.chat);
+        serde_json::to_string(&session.messages).unwrap()
+    }
+
+    async fn is_free(&self) {
+        let lease = self.state.runtime.session_operation(self.chat);
+        drop(timeout(Duration::from_secs(20), lease).await.unwrap());
+    }
+
+    async fn store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&ocean_store::SessionMessageStore) -> Result<T, ocean_store::RoomStoreError>
+            + Send
+            + 'static,
+    ) -> T {
+        self.state.session_messages.with_store(work).await.unwrap()
+    }
+
+    /// A job of the chat, which knows that it runs in the background.
+    async fn job(&self) -> RequestId {
+        let job = Job {
+            number: 0,
+            id: RequestId::new_v4(),
+            session: self.chat,
+            turn: RequestId::nil(),
+            call: "call".into(),
+            message: None,
+            device: None,
+            command: "make".into(),
+            folder: "/project".into(),
+            state: JobState::Running,
+            exit: None,
+            started_ms: 0,
+            finished_ms: None,
+            background: false,
+        };
+        let id = job.id;
+        self.store(move |store| {
+            store.create_job(&job, 64)?;
+            store.detach_job(id)?;
+            store.told_about_jobs(RequestId::nil(), &[], &[id], 0)
+        })
+        .await;
+        id
+    }
+
+    /// It has ended long enough ago for the chat to be woken now.
+    async fn end(&self, job: RequestId) {
+        let end = JobEnd {
+            state: JobState::Ended,
+            exit: Some(0),
+            finished_ms: Utc::now().timestamp_millis(),
+            message_state: SessionMessageState::Done,
+            reason: None,
+            result: json!({ "text": format!("Job {job}, `make`, ended: exit 0.\nbuilt") })
+                .to_string(),
+        };
+        self.store(move |store| store.finish_job(job, &end, 0))
+            .await;
+        self.look();
+    }
+
+    /// Let the dispatcher look at the table.
+    fn look(&self) {
+        self.state.session_messages.continued(self.chat);
+    }
+
+    /// End a job, and wait until the chat has gone on for it.
+    async fn wake(&self) {
+        let asked = self.asked();
+        self.end(self.job().await).await;
+        self.asked_again(asked).await;
+        self.is_free().await;
+    }
+
+    /// End a job for which the chat is not woken.
+    async fn does_not_wake(&self) {
+        let asked = self.asked();
+        self.end(self.job().await).await;
+        self.rests().await;
+        assert_eq!(self.asked(), asked);
+    }
+
+    /// Wait until no wake is planned.
+    async fn rests(&self) {
+        wait_for("the end of all wakes", async || {
+            let due = self.store(|store| store.due(i64::MAX)).await;
+            due.wakes.is_empty().then_some(())
+        })
+        .await;
+        self.is_free().await;
+    }
+
+    async fn row(&self, job: RequestId) -> SessionMessage {
+        self.store(move |store| store.get(job)).await.unwrap()
+    }
+
+    /// The turn that runs now.
+    async fn turn(&self) -> (RequestId, bool) {
+        let requests = self.state.requests.read().await;
+        let mut running = requests.values().map(|request| &request.status);
+        let running = running
+            .find(|request| !request.state.is_terminal())
+            .unwrap();
+        (running.request_id, running.wake)
+    }
+}
+
+async fn daemon(dir: &tempfile::TempDir, model: &Arc<Model>) -> (AppState, JoinHandle<()>) {
+    let mut state = isolated_room_fixture_state(dir);
+    std::env::set_var("OCEAN_YOLO", "0");
+    std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+    std::env::set_var("OCEAN_AGENTS_DIR", dir.path().join("agents"));
+    let runtime = Arc::get_mut(&mut state.runtime).expect("runtime not yet shared");
+    runtime.set_test_turn_provider(model.clone());
+    runtime.set_model(ocean_runtime::FAKE_TOOL_MODEL).unwrap();
+    runtime.interrupt_unfinished_turns();
+    let place = Place {
+        root: dir.path().join("jobs"),
+        runner: this_program(),
+    };
+    let path = dir.path().join("messages.db");
+    let shutdown = state.shutdown.clone();
+    let opened = SessionMessages::open(&path, &state.runtime, Some(place), shutdown).await;
+    let (messages, owed) = opened.unwrap();
+    assert!(owed.continuations.is_empty(), "a wake is not continued");
+    state.session_messages = messages;
+    let dispatcher = tokio::spawn(message_dispatcher::run(state.clone()));
+    (state, dispatcher)
+}
+
+async fn wait_for<T>(what: &str, ask: impl AsyncFn() -> Option<T>) -> T {
+    let answer = async {
+        loop {
+            if let Some(answer) = ask().await {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let answer = timeout(Duration::from_secs(20), answer).await;
+    answer.unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+#[tokio::test]
+async fn a_chat_goes_on_when_its_jobs_have_ended_and_says_that_nobody_wrote() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({ "prompt": "build it" })).await;
+    let jobs = [fixture.job().await, fixture.job().await];
+    let left = fixture.job().await;
+    // Both have ended when the dispatcher looks.
+    fixture.dispatcher.abort();
+    for job in jobs {
+        fixture.end(job).await;
+    }
+    tokio::spawn(message_dispatcher::run(fixture.state.clone()));
+    fixture.asked_again(1).await;
+    fixture.is_free().await;
+    fixture.rests().await;
+    assert_eq!(fixture.asked(), 2, "both share a turn");
+
+    let saved = fixture.saved();
+    for job in jobs {
+        assert_eq!(saved.matches(&format!("id=\\\"{job}\\\"")).count(), 1);
+        assert_eq!(fixture.row(job).await.reply.as_deref(), Some("seen"));
+    }
+    assert!(
+        saved.contains("Still running in the background: 1."),
+        "{saved}"
+    );
+    assert_eq!(fixture.row(left).await.reply, None);
+
+    let detail = fixture.state.runtime.session_detail(fixture.chat).unwrap();
+    let message = detail
+        .transcript
+        .iter()
+        .rev()
+        .find(|row| row.role == "user");
+    let why = wake::why(&message.unwrap().text).unwrap();
+    let ended = |job| format!("Job {job}, `make`, ended: exit 0.");
+    assert_eq!(why, jobs.map(ended).join(" "));
+    assert_eq!(detail.client_type.as_deref(), Some("tui"));
+    let turn = detail.durable_turn.unwrap();
+    assert_eq!(turn.origin.as_deref(), Some(ocean_core::TURN_ORIGIN_WAKE));
+    let config = fixture
+        .state
+        .runtime
+        .session_model_config_optional(fixture.chat);
+    assert_eq!(config.unwrap().unwrap().title.as_deref(), Some("build it"));
+
+    let (events, _) = fixture.state.agent_events.subscribe_with_full_replay();
+    let told: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            AgentTurnEvent::Extension {
+                extension, payload, ..
+            } if extension == wake::EVENT => Some(payload.clone()),
+            _ => None,
+        })
+        .collect();
+    let expected = json!({
+        "session_id": fixture.chat, "turn_id": turn.request_id, "why": why,
+    });
+    assert_eq!(told, [expected]);
+}
+
+/// Who only names himself like a wake is none.
+#[tokio::test]
+async fn a_name_makes_no_wake() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    fixture.say(json!({ "client_type": CLIENT })).await;
+    let detail = fixture.state.runtime.session_detail(fixture.chat).unwrap();
+    assert_eq!(detail.durable_turn.unwrap().origin, None);
+}
+
+#[tokio::test]
+async fn only_the_chat_of_a_person_who_sees_it_goes_on_by_itself() {
+    for client in ["factory", "cli", "agentsworld-thread", "acp-zed"] {
+        let fixture = Fixture::new().await;
+        fixture.say(json!({ "client_type": client })).await;
+        fixture.does_not_wake().await;
+    }
+    let mut fixture = Fixture::new().await;
+    fixture.chat = SessionId::new_v4();
+    fixture.does_not_wake().await;
+}
+
+/// A wake asks like any turn, and Stop ends it like any turn. After that nothing
+/// starts by itself, until the person writes again.
+#[tokio::test]
+async fn a_wake_waits_for_the_person_and_ends_with_his_stop() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    let file = fixture.dir.path().join("file");
+    let write = json!({ "path": file, "content": "x" });
+    fixture.next(Answer::Calls("write", write));
+    let job = fixture.job().await;
+    fixture.end(job).await;
+    wait_for("the question", async || {
+        (!fixture.state.permissions.read().await.is_empty()).then_some(())
+    })
+    .await;
+    let listed = crate::running::running(State(fixture.state.clone())).await;
+    let listed = listed.unwrap().0;
+    let text = &listed["needs_you"][0]["text"];
+    assert_eq!(*text, "Ocean woke this chat. It asks to use `write`.");
+    assert_eq!(listed["running"][0]["wake"], true);
+
+    let (turn, is_wake) = fixture.turn().await;
+    assert!(is_wake);
+    let _ = crate::cancel_request(State(fixture.state.clone()), axum::extract::Path(turn)).await;
+    fixture.is_free().await;
+    let ended = fixture.state.requests.read().await[&turn].status.state;
+    assert_eq!(ended, RequestState::Cancelled);
+    assert!(!file.exists());
+
+    fixture.does_not_wake().await;
+    // What came meanwhile is there when the person comes back.
+    fixture.say(json!({})).await;
+    let saved = fixture.saved();
+    assert_eq!(saved.matches("kind=\\\"job\\\"").count(), 2, "{saved}");
+    fixture.wake().await;
+}
+
+/// Stop on an idle chat, as `/stop` in the terminal sends it.
+#[tokio::test]
+async fn a_chat_that_was_stopped_at_rest_is_not_woken() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    let stop = ocean_store::StopMessages::SessionWithJobs(fixture.chat);
+    assert!(fixture.state.session_messages.try_stop(stop).await);
+    fixture.does_not_wake().await;
+}
+
+#[tokio::test]
+async fn a_chat_does_not_go_on_for_ever_without_a_word_from_the_person() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    for _ in 0..MOST_IN_A_ROW {
+        assert!(!fixture.saved().contains("times in a row"));
+        fixture.wake().await;
+    }
+    assert!(fixture.saved().contains("times in a row"));
+    fixture.does_not_wake().await;
+    fixture.say(json!({})).await;
+    fixture.wake().await;
+}
+
+#[tokio::test]
+async fn a_wake_that_no_model_answered_is_tried_again_and_brings_nothing_twice() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    fixture.next(Answer::Fails);
+    let job = fixture.job().await;
+    let begin = Utc::now().timestamp_millis();
+    fixture.end(job).await;
+    fixture.asked_again(1).await;
+    fixture.is_free().await;
+    assert_eq!(fixture.row(job).await.reply.as_deref(), Some("owed"));
+    let due = fixture.store(|store| store.due(0)).await;
+    assert!(due.next_ms.unwrap() >= begin + 60_000, "{due:?}");
+    assert_eq!(fixture.asked(), 2);
+
+    // A minute later. The chat has the result already.
+    let chat = fixture.chat;
+    let minute = Utc::now().timestamp_millis() + 120_000;
+    let wake = fixture
+        .store(move |store| store.begin_wake(chat, minute))
+        .await;
+    let text = message(&wake.unwrap(), false);
+    assert!(text.contains("got no answer"), "{text}");
+    fixture.say(json!({ "prompt": text })).await;
+    assert_eq!(fixture.saved().matches("kind=\\\"job\\\"").count(), 1);
+    assert_eq!(fixture.row(job).await.reply.as_deref(), Some("seen"));
+    fixture.rests().await;
+}
+
+/// Also when the model had answered and was at work: the turn itself is not continued.
+#[tokio::test]
+async fn a_wake_that_a_crash_cut_off_is_followed_by_another_one() {
+    for answered in [false, true] {
+        let mut fixture = Fixture::new().await;
+        fixture.say(json!({})).await;
+        if answered {
+            fixture.next(Answer::Calls("read", json!({ "path": "/nowhere" })));
+        }
+        fixture.next(Answer::Never);
+        let job = fixture.job().await;
+        fixture.end(job).await;
+        fixture.asked_again(1 + usize::from(answered)).await;
+        let reply = if answered { "seen" } else { "owed" };
+        assert_eq!(fixture.row(job).await.reply.as_deref(), Some(reply));
+
+        let asked = fixture.asked();
+        fixture.restart().await;
+        fixture.asked_again(asked).await;
+        fixture.rests().await;
+        assert_eq!(fixture.asked(), asked + 1);
+        let saved = fixture.saved();
+        assert_eq!(saved.matches("kind=\\\"job\\\"").count(), 1, "{saved}");
+        assert_eq!(saved.matches(wake::MARKER).count(), 2, "{saved}");
+        assert!(saved.contains("check what is already done"), "{saved}");
+        assert!(!saved.contains(ocean_core::CONTINUATION_MARKER));
+        assert_eq!(fixture.row(job).await.reply.as_deref(), Some("seen"));
+    }
+}
+
+/// Shutdown ends its last turns like a Stop, but nobody asked for it.
+#[tokio::test]
+async fn a_wake_that_a_shutdown_cut_off_is_followed_by_another_one() {
+    let mut fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    fixture.next(Answer::Calls("read", json!({ "path": "/nowhere" })));
+    fixture.next(Answer::Never);
+    let job = fixture.job().await;
+    fixture.end(job).await;
+    fixture.asked_again(2).await;
+    fixture.state.shutdown.cancel();
+    let (turn, _) = fixture.turn().await;
+    fixture.state.requests.read().await[&turn].cancel.cancel();
+    fixture.is_free().await;
+    // Nothing begins any more.
+    fixture.end(fixture.job().await).await;
+    assert_eq!(fixture.asked(), 3);
+
+    fixture.restart().await;
+    fixture.asked_again(3).await;
+    fixture.rests().await;
+    let saved = fixture.saved();
+    assert_eq!(saved.matches("kind=\\\"job\\\"").count(), 2, "{saved}");
+}
+
+/// It has the tools of the agent, and no others. When that is gone, or has no jobs, the
+/// chat waits for the person.
+#[tokio::test]
+async fn a_chat_that_ran_as_an_agent_wakes_as_that_agent() {
+    let fixture = Fixture::new().await;
+    let agents = fixture.dir.path().join("agents");
+    let tools = |tools: &str| {
+        let config = format!("tools = [{tools}]\n");
+        write_agent_fixture(&agents, "narrow", &config, None);
+    };
+    tools("\"read\", \"jobs\"");
+    let agent = json!({ "agent": "narrow", "require_named_agent": true });
+    fixture.say(agent.clone()).await;
+    let before = fixture.offered();
+    assert!(before.contains(&"read".into()) && !before.contains(&"bash".into()));
+    fixture.wake().await;
+    assert_eq!(fixture.offered(), before);
+
+    tools("\"read\"");
+    fixture.does_not_wake().await;
+    std::fs::remove_dir_all(agents.join("narrow")).unwrap();
+    fixture.does_not_wake().await;
+}

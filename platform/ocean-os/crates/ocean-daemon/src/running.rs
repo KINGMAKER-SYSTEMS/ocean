@@ -40,6 +40,9 @@ use crate::{
 /// A chat that ended badly longer ago does not need anybody any more.
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Before the text of an entry whose turn no person began.
+const WOKEN: &str = "Ocean woke this chat. ";
+
 /// A turn that runs now.
 #[derive(Serialize)]
 struct Running {
@@ -56,6 +59,8 @@ struct Running {
     last_event_ms: Option<i64>,
     /// The tool at work.
     tool: Option<String>,
+    /// Ocean started it by itself, for something that the chat waited for.
+    wake: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +263,8 @@ impl Facts {
                 folder: known.and_then(folder).map(str::to_owned),
             }
         };
+        let wakes = self.requests.iter().filter(|request| request.wake);
+        let wakes: HashSet<_> = wakes.map(|request| request.request_id).collect();
         let mut needs_you = Vec::new();
         for asked in self.permissions {
             let turn = about(asked.session_id, asked.request_id);
@@ -296,6 +303,11 @@ impl Facts {
                 })
                 .map(failure),
         );
+        for entry in &mut needs_you {
+            if entry.turn.is_some_and(|turn| wakes.contains(&turn)) {
+                entry.text.insert_str(0, WOKEN);
+            }
+        }
         needs_you.extend(self.logins.into_iter().map(empty_plan));
         needs_you.sort_by_key(|entry| Reverse(entry.since_ms));
         Overview { running, needs_you }
@@ -344,13 +356,16 @@ fn silence(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
 }
 
 fn failure((chat, ending): (SessionSummary, BadEnding)) -> NeedsYou {
-    let text = match (ending.outcome, ending.error) {
+    let mut text = match (ending.outcome, ending.error) {
         (TurnEnding::Interrupted, _) => "Ocean stopped while it was at work.".into(),
         (TurnEnding::MaxTurns, _) => "It used up its model rounds.".into(),
         (TurnEnding::Repeat, _) => "It kept repeating the same step.".into(),
         (_, Some(error)) => format!("It failed: {error}"),
         (_, None) => "It failed.".into(),
     };
+    if ending.wake {
+        text.insert_str(0, WOKEN);
+    }
     let turn = Turn {
         chat: Some(chat.id),
         id: ending.turn,
@@ -401,6 +416,7 @@ fn at_work(
         started_ms: started,
         last_event_ms: heard_ms.or(started),
         tool: signs.and_then(|signs| signs.tool),
+        wake: request.wake,
     }
 }
 

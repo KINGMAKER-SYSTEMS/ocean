@@ -1,13 +1,14 @@
 //! The one task that acts on saved messages (`session_messages.rs`).
 //!
-//! It starts the oldest queued message of each session that has nothing else to
-//! do, on the way of any other turn ([`agent_turn_admission`]). It tells the turns
+//! It wakes each idle chat that is owed results (`wakes.rs`). It starts the oldest
+//! queued message of each session that has nothing else to do. Both go the way of any
+//! other turn ([`agent_turn_admission`]). It tells the turns
 //! of messages that were stopped, and it ends messages that are past their
 //! deadline.
 //!
 //! It never looks around on a timer. It sleeps until a message was queued, was
-//! stopped or has ended, until the time of the nearest deadline or start, and,
-//! while a message waits for one, until a session or a turn slot is free.
+//! stopped or has ended, until the time of the nearest deadline, start or wake, and,
+//! while one of them waits for it, until a session or a turn slot is free.
 //!
 //! What it does follows from the table alone, so a restart loses nothing. A person
 //! who is faster takes the session, and the message goes on waiting. When
@@ -30,20 +31,20 @@ use super::{
     session_messages::{Outcome, SavedRequest, FIRST_RETRY, LAST_RETRY, LOOKUP_FAILED, NOT_SAVED},
     tell_turn_to_stop, turn_continuation,
     turn_limiter::TurnPermit,
-    AppState,
+    wakes, AppState,
 };
 
-/// The turn slots that queued messages leave to people.
+/// The turn slots that queued messages and wakes leave to people.
 pub(crate) const DISPATCH_RESERVED_SLOTS: usize = 4;
 
-/// What the messages that could not start wait for.
+/// What the turns that could not start wait for.
 #[derive(Default)]
 struct Blocked {
     slot: bool,
     session: bool,
 }
 
-/// Keeps messages from starting for a while after the table could not be used,
+/// Keeps turns from starting for a while after the table could not be used,
 /// longer each time.
 struct Pause {
     until: Option<Instant>,
@@ -100,7 +101,7 @@ async fn dispatch(state: AppState) {
             Ok(due) => {
                 next_ms = due.next_ms;
                 if pause.is_over() {
-                    blocked = start_ready(&state, due.ready, &mut starts);
+                    blocked = start_ready(&state, due.wakes, due.ready, &mut starts);
                 }
             }
             Err(error) => {
@@ -131,29 +132,51 @@ async fn until(ms: Option<i64>) {
     sleep(Duration::from_millis(left.try_into().unwrap_or(0))).await;
 }
 
+impl Blocked {
+    /// A turn slot and the session, if both are free and the session is not to go on
+    /// with another turn first. The lease goes with the start, so nothing starts twice.
+    fn seat(
+        &mut self,
+        state: &AppState,
+        session_id: SessionId,
+    ) -> Option<(TurnPermit, SessionOperationLease)> {
+        if self.slot || state.session_messages.is_interrupted(session_id) {
+            return None;
+        }
+        let permit = state
+            .turn_limiter
+            .try_acquire_leaving(DISPATCH_RESERVED_SLOTS);
+        let Some(permit) = permit else {
+            self.slot = true;
+            return None;
+        };
+        match state.runtime.try_session_operation(session_id) {
+            Ok(lease) => Some((permit, lease)),
+            Err(_) => {
+                self.session = true;
+                None
+            }
+        }
+    }
+}
+
 /// Start what has a free session and a free slot, each on a task of its own, so
-/// that a slow start holds nothing up.
+/// that a slow start holds nothing up. A result goes before new work.
 fn start_ready(
     state: &AppState,
+    owed: Vec<SessionId>,
     ready: Vec<(RequestId, SessionId)>,
     starts: &mut JoinSet<bool>,
 ) -> Blocked {
     let mut blocked = Blocked::default();
-    for (id, session_id) in ready {
-        if state.session_messages.is_interrupted(session_id) {
-            continue;
+    for session_id in owed {
+        if let Some((permit, lease)) = blocked.seat(state, session_id) {
+            starts.spawn(wakes::wake(state.clone(), permit, lease));
         }
-        let slots = &state.turn_limiter;
-        let Some(permit) = slots.try_acquire_leaving(DISPATCH_RESERVED_SLOTS) else {
-            blocked.slot = true;
-            break;
-        };
-        // The lease goes with the start, so nothing starts twice.
-        match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => {
-                starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
-            }
-            Err(_) => blocked.session = true,
+    }
+    for (id, session_id) in ready {
+        if let Some((permit, lease)) = blocked.seat(state, session_id) {
+            starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
         }
     }
     blocked

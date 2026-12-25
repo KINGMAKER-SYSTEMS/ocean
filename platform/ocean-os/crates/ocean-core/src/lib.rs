@@ -11,6 +11,7 @@ pub mod clients;
 mod inspect;
 mod permission;
 pub mod speech;
+pub mod wake;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
@@ -654,7 +655,8 @@ pub struct DurableSessionTurn {
     /// fail-on-restart sweep and is never continued by ordinary restart
     /// recovery. `"continuation"` marks a turn the daemon itself submitted to
     /// continue an interrupted one, so an interrupted continuation is settled
-    /// without scheduling another.
+    /// without scheduling another. `"wake"` marks one that the daemon started
+    /// for a result; after a restart it wakes the session again instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// Working directory the turn was resolved to at admission. Written with
@@ -731,6 +733,9 @@ pub enum SessionGoalUpdate {
 pub const TURN_ORIGIN_ROOM: &str = "room";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
 pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
+/// [`DurableSessionTurn::origin`] of a turn that Ocean started because something the
+/// session waited for had ended.
+pub const TURN_ORIGIN_WAKE: &str = "wake";
 /// First line of every restart continuation prompt, so the transcript shows
 /// plainly that the daemon (not the operator) submitted the turn. Nobody typed
 /// such a message, so it does not count as one.
@@ -1858,6 +1863,10 @@ pub struct RequestStatus {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+    /// Ocean started it by itself, because something that its session waited for has
+    /// ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake: bool,
 }
 
 /// Terminal error event retained in a request status snapshot.

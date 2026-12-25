@@ -43,6 +43,7 @@ use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::wake;
 
 mod session_list;
 mod session_pages;
@@ -864,15 +865,11 @@ pub enum AgentEvent {
     /// raw payload and an optional session `scope` (OCEAN-56). A scoped event
     /// (`scope: Some`) belongs to a session and is filtered like any
     /// session-bearing event; an unscoped one (`scope: None`) is council-wide
-    /// and only reaches the `?all=1` firehose. We don't render these yet, but
-    /// we name the variant so they deserialize cleanly instead of being mapped
-    /// to `Other` (or, on a stricter enum, failing) — then log + ignore them.
+    /// and only reaches the `?all=1` firehose. Only [`wake::EVENT`] is shown;
+    /// the others are logged and ignored.
     Extension {
         extension: String,
-        // Carried for completeness; per the variant doc above these aren't
-        // rendered yet (only logged), so the payload is wire-contract only.
         #[serde(default)]
-        #[allow(dead_code)]
         payload: Value,
         #[serde(default)]
         scope: Option<String>,
@@ -7500,6 +7497,24 @@ fn apply_event(
                 }
             });
         }
+        AgentEvent::Extension {
+            extension, payload, ..
+        } if extension == wake::EVENT => {
+            let wake = Turn::wake(payload["why"].as_str().unwrap_or_default());
+            turns.update(|turns| {
+                // Each kind of event has a queue, so the answer can be there first.
+                let is_its = |turn: &Turn| {
+                    turn.turn_id.is_some() && turn.turn_id.as_deref() == payload["turn_id"].as_str()
+                };
+                let at = turns.iter().position(is_its).unwrap_or(turns.len());
+                // A new connection can bring it again after the transcript.
+                let before = turns[..at].last();
+                if !before.is_some_and(|turn| turn.role == wake.role && turn.text() == wake.text())
+                {
+                    turns.insert(at, wake);
+                }
+            });
+        }
         AgentEvent::Extension { extension, .. } => {
             // Extension frames carry no transcript state, so there is nothing
             // to reduce into turns — log and move on. Longhouse (council)
@@ -8323,7 +8338,10 @@ fn turns_from_session_transcript(
             continue;
         }
         match entry.role.as_str() {
-            "user" => turns.push(Turn::user(entry.text)),
+            "user" => turns.push(match wake::why(&entry.text) {
+                Some(why) => Turn::wake(why),
+                None => Turn::user(entry.text),
+            }),
             "assistant" => {
                 let mut turn = Turn::assistant(format!("snapshot-{}", turns.len()));
                 if entry.is_error.unwrap_or(false) {
@@ -9518,6 +9536,45 @@ mod tests {
         .expect("permission snapshot decodes while ignoring args");
         assert_eq!(snapshot.tool, "bash");
         assert_eq!(snapshot.reason, "run a check");
+    }
+
+    /// Nobody typed what starts such a turn, neither now nor in the saved chat.
+    #[test]
+    fn a_wake_never_looks_like_something_the_person_wrote() {
+        let shown = |turns: &[Turn]| {
+            let rows = turns.iter().map(|turn| (turn.role, turn.text()));
+            rows.collect::<Vec<_>>()
+        };
+        let expected = [
+            (Role::Ocean, "Job 3 has ended.".to_owned()),
+            (Role::Assistant, "It is built.".to_owned()),
+        ];
+        let saved: Vec<SessionTranscriptEntry> = serde_json::from_value(json!([
+            { "role": "user", "text": format!("{} Job 3 has ended.\n\nGo on.", wake::MARKER) },
+            { "role": "assistant", "text": "It is built." },
+        ]))
+        .unwrap();
+        let (turns, _) = turns_from_session_transcript(saved, &[], &[]);
+        assert_eq!(shown(&turns), expected);
+
+        let daemon = wrapper_daemon();
+        daemon.session_id.set(Some("s1".into()));
+        let wake = || AgentEvent::Extension {
+            extension: wake::EVENT.into(),
+            payload: json!({ "turn_id": "t1", "why": "Job 3 has ended." }),
+            scope: Some("s1".into()),
+        };
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "It is built.".into(),
+            },
+        );
+        apply_test_event(&daemon, wake());
+        apply_test_event(&daemon, wake());
+        assert_eq!(daemon.turns.with_untracked(|turns| shown(turns)), expected);
     }
 
     #[test]

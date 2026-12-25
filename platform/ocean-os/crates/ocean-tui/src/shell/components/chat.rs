@@ -154,6 +154,8 @@ enum Turn {
         text: String,
         pending: bool,
     },
+    /// Ocean went on with the chat by itself, for this reason.
+    Woken(String),
     /// Assistant visible text (accumulates deltas).
     Assistant(String),
     /// Text Ocean itself wrote into the transcript: `/help`, `/beam`, an
@@ -2311,12 +2313,10 @@ impl ChatComponent {
         self.reset_session_steer_state();
         self.turns = msgs
             .into_iter()
-            .map(|m| {
-                if m.role == "user" {
-                    Turn::User(m.text)
-                } else {
-                    Turn::Assistant(m.text)
-                }
+            .map(|m| match ocean_core::wake::why(&m.text) {
+                _ if m.role != "user" => Turn::Assistant(m.text),
+                Some(why) => Turn::Woken(why.to_owned()),
+                None => Turn::User(m.text),
             })
             .collect();
         self.md.clear();
@@ -5658,6 +5658,12 @@ impl Component for ChatComponent {
                 AgentTurnEvent::Extension {
                     extension, payload, ..
                 } if extension == "advisor" => self.push_advisor(payload),
+                AgentTurnEvent::Extension {
+                    extension, payload, ..
+                } if extension == ocean_core::wake::EVENT => {
+                    let why = payload["why"].as_str().unwrap_or_default();
+                    self.turns.push(Turn::Woken(why.to_owned()));
+                }
                 _ => {}
             }
         }
@@ -5938,6 +5944,11 @@ impl Component for ChatComponent {
                     }
                     let mark = format!("{}steering: ", g("↳ ", "-> "));
                     lines.extend(typed_lines(Span::styled(mark, style), &text, style));
+                }
+                Turn::Woken(why) => {
+                    let style = Style::default().fg(theme::COMMENT);
+                    let mark = format!("{}Ocean goes on: ", g("↻ ", "* "));
+                    lines.extend(typed_lines(Span::styled(mark, style), why, style));
                 }
                 Turn::Assistant(s) | Turn::Notice(s) => {
                     let rendered = md.render_at(markdown_slot, s);
@@ -6690,6 +6701,29 @@ mod tests {
             payload,
             scope: None,
         }))
+    }
+
+    /// Nobody typed what starts such a turn, neither now nor in the saved chat.
+    #[test]
+    fn a_wake_never_looks_like_something_the_person_wrote() {
+        use ocean_core::wake::{EVENT, MARKER};
+        let why = "Job 3, `make`, ended: exit 0 (after 5 s).";
+        let mut live = ChatComponent::default();
+        live.update(&extension(EVENT, serde_json::json!({ "why": why })));
+        let mut saved = ChatComponent::default();
+        let text = format!("[TUI] [workspace: cwd /w]\n{MARKER} {why}\n\nGo on.");
+        let row = serde_json::json!({
+            "role": "user", "content": [{ "type": "text", "text": text }]
+        });
+        saved.load_history(crate::shell::sessions::history_from_messages(&[row]));
+        for mut chat in [live, saved] {
+            assert!(matches!(&chat.turns[..], [Turn::Woken(text)] if text == why));
+            let screen = render_chat_to_string(&mut chat, 80, 12);
+            assert!(
+                screen.contains("Ocean goes on: Job 3, `make`, ended"),
+                "{screen}"
+            );
+        }
     }
 
     #[test]

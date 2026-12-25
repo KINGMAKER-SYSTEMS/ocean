@@ -1339,7 +1339,8 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
     "turn": "91be...", "chat": "5f0c...", "title": "Fix the build",
     "client": "tui", "kind": "chat", "model": "claude-opus-5-5",
     "folder": "/home/ada/app", "state": "running",
-    "started_ms": 1798152000000, "last_event_ms": 1798152184000, "tool": "bash"
+    "started_ms": 1798152000000, "last_event_ms": 1798152184000, "tool": "bash",
+    "wake": false
   }],
   "needs_you": [{
     "id": "stuck:5f0c...:91be...:1798152184000", "kind": "stuck",
@@ -1353,8 +1354,10 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 Both lists have the newest entry first. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
 of `GET /v1/requests`. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
-its first words. A field that is not known is `null`; a title that is not known is
-empty.
+its first words. `wake` is true for a turn that [Ocean started by
+itself](SESSION_MESSAGES.md#wakes); what such a turn needs from a person begins with
+"Ocean woke this chat". A field that is not known is `null`; a title that is not known
+is empty.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
@@ -1378,9 +1381,10 @@ next key or click, but its question stays until somebody answers it.
 
 In a chat with a person, a long command does not hold up the turn: after two minutes,
 or as soon as a message waits for the turn, it goes on as a numbered job. The agent
-gets its result between two steps or with the next message of the chat. Ocean does not
-start a turn for it. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a
-job.
+gets its result between two steps, or in a turn that Ocean starts by itself when the
+chat is idle; in Zed, which would not show that turn, with your next message. Stop ends that turn like any other, and then the chat rests until you
+write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a job, and
+[Wakes](SESSION_MESSAGES.md#wakes) says when a chat goes on by itself.
 
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
 `/stop` kills all of them when no turn runs. Zed and the Surface clients cannot show or

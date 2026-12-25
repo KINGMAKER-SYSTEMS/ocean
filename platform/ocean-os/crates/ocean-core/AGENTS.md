@@ -28,7 +28,7 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - Keep protocol types free of daemon/runtime implementation details.
 - `clients.rs` is the one table of client names. Every question about a
   `client_type` (flag, harness profile, place in a list, whether a person types
-  or can answer, what the agent is told, which names may rename a chat) reads it;
+  or can answer, whether Ocean may wake its chats, what the agent is told, which names may rename a chat) reads it;
   add a field, never a second list. Flag and harness are part of saved chats' prompts, so changing
   one costs their prompt cache. A name is self-declared and must never decide a
   permission. Raise `VERSION` (`clients` in `/health`) when a sender has to know
@@ -65,6 +65,9 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `allow_session` would cover later calls of the tool. Offer that answer only then:
   otherwise it counts for the one call. `PermissionStatus.room` is the key of the
   room whose agent asks. Both are additive and absent when they say nothing.
+- `wake.rs` has the first words of the message with which Ocean wakes a chat, and
+  tells such a message apart. The web client includes the file by path, so it may use
+  only the standard library and no `crate::` path.
 - `permission.rs` decides what every screen shows of a waiting call: all fields,
   nothing cut, hidden characters as codes, the agent's own reason last. It also puts
   the answer in words, with the connected device that gave it. The web

@@ -313,7 +313,8 @@ target.
   policy. An `exact_model` turn is continued on the model its marker stores, and
   again as an exact-model turn. Admission stamps `TURN_ORIGIN_CONTINUATION` so an
   interrupted continuation is settled without scheduling another. Room work cards
-  are excluded. The continuation quotes the original request as fenced context. Its
+  are excluded, and so are wakes: `SessionMessages::open` plans another wake instead
+  (`wakes.rs`). The continuation quotes the original request as fenced context. Its
   client, `ocean-daemon-restart`, is a wake in `ocean_core::clients`, so the chat
   keeps its name, client text and tools, except structural edits: they need the
   decision token of a turn the person sent.
@@ -424,6 +425,8 @@ target.
   message while its session has an open row, a lease or an owed continuation, and
   leaves `DISPATCH_RESERVED_SLOTS` free. A tool list saved with the message travels
   in `MessageClaim`, never in a request, and is the strict list of every turn of it.
+  Before new work it wakes the idle sessions that are owed results (`wakes.rs`), by the
+  same slots and leases.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
   `TurnLimiter::freed`; both have this one listener. Whatever else can make a
@@ -507,8 +510,8 @@ target.
   - A row in `jobs` exists before the command starts. Without one the command runs
     without a job; it is never refused because a disk is full.
   - A result of a call goes away only after `JobHost::saved` has seen it in the session
-    file, and an owed one becomes `seen` only there, also one that the tool `jobs`
-    returned. `Jobs::adopt` settles what a killed
+    file. An owed one is `carried` there, also one that the tool `jobs` returned, and
+    `seen` once an answer of a model is saved after it. `Jobs::adopt` settles what a killed
     daemon left, before intake, and asks the session file whether a call has its result.
   - Dropping the call kills the command, except while the daemon shuts down.
   - Never hold the lock of the store while a thread waits or sleeps: every message and
@@ -520,6 +523,22 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
+- `wakes.rs` starts a turn in an idle chat when a job of it has ended.
+  `ocean-store/src/wakes.rs` plans the wakes, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#wakes) has the rules for people.
+  - What a chat is owed, and when, is in its rows (`reply_*`). A try is counted before it
+    begins and plans the next one, so nothing has to be written when it fails.
+  - `may_wake` is the only place that decides against a wake. Then `let_rest` leaves the
+    results to the next turn. A refused admission leaves the planned tries alone.
+  - Only a saved stop counts as the person's (`stopped_chats`): the session file says
+    `cancelled` for a shutdown as well.
+  - A turn is a wake when Ocean started it (`held_lease`) under the name `ocean-wake`.
+    It has no row, its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
+    Its message starts with `ocean_core::wake::MARKER`, and every screen and every rule
+    about what a person typed tells it by that.
+  - It has no decision token, like a continuation: its questions wait for the person,
+    and `check_explicit` denies.
+  Verify with `--bin ocean-daemon wakes::`.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.
@@ -574,7 +593,7 @@ target.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
 - `running.rs` owns `GET /v1/running` and `POST /v1/running/seen`: one entry per
   request that did not end, joined with the session index, and what needs a
-  person (`question`, `failed`, `stuck`, `plan_empty`). It keeps no clock and no
+  person (`question`, `failed`, `stuck`, `plan_empty`). Both say which turns are wakes. It keeps no clock and no
   table of its own: `AgentRuntime::turn_signs` says when a turn was last heard and
   whether that counts as silent, and `session_overview` which last turns ended
   badly. A chat counts as failed for seven days, if it is a person's

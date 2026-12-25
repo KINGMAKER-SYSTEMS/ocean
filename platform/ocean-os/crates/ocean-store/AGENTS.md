@@ -39,6 +39,12 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   so it never holds up a queued message, and `running`, `list` and the start of the
   daemon leave it out. `StopMessages` says which stops reach jobs. A number is never
   given out twice.
+- `src/wakes.rs` plans when Ocean wakes a chat for a result that it is owed
+  (`reply_after_ms`), counts the tries, and keeps when somebody last stopped a chat
+  (`stopped_chats`, written by `stop` in its transaction). A result stays `owed` until a
+  model has answered, also while a wake carries it, because an older Ocean looks for
+  `owed` only. Rows of any kind can use it: whoever ends one calls `plan_on`. Verify with
+  `cargo test --locked -p ocean-store --lib wakes`.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is

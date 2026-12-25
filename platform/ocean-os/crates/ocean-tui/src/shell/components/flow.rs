@@ -155,7 +155,11 @@ impl Row<'_> {
                     _ => "working",
                 });
                 let folder = turn.folder.as_deref().and_then(last_name);
-                [turn.model.clone(), Some(doing.to_owned()), folder]
+                let doing = match turn.wake {
+                    true => format!("woken by Ocean, {doing}"),
+                    false => doing.to_owned(),
+                };
+                [turn.model.clone(), Some(doing), folder]
             }
             Self::Program(session) => {
                 let program = match session.program.as_str() {

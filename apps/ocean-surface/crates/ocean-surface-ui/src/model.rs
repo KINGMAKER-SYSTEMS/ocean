@@ -16,6 +16,8 @@ pub type CallId = String;
 pub enum Role {
     User,
     Assistant,
+    /// Ocean went on with the chat by itself. The text says why.
+    Ocean,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +81,23 @@ impl Turn {
             role: Role::User,
             blocks: vec![Block::Text(text.into())],
         }
+    }
+
+    /// Why Ocean went on by itself.
+    pub fn wake(why: &str) -> Self {
+        Self {
+            role: Role::Ocean,
+            ..Self::user(why)
+        }
+    }
+
+    /// What was written in it.
+    pub fn text(&self) -> String {
+        let texts = self.blocks.iter().filter_map(|block| match block {
+            Block::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>().join("\n")
     }
 
     pub fn assistant(turn_id: TurnId) -> Self {

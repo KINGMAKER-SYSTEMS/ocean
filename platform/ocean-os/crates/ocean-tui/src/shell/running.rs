@@ -50,6 +50,9 @@ pub struct RunningTurn {
     pub started_ms: Option<i64>,
     /// The tool at work.
     pub tool: Option<String>,
+    /// Ocean started it by itself. An older daemon never does.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 /// Something that waits for a person.
