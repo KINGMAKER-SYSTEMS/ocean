@@ -1695,13 +1695,17 @@ ships today and are updated slice by slice.
   dot-segment refusal, 4 KiB body cap, key via `owner_operator_key` so
   `OCEAN_SURFACE_AUTH=off` attaches nothing and the daemon keeps refusing;
   upstream built fresh so Cookie/Origin/Referer/forged operator headers never
-  pass); Tauri calls `host::coding_plan_request(kind, provider, attempt)` with
+  pass); Tauri calls `host::coding_plan_request(kind, ids)` with
   a fixed `kind` (`list`, `login_start`, `login_poll`, `login_cancel`,
   `logout`) and the shell (`crates/ocean-tauri/src/coding_plans.rs`) builds
   the method and path itself over the shared `daemon_transport.rs`
   (`Method::Delete` added for cancel; ids restricted to `[A-Za-z0-9_-]{1,64}`).
   The Chrome extension has neither, so `coding_plans::supported()` hides the
   command, the overflow row and the panel there.
+- Below the main login a row shows its backups, from `accounts` in the daemon's list, each
+  with Sign out. "Add backup" asks for a name and signs in with `?account={name}`, the only
+  query that the proxy and the shell pass, and only on login and logout. The daemon refuses
+  an account that is signed in already (`same_account`).
 - Sign-in opens a blank tab synchronously in the click (popup-blocker safe,
   `opener` severed) and points it at `authorize_url` once the daemon
   answers; on Tauri `host::open_external_url` hands the URL to the OS

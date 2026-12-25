@@ -3647,7 +3647,7 @@ mod tests {
             let headers = req.headers();
             axum::Json(serde_json::json!({
                 "method": req.method().as_str(),
-                "path": req.uri().path(),
+                "path": req.uri().to_string(),
                 "operator": headers.get("x-ocean-operator").and_then(|v| v.to_str().ok()),
                 "cookie": headers.contains_key(header::COOKIE),
                 "origin": headers.contains_key(header::ORIGIN),
@@ -3690,6 +3690,7 @@ mod tests {
                 ("GET", "/v1/auth/providers/claude/login/abc123"),
                 ("DELETE", "/v1/auth/providers/claude/login/abc123"),
                 ("POST", "/v1/auth/providers/codex/logout"),
+                ("POST", "/v1/auth/providers/codex/login?account=work"),
             ] {
                 let mutating = method != "GET";
                 let forged = || {

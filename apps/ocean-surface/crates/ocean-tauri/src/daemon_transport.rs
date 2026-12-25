@@ -267,6 +267,8 @@ impl Method {
 pub(crate) struct DaemonRequest {
     method: Method,
     path: String,
+    /// The backup login that the request is about, as `?account=`. The only query.
+    account: Option<String>,
     body: Option<String>,
     operator: bool,
 }
@@ -277,6 +279,7 @@ impl DaemonRequest {
         Self {
             method,
             path,
+            account: None,
             body,
             operator: false,
         }
@@ -287,8 +290,22 @@ impl DaemonRequest {
         Self {
             method,
             path,
+            account: None,
             body,
             operator: true,
+        }
+    }
+
+    pub(crate) fn about(mut self, account: Option<String>) -> Self {
+        self.account = account;
+        self
+    }
+
+    /// The path as it is sent.
+    fn target(&self) -> String {
+        match &self.account {
+            Some(name) => format!("{}?account={name}", self.path),
+            None => self.path.clone(),
         }
     }
 
@@ -303,6 +320,11 @@ impl DaemonRequest {
         self.path.starts_with("/v1/")
             && self.path.bytes().all(|b| b.is_ascii_graphic())
             && !self.path.contains(['?', '#'])
+            && self
+                .account
+                .iter()
+                .flat_map(|name| name.bytes())
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 }
 
@@ -383,7 +405,7 @@ impl DaemonTransport {
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {endpoint}\r\nAccept: application/json\r\nConnection: close\r\n",
             request.method.as_str(),
-            request.path,
+            request.target(),
         );
         if let Some(body) = body {
             head.push_str(&format!(

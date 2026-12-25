@@ -327,7 +327,7 @@ Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
   `POST /v1/auth/providers/codex/login?account=2` (also `claude` and `chatgpt`), or
-  with `/login codex 2` in the TUI. Use a browser profile signed in to the second
+  with `/login codex 2` in the TUI or "Add backup" under Coding plans in the web app. Use a browser profile signed in to the second
   account: an account that is signed in already is refused (`same_account`), because
   it would share the limits. (A Claude login saved by an earlier Ocean does not say
   which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
