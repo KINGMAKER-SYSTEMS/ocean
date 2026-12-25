@@ -1,0 +1,371 @@
+use std::collections::BTreeSet;
+use std::process::Command;
+use std::time::SystemTime;
+
+use ocean_core::{RequestId, SessionId};
+use ocean_store::{Job, JobEnd, JobState, SessionMessageState, SessionMessageStore};
+use tempfile::TempDir;
+
+use super::*;
+use crate::jobs::{tests::this_program, Place};
+
+const FILE: u64 = 1_000_000;
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// An Ocean with something of every kind, most of it from ten days ago. The names of
+/// what must never go say why.
+struct Ocean {
+    folder: TempDir,
+    keeper: Keeper,
+}
+
+fn days(n: u32) -> Duration {
+    DAY * n
+}
+
+/// Writes a file that looks as if it was written `age` ago.
+fn write(path: &Path, content: &[u8], age: Duration) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+    date_back(path, age);
+}
+
+fn date_back(path: &Path, age: Duration) {
+    let file = fs::File::open(path).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+}
+
+impl Ocean {
+    fn new(folder: TempDir, limit: u64) -> Self {
+        let home = folder.path().canonicalize().unwrap();
+        let (config, state) = (home.join("config"), home.join(".local/state/ocean"));
+        fs::create_dir_all(&config).unwrap();
+        let places = Places::new(&config, &state).unwrap();
+        let file = vec![1; FILE as usize];
+        for name in [
+            "sessions/work/a-chat.json",
+            "rooms.db",
+            "room-attachments/room/a-room-file",
+            "memory.sqlite",
+            "skills/a-skill/SKILL.md",
+            "artifacts/holiday.jpg",
+            "artifacts/chat/not-of-ocean.txt",
+        ] {
+            write(&config.join(name), &file, days(10));
+        }
+        write(
+            &config.join("artifacts/chat/a1-1.artifact"),
+            &file,
+            HOUR * 2,
+        );
+
+        for (number, age) in [
+            (1, days(10)),
+            (2, days(5)),
+            (3, days(2)),
+            (4, HOUR * 3),
+            (5, HOUR * 2),
+        ] {
+            let time = (Utc::now() - age).format("%Y-%m-%dT%H-%M-%SZ");
+            let copy = places.copies.join(format!("{number:06}-{time}"));
+            write(&copy.join(format!("copy-{number}.gz")), &file, age);
+        }
+        write(
+            &places.copies.join("2019-07-holiday/photo"),
+            &file,
+            days(10),
+        );
+
+        let messages = SessionMessageStore::open(home.join("messages.db")).unwrap();
+        let jobs = ocean_store::places::jobs(&state, &config).unwrap();
+        let place = Place {
+            root: jobs.clone(),
+            runner: this_program(),
+        };
+        for name in ["job-read", "job-unread", "job-running"] {
+            let number = add_job(&messages, name);
+            let id = number.1.simple().to_string();
+            let folder = jobs.join(format!("{}-{}", number.0, &id[..8]));
+            write(&folder.join(name), &file, days(5));
+            date_back(&folder, days(5));
+        }
+        write(&jobs.join("2019-holiday/photo"), &file, days(10));
+        date_back(&jobs.join("2019-holiday"), days(10));
+
+        let updater = home.join(PROGRAMS);
+        write(&updater.join("ocean-daemon-0a1b"), &file, days(10));
+        fs::create_dir(updater.join("update")).unwrap();
+        let target = home.join(BUILD).join("src/platform/ocean-os/target");
+        // Of everything, this takes the most.
+        let build = vec![1; 4 * FILE as usize];
+        write(&target.join("release/build-of-the-updater"), &build, DAY);
+        let tag = b"Signature: 8a477f597d28d172789f06886806bc55\n# made by cargo";
+        write(&target.join("CACHEDIR.TAG"), tag, days(10));
+        let not_from_cargo = home.join(BUILD).join("src/apps/ocean-surface/target");
+        write(&not_from_cargo.join("not-from-cargo"), &file, days(10));
+
+        let stop = CancellationToken::new();
+        let store = Arc::new(Mutex::new(messages));
+        let keeper = Keeper {
+            places: Arc::new(places),
+            home: Some(home),
+            limit: Some(limit),
+            jobs: Jobs::new(store, Arc::default(), Some(place), stop.clone()),
+            undo: None,
+            stop,
+            report: Box::leak(Box::new(Report::new())),
+        };
+        Self { folder, keeper }
+    }
+
+    fn target(&self) -> PathBuf {
+        let build = self.folder.path().join(BUILD);
+        build.join("src/platform/ocean-os/target")
+    }
+
+    /// The names of all files, without their folders.
+    fn files(&self) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let mut folders = vec![self.folder.path().to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    files.insert(entry.file_name().into_string().unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// What a look at the disk deletes.
+    async fn deleted(&self) -> Vec<String> {
+        let before = self.files();
+        self.keeper.look().await;
+        before.difference(&self.files()).cloned().collect()
+    }
+
+    fn limited(&self) -> u64 {
+        let last = self.keeper.report.last.lock().unwrap();
+        last.as_ref().unwrap().limited_bytes
+    }
+
+    fn is_over(&self) -> bool {
+        self.keeper.report.over_the_limit.load(Relaxed)
+    }
+}
+
+/// A job in the background that `name` says the state of. It began five days ago.
+fn add_job(store: &SessionMessageStore, name: &str) -> (i64, RequestId) {
+    let at = (Utc::now() - days(5)).timestamp_millis();
+    let job = Job {
+        number: 0,
+        id: RequestId::new_v4(),
+        session: SessionId::new_v4(),
+        turn: RequestId::new_v4(),
+        call: "call".into(),
+        message: None,
+        device: None,
+        command: name.into(),
+        folder: "/project".into(),
+        state: JobState::Running,
+        exit: None,
+        started_ms: at,
+        finished_ms: None,
+        background: true,
+    };
+    let number = store.create_job(&job, 64).unwrap().unwrap();
+    store.detach_job(job.id).unwrap();
+    if name != "job-running" {
+        let end = JobEnd {
+            state: JobState::Ended,
+            exit: Some(0),
+            finished_ms: at,
+            message_state: SessionMessageState::Done,
+            reason: None,
+            result: "{}".into(),
+        };
+        store.finish_job(job.id, &end).unwrap();
+    }
+    if name == "job-read" {
+        store.told_about_jobs(&[job.id], &[]).unwrap();
+    }
+    (number, job.id)
+}
+
+fn temporary() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+#[tokio::test]
+async fn the_oldest_goes_first_and_only_until_there_is_room() {
+    let mut ocean = Ocean::new(temporary(), u64::MAX);
+    assert_eq!(ocean.deleted().await, [""; 0]);
+    let all = ocean.limited();
+
+    // What the updater can make again goes before anything else.
+    ocean.keeper.limit = Some(all - FILE / 2);
+    assert_eq!(
+        ocean.deleted().await,
+        ["CACHEDIR.TAG", "build-of-the-updater"]
+    );
+    // The copies of ten and five days ago, and what a job printed five days ago, but
+    // not what is two days old.
+    ocean.keeper.limit = Some(ocean.limited() - 1);
+    assert_eq!(
+        ocean.deleted().await,
+        ["copy-1.gz", "copy-2.gz", "job-read"]
+    );
+    assert!(!ocean.is_over());
+    assert_eq!(ocean.deleted().await, [""; 0]);
+    // A broken `[storage]` is no reason to delete anything.
+    ocean.keeper.limit = None;
+    assert_eq!(ocean.deleted().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn nothing_that_is_protected_goes_however_low_the_limit() {
+    let ocean = Ocean::new(temporary(), 1);
+    ocean.keeper.look().await;
+    let left = ocean.files().into_iter();
+    let left: Vec<_> = left
+        .filter(|name| !name.starts_with("messages.db"))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            "SKILL.md",
+            "a-chat.json",
+            "a-room-file",
+            "copy-5.gz",
+            "holiday.jpg",
+            "job-running",
+            "job-unread",
+            "last-check",
+            "memory.sqlite",
+            "not-from-cargo",
+            "not-of-ocean.txt",
+            "ocean-daemon-0a1b",
+            "photo",
+            "rooms.db",
+        ]
+    );
+    let photos = ["copies", "jobs"].map(|kind| {
+        let folder = ocean.keeper.places.state.join(kind);
+        let mut own = fs::read_dir(folder).unwrap();
+        let mut inside = fs::read_dir(own.next().unwrap().unwrap().path()).unwrap();
+        inside.any(|entry| entry.unwrap().path().join("photo").exists())
+    });
+    assert_eq!(photos, [true, true]);
+    assert!(ocean.is_over());
+    let problems = ocean.keeper.report.problems();
+    assert!(problems.contains(&"storage-limit"), "{problems:?}");
+}
+
+#[test]
+fn a_build_is_left_alone_while_an_update_runs() {
+    let ocean = Ocean::new(temporary(), 1);
+    let home = ocean.folder.path();
+    let lock = home.join(PROGRAMS).join("update/.lock");
+    fs::create_dir(&lock).unwrap();
+    remove_build(home).unwrap();
+    assert!(ocean.target().exists());
+    fs::remove_dir(&lock).unwrap();
+
+    // One that a stopped daemon had begun to delete.
+    let half = home.join(BUILD).join("old-build-daemon/half");
+    write(&half, b"", MINUTE);
+    remove_build(home).unwrap();
+    assert!(!ocean.target().exists() && !half.exists());
+    assert!(!lock.exists());
+
+    // It works without an updater, and does not follow a link out of the build.
+    let elsewhere = home.join("elsewhere");
+    write(
+        &elsewhere.join("CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55",
+        MINUTE,
+    );
+    std::os::unix::fs::symlink(&elsewhere, ocean.target()).unwrap();
+    fs::remove_dir_all(home.join(PROGRAMS)).unwrap();
+    remove_build(home).unwrap();
+    assert!(elsewhere.join("CACHEDIR.TAG").exists());
+}
+
+/// A disk of 60 MB, which goes with it.
+struct SmallDisk(TempDir);
+
+impl SmallDisk {
+    /// `None` where this test must not mount one: it does so only on the throwaway
+    /// machines that test pull requests.
+    fn new() -> Option<Self> {
+        if !cfg!(target_os = "linux") || std::env::var_os("CI").is_none() {
+            return None;
+        }
+        let folder = temporary();
+        // SAFETY: always succeeds.
+        let user = unsafe { libc::geteuid() };
+        let mounted = Command::new("sudo")
+            .args(["-n", "mount", "-t", "tmpfs", "-o"])
+            .arg(format!("size=60m,mode=700,uid={user}"))
+            .args([Path::new("tmpfs"), folder.path()])
+            .status();
+        mounted
+            .is_ok_and(|status| status.success())
+            .then_some(Self(folder))
+    }
+}
+
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        // `-l`, because a database on it can still be open.
+        let _ = Command::new("sudo")
+            .args(["-n", "umount", "-l"])
+            .arg(self.0.path())
+            .status();
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_gets_room_again_and_loses_nothing_that_is_protected() {
+    let Some(disk) = SmallDisk::new() else {
+        eprintln!("skipped: no small disk can be made here");
+        return;
+    };
+    let ocean = Ocean::new(tempfile::tempdir_in(disk.0.path()).unwrap(), 1);
+    let filler = ocean.folder.path().join("somebody-elses-film");
+    let mut film = fs::File::create(&filler).unwrap();
+    let error = loop {
+        if let Err(error) = io::Write::write_all(&mut film, &[1; 4096]) {
+            break error;
+        }
+    };
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    let size = film.metadata().unwrap().len();
+
+    let deleted = ocean.deleted().await;
+    for name in [
+        "build-of-the-updater",
+        "copy-4.gz",
+        "job-read",
+        "a1-1.artifact",
+    ] {
+        assert!(deleted.contains(&name.to_owned()), "{name}: {deleted:?}");
+    }
+    let left = ocean.files();
+    for name in [
+        "a-chat.json",
+        "rooms.db",
+        "copy-5.gz",
+        "job-unread",
+        "job-running",
+        "photo",
+    ] {
+        assert!(left.contains(name), "{name}: {left:?}");
+    }
+    assert_eq!(fs::metadata(&filler).unwrap().len(), size);
+    let problems = ocean.keeper.report.problems();
+    assert_eq!(problems, ["disk-low", "storage-limit"]);
+}

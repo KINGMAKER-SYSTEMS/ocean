@@ -90,12 +90,21 @@ fn first_delay(since_last_check: Option<Duration>) -> Duration {
 
 fn round(copies: &mut Copies, second_disk: Option<&Path>, stop: &CancellationToken) {
     let stopped = || stop.is_cancelled();
-    let copy = copies.round(false, &stopped).and_then(complete);
+    let enough = enough_for_now(copies.since_newest(), crate::storage::disk_is_low());
+    let copy = (!enough).then(|| copies.round(false, &stopped).and_then(complete));
     let second = second_disk.map_or(Ok(None), |folder| copies.to_second_disk(folder, &stopped));
     if !stopped() {
-        COPY.report(copy);
+        if let Some(copy) = copy {
+            COPY.report(copy);
+        }
         SECOND_DISK.report(second);
     }
+}
+
+/// On a disk that is almost full, one copy a day has to do.
+fn enough_for_now(since_newest: Option<Duration>, disk_is_low: bool) -> bool {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    disk_is_low && since_newest.is_some_and(|since| since < DAY)
 }
 
 /// A copy that misses something counts as failed. `last-check` names all of it.
@@ -157,7 +166,7 @@ pub(crate) fn claim_data() -> Result<()> {
     Ok(())
 }
 
-fn places() -> Result<Places> {
+pub(crate) fn places() -> Result<Places> {
     let state = ocean_providers::default_state_dir().context("there is no state folder")?;
     Places::new(&config_dir_from_env(), &state)
 }
@@ -188,6 +197,15 @@ mod tests {
         assert_eq!(first_delay(Some(minutes(2))), minutes(13));
         assert_eq!(first_delay(Some(minutes(15))), FIRST_DELAY);
         assert_eq!(first_delay(Some(minutes(600))), FIRST_DELAY);
+    }
+
+    #[test]
+    fn an_almost_full_disk_gets_one_copy_a_day() {
+        let hours = |n: u64| Some(Duration::from_secs(n * 60 * 60));
+        assert!(enough_for_now(hours(23), true));
+        assert!(!enough_for_now(hours(24), true));
+        assert!(!enough_for_now(None, true), "there is none");
+        assert!(!enough_for_now(hours(1), false));
     }
 
     #[test]

@@ -84,6 +84,7 @@ The exit code is 0, 1 for a warning or 2 for a failure.
 | `version` | How far this `ocean` and the running daemon are behind `main`. It asks GitHub, and is a warning without internet |
 | `updater` | The last result of `ops/update-ocean-daemon.sh` |
 | `disk` | A warning below 5 GB of free space, a failure below 1 GB |
+| `space` | What takes up the space, one line for each kind of data with its size, its folder and what deletes it; see [Disk space](#disk-space) |
 | `copies` | When the last [copy](#copies) was checked, what it could not read, and an unfinished restore |
 | `logins` | The names of the providers that this terminal has a login for |
 | `settings` | What in `ocean.toml` is [not in effect](OCEAN_RUNTIME_OPERATOR_GUIDE.md#mistakes-in-oceantoml), one line for each, without its content |
@@ -673,7 +674,8 @@ The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
 that stands in a chat or in an agent's own text is copied with it.
 
 - All copies from the last 2 hours are kept, then the last one of each hour for
-  24 hours and the last one of each day for 14 days. What you delete in Ocean can
+  24 hours and the last one of each day for 14 days, unless the
+  [limit](#disk-space) needs their space. What you delete in Ocean can
   stay in the copies that long.
 - Without a change there is no new copy. `last-check` has the time of the last
   round, and a line for everything that round could not read.
@@ -781,15 +783,19 @@ read by whoever has the disk.
 On macOS and Linux the daemon refuses a folder on the disk of the system or of
 the data. That is how it notices that the second disk is not connected.
 
-### When a copy fails
+### Codes for what is wrong
 
-`problems` in `/health` then has a code, and the daemon log has the reason. The
-code disappears after the next round that works. A mistake in `[copies]` is in
+`problems` in `/health` and `GET /v1/status` has a code for each thing that needs you,
+and the daemon log has the reason. A code disappears after the next round, or the next
+look at the disk, that finds nothing wrong. A mistake in `[copies]` is in
 `settings_problems` instead.
 
 | Code | Meaning |
 |---|---|
 | `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
+| `disk-low` | Less than 5 GB are free, so only one copy a day is made; see [Disk space](#disk-space). |
+| `storage-limit` | What Ocean deletes by itself needs more than its limit, and the rest of it cannot go yet. |
+| `delete-guard-broken` | Bash refuses every command; see [When it is `broken`](#when-it-is-broken). |
 | `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the folder is on the disk of the system. |
 
 ### Databases from a newer Ocean
@@ -842,6 +848,51 @@ Every `grep` result names its engine in the event stream, as `search.engine` in
 `result.metadata_json`. For `native` the number of files searched and the reasons
 for skipping others stand next to it.
 
+## Disk space
+
+`ocean doctor` names everything that Ocean has on the disk. `GET /v1/status` has the
+same without folders, from the last look of the daemon: it takes one 20 seconds after
+it starts and then every hour, slowly and beside its work. `all_right` there is `true`
+when `problems` and `settings_problems` are empty.
+
+These kinds are deleted by Ocean itself:
+
+| Kind | Deleted |
+|---|---|
+| [Copies](#copies) of the data | after 14 days, most of them earlier |
+| [Undo record](#undo-record) | after 14 days, earlier above 2 GB |
+| Output of [commands in the background](SESSION_MESSAGES.md#jobs) | after 7 days |
+| Downloads of private browsers | after 7 days |
+| Private browsers | when they close, or at the next start after a crash |
+| Long results of tools (`artifacts`) | after a day |
+| Programs of the updater | by the updater, all but the newest four |
+| Source and build of the updater (`~/.local/share/ocean-daemon`) | the build, when the limit is reached |
+| Logs | beyond 120 MB |
+
+Together they may take up 10 GB. When they need more, the daemon deletes the build of
+the updater, unless an update runs; the next one starts from the source. If that is
+not enough, everything older than 7 days goes, then 3 days, one day, 6 hours and one
+hour, until a tenth of the limit is free. Another limit, in GB, goes into
+`<config_dir>/ocean.toml` and counts from the next start:
+
+```toml
+[storage]
+limit_gb = 40
+```
+
+The limit never deletes the newest copy, what the last day changed in the undo record,
+a job that runs or whose result its chat has not read, or files that Ocean did not
+make. All other data, such as chats, notes, rooms with their files and agents, does not
+count and is never deleted for it. If that leaves too much, `problems` in `/health` has
+`storage-limit`. With a mistake in `[storage]` there is no limit.
+
+Below 5 GB of free space `problems` has `disk-low`, and Ocean makes only one copy a day
+instead of one every 15 minutes. `ocean-daemon --copy-now` still makes one at once.
+
+What you can delete yourself: single chats, the `replaced-` and `restored-` folders of
+[`ocean restore`](#put-a-copy-back), and the copies of an Ocean that is gone. Only the
+updater's own folder is looked at, not one that `OCEAN_UPDATE_REPO` names.
+
 ## Undo record
 
 Ocean keeps a private record of what every turn changes in a project, so that a
@@ -893,8 +944,9 @@ A tool waits until the copy before it is made. The first copy of a large project
 can take several seconds, later ones much less. After 30 seconds the tool runs
 without a record. It also does when Git is missing or the disk is full.
 
-The record is kept for 14 days. If it needs more than 2 GB, older turns go
-sooner, but what the last day changed always stays. The daemon cleans up ten
+The record is kept for 14 days. If it needs more than 2 GB, or all of Ocean more than
+its [limit](#disk-space), older turns go sooner, but what the last day changed always
+stays. The daemon cleans up ten
 minutes after it starts and then once a day. So a file that you delete from a
 project stays in the record for about two weeks. To erase the record at once,
 stop the daemon and delete the `undo` folder.

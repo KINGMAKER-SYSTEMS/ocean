@@ -552,6 +552,17 @@ target.
   a daemon whose `/health` waits. Verify with
   `cargo test --locked -p ocean-daemon --test copies`, which restores a real
   daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
+- `storage.rs` looks at the disk 20 seconds after the start and then every hour, in
+  `spawn_blocking` with a break after each folder, and keeps the last result for
+  `GET /v1/status` (`status.rs`). When everything that `ocean_store::storage` calls
+  `limited` needs more than `[storage] limit_gb`, it shortens the age for all of it,
+  step by step. It deletes only through the clean-up of each part (`Jobs::clean_up_read`,
+  `UndoStore::keep_only`, `snapshot::remove_before`, ...), which knows what may never
+  go; a new part needs such a function. The build of the updater goes first, under the
+  updater's own lock and only with Cargo's `CACHEDIR.TAG`. Without a usable `[storage]`
+  nothing is deleted. `status::problems` is the one list of codes, for `/health` too.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon storage` and
+  `--test status`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

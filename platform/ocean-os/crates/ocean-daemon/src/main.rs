@@ -251,6 +251,10 @@ mod session_inspect;
 mod session_messages;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+/// `GET /v1/status`: whether everything is all right, and what takes up the space.
+mod status;
+/// One limit for everything that Ocean deletes by itself.
+mod storage;
 /// Tool servers (MCP) and their states, read-only.
 mod tool_servers;
 mod turn_agent;
@@ -880,6 +884,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
         .route("/v1/host-sessions", get(host_sessions::list))
+        .route("/v1/status", get(status::status))
         .route("/v1/running", get(running::running))
         .route("/v1/running/seen", post(running::seen))
         .route("/v1/agent/turns", post(agent_turn))
@@ -1588,6 +1593,13 @@ async fn serve() -> anyhow::Result<()> {
     let copies = state.runtime.settings().config.copies.as_ref();
     let second_disk = copies.map(|copies| copies.second_disk.clone());
     tokio::spawn(copies::run(second_disk, state.shutdown.clone()));
+    let limit = state.runtime.settings().config.storage.as_ref();
+    tokio::spawn(storage::run(
+        limit.map(|storage| storage.limit_bytes()),
+        Arc::clone(&state.session_messages.jobs),
+        undo_store.clone(),
+        state.shutdown.clone(),
+    ));
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp
@@ -2193,6 +2205,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/identity",
         "GET /v1/host",
         "GET /v1/host-sessions",
+        "GET /v1/status",
         "GET /v1/running",
         "POST /v1/running/seen",
         "POST /v1/agent/turns",
@@ -2416,6 +2429,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/identity",
             "GET /v1/host",
             "GET /v1/host-sessions",
+            "GET /v1/status",
             "GET /v1/running",
             "POST /v1/running/seen",
             "POST /v1/agent/turns",
@@ -2819,7 +2833,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
-        problems: copies::problems(),
+        problems: status::problems(),
         settings_problems: state.runtime.settings_problems(),
         web_app: state.door.has_app(),
     })
@@ -34293,7 +34307,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 207 = 158 (through local background Ollama preloading, #1026) plus
+        // 208 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34303,10 +34317,10 @@ esac
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
         // the two undo routes, the one that discards a refused room message, the
-        // two of an agent's renewal and the list of hooks.
+        // two of an agent's renewal, the list of hooks and GET /v1/status.
         assert_eq!(
             banner.len(),
-            207,
+            208,
             "route baseline changed; review the manifest"
         );
 

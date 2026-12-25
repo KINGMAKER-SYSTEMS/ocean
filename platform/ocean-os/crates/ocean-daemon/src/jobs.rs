@@ -420,24 +420,35 @@ impl Jobs {
 
     /// Delete what jobs printed a week ago, and folders that no job has.
     pub(crate) async fn clean_up(self: &Arc<Self>) {
+        let week = Duration::from_secs(u64::from(LOG_DAYS) * 24 * 60 * 60);
+        self.delete_older(week, SessionMessageStore::old_jobs).await;
+    }
+
+    /// The same for what is older than `age`, but nothing that its chat has not read.
+    pub(crate) async fn clean_up_read(self: &Arc<Self>, age: Duration) {
+        self.delete_older(age, SessionMessageStore::read_jobs).await;
+    }
+
+    async fn delete_older(
+        self: &Arc<Self>,
+        age: Duration,
+        jobs_before: fn(&SessionMessageStore, i64) -> StoreResult<Vec<Job>>,
+    ) {
         let jobs = Arc::clone(self);
         let cleaned = spawn_blocking(move || -> anyhow::Result<()> {
             let Some(place) = &jobs.place else {
                 return Ok(());
             };
-            let age = Duration::from_secs(u64::from(LOG_DAYS) * 24 * 60 * 60);
             let before = (Utc::now() - age).timestamp_millis();
-            let old = lock(&jobs.store).old_jobs(before)?;
+            let old = jobs_before(&lock(&jobs.store), before)?;
             for job in old {
                 jobs.delete(&job, &place.folder(job.number, job.id));
             }
             for entry in std::fs::read_dir(&place.root).into_iter().flatten() {
                 let entry = entry?;
-                let number = entry.file_name().to_str().and_then(|name| {
-                    let (number, _) = name.split_once('-')?;
-                    number.parse().ok()
-                });
-                let Some(number) = number else { continue };
+                let Some(number) = entry.file_name().to_str().and_then(number_of) else {
+                    continue;
+                };
                 let job = lock(&jobs.store).job(number)?;
                 let is_its = |job: Job| place.folder(number, job.id).path() == entry.path();
                 let changed = entry.metadata()?.modified()?;
@@ -456,6 +467,13 @@ impl Jobs {
             Err(error) => tracing::warn!(%error, "the clean-up of old jobs failed"),
         }
     }
+}
+
+/// The number of the job whose folder is called `name`, if [`Place::folder`] made it.
+fn number_of(name: &str) -> Option<i64> {
+    let (number, id) = name.split_once('-')?;
+    let is_id = id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    number.parse().ok().filter(|_| is_id)
 }
 
 /// End what connected devices have in the background once they are gone. Removing one

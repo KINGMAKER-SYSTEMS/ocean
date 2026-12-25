@@ -106,6 +106,7 @@ impl UndoStore {
     /// When the rest needs more than `limit` bytes, younger ones go too, the
     /// oldest first, but never those of the last day. Returns the size.
     pub async fn clean(&self, limit: u64) -> Result<u64, UndoError> {
+        let _alone = self.cleaning.lock().await;
         for entry in std::fs::read_dir(self.root.join("tmp"))? {
             let path = entry?.path();
             if changed(&path) < SystemTime::now() - DAY {
@@ -114,27 +115,42 @@ impl UndoStore {
         }
         let repositories = self.repositories()?;
         let mut keep = KEEP;
-        loop {
-            let mut needed = 0;
-            for repository in &repositories {
-                match drop_before(repository, SystemTime::now() - keep).await {
-                    Ok(bytes) => needed += bytes,
-                    Err(why) => tracing::warn!(%why, "old undo data could not be dropped"),
-                }
-            }
-            if needed <= limit || keep == DAY {
-                break;
-            }
+        while drop_older(&repositories, keep).await > limit && keep > DAY {
             keep = (keep / 2).max(DAY);
         }
-        // Only now, because Git frees nothing that was written lately, and packing
-        // writes everything that is still needed.
-        for repository in &repositories {
-            if let Err(why) = pack(repository).await {
-                tracing::warn!(%why, "undo data could not be packed");
-            }
-        }
+        pack_all(&repositories).await;
         self.size().await
+    }
+
+    /// Drops what is older than `keep`, but never what the last day changed.
+    pub async fn keep_only(&self, keep: Duration) -> Result<(), UndoError> {
+        let _alone = self.cleaning.lock().await;
+        let repositories = self.repositories()?;
+        drop_older(&repositories, keep.clamp(DAY, KEEP)).await;
+        pack_all(&repositories).await;
+        Ok(())
+    }
+}
+
+/// Returns how many bytes the rest needs.
+async fn drop_older(repositories: &[Repository], keep: Duration) -> u64 {
+    let mut needed = 0;
+    for repository in repositories {
+        match drop_before(repository, SystemTime::now() - keep).await {
+            Ok(bytes) => needed += bytes,
+            Err(why) => tracing::warn!(%why, "old undo data could not be dropped"),
+        }
+    }
+    needed
+}
+
+/// Only after everything old is dropped, because Git frees nothing that was written
+/// lately, and packing writes everything that is still needed.
+async fn pack_all(repositories: &[Repository]) {
+    for repository in repositories {
+        if let Err(why) = pack(repository).await {
+            tracing::warn!(%why, "undo data could not be packed");
+        }
     }
 }
 

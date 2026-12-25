@@ -1303,7 +1303,7 @@ async fn old_calls_go_and_the_last_day_stays() {
     let world = World::new(&[("a.txt", "one\n")]);
     let chat = Uuid::new_v4();
     let mut calls = Vec::new();
-    for name in ["old", "middle", "young"] {
+    for name in ["old", "week", "middle", "young"] {
         let write = || world.write(name, format!("bytes of {name}\n"));
         calls.push(world.call(chat, "bash", write).await.unwrap());
         // Nobody else needs these bytes.
@@ -1311,7 +1311,8 @@ async fn old_calls_go_and_the_last_day_stays() {
         world.snapshot().await;
     }
     world.date_back(&calls[0], 15 * DAY).await;
-    world.date_back(&calls[1], 2 * DAY).await;
+    world.date_back(&calls[1], 8 * DAY).await;
+    world.date_back(&calls[2], 2 * DAY).await;
     let expected = world.snapshot().await.tree;
     // Git does not free what was written in the last hour.
     let two_hours_pass = || {
@@ -1330,19 +1331,30 @@ async fn old_calls_go_and_the_last_day_stays() {
             let bytes = format!("bytes of {name}\n").into_bytes();
             stored.windows(bytes.len()).any(|part| part == bytes)
         };
-        let kept: Vec<&str> = ["old", "middle", "young"].into_iter().filter(has).collect();
+        let names = ["old", "week", "middle", "young"].into_iter();
+        let kept: Vec<&str> = names.filter(has).collect();
         assert_eq!(world.store.calls(chat).await.unwrap().len(), kept.len());
         kept
     };
-    assert_eq!(kept().await, ["old", "middle", "young"]);
+    assert_eq!(kept().await, ["old", "week", "middle", "young"]);
 
     world.store.clean(u64::MAX).await.unwrap();
+    assert_eq!(kept().await, ["week", "middle", "young"]);
+    two_hours_pass();
+    world.store.keep_only(7 * DAY).await.unwrap();
     assert_eq!(kept().await, ["middle", "young"]);
     two_hours_pass();
     let size = world.store.clean(0).await.unwrap();
     assert_eq!(kept().await, ["young"]);
     assert_eq!(size, world.store.size().await.unwrap());
     assert!(size > 0);
+    two_hours_pass();
+    world
+        .store
+        .keep_only(Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(kept().await, ["young"]);
 
     // The next copy goes on from the last one.
     assert_eq!(world.snapshot().await.tree, expected);
