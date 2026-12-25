@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ocean_hashline::{apply_patch, ApplyError, NoopLoopGuard, Patch, Recovery};
 use serde_json::{json, Value};
-use tokio::fs;
 
 use crate::progress::ToolProgress;
 use crate::tools::path::resolve_against_cwd;
 use crate::tools::read::SharedSnapshots;
+use crate::tools::save::{save_all, with_notes, Found};
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 /// Shared, session-scoped no-op loop guard. Tracks consecutive byte-identical
@@ -106,18 +106,22 @@ impl AgentTool for HashlineEditTool {
             .lock()
             .map_err(|_| "snapshot store poisoned".to_string())?
             .clone_for_preflight();
-        let mut pending: Vec<(PathBuf, String, String)> = Vec::new();
+        // Each file once, with the text that the last of its sections leaves.
+        let mut files: Vec<(Found, String)> = Vec::new();
+        let mut pending: Vec<(String, String)> = Vec::new();
         let mut applied: Vec<String> = Vec::new();
         for section in &patch.sections {
             let resolved = resolve_against_cwd(self.cwd.as_deref(), &section.path);
-            let resolved = fs::canonicalize(&resolved)
+            let failed = |e| format!("read {}: {e}", section.path);
+            let found = Found::at(&resolved, section.path.as_str())
                 .await
-                .map_err(|e| format!("read {}: {e}", section.path))?;
-            let current = match pending.iter().rev().find(|(path, _, _)| path == &resolved) {
-                Some((_, _, text)) => text.clone(),
-                None => fs::read_to_string(&resolved)
-                    .await
-                    .map_err(|e| format!("read {}: {e}", section.path))?,
+                .map_err(failed)?;
+            let file = files
+                .iter()
+                .position(|(file, _)| file.path() == found.path());
+            let current = match file {
+                Some(file) => files[file].1.clone(),
+                None => found.text().map_err(failed)?.to_owned(),
             };
 
             // One-section patch to hand to apply_patch.
@@ -172,25 +176,18 @@ impl AgentTool for HashlineEditTool {
             }
             let n = new_text.lines().count().max(1);
             staged_snapshots.record(&section.path, &new_text, [(1, n)]);
-            pending.push((resolved, section.path.clone(), new_text));
+            pending.push((section.path.clone(), new_text.clone()));
+            match file {
+                Some(file) => files[file].1 = new_text,
+                None => files.push((found, new_text)),
+            }
             if !applied.iter().any(|a| a.starts_with(&section.path)) {
                 applied.push(section.path.clone());
             }
         }
 
-        let mut written = Vec::new();
-        for (resolved, path, new_text) in pending {
-            // Preflight is not a filesystem transaction: a write can still fail.
-            // Report committed paths so callers do not blindly replay them.
-            let saved = fs::write(&resolved, &new_text).await;
-            progress.wrote(&resolved);
-            if let Err(e) = saved {
-                return Err(format!(
-                    "write {path}: {e}; already written: {written:?}; \
-                     the failing file may be partially written — re-read before retrying"
-                ));
-            }
-            written.push(path.clone());
+        let notes = save_all(files, &progress).await?;
+        for (path, new_text) in pending {
             if let Ok(mut guard) = self.guard.lock() {
                 guard.reset(&path);
             }
@@ -201,9 +198,8 @@ impl AgentTool for HashlineEditTool {
             }
         }
 
-        Ok(ToolExecutionResult::plain(AgentToolResult::text(format!(
-            "hashline_edit applied: {}",
-            applied.join(", ")
-        ))))
+        let answer = format!("hashline_edit applied: {}", applied.join(", "));
+        let result = AgentToolResult::text(with_notes(answer, &notes));
+        Ok(ToolExecutionResult::plain(result))
     }
 }

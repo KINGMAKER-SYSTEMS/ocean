@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::save::{is_generated, save_all, Found};
 use super::walk_control::WalkControl;
 use crate::capability::SharedTool;
 use crate::progress::ToolProgress;
@@ -20,7 +21,6 @@ const PREVIEW_LIMIT: usize = 12 * 1024;
 const TARGET_LIMIT: usize = 64;
 const ARG_LIMIT: usize = 2048;
 const BUDGET: Duration = Duration::from_secs(5);
-static COMMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Preview {
     id: Uuid,
@@ -131,7 +131,7 @@ fn inspect(
 ) -> Result<(Value, Option<Preview>), String> {
     let (root, full_path, lang) = eligible_path(root, path)?;
     check_ignored(&root, &full_path, control)?;
-    let (before, _) = read_source(&full_path)?;
+    let before = read_source(&full_path)?;
     let ranges = query_targets(lang, &before, query, TARGET_LIMIT, || control.check())?;
     let mut preview = json!({"path": path, "before_version": version(&before)});
     if let Some(replacement) = replacement {
@@ -260,48 +260,24 @@ impl AgentTool for Apply {
             pending.take().expect("preview checked above")
         };
 
-        // Blocking preparation can stage a temporary file. Only the awaiting
-        // tool future can publish it. A canceled or dropped future drops the
-        // tempfile, including when the blocking worker completes afterward.
         let root = self.root.clone();
         let path = preview.path.clone();
         let (_guard, control) = WalkControl::new(BUDGET);
-        let (target, staged, preview) = tokio::task::spawn_blocking(move || {
+        let preview = tokio::task::spawn_blocking(move || {
             let (root, target, _) = eligible_path(&root, &path)?;
             check_target(&target, &preview)?;
             check_ignored(&root, &target, &control)?;
-            let (current, metadata) = read_source(&target)?;
-            check_current(&current, &preview)?;
-            let parent = target.parent().ok_or("edit target has no parent")?;
-            let mut staged = tempfile::Builder::new()
-                .prefix(".ocean-ast-")
-                .tempfile_in(parent)
-                .map_err(err)?;
-            staged.write_all(preview.after.as_bytes()).map_err(err)?;
-            staged
-                .as_file()
-                .set_permissions(metadata.permissions())
-                .map_err(err)?;
-            staged.as_file().sync_all().map_err(err)?;
-            Ok::<_, String>((target, staged, preview))
+            read_source(&target)?;
+            Ok::<_, String>(preview)
         })
         .await
         .map_err(err)??;
-
-        // The runtime races this await against cancellation. Keep publication
-        // synchronous with result production so there is no detached writer.
-        tokio::task::yield_now().await;
-        let _commit = COMMIT.lock().await;
-        let (_, current_path, _) = eligible_path(&self.root, &preview.path)?;
-        check_target(&current_path, &preview)?;
-        let (current, metadata) = read_source(&target)?;
-        check_current(&current, &preview)?;
-        staged
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(err)?;
-        staged.persist(&target).map_err(err)?;
-        progress.wrote(&target);
+        let shown = preview.path.display().to_string();
+        let found = Found::at(&preview.target, shown).await.map_err(err)?;
+        check_target(found.path(), &preview)?;
+        check_current(found.text().map_err(err)?, &preview)?;
+        // The preview had no syntax error, and no file with a warning gets here.
+        save_all(vec![(found, preview.after.clone())], &progress).await?;
         Ok(ToolExecutionResult::plain(output(
             json!({"applied": true, "path": preview.path, "after_version": version(&preview.after)}),
         )))
@@ -368,7 +344,7 @@ fn check_ignored(root: &Path, target: &Path, control: &WalkControl) -> Result<()
     Err("ignored path is excluded".into())
 }
 
-fn read_source(target: &Path) -> Result<(String, fs::Metadata), String> {
+fn read_source(target: &Path) -> Result<String, String> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -395,13 +371,10 @@ fn read_source(target: &Path) -> Result<(String, fs::Metadata), String> {
     if text.len() > SOURCE_LIMIT || text.contains('\0') {
         return Err("expected UTF-8 source of at most 64 KiB".into());
     }
-    if text.lines().take(10).any(|line| {
-        let line = line.to_ascii_lowercase();
-        line.contains("@generated") || line.contains("do not edit")
-    }) {
+    if is_generated(&text) {
         return Err("generated source is excluded".into());
     }
-    Ok((text, metadata))
+    Ok(text)
 }
 
 fn check_target(target: &Path, preview: &Preview) -> Result<(), String> {

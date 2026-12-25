@@ -532,6 +532,10 @@ impl CapabilityProvider for BuiltinProvider {
         //   session the daemon stored the fetched content under, so a `read`
         //   surfaces real content instead of `pending_bridge`.
         if let Some(session_id) = &ctx.session_id {
+            let snapshots = self.snapshots_for(session_id);
+            if let Ok(mut store) = snapshots.lock() {
+                store.resolve_in(&ctx.cwd);
+            }
             for tool in tools.iter_mut() {
                 match tool.name() {
                     "component_wait" => {
@@ -563,16 +567,13 @@ impl CapabilityProvider for BuiltinProvider {
                         });
                     }
                     "read" => {
-                        // Hashline profile: `read` tags output + records snapshots
-                        // into the session store. Otherwise the classic read.
-                        let mut read = if ctx.hashline {
-                            ReadTool::for_cwd_with_snapshots(
-                                ctx.cwd.clone(),
-                                self.snapshots_for(session_id),
-                            )
-                        } else {
-                            ReadTool::for_cwd(ctx.cwd.clone())
-                        };
+                        // `read` records snapshots into the session store. Only the
+                        // hashline profile tags its output.
+                        let mut read =
+                            ReadTool::for_cwd_with_snapshots(ctx.cwd.clone(), snapshots.clone());
+                        if !ctx.hashline {
+                            read = read.without_tag();
+                        }
                         // Artifact-spill profile: bind the session store so
                         // `read artifact://<id>` resolves spilled outputs. Same
                         // store the spill decorator writes into. Independent of
@@ -594,10 +595,16 @@ impl CapabilityProvider for BuiltinProvider {
                         *tool = Arc::new(read.with_more_resources(&ctx.resources));
                     }
                     "write" => {
-                        *tool = Arc::new(crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone()));
+                        *tool = Arc::new(
+                            crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone())
+                                .with_snapshots(snapshots.clone()),
+                        );
                     }
                     "edit" => {
-                        *tool = Arc::new(crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone()));
+                        *tool = Arc::new(
+                            crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone())
+                                .with_snapshots(snapshots.clone()),
+                        );
                     }
                     "ls" => {
                         let mut bound = crate::tools::ls::LsTool::for_cwd(ctx.cwd.clone());
@@ -644,7 +651,7 @@ impl CapabilityProvider for BuiltinProvider {
                 tools.push(Arc::new(
                     crate::tools::hashline_edit::HashlineEditTool::new(
                         Some(ctx.cwd.clone()),
-                        self.snapshots_for(session_id),
+                        snapshots,
                         self.noop_guard_for(session_id),
                     ),
                 ));

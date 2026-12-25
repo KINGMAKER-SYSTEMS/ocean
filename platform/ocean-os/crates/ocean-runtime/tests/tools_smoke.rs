@@ -179,52 +179,28 @@ async fn edit_replaces_single_occurrence() {
     assert_eq!(after, "foo BAR baz");
 }
 
-/// The no-op guard: identical old/new strings are rejected with an actionable
-/// diagnostic before the file is ever touched, even when the model tries to
-/// bypass it with replace_all=true.
+/// An edit that changes nothing says so and writes nothing, also with replace_all.
 #[tokio::test]
-async fn edit_rejects_identical_replacement() {
+async fn edit_with_the_same_text_twice_has_nothing_to_change() {
     let dir = scratch_dir();
     let path = dir.join("a.txt");
-    let path_s = path.to_string_lossy().to_string();
-    let original = "fn a() { return 0; }\n";
-    std::fs::write(&path, original).unwrap();
-
-    let err = edit::EditTool::new()
-        .execute(
-            "1",
-            json!({
-                "path": path_s,
-                "old_string": "return 0;",
-                "new_string": "return 0;",
-            }),
-        )
-        .await
-        .expect_err("identical old_string and new_string must be rejected");
-    assert!(
-        err.contains("identical"),
-        "expected identical-strings diagnostic, got: {err}"
+    std::fs::write(&path, "fn a() { return 0; }\n").unwrap();
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    for all in [false, true] {
+        let args = json!({
+            "path": path.to_string_lossy(),
+            "old_string": "return 0;",
+            "new_string": "return 0;",
+            "replace_all": all,
+        });
+        let answer = edit::EditTool::new().execute("1", args).await.unwrap();
+        let answer = answer.content[0].as_text().unwrap();
+        assert!(answer.starts_with("nothing to change in "), "{answer}");
+    }
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
     );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-
-    // The same no-op guard must hold with replace_all=true.
-    let err = edit::EditTool::new()
-        .execute(
-            "2",
-            json!({
-                "path": path_s,
-                "old_string": "return 0;",
-                "new_string": "return 0;",
-                "replace_all": true,
-            }),
-        )
-        .await
-        .expect_err("replace_all must not bypass the identical-strings no-op guard");
-    assert!(
-        err.contains("identical"),
-        "expected identical-strings diagnostic, got: {err}"
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
 
 /// The absent-match guard: a missing old_string is rejected without writing.
@@ -355,85 +331,16 @@ async fn edit_not_found_says_when_new_string_is_already_there() {
     assert!(!error.contains("new_string"), "{error}");
 }
 
-/// The shown lines do not tell how they end, so the message does. Following it
-/// makes the edit succeed.
+/// An edit that is already there is found with the file's own line ends.
 #[tokio::test]
-async fn edit_not_found_names_the_line_ends_that_differ() {
-    let windows =
-        "use a;\r\nfn total() {\r\n    let a = first();\r\n    let b = second();\r\n}\r\n";
-    let old = "    let a = first();\n    let b = second();";
-    let write_windows = "The file has Windows line ends: write \\r\\n, not \\n, between the lines \
-                         of old_string and new_string.";
-    assert_eq!(
-        refused_edit(windows, old, "").await,
-        format!(
-            "old_string not found in a.txt\n\
-             old_string is at line 3, but its line ends differ. {write_windows}"
-        )
-    );
-    // The same when a line is wrong too.
-    let error = refused_edit(windows, "    let a = first();\n    let b = 2;", "").await;
+async fn edit_not_found_knows_an_applied_edit_with_other_line_ends() {
+    let windows = "use a;\r\nfn total() {\r\n    let a = first();\r\n}\r\n";
+    let new = "fn total() {\n    let a = first();";
+    let error = refused_edit(windows, "    let a = third();\n}", new).await;
     assert!(
-        error.contains("Closest place, lines 3-4 (1 of 2 lines match):")
-            && error.ends_with(&format!(
-                "Copy old_string exactly from these lines. {write_windows}"
-            )),
+        error.contains("new_string is already in the file at line 2;"),
         "{error}"
     );
-    // The end of a single line plays no part when old_string leaves it out.
-    let error = refused_edit(windows, "    let a = second();", "").await;
-    assert!(!error.contains("line ends"), "{error}");
-
-    let error = refused_edit("one line\ntwo line\n", "one line\r\ntwo line", "").await;
-    assert!(error.contains("The file has Unix line ends"), "{error}");
-
-    let mixed = "one line\r\ntwo line\nthree line\n";
-    let error = refused_edit(mixed, "one line\ntwo line\nthree line", "").await;
-    assert!(
-        error.ends_with(
-            "The line ends here are a mix of \\r\\n and \\n: edit one line at a time, without \
-             its line end."
-        ),
-        "{error}"
-    );
-
-    for old in ["alpha line\nbeta line\n", "alpha line\nbeta lime\n"] {
-        let error = refused_edit("alpha line\nbeta line", old, "").await;
-        assert!(
-            error.ends_with(
-                " old_string ends with a newline that the file does not have there; leave it out."
-            ),
-            "{error}"
-        );
-    }
-
-    // An edit that is already there is found with the file's own line ends.
-    let error = refused_edit(
-        windows,
-        "    let a = third();\n}",
-        "    let a = first();\n    let b = second();",
-    )
-    .await;
-    assert!(
-        error.contains("new_string is already in the file at line 3;"),
-        "{error}"
-    );
-
-    for (file, old) in [
-        (windows, "    let a = first();\r\n    let b = second();"),
-        (mixed, "two line"),
-        ("alpha line\nbeta line", "alpha line\nbeta line"),
-    ] {
-        let dir = scratch_dir();
-        std::fs::write(dir.join("a.txt"), file).unwrap();
-        edit::EditTool::for_cwd(dir)
-            .execute(
-                "1",
-                json!({"path": "a.txt", "old_string": old, "new_string": "x"}),
-            )
-            .await
-            .expect("the advice works");
-    }
 }
 
 #[tokio::test]

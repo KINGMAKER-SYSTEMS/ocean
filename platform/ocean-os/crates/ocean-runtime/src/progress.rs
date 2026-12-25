@@ -78,8 +78,8 @@ impl ToolProgress {
     }
 
     /// Report a file as soon as it is written. The listeners have heard of it when
-    /// this returns, whether the call then succeeds, fails or is stopped. A call that
-    /// writes several files also reports the one that failed: a part of it may be there.
+    /// this returns, whether the call then succeeds, fails or is stopped. A file that is
+    /// as before is not reported.
     pub fn wrote(&self, path: &Path) {
         for listener in &self.shared.listeners {
             listener.wrote(path);

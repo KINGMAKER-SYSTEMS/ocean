@@ -34,5 +34,5 @@ mod summary;
 pub use definitions::{definitions, shapes, Definition, Definitions};
 pub use lang::Lang;
 pub use outline::{fit_outline, outline, OutlineLine};
-pub use query::{query_targets, validate_syntax};
+pub use query::{query_targets, syntax_error, validate_syntax};
 pub use summary::{summarize_code, SegmentKind, Summary, SummaryOptions, SummarySegment};

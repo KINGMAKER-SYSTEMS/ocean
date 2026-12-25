@@ -138,13 +138,48 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
-- `edit` matches exactly. A failed match adds advice after the first sentence
-  and applies nothing: the closest current lines in the `read` format (at most
-  40 lines or 4,000 bytes), or the line numbers of an ambiguous match. `read`
-  does not show how lines end, so the message says when `\r\n` or a missing final
-  newline is the difference. The same input must give the same text, because the
-  repeat guard compares results.
-  Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit`.
+- `src/tools/save.rs` is the only way in which a tool writes files of a project:
+  `edit`, `write`, `hashline_edit`, `ast_edit_apply` and the rename of `lsp`. A new
+  tool that writes them uses it too. `Found::at` follows links once and reads the file,
+  and `save_all` saves the new text of all files of the call, or of none, while each
+  file is still as it was found. Rules:
+  - The new text waits in a file beside the target, whose name begins with
+    `.ocean-save-`. On Unix the two change places in one step, inside a folder that was
+    opened without following a link. So the old file can still be compared after the
+    rename, and it goes back when somebody else was faster, when the path leads
+    somewhere else by then, or when a later file of the call fails.
+  - The new file must be able to stand in for the old one: owner, group, rights,
+    attributes. Where it cannot, or where the folder takes no new file, the target is
+    written in place, with a copy of the old text in the temporary folder. Never fail
+    for a right that writing the file itself does not need.
+  - A dropped call waits for renames that have begun, and nothing is written after it.
+    Files that were put back are not reported to `ToolProgress::wrote`.
+  - A file that a crash left goes after ten minutes: with the next save in its folder,
+    the next copy for the undo record, or the second `UndoStore::recover`. Its age is
+    in its name, because after the exchange it is the old file with its old times. Lists
+    of files leave these names out (`is_unfinished`).
+  - Windows exchanges nothing: the file beside replaces the target in one step, the
+    old one stays under a second name until all files are saved, and the new one has the
+    rights that its folder gives.
+  - Its warnings (hard links, generated files, a syntax error in a file that had none)
+    say nothing that stands in the file.
+  Validate with `cargo test --locked -p ocean-runtime --lib tools::save` and
+  `cargo test --locked -p ocean-runtime --test saves`, which kills a process that saves.
+- `write` does not replace a file that changed after the chat last saw it. The snapshot
+  store knows that, so `read` records in every profile and tags only in the hashline
+  one. `edit` updates the snapshot only when the chat knew the text before it. `read`
+  drops the snapshot of a file whose text it cannot record, or `write` would refuse for
+  ever. Relative names in the store start in the turn's folder
+  (`SnapshotStore::resolve_in`).
+- `edit` needs the exact text, except for line ends and the spaces before them when only
+  one place fits then: `read` shows neither. The file keeps its line ends. When it
+  changes while the edit is made, the edit is tried once more on the new text. A failed
+  match adds advice after the first sentence and applies nothing: the closest current
+  lines in the `read` format (at most 40 lines or 4,000 bytes), or the line numbers of
+  an ambiguous match. The same input must give the same text, because the repeat guard
+  compares results.
+  Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit` and
+  `--lib tools::edit`.
 - `src/tool_hints.rs` builds advisory feedback only. Its `closest_names` is the
   shared "did you mean" lookup; `ocean-agent` uses it for `agent.toml` keys.
   Phase 1 of the agent loop refuses a call missing a `required` property of the tool's own schema before
@@ -209,10 +244,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Previews contain distinct literal replacements and SHA-256 versions.
   Hidden, ignored, linked and generated files are excluded. Each preview is
   turn-local, pins the canonical target and can request one exact operator
-  decision. Compare the original bytes again just before atomic replacement. The commit gate serializes
-  structural applies within this process. Other programs can write between the
-  final comparison and rename. Cancellation before publication drops the staged
-  file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
+  decision. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
   and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
 - Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry; glob must also check non-matching entries, not just yielded matches. Within a file, `Classic` grep checks before every line, and `Native` before every 64 KiB, or every line where one is longer, and at every match. `Native` lists the folder first and checks every 128 entries there. In-flight OS calls remain non-interruptible.
 - Grep, glob and ls own their bounded record windows in
@@ -419,7 +451,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `src/undo.rs` and `src/undo/` record what each tool call changes in a project,
   and take turns back. The module doc describes the store;
   `../../docs/OPERATIONS.md`, "Undo record", what people are told. Rules:
-  - Recording only reads the project. `Git::project` reads its settings and never writes
+  - Recording only reads the project, except that it removes what a save of Ocean left
+    behind. `Git::project` reads its settings and never writes
     its index. Everything else is `Git::own`, which works on Ocean's repository
     with neither the project's nor the user's settings. Neither may run a hook,
     a filter or a file monitor.
@@ -739,7 +772,7 @@ No child boundaries defined within `ocean-runtime/` at this time.
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
 - EditTool guards are pinned by tempfile tests in `tests/tools_smoke.rs`: identical old/new (with and without `replace_all=true`), absent match, and ambiguous repeated match all reject with their exact diagnostic and leave file bytes unchanged; `replace_all=true` replaces every occurrence and reports the correct count.
 - Web-fetch cap regression (`oversized_body_is_capped_not_buffered_whole`) checks the exact 16-KiB prefix and excludes an over-cap sentinel with an excerpt budget above the cap. A synchronized incomplete response must finish within a two-second outer deadline, before the five-second fetch timeout; fixture futures are canceled together on failure. Validation: `cargo test -p ocean-runtime tools::web_fetch::tests` (3 passed); continuing reads after the cap was temporarily injected and correctly rejected. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #233. Canonical ledger append deferred under the factory's working-copy-only restriction; this note retains the receipt for worktree `factory/233-make-the-web-fetch-cap-test-prov-03339c`.
-- Hashline patches preflight every section before writing files or refreshing shared snapshots. A private preflight snapshot fork advances with staged content and retains original-read and intermediate tags for the entire patch, even beyond session version/path/byte eviction limits. Its transient memory scales with staged patch content; only the shared session store enforces normal retention limits after committed writes. Tag recognition and recovery both consult that private history: an unrecoverable staged tag reports drift without publishing it to shared snapshots. Late stale-tag, range, read and no-op-guard failures discard that history and leave all file bytes and shared snapshots unchanged. Commit-phase I/O failures report already-written paths and warn that the failing file may be partially written; this is not a filesystem transaction. Regression command: `cargo test -p ocean-runtime --test hashline_wiring`.
+- Hashline patches preflight every section before writing files or refreshing shared snapshots. A private preflight snapshot fork advances with staged content and retains original-read and intermediate tags for the entire patch, even beyond session version/path/byte eviction limits. Its transient memory scales with staged patch content; only the shared session store enforces normal retention limits after committed writes. Tag recognition and recovery both consult that private history: an unrecoverable staged tag reports drift without publishing it to shared snapshots. Late stale-tag, range, read and no-op-guard failures discard that history and leave all file bytes and shared snapshots unchanged. All files of the patch are then saved together, or none (`tools/save.rs`). Regression command: `cargo test -p ocean-runtime --test hashline_wiring`.
 
 - Issue #269: grep/glob stop cooperatively when the async owner is dropped or times out; walks have an independent 30-second budget. Glob uses checked directory traversal because `glob::Paths::next()` can hide an entire non-matching walk. Regression coverage includes drop, async deadline, exhausted budget, and compatibility with recursive, hidden, directory-only, literal and symlink glob matches. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol). Validation: `cargo test -p ocean-runtime -- --skip tools::offshore::git::tests::resolve_dest_pins_the_cwd_contract` — 247 passed; the full crate command still hits the previously recorded unrelated offshore path assertion. Canonical ledger receipt retained in root task scratch under the factory working-copy-only restriction.
 

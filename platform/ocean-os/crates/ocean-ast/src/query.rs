@@ -79,7 +79,42 @@ pub fn validate_syntax(
     parse(&lang.ts_language(), source, &check).map(drop)
 }
 
+/// The line, counted from 1, near which the first syntax error is. `None` without one.
+pub fn syntax_error(
+    lang: Lang,
+    source: &str,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<Option<usize>, String> {
+    let tree = parse_with_errors(&lang.ts_language(), source, &check)?;
+    let mut node = tree.root_node();
+    if !node.has_error() {
+        return Ok(None);
+    }
+    // An error can span half the file. What it begins with says little, so the
+    // innermost one counts.
+    loop {
+        let mut children = node.walk();
+        let inner = node.children(&mut children).find(|child| child.has_error());
+        match inner {
+            Some(inner) => node = inner,
+            None => return Ok(Some(node.start_position().row + 1)),
+        }
+    }
+}
+
 fn parse(
+    language: &Language,
+    source: &str,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<tree_sitter::Tree, String> {
+    let tree = parse_with_errors(language, source, check)?;
+    if tree.root_node().has_error() {
+        return Err("source contains syntax errors".into());
+    }
+    Ok(tree)
+}
+
+fn parse_with_errors(
     language: &Language,
     source: &str,
     check: &impl Fn() -> Result<(), String>,
@@ -96,11 +131,7 @@ fn parse(
         Some(ParseOptions::new().progress_callback(&mut progress)),
     );
     check()?;
-    let tree = tree.ok_or("Tree-sitter returned no parse")?;
-    if tree.root_node().has_error() {
-        return Err("source contains syntax errors".into());
-    }
-    Ok(tree)
+    tree.ok_or_else(|| "Tree-sitter returned no parse".into())
 }
 
 fn cancellation(check: &impl Fn() -> Result<(), String>) -> ControlFlow<()> {
@@ -113,7 +144,7 @@ fn cancellation(check: &impl Fn() -> Result<(), String>) -> ControlFlow<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{query_targets, validate_syntax};
+    use super::{query_targets, syntax_error, validate_syntax};
     use crate::Lang;
 
     const RUST_SOURCE: &str = "fn main() {}";
@@ -213,6 +244,23 @@ mod tests {
     #[test]
     fn accepts_valid_rust_syntax() {
         assert_eq!(validate_syntax(Lang::Rust, RUST_SOURCE, || Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn names_the_line_of_the_first_syntax_error() {
+        for (lang, source, line) in [
+            (Lang::Rust, FUNCTIONS, None),
+            (
+                Lang::Rust,
+                "fn a() {}\nfn b() {\n    let = 1;\n}\n",
+                Some(3),
+            ),
+            (Lang::Json, "{\n  \"a\": 1,\n  \"b\" 2\n}\n", Some(3)),
+        ] {
+            assert_eq!(syntax_error(lang, source, || Ok(())), Ok(line), "{source}");
+        }
+        let check = || Err("cancelled".into());
+        assert!(syntax_error(Lang::Rust, FUNCTIONS, check).is_err());
     }
 
     #[test]

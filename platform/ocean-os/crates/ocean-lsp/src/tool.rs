@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ocean_runtime::tools::save::{save_all, with_notes, Found};
 use ocean_runtime::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 use ocean_runtime::ToolProgress;
 use serde_json::{json, Value};
@@ -351,24 +352,22 @@ impl LspTool {
                     return Ok(AgentToolResult::text(out));
                 }
                 let prepared = prepare_workspace_edit(&per_file).await?;
-                write_prepared_edits(&prepared, progress).await?;
-                let mut out = format!("renamed → {new_name}\n");
-                for (file, _) in &prepared {
+                let notes = save_all(prepared, progress).await?;
+                let mut edit_counts: Vec<(&Path, usize)> = Vec::new();
+                for (path, edits) in &per_file {
+                    match edit_counts.iter_mut().find(|(file, _)| file == path) {
+                        Some((_, count)) => *count += edits.len(),
+                        None => edit_counts.push((path, edits.len())),
+                    }
+                }
+                let mut out = format!("renamed → {new_name}");
+                for (file, count) in edit_counts {
                     // The server's view of the file is now stale; re-sync once
                     // per committed target, including all repeated entries.
                     let _ = client.ensure_open(file).await;
-                    let edit_count: usize = per_file
-                        .iter()
-                        .filter(|(path, _)| path == file)
-                        .map(|(_, edits)| edits.len())
-                        .sum();
-                    out.push_str(&format!(
-                        "{}: {} edit(s) applied\n",
-                        file.display(),
-                        edit_count
-                    ));
+                    out.push_str(&format!("\n{}: {count} edit(s) applied", file.display()));
                 }
-                Ok(AgentToolResult::text(out))
+                Ok(AgentToolResult::text(with_notes(out, &notes)))
             }
             other => Err(format!("unknown action: {other}")),
         }
@@ -442,49 +441,23 @@ fn collect_workspace_edit(edit: &Value) -> Result<Vec<(PathBuf, Vec<Edit>)>, Str
 /// Read and validate every file before any workspace edit is written.
 async fn prepare_workspace_edit(
     per_file: &[(PathBuf, Vec<Edit>)],
-) -> Result<Vec<(PathBuf, String)>, String> {
-    let mut prepared: Vec<(PathBuf, String)> = Vec::with_capacity(per_file.len());
-    let mut positions = HashMap::<PathBuf, usize>::new();
+) -> Result<Vec<(Found, String)>, String> {
+    let mut prepared: Vec<(Found, String)> = Vec::with_capacity(per_file.len());
     for (path, edits) in per_file {
-        if let Some(&index) = positions.get(path) {
+        let failed = |e| format!("read {}: {e}", path.display());
+        let shown = path.display().to_string();
+        let found = Found::at(path, shown).await.map_err(failed)?;
+        let same = |(file, _): &&mut (Found, String)| file.path() == found.path();
+        if let Some((_, text)) = prepared.iter_mut().find(same) {
             // Repeated entries use the preceding entry's resulting text and
             // coordinates, just as sequential application did before staging.
-            prepared[index].1 = edited_text(path, &prepared[index].1, edits)?;
+            *text = edited_text(path, text, edits)?;
         } else {
-            let text = tokio::fs::read_to_string(path)
-                .await
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            positions.insert(path.clone(), prepared.len());
-            prepared.push((path.clone(), edited_text(path, &text, edits)?));
+            let text = edited_text(path, found.text().map_err(failed)?, edits)?;
+            prepared.push((found, text));
         }
     }
     Ok(prepared)
-}
-
-/// I/O failures can still interrupt the commit; identify completed writes and
-/// the failed path (whose contents may have been partially written).
-async fn write_prepared_edits(
-    prepared: &[(PathBuf, String)],
-    progress: &ToolProgress,
-) -> Result<(), String> {
-    let mut written = Vec::new();
-    for (path, text) in prepared {
-        let saved = tokio::fs::write(path, text).await;
-        progress.wrote(path);
-        saved.map_err(|e| {
-            format!(
-                "write {}: {e}; failed file may be partially written; already written files: {}",
-                path.display(),
-                if written.is_empty() {
-                    "(none)".into()
-                } else {
-                    written.join(", ")
-                }
-            )
-        })?;
-        written.push(path.display().to_string());
-    }
-    Ok(())
 }
 
 /// Compute one file's new text, applying edits last-first so earlier offsets
@@ -890,9 +863,7 @@ mod tests {
         let per_file = collect_workspace_edit(&changes).unwrap();
         assert_eq!(per_file[0].0, file);
         let prepared = prepare_workspace_edit(&per_file).await.unwrap();
-        write_prepared_edits(&prepared, &ToolProgress::default())
-            .await
-            .unwrap();
+        save_all(prepared, &ToolProgress::default()).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "fn bar() {}\nbar();\n"
@@ -925,14 +896,10 @@ mod tests {
             let prepared = prepare_workspace_edit(&per_file).await.unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc");
             assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
-            write_prepared_edits(&prepared, &ToolProgress::default())
-                .await
-                .unwrap();
+            assert_eq!(prepared.len(), 2);
+            save_all(prepared, &ToolProgress::default()).await.unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
             assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
-            assert_eq!(prepared.len(), 2);
-            assert_eq!(prepared[0].0, file);
-            assert_eq!(prepared[1].0, other);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1007,33 +974,29 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "foo();\n");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "abcdef\n");
-        write_prepared_edits(&prepared, &ToolProgress::default())
-            .await
-            .unwrap();
+        save_all(prepared, &ToolProgress::default()).await.unwrap();
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "longer_name();\n");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "renamed\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A rename is made in all files or in none.
     #[tokio::test]
-    async fn write_failure_reports_completed_files_and_stops() {
+    async fn a_file_that_cannot_be_written_keeps_the_others_as_they_are() {
         let dir =
             std::env::temp_dir().join(format!("ocean-lsp-write-failure-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("first.rs");
-        let second = dir.join("second.rs");
-        let third = dir.join("third.rs");
-        for path in [&first, &second, &third] {
+        let files = ["first.rs", "second.rs", "third.rs"].map(|name| dir.join(name));
+        for path in &files {
             std::fs::write(path, "foo").unwrap();
         }
-        let per_file: Vec<_> = [&first, &second, &third]
-            .into_iter()
-            .map(|path| (path.clone(), vec![(0, 0, 0, 3, "bar".into())]))
-            .collect();
-        let prepared = prepare_workspace_edit(&per_file).await.unwrap();
-        // Deterministically force a commit failure even when running as root.
-        std::fs::remove_file(&second).unwrap();
-        std::fs::create_dir(&second).unwrap();
+        let edits = files
+            .clone()
+            .map(|path| (path, vec![(0, 0, 0, 3, "bar".into())]));
+        let prepared = prepare_workspace_edit(&edits).await.unwrap();
+        // This also fails when the tests run as root.
+        std::fs::remove_file(&files[2]).unwrap();
+        std::fs::create_dir(&files[2]).unwrap();
         #[derive(Default)]
         struct Written(Mutex<Vec<PathBuf>>);
         impl RoundListener for Written {
@@ -1043,26 +1006,13 @@ mod tests {
         }
         let written = Arc::new(Written::default());
         let progress = ToolProgress::heard_by(vec![written.clone()]);
-        let err = write_prepared_edits(&prepared, &progress)
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains(&format!("write {}:", second.display())),
-            "{err}"
-        );
-        assert!(
-            err.ends_with(&format!("already written files: {}", first.display())),
-            "{err}"
-        );
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "bar");
-        assert_eq!(std::fs::read_to_string(&third).unwrap(), "foo");
-        // A part of the second file may be written.
-        assert_eq!(*written.0.lock().unwrap(), [first, second]);
-        // Failure on the very first write explicitly reports no completed files.
-        let err = write_prepared_edits(&prepared[1..], &progress)
-            .await
-            .unwrap_err();
-        assert!(err.ends_with("already written files: (none)"), "{err}");
+        let error = save_all(prepared, &progress).await.unwrap_err().to_string();
+        assert!(error.contains(&files[2].display().to_string()), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        for path in &files[..2] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "foo");
+        }
+        assert!(written.0.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

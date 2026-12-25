@@ -51,12 +51,6 @@ impl Snapshot {
     }
 }
 
-/// Canonicalize a path so `/tmp` vs symlinked spellings fuse. Falls back to the
-/// raw path when the filesystem lookup fails (e.g. the file does not exist yet).
-fn canonical_key(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
-}
-
 /// Merge inclusive `(start, end)` ranges into `ranges`, coalescing overlaps.
 fn merge_ranges(
     ranges: &mut Vec<(usize, usize)>,
@@ -91,6 +85,8 @@ fn merge_ranges(
 /// Cloning gives preflight callers an independent history and LRU view.
 #[derive(Clone)]
 pub struct SnapshotStore {
+    /// Where relative paths start.
+    folder: PathBuf,
     max_bytes: usize,
     max_paths: usize,
     max_versions_per_path: usize,
@@ -123,6 +119,7 @@ impl SnapshotStore {
         max_bytes: usize,
     ) -> Self {
         SnapshotStore {
+            folder: PathBuf::new(),
             max_bytes,
             max_paths: max_paths.max(1),
             max_versions_per_path: max_versions_per_path.max(1),
@@ -145,6 +142,19 @@ impl SnapshotStore {
         fork.max_versions_per_path = usize::MAX;
         fork.max_bytes = usize::MAX;
         fork
+    }
+
+    /// From now on relative paths start in `folder`, so that a file has one history
+    /// under all its names.
+    pub fn resolve_in(&mut self, folder: &Path) {
+        self.folder = folder.to_path_buf();
+    }
+
+    /// Canonicalize a path so `/tmp` vs symlinked spellings fuse. Falls back to the
+    /// raw path when the filesystem lookup fails (e.g. the file does not exist yet).
+    fn key(&self, path: &str) -> PathBuf {
+        let path = self.folder.join(path);
+        std::fs::canonicalize(&path).unwrap_or(path)
     }
 
     fn touch_recency(&mut self, key: &Path) {
@@ -173,7 +183,7 @@ impl SnapshotStore {
         if full_text.len() > self.max_bytes {
             return hash;
         }
-        let key = canonical_key(path);
+        let key = self.key(path);
         self.counter += 1;
         let stamp = self.counter;
 
@@ -226,14 +236,14 @@ impl SnapshotStore {
 
     /// Most-recently recorded version for `path`, or `None`.
     pub fn head(&self, path: &str) -> Option<&Snapshot> {
-        let key = canonical_key(path);
+        let key = self.key(path);
         self.versions.get(&key).and_then(|h| h.first())
     }
 
     /// Recorded version for `path` whose tag equals `hash`, or `None`. When two
     /// distinct texts collide on the tag, returns the most-recently recorded.
     pub fn by_hash(&self, path: &str, hash: &str) -> Option<&Snapshot> {
-        let key = canonical_key(path);
+        let key = self.key(path);
         self.versions
             .get(&key)
             .and_then(|h| h.iter().find(|v| v.hash == hash))
@@ -241,7 +251,7 @@ impl SnapshotStore {
 
     /// Recorded version for `path` whose text equals `full_text`, or `None`.
     pub fn by_content(&self, path: &str, full_text: &str) -> Option<&Snapshot> {
-        let key = canonical_key(path);
+        let key = self.key(path);
         self.versions
             .get(&key)
             .and_then(|h| h.iter().find(|v| v.text == full_text))
@@ -255,7 +265,7 @@ impl SnapshotStore {
 
     /// Drop the version history for a single path.
     pub fn invalidate(&mut self, path: &str) {
-        let key = canonical_key(path);
+        let key = self.key(path);
         self.versions.remove(&key);
         if let Some(pos) = self.recency.iter().position(|p| p == &key) {
             self.recency.remove(pos);
@@ -389,39 +399,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn canonical_key_fuses_symlink_spelling_with_real_file() {
+    fn key_fuses_symlink_spelling_with_real_file() {
         let dir = scratch_dir("symlink");
         let real = dir.join("real.rs");
         fs::write(&real, "text").expect("write real file");
         let link = dir.join("link.rs");
         std::os::unix::fs::symlink(&real, &link).expect("create symlink");
         assert_eq!(
-            canonical_key(link.to_str().unwrap()),
-            canonical_key(real.to_str().unwrap())
+            SnapshotStore::default().key(link.to_str().unwrap()),
+            SnapshotStore::default().key(real.to_str().unwrap())
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn canonical_key_fuses_dir_dotdot_spelling_with_direct_path() {
+    fn key_fuses_dir_dotdot_spelling_with_direct_path() {
         let dir = scratch_dir("dotdot");
         fs::create_dir_all(dir.join("sub")).expect("create subdirectory");
         let direct = dir.join("file.rs");
         fs::write(&direct, "text").expect("write file");
         let dotted = dir.join("sub").join("..").join("file.rs");
         assert!(dotted.components().any(|c| c == Component::ParentDir));
-        let key = canonical_key(dotted.to_str().unwrap());
-        assert_eq!(key, canonical_key(direct.to_str().unwrap()));
+        let key = SnapshotStore::default().key(dotted.to_str().unwrap());
+        assert_eq!(key, SnapshotStore::default().key(direct.to_str().unwrap()));
         assert!(!key.components().any(|c| c == Component::ParentDir));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn canonical_key_missing_path_falls_back_to_raw_path() {
+    fn a_relative_and_an_absolute_name_share_one_history() {
+        let dir = std::env::temp_dir();
+        let name = format!("ocean-hashline-names-{}", std::process::id());
+        let mut store = SnapshotStore::default();
+        store.resolve_in(&dir);
+        store.record(&name, "text\n", [(1, 1)]);
+        let absolute = dir.join(&name);
+        let head = store.head(absolute.to_str().unwrap()).unwrap();
+        assert_eq!(head.text, "text\n");
+    }
+
+    #[test]
+    fn key_missing_path_falls_back_to_raw_path() {
         let dir = scratch_dir("missing");
         let missing = dir.join("never-created.rs");
         let raw = missing.to_str().unwrap();
-        assert_eq!(canonical_key(raw), PathBuf::from(raw));
+        assert_eq!(SnapshotStore::default().key(raw), PathBuf::from(raw));
         let _ = fs::remove_dir_all(&dir);
     }
 

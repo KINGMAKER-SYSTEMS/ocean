@@ -29,7 +29,7 @@ pub const PRIVATE_FOLDERS: &[&str] = &[
 /// Resolve `path` one component at a time like `canonicalize`, but carry on
 /// past components that are missing, including a dangling symlink's target.
 /// `visit` sees every location passed through, symlinks before following them.
-fn resolve_lossy(path: &Path, mut visit: impl FnMut(&Path)) -> PathBuf {
+pub(crate) fn resolve_lossy(path: &Path, mut visit: impl FnMut(&Path)) -> PathBuf {
     let owned =
         |p: &Path| -> Vec<OsString> { p.components().map(|c| c.as_os_str().to_owned()).collect() };
     let mut pending = VecDeque::from(owned(path));

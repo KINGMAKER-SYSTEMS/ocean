@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::save::is_unfinished;
 use crate::types::{AgentTool, AgentToolResult};
 
 pub struct GlobTool {
@@ -195,6 +196,9 @@ fn expand_pattern(
             for entry in entries {
                 control.check()?;
                 if let Ok(entry) = entry {
+                    if is_unfinished(&entry.file_name()) {
+                        continue;
+                    }
                     let child = path.join(entry.file_name());
                     pending_bytes += child.as_os_str().len() + 64;
                     if pending_bytes > crate::artifacts::MAX_DURABLE_ENTRY_BYTES {

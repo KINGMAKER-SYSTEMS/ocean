@@ -1142,6 +1142,24 @@ Whisper server go with `ops/install-browser-pool.sh --uninstall --purge` and
 updater's own one are looked at, not those that `COLIMA_HOME` or `OCEAN_UPDATE_REPO`
 name.
 
+## How files are saved
+
+The tools that edit files save a file whole or not at all, and a rename in many files in
+all of them or in none. The new text waits in a file beside the old one, whose name begins
+with `.ocean-save-`, and takes its place in one step. When somebody else changed the file
+meanwhile, their text stays and the agent is told to read it again.
+
+If Ocean or the computer stops in the middle, such a file can stay behind. It is not part
+of your project. After ten minutes Ocean removes it: when it saves something in that
+folder again, or, in a Git project with an [undo record](#undo-record), at the next change
+or ten minutes after its next start. You can delete it too.
+
+Rights, owner and extended attributes stay as they are. A file with several names (hard
+links) is saved under one of them, and the agent is told so. If a folder takes no new
+files, or a file belongs to somebody else, Ocean writes into the file itself. It keeps the
+old text in the temporary folder meanwhile, but a crash at that moment can leave a part of
+the new text in the file. On Windows a saved file has the rights that its folder gives.
+
 ## Undo record
 
 Ocean keeps a private record of what every turn changes in a project, so that a
