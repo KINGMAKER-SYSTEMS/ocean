@@ -2203,6 +2203,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/lsp",
     "/rules",
     "/memory",
+    "/extensions",
     "/goal",
     "/handoff",
 ];
