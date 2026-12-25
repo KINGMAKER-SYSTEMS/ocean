@@ -78,8 +78,10 @@ class FakeOcean:
         if kind == 'sessions':
             return 200, {'ok': True, 'session': {'transcript': self.transcript}}
         if kind == 'requests':
-            self.end = self.ended or self.end
-            return 200, {'ok': not self.ended}
+            # A turn that has ended cannot be stopped.
+            stops = self.end['state'] == 'running' and not self.ended
+            self.end = {'state': 'cancelled', 'reason': 'cancelled'} if stops else self.ended or self.end
+            return 200, {'ok': stops}
         return 404, {'ok': False, 'error': 'message_not_found'}
 
     def posted(self):
@@ -218,7 +220,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual((code, printed['kind']), (1, 'timeout'))
         self.assertIn('was stopped', self.sent[0][2])
         turn, = self.ocean.turns
-        self.assertEqual([r[:2] for r in self.ocean.requests[-2:]],
+        self.assertEqual([r[:2] for r in self.ocean.requests if 'cancel' in r[1]],
                          [('POST', f'/v1/requests/{turn}/cancel')] * 2)
 
     def test_a_turn_that_ends_just_before_it_is_stopped_gives_its_answer(self):

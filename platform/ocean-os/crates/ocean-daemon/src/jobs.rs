@@ -198,7 +198,11 @@ impl Jobs {
     /// Take over the jobs that earlier daemons left. Call this before serving, once
     /// the session files are reconciled.
     pub(crate) fn adopt(self: &Arc<Self>, runtime: &AgentRuntime) -> StoreResult<()> {
-        let left = lock(&self.store).running_jobs()?;
+        let left = {
+            let store = lock(&self.store);
+            store.reopen_jobs()?;
+            store.running_jobs()?
+        };
         let Some(place) = &self.place else {
             return Ok(());
         };

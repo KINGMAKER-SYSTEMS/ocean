@@ -374,6 +374,37 @@ async fn a_shutdown_leaves_the_command_to_the_next_daemon() {
     assert_eq!(fixture.told().await, None);
 }
 
+/// Somebody went back to an older Ocean while a job ran, and then came forward again.
+#[tokio::test]
+async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {
+    for (ended, goes_on) in [("finished_ms = 2,", true), ("", false)] {
+        let mut fixture = Fixture::new().await;
+        let turn = fixture.turn(fixture.chat, Some(RequestId::new_v4()));
+        let number = fixture.start(&turn, "echo $$ > pid; exec sleep 60").await;
+        let pid = fixture.line("pid").await;
+        fixture.state.shutdown.cancel();
+        let messages = rusqlite::Connection::open(fixture.dir.path().join("messages.db"));
+        let changed = messages.unwrap().execute(
+            &format!("UPDATE session_messages SET {ended} cancel_ms = 1 WHERE kind = 'job'"),
+            [],
+        );
+        assert_eq!(changed.unwrap(), 1);
+
+        fixture.restart().await;
+        if goes_on {
+            sleep(Duration::from_millis(300)).await;
+            assert!(is_alive(&pid));
+            // It can be stopped like any other.
+            let dispatcher = tokio::spawn(message_dispatcher::run(fixture.state.clone()));
+            let chat = json!({"session_id": fixture.chat});
+            fixture.request("POST", "/v1/messages/cancel", chat).await;
+            wait_until_gone(&pid).await;
+            dispatcher.abort();
+        }
+        assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
+    }
+}
+
 #[tokio::test]
 async fn a_result_that_the_session_has_is_not_told_after_a_crash() {
     let mut fixture = Fixture::new().await;
@@ -427,6 +458,13 @@ async fn a_job_whose_runner_was_killed_is_lost_once() {
     let command = "echo $PPID > runner; echo $$ > pid; echo begun; sleep 5";
     let number = fixture.start(&turn, command).await;
     let (runner, pid) = (fixture.line("runner").await, fixture.line("pid").await);
+    // What the runner has not saved by then is lost with it.
+    let id = fixture.job(number).await.unwrap().id;
+    let folder = fixture.jobs().place.as_ref().unwrap().folder(number, id);
+    wait_for("what the command printed", async || {
+        (folder.printed(Stream::Out) > 0).then_some(())
+    })
+    .await;
     // SAFETY: the runner is a child of this process, which has not reaped it.
     unsafe { libc::kill(runner.parse().unwrap(), libc::SIGKILL) };
     let job = fixture.ended(number).await;

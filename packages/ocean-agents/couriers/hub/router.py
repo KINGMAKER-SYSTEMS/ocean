@@ -187,9 +187,9 @@ def run_turn(turn: dict[str, Any]) -> dict[str, Any]:
                       f"still run, or go on when the daemon is back, in session {turn['session_id']}. "
                       "Look there before you send the command again")
     if not stopped:
-        # It has just ended by itself.
+        # It has just ended by itself, or the answer to an earlier stop got lost.
         status, message = request("GET", path)
-        if status == 200 and message.get("state") not in (None, *OPEN):
+        if status == 200 and message.get("state") not in (None, "cancelled", *OPEN):
             return ended(message)
     return failed("timeout", f"{late}, so the turn was stopped")
 
