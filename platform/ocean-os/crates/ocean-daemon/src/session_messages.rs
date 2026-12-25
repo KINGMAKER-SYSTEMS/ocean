@@ -1874,6 +1874,8 @@ mod tests {
                 result.ok = matches!(reason, "completed" | "max_turns");
                 let recorded = runtime.record_turn_completed_with_lease(&lease, &result);
                 recorded.unwrap();
+                // No hook hears of what only a test prepares.
+                runtime.goes_on_later(&lease);
             }
             session
         }

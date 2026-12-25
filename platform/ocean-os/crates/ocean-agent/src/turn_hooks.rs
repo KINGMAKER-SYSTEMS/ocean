@@ -231,7 +231,16 @@ impl TurnHooks {
     /// Note how the latest turn of a saved session ended, and that it ran until
     /// `until_ms`. Its hooks run when the note is dropped.
     pub(crate) fn ended(&self, session: &Session, until_ms: i64) -> Option<Ended> {
-        let outcome = outcome(session)?;
+        self.note(session, outcome(session)?, until_ms)
+    }
+
+    /// The same with another `outcome`, for a turn that ended before.
+    pub(crate) fn ended_with(&self, session: &Session, outcome: Outcome) -> Option<Ended> {
+        let finished_ms = session.durable_turn.as_ref()?.finished_ms?;
+        self.note(session, outcome, finished_ms)
+    }
+
+    fn note(&self, session: &Session, outcome: Outcome, until_ms: i64) -> Option<Ended> {
         let duration_ms = duration_ms(session, until_ms)?;
         let news = News::TurnEnd {
             outcome,

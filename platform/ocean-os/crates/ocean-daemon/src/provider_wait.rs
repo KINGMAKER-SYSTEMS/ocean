@@ -30,7 +30,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use ocean_agent::{RestingRoute, RestingRoutes, SessionOperationLease};
+use ocean_agent::{RestingRoute, RestingRoutes, SessionOperationLease, TurnEnding};
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest};
 use ocean_core::{clients, PromptRequest, PromptResponse, RequestId, SessionId};
 use ocean_store::{SessionMessage, SessionMessageState};
@@ -315,14 +315,16 @@ pub(crate) async fn begin(
     result: &PromptResponse,
     mut message: Option<&mut RunningMessage>,
 ) {
-    let routes = resting.get();
-    let (Some(first), Some(session_id)) = (routes.first(), result.session_id) else {
+    let resting = resting.get();
+    if let Some(message) = &mut message {
+        let first = resting.limits.first();
+        let at_ms = first.map(|first| first.until.saturating_mul(1000));
+        message.free_again_ms = at_ms.filter(|at| *at > Utc::now().timestamp_millis());
+    }
+    let routes = resting.into_waits();
+    let Some(session_id) = result.session_id.filter(|_| !routes.is_empty()) else {
         return;
     };
-    if let Some(message) = &mut message {
-        let at_ms = first.until.saturating_mul(1000);
-        message.free_again_ms = Some(at_ms).filter(|at| *at > Utc::now().timestamp_millis());
-    }
     let Some(waiter) = waiter.filter(|waiter| !waiter.cancel.is_cancelled()) else {
         return;
     };
@@ -380,12 +382,14 @@ pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
     let rows = messages.provider_waits().await?;
     let chat = |row: &SessionMessage| Some((row.to_session?, shown(row)?));
     let waiting: HashMap<_, _> = rows.iter().filter_map(chat).collect();
+    let mut ended = Vec::new();
     {
         let mut told = lock(&messages.told);
         told.retain(|session_id, shown| {
             let over = before.get(session_id) == Some(shown) && !waiting.contains_key(session_id);
             if over {
                 tell(state, *session_id, None);
+                ended.push((*session_id, shown.clone()));
             }
             !over
         });
@@ -395,6 +399,9 @@ pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
                 told.insert(session_id, shown);
             }
         }
+    }
+    for (session_id, shown) in ended {
+        tokio::spawn(tell_the_hooks(state.clone(), session_id, shown));
     }
     if rows.is_empty() {
         return Ok(Due::default());
@@ -420,6 +427,26 @@ pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
         ready: ready.await?,
         next_ms,
     })
+}
+
+/// Tell the hooks of a chat that no longer waits how it ended, if no turn goes on with
+/// it.
+async fn tell_the_hooks(state: AppState, session_id: SessionId, shown: Shown) {
+    let row = state.session_messages.row(shown.message).await;
+    let outcome = match row.ok().flatten().map(|row| row.state) {
+        Some(SessionMessageState::Cancelled) => TurnEnding::Cancelled,
+        Some(SessionMessageState::Failed | SessionMessageState::Interrupted) => TurnEnding::Failed,
+        _ => return,
+    };
+    // A turn that has the chat now has an end of its own.
+    let Ok(lease) = state.runtime.session_operation_soon(session_id).await else {
+        return;
+    };
+    let runtime = state.runtime.clone();
+    let tell = move || runtime.stopped_waiting(&lease, shown.turn, outcome);
+    if let Err(error) = tokio::task::spawn_blocking(tell).await {
+        tracing::warn!(%session_id, %error, "the hooks did not hear that a chat no longer waits");
+    }
 }
 
 fn is_due(state: &AppState, row: &SessionMessage, now: i64) -> bool {

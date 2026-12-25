@@ -552,7 +552,10 @@ impl SessionMessageStore {
         if due.next_ms.is_some_and(|deadline| deadline <= now) {
             let tx = self.write()?;
             let overdue = "finished_ms IS NULL AND cancel_ms IS NULL AND deadline_ms <= ?1";
-            due.stopped = stop_on(&tx, overdue, ALL, now, now)?;
+            // That a chat could not go on is no reason to stop its jobs.
+            let waits = format!("{overdue} AND {}", provider_waits::WAITS);
+            due.stopped = stop_on(&tx, &waits, WITHOUT_JOBS, now, now)?;
+            due.stopped.extend(stop_on(&tx, overdue, ALL, now, now)?);
             tx.commit()?;
             due.next_ms = deadline()?;
         }

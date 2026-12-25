@@ -122,7 +122,7 @@ mod sent_history;
 pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
 mod resting;
 pub use ocean_providers::RestingRoute;
-pub use resting::{rounds_left, RestingRoutes};
+pub use resting::{rounds_left, Resting, RestingRoutes};
 
 /// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1074,6 +1074,13 @@ impl AgentRuntime {
         SessionOperationLease::new(id, guard, freed)
     }
 
+    /// Whether something has the session now or waits for it. To look changes nothing,
+    /// while a lease that is given back at once wakes [`Self::session_freed`].
+    pub fn is_in_use(&self, id: SessionId) -> bool {
+        let locks = self.session_locks.lock().unwrap_or_else(|p| p.into_inner());
+        locks.get(&id).is_some_and(|it| Arc::strong_count(it) > 1)
+    }
+
     /// Wait until some session was given up since the last call. For one caller
     /// that looks at the sessions it waits for each time.
     pub async fn session_freed(&self) {
@@ -1845,7 +1852,7 @@ impl AgentRuntime {
             }
             None => Ok(()),
         };
-        if opened.is_ok() && is_new {
+        if opened.is_ok() {
             self.turn_hooks.started(lease.id);
         }
         control.hooks = hooks.clone();

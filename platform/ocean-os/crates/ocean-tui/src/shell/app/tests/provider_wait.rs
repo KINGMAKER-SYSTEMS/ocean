@@ -103,6 +103,28 @@ async fn a_chat_that_is_opened_again_says_that_it_waits_and_not_that_it_failed()
     // The connection came back, and the chat was read once more.
     app.chat.load_synchronized_history(story());
     assert!(says(&mut app));
+
+    // Below the end of the turn stands what was to follow it.
+    let mut app = app_in_chat();
+    app.dispatch(Action::AgentEvent(Box::new(
+        serde_json::from_value(json!({
+            "type": "turn_started", "session_id": CHAT, "turn_id": TURN,
+        }))
+        .unwrap(),
+    )));
+    for letter in "next".chars() {
+        app.on_crossterm(key_event(KeyCode::Char(letter)));
+    }
+    app.on_crossterm(CrosstermEvent::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::ALT,
+    )));
+    app.chat.load_synchronized_history(story());
+    assert!(!says(&mut app));
+    app.dispatch(listed(CHAT, wait()));
+    assert!(says(&mut app));
+    let screen = render_app_to_string(&mut app, 110, 24);
+    assert!(screen.contains("next"), "{screen}");
 }
 
 #[tokio::test]

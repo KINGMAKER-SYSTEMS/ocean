@@ -155,17 +155,19 @@ impl AgentRuntime {
             renew_stand_ins(env, &tried, &control, chat_route.as_deref()).await;
             let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
                 let asked = &tried[0];
-                let mut resting = resting_routes(env, &tried, &control, chat_route.as_deref());
+                let limits = resting_routes(env, &tried, &control, chat_route.as_deref());
                 let error = first_error.unwrap_or(error);
                 let error = all_refused(&control, &asked.selection, &refusals, error);
-                let error = with_free_again(error, resting.first());
-                if (control.goes_on_after.is_some() || !resting.is_empty())
-                    && (is_outage(&error) || stood_in && is_out_of_reach(env, asked).await)
-                {
-                    // It may be back long before the limit of another route ends.
-                    resting = vec![RestingRoute::out_of_reach(&asked.selection)];
-                }
-                control.resting.set(resting);
+                let error = with_free_again(error, limits.first());
+                let can_wait = control.goes_on_after.is_some() || !limits.is_empty();
+                // The first refusal is that of a stand-in if the turn began with one.
+                let own_is_down = can_wait
+                    && match stood_in {
+                        true => is_out_of_reach(env, asked).await,
+                        false => is_outage(&error),
+                    };
+                let own = own_is_down.then(|| RestingRoute::out_of_reach(&asked.selection));
+                control.resting.set(Resting { limits, own });
                 return Err(error);
             };
             let to = &next.provider_config.selection;

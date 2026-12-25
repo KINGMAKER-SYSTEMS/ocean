@@ -273,7 +273,8 @@ on. A runner that was killed leaves its job `lost`.
 | Who stops | What happens to jobs |
 | --- | --- |
 | A person stops a turn | The command that its call waits for is killed. Jobs go on |
-| A person stops a chat where no turn runs (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
+| A person stops a chat where no turn runs and none waits for a provider (`/stop`), or a program sends `POST /v1/messages/cancel` | All jobs of the chat are killed |
+| A chat no longer waits for a provider, because a person cancels that or writes something else, or because it cannot go on | Jobs go on |
 | A message is cancelled or runs out of time | Jobs that its turns started are killed |
 | `/jobs stop`, the tool `jobs`, `POST /v1/jobs/{n}/stop` | That job is killed |
 | A connected device is removed or its time is over | Jobs that its turns started are killed, at the next start if Ocean was not running |

@@ -63,8 +63,12 @@ impl ChatComponent {
     /// A chat that is opened again says that its last turn failed, because it hears only
     /// then that this turn waits.
     pub(super) fn show_that_it_waits(&mut self) {
-        let words = self.waits_for().map(note);
-        if let (Some(words), Some(Turn::ErrorNotice { note })) = (words, self.turns.last_mut()) {
+        let Some(words) = self.waits_for().map(note) else {
+            return;
+        };
+        let mut rows = self.turns.iter_mut().rev();
+        let last = rows.find(|row| !matches!(row, Turn::Queued(_)));
+        if let Some(Turn::ErrorNotice { note }) = last {
             *note = words;
         }
     }

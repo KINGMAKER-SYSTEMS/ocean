@@ -67,6 +67,10 @@ fn answered(provider: &'static str, content: Vec<Content>, reason: StopReason) -
     )
 }
 
+fn models(routes: Vec<RestingRoute>) -> Vec<String> {
+    routes.into_iter().map(|route| route.model).collect()
+}
+
 fn said(provider: &'static str, text: &str) -> Reply {
     answered(provider, vec![Content::text(text)], StopReason::Stop)
 }
@@ -180,10 +184,10 @@ impl Turn {
     }
 
     /// Run the request twice, the second time going on with it as after a wait if
-    /// `goes_on`. Returns the routes that the second turn waits for.
-    async fn twice(&mut self, goes_on: bool, control: impl Fn() -> PromptControl) -> Vec<String> {
+    /// `goes_on`. Returns the routes that rest after the second turn.
+    async fn twice(&mut self, goes_on: bool, control: impl Fn() -> PromptControl) -> Resting {
         let id = self.request.session_id.unwrap();
-        let mut resting = Vec::new();
+        let mut resting = Resting::default();
         for going_on_after in [None, goes_on.then_some(1)] {
             let lease = self.runtime.session_operation(id).await;
             let control = control().going_on_after(going_on_after);
@@ -196,25 +200,25 @@ impl Turn {
             resting = left.get();
         }
         assert_eq!(self.script.replies.lock().unwrap().len(), 0);
-        resting.into_iter().map(|route| route.model).collect()
+        resting
     }
 
     /// Both stand-ins are at a limit for three hours.
     fn spend_the_stand_ins(&self) {
+        self.spend(ProviderId::Glm, "glm");
+        self.spend(ProviderId::Anthropic, "anthropic");
+    }
+
+    fn spend(&self, provider: ProviderId, key: &str) {
         let now = ocean_protocol::now_ms() / 1000;
         let spent = ocean_providers::RefusalObservation {
             reason: ocean_providers::UnreadyReason::QuotaExhausted,
             ready_again_at: Some(now + 3 * 3600),
         };
-        for (provider, key) in [
-            (ProviderId::Glm, "glm"),
-            (ProviderId::Anthropic, "anthropic"),
-        ] {
-            let login = LoginKey::new(&provider, &ocean_providers::SecretString::new(key).unwrap());
-            HealthStore::in_config_dir(&self.runtime.config_dir)
-                .refused(&login, None, spent, now)
-                .unwrap();
-        }
+        let key = ocean_providers::SecretString::new(key).unwrap();
+        HealthStore::in_config_dir(&self.runtime.config_dir)
+            .refused(&LoginKey::new(&provider, &key), None, spent, now)
+            .unwrap();
     }
 
     fn session(&self) -> session::Session {
@@ -576,11 +580,11 @@ async fn an_outage_puts_only_a_turn_that_has_waited_back() {
         let mut replies = vec![refused("deepseek", 429, SPENT)];
         replies.extend((0..tries).map(|_| refused("deepseek", 503, "down")));
         let mut turn = Turn::new(replies);
-        let routes = turn
+        let resting = turn
             .twice(goes_on, || PromptControl::yolo(true).with_exact_model(true))
             .await;
         let expected: &[&str] = if goes_on { &["deepseek-v4-pro"] } else { &[] };
-        assert_eq!(routes, expected);
+        assert_eq!(models(resting.into_waits()), expected);
     }
 }
 
@@ -594,8 +598,33 @@ async fn nobody_waits_out_the_limit_of_a_stand_in_while_the_own_model_is_down() 
         let mut turn = Turn::new(replies);
         turn.spend_the_stand_ins();
         let resting = turn.twice(goes_on, || PromptControl::yolo(true)).await;
-        assert_eq!(resting, ["deepseek-v4-pro"], "goes on: {goes_on}");
+        // A program that sends the work again wants to know when a limit ends.
+        let limits = models(resting.limits.clone());
+        assert_eq!(limits, ["glm-5.4", "claude-haiku-4-5"]);
+        let waits = models(resting.into_waits());
+        assert_eq!(waits, ["deepseek-v4-pro"], "goes on: {goes_on}");
     }
+}
+
+/// Nobody has signed in for the model that was asked for. That one never comes back by
+/// itself, whatever its stand-ins say.
+#[tokio::test(start_paused = true)]
+async fn a_chat_does_not_wait_for_a_model_without_a_login() {
+    let home = tempfile::tempdir().unwrap();
+    let env = provider_env(&[
+        ("OCEAN_MODEL", "deepseek/deepseek-v4-pro"),
+        ("OCEAN_PROVIDER_FALLBACK", ROUTES),
+        ("OCEAN_GLM_API_KEY", "glm"),
+        ("ANTHROPIC_API_KEY", "anthropic"),
+    ]);
+    let down = (0..3).map(|_| refused("glm", 503, "down"));
+    let turn = Turn::with_env(home, env, down.collect());
+    turn.spend(ProviderId::Anthropic, "anthropic");
+    let control = PromptControl::yolo(true);
+    let left = control.resting.clone();
+    let (response, _) = turn.run(control).await;
+    assert!(!response.ok);
+    assert_eq!(models(left.get().into_waits()), ["claude-haiku-4-5"]);
 }
 
 /// A chat whose stand-ins are at their limit too waits for the first one back.
@@ -607,7 +636,10 @@ async fn a_turn_waits_for_the_limit_that_ends_first() {
     ]);
     turn.spend_the_stand_ins();
     let resting = turn.twice(false, || PromptControl::yolo(true)).await;
-    assert_eq!(resting, ["glm-5.4", "claude-haiku-4-5"]);
+    assert_eq!(
+        models(resting.into_waits()),
+        ["glm-5.4", "claude-haiku-4-5"]
+    );
 }
 
 /// The login ended during the wait, its issuer cannot be reached, and the stand-in has
@@ -616,7 +648,7 @@ async fn a_turn_waits_for_the_limit_that_ends_first() {
 async fn a_login_that_cannot_be_renewed_now_is_waited_for_when_its_stand_in_fails() {
     let (mut turn, _) = Turn::with_an_ended_login();
     let resting = turn.twice(true, || PromptControl::yolo(true)).await;
-    assert_eq!(resting, ["gpt-6-astra"]);
+    assert_eq!(models(resting.into_waits()), ["gpt-6-astra"]);
 }
 
 /// The same, and the login is renewed while the stand-in is at work.
@@ -644,7 +676,7 @@ async fn a_login_that_was_renewed_meanwhile_is_waited_for_when_its_stand_in_fail
     let provider = Renews(turn.script.clone(), auth_file);
     turn.runtime.set_test_turn_provider(Arc::new(provider));
     let resting = turn.twice(true, || PromptControl::yolo(true)).await;
-    assert_eq!(resting, ["gpt-6-astra"]);
+    assert_eq!(models(resting.into_waits()), ["gpt-6-astra"]);
 }
 
 /// A stand-in fails in its own way. The person asked for another model and has to know
@@ -762,8 +794,8 @@ fn reasoning_belongs_to_one_provider() {
     }
 }
 
-/// A chat that waited goes on with a message that its hooks have seen. One of them would
-/// refuse it now, and the chat is not told as one that starts again.
+/// A chat that waited goes on with a message that its hooks have seen, and it has not
+/// ended meanwhile.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_turn_that_waited_tells_its_hooks_nothing_twice() {
@@ -771,45 +803,48 @@ async fn a_turn_that_waited_tells_its_hooks_nothing_twice() {
         refused("deepseek", 429, SPENT),
         wrote("deepseek", "First.", "one.txt"),
         said("deepseek", "Done."),
+        said("deepseek", "Again."),
     ]);
-    let told = turn.home.path().join("told");
+    let file = turn.home.path().join("told");
     let settings = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"].map(|event| {
         format!(
-            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', 'grep -qs {event} {file} \
-             && refuse=2; (cat; echo) >> {file}; exit ${{refuse:-0}}']\n",
-            file = told.display()
+            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', '(cat; echo) >> {}']\n",
+            file.display()
         )
     });
     std::fs::create_dir_all(&turn.runtime.config_dir).unwrap();
-    let file = turn.runtime.config_dir.join("ocean.toml");
-    std::fs::write(file, settings.concat()).unwrap();
-    // The wait is longer than a chat is left alone.
-    turn.runtime.turn_hooks.chat_idle = std::time::Duration::ZERO;
+    let toml = turn.runtime.config_dir.join("ocean.toml");
+    std::fs::write(toml, settings.concat()).unwrap();
 
     let id = turn.request.session_id.unwrap();
-    for (goes_on_after, ok) in [(None, false), (Some(1), true)] {
+    // The wait is longer than a chat is left alone, and the last message comes at once.
+    let idle = turn.runtime.turn_hooks.chat_idle;
+    let zero = std::time::Duration::ZERO;
+    for (chat_idle, goes_on_after, ok) in [
+        (zero, None, false),
+        (zero, Some(1), true),
+        (idle, None, true),
+    ] {
+        turn.runtime.turn_hooks.chat_idle = chat_idle;
         let lease = turn.runtime.session_operation(id).await;
         let control = PromptControl::yolo(true)
             .with_exact_model(true)
             .going_on_after(goes_on_after);
         turn.request.request_id = Some(RequestId::new_v4());
         let request = turn.request.clone();
-        let answer = turn
-            .runtime
-            .prompt_with_lease(request, control, &lease)
-            .await;
+        let answer = turn.runtime.prompt_with_lease(request, control, &lease);
+        let answer = answer.await;
         assert_eq!(answer.ok, ok, "{}", answer.stderr);
         turn.runtime.goes_on_later(&lease);
     }
-    let told = std::fs::read_to_string(told).unwrap();
+    let told = std::fs::read_to_string(file).unwrap();
     let told = told.lines().map(|line| {
         let told: serde_json::Value = serde_json::from_str(line).unwrap();
         told["hook_event_name"].as_str().unwrap().to_owned()
     });
-    assert_eq!(
-        told.collect::<Vec<_>>(),
-        ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"]
-    );
+    let first = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"];
+    let last = ["UserPromptSubmit", "Stop"];
+    assert_eq!(told.collect::<Vec<_>>(), [&first[..], &last].concat());
 }
 
 /// One turn, three providers: every step is told once.

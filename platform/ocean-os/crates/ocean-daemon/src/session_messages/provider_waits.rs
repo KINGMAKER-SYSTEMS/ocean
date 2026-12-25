@@ -33,10 +33,13 @@ impl SessionMessages {
         Ok(row.map(|row| (row, admission)))
     }
 
+    pub(crate) async fn row(&self, id: RequestId) -> anyhow::Result<Option<SessionMessage>> {
+        self.with_store(move |store| store.get(id)).await
+    }
+
     /// The deadline that a message came with, while its turn runs.
     pub(crate) async fn deadline(&self, id: RequestId) -> anyhow::Result<Option<i64>> {
-        let row = self.with_store(move |store| store.get(id)).await?;
-        Ok(row.and_then(|row| row.deadline_ms))
+        Ok(self.row(id).await?.and_then(|row| row.deadline_ms))
     }
 
     /// Save that the turn of this row has ended and that its message waits. False

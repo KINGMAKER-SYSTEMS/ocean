@@ -10,7 +10,8 @@ use super::{
 };
 
 /// The rows that wait for a provider.
-const WAITS: &str = "finished_ms IS NULL AND state = 'waiting' AND not_before_ms IS NOT NULL";
+pub(super) const WAITS: &str =
+    "finished_ms IS NULL AND state = 'waiting' AND not_before_ms IS NOT NULL";
 
 impl SessionMessage {
     /// Why a message waits.
@@ -185,7 +186,7 @@ mod tests {
     #[test]
     fn the_jobs_of_a_chat_go_on_when_its_wait_is_over() {
         let store = SessionMessageStore::open_in_memory().unwrap();
-        for (id, chat) in [(1, 7), (2, 8)] {
+        for (id, chat) in [(1, 7), (2, 8), (3, 9)] {
             store.wait_for_provider(&waiting(id, chat, 500)).unwrap();
             let job = crate::Job {
                 number: 0,
@@ -209,8 +210,10 @@ mod tests {
         assert_eq!(store.replace_wait(session(7), 120).unwrap().len(), 1);
         let cancel = StopMessages::SessionOf(RequestId::from_u128(2));
         assert_eq!(store.stop(cancel, 120).unwrap().len(), 1);
-        for id in [1, 2] {
-            assert_eq!(row(&store, id).state, SessionMessageState::Cancelled);
+        assert_eq!(store.due(1500).unwrap().stopped.len(), 1);
+        use SessionMessageState::{Cancelled, Failed};
+        for (id, ended) in [(1, Cancelled), (2, Cancelled), (3, Failed)] {
+            assert_eq!(row(&store, id).state, ended);
             let job = row(&store, id + 20);
             assert_eq!((job.state.is_open(), job.cancel_ms), (true, None));
             assert_eq!(job.parent_id, Some(RequestId::from_u128(id)));

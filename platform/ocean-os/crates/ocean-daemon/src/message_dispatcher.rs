@@ -157,6 +157,12 @@ fn start_ready(
         if state.session_messages.is_interrupted(session_id) {
             continue;
         }
+        // Asked first. A slot that is given back wakes this again at once, while another
+        // message waits for one.
+        if state.runtime.is_in_use(session_id) {
+            blocked.session = true;
+            continue;
+        }
         // Nobody waits in front of a queued message, whoever sent it.
         let Ok(permit) = state.turn_limiter.try_acquire_for(for_person) else {
             blocked.slot = true;

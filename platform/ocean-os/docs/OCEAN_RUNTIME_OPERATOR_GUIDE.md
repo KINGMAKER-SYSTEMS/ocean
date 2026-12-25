@@ -1447,7 +1447,8 @@ start a turn for it. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what st
 job.
 
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
-`/stop` kills all of them when no turn runs. Zed and the Surface clients cannot show or
+`/stop` kills all of them when no turn runs. In a chat that waits for its provider, the
+first `/stop` ends only that. Zed and the Surface clients cannot show or
 stop them yet: their Stop ends only the running turn, and the command goes on for up to
 six hours. Ask the agent there, or use the terminal or these routes:
 

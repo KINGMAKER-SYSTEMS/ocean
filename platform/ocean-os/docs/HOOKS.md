@@ -222,7 +222,9 @@ next one.
 A turn that no provider could serve and whose chat
 [waits](OPERATIONS.md#when-a-provider-stops) tells nothing. The turn that finishes the
 work does. It goes on with a message that `SessionStart` and `UserPromptSubmit` have
-seen, so these do not run again, however long the wait was.
+seen, so these do not run again, however long the wait was. If no turn goes on, because
+somebody cancels the wait or its time runs out, `TurnEnd` is told then, as `cancelled`
+or `failed`.
 
 Each turn ends once. A daemon that is told to stop gives the hooks of its last
 turns five seconds. If it dies between saving a turn and running its hooks, that
