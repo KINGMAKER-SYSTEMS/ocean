@@ -273,6 +273,17 @@ impl ContextHistory {
 pub(crate) struct OpenCheckpoint(Option<(Uuid, usize)>);
 
 impl OpenCheckpoint {
+    /// The checkpoint that the rows from `first` on have left open.
+    pub(crate) fn left_open(messages: &[Message], first: usize) -> Self {
+        let last = (first..messages.len()).rev().find_map(|index| {
+            if singleton_result(messages, index, REWIND).is_some() {
+                return Some(None);
+            }
+            Some(Some((marked_id(messages, index)?, index)))
+        });
+        Self(last.flatten())
+    }
+
     pub(crate) fn execute(
         &mut self,
         name: &str,
@@ -333,9 +344,13 @@ fn report(args: &Value) -> Option<&str> {
 }
 
 fn valid_checkpoint(messages: &[Message], index: usize, id: Uuid) -> bool {
-    singleton_result(messages, index, CHECKPOINT)
-        .and_then(|(_, _, result)| Uuid::parse_str(result.content.first()?.as_text()?).ok())
-        == Some(id)
+    marked_id(messages, index) == Some(id)
+}
+
+/// The ID of the checkpoint that was set at `index`.
+fn marked_id(messages: &[Message], index: usize) -> Option<Uuid> {
+    let (_, _, result) = singleton_result(messages, index, CHECKPOINT)?;
+    Uuid::parse_str(result.content.first()?.as_text()?).ok()
 }
 
 fn singleton_result<'a>(

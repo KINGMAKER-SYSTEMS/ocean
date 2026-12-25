@@ -841,11 +841,11 @@ pub enum AgentEvent {
         tool_name: String,
         reason: String,
     },
-    /// The turn was rerouted to a different model than requested — the provider
-    /// was degraded at selection, or its call failed before any output streamed
-    /// (OCEAN-275 failover). Failover keeps unattended loops alive, but hiding
-    /// it from an operator who pinned a model is lying — this event lets every
-    /// surface say "you asked for X, this turn ran on Y".
+    /// The turn goes on with `effective`, not with the `requested` model: that
+    /// provider was not ready, or a model round failed before it showed anything.
+    /// It can come before any round, and more than once in a turn. The text and tool
+    /// results shown so far stay valid. Failover keeps unattended loops alive, but
+    /// hiding it from an operator who pinned a model is lying.
     ModelRerouted {
         session_id: Option<String>,
         requested: String,

@@ -3913,21 +3913,24 @@ async fn slow_identical_failures_still_trip_the_guard() {
 // A turn that goes on after its provider stopped.
 // ===========================================================================
 
-/// Searches for a tool, calls it once a round and then answers. Refuses the round
-/// `refuses`, counted from 1.
+/// What a model answers in a round, counted from 1.
+type Script = fn(usize, &Context) -> AssistantMessageEvent;
+
+/// Answers as its script says, from `round` on. Refuses the round `refuses`.
 struct Worker {
-    rounds: usize,
+    script: Script,
+    round: AtomicUsize,
     refuses: Option<usize>,
     offered: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
 impl Worker {
-    fn new(rounds: usize, refuses: Option<usize>) -> Arc<Self> {
-        let offered = Default::default();
+    fn new(script: Script, round: usize, refuses: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
-            rounds,
+            script,
+            round: AtomicUsize::new(round),
             refuses,
-            offered,
+            offered: Default::default(),
         })
     }
 }
@@ -3940,10 +3943,7 @@ impl Provider for Worker {
         context: &Context,
         _: &StreamOptions,
     ) -> ocean_protocol::Result<AssistantMessageEventStream> {
-        let replies = context.messages.iter();
-        let round = 1 + replies
-            .filter(|message| matches!(message, Message::Assistant(_)))
-            .count();
+        let round = self.round.fetch_add(1, Ordering::SeqCst);
         if self.refuses == Some(round) {
             return Err(Error::ProviderError {
                 status: 402,
@@ -3952,66 +3952,99 @@ impl Provider for Worker {
         }
         let offered = context.tools.iter().map(|tool| tool.name.clone());
         self.offered.lock().unwrap().push(offered.collect());
-        let id = format!("call-{round}");
-        let reply = match round {
-            1 => {
-                let query = serde_json::json!({"query": "echo"});
-                done(
-                    vec![tool_call(&id, "search_tools", query)],
-                    StopReason::ToolUse,
-                )
-            }
-            round if round < self.rounds => {
-                let args = serde_json::json!({"round": round});
-                done(vec![tool_call(&id, "echo", args)], StopReason::ToolUse)
-            }
-            _ => done(vec![Content::text("done")], StopReason::Stop),
-        };
+        let mut reply = (self.script)(round, context);
+        if let AssistantMessageEvent::Done { message, .. } = &mut reply {
+            message.timestamp = ocean_protocol::now_ms();
+        }
         Ok(Box::pin(stream::iter([Ok(reply)])))
     }
 }
 
-/// The rows of a run, without their times.
-fn rows(messages: &[Message]) -> Vec<Value> {
+const STEP_LIMIT: usize = 14;
+
+fn calls(round: usize, tool: &str, args: Value) -> AssistantMessageEvent {
+    let call = tool_call(&format!("call-{round}"), tool, args);
+    done(vec![call], StopReason::ToolUse)
+}
+
+/// Searches for a tool, calls it once a round and answers in the last one.
+fn uses_a_found_tool(round: usize, _: &Context) -> AssistantMessageEvent {
+    match round {
+        1 => calls(round, "search_tools", serde_json::json!({"query": "echo"})),
+        STEP_LIMIT => done(vec![Content::text("done")], StopReason::Stop),
+        _ => calls(round, "echo", serde_json::json!({"round": round})),
+    }
+}
+
+/// Explores between a checkpoint and its rewind, and then repeats one call until the
+/// guard ends the turn, although it is told to answer.
+fn explores_and_repeats(round: usize, context: &Context) -> AssistantMessageEvent {
+    match round {
+        1 => calls(round, "checkpoint", serde_json::json!({"goal": "explore"})),
+        4 => {
+            let id = context.messages.iter().find_map(|row| match row {
+                Message::ToolResult(result) if result.tool_name == "checkpoint" => {
+                    result.content[0].as_text()
+                }
+                _ => None,
+            });
+            let args = serde_json::json!({"checkpoint_id": id, "report": "nothing there"});
+            calls(round, "rewind", args)
+        }
+        2 => calls(round, "search_tools", serde_json::json!({"query": "echo"})),
+        3 => calls(round, "echo", serde_json::json!({"round": round})),
+        _ => calls(round, "echo", serde_json::json!({"again": true})),
+    }
+}
+
+/// The rows of a run, without their times and with one name for its checkpoint.
+fn rows(messages: &[Message]) -> Vec<String> {
+    let id = messages.iter().find_map(|message| match message {
+        Message::ToolResult(result) if result.tool_name == "checkpoint" => {
+            result.content[0].as_text()
+        }
+        _ => None,
+    });
     let rows = messages.iter().map(|message| {
         let mut row = serde_json::to_value(message).unwrap();
         row.as_object_mut().unwrap().remove("timestamp");
-        row
+        row.to_string().replace(id.unwrap_or("no checkpoint"), "ID")
     });
     rows.collect()
 }
 
 /// Whichever round is refused, the turn ends with the rows, the notes, the tools
 /// and the round count of one that nothing stopped, and no tool runs again.
-#[tokio::test]
-async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
-    const ROUNDS: usize = 14;
+async fn assert_goes_on_as_if_nothing_stopped(script: Script, rounds: usize, runs: usize) {
     let ran = Arc::new(AtomicUsize::new(0));
     let config = |worker: Arc<Worker>| {
         let mut tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(EchoTool { ran: ran.clone() })];
         for index in 0..12 {
             tools.push(Arc::new(NamedTool(format!("other_{index}"))));
         }
-        AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test system")
+        let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test system")
             .with_provider(worker)
             .with_tools(tools)
             .with_tool_discovery(true)
-            .with_max_turns(ROUNDS as u32)
+            .with_max_turns(STEP_LIMIT as u32);
+        config.checkpoint_tools = true;
+        config
     };
     let request = || vec![user("work")];
 
-    let whole = Worker::new(ROUNDS, None);
+    let whole = Worker::new(script, 1, None);
     let expected = ocean_runtime::run_agent_with_history(&config(whole.clone()), request(), None)
         .await
         .unwrap();
-    assert_eq!(ran.swap(0, Ordering::SeqCst), ROUNDS - 2);
+    assert_eq!(expected.model_rounds as usize, rounds);
+    assert_eq!(ran.swap(0, Ordering::SeqCst), runs);
     let notes = expected.messages.iter();
     let notes = notes.filter(|message| message.is_runtime_note()).count();
     assert_eq!(notes, 2, "one warning and the last call to answer");
 
-    for refused in 2..=ROUNDS {
+    for refused in 2..=rounds {
         let (sink, mut events) = mpsc::unbounded_channel();
-        let first = config(Worker::new(ROUNDS, Some(refused)));
+        let first = config(Worker::new(script, 1, Some(refused)));
         let error = ocean_runtime::run_agent_with_history(&first, request(), Some(sink)).await;
         assert!(error.is_err());
         let mut saved = request();
@@ -4021,7 +4054,7 @@ async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
             }
         }
 
-        let next = Worker::new(ROUNDS, None);
+        let next = Worker::new(script, refused, None);
         let mut goes_on = config(next.clone());
         goes_on.rounds_done = refused as u32 - 1;
         let run = ocean_runtime::run_agent_with_history(&goes_on, saved, None)
@@ -4030,9 +4063,21 @@ async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
         assert_eq!(rows(&run.messages), rows(&expected.messages), "{refused}");
         assert_eq!(run.model_rounds, expected.model_rounds, "{refused}");
         assert_eq!(run.stop_reason, expected.stop_reason, "{refused}");
-        assert_eq!(ran.swap(0, Ordering::SeqCst), ROUNDS - 2, "{refused}");
+        assert_eq!(ran.swap(0, Ordering::SeqCst), runs, "{refused}");
         let offered = next.offered.lock().unwrap();
         let without_a_stop = whole.offered.lock().unwrap();
         assert_eq!(offered[..], without_a_stop[refused - 1..], "{refused}");
     }
+}
+
+#[tokio::test]
+async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
+    let runs = STEP_LIMIT - 2;
+    assert_goes_on_as_if_nothing_stopped(uses_a_found_tool, STEP_LIMIT, runs).await;
+}
+
+/// Rounds 5 to 10 are the same, and the two after them run no tool.
+#[tokio::test]
+async fn a_turn_that_goes_on_keeps_its_checkpoint_and_its_repeats() {
+    assert_goes_on_as_if_nothing_stopped(explores_and_repeats, 12, 1 + 6).await;
 }

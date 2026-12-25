@@ -421,6 +421,66 @@ fn after_tool_result_batch(messages: &[Message], result_index: usize) -> usize {
     index
 }
 
+/// What the rounds that an earlier run of this turn finished have left behind, read
+/// from their rows. It has saved the notes up to the round that is now asked again.
+#[derive(Default)]
+struct FinishedRounds {
+    repeat_guard: crate::repeat_guard::RepeatGuard,
+    told_to_answer: bool,
+    /// The round after which the model has to answer without tools.
+    forced_after: Option<u32>,
+}
+
+impl FinishedRounds {
+    fn read(rows: &[Message]) -> Self {
+        let mut found = Self::default();
+        let (mut round, mut replied_at) = (0, 0);
+        for (index, row) in rows.iter().enumerate() {
+            match row {
+                Message::Assistant(reply) => {
+                    round += 1;
+                    replied_at = reply.timestamp;
+                }
+                Message::ToolResult(_)
+                    if matches!(rows.get(index + 1), Some(Message::ToolResult(_))) => {}
+                Message::ToolResult(last) => {
+                    let took = last.timestamp - replied_at;
+                    let waited = took >= crate::repeat_guard::WAITING_ROUND.as_millis() as i64;
+                    let repeats = found.repeat_guard.observe(&rows[..=index], waited);
+                    found.repeat_guard.take_note();
+                    if repeats >= crate::repeat_guard::SYNTHESIZE_AFTER {
+                        found.forced_after.get_or_insert(round);
+                    }
+                }
+                Message::User { content, .. } => {
+                    let text = content.first().and_then(Content::as_text);
+                    if row.is_runtime_note() && text.is_some_and(|it| it.contains(WRAP_UP_NOTE)) {
+                        found.told_to_answer = true;
+                        found.forced_after.get_or_insert(round);
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The last round of a turn whose model has to answer after `round`: the one that
+/// answers, and the extra ones if it calls a tool instead.
+fn forced_limit(round: u32) -> u32 {
+    round.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS)
+}
+
+/// Where the last `rounds` replies of `messages` begin.
+fn first_row_of(messages: &[Message], rounds: u32) -> usize {
+    let replies = messages.iter().enumerate().rev();
+    replies
+        .filter(|(_, message)| matches!(message, Message::Assistant(_)))
+        .take(rounds as usize)
+        .last()
+        .map_or(messages.len(), |(index, _)| index)
+}
+
 fn reconstruct_loaded_dynamic_tools(
     messages: &[Message],
     all_tools: &[ocean_protocol::Tool],
@@ -825,7 +885,8 @@ pub async fn run_agent_with_history(
     let checkpoint_tools = config.checkpoint_tools
         && !tool_index.contains_key(CHECKPOINT)
         && !tool_index.contains_key(REWIND);
-    let mut open_checkpoint = OpenCheckpoint::default();
+    let first_row = first_row_of(&messages, rounds_done);
+    let mut open_checkpoint = OpenCheckpoint::left_open(&messages, first_row);
     let mut context_history = config.context_history.clone();
     if config.model.supports_dynamic_tools() && reserved_search_collision {
         return Err(AgentError::Other(format!(
@@ -866,18 +927,12 @@ pub async fn run_agent_with_history(
         let history = projected.as_deref().unwrap_or(&messages);
         reconstruct_loaded_dynamic_tools(history, &tool_defs, Searched::ByKimi)
     } else if top_level_discovery && rounds_done > 0 {
-        let replies = messages.iter().enumerate().rev();
-        let first = replies
-            .filter(|(_, message)| matches!(message, Message::Assistant(_)))
-            .take(rounds_done as usize)
-            .last()
-            .map_or(messages.len(), |(index, _)| index);
         let found: Vec<_> = tool_defs
             .iter()
             .filter(|tool| !essential_tool(&tool.name))
             .cloned()
             .collect();
-        reconstruct_loaded_dynamic_tools(&messages[first..], &found, Searched::InThisTurn)
+        reconstruct_loaded_dynamic_tools(&messages[first_row..], &found, Searched::InThisTurn)
     } else {
         LoadedDynamicTools::default()
     };
@@ -919,22 +974,20 @@ pub async fn run_agent_with_history(
     // (the tools are still listed). That call is refused, and the model gets
     // exactly one more round to write its summary.
     let mut extra_synthesis_rounds = (rounds_done + 1).saturating_sub(config.max_turns);
-    // An earlier run of this turn has saved the notes up to the round that is now
-    // asked again.
-    let mut wrap_up_note =
-        (rounds_done == 0 || rounds_done + 1 < config.max_turns).then_some(WRAP_UP_NOTE);
+    let finished = FinishedRounds::read(&messages[first_row..]);
+    let mut wrap_up_note = (!finished.told_to_answer).then_some(WRAP_UP_NOTE);
     let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
     for round in 1..=rounds_done {
         step_warnings.take_note(config.max_turns.saturating_sub(round + 1));
     }
     // Repeated identical tool rounds: a note, then the synthesis round for the
     // rest of the turn (sticky) at SYNTHESIZE_AFTER.
-    let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
-    let mut forced_synthesis = false;
+    let mut repeat_guard = finished.repeat_guard;
+    let mut forced_synthesis = finished.forced_after.is_some();
     // Once the guard trips, the turn gets the same budget as at the real step
     // limit: one synthesis round plus at most MAX_EXTRA_SYNTHESIS_ROUNDS more if
     // the model answers it with another (refused) tool call.
-    let mut forced_round_limit = u32::MAX;
+    let mut forced_round_limit = finished.forced_after.map_or(u32::MAX, forced_limit);
 
     'outer: while turn
         < config
@@ -2112,7 +2165,7 @@ pub async fn run_agent_with_history(
                 >= crate::repeat_guard::SYNTHESIZE_AFTER
         {
             forced_synthesis = true;
-            forced_round_limit = turn.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS);
+            forced_round_limit = forced_limit(turn);
         }
         if drain_mutations(
             config,
