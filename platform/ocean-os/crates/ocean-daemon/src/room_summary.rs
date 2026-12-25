@@ -36,7 +36,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::persistent_rooms::{rendered_author_id, with_client_artifact_author};
 use crate::room_prompt::cut;
-use crate::room_wakes::RoomChanges;
 use crate::rooms::Rooms;
 use crate::AppState;
 
@@ -152,12 +151,13 @@ pub(super) async fn summarize(
 }
 
 /// Keep the summaries current that room agents read, one room at a time, until
-/// `shutdown`. Every change of a room wakes this; a written summary does too, so a
-/// room that was far behind is caught up pass by pass.
+/// `shutdown`. Only a message wakes this: another change, such as the heartbeat of a
+/// shared room, would repeat a failed pass for ever in a room where nobody talks. The
+/// line about a written summary is a message too, so a room that was far behind is
+/// caught up pass by pass.
 pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) {
     let rooms = state.rooms.clone();
-    let changes = rooms.wakes().changes();
-    keep_current(&rooms, changes, &shutdown, |key| {
+    keep_current(&rooms, &shutdown, |key| {
         let state = state.clone();
         async move { summarize(&state, &key, None).await }
     })
@@ -166,18 +166,18 @@ pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) 
 
 async fn keep_current<Fut>(
     rooms: &Rooms,
-    mut changes: RoomChanges,
     shutdown: &CancellationToken,
     pass: impl Fn(RoomKey) -> Fut,
 ) where
     Fut: Future<Output = Option<SummarizeOutcome>>,
 {
+    let mut messages = rooms.wakes().messages();
     let mut failed: HashMap<RoomKey, Instant> = HashMap::new();
     loop {
         let changed = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            changed = changes.next() => changed,
+            changed = messages.next() => changed,
         };
         for key in changed {
             if failed
@@ -1217,14 +1217,8 @@ mod tests {
         assert_eq!(words(&made(true)), ("text\n\nmore", true));
     }
 
-    /// The daemon's own loop: the messages of a room whose agent reads the summary
-    /// lead to one, without anybody asking. A model that fails is left in peace, and
-    /// the room keeps the summary it had.
-    #[tokio::test]
-    async fn enough_new_messages_write_a_summary_without_a_person() {
-        let key = RoomKey::new("busy");
-        let few = SUMMARY_AFTER_MESSAGES as usize - 1;
-        let rooms = room_with_messages(&key, few);
+    fn room_whose_agent_reads_the_summary(key: &RoomKey, messages: usize) -> Rooms {
+        let rooms = room_with_messages(key, messages);
         rooms
             .write(|store| {
                 let decision = ocean_store::AuthorizeAgentInput {
@@ -1243,18 +1237,28 @@ mod tests {
                     decision_id: "decision".into(),
                     request_digest: "request".into(),
                 };
-                store.authorize_room_agent(&key, decision, Utc::now())
+                store.authorize_room_agent(key, decision, Utc::now())
             })
             .unwrap();
+        rooms
+    }
+
+    /// The daemon's own loop: the messages of a room whose agent reads the summary
+    /// lead to one, without anybody asking. A model that fails is left in peace, and
+    /// the room keeps the summary it had.
+    #[tokio::test]
+    async fn enough_new_messages_write_a_summary_without_a_person() {
+        let key = RoomKey::new("busy");
+        let few = SUMMARY_AFTER_MESSAGES as usize - 1;
+        let rooms = room_whose_agent_reads_the_summary(&key, few);
 
         let shutdown = CancellationToken::new();
         let (passes, mut passed) = tokio::sync::mpsc::unbounded_channel();
         let task = {
-            let (rooms, changes, shutdown) =
-                (rooms.clone(), rooms.wakes().changes(), shutdown.clone());
+            let (rooms, shutdown) = (rooms.clone(), shutdown.clone());
             tokio::spawn(async move {
                 let count = std::sync::atomic::AtomicUsize::new(0);
-                keep_current(&rooms, changes, &shutdown, |key| {
+                keep_current(&rooms, &shutdown, |key| {
                     let works = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let (rooms, passes) = (rooms.clone(), passes.clone());
                     async move {
@@ -1281,6 +1285,8 @@ mod tests {
             rooms.wakes().message(&key, newest.last().unwrap());
         };
         let within = Duration::from_secs(20);
+        // The loop has to listen before anybody speaks.
+        tokio::task::yield_now().await;
         speak();
         tokio::time::timeout(within, passed.recv())
             .await
@@ -1304,5 +1310,35 @@ mod tests {
             ("system", 1)
         );
         assert!(summary.body.ends_with("The words.\n"));
+    }
+
+    /// A shared room has a heartbeat and an agent's work has steps, also at night. A
+    /// failed pass costs a request to a model and must not be repeated because of them.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_message_starts_a_pass() {
+        let key = RoomKey::new("busy");
+        let rooms = room_whose_agent_reads_the_summary(&key, SUMMARY_AFTER_MESSAGES as usize);
+        let due = rooms.read(|store| store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES));
+        assert!(due.unwrap());
+        let shutdown = CancellationToken::new();
+        let passes = std::cell::Cell::new(0);
+        let keep = keep_current(&rooms, &shutdown, |_| {
+            passes.set(passes.get() + 1);
+            async { None }
+        });
+        let room = async {
+            tokio::task::yield_now().await;
+            rooms.wakes().access(&key);
+            rooms.wakes().cursor(&key);
+            rooms.wakes().listing(&key);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(passes.get(), 0, "nobody has said anything");
+            let newest = rooms.read(|store| store.transcript(&key, None)).unwrap();
+            rooms.wakes().message(&key, newest.last().unwrap());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(passes.get(), 1);
+            shutdown.cancel();
+        };
+        tokio::join!(keep, room);
     }
 }

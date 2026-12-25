@@ -42,8 +42,14 @@ struct Shared {
 struct Hinted {
     /// Only the rooms that somebody watches.
     watched: HashMap<RoomKey, Watched>,
-    /// Which change was the last one of a room.
-    last_change: HashMap<RoomKey, u64>,
+    last_changes: HashMap<RoomKey, LastChanges>,
+}
+
+/// Which change was the last one of a room.
+#[derive(Default)]
+struct LastChanges {
+    any: u64,
+    message: u64,
 }
 
 struct Watched {
@@ -89,9 +95,19 @@ impl RoomWakes {
 
     /// Which rooms change from now on. Read the rooms after this, not before.
     pub(crate) fn changes(&self) -> RoomChanges {
+        self.changes_by(|last| last.any)
+    }
+
+    /// Like `changes`, but only the rooms that got a message.
+    pub(crate) fn messages(&self) -> RoomChanges {
+        self.changes_by(|last| last.message)
+    }
+
+    fn changes_by(&self, last: fn(&LastChanges) -> u64) -> RoomChanges {
         let mut count = self.0.changes.subscribe();
         let seen = *count.borrow_and_update();
         RoomChanges {
+            last,
             seen,
             count,
             wakes: self.clone(),
@@ -101,11 +117,10 @@ impl RoomWakes {
     fn publish(&self, room: &RoomKey, hint: Option<RoomHint>) {
         let mut hinted = self.hinted();
         let number = *self.0.changes.borrow() + 1;
-        match hinted.last_change.get_mut(room) {
-            Some(last) => *last = number,
-            None => {
-                hinted.last_change.insert(room.clone(), number);
-            }
+        let last = hinted.last_changes.entry(room.clone()).or_default();
+        last.any = number;
+        if matches!(hint, Some(RoomHint::Message(_))) {
+            last.message = number;
         }
         if let (Some(hint), Some(watched)) = (hint, hinted.watched.get(room)) {
             let _ = watched.hints.send(hint);
@@ -195,6 +210,7 @@ impl OnlyHints {
 }
 
 pub(crate) struct RoomChanges {
+    last: fn(&LastChanges) -> u64,
     seen: u64,
     count: watch::Receiver<u64>,
     wakes: RoomWakes,
@@ -204,19 +220,29 @@ impl RoomChanges {
     /// Waits until at least one room has changed and names each room once, however
     /// often it has changed since the last call. It cannot fall behind.
     pub(crate) async fn next(&mut self) -> Vec<RoomKey> {
-        self.count
-            .changed()
-            .await
-            .expect("`wakes` holds the sender of the count");
+        loop {
+            self.count
+                .changed()
+                .await
+                .expect("`wakes` holds the sender of the count");
+            let changed = self.changed();
+            if !changed.is_empty() {
+                return changed;
+            }
+        }
+    }
+
+    fn changed(&mut self) -> Vec<RoomKey> {
         let hinted = self.wakes.hinted();
         let seen = std::mem::replace(&mut self.seen, *self.count.borrow_and_update());
         let mut changed: Vec<_> = hinted
-            .last_change
+            .last_changes
             .iter()
-            .filter(|(_, last)| **last > seen)
+            .map(|(room, last)| ((self.last)(last), room))
+            .filter(|(number, _)| *number > seen)
             .collect();
-        changed.sort_unstable_by_key(|(_, last)| **last);
-        changed.into_iter().map(|(room, _)| room.clone()).collect()
+        changed.sort_unstable_by_key(|(number, _)| *number);
+        changed.into_iter().map(|(_, room)| room.clone()).collect()
     }
 }
 
@@ -290,5 +316,24 @@ mod tests {
         let nothing =
             tokio::time::timeout(std::time::Duration::from_millis(20), changes.next()).await;
         assert!(nothing.is_err(), "nothing has changed since");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_for_messages_is_not_woken_by_anything_else() {
+        let wakes = RoomWakes::default();
+        let (quiet, busy) = (RoomKey::new("quiet"), RoomKey::new("busy"));
+        wakes.publish(&quiet, Some(message(1)));
+        let mut messages = wakes.messages();
+        wakes.access(&quiet);
+        wakes.cursor(&quiet);
+        wakes.listing(&quiet);
+        let nothing =
+            tokio::time::timeout(std::time::Duration::from_secs(1), messages.next()).await;
+        assert!(nothing.is_err(), "nobody has said anything");
+
+        wakes.publish(&busy, Some(message(1)));
+        wakes.access(&busy);
+        wakes.access(&quiet);
+        assert_eq!(messages.next().await, [busy]);
     }
 }
