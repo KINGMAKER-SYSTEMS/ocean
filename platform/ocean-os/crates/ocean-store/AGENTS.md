@@ -17,7 +17,8 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   custody, producer counters, confirmed ingest, trigger-claim journal;
   local owner roles, agent authorization, immutable decision replay, attachment
   metadata, profiles, resource grants/audits and participant aliases;
-  `session_messages`, the rows of turns sent with a caller's own id
+  `session_messages`, the rows of turns sent with a caller's own id and of work
+  that waits for a session
 - **Does not own:** HTTP projection (daemon), federation network client,
   agent sessions/memory, Longhouse titles
 
@@ -32,14 +33,20 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
-  with a `message_id`. It holds a request hash, the turn's state and its result,
-  never a token. `body` has the request, and is the right to run it once more
-  after a restart: a turn that must not be resumed has none, `resume` uses it up,
-  and `finish` clears it. `cancel_ms` says that a caller cancelled the turn, and
-  `resume` leaves such a row alone. `SessionMessageStore` is a second connection
+  with a `message_id`, and per message that Ocean queues. It holds a request hash,
+  the turn's state and its result, never a token. `body` has the request, and is
+  the right to run it: `start` keeps it only for a turn that may be resumed,
+  `resume` uses it up, and `finish` clears it. `cancel_ms` says that the message was
+  asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
+  tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
+  stop whole trees along `parent_id` in one transaction: rows without a turn end
+  there, and the running ones are returned for the daemon to tell. `enqueue` puts a
+  row below its parent, and refuses when that is over or the receiver has enough.
+  Every open row has `finished_ms` NULL, which is what the partial index holds.
+  `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
   result in one update, and the first final state of a row stays. `list` never
-  reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still `running`. Add
+  reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
@@ -186,6 +193,9 @@ transaction; top-level scheduled output still enforces the daily post cap.
 that a restore brings back, so a new file or database of the config folder belongs
 there, unless it holds logins or keys, opens a door or can be made again. What stays
 out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says when to copy.
+A restore names and skips what it does not know, but Oceans from before
+25 December 2026 refuse the whole copy. So a new item waits until none of those is
+in use; `needs-you-seen.json` does.
 
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.

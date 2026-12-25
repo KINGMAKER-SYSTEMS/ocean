@@ -1074,11 +1074,11 @@ pub async fn run_agent_with_history(
         // own prompt is the first thing dropped and the model is left
         // reading tool output with no task. Only an instruction within the
         // trimming margin comes back, so a whole old prompt cannot expand
-        // the trimmed suffix arbitrarily (GLM's wire adds a continuation
-        // for a larger one). Its room is reserved by trimming again with it
-        // counted, so the restored request stays inside the same budget: the
-        // margin it would otherwise eat also covers the tool schemas the trim
-        // does not count, and a local server refuses a prompt past its window.
+        // the trimmed suffix arbitrarily. Its room is reserved by trimming
+        // again with it counted, so the restored request stays inside the same
+        // budget: the margin it would otherwise eat also covers the tool
+        // schemas the trim does not count, and a local server refuses a prompt
+        // past its window.
         // The summary of a compacted session comes back the same way: it is all
         // the model has of the messages it stands for.
         let latest_operator_input = match &projected {
