@@ -1,4 +1,5 @@
-//! What an approval screen shows about a call that waits for an answer.
+//! What an approval screen shows about a call that waits for an answer, and
+//! about the answer.
 //!
 //! serde and serde_json only, and no `use crate::`, so a client outside this
 //! workspace can include the file as it is.
@@ -40,6 +41,23 @@ pub fn permission_details(args: &Value) -> Vec<PermissionDetail> {
             .map(|reason| detail("The agent says", reason)),
     );
     details
+}
+
+/// The `reason` of a decision that covers the tool until the run ends.
+pub const ALWAYS_ALLOWED: &str = "allow_session";
+
+/// How a decision reads: `always allowed from Ana's phone`. Without a device it
+/// came from a screen on the computer itself.
+pub fn permission_answer(allowed: bool, reason: Option<&str>, device: Option<&str>) -> String {
+    let answer = match allowed {
+        true if reason == Some(ALWAYS_ALLOWED) => "always allowed",
+        true => "allowed",
+        false => "denied",
+    };
+    match device {
+        Some(device) => format!("{answer} from {device}"),
+        None => answer.to_owned(),
+    }
 }
 
 impl PermissionDetail {

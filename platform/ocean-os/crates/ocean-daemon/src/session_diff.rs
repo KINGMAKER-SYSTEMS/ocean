@@ -13,9 +13,10 @@ use std::{
 
 use ocean_agent::{FileEdits, SessionWork};
 use ocean_core::{DiffBase, DiffFile, FileChange, LineCounts, SessionDiff};
+use ocean_runtime::private_files::is_private_path;
 use tokio::time::{timeout_at, Instant};
 
-use crate::{filesystem::is_private_path, project_registry::bounded_git_output};
+use crate::project_registry::bounded_git_output;
 
 /// How long Git may take in all.
 const GIT_DEADLINE: Duration = Duration::from_secs(10);

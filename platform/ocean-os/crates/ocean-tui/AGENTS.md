@@ -124,6 +124,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   default `http://127.0.0.1:8790`, override via `OCEAN_SURFACE_URL`) and the
   Tauri desktop app consumes the `ocean://session/<id>` deep link. Both URL
   shapes are a cross-repo contract — change them only with ocean-surface.
+- `/rewind` (`shell/app/rewind.rs`) lists the turns that changed files, shows the
+  daemon's plan for one and sends that plan's digest back. The daemon decides
+  everything; the overlay only shows its words. A refusal drops the plan, because
+  the project may have changed. An answer carries the id of its request, and one that
+  the open overlay does not wait for is not shown in it. Verify with
+  `cargo test --locked -p ocean-tui rewind`.
 - `/beam` is the cross-device half of that contract: it copies the same
   `?session=<id>` URL and renders it as an inverted Unicode half-block QR in
   the transcript (dark modules on a light field for dark terminals). Point
@@ -421,6 +427,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   drawer's parent, and `Ctrl+O` remains the global open-all override. Mouse
   routing uses the exact wrapped + scrolled geometry and preserves
   drag-to-select precedence.
+- A running call shows how long it has been running and, under its closed drawer or
+  group, the last line that it printed; its open drawer shows the end of the live
+  output. `LiveCall` in `shell/components/chat.rs` holds that only until the result
+  replaces it. `ChatComponent::clock_moved` repaints once a second while a clock
+  is on screen.
 - Transcript Markdown in `shell/markdown.rs` caches styled lines and metadata
   per assistant or notice entry. A complete blank line outside a backtick
   fence settles the prefix. Unchanged entries reuse the render through EOF.
@@ -558,6 +569,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   brings unread rows into view, and a press inside that second starts it again,
   because terminals send a held key as a run of presses. `press_approval` is the
   only code that sends `by_person`.
+  A settled card shows `ocean_core::permission_answer`, which names the connected
+  device that answered.
   Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).

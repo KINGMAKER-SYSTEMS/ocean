@@ -2,13 +2,8 @@
 //!
 //! The daemon owns all agent logic and sessions. This client does two things:
 //!   1. `submit_turn` — POST a prompt to `/v1/agent/turns`.
-//!   2. `event_stream` — subscribe to the daemon's GLOBAL `/v1/agent/events`
-//!      SSE feed and yield decoded [`AgentTurnEvent`]s.
-//!
-//! Note: `/v1/agent/events` is **not** session-scoped on the daemon side — it
-//! is one broadcast bus for every session. Callers MUST filter by `session_id`
-//! themselves (every event variant carries one). See
-//! `crates/ocean-daemon/src/main.rs::agent_events`.
+//!   2. `event_stream` — subscribe to the daemon's `/v1/agent/events` SSE feed and
+//!      yield decoded [`AgentTurnEvent`]s, of one session if its id is known.
 
 use anyhow::{Context, Result};
 use futures::{Stream, StreamExt};
@@ -297,20 +292,18 @@ impl DaemonClient {
             .context("decode AgentTurnResponse")
     }
 
-    /// Open the daemon's global agent event stream. Yields every
-    /// [`AgentTurnEvent`] for every session; filter by `session_id` downstream.
+    /// Open the daemon's agent event stream, for one daemon session or, before its
+    /// id is known, for all of them; then filter by `session_id` downstream.
     ///
-    /// The `?all=1` is required: the daemon's default `/v1/agent/events` scoping
-    /// (OCEAN-15) drops every session-bearing event for a query-less subscriber
-    /// so product surfaces can't adopt another surface's session. The ACP bridge
-    /// is the explicit legacy/debug exception — it subscribes BEFORE it knows the
-    /// daemon session id (that arrives in the submit response) and filters by
-    /// session id downstream, so it must opt into the full firehose with `all=1`
-    /// or it never sees its own turn's deltas / `TurnFinished` and the editor
-    /// hangs. This is the daemon-sanctioned escape hatch and re-opens no bleed
-    /// for first-party surfaces, which keep using a scoped `?session_id`.
-    pub async fn event_stream(&self) -> Result<EventStream> {
-        let url = format!("{}/v1/agent/events?all=1", self.base_url);
+    /// The daemon mints the session at `session/new`, so the id is only missing when
+    /// that failed. The daemon sends nothing about sessions to a subscriber that
+    /// names none (OCEAN-15), so such a turn needs `?all=1` or it would never see
+    /// its own `TurnFinished`. It gets no live output of running commands.
+    pub async fn event_stream(&self, session_id: Option<&str>) -> Result<EventStream> {
+        let scope = session_id.map_or("all=1".into(), |id| {
+            format!("session_id={id}&live_output=1")
+        });
+        let url = format!("{}/v1/agent/events?{scope}", self.base_url);
         let resp = self
             .http
             .get(&url)

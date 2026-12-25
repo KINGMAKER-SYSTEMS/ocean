@@ -36,7 +36,8 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 - Keep the implementation Python-standard-library only.
 - Request fencing and the admission lock work inside one process only. Two plugin processes on one state root can still erase each other's runs; do not claim shared custody until `CUSTODY.md` is accepted and implemented. Keep `CUSTODY.md` describing the plugin as it is when these contracts change.
 - Stdout is exclusively JSON-RPC; diagnostics go to stderr.
-- Keep names, descriptions, and schemas identical between `plugin.toml` and live `list_tools`.
+- Every tool says `writes_files = false`: a child writes under its own chat, and a parent that waits must not count as the author of what changes meanwhile (see `docs/OPERATIONS.md`, "Undo record").
+- Keep names, descriptions, schemas, and `writes_files` identical between `plugin.toml` and live `list_tools`.
 - The test daemon mirrors the real control contract (volatile registry, HTTP 200 `ok:false` cancel refusals, `cancelling` before `cancelled`, 404 for an unknown session). Change it only alongside the daemon.
 
 ## Verification

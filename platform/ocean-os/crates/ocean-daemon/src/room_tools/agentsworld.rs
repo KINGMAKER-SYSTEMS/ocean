@@ -203,6 +203,10 @@ impl AgentTool for FloorLever {
         self.description
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         let reference = json!({"type": "string", "description": "A job ID or owner/repo#number."});
         let repo = json!({"type": "string", "description": "Repository owner/name."});

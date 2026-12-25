@@ -12,12 +12,11 @@ use ocean_context::{
     extract_claims, reverify, store, ClaimStatus, ExtractCtx, Handoff, ScopeRing,
     TreeSitterResolver, Velocity, WORKTREE,
 };
-use ocean_core::{
-    DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus, CONTINUATION_MARKER,
-};
+use ocean_core::{DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus};
 use ocean_protocol::{Content, Message};
+use ocean_runtime::context_checkpoint::summary_of_deleted_rows;
 
-use crate::session::{self, Session, COMPACTED_NOTICE};
+use crate::session::{self, Session};
 
 const TITLE: &str = "# Handover: ";
 const MAX_REQUEST_BYTES: usize = 1_500;
@@ -110,11 +109,19 @@ pub(crate) fn write(
         .as_ref()
         .filter(|goal| goal.status == SessionGoalStatus::Active)
         .map_or("", |goal| goal.text.as_str());
+    let mut undone = session.undone_files();
+    if !undone.is_empty() {
+        undone.push_str(
+            "\n\nThe user took changes back with Ocean's undo, or put them back again. Do not \
+             redo what was taken back unless they ask for it.",
+        );
+    }
     for (title, body) in [
         ("Next", note.unwrap_or_default()),
         ("Goal", goal),
         ("Open tasks", &open_tasks(&session.messages)),
         ("Changed files", &changed_files(changes)),
+        ("Changed by an undo since the last answer", &undone),
         ("What the user asked for", &requests),
         (
             "Summary of the earlier part",
@@ -231,13 +238,10 @@ fn text(message: &Message) -> String {
 /// The summary that stands for compacted messages, and the messages after it.
 fn split_summary<'a>(session: &Session, active: &'a [Message]) -> (String, &'a [Message]) {
     let history = session.context_history.as_ref();
-    let compacted = history.is_some_and(|history| history.is_compacted());
-    match active {
-        [summary @ Message::Assistant(_), recent @ ..] if compacted => (text(summary), recent),
-        [notice, summary @ Message::Assistant(_), recent @ ..]
-            if text(notice) == COMPACTED_NOTICE =>
-        {
-            (text(summary), recent)
+    let stored = history.and_then(|history| history.summary_text());
+    match (stored, summary_of_deleted_rows(active), active) {
+        (Some(summary), _, [_, recent @ ..]) | (_, Some(summary), [_, _, recent @ ..]) => {
+            (summary.to_owned(), recent)
         }
         _ => (String::new(), active),
     }
@@ -249,19 +253,21 @@ fn requests(session: &Session) -> String {
     let mut rows: Vec<_> = session
         .messages
         .iter()
-        .filter(|message| matches!(message, Message::User { .. }))
+        .filter(|message| session::is_request(message))
         .map(session::transcript_entry)
-        .filter(|row| row.text != COMPACTED_NOTICE)
         .collect();
     let turn = session.durable_turn.as_ref();
     if let Some(turn) = turn.filter(|turn| turn.accepted_user_boundary.is_none()) {
-        // Its request is not among the rows, or no longer.
-        let request = session::transcript_entry(&Message::User {
+        // Its request is not among the rows yet.
+        let request = Message::User {
             content: vec![Content::text(&turn.prompt)],
             timestamp: turn.started_ms,
-        });
-        let place = rows.partition_point(|row| row.timestamp_ms < request.timestamp_ms);
-        rows.insert(place, request);
+        };
+        if session::is_request(&request) {
+            let request = session::transcript_entry(&request);
+            let place = rows.partition_point(|row| row.timestamp_ms < request.timestamp_ms);
+            rows.insert(place, request);
+        }
     }
     let asked: Vec<String> = rows
         .iter()
@@ -271,8 +277,7 @@ fn requests(session: &Session) -> String {
                 MAX_REQUEST_BYTES,
             )
         })
-        // A runtime note has no text, and Ocean itself asked for a continuation.
-        .filter(|text| !text.is_empty() && !text.starts_with(CONTINUATION_MARKER))
+        .filter(|text| !text.is_empty())
         .map(|text| format!("> {}", text.replace('\n', "\n> ")))
         .collect();
     let Some((first, later)) = asked.split_first() else {

@@ -1,11 +1,14 @@
 use super::*;
 use ocean_core::{clients::ClientProfile, ContextBreakdown, SessionGoal, SessionId};
+use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
+use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 use std::io::{Read, Write};
 
 mod edits;
 mod goal;
 mod index;
 mod search;
+mod undone;
 mod window;
 pub(crate) use edits::EditRecord;
 pub use edits::{FileEdits, SessionWork};
@@ -13,11 +16,6 @@ pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
-
-/// The user row before the summary of a compacted session that keeps no
-/// checkpoint history.
-pub(crate) const COMPACTED_NOTICE: &str = "The session was compacted. Below is a summary of the \
-                                           conversation that was replaced to save context.";
 
 /// Provenance of [`Session::title`].
 ///
@@ -44,7 +42,8 @@ pub struct Session {
     #[serde(default)]
     pub config_revision: u64,
     pub messages: Vec<Message>,
-    /// Present once a session marks a checkpoint and retains original rows.
+    /// What the model does not read of `messages`. Every turn adds it, because
+    /// earlier versions keep all rows only of a session that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) context_history: Option<ocean_runtime::context_checkpoint::ContextHistory>,
     /// Workspace anchor — git toplevel if the cwd is inside a repo,
@@ -112,7 +111,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
     /// Cumulative provider model rounds executed across this session. Never
-    /// reduced by `MAX_SESSION_MESSAGES` history trimming or compaction.
+    /// reduced by compaction.
     #[serde(default)]
     pub model_rounds: u32,
     /// Provider model rounds executed during the most recent turn.
@@ -141,13 +140,16 @@ pub struct Session {
     /// here, so it holds no goal. See [`Session::settle_room_use`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) room_session: bool,
-    /// Older rows are gone from `messages`: dropped at the row limit, or
-    /// replaced by a compaction without checkpoint history.
+    /// Older rows are gone from `messages`: earlier versions kept only the newest
+    /// 200, or put a summary in the place of the others.
     #[serde(default)]
     pub(crate) rows_dropped: bool,
-    /// The files its edit tools wrote, whatever becomes of the rows.
+    /// The files its edit tools wrote, also in rows that are gone.
     #[serde(default)]
     pub(crate) edits: EditRecord,
+    /// Files that an undo changed since the last turn. The next prompt names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) undone: Vec<String>,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -210,6 +212,8 @@ struct SessionWire {
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+    #[serde(default)]
+    undone: Vec<String>,
     #[serde(default)]
     rows_dropped: bool,
     #[serde(default, deserialize_with = "read_stored")]
@@ -309,6 +313,7 @@ impl From<SessionWire> for Session {
             room_session: raw.room_session,
             rows_dropped,
             edits,
+            undone: raw.undone,
         };
         session.settle_room_use();
         session
@@ -377,6 +382,7 @@ impl Session {
             room_session: false,
             rows_dropped: false,
             edits: EditRecord::default(),
+            undone: Vec::new(),
         }
     }
 
@@ -404,8 +410,18 @@ impl Session {
         self.git_commit = commit;
     }
 
-    /// The messages the next request is built from: a summary stands for those
-    /// that were compacted.
+    /// The latest admitted turn's request is among `messages`. A turn is accepted
+    /// once, and rows never move, so the first boundary stays.
+    pub(crate) fn mark_request_accepted(&mut self) {
+        if let Some(turn) = self.durable_turn.as_mut() {
+            turn.accepted_user_boundary
+                .get_or_insert(self.messages.len());
+        }
+        self.updated_ms = ocean_protocol::now_ms();
+    }
+
+    /// The messages the next request is built from: one message stands for those
+    /// that a summary or a hide step covers.
     pub(crate) fn active_messages(&self) -> Vec<Message> {
         match &self.context_history {
             Some(history) => history.project(&self.messages),
@@ -413,6 +429,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
         self.updated_ms = ocean_protocol::now_ms();
@@ -638,10 +655,10 @@ pub fn migrate_legacy_sessions(config_dir: &Path) {
     }
 }
 
-/// Env knob for the session-file TTL, in days. Default 90; `0` disables
-/// pruning entirely. Read once per GC pass.
+/// Env knob for the session-file TTL, in days. By default, and at `0`, a session
+/// is never pruned. Read once per GC pass.
 const SESSION_TTL_ENV: &str = "OCEAN_SESSION_TTL_DAYS";
-const DEFAULT_SESSION_TTL_DAYS: u64 = 90;
+const DEFAULT_SESSION_TTL_DAYS: u64 = 0;
 
 /// Resolve the session-file TTL from `OCEAN_SESSION_TTL_DAYS` into the
 /// `Option<Duration>` that [`session_file_gc`] consumes. Read ONCE here, off
@@ -649,8 +666,7 @@ const DEFAULT_SESSION_TTL_DAYS: u64 = 90;
 /// (no process-global env reads — that keeps its tests free of env races).
 ///
 /// Semantics:
-/// - unset / unparseable → default 90 days
-/// - `0` → `None` (pruning disabled)
+/// - unset / unparseable / `0` → `None` (pruning disabled)
 /// - any other `n` → `Some(n days)`
 ///
 /// Overflow safety (the OCEAN-211 bug): `days * 86_400` can overflow `u64`
@@ -693,11 +709,9 @@ pub(crate) fn ttl_from_days(days: u64) -> Option<std::time::Duration> {
 
 /// Prune on-disk session files older than the configured TTL.
 ///
-/// Background: the store caps message *count* per session
-/// (`MAX_SESSION_MESSAGES`) but never deleted old session *files*, so a
-/// long-lived daemon accumulated `sessions/<workspace>/*.json` unbounded.
-/// This is distinct from OCEAN-182's in-memory per-session *lock* prune
-/// (that's the registry; this is the files).
+/// Off unless the operator sets a TTL: a chat is the user's. This is distinct
+/// from OCEAN-182's in-memory per-session *lock* prune (that's the registry;
+/// this is the files).
 ///
 /// Age signal: file **mtime** via `metadata()`, not the persisted
 /// `updated_ms`. mtime is cheaper (no read + JSON parse per file) and the
@@ -705,10 +719,10 @@ pub(crate) fn ttl_from_days(days: u64) -> Option<std::time::Duration> {
 /// faithfully. GC is opportunistic, but there's no reason to deserialize
 /// thousands of files when a stat suffices.
 ///
-/// Safety: a file whose mtime is older than the TTL (default 90d) cannot
-/// belong to an active session — an in-flight turn rewrites the file on
-/// save, refreshing its mtime — so the TTL gate alone protects live
-/// sessions. No need to consult the in-memory session/lock map.
+/// Safety: a file whose mtime is older than the TTL cannot belong to an active
+/// session — an in-flight turn rewrites the file on save, refreshing its mtime —
+/// so the TTL gate alone protects live sessions. No need to consult the
+/// in-memory session/lock map.
 ///
 /// `ttl` is the resolved age threshold (`None` = pruning disabled / never
 /// prune); the caller reads `OCEAN_SESSION_TTL_DAYS` once via [`ttl_from_env`]
@@ -809,12 +823,12 @@ pub fn save(config_dir: &Path, session: &Session) -> anyhow::Result<PathBuf> {
 
     // Split-brain invariant (one id == one file): a prior
     // `bind_workspace` rebind may have left this session's `<id>.json` in
-    // another bucket. Remove every other copy so the loader can never
+    // another bucket. Clear every other copy so the loader can never
     // resolve a stale empty stub over this canonical file. Best-effort —
-    // failed discovery or a failed unlink is warned, not fatal.
+    // failed discovery or a failed rename is warned, not fatal.
     match session_copies(config_dir, session.id) {
         Ok(copies) => {
-            remove_other_copies(&copies, &path);
+            clear_other_copies(&copies, session, &path);
         }
         Err(error) => tracing::warn!(
             session_id = %session.id,
@@ -826,30 +840,58 @@ pub fn save(config_dir: &Path, session: &Session) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Remove every copy of a session except `keep`, and say how many went. Copies
+/// Leave `keep`, which holds `session`, as its only copy, and say how many went.
+/// A copy whose rows are all in `session` is removed. Any other copy, also one
+/// that cannot be read, may be the only place that has some of its rows, so it is
+/// renamed to `<id>.json.kept-<ms>`, which no reader takes for a session. Copies
 /// that are only another way to reach `keep` stay: a folder alias must never
-/// unlink the transcript it leads to. A failed unlink is warned, never fatal.
-fn remove_other_copies(copies: &[PathBuf], keep: &Path) -> usize {
+/// unlink the transcript it leads to. A failure is warned, never fatal.
+fn clear_other_copies(copies: &[PathBuf], session: &Session, keep: &Path) -> usize {
     if copies.len() < 2 {
         return 0;
     }
     let Ok(keep) = keep.canonicalize() else {
         return 0;
     };
-    let mut removed = 0;
+    let mut cleared = 0;
     for copy in copies {
         if copy.canonicalize().is_ok_and(|resolved| resolved != keep) {
-            match std::fs::remove_file(copy) {
-                Ok(()) => removed += 1,
+            let done = if holds_rows_of(session, copy) {
+                std::fs::remove_file(copy)
+            } else {
+                let kept = copy.with_extension(format!("json.kept-{}", ocean_protocol::now_ms()));
+                tracing::warn!(
+                    session_id = %session.id,
+                    kept = %kept.display(),
+                    "session: another copy may have messages that this session lacks; kept it"
+                );
+                std::fs::rename(copy, kept)
+            };
+            match done {
+                Ok(()) => cleared += 1,
                 Err(error) => tracing::warn!(
                     path = %copy.display(),
                     error = %error,
-                    "session: failed to remove orphaned duplicate session file"
+                    "session: failed to clear orphaned duplicate session file"
                 ),
             }
         }
     }
-    removed
+    cleared
+}
+
+/// Whether `session` starts with every row of the copy at `path`.
+fn holds_rows_of(session: &Session, path: &Path) -> bool {
+    let Ok(copy) = read_session(path) else {
+        return false;
+    };
+    let row = |message: &Message| serde_json::to_value(message).ok();
+    copy.messages.len() <= session.messages.len()
+        && copy
+            .messages
+            .iter()
+            .map(row)
+            .eq(session.messages[..copy.messages.len()].iter().map(row))
 }
 
 /// The one file read behind both the session index and the resume load.
@@ -944,14 +986,13 @@ pub fn load_resumable(config_dir: &Path, id: SessionId) -> anyhow::Result<Option
         return Err(failure.expect("copies that all failed to parse left an error"));
     };
 
-    // Self-heal: delete every other copy so the next load is deterministic
-    // even without a follow-up save. The winner supersedes stale valid
-    // copies and any corrupt ones alike.
-    if remove_other_copies(&copies, &path) > 0 {
+    // Self-heal: clear every other copy so the next load is deterministic
+    // even without a follow-up save.
+    if clear_other_copies(&copies, &session, &path) > 0 {
         tracing::warn!(
             session_id = %id,
             winner = %path.display(),
-            "session: multiple files found for one id; loaded the newest and removed the rest"
+            "session: multiple files found for one id; loaded the newest and cleared the rest"
         );
     }
     Ok(Some(session))
@@ -1006,6 +1047,22 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>
     }
 }
 
+/// Whether a person asked for this, as far as the latest request goes that a
+/// handover, a compaction and a hide step repeat. Advice from the runtime, the
+/// notice of an earlier compaction and the daemon's continuation of a turn are no
+/// requests, except a continuation that holds the only copy of one.
+pub(crate) fn is_request(message: &Message) -> bool {
+    let Message::User { content, .. } = message else {
+        return false;
+    };
+    let text = content.first().and_then(Content::as_text);
+    let text = text.unwrap_or_default();
+    let asked = strip_injected_turn_prep(text);
+    !message.is_runtime_note()
+        && text != COMPACTED_NOTICE
+        && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
+}
+
 /// Count user messages carrying real operator text: non-empty after the surface
 /// flag and injected turn-prep are peeled off, and not agent-injected context or
 /// the daemon's own continuation of a turn.
@@ -1018,7 +1075,7 @@ pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
         "# AGENTS.md",
         "<system",
         "Caveat:",
-        ocean_core::CONTINUATION_MARKER,
+        CONTINUATION_MARKER,
     ];
     messages
         .iter()
@@ -1229,8 +1286,8 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
         let peeled = strip_operator_guidance_block(strip_folder_agent_block(
-            strip_longhouse_block(strip_browser_context_block(goal::strip_goal_block(
-                strip_surface_flag(strip_surface_switch_notice(cur)),
+            strip_longhouse_block(strip_browser_context_block(undone::strip_undone_block(
+                goal::strip_goal_block(strip_surface_flag(strip_surface_switch_notice(cur))),
             ))),
         ));
         if peeled.len() == cur.len() {
@@ -1760,6 +1817,7 @@ mod history_search_tests {
             room_session: false,
             rows_dropped: false,
             edits: EditRecord::default(),
+            undone: Vec::new(),
         }
     }
 

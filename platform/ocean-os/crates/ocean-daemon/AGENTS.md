@@ -121,8 +121,11 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   can also be one that must not be reachable from the network, so do not leave
   the way there.
 - It serves `daemon_routes` behind its own checks, without the layers of the
-  owner's port. A route is closed to devices until `RULES` names it. Before you
-  add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
+  owner's port. A route is closed to devices until `RULES` names it, for every
+  device, or `SEND`, for one with the `send` right. Before you add one, look for a
+  secret in its answer. `/v1/messages` stays closed: the results are for the programs
+  that sent the work, and the app reads the session. A route that starts work or says something to an agent
+  belongs in `SEND`, because that is as much as a shell on this computer. `GET /v1/agents/{name}` is left out
   because an agent's file can hold keys for its programs.
 - A `GET` that is no route of the daemon, and `/`, gets a file of `web.rs` after
   the first check alone. A device opens these before it is connected, so nothing
@@ -137,6 +140,20 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
   a device. It gets the `DeviceCaller` extension, which no request on the owner's
   port has.
+- A device answers any waiting call without its turn's secret
+  (`DecisionProof::Device`), as the operator decided on 2026-12-23. `by_person`
+  holds for it as for every screen. The deny reason of a device without `send` is
+  dropped, because the agent reads it.
+- What a device sends has the `client_type` `surface-web`, whatever its body says.
+  `TurnSubmission` sets it on the parsed request, after the message id is checked
+  against the body.
+- A turn that a device sent runs with a watch on `Devices::gone` that cancels it.
+  Its id is in `DurableSessionTurn.device` and `PendingContinuation.device`, and in
+  the saved request of a message. `turn_continuation::admit`, which every turn that
+  goes on after a restart passes, looks it up: the turn gets the same watch, or is
+  refused if the device is gone. A repeated `message_id` starts nothing, so it does
+  not change whose turn it is. Text that a device adds to a running turn, and its room messages, are not
+  marked and go on.
 - What a device has open ends when the device is removed, when its time is over
   and when the door closes.
 - `tailnet.rs` changes port 4783 in Tailscale and no other, and only if nothing
@@ -328,6 +345,13 @@ target.
   call's `details` in a room. This stops automatic and blind answers, not a
   program that claims to be a person. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- always_ask_call needs_a_person passes_an_always_ask`.
+- "Always allow" is kept in `always_allowed.rs`, one list for the permission
+  policy of each run, with the device that said it. The policy returns a plain
+  Allow to the runtime, so the runtime's own list stays empty, and room authority
+  is still checked on every call. The device is looked up at each use: removing it
+  ends the answer. `check_explicit` never uses the list. Manual mode and the
+  launches of a native CLI do not fill it, and the decision event then says a plain
+  allow.
 - `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
 - Boxes have an `id` and a `kind` (`desktop` or `phone`). The takeover routes take the box `id`: the session id for the desktop box, `phone:<session_id>` for the session's phone (leased by the `phone_*` tools). Each box has its own takeover with the same rules, including the refresh form and `409 takeover_lapsed` (a phone heartbeat must never start a takeover); the desktop one is shared by the `browser_*` and `desktop_*` tools. The listing is still built field by field and must never carry `vnc_url` for either kind; `BrowserBox` has no control link for either.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
@@ -365,7 +389,8 @@ target.
   uses it up in the same update that gives the row its new turn id. It names the
   config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
   nothing. The resumed turn has no caller, so its permission policy is
-  `unattended` and denies what would raise a prompt. A cancel saves `cancel_ms`
+  `unattended` and denies what would raise a prompt, whatever was always allowed. A
+  cancel saves `cancel_ms`
   before it signals the turn. A turn that ends cancelled without it while the
   daemon shuts down leaves its row `running` for the next start.
   The final state is saved in one update with the turn's result, which
@@ -408,7 +433,7 @@ target.
   that shuts down answers 503 `hub_shutting_down`. A reply that the provider or
   the shutdown cuts off is cut off for the client too, so the round retry sees
   what it would see without a hub. A client disconnect cancels the upstream call; no request context or credential
-  is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
+  is logged. The route takes bodies up to 10 MiB (`MAX_BODY_BYTES`), since a chat
   that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
@@ -443,6 +468,15 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
+  that a stopped daemon left open, cleans the store once a day and gives the last
+  calls time to be written at shutdown. Without a store, turns run unrecorded.
+  It also owns `GET /v1/sessions/{id}/changes` and `POST /v1/sessions/{id}/undo`
+  (`{turns, digest?}`). An undo needs the session's lease, which a turn gives
+  back a moment after its client sees it end. So it waits `TURN_END` for it before
+  a chat that works gets 409. It goes on when the client hangs up. A 500 never
+  carries the cause. Verify with
+  `cargo test --locked -p ocean-daemon --test undo_recording` and `--bin ocean-daemon undo`.
 - `copies.rs` copies Ocean's data every 15 minutes and for `--copy-now`, through
   `ocean_store::snapshot`. `claim_data` runs before anything is written, the
   daemon's own log too: it takes the lock on the data and refuses a newer database
@@ -1099,6 +1133,17 @@ target.
 - `longhouse_topics.rs` owns only the detached scripted demo producer and read-only topic list/detail HTTP adapters over the existing `AppState::{agent_events,longhouse}` handles. Preserve the immediate acknowledgement, exact 17-event/delay/content/ID/tally sequence, projection-before-publication with no lock across publish/await, demo skip-on-poison/live-publication asymmetry, list/detail poison recovery, and exact UUID/error/envelope behavior. Keep `longhouse_routes()`, `AppState`, startup's one registry shared with runtime extensions, HTTP/SSE composition, and every title/escrow/revoker/recall/breach/board control path in `main.rs`; do not add a helper, registry, service seam, or broader governance authority here.
 - `longhouse_governance_control.rs` owns only the exact 13-definition claim/revoke/recall/breach/board HTTP adapter boundary. Revoke/recall/breach/board have no caller-authentication extractor: Host/browser-write guards and CORS are the current deployment posture, not authentication. Recall deduplicates caller-supplied voter UUIDs and omitted/zero threshold clamps to one; accepted live-title breach reports accrue persisted strikes, while a post-close report returns 200 with zero strikes rather than 409; board state is an in-memory projection whose poisoned second lock can skip mutation while still publishing and returning success. Preserve these characterized behaviors without endorsing them; keep `AppState`, route composition, Revoker/recall construction, and title storage in composition.
 - `longhouse_convene.rs` owns only the real convene HTTP handler, its request type, and the federation parser: ready-model admission against `known_models_with_readiness` (audit-grade rosters, never silent fallback), the awaited `ocean_longhouse::convene` council over the production provider wire with the `SystemClock`, registry-first projection (`ingest` before `bus.emit`, std Mutex guard dropped before any await), the durable firekeeper grant plus `bind_decision` into `AppState.titles`, and one-time raw-token delivery in the direct HTTP response only — the token and durable title id never appear on any bus frame, event, or projection. `converged` reflects grant success (grant failure maps a converged council to `converged: false`); grant-success/bind-failure still delivers the token. The deterministic characterization (`convene_converged_council_grants_binds_and_delivers_the_raw_token`) uses only the production GLM configuration seam (`OCEAN_GLM_BASE_URL` + `OCEAN_GLM_API_KEY`) against a loopback OpenAI-compatible endpoint; do not add a resolver, clock, or handle seam. Keep `longhouse_routes()`, both convene mounts, `AppState`, startup registry/title construction, and SSE/bus policy in `main.rs`; council/quorum/title algorithms remain in `ocean-longhouse`.
+- `bus.rs::ToolOutputBus` carries `tool_call_chunk` apart from the agent bus, so that
+  a chatty command cannot push out an event there: only for readers with
+  `session_id` and `live_output=1`, not for `?all=1`, without an SSE id, without
+  replay, and only when no other event waits. The flag keeps the pieces from clients
+  that would show them in place of the result. A reader that joins first gets the
+  `tool_call_started` of each running call again, with its last 16 KiB; so register a
+  call before its start goes out, forget it before its result does, and forget all
+  calls of a turn when its bridge ends. A lag on this bus is ignored, because the
+  next piece replaces the text and the result has everything. Verify with
+  `cargo test --locked -p ocean-daemon --test live_output` and
+  `--bin ocean-daemon bus::tests`.
 - Agent SSE replay is globally bounded by both 2,048 events and 32 MiB of serialized event payload. Oldest envelopes evict until both limits hold; an individually oversized event remains live but is not replay-retained. Empty, non-UTF-8, malformed, foreign-session, unknown, or evicted `Last-Event-ID`, and live broadcast lag, emit the existing `event:error` frame with a typed `AgentReplayGap` body and `reset_required:true`; never silently attach live-only after an unavailable anchor. Gap bounds are filtered to the requested session and remain diagnostic opaque UUIDs. Preserve full live delivery and first-party error-frame compatibility.
 - A failed admitted agent turn must retain a fixed failure code in daemon
   logs with turn, request and session correlation. The one-shot SSE error frame
@@ -1186,6 +1231,9 @@ target.
   operator's own credential. The Chrome extension cannot make these calls
   safely yet (no key access, no proxy session, and its origin is refused by
   design) and keeps the authority error; the TUI makes none of these calls.
+  A connected device from the device list may answer room approvals through the
+  device door, "always allow" included (the operator's decision, 2026-12-23), with
+  `POST /v1/permissions/{id}/decision` and never with this key.
 - Capture parses and hashes one immutable, complete UTF-8 relative-path byte
   map through no-follow descriptors. New local ceilings (not original behavior)
   are 10,000 directory/file entries, depth64, 8MiB per file, and 32MiB combined
@@ -1632,7 +1680,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   credential names and folders, among them the daemon's own config and state
   folders, that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`, `PrivateFolders`).
+  (`ocean_runtime::private_files`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or
