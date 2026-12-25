@@ -469,7 +469,6 @@ mod tests {
             session_id: Uuid::new_v4(),
             client: None,
             root: None,
-            disk: Default::default(),
         }
     }
 

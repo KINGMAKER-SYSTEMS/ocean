@@ -4,6 +4,7 @@
 //! decisions. Cancellation is honored via `StreamOptions::cancel`.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
     ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
+use ocean_spawn::folder::look_in_time;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::unconstrained;
@@ -2721,6 +2723,20 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
     }
 }
 
+/// Where a call of this tool looks at the disk, if it does: in the folder of the turn, or
+/// in another one that the model names.
+fn folder_of(tool: &dyn AgentTool, args: &Value) -> Option<PathBuf> {
+    let folder = tool.folder()?;
+    let named = args["path"].as_str().map(Path::new);
+    let elsewhere = named.filter(|path| path.is_absolute() && !path.starts_with(folder));
+    Some(
+        elsewhere
+            .and_then(Path::parent)
+            .unwrap_or(folder)
+            .to_owned(),
+    )
+}
+
 /// Execute a single tool call, producing its [`Outcome`]. Owns everything it
 /// touches (cloned id/name/args/tool and a child span) so a batch of these can
 /// be polled concurrently by `join_all` with no borrow of the loop's state.
@@ -2748,9 +2764,15 @@ async fn run_one(
         Some(tool) => {
             let deadline = tool.execute_timeout(&args);
             let (progress, reporter) = ToolProgress::new();
-            let call = tool
-                .execute_reporting(&id, args, progress)
-                .instrument(tool_span);
+            let call = async {
+                if let Some(folder) = folder_of(tool.as_ref(), &args) {
+                    look_in_time(&folder)
+                        .await
+                        .map_err(|silent| silent.to_string())?;
+                }
+                tool.execute_reporting(&id, args, progress).await
+            };
+            let call = call.instrument(tool_span);
             let result = tokio::time::timeout(deadline, async {
                 tokio::select! {
                     // Once there is a result, no piece may follow it.

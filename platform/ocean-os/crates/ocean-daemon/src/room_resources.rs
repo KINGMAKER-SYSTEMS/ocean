@@ -45,7 +45,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use ocean_core::RoomKey;
-use ocean_spawn::folder::{look_in_time, NoAnswer, PATIENCE};
+use ocean_spawn::folder::{look_in_time, read_in, NoAnswer};
 use ocean_store::{
     GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceGrant, RoomStoreError,
     RoomWriter, SetResourceStatusInput,
@@ -204,17 +204,10 @@ pub(super) fn canonical_grant_root(submitted: &str) -> Result<PathBuf, RootRefus
 
 /// [`canonical_grant_root`], for as long as anybody waits for a disk.
 async fn check_grant_root(submitted: String, root: &FsPath) -> Result<(), ApiError> {
-    let no_answer = || ApiError::bad_request(FOLDER_DOES_NOT_ANSWER);
-    look_in_time(root).await.map_err(|NoAnswer| no_answer())?;
-    let check = tokio::task::spawn_blocking(move || canonical_grant_root(&submitted));
-    match tokio::time::timeout(PATIENCE, check).await {
-        Ok(Ok(checked)) => {
-            checked.map_err(|refusal| ApiError::bad_request(refusal.code()))?;
-            Ok(())
-        }
-        Ok(Err(_)) => Err(ApiError::internal("internal_error")),
-        Err(_) => Err(no_answer()),
-    }
+    let checked = read_in(root, move || canonical_grant_root(&submitted)).await;
+    let checked = checked.map_err(|NoAnswer| ApiError::bad_request(FOLDER_DOES_NOT_ANSWER))?;
+    checked.map_err(|refusal| ApiError::bad_request(refusal.code()))?;
+    Ok(())
 }
 
 /// Path confinement lives in `ocean-agent` beside the tools that use it

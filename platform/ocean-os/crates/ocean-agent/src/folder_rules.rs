@@ -26,6 +26,7 @@ use ignore::{
 use ocean_core::SessionToolContext;
 use ocean_protocol::{Content, Message, RUNTIME_NOTE_PREFIX};
 use ocean_runtime::round_listener::RoundListener;
+use ocean_spawn::folder::read_in;
 
 use crate::{
     config::ProjectCompatibility,
@@ -85,9 +86,9 @@ impl FolderRules {
 impl RoundListener for FolderRules {
     async fn note(&self, history: &[Message]) -> Option<String> {
         let (rules, seen) = (self.clone(), Seen::in_history(history, &self.cwd));
-        // A slow disk must not hold up the other turns.
-        let note = tokio::task::spawn_blocking(move || rules.note_after(&seen));
-        note.await.ok()?
+        read_in(&self.cwd, move || rules.note_after(&seen))
+            .await
+            .ok()?
     }
 }
 

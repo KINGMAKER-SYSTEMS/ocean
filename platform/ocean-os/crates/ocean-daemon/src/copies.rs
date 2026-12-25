@@ -6,13 +6,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ocean_agent::config_dir_from_env;
+use ocean_spawn::folder::{look_in_time, NoAnswer};
 use ocean_store::places::Places;
 use ocean_store::snapshot::{self, Copies, Round};
+use tokio::task::{spawn_blocking, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -61,24 +63,65 @@ pub(crate) async fn run(second_disk: Option<PathBuf>, stop: CancellationToken) {
     };
     let mut delay = first_delay(copies.since_last_check());
     let copies = Arc::new(Mutex::new(copies));
+    let mut writer = None;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(delay) => {}
         }
-        let (copies, second_disk, stop) = (Arc::clone(&copies), second_disk.clone(), stop.clone());
-        let worker = tokio::task::spawn_blocking(move || {
-            round(
-                &mut copies.lock().unwrap_or_else(PoisonError::into_inner),
-                second_disk.as_deref(),
-                &stop,
-            );
-        });
-        if let Err(error) = worker.await {
-            COPY.report::<()>(Err(error.into()));
-        }
+        writer = round(&copies, second_disk.as_deref(), writer, &stop).await;
         delay = INTERVAL;
     }
+}
+
+type SharedCopies = Arc<Mutex<Copies>>;
+
+fn lock(copies: &SharedCopies) -> MutexGuard<'_, Copies> {
+    copies.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reports a second disk that does not answer.
+async fn answers(second_disk: &Path) -> Result<(), NoAnswer> {
+    let look = look_in_time(second_disk).await;
+    look.map(drop).inspect_err(|silent| {
+        let error = anyhow::Error::from(*silent).context(second_disk.display().to_string());
+        SECOND_DISK.report::<()>(Err(error));
+    })
+}
+
+/// Makes a copy, and begins to write the file of the day to the second disk. Returns who
+/// does that: it can take long, and for ever when that disk stops answering. `writer` is
+/// the one of the round before.
+async fn round(
+    copies: &SharedCopies,
+    second_disk: Option<&Path>,
+    writer: Option<JoinHandle<()>>,
+    stop: &CancellationToken,
+) -> Option<JoinHandle<()>> {
+    if let Some(writer) = writer.filter(|writer| !writer.is_finished()) {
+        // Nobody else may touch the copies meanwhile.
+        if let Err(silent) = answers(second_disk?).await {
+            COPY.report::<()>(Err(anyhow!("a copy waits for the second disk: {silent}")));
+        }
+        return Some(writer);
+    }
+    let (own, stopped) = (Arc::clone(copies), stop.clone());
+    let worker = spawn_blocking(move || make_copy(&mut lock(&own), &stopped));
+    if let Err(error) = worker.await {
+        COPY.report::<()>(Err(error.into()));
+    }
+    let folder = second_disk?;
+    let is_due = !stop.is_cancelled() && lock(copies).has_work_for(folder);
+    if is_due && answers(folder).await.is_err() {
+        return None;
+    }
+    let (own, stopped, folder) = (Arc::clone(copies), stop.clone(), folder.to_owned());
+    Some(spawn_blocking(move || {
+        let written = lock(&own).to_second_disk(&folder, &|| stopped.is_cancelled());
+        if !stopped.is_cancelled() {
+            SECOND_DISK.report(written);
+        }
+    }))
 }
 
 /// A daemon that starts again and again must not make more copies than another:
@@ -88,16 +131,14 @@ fn first_delay(since_last_check: Option<Duration>) -> Duration {
     INTERVAL.saturating_sub(since).max(FIRST_DELAY)
 }
 
-fn round(copies: &mut Copies, second_disk: Option<&Path>, stop: &CancellationToken) {
+fn make_copy(copies: &mut Copies, stop: &CancellationToken) {
     let stopped = || stop.is_cancelled();
-    let enough = enough_for_now(copies.since_newest(), crate::storage::disk_is_low());
-    let copy = (!enough).then(|| copies.round(false, &stopped).and_then(complete));
-    let second = second_disk.map_or(Ok(None), |folder| copies.to_second_disk(folder, &stopped));
+    if enough_for_now(copies.since_newest(), crate::storage::disk_is_low()) {
+        return;
+    }
+    let copy = copies.round(false, &stopped).and_then(complete);
     if !stopped() {
-        if let Some(copy) = copy {
-            COPY.report(copy);
-        }
-        SECOND_DISK.report(second);
+        COPY.report(copy);
     }
 }
 

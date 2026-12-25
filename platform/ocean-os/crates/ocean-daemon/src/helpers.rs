@@ -359,6 +359,7 @@ impl SendingTurn {
         let folders = self.state.runtime.folders(both);
         let path = |named: &str| Some(&folders.get(named)?.path);
         match (path(&self.cwd), path(&named)) {
+            (None, _) => Err(format!("{} is gone, or its disk does not answer", self.cwd)),
             (Some(root), Some(folder)) if folder.starts_with(root) => {
                 Ok(folder.to_string_lossy().into_owned())
             }

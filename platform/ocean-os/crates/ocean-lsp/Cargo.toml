@@ -11,6 +11,7 @@ publish.workspace = true
 # The capability seam we implement. ocean-lsp depends UP into ocean-runtime;
 # ocean-runtime must never depend back on ocean-lsp (same rule as ocean-mcp).
 ocean-runtime = { path = "../ocean-runtime" }
+ocean-spawn = { path = "../ocean-spawn" }
 
 anyhow.workspace = true
 async-trait.workspace = true

@@ -61,9 +61,14 @@ pub struct FileEdits {
 }
 
 impl SessionWork {
-    pub(crate) fn of(session: &Session) -> Self {
+    pub(crate) fn folder_of(session: &Session) -> Option<&Path> {
         let folder = session.cwd.as_ref().or(session.workspace_root.as_ref());
-        let folder = folder.map(|folder| settled(Path::new(folder)));
+        folder.map(Path::new)
+    }
+
+    /// Asks the disks with the folder and the files.
+    pub(crate) fn of(session: &Session) -> Self {
+        let folder = Self::folder_of(session).map(settled);
         let mut edits: BTreeMap<PathBuf, FileEdits> = BTreeMap::new();
         for (file, count) in &session.edits.files {
             edits.entry(settled(Path::new(file))).or_default().count += count;

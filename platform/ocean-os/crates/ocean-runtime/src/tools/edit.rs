@@ -57,6 +57,9 @@ impl EditTool {
 
 #[async_trait]
 impl AgentTool for EditTool {
+    fn folder(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)
     }

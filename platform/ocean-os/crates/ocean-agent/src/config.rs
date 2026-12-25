@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use ocean_hooks::HooksConfig;
 use ocean_mcp::McpServerConfig;
+use ocean_spawn::folder::ask_one;
 use serde::{Deserialize, Serialize};
 
 /// The sections of `ocean.toml` that can be used. The default allows nothing,
@@ -390,12 +391,11 @@ pub struct ProjectCompatibility {
 impl ProjectCompatibility {
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(self.root.is_absolute(), "`root` must be absolute");
-        let canonical = self
-            .root
-            .canonicalize()
-            .context("`root` cannot be resolved")?;
+        // Every turn reads the settings, also one in another folder.
+        let look = |root: &Path| root.canonicalize().map(|real| (real.is_dir(), real));
+        let (is_dir, real) = ask_one(&self.root, look)?.context("`root` cannot be resolved")?;
         ensure!(
-            self.root.as_os_str() == canonical.as_os_str() && canonical.is_dir(),
+            is_dir && real.as_os_str() == self.root.as_os_str(),
             "`root` must be a canonical directory"
         );
         ensure!(!self.sources.is_empty(), "`sources` must not be empty");

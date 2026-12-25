@@ -1,23 +1,19 @@
 //! Runs the program of one hook to its end.
 
 use std::{
-    io,
     path::Path,
     process::{ExitStatus, Stdio},
-    thread,
     time::Duration,
 };
 
 use ocean_spawn::{
     command,
-    folder::{look_in_time, PATIENCE},
+    folder::{look_in_time, start_apart, PATIENCE},
     stay_if_the_process_ends, Group, Purpose,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    runtime::Handle,
-    sync::oneshot,
     time,
 };
 
@@ -118,7 +114,7 @@ async fn run_to_the_end(
     command.env("CLAUDE_PROJECT_DIR", cwd);
 
     let limit = Duration::from_secs(hook.timeout_secs.max(1));
-    let started = time::timeout(limit.max(PATIENCE), start(command)).await;
+    let started = time::timeout(limit.max(PATIENCE), start_apart(command, Group::start)).await;
     let started = started.unwrap_or_else(|late| Err(late.into()));
     let (mut child, mut group) = started.map_err(|error| not_started(&error))?;
 
@@ -174,20 +170,6 @@ async fn run_to_the_end(
         stdout: text(stdout),
         stderr: text(stderr),
     })
-}
-
-/// Start the program on a thread of its own, which can be lost: its file, or its folder in
-/// spite of what was just heard of it, can be on a disk that does not answer. A program that
-/// starts when nobody waits for it any more is killed at once.
-async fn start(mut command: Command) -> io::Result<(Child, Group)> {
-    let (tell, told) = oneshot::channel();
-    let runtime = Handle::current();
-    let thread = thread::Builder::new().name("ocean-hook".into());
-    thread.spawn(move || {
-        let _runtime = runtime.enter();
-        let _ = tell.send(Group::start(&mut command));
-    })?;
-    told.await.map_err(io::Error::other)?
 }
 
 /// Returns once the program has ended. On Unix it is not reaped by that, because

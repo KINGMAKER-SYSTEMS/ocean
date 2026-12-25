@@ -4006,6 +4006,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "ocean-runtime",
+ "ocean-spawn",
  "serde",
  "serde_json",
  "tokio",
@@ -4029,6 +4030,7 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-spawn",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4239,6 +4241,7 @@ dependencies = [
  "ocean-core",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -35,6 +35,7 @@ use ocean_runtime::{
     BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
     SessionContext, SharedTool,
 };
+use ocean_spawn::folder::read_in;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 /// The stored session record, re-exported so callers of
@@ -2336,9 +2337,16 @@ impl AgentRuntime {
     }
 
     /// What a session did to its folder, as far as its record tells.
-    pub fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
-        session::load_resumable(&self.config_dir, id)
-            .map(|session| session.map(|session| SessionWork::of(&session)))
+    pub async fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
+        let config_dir = self.config_dir.clone();
+        let load = move || session::load_resumable(&config_dir, id);
+        let Some(session) = tokio::task::spawn_blocking(load).await?? else {
+            return Ok(None);
+        };
+        let folder = SessionWork::folder_of(&session).unwrap_or(&self.config_dir);
+        let folder = folder.to_owned();
+        let work = read_in(&folder, move || SessionWork::of(&session)).await?;
+        Ok(Some(work))
     }
 
     /// Read the persisted model/provider and explicit-pin provenance in one
@@ -3616,7 +3624,6 @@ impl AgentRuntime {
             session_id,
             client: req.client_type.clone(),
             root: session.workspace_root.clone(),
-            disk: self.git_projects.clone(),
         };
         let note_hint = match (&saved_notes, &self.memory_factory) {
             (Some(reach), Some(store))

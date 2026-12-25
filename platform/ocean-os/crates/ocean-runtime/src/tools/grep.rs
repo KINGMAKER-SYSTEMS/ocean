@@ -73,6 +73,9 @@ impl GrepTool {
 
 #[async_trait]
 impl AgentTool for GrepTool {
+    fn folder(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
     fn name(&self) -> &str {
         "grep"
     }

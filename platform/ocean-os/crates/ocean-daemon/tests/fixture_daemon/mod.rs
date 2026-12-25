@@ -29,6 +29,10 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
+    pub fn id(&self) -> u32 {
+        self.process.id()
+    }
+
     pub async fn get(&self, path: &str) -> Option<Value> {
         let response = self.client.get(format!("{}{path}", self.base));
         let response = response.send().await.ok()?;

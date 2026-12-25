@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use ocean_spawn::folder::start_in;
 use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::process::{Child, Command};
@@ -165,14 +166,15 @@ impl LspClient {
     /// Spawn `command args…` in `root`, run the handshake, and return a live
     /// client. The child dies with the client handle (`kill_on_drop`).
     pub async fn start(server: &str, command: &str, args: &[String], root: &Path) -> Result<Self> {
-        let mut child = Command::new(command)
+        let mut program = Command::new(command);
+        program
             .args(args)
-            .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let mut child = start_in(root, program, Command::spawn)
+            .await
             .with_context(|| format!("spawning {server} ({command})"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;

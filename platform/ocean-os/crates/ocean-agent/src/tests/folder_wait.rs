@@ -97,7 +97,7 @@ async fn a_turn_and_its_hooks_wait_for_the_disk() {
         let told = chat.fixture.wait_for(1).await;
         assert_eq!(told[0]["notification_type"], "silent");
         assert!(!chat.fixture.project().join("checked").exists());
-        assert_eq!(disk.looks().0, 1, "all of them ask once");
+        assert_eq!(disk.looks().0, 2, "Git at the start, and all others once");
         drop(disk);
     };
     let ((response, phases), ()) = tokio::join!(chat.run(), owner);

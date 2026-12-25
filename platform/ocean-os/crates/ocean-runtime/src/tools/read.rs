@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -330,6 +330,9 @@ fn byte_range_result(slice: &[u8], start: usize, total: usize) -> AgentToolResul
 
 #[async_trait]
 impl AgentTool for ReadTool {
+    fn folder(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)
     }

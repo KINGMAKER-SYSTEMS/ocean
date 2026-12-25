@@ -90,8 +90,9 @@ impl SkillSource {
 pub struct Library {
     /// What turns read. It is never locked while something reads the disk.
     listings: Mutex<HashMap<SkillRoot, Arc<Listing>>>,
-    /// What each file said, by its real path. The lock lets one scan run at a time.
-    manifests: Mutex<HashMap<PathBuf, Manifest>>,
+    /// What each file said, by its real path. It is never locked while something reads
+    /// the disk either.
+    manifests: Mutex<Arc<HashMap<PathBuf, Manifest>>>,
 }
 
 #[derive(Default)]
@@ -127,27 +128,22 @@ impl Library {
 
     /// Look at `roots` on the disk, then answer like [`Self::index`].
     pub fn refresh(&self, roots: &[SkillRoot]) -> SkillIndex {
-        let mut manifests = lock(&self.manifests);
-        let read = self.scan(roots, &manifests);
-        manifests.extend(read);
-        drop(manifests);
+        let read = self.scan(roots);
+        Arc::make_mut(&mut lock(&self.manifests)).extend(read);
         self.index(roots)
     }
 
     /// Look at `roots` on the disk and forget everything else.
     pub fn keep(&self, roots: &[SkillRoot]) {
-        let mut manifests = lock(&self.manifests);
-        *manifests = self.scan(roots, &manifests);
+        let read = self.scan(roots);
+        *lock(&self.manifests) = Arc::new(read);
         lock(&self.listings).retain(|root, _| roots.contains(root));
     }
 
-    /// Replace the listing of each root. Returns what its files say, from
-    /// `before` where a file did not change.
-    fn scan(
-        &self,
-        roots: &[SkillRoot],
-        before: &HashMap<PathBuf, Manifest>,
-    ) -> HashMap<PathBuf, Manifest> {
+    /// Replace the listing of each root. Returns what its files say, from memory where a
+    /// file did not change.
+    fn scan(&self, roots: &[SkillRoot]) -> HashMap<PathBuf, Manifest> {
+        let before = lock(&self.manifests).clone();
         let mut now = HashMap::new();
         for root in roots {
             let mut listing = Listing::default();

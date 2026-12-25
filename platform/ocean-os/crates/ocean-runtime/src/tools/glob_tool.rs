@@ -2,7 +2,7 @@ use super::result_window::{number, ResultWindow};
 use crate::artifacts::SharedArtifacts;
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
 use crate::tools::path::resolve_against_cwd;
@@ -41,6 +41,9 @@ impl GlobTool {
 
 #[async_trait]
 impl AgentTool for GlobTool {
+    fn folder(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
     fn name(&self) -> &str {
         "glob"
     }

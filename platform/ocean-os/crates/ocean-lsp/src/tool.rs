@@ -145,6 +145,9 @@ async fn get_or_start(def: &'static ServerDef, root: &Path) -> Result<Arc<LspCli
 
 #[async_trait]
 impl AgentTool for LspTool {
+    fn folder(&self) -> Option<&Path> {
+        Some(&self.cwd)
+    }
     fn name(&self) -> &str {
         "lsp"
     }

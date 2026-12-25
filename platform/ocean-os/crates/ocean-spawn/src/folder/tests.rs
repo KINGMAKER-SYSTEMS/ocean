@@ -61,7 +61,7 @@ fn the_folder_is_read_and_not_only_its_attributes() {
         let mut events = [0u8; 1024];
         let mut is_read = || libc::read(ear, events.as_mut_ptr().cast(), events.len()) > 0;
         assert!(folder.canonicalize().unwrap().is_dir() && !is_read());
-        assert!(ask(&folder).is_some() && is_read());
+        assert!(where_is(&folder).is_some() && is_read());
         libc::close(ear);
     }
 }

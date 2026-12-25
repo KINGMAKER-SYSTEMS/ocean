@@ -55,6 +55,10 @@ struct Inspect {
 
 #[async_trait]
 impl AgentTool for Inspect {
+    fn folder(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn name(&self) -> &str {
         if self.pending.is_some() {
             "ast_edit"
@@ -203,6 +207,10 @@ struct Apply {
 
 #[async_trait]
 impl AgentTool for Apply {
+    fn folder(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn name(&self) -> &str {
         "ast_edit_apply"
     }

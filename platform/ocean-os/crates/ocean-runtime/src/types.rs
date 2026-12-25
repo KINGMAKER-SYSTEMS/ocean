@@ -420,6 +420,11 @@ pub trait AgentTool: Send + Sync + Any {
     fn writes_files(&self) -> bool {
         self.concurrency() == Concurrency::Exclusive
     }
+    /// The folder of this computer in which a call works. The loop asks its disk first, and
+    /// one that does not answer ends the call with a word on it.
+    fn folder(&self) -> Option<&Path> {
+        None
+    }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         default_tool_timeout()

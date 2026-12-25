@@ -1,6 +1,6 @@
 use super::result_window::{number, ResultWindow};
 use crate::artifacts::SharedArtifacts;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
 use async_trait::async_trait;
@@ -44,6 +44,9 @@ impl LsTool {
 
 #[async_trait]
 impl AgentTool for LsTool {
+    fn folder(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)
     }
