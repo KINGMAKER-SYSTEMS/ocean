@@ -34,6 +34,8 @@ AUTOMATIC_TRIGGERS = {
 
 # Required check -> the output of `scope` that says whether a change can affect it.
 REQUIRED = {"build-ocean": "ocean", "build-surface": "surface"}
+# The one job with an output of its own, which is false more often.
+RARER = {"mac-daemon": ("mac", "ocean")}
 
 
 def source(name: str) -> str:
@@ -135,6 +137,7 @@ class BuildWorkflowContract(unittest.TestCase):
         for name, component in REQUIRED.items():
             selected = {job for job, condition in self.conditions.items()
                         if f"needs.scope.outputs.{component} != 'false'" in condition}
+            selected |= {job for job, (_, wider) in RARER.items() if wider == component}
             self.assertEqual(self.needs[name], selected | {"scope", "rules"})
         self.assertEqual(set.union(set(REQUIRED), *self.needs.values()), set(self.jobs),
                          "a job that no required check needs can fail unseen")
@@ -142,17 +145,18 @@ class BuildWorkflowContract(unittest.TestCase):
     def test_only_a_change_that_cannot_affect_a_job_leaves_it_out(self):
         self.assertEqual(self.conditions["rules"], "${{ !cancelled() }}")
         for name in set(self.jobs) - set(REQUIRED) - {"scope", "rules"}:
+            output = RARER[name][0] if name in RARER else "(ocean|surface)"
             self.assertRegex(self.conditions[name], re.compile(
                 r"^\$\{\{ !cancelled\(\) && \(needs\.scope\.result != 'success'"
-                r"( \|\| needs\.scope\.outputs\.(ocean|surface) != 'false')+\) \}\}$"), name)
+                rf"( \|\| needs\.scope\.outputs\.{output} != 'false')+\) \}}\}}$"), name)
 
-    def verdict(self, component, scope="success", output="true", **results):
+    def verdict(self, component, scope="success", output="true", mac="true", **results):
         """Exit status of the last job's real script for these job results."""
         script = textwrap.dedent(re.search(r"run: \|\n((?: {10}.*\n)+)", self.text[self.text.index("&verdict"):])[1])
         needs = {job: {"result": "success", "outputs": {}} for job in self.needs[f"build-{component}"]}
-        needs["scope"] = {"result": scope, "outputs": {component: output}}
+        needs["scope"] = {"result": scope, "outputs": {component: output, "mac": mac}}
         for job, result in results.items():
-            needs[job]["result"] = result
+            needs[job.replace("_", "-")]["result"] = result
         return subprocess.run(["bash", "-e", "-c", script], stdout=subprocess.DEVNULL,
                               env={**os.environ, "COMPONENT": component, "NEEDS": json.dumps(needs)}).returncode
 
@@ -169,6 +173,11 @@ class BuildWorkflowContract(unittest.TestCase):
             self.assertNotEqual(self.verdict("ocean", output="", daemon=result), 0, result)
         for result in ("failure", "cancelled", ""):
             self.assertNotEqual(self.verdict("ocean", output="false", daemon=result), 0, result)
+        self.assertEqual(self.verdict("ocean", mac="false", mac_daemon="skipped"), 0)
+        self.assertNotEqual(self.verdict("ocean", mac="false", daemon="skipped"), 0, "only the Mac is left out")
+        for mac, scope, result in (("true", "success", "skipped"), ("", "success", "skipped"),
+                                   ("false", "failure", "skipped"), ("false", "success", "failure")):
+            self.assertNotEqual(self.verdict("ocean", scope=scope, mac=mac, mac_daemon=result), 0, (mac, scope, result))
 
     def test_every_package_of_the_workspace_is_tested_whole(self):
         manifest = (HERE.parent / "platform/ocean-os/Cargo.toml").read_text()
@@ -193,7 +202,7 @@ class BuildWorkflowContract(unittest.TestCase):
                       "run-script-tests.py rules ", "'installers'"],
             "daemon": ["cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp",
                        "run-script-tests.py daemon"],
-            "mac-daemon": ["cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands",
+            "mac-daemon": ["cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands -p ocean-spawn",
                            "swift test --package-path integrations/ocean-buddy",
                            "swift test --package-path integrations/ocean-imessage"],
             "lint": ["cargo clippy --locked --workspace --all-targets -- -D warnings\n",
