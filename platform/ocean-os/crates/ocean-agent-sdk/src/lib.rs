@@ -465,8 +465,9 @@ pub struct AgentTurnRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// What happens to a turn with a `message_id` when the daemon restarts
-    /// before it ended. `None` means [`OnRestart::Stop`], so a caller that does
-    /// not know the field never gets a second turn that it did not start. A turn
+    /// before it ended. `None` means [`OnRestart::Stop`], so a program that does
+    /// not know the field never gets a second turn that it did not start. What a
+    /// person wrote in a chat client goes on, and can still ask that person. A turn
     /// without a `message_id` is refused when it sets this. Send it only when
     /// `GET /health` reports `session_messages` of 3 or more: older daemons
     /// ignore the field and do not echo it.

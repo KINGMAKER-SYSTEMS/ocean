@@ -12,8 +12,8 @@
 //!   `message_writes_pending`.
 //! - A row that a dead daemon left `running` is compared with the session file
 //!   before the next daemon accepts requests ([`after_restart`]). It takes over
-//!   how the turn ended, the turn is resumed once if its caller asked for that,
-//!   or it is `interrupted`.
+//!   how the turn ended, the turn is resumed once if its caller asked for that
+//!   or a person wrote it ([`goes_on`]), or it is `interrupted`.
 //! - A cancel is saved before the turn is told, and only a saved one counts.
 //!   Shutdown stops its last turns the same way, but leaves their rows
 //!   `running` for the next daemon.
@@ -38,7 +38,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     mem,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+    },
     time::Duration,
 };
 
@@ -459,6 +462,8 @@ pub(crate) struct SessionMessages {
     changed: Notify,
     /// Wakes the dispatcher when a message was queued or stopped or has ended.
     news: Notify,
+    /// Calls of the old routes, which start work without a message.
+    legacy_calls: AtomicU64,
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
     shutdown: CancellationToken,
@@ -475,6 +480,7 @@ impl SessionMessages {
             stopping: Mutex::default(),
             changed: Notify::new(),
             news: Notify::new(),
+            legacy_calls: AtomicU64::new(0),
             #[cfg(test)]
             looks: Default::default(),
             shutdown,
@@ -539,6 +545,15 @@ impl SessionMessages {
     /// Outcomes still waiting to be saved, for `/health`.
     pub(crate) fn writes_pending(&self) -> usize {
         lock(&self.unsaved).len()
+    }
+
+    pub(crate) fn count_legacy_call(&self) {
+        self.legacy_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Calls of `POST /v1/prompt` and `POST /v1/requests` so far, for `/health`.
+    pub(crate) fn legacy_calls(&self) -> u64 {
+        self.legacy_calls.load(Ordering::Relaxed)
     }
 
     async fn with_store<T: Send + 'static>(
@@ -815,6 +830,7 @@ impl SessionMessages {
             turn_id: AgentTurnId::new_v4(),
             start: Start::Resumed,
             tools: request.tools.clone(),
+            unattended: request.request.on_restart.is_some(),
             _admission: admission,
         };
         Some((request, claim))
@@ -848,6 +864,7 @@ impl SessionMessages {
                 resume: saved.request.on_restart == Some(OnRestart::Resume),
             },
             tools: saved.tools.clone(),
+            unattended: true,
             _admission: admission,
         };
         Ok(Some((saved, claim)))
@@ -1017,6 +1034,7 @@ impl SessionMessages {
                     resumable: resumable(&submission.request),
                 }),
                 tools: None,
+                unattended: false,
                 _admission: admission,
             }),
         }
@@ -1064,12 +1082,21 @@ impl Claim {
     }
 }
 
-/// What is saved of a request whose caller asks Ocean to resume the turn. A
-/// caller that says nothing may continue the work itself, so it gets no second
-/// turn. Leaves out the caller's pictures: an empty list tells that there were
-/// some.
+/// Whether a restart resumes this turn. A program that says nothing may continue
+/// the work itself, so it gets no second turn. What a person wrote goes on, as it
+/// does without a `message_id`.
+fn goes_on(request: &AgentTurnRequest) -> bool {
+    match request.on_restart {
+        Some(OnRestart::Resume) => true,
+        Some(OnRestart::Stop) => false,
+        None => ocean_core::clients::client(request.client_type.as_deref()).person,
+    }
+}
+
+/// What is saved of a request that [`goes_on`]. Leaves out the caller's pictures:
+/// an empty list tells that there were some.
 fn resumable(request: &AgentTurnRequest) -> Option<Box<AgentTurnRequest>> {
-    if request.on_restart != Some(OnRestart::Resume) {
+    if !goes_on(request) {
         return None;
     }
     let images = request.images.as_deref().unwrap_or_default();
@@ -1098,6 +1125,7 @@ pub(crate) struct MessageClaim {
     start: Start,
     /// See [`SavedRequest`].
     tools: Option<Vec<String>>,
+    unattended: bool,
     _admission: OwnedMutexGuard<()>,
 }
 
@@ -1120,6 +1148,12 @@ impl MessageClaim {
     /// The id of the turn: the message's own, or a new one for a resumed turn.
     pub(crate) fn turn_id(&self) -> AgentTurnId {
         self.turn_id
+    }
+
+    /// Whether nobody answers the turn's questions: Ocean starts it itself, for a
+    /// program. A person still has the chat of the message.
+    pub(crate) fn unattended(&self) -> bool {
+        self.unattended
     }
 
     pub(crate) fn message_id(&self) -> AgentTurnId {
@@ -2187,6 +2221,29 @@ mod tests {
         assert_eq!(fixture.ended_row(id).await.state, SessionMessageState::Done);
         wait_for(async || (messages.writes_pending() == 0).then_some(())).await;
         assert_eq!(fixture.message(id).await, unsaved);
+    }
+
+    /// The old routes go once nobody calls them any more.
+    #[tokio::test]
+    async fn health_counts_the_calls_that_start_work_without_a_message() {
+        let fixture = Fixture::new().await;
+        let calls = async || {
+            let (_, health) = get_from(fixture.state.clone(), "/health".into()).await;
+            health["legacy_prompt_calls_total"].clone()
+        };
+        let mut body = fixture.body(Uuid::new_v4());
+        fixture.post(&body).await;
+        get_from(fixture.state.clone(), "/v1/requests".into()).await;
+        assert_eq!(calls().await, 0);
+        body.as_object_mut().unwrap().remove("message_id");
+        for (path, counted) in [("/v1/prompt", 1), ("/v1/requests", 2)] {
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()));
+            let (status, answer) = send(fixture.state.clone(), request.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(calls().await, counted, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -3383,6 +3440,41 @@ mod tests {
             assert_eq!((row.state, row.reason.as_deref()), (end.0, Some(end.1)));
             assert_eq!((row.turn_id, row.attempt), (turn_id, 2));
         }
+    }
+
+    /// The web app sends an id with everything that a person types.
+    #[tokio::test]
+    async fn what_a_person_wrote_goes_on_after_a_restart_and_can_still_ask() {
+        let mut fixture = Fixture::new().await;
+        fixture.need_permission();
+        let person = json!({"client_type": "surface-web"});
+        let (id, stops) = (Uuid::new_v4(), Uuid::new_v4());
+        let body = with(fixture.body(id), person.clone());
+        let stopping = with(fixture.body(stops), person);
+        let stopping = with(stopping, json!({"on_restart": "stop"}));
+        for body in [&body, &stopping] {
+            fixture.start_waiting(body).await;
+        }
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        assert!(owed.continuations.is_empty());
+        let row = fixture.ended_row(stops).await;
+        assert_eq!(row.state, SessionMessageState::Interrupted);
+
+        let mode = PermissionMode::Automatic;
+        ocean_agent::persist_permission_mode(fixture.dir.path(), mode).unwrap();
+        take_up(fixture.state.clone(), owed).await;
+        let mut seen = fixture.message(id).await;
+        while seen["permissions"] == json!([]) {
+            assert_eq!(seen["state"], "running", "{seen}");
+            seen = answered(fixture.wait_after(&seen)).await;
+        }
+        assert_eq!(seen["attempt"], 2);
+        assert_eq!(fixture.turns_started(), 1);
+        // The page that never got an answer finds the turn that goes on.
+        let (_, repeat) = fixture.post(&body).await;
+        assert_eq!(repeat.status, AgentTurnStatus::Running);
+        assert_eq!(json!(repeat.turn_id), seen["turn_id"]);
     }
 
     #[tokio::test]

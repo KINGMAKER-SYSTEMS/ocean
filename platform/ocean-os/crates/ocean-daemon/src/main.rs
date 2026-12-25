@@ -2600,6 +2600,9 @@ struct HealthEnvelope {
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
+    /// Calls to `POST /v1/prompt` and `POST /v1/requests` since the daemon
+    /// started. Both go once nobody calls them any more.
+    legacy_prompt_calls_total: u64,
     /// Level of client names this daemon knows (`ocean_core::clients`).
     clients: u32,
     /// Speech-to-text readiness (issue #1717), additive so existing
@@ -2702,6 +2705,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
         session_messages: session_messages::VERSION,
         message_writes_pending: state.session_messages.writes_pending(),
+        legacy_prompt_calls_total: state.session_messages.legacy_calls(),
         clients: clients::VERSION,
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
@@ -2993,6 +2997,7 @@ async fn prompt(
     State(state): State<AppState>,
     PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> (StatusCode, Json<ocean_core::PromptResponse>) {
+    state.session_messages.count_legacy_call();
     // OCEAN-304: backpressure. The legacy synchronous path runs its turn inline
     // (it `.await`s `runtime.prompt` directly), so without this gate it would
     // bypass the concurrency cap entirely and fan out unbounded provider calls.
@@ -3206,6 +3211,7 @@ async fn create_request(
     State(state): State<AppState>,
     PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> Json<RequestCreateResponse> {
+    state.session_messages.count_legacy_call();
     // OCEAN-304: backpressure. Take a turn permit BEFORE registering the request
     // or spawning anything, so a rejected request never pollutes the registry or
     // emits a user message. At capacity we reject immediately with `ok:false`
@@ -8253,7 +8259,7 @@ pub(crate) async fn agent_turn_admission(
         permission_mode,
         cancel,
         decision_token,
-        message.is_some() && ocean_starts_it,
+        message.as_ref().is_some_and(|message| message.unattended()),
         lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,
