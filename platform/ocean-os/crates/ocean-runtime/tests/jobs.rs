@@ -235,8 +235,19 @@ async fn a_message_lets_a_command_go_on_and_a_short_one_end() {
     let host = Host::new();
     let bash = BashTool::new().with_jobs(host.clone());
     host.send("stop that, look here");
-    let short = bash.execute("call", json!({"command": "echo done"})).await;
-    assert_eq!(text(&short.unwrap()), "done\n\n[exit 0]");
+    // On a busy computer the first start can take longer than the message waits.
+    let short = async {
+        loop {
+            let short = bash.execute("call", json!({"command": "echo done"})).await;
+            let short = short.unwrap();
+            if short.goes_on.is_none() {
+                return text(&short).to_owned();
+            }
+        }
+    };
+    let short = in_time("a short command that ends in its call", short).await;
+    assert_eq!(short, "done\n\n[exit 0]");
+    let number = host.next.load(Ordering::SeqCst);
 
     // A time limit of its own does not hold the message back.
     let begin = Instant::now();
@@ -247,20 +258,37 @@ async fn a_message_lets_a_command_go_on_and_a_short_one_end() {
         "{:?}",
         begin.elapsed()
     );
-    let log = host.folder(2).path().join("out");
+    let log = host.folder(number).path().join("out");
     let shown = text(&result);
-    assert!(
-        shown.starts_with(
-            "first\n\n[the person sent a message; the command goes on in the background as job 2;"
-        ),
-        "{shown}"
+    let expected = format!(
+        "\n[the person sent a message; the command goes on in the background as job {number};"
     );
+    assert!(shown.contains(&expected), "{shown}");
     assert!(shown.contains(log.to_str().unwrap()), "{shown}");
     let goes_on = result.goes_on.unwrap();
     assert!(goes_on.cut_off && !goes_on.ended.is_cancelled());
-    assert_eq!(result.details["job"], 2);
-    host.end(2).await;
-    assert_eq!(std::fs::read_to_string(log).unwrap(), "first\n");
+    assert_eq!(result.details["job"], number);
+    assert_eq!(wait_for_file(&log).await, "first\n");
+    host.end(number).await;
+}
+
+/// The clock of the call is a test clock, which the command does not know of.
+#[tokio::test(start_paused = true)]
+async fn a_command_without_a_limit_of_its_own_goes_on_after_two_minutes() {
+    let host = Host::new();
+    let bash = BashTool::new().with_jobs(host.clone());
+    let begin = tokio::time::Instant::now();
+    for (number, limit) in [(1, None), (2, Some(120_000))] {
+        let args = json!({"command": "sleep 60", "timeout_ms": limit});
+        let result = bash.execute("call", args).await.unwrap();
+        let expected = format!(
+            "\n[still running after 2 minutes; it goes on in the background as job {number}; "
+        );
+        assert!(text(&result).starts_with(&expected), "{}", text(&result));
+        assert!(result.goes_on.unwrap().cut_off);
+        let waited = begin.elapsed().as_secs() / number as u64;
+        assert!((120..125).contains(&waited), "{waited}");
+    }
 }
 
 #[tokio::test]

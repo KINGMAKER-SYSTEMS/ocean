@@ -168,9 +168,10 @@ async fn go_on(job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
     let (exit, note) = match why {
         Why::Asked => (None, format!("job {number} runs in the background")),
         Why::Patience => {
-            let time = text::duration(PATIENCE);
-            let note =
-                format!("still running after {time}; it goes on in the background as job {number}");
+            let minutes = PATIENCE.as_secs() / 60;
+            let note = format!(
+                "still running after {minutes} minutes; it goes on in the background as job {number}"
+            );
             (None, note)
         }
         Why::Message => {

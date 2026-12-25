@@ -43,11 +43,8 @@ async fn answer(State(model): State<SharedModel>, Json(request): Json<Value>) ->
     let text = last["content"].to_string();
     let commands = text.split_once("RUN").map(|(_, commands)| commands);
     // The prompt that goes on with a turn after a restart quotes the first one.
-    let is_new = is_turn
-        && last["role"] == "user"
-        && ["[TUI] RUN", "[?] RUN"]
-            .iter()
-            .any(|start| text.contains(start));
+    let quotes = text.contains(ocean_core::CONTINUATION_MARKER);
+    let is_new = is_turn && last["role"] == "user" && !quotes;
     let commands = commands.filter(|_| is_new).map(|commands| {
         // The request is JSON in JSON.
         let end = commands.find("END").unwrap();
