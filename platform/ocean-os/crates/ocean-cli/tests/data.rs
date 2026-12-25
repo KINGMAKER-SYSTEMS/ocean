@@ -291,3 +291,31 @@ fn doctor_finds_a_job_without_a_program() {
     let expected = "org.example.ocean-test starts /not/there, which is gone";
     assert_eq!(job["message"], expected);
 }
+
+#[test]
+fn doctor_shows_what_the_walls_counted() {
+    let ocean = Ocean::copied();
+    let shown = |args: &[&str]| {
+        let (output, text) = ocean.run(args, "");
+        assert!(output.status.success(), "{text}");
+        text
+    };
+    assert!(shown(&["doctor", "walls"]).contains("is off"));
+
+    let settings = "[walls]\nfactory = \"record\"\n";
+    ocean.write("ocean.toml", settings);
+    let places = ocean.places();
+    let folder = ocean_store::places::walls(&places.state, &places.config).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    // `new` is from a later Ocean.
+    let record = r#"{"since": "2026-12-25T00:00:00Z", "new": 1, "deeds":
+        [{"what": "write", "program": "cargo", "whom": "~/.cargo/bin", "times": 3}]}"#;
+    fs::write(folder.join("record.json"), record).unwrap();
+    let text = shown(&["doctor", "walls"]);
+    assert!(
+        text.contains("3  write    cargo             ~/.cargo/bin\n"),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&shown(&["doctor", "walls", "--json"])).unwrap();
+    assert_eq!(json["deeds"][0]["times"], 3);
+}

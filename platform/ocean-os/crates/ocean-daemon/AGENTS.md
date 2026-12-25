@@ -569,6 +569,12 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
+- `walls.rs` makes the recording wall of the factory's commands when `[walls]` asks for
+  it, and counts what it saw from the one `log stream` of this daemon into
+  `walls/<config folder>/record.json` in the state folder. The guard's folder and what
+  its programs write stay open (`delete_guard::needs`). Verify with
+  `cargo test --locked -p ocean-daemon --test jobs a_wall`; its macOS half needs a
+  machine of GitHub.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.

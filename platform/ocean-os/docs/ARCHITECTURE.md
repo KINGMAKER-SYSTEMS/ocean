@@ -54,6 +54,7 @@ agent runtime. Clients do not call providers or execute tools themselves.
 | Durable local rooms/rosters/transcripts | `ocean-store` | SQLite-backed daemon state |
 | What each request to a model used and cost | `ocean-daemon`, saved by `ocean-store` | Measured where every request leaves, `ocean_protocol::stream_simple`; `usage.db`, see [What requests use](OPERATIONS.md#what-requests-use) |
 | Who goes first when turn slots, a limited login or the processor are short | `ocean-daemon` decides whether a person waits; `ocean-protocol` and `ocean-spawn` act on it | In memory; see [People first](OPERATIONS.md#people-first) |
+| What a command may do outside its project | `ocean-spawn` builds the wall, `ocean-agent` decides which turns have one, `ocean-daemon` counts what it saw | Off unless `[walls]` asks for it, and it only records; `walls/` in the state folder, see [Walls around commands](OPERATIONS.md#walls-around-commands) |
 | Agent/operator memory rows | `ocean-memory` | Shared Bedrock knowledge remains external |
 | Quorum, councils, titles, escrow, recall/revocation | `ocean-longhouse` | Daemon still owns execution and permissions |
 | Which skills there are, and which a prompt names | `ocean-skills` | Read from folders into memory, not saved; `ocean-agent` decides which folders count for a turn |

@@ -281,6 +281,8 @@ mod voice_stt_fallback_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/tts_chain.rs"]
 mod voice_tts_chain_tests;
+/// The wall that records what the commands of the factory do.
+mod walls;
 /// Ends a supervised daemon that hangs, so that its supervisor starts a new one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod watchdog;
@@ -1335,6 +1337,8 @@ async fn serve() -> anyhow::Result<()> {
     .await;
     let undo_store = undo::open();
     let usage = usage::Usage::start(&session_config_dir);
+    let port = listener.local_addr()?.port();
+    let walls = walls::Recorder::new(&settings, &session_config_dir, port);
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
@@ -1343,7 +1347,8 @@ async fn serve() -> anyhow::Result<()> {
             .with_meter(usage.sink())
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await
-            .with_undo(undo_store.clone()),
+            .with_undo(undo_store.clone())
+            .with_factory_wall(walls.as_ref().map(walls::Recorder::wall)),
     );
     // Reconcile before intake, under listener and session-store custody.
     for error in runtime.interrupt_unfinished_turns() {
@@ -1601,6 +1606,9 @@ async fn serve() -> anyhow::Result<()> {
     let copies = state.runtime.settings().config.copies.as_ref();
     let second_disk = copies.map(|copies| copies.second_disk.clone());
     tokio::spawn(copies::run(second_disk, state.shutdown.clone()));
+    if let Some(walls) = walls {
+        tokio::spawn(walls.run(state.shutdown.clone()));
+    }
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp

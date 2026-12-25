@@ -51,7 +51,7 @@ mod account_pool;
 mod config;
 pub use config::{
     DaemonConfig, DeleteGuardSection, GithubSection, McpSection, OffshoreSection, SearchAdapter,
-    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
+    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, Walls, WebSearchConfig,
 };
 mod settings;
 pub use settings::{Settings, SettingsProblem};
@@ -80,6 +80,7 @@ mod meter;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
+pub mod walls;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
@@ -700,6 +701,8 @@ pub struct AgentRuntime {
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     /// Where turns record what they change (see [`Self::with_undo`]).
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
+    /// See [`Self::with_factory_wall`].
+    factory_wall: Option<Arc<ocean_spawn::walls::Wall>>,
     /// See [`Self::with_meter`].
     meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
@@ -813,6 +816,7 @@ impl AgentRuntime {
             browser: None,
             memory_factory: None,
             undo: None,
+            factory_wall: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4173,6 +4177,7 @@ impl AgentRuntime {
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
         let cfg_cloned = cfg.clone();
+        let wall = self.wall_of(&session, &req.cwd);
         // The agent loop runs on its own task, so the turn's span context does NOT
         // propagate automatically — a freshly spawned task starts with no parent
         // span. Re-attach the current `runtime.prompt` span (OCEAN-274) so the
@@ -4185,6 +4190,7 @@ impl AgentRuntime {
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
             async move {
                 let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                let turn = ocean_spawn::walls::behind(wall, turn);
                 ocean_spawn::giving_way(!for_person, turn).await
             }
             .instrument(tracing::Span::current()),
@@ -6632,6 +6638,8 @@ mod tests {
     #[cfg(unix)]
     mod turn_hooks;
     mod undo;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod walls;
     #[cfg(unix)]
     mod web_search;
 
@@ -12156,6 +12164,7 @@ done
             browser: None,
             memory_factory: None,
             undo: None,
+            factory_wall: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),

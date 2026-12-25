@@ -90,6 +90,9 @@ The exit code is 0, 1 for a warning or 2 for a failure.
 | `databases` | Their versions, and whether they can be read |
 | `jobs` | launchd or systemd jobs with `ocean` in their name whose program is gone or that ended with an error |
 
+`ocean doctor walls` is about something else: what
+[walls around commands](#walls-around-commands) would have blocked.
+
 Run it with the same environment as the daemon. A login that only the daemon has,
 for example from its `mesh.env`, is not in the list.
 
@@ -750,6 +753,54 @@ fail with `cannot execute binary file`.
 - It does not stop an agent that sets out to get around it. That needs a
   sandbox.
 - It does not replace [copies](#copies).
+
+### Walls around commands
+
+A wall limits what a command and everything it starts can do. The operating system
+holds it, so it counts for every program and not only for the five of the delete guard.
+Behind a wall, a program can write only to its project and that project's repository, to
+the folders for temporary files, and to the caches of build tools. It cannot read the
+private folders and files that the file preview hides either, nor ask the keychain, stop
+other programs, connect to a program that runs commands for others, or have macOS start
+one. What Git runs, its hooks and its settings, cannot be written.
+
+So far a wall only records. Nothing is blocked, and it is off until you ask for it in
+`ocean.toml` and restart the daemon:
+
+```toml
+[walls]
+factory = "record"
+```
+
+Then each command of AgentsWorld's factory starts behind a wall that lets everything
+happen and tells macOS to log what a blocking one would have stopped. The daemon reads
+that log and counts it by program and folder, in Ocean's state folder under `walls/`,
+where the numbers survive a restart. See them with:
+
+```bash
+ocean doctor walls
+#      312  write    cargo             ~/.cargo/bin
+#        8  read     node              ~/projects/other
+#        2  start    bash              /usr/bin/sandbox-exec
+```
+
+The numbers say what would stop working if the wall blocked:
+
+- `write` and `read` name the folder of the file, at most three folders deep.
+- `start` is a program that has something done outside the wall, such as `open`, or one
+  that macOS starts in no wall: those with the rights of another user, such as `ps`, and
+  those with a sandbox of their own, such as Swift's builds and browsers. While it
+  records, a wall lets these run outside, and what they do is not counted.
+- `appleevent-send` fails even while a wall only records, because an app
+  does nothing for a program in a sandbox. `osascript` runs outside and still works.
+- `connect` names a port or a socket, `ask` a service of macOS, and `signal` stands for
+  one to a program outside.
+
+A recording wall adds about a hundredth of a second to the start of a command. It needs
+macOS, because Linux has no sandbox that only records, and an account that may
+administer the computer, because others cannot read its log; `ocean doctor walls` says so
+when nothing is recorded. Delete the file in `walls/` while the daemon is stopped to
+count from zero.
 
 ## Copies
 
