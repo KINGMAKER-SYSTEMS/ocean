@@ -5,7 +5,7 @@
 //! unsigned access-token JWT.
 
 use anyhow::{anyhow, bail, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ocean_providers::codex_claim;
 use serde::Deserialize;
 
 use crate::server::BindSpec;
@@ -15,8 +15,6 @@ use crate::OAuthProvider;
 /// Codex `originator` constant — same value `ocean-protocol`'s codex provider
 /// already sends.
 const CODEX_ORIGINATOR: &str = "codex_cli_rs";
-/// JWT claim path carrying the ChatGPT account id.
-const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 /// Five-minute safety margin applied to Anthropic expiry (per OMP).
 const ANTHROPIC_EXPIRY_MARGIN_MS: i64 = 300_000;
 
@@ -551,23 +549,6 @@ pub(crate) fn codex_member(access_token: &str) -> Option<String> {
     codex_claim(access_token, "chatgpt_user_id")
 }
 
-fn codex_claim(access_token: &str, name: &str) -> Option<String> {
-    let claims = decode_jwt_payload(access_token)?;
-    let value = claims.get(JWT_CLAIM_PATH)?.get(name)?.as_str()?;
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
-/// Best-effort decode of an unsigned JWT payload (base64url, padding-tolerant).
-fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let stripped = parts[1].trim_end_matches('=');
-    let bytes = URL_SAFE_NO_PAD.decode(stripped).ok()?;
-    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-}
-
 /// Build the Ocean auth-file block for a provider's exchanged token.
 pub(crate) fn build_block(provider: OAuthProvider, token: &ExchangedToken) -> serde_json::Value {
     let metadata = token.metadata.clone();
@@ -587,7 +568,7 @@ pub(crate) fn build_block(provider: OAuthProvider, token: &ExchangedToken) -> se
 mod tests {
     use super::{
         bind_spec, build_authorize_url, build_block, build_chatgpt_authorize_url,
-        check_exchange_status, consts, decode_jwt_payload, extract_account_id, split_code_fragment,
+        check_exchange_status, consts, extract_account_id, split_code_fragment,
         verify_chatgpt_id_token_with_jwks, ChatGptIdClaims, ExchangedToken, Result, CHATGPT_PLAN,
         CODEX,
     };
@@ -847,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_jwt_payload_strips_trailing_base64_padding() {
+    fn extract_account_id_strips_trailing_base64_padding() {
         // Some issuers emit standard base64 (with '=' padding). The decoder
         // trims it before URL_SAFE_NO_PAD decoding — verify that path.
         let payload = serde_json::to_vec(
@@ -863,8 +844,7 @@ mod tests {
         };
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         let token = format!("{header}.{padded}.");
-        let v = decode_jwt_payload(&token).expect("decodes despite padding");
-        assert_eq!(v["https://api.openai.com/auth"]["chatgpt_account_id"], "a");
+        assert_eq!(extract_account_id(&token).unwrap(), "a");
     }
 
     #[test]

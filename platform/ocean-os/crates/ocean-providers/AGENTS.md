@@ -15,13 +15,17 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/health.rs` owns `provider-health.json`, the one memory of which login can
   answer with which model now. Do not add a second one, in memory or on disk.
   Per login and per model it holds the reason, the end of the rest, the refusals
-  in a row and the last success. A login is `provider:SHA-256 of its credential`;
+  in a row and the last success. A login is `provider:SHA-256 of its credential`, or of
+  the account and person that a Codex token names (`src/codex_token.rs`), so that its
+  limits outlive every renewal; a rejection always belongs to the one token;
   tokens, account names and provider text never enter the file. A stated reset is
   kept for up to eight days. An unstated rest starts at one minute and doubles to
   30, a rate limit rests for a minute at least, and a refusal during a rest does
   not count as another one. A success ends the rest, and is written once a minute
   at most. `renewed` carries the limits over to the token that replaces an
-  expired one; a token that another program renews starts clean. A file that
+  expired one. When another program renews a Claude token, nothing tells it from the
+  login of another account, so its limits start clean and one refused request learns
+  them again. A file that
   cannot be parsed or has another version is replaced, one that cannot be read is
   left alone. Verify with `cargo test --locked -p ocean-providers health`.
 - `HealthTable` is one reading of that file. It overlays configuration-ready
@@ -60,7 +64,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `turn_fallback_candidates` names the routes a turn can go on with, one per
   provider: the chat's own last route, the last good one of all chats, then
   `OCEAN_PROVIDER_FALLBACK` or the built-in order. A route whose login never answered
-  a turn (`last_success` in the health file) is used only when the person or the
+  a turn (`last_success` in the health file; for a plan, any login of that provider) is
+  used only when the person or the
   agent listed it, or when the login hub is down. A native CLI is never named, and a
   local route only gets `OCEAN_LOCAL_FALLBACK`. `stand_in_providers` names the
   providers among them before a login is known, so that an expired one can be renewed.

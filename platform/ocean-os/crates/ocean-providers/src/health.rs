@@ -4,9 +4,10 @@
 //! of its models, until the reset that the provider stated. Without one the rest
 //! starts at a minute and doubles while the refusals go on. A success ends it.
 //!
-//! The file knows a login only by the hash of its credential, so a new
-//! credential starts clean and [`HealthStore::renewed`] carries a rest over to
-//! the token that replaces an expired one.
+//! The file knows a login only by a hash: of its account when the token names it,
+//! as a Codex token does, and otherwise of its credential. So a new credential
+//! starts clean, and [`HealthStore::renewed`] carries a rest over to the token that
+//! replaces an expired one.
 
 use std::{
     collections::BTreeMap,
@@ -19,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    auth_file::lock_auth_file, mesh_wire_model, provider_accounts, resolve_credential,
-    resolve_model_selection, ModelRoute, ModelSelection, ProviderConfig, ProviderEnv, ProviderId,
-    ReadyModel, SecretString,
+    auth_file::lock_auth_file, codex_claim, mesh_wire_model, provider_accounts, resolve_credential,
+    resolve_model_selection, CredentialKind, ModelRoute, ModelSelection, ProviderConfig,
+    ProviderEnv, ProviderId, ReadyModel, SecretString,
 };
 
 const FILE_NAME: &str = "provider-health.json";
@@ -138,14 +139,26 @@ impl Refusal {
     }
 }
 
-/// One login of one provider, known by the hash of its credential.
+/// One login of one provider.
 #[derive(Clone, PartialEq, Eq)]
-pub struct LoginKey(String);
+pub struct LoginKey {
+    /// What limits and successes belong to. The same as `token` when the token does
+    /// not say whose it is.
+    account: String,
+    /// What a rejection belongs to: the next token of the account may be fine.
+    token: String,
+}
 
 impl LoginKey {
     pub fn new(provider: &ProviderId, credential: &SecretString) -> Self {
-        let hash = fingerprint(credential.expose());
-        Self(format!("{}:{hash}", provider.as_str()))
+        let token = credential.expose();
+        let key = |known_by: &str| format!("{}:{}", provider.as_str(), fingerprint(known_by));
+        let claim = |name| codex_claim(token, name);
+        let account = claim("chatgpt_account_id").zip(claim("chatgpt_user_id"));
+        Self {
+            account: account.map_or_else(|| key(token), |(id, user)| key(&format!("{id}/{user}"))),
+            token: key(token),
+        }
     }
 }
 
@@ -229,7 +242,13 @@ impl HealthStore {
         now: i64,
     ) -> anyhow::Result<Refusal> {
         self.update(now, |logins| {
-            let health = logins.entry(login.0.clone()).or_default();
+            let key = if seen.reason == UnreadyReason::Unauthenticated {
+                &login.token
+            } else {
+                accept_token(logins, login);
+                &login.account
+            };
+            let health = logins.entry(key.clone()).or_default();
             let slot = match model {
                 Some(model) => &mut health.models.entry(model.to_owned()).or_default().refusal,
                 None => &mut health.refusal,
@@ -244,7 +263,8 @@ impl HealthStore {
             return Ok(());
         }
         self.update(now, |logins| {
-            let health = logins.entry(login.0.clone()).or_default();
+            accept_token(logins, login);
+            let health = logins.entry(login.account.clone()).or_default();
             health.refusal = None;
             health.models.insert(
                 model.to_owned(),
@@ -259,15 +279,12 @@ impl HealthStore {
     /// `model` answered a title, a summary or another helper on this login. It ends
     /// a rest like any answer, but it does not say that a turn can run there.
     pub fn helper_succeeded(&self, login: &LoginKey, model: &str, now: i64) -> anyhow::Result<()> {
-        let refused = |health: &LoginHealth| {
-            let of_model = health.models.get(model).and_then(|it| it.refusal);
-            health.refusal.or(of_model).is_some()
-        };
-        if !self.at(now).logins.get(&login.0).is_some_and(refused) {
+        if self.at(now).refusals(login, model).next().is_none() {
             return Ok(());
         }
         self.update(now, |logins| {
-            let Some(health) = logins.get_mut(&login.0) else {
+            accept_token(logins, login);
+            let Some(health) = logins.get_mut(&login.account) else {
                 return;
             };
             health.refusal = None;
@@ -379,6 +396,14 @@ impl HealthStore {
     }
 }
 
+/// The provider took the token of `login`, so what was known only about the token is
+/// over.
+fn accept_token(logins: &mut Logins, login: &LoginKey) {
+    if login.token != login.account {
+        logins.remove(&login.token);
+    }
+}
+
 /// Drop what was neither refused nor used for [`LONGEST_REST`]: replaced tokens
 /// and models that nobody asks any more.
 fn forget_unused(logins: &mut Logins, now: i64) {
@@ -404,19 +429,28 @@ impl HealthTable {
     /// The refusal that keeps `login` from answering with `model` now. One of the
     /// whole login goes first.
     pub fn resting(&self, login: &LoginKey, model: &str) -> Option<&Refusal> {
-        let health = self.logins.get(&login.0)?;
-        let of_model = health.models.get(model).and_then(|it| it.refusal.as_ref());
-        health
-            .refusal
-            .iter()
-            .chain(of_model)
+        self.refusals(login, model)
             .find(|refusal| self.now < refusal.ready_again_at)
+    }
+
+    /// What is known against `login` with `model`, the login as a whole first.
+    fn refusals(&self, login: &LoginKey, model: &str) -> impl Iterator<Item = &Refusal> {
+        let known = self.known(login);
+        let of_login = known.map(|health| health?.refusal.as_ref());
+        let of_model = known.map(|health| health?.models.get(model)?.refusal.as_ref());
+        of_login.into_iter().chain(of_model).flatten()
+    }
+
+    /// The entries of the token of `login` and of its account.
+    fn known(&self, login: &LoginKey) -> [Option<&LoginHealth>; 2] {
+        [&login.token, &login.account].map(|key| self.logins.get(key))
     }
 
     /// The last refusal of the login as a whole, also when its rest is over. A
     /// success since then has removed it.
     pub fn login_refusal(&self, login: &LoginKey) -> Option<&Refusal> {
-        self.logins.get(&login.0)?.refusal.as_ref()
+        let known = self.known(login).into_iter().flatten();
+        known.filter_map(|health| health.refusal.as_ref()).next()
     }
 
     /// Whether anything rests now. Without it there is no need to read the logins.
@@ -449,28 +483,34 @@ impl HealthTable {
 
     /// Whether `config` answered a turn before with one of the logins that it has
     /// now. A route without a login leaves no trace here.
+    ///
+    /// The token of a plan changes every few hours, and when another program renews
+    /// it, as the Claude CLI does, nothing links the new one to the old. So any login
+    /// of a plan speaks for the others of its provider. A key, also that of a login hub,
+    /// only speaks for itself: it can be the bill of somebody else.
     pub(crate) fn proven(&self, env: &ProviderEnv, config: &ProviderConfig) -> bool {
-        self.logins_of(env, config).is_some_and(|logins| {
-            let model = wire_model(&config.selection);
-            logins.iter().any(|login| {
-                let health = self.logins.get(&login.0);
-                health
-                    .and_then(|health| health.models.get(model)?.last_success)
-                    .is_some()
-            })
-        })
+        let Some(credential) = &config.credential else {
+            return false;
+        };
+        let model = wire_model(&config.selection);
+        let answered = |health: &LoginHealth| {
+            let of_model = health.models.get(model);
+            of_model.is_some_and(|it| it.last_success.is_some())
+        };
+        if credential.kind == CredentialKind::OAuthBearer && config.hub.is_none() {
+            let of_provider = format!("{}:", config.selection.provider.as_str());
+            let mut logins = self.logins.iter();
+            return logins.any(|(key, it)| key.starts_with(&of_provider) && answered(it));
+        }
+        let mut logins = self.logins_of(env, config).into_iter().flatten();
+        logins.any(|login| self.known(&login).into_iter().flatten().any(answered))
     }
 
     fn knows_success(&self, login: &LoginKey, model: &str) -> bool {
-        self.logins.get(&login.0).is_some_and(|health| {
-            health.refusal.is_none()
-                && health.models.get(model).is_some_and(|it| {
-                    it.refusal.is_none()
-                        && it
-                            .last_success
-                            .is_some_and(|at| (at..at + SUCCESS_STEP).contains(&self.now))
-                })
-        })
+        let last = self.logins.get(&login.account);
+        let last = last.and_then(|health| health.models.get(model)?.last_success);
+        last.is_some_and(|at| (at..at + SUCCESS_STEP).contains(&self.now))
+            && self.refusals(login, model).next().is_none()
     }
 
     /// Why none of `logins` can serve the selection now, told by the one that is
@@ -828,6 +868,42 @@ mod tests {
         assert_eq!(fixture.reason(&login("alive"), MODEL, NOW), None);
     }
 
+    /// A Codex token of the person `user`.
+    fn codex(user: &str, serial: u32) -> LoginKey {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let claims = serde_json::json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "workspace", "chatgpt_user_id": user,
+            },
+            "serial": serial,
+        });
+        let token = format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        LoginKey::new(&ProviderId::OpenAiCodex, &secret(&token))
+    }
+
+    /// The Codex CLI renews its own login and tells nobody.
+    #[test]
+    fn a_token_that_names_its_account_keeps_the_limits_whoever_renews_it() {
+        let fixture = Fixture::new();
+        let (old, new) = (codex("ann", 1), codex("ann", 2));
+        let week = Some(NOW + 600_000);
+        fixture.store.succeeded(&old, OTHER_MODEL, NOW).unwrap();
+        fixture.refuse(&old, None, QuotaExhausted, week, NOW);
+        assert_eq!(fixture.reason(&new, MODEL, NOW), Some(QuotaExhausted));
+        assert_eq!(fixture.reason(&codex("bob", 1), MODEL, NOW), None);
+
+        // A rejection is about the token, and is over when the provider takes it.
+        fixture.store.succeeded(&new, MODEL, NOW).unwrap();
+        fixture.refuse(&old, None, Unauthenticated, None, NOW);
+        assert_eq!(fixture.reason(&old, MODEL, NOW), Some(Unauthenticated));
+        assert_eq!(fixture.reason(&new, MODEL, NOW), None);
+        fixture.refuse(&old, None, RateLimited, None, NOW + 1);
+        assert_eq!(fixture.reason(&old, MODEL, NOW + 1), Some(RateLimited));
+        fixture.store.succeeded(&old, MODEL, NOW + 2).unwrap();
+        assert_eq!(fixture.reason(&old, MODEL, NOW + 2), None);
+        assert_eq!(fixture.file()["logins"].as_object().unwrap().len(), 1);
+    }
+
     /// The last word on a dead login stays readable when its rest is over.
     #[test]
     fn a_rejection_is_known_until_a_success() {
@@ -877,7 +953,7 @@ mod tests {
         let old = fixture.dir.path().join("provider-refusals.json");
         let write = |reset: i64| {
             let refusals = serde_json::json!({
-                login("a").0: {
+                login("a").token: {
                     "provider_wide": null,
                     "models": {
                         MODEL: {
@@ -990,7 +1066,7 @@ mod tests {
             .unwrap();
         let file = fixture.file();
         assert_eq!(file["logins"].as_object().unwrap().len(), 1);
-        let models = &file["logins"][login("used").0]["models"];
+        let models = &file["logins"][login("used").token]["models"];
         assert_eq!(models.as_object().unwrap().len(), 1);
     }
 

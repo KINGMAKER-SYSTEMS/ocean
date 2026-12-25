@@ -5,6 +5,7 @@
 //! resolved config into legacy runtime structs at the edge.
 
 mod auth_file;
+mod codex_token;
 mod health;
 mod login_hub;
 mod model_list;
@@ -21,6 +22,7 @@ pub use operator_key::validate_operator_key_file;
 pub use operator_key::{read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
+pub use codex_token::codex_claim;
 pub use model_list::{token_count, ListedModel};
 pub use models::{
     model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PromptCache,
@@ -1769,7 +1771,7 @@ pub fn stand_in_providers(
 ///
 /// First comes `chat_route`, on which this chat last finished a turn, then the
 /// route that last answered in any chat, then [`fallback_order`]. A route that has
-/// never answered a turn with its login is used only when the person listed it, in
+/// never answered a turn with this person's login is used only when they listed it, in
 /// [`ENV_PROVIDER_FALLBACK`] or, with `named`, one by one in what `permits` allows.
 ///
 /// A local or mesh route gets only the other local routes in
@@ -5894,6 +5896,31 @@ mod tests {
         // Another key of the same provider has proven nothing.
         env.vars.insert("OCEAN_GLM_API_KEY".into(), "new".into());
         assert_eq!(next_routes(&env, &[asked], None), [google, openai]);
+    }
+
+    /// The CLI of a plan renews its login every few hours and tells nobody. The person
+    /// uses the same plan as before.
+    #[test]
+    fn a_plan_stays_proven_when_its_own_program_renews_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |token: &str| {
+            let login = serde_json::json!({"claudeAiOauth": {
+                "accessToken": token, "expiresAt": i64::MAX, "scopes": ["user:inference"],
+            }});
+            std::fs::write(dir.path().join(".credentials.json"), login.to_string()).unwrap();
+        };
+        let env = env(&[
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap()),
+        ]);
+        let claude = "claude-code/claude-opus-5-5";
+        write("morning");
+        assert_eq!(next_routes(&env, &["fake-ok"], Some(claude)), [""; 0]);
+        answered(&env, claude, unix_epoch_secs());
+        assert_eq!(next_routes(&env, &["fake-ok"], None), [claude]);
+        write("evening");
+        assert_eq!(next_routes(&env, &["fake-ok"], None), [claude]);
+        assert_eq!(next_routes(&env, &["fake-ok"], Some(claude)), [claude]);
     }
 
     /// A helper's answer ends a rest, but titles run on the cheapest model.

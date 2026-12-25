@@ -110,7 +110,8 @@ A refusal rests the account, or only the model it was about, until the reset tha
 the provider stated, for eight days at most. Without a stated reset the rest is
 one minute, and doubles with every further refusal up to 30 minutes. A success
 ends it. A new credential starts clean; a token that Ocean renews keeps the
-limits of the old one. Explicit turns still use configuration readiness, so they
+limits of the old one, and so does a Codex token that the Codex CLI renews. When
+Claude Code renews its own token, one refused request finds a limit again. Explicit turns still use configuration readiness, so they
 can end a rest early.
 
 All of this is in `provider-health.json` in the config directory, so it outlasts
@@ -173,8 +174,8 @@ request itself was refused.
 The next route is the one on which this chat last finished a turn, then the last
 one that worked in any chat, then `OCEAN_PROVIDER_FALLBACK` in order
 (`OCEAN_PROVIDER_FALLBACK=glm/glm-5.4,deepseek-flash`). Without that list Ocean tries
-its own order, but only routes that have answered a turn with the login you have
-now. Each provider is asked once. The client shows every move. When all refuse, the
+its own order, but only routes that have answered a turn with the key or on the plan
+you have now. Each provider is asked once. The client shows every move. When all refuse, the
 turn ends with the first refusal and names the others.
 
 Never replaced: a model asked for with `exact_model`, a model whose agent sets
@@ -275,7 +276,8 @@ Add a backup login in either of these ways:
   `POST /v1/auth/providers/codex/login?account=2` (also `claude` and `chatgpt`), or
   with `/login codex 2` in the TUI. Use a browser profile signed in to the second
   account: an account that is signed in already is refused (`same_account`), because
-  it would share the limits. The login is stored as `openai-codex#2` next to
+  it would share the limits. (A Claude login saved by an earlier Ocean does not say
+  which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
   `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
   replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
