@@ -392,7 +392,9 @@ target.
 - `saved_notes.rs` serves `GET /v1/memory?q=`, which needs no key, and `POST /v1/memory`
   and `POST /v1/memory/{id}/forget`, which need the owner's. A store that cannot be read
   is a 500, never an empty list. A `cwd` that is no folder is refused, because its note
-  would count in every project. `POST /v1/memory/outcome` needs the owner's key as well:
+  would count in every project, and one whose disk does not answer with a 503.
+  `save_memory` looks at it, never the route itself: an async thread that waits for a dead
+  disk is lost. `POST /v1/memory/outcome` needs the owner's key as well:
   it alone lets others have what a job learned, so a job must not be able to send it. It
   answers 409 `session_busy` and changes nothing while the job's chat works, and the same
   outcome again changes nothing. Connected devices get none of the four. Validate with

@@ -527,11 +527,12 @@ transcripts by session id.
   whole of it. `upsert_project` lets the chats below a newly registered folder keep the
   notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
   before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
-  can be on a disk that does not answer. So only `GitProjects::read` looks at one, on a
+  can be on a disk that does not answer. So only `GitProjects::ask` asks about one, on a
   thread of its own: what says nothing for 3 seconds is left out until it answers, and
   those that wait behind it get more threads, so a dead disk takes nothing away from the
-  others. It still blocks for that long, so call it off the async threads, and never at
-  the start of the daemon. What was not heard of is not gone. Whoever else wants to know
+  others. It still blocks for that long, so call it off the async threads, never at
+  the start of the daemon, and never while you hold the store of notes: all chats use that
+  one. What was not heard of is not gone. Whoever else wants to know
   something about the folder of a chat or a project (whether it is there, its branch) asks
   `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
   come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A

@@ -300,7 +300,8 @@ mod tests {
                 ..NoteQuery::default()
             };
             let reach = NoteReach::from(self.scope.clone());
-            let found = self.store.find_notes(&reach, &query, 10)?;
+            let found = self.store.find_notes(&reach, &query)?;
+            let found = self.store.take_notes(found, &Default::default(), 10)?;
             Ok(found.into_iter().map(|note| note.fact).collect())
         }
     }

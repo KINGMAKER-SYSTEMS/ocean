@@ -11,9 +11,9 @@ fn keep(store: &mut SqliteMemoryStore, reach: &NoteReach, message: &str) -> Uuid
 }
 
 fn keep_of(store: &mut SqliteMemoryStore, reach: &NoteReach, message: &str, job: Uuid) {
-    let files = |_: &str| Vec::new();
+    let lessons = lessons_in(message).map(|text| (text.to_owned(), Vec::new()));
     store
-        .keep_lessons(reach, message, &job.into(), files, NOW)
+        .keep_lessons(reach, lessons.collect(), &job.into(), NOW)
         .unwrap();
 }
 
@@ -63,7 +63,7 @@ fn a_lesson_is_offered_once_its_work_is_merged() {
         limit: 5,
         ..NoteQuery::default()
     };
-    let found = store.find_notes(&project, &query, NOW + DAY).unwrap();
+    let found = search(&store, &project, &query, NOW + DAY);
     let [note] = &found[..] else {
         panic!("{found:?}")
     };
@@ -144,7 +144,7 @@ fn a_lesson_that_somebody_changed_is_theirs() {
             limit: 1,
             ..NoteQuery::default()
         };
-        let note = store.find_notes(&project, &query, NOW).unwrap().remove(0);
+        let note = search(&store, &project, &query, NOW).remove(0);
         store
             .edit_note(&project, &note.fact.id, 1, edit, Uuid::nil().into(), NOW)
             .unwrap();
