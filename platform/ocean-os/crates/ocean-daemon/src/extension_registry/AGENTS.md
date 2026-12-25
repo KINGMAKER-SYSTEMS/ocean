@@ -20,8 +20,8 @@ digest and descriptor authority.
   the canary package and the service script that tests outside `transaction.rs`
   share.
 - Parent contracts are `../../AGENTS.md` and the root-to-crate devlog chain.
-- No CLI, Git acquisition, package execution or new dependency belongs here.
-  The writer never starts or stops a service. It reads the live supervisor in
+- No CLI, Git acquisition, package execution or new dependency belongs here. The
+  commands are in `ocean-cli/src/commands/extension/change.rs`. The writer never starts or stops a service. It reads the live supervisor in
   `../extension_service.rs` through `ServiceActivity`, and `mutation/apply.rs`
   calls that supervisor after a commit.
 
@@ -129,8 +129,8 @@ digest and descriptor authority.
 - `cargo test -p ocean-daemon extension_registry::mutation:: --locked` covers the
   change routes with a real supervisor and real child processes.
 - `cargo test -p ocean-daemon --test extension_startup --locked` starts the real
-  daemon with a malformed journal, without any extension, and for a complete
-  local install.
+  daemon with a malformed journal and without any extension, and has the commands of
+  `ocean-cli` install, trust, enable, disable, update and remove a package.
 - Daemon all-target Clippy, test linking, workspace test compilation and the
   existing actual-source Windows reader check remain parent-owned checks.
 

@@ -790,7 +790,7 @@ address, name that address in `Host`, and carry the key from `operator.key`. The
 client and other machines are refused. So is a front on this machine that keeps the
 name its caller used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header;
 an HTTPS `tailscale serve` does. A daemon that listens only on another address
-therefore takes no changes. There is no `ocean-rs` command for changes yet.
+therefore takes no changes.
 
 The daemon cannot tell a front from a local terminal when it forwards plain TCP,
 such as `socat`, or when it sends a loopback `Host` and none of those headers, such
@@ -799,30 +799,28 @@ other machines out. Do not put one before a daemon whose operator key other
 machines have, such as a [login hub](OPERATIONS.md#login-hub).
 
 ```bash
-KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
-change() {
-  curl -s -X "${3:-POST}" "http://127.0.0.1:4780/v1/extensions/$1" \
-    -H "X-Ocean-Operator: $KEY" -H 'content-type: application/json' -d "$2"
-}
-
 # Copy a folder and record it. This grants nothing and runs nothing.
-change install '{"expected_state_revision":0,"source":{"kind":"local-path","path":"/absolute/folder"}}'
+ocean extension install --path ./noop
 
 # Show what a grant would change, and save nothing. The digest is in the answer
 # to the install.
-change example.noop/trust '{"expected_state_revision":1,"digest":"sha256:<hex>","service_grants":[{"service_id":"lifecycle","native_process_ack":true,"secret_bindings":[]}]}'
-# To grant it, send the same body with "confirm_grant_diff":"<preview.confirmation>".
+ocean extension trust example.noop --digest sha256:<hex> --ack-native-process lifecycle
+# To save it, add --confirm-grant-diff with the confirmation of that answer.
 
-# Run it everywhere, or in one project with {"kind":"project","project_id":"<uuid>"}.
-change example.noop/enable '{"expected_state_revision":2,"scope":{"kind":"global"}}'
-change example.noop/disable '{"expected_state_revision":3,"scope":{"kind":"global"}}'
+# Run it everywhere, or in one project with --project-id.
+ocean extension enable example.noop
+ocean extension disable example.noop
 
 # Replace it with another folder. The new version has to be trusted and enabled again.
-change example.noop/update '{"expected_state_revision":4,"source":{"kind":"local-path","path":"/absolute/new-folder"}}'
+ocean extension update example.noop --path ./noop-2
 
-# Remove it. Its data stays for a later install, unless "purge_state" is true.
-change example.noop '{"expected_state_revision":5,"purge_state":false}' DELETE
+# Remove it. Its data stays for a later install, unless you add --purge-state.
+ocean extension remove example.noop
 ```
+
+`trust` also takes `--grant-env NAME`, `--grant-secret REF` and
+`--bind-secret SERVICE:TARGET=REF`. `ocean extension inspect` shows what a package
+asks for.
 
 A service that you acknowledge runs with every right of the daemon's user; what
 its package declares does not confine it. Where the package is already enabled, a
@@ -837,25 +835,36 @@ its data; enable it to go on with it. An update that was saved is never undone b
 itself. If the new version does not run, disable it, update to the old folder, then
 trust and enable that.
 
-Each change names the `state_revision` it expects, from the previous answer or
-from `GET /v1/extensions`. After any other change it is refused with
-`state_revision_conflict`. The answer says what became of it:
+Each command reads the present `state_revision` with `GET /v1/extensions`, names it
+in the change and sends that once; it never tries again by itself. After any other
+change in between, it is refused with `state_revision_conflict`. The JSON on stdout
+is the answer of the daemon. What it proves is on stderr, with `unknown` for the
+rest, and in the exit code:
 
-- `200`: it is saved, and a service that you disabled is gone. After an enable or a
-  confirmed trust the service was only handed over to be started:
-  `GET /v1/extensions/{id}/status` shows whether it became healthy.
-- `202`: it is saved, but a service still has to start or stop. Do not send it
-  again; `GET /v1/extensions/{id}/status` shows the rest. After a removal,
+- `0` (HTTP 200): it is saved, and a service that you disabled is gone. After an
+  enable or a confirmed trust the service was only handed over to be started:
+  `ocean extension status` shows whether it became healthy. Showing a grant is `0`
+  too, and saves nothing.
+- `1`: it was refused or could not be sent, and nothing was saved.
+- `3` (HTTP 202): it is saved, but a service still has to start or stop. Do not send
+  it again; `ocean extension list` shows the rest. After a removal,
   `mutation.reap` is `pending` when some of its files could not be deleted. The
   next change or start of the daemon tries again. If the package was installed
   again by then, its data stays.
-- An error: `mutation.committed` is `false` if nothing was saved, and `true` if a
-  change was saved but not finished (`registry_recovery_required`). That can be an
-  earlier change, because the daemon finishes that one first: the change that you
-  just sent may then not be saved. The next change or start of the daemon tries
-  again. If the same error comes back, the registry files in
-  `~/.config/ocean-rs/extensions` need repair. `null` means that this is not known,
-  also for `mutation.state_revision`. Read `GET /v1/extensions` before you go on.
+- `4` (`registry_recovery_required`): a change was saved but not finished. That can
+  be an earlier change, because the daemon finishes that one first: the change that
+  you just sent may then not be saved. Restart the daemon, which tries again. If the
+  same error comes back, the registry files in `~/.config/ocean-rs/extensions` need
+  repair.
+- `5`: the answer was lost, or it does not prove whether something was saved or which
+  revision is there now. Look at `ocean extension list` before you go on.
+  `committed=false` on stderr means that your change was not saved, such as for a
+  folder that is not a valid package.
+
+Another program on this machine can use the routes themselves. They are in the
+[quick reference](#http-api-quick-reference), and the
+[Stage A manifest](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md#15-exact-http-and-cli-contract)
+has their bodies and answers.
 
 ### TUI steering client
 

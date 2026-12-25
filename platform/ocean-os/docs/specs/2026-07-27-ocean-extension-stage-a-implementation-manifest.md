@@ -896,7 +896,7 @@ scope stays inert until a separate enable ([operator ruling of 2026-12-15](2026-
 ## 15. Exact HTTP and CLI contract
 
 All JSON request types deny unknown fields. Mutations include
-`expected_state_revision`; the CLI obtains it from list/inspect and never
+`expected_state_revision`; the CLI obtains it from list and never
 silently retries a conflict. Errors use
 `{"ok":false,"mutation":{"operation_id":"<uuid>","committed":false,"state_revision":N},"error":{"code":"<closed-code>","message":"<fixed-safe-text>"}}`
 and never include secret values or raw Git/stderr output. `"retryable":true` in
@@ -1100,10 +1100,9 @@ those tests. A later slice may not be smuggled into an earlier review boundary.
 **Canonical monorepo status (2026-12-23):** A1–A2b are accepted here. A3a
 implementation is present in public source, but its slice remains unaccepted;
 A3a is the next acceptance gate. Of A3b, startup recovery, the list and status
-reads, revision-serialized reconciliation, and the routes of all six local
-changes are present; the CLI mutations are not. A3b–A5 remain unaccepted and
-require their own public implementation, review, checks, and operator
-acceptance.
+reads, revision-serialized reconciliation, and the routes and CLI commands of
+all six local changes are present. A3b–A5 remain unaccepted and require their own
+public implementation, review, checks, and operator acceptance.
 
 ## 19. Acceptance matrix and precise test gates
 

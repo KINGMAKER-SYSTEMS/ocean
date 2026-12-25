@@ -1,8 +1,10 @@
-//! `ocean extension`: local subprocess tool plugin authoring, plus reads of
-//! daemon-owned extension state. This file only sends GET requests; it never
-//! touches the daemon's extension files.
+//! `ocean extension`: local subprocess tool plugin authoring, plus reads and
+//! changes of daemon-owned extension state. The daemon does all of that; nothing
+//! here touches its extension files. This file only sends GET requests, and
+//! `change` sends the rest.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -11,13 +13,14 @@ use clap::Subcommand;
 use crate::{urlencoding, Daemon};
 
 mod author;
+mod change;
 
 /// Attempts while the daemon answers that a writer holds the registry.
 const BUSY_READ_ATTEMPTS: u32 = 5;
 const BUSY_READ_DELAY: Duration = Duration::from_millis(300);
 
-/// Tool plugin authoring (`plugin.toml`) and read-only extension state
-/// (`ocean-extension.toml` packages).
+/// Tool plugin authoring (`plugin.toml`) and extension packages
+/// (`ocean-extension.toml`).
 #[derive(Debug, Subcommand)]
 pub enum ExtensionCmd {
     /// Scaffold a stdio tool plugin in a new directory without running a build.
@@ -58,12 +61,21 @@ pub enum ExtensionCmd {
     },
     /// Show the daemon's cached runtime status without starting or probing anything.
     Status { id: String },
+    #[command(flatten)]
+    Change(change::Change),
 }
 
-pub(crate) async fn run(daemon: &Daemon<'_>, command: ExtensionCmd) -> anyhow::Result<()> {
+pub(crate) async fn run(daemon: &Daemon<'_>, command: ExtensionCmd) -> anyhow::Result<ExitCode> {
     let (path, project_id) = match command {
-        ExtensionCmd::Init { name, path } => return author::init(&name, path),
-        ExtensionCmd::Validate { path } => return author::validate(&path),
+        ExtensionCmd::Init { name, path } => {
+            author::init(&name, path)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        ExtensionCmd::Validate { path } => {
+            author::validate(&path)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        ExtensionCmd::Change(change) => return change::run(daemon, change).await,
         ExtensionCmd::List { project_id } => (String::new(), project_id),
         ExtensionCmd::Inspect { id, project_id } => {
             (format!("/{}/inspect", urlencoding(&id)), project_id)
@@ -80,7 +92,8 @@ pub(crate) async fn run(daemon: &Daemon<'_>, command: ExtensionCmd) -> anyhow::R
     }
     let (status, body) = read(&daemon.client, &url).await?;
     println!("{}", serde_json::to_string_pretty(&body)?);
-    check_response(status, &body)
+    check_response(status, &body)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// GET with bounded retries while a writer holds the registry.

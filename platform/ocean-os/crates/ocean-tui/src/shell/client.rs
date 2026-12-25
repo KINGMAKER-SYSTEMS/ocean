@@ -1801,14 +1801,7 @@ impl DaemonClient {
     ) -> Result<(), String> {
         let url = reqwest::Url::parse(&format!("{}/v1/models/load", self.base))
             .map_err(|_| "Invalid daemon address.".to_owned())?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        if !loopback || !matches!(url.scheme(), "http" | "https") {
+        if !ocean_providers::is_loopback_url(&url) {
             return Err("Loading requires a local Ocean daemon.".into());
         }
         let key =
