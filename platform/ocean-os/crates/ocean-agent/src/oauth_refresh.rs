@@ -3,7 +3,8 @@
 //! Ocean previously only *read* OAuth tokens that external CLIs (Claude Code,
 //! Codex) wrote — an expired block resolved to "missing credential" and the
 //! turn hard-failed until the user re-logged-in elsewhere. This module runs at
-//! the top of the turn path: for each known refreshable block in **Ocean's
+//! the top of the turn path, and for a readiness check that finds no
+//! credential: for each known refreshable block in **Ocean's
 //! own** `auth.json` (never `~/.codex/auth.json`) that
 //! is expired or expiring inside the margin, it exchanges the refresh token at
 //! the issuer's public-client token endpoint and rewrites the block atomically
@@ -73,6 +74,17 @@ const BLOCKS: &[RefreshableBlock] = &[
         default_client_id: "",
     },
 ];
+
+/// The auth.json blocks that can hold the login of `provider`.
+pub(crate) fn login_blocks(provider: &ocean_providers::ProviderId) -> &'static [&'static str] {
+    use ocean_providers::ProviderId;
+    match provider {
+        ProviderId::ClaudeCode => &["claude-code", "anthropic-oauth"],
+        ProviderId::OpenAiCodex => &["openai-codex"],
+        ProviderId::OpenAiChatGpt => &["openai-chatgpt"],
+        _ => &[],
+    }
+}
 
 /// Single-flight + per-block failure cooldowns. One global refresh pass runs
 /// at a time (concurrent turns don't race the file or double-spend a rotating
