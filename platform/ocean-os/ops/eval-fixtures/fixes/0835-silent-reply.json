@@ -1,0 +1,13 @@
+{
+  "fix": "#835",
+  "fault": "A reply that fell silent took the whole turn with it, and the work of its earlier steps.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1", "OCEAN_PROVIDER_STALL_SECS": "1"},
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran >> ran.txt"}}]}},
+    {"reply": {"text": "half", "end": "hold"}},
+    {"expect": {"start": "unchanged", "messages.-1.role": "tool"}, "reply": "Done."}
+  ],
+  "test": ["sh", "-ec", "test \"$(cat ran.txt)\" = ran"]
+}

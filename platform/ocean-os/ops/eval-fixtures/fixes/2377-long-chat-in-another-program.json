@@ -1,0 +1,26 @@
+{
+  "fix": "#2377",
+  "fault": "A long chat went whole to a program that reads only so much. The newest message stood behind that and was never read.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "mkdir -p ~/.local/bin; cat > ~/.local/bin/agy <<'END'\n#!/bin/sh\ncase \"$*\" in\n*input-format*) head -c 150000 > ~/read.json; echo '{\"event\": \"result\", \"result\": {\"status\": \"SUCCESS\", \"response\": \"Done.\"}}' ;;\n*) echo Signed in as somebody ;;\nesac\nEND\nchmod +x ~/.local/bin/agy; seq 1000000 1020000 > numbers.txt"}}]}},
+    {"reply": {"calls": [
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 1}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 2001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 4001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 6001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 8001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 10001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 12001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 14001}},
+      {"name": "read", "arguments": {"path": "numbers.txt", "offset": 16001}}
+    ]}},
+    {"expect": {"bytes": {"min": 170000}}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"model_id": "antigravity/auto", "prompt": "Find the codeword PELICAN-7."}},
+    {"event": {"type": "turn_finished", "status": "completed"}}
+  ],
+  "test": ["grep", "-q", "PELICAN-7", "../home/read.json"]
+}

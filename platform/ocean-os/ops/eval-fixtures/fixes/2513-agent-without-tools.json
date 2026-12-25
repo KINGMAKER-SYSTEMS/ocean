@@ -1,0 +1,20 @@
+{
+  "fix": "#2513",
+  "fault": "An agent whose list of tools is empty got every tool.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "files": {
+    "agents/reader/instructions.md": "You read.\n",
+    "agents/reader/agent.toml": "description = \"reads\"\ntools = [\"read\"]\n",
+    "agents/talker/instructions.md": "You talk.\n",
+    "agents/talker/agent.toml": "description = \"talks\"\ntools = []\n"
+  },
+  "steps": [
+    {"turn": {"agent": "reader"}},
+    {"expect": {"tools": ["read"]}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"agent": "talker"}},
+    {"expect": {"tools": []}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

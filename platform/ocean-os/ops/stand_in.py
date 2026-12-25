@@ -22,6 +22,7 @@ ADDRESSES = {
     "glm": "OCEAN_GLM_BASE_URL",
     "minimax": "OCEAN_MINIMAX_BASE_URL",
     "xai": "OCEAN_XAI_BASE_URL",
+    "deepseek": "OCEAN_DEEPSEEK_BASE_URL",
     "anthropic": "OCEAN_ANTHROPIC_BASE_URL",
     "kimi-coding": "OCEAN_KIMI_CODING_BASE_URL",
     "google": "OCEAN_GOOGLE_BASE_URL",
@@ -172,8 +173,8 @@ def view(request, starts):
     """What a request says, the same for each protocol.
 
     `system` is what stands before the chat, `messages` the chat, `new` the text that
-    came after the model's last answer, and `text` all of it. `starts` remembers the
-    last request of each provider.
+    came after the model's last answer, `text` all of it and `body` the request as it was
+    sent. `starts` remembers the last request of each provider.
     """
     protocol, body, provider = request.protocol, request.body, request.provider
     system, messages = [], []
@@ -202,6 +203,7 @@ def view(request, starts):
         "messages": messages,
         "new": "\n".join(one["text"] for one in messages[answered:]),
         "text": "\n".join([system, *said]),
+        "body": body,
     }
 
 
@@ -271,14 +273,16 @@ def error_frame(protocol, error):
     return {"error": error, **({"type": "error"} if protocol == "claude" else {})}
 
 
-ANSWER, REFUSAL = {"text", "calls", "end", "delay"}, {"status", "headers", "body", "delay"}
+ANSWER = {"text", "calls", "end", "delay", "frames"}
+REFUSAL = {"status", "headers", "body", "delay"}
 
 
 def can_say(reply):
     """Whether `reply` is a text, an answer or a refusal.
 
     An answer ends as it should, or with `end`: "cut", "hold" (it never ends) or the
-    error that the provider sends inside its stream.
+    error that the provider sends inside its stream. `frames` go out before the rest, as
+    they are written.
     """
     if isinstance(reply, str):
         return True
@@ -289,21 +293,26 @@ def can_say(reply):
     return set(reply) <= ANSWER and all(calls) and (isinstance(end, dict) or end in ("cut", "hold"))
 
 
+def written(value):
+    """`value` as JSON. A text is sent as it is, so that it can be broken JSON."""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
 def stream(protocol, model, reply, number, size):
     """The body of a streamed `reply`. `number` keeps the ids of its calls apart."""
-    calls = [(f"call_{number}_{n}", call["name"], json.dumps(call["arguments"]))
+    calls = [(f"call_{number}_{n}", call["name"], written(call["arguments"]))
              for n, call in enumerate(reply.get("calls", []))]
     text = reply.get("text", "")
     # Four bytes to a token, close enough for whoever reads the usage.
     used = size // 4, (len(text) + sum(len(call[2]) for call in calls)) // 4 + 1
-    frames, done = FRAMES[protocol](model, text, calls, used)
+    begin, done = FRAMES[protocol](model, text, calls, used)
+    frames = reply.get("frames", []) + begin
     end = reply.get("end")
     if end is None:
         frames += done
     elif isinstance(end, dict):
         frames.append(error_frame(protocol, end))
-    return "".join(f"data: {frame if isinstance(frame, str) else json.dumps(frame)}\n\n"
-                   for frame in frames).encode()
+    return "".join(f"data: {written(frame)}\n\n" for frame in frames).encode()
 
 
 class Request:

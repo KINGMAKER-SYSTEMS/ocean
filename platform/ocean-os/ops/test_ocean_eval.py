@@ -247,7 +247,8 @@ class EvaluationTest(unittest.TestCase):
             ({"steps": [{"http": "/v1/running"}]}, "a method and a path"),
             ({"steps": [{"restart": "now"}]}, "kill or stop"),
             ({"model": "openai/gpt-4o"}, "cannot serve 'openai/gpt-4o'"),
-            ({"logins": ["glm#2", "deepseek"]}, "cannot serve 'deepseek'"),
+            ({"logins": ["glm#2", "kimi"]}, "cannot serve 'kimi'"),
+            ({"files": {"../ocean.toml": ""}}, "must not traverse"),
             ({"env": {"HOME": "/"}}, "begin with OCEAN_"),
             ({"write": {"path": "a", "content": ""}}, "a write, a call or steps"),
         ):
@@ -267,6 +268,29 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(kinds({"reply": "x"}, {"turn": {}}, {"reply": "x"}, {"event": {}}),
                          ["turn", "reply", "turn", "reply", "event"])
         self.assertEqual(len(runner.steps_of(self.suite["cases"][0])), 6)
+
+    def test_a_folder_is_a_suite_and_only_leaves_cases_out(self):
+        suite = runner.read_suite(runner.FIXTURES / "fixes")
+        runner.validate_suite(suite)
+        self.assertEqual(len(suite["cases"]), 30)
+        for case in suite["cases"]:
+            # Which fix it is, and what went wrong without it.
+            self.assertTrue(case["id"].startswith(case["fix"].removeprefix("#").zfill(4) + "-"), case["id"])
+            self.assertTrue(case["fault"].endswith("."), case["id"])
+        options = ("--suite", runner.FIXTURES / "fixes", "--only")
+        chosen = [case["id"] for case in suite["cases"][3:5]]
+        with patch.object(runner, "execute_turn", side_effect=runner.StepFailed("no")):
+            self.assertEqual(self.run_cli(*self.new_run(*options, *chosen)), 1)
+        self.assertEqual([result["id"] for result in self.results()], chosen)
+        for wrong, message in (
+            ((*options, chosen[0], "missing"), "unknown case ID: missing"),
+            ((*options, chosen[0], "--repo", self.root), "needs --repo, and no other"),
+            (("--suite", runner.FIXTURES / "script.json"), "needs --repo, and no other"),
+        ):
+            with self.subTest(message), contextlib.redirect_stderr(io.StringIO()) as error:
+                self.run_dir = self.root / "refused"
+                self.assertEqual(self.run_cli(*self.new_run(*wrong)), 2)
+                self.assertIn(message, error.getvalue())
 
     def test_search_engine_is_recorded_and_passed_to_the_daemon(self):
         for engine in ("native", None):
@@ -295,11 +319,14 @@ class EvaluationTest(unittest.TestCase):
         runner.git(repo, "init", "--quiet", "--object-format=sha1")
         with (runner.FIXTURES / "smoke.fast-import").open("rb") as seed:
             runner.git(repo, "fast-import", "--quiet", stdin=seed)
+        return self.play_suite(name, len(cases), "--suite", str(suite), "--repo", str(repo))
+
+    def play_suite(self, name, cases, *options):
         self.run_dir = self.root / name
         proc = subprocess.run(
             [sys.executable, "-IB", runner.__file__, "run", str(self.run_dir),
-             "--daemon", os.environ["OCEAN_EVAL_TEST_DAEMON"], "--suite", str(suite), "--repo", str(repo)],
-            text=True, capture_output=True, timeout=30 * len(cases) + 30,
+             "--daemon", os.environ["OCEAN_EVAL_TEST_DAEMON"], *options],
+            text=True, capture_output=True, timeout=30 * cases + 30,
         )
         self.assertTrue((self.run_dir / "results.json").exists(), proc.stderr)
         return {result["id"]: result for result in self.results()}
@@ -339,6 +366,12 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(len(self.requests("error-then-answer")), 2)
         roles = [message["role"] for message in self.requests("killed-between-steps")[-1]["body"]["messages"]]
         self.assertEqual(roles.count("tool"), 1)
+
+    @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
+    def test_real_daemon_shows_no_fault_that_was_fixed(self):
+        for name, result in self.play_suite("fixes", 30, "--suite", str(runner.FIXTURES / "fixes")).items():
+            with self.subTest(name):
+                self.assertEqual(result["status"], "passed", result)
 
     @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
     def test_real_daemon_that_does_something_else_fails_and_is_told_what(self):

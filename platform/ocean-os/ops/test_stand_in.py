@@ -64,6 +64,7 @@ class StandInTest(unittest.TestCase):
             with self.subTest(protocol):
                 seen = view(protocol, conversation(protocol), {})
                 self.assertEqual((seen["system"], seen["tools"], seen["new"]), ("Rules.", ["read"], "inside\nA note."))
+                self.assertEqual(seen["body"], conversation(protocol))
                 self.assertEqual(seen["messages"], [
                     {"role": "user", "text": "Read it.", "calls": []},
                     {"role": "assistant", "text": "I look.", "calls": [CALL]},
@@ -145,6 +146,13 @@ class StandInTest(unittest.TestCase):
             frames = [json.loads(line[6:]) for line in self.ask(reply)[0][2].splitlines() if line]
             self.assertEqual(frames[-1]["type"], last)
         self.assertEqual(frames[-1]["error"], {"type": "busy"})
+
+    def test_what_ocean_should_never_have_to_read(self):
+        reply = {"frames": [{"type": "ping"}, "not JSON"], "calls": [{"name": "read", "arguments": '{"path": "a.'}]}
+        lines = [line[6:] for line in self.ask(reply)[0][2].splitlines() if line]
+        self.assertEqual(lines[:2], ['{"type": "ping"}', "not JSON"])
+        [delta] = [frame["delta"] for frame in map(json.loads, lines[2:]) if frame["type"] == "content_block_delta"]
+        self.assertEqual(delta["partial_json"], '{"path": "a.')
 
     def test_what_no_provider_says(self):
         for reply in ("x", {}, {"calls": [CALL], "delay": 1}, {"end": "hold"}, {"end": {"code": 503}}, {"status": 500}):

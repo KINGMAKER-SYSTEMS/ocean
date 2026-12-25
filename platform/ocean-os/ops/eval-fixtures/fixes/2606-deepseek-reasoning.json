@@ -1,0 +1,20 @@
+{
+  "fix": "#2606",
+  "fault": "DeepSeek wants its reasoning back with every request. Ocean dropped it, and the provider's cache missed the earlier chat.",
+  "prompt": "Do the task.",
+  "model": "deepseek/deepseek-v4-pro",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"turn": {"thinking_level": "high"}},
+    {"reply": {
+      "frames": [{"choices": [{"index": 0, "delta": {"reasoning_content": "First I look."}}]}],
+      "calls": [{"name": "bash", "arguments": {"command": "echo ran"}}]
+    }},
+    {"expect": {"start": "unchanged", "body.messages.-2.reasoning_content": "First I look."},
+     "reply": {"frames": [{"choices": [{"index": 0, "delta": {"reasoning_content": "It ran."}}]}], "text": "Done."}},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"thinking_level": "high", "prompt": "Another task."}},
+    {"expect": {"start": "unchanged", "body.messages.-4.reasoning_content": "First I look.", "body.messages.-2.reasoning_content": "It ran."}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

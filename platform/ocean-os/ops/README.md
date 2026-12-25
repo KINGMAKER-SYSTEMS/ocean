@@ -129,6 +129,8 @@ size in bytes, how its start compares with the request before, and its body.
   Config, databases, temporary files, and credential lookups are isolated from
   the operator profile. The only accepted cost budget is `--max-cost-usd 0`.
   Paid provider evaluation requires a separate opt-in integration.
+- `--suite path/to/folder` runs a case from each JSON file in the folder, named by
+  the file, in the bundled repository. `--only ID...` leaves the other cases out.
 - `--suite path/to/suite.json --repo path/to/checkout` selects a trusted local
   fixture. Follow [smoke.json](eval-fixtures/smoke.json) for the schema. Pin
   a full SHA-1 commit and define each case's prompt, verifier argv, and one of a
@@ -182,28 +184,50 @@ A case with `steps` plays a chat with several rounds, step by step.
   (the text since the model's last answer), `text` (all of it) and `start`. That is
   `unchanged` when the request begins with the whole request before it, so that a
   provider's cache can serve it, and otherwise names the first thing that changed.
+  `body` is the request as it was sent, for what only one protocol has.
 - A reply is a text, or an object. An answer has `text`, `calls` and `end`: `cut` breaks
   the stream off, `hold` never ends it, and an object is an error inside it. A refusal
-  has `status`, `headers` and `body`. Both take a `delay` in seconds.
+  has `status`, `headers` and `body`. Both take a `delay` in seconds. The `arguments` of a
+  call are an object, or a text that is sent as it is, such as broken JSON (not on Gemini).
+  `frames` are sent as they are written, before the rest of the answer.
 - `keep` gives a name to a value of the request, the event or the answer:
   `{"job": "jobs.0.job"}`, or `{"file": ["new", "artifact://\\w+"]}` for the part of a
   text. Later steps write it as `$job`. `$session`, `$turn` (the last one sent), `$cwd`
   and `$token` (for permissions) are always there.
 - The `prompt` is sent first, unless a `turn` comes before the first `reply`. After a last
   `reply` or `turn`, the turn has to complete. A `turn_finished` that no step asks for
-  fails the case where the script waits for a request or an event.
-- `model` picks the protocol. The stand-in serves `openai-compatible`, `glm`, `minimax`
-  and `xai` as chat completions, `anthropic` and `kimi-coding` as Claude, `google` as
+  fails the case where the script waits for a request or an event, and so does a request
+  that no step answers where it waits for the end of a turn.
+- `model` picks the protocol. The stand-in serves `openai-compatible`, `glm`, `minimax`,
+  `xai` and `deepseek` as chat completions, `anthropic` and `kimi-coding` as Claude, `google` as
   Gemini and `openai-codex` as Codex. `logins` lists what Ocean may use, such as
   `["glm", "glm#2", "xai"]`; without it, one login of the model's provider.
-- `env` adds settings of the daemon, `settings` is the text of its `ocean.toml`, and
-  `profile` overrides `--profile`. Titles are switched off unless `settings` has them.
+- `env` adds settings of the daemon, `settings` is the text of its `ocean.toml`, `files`
+  maps paths in the folder of its settings to texts, such as `agents/reader/agent.toml`,
+  and `profile` overrides `--profile`. Titles are switched off unless `settings` has them.
+- [`tool_server.py`](eval-fixtures/tool_server.py) is a tool server for such a case, with
+  tools of any name. In `settings`, `$fixtures` is the folder it is in.
 - Say what Ocean does, not in which words: roles, calls, tools, sizes, logins and events,
   and texts that the case itself brought in. `test` runs in the worktree, and can
   also read `../requests.jsonl` and `../trace.jsonl`.
 
 A script that Ocean does not follow scores 0, and `error` names the step and what was
 there instead.
+
+### Faults that must not come back
+
+[`fixes`](eval-fixtures/fixes) has one case for each of thirty faults that Ocean once had,
+named by the pull request, issue or commit that repaired it. `fault` says what went wrong.
+Each case failed when its fix was taken out. The job `Daemon` runs them all.
+
+```sh
+python3 ops/ocean_eval.py run "$run_dir" --daemon target/debug/ocean-daemon \
+  --suite ops/eval-fixtures/fixes --only 2589-message-sent-twice
+```
+
+Before you add one, take its fix out, build the daemon and see the case fail, at the step
+that is about the fault. A step that waits for something that never comes ends only with the
+time limit, so let the next step be one that the fault breaks at once.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_stand_in.py

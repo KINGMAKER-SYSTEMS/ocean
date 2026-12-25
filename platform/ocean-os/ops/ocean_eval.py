@@ -153,6 +153,8 @@ def validate_steps(name, case):
             raise EvalError(f"{name}: the stand-in cannot serve {route!r}")
     if not all(key.startswith("OCEAN_") and isinstance(value, str) for key, value in case.get("env", {}).items()):
         raise EvalError(f"{name}: env maps names that begin with OCEAN_ to text")
+    for path in case.get("files", {}):
+        relative_task_path(path, f"{name} file")
     if not isinstance(case["steps"], list) or not case["steps"]:
         raise EvalError(f"{name}: steps must be a nonempty list")
     for number, step in enumerate(case["steps"], 1):
@@ -521,8 +523,23 @@ def binary_digest(binary):
         return hashlib.file_digest(contents, "sha256").hexdigest()
 
 
+def read_suite(path):
+    """The suite in a file, or that of a folder, which has one case in each file and
+    runs in the bundled repository."""
+    if not path.is_dir():
+        return read_json(path)
+    return {
+        "revision": read_json(FIXTURES / "smoke.json")["revision"],
+        "cases": [{"id": file.stem, **read_json(file)} for file in sorted(path.glob("*.json"))],
+    }
+
+
 def initialize(args, run):
-    suite = read_json(args.suite or FIXTURES / "smoke.json")
+    suite = read_suite(args.suite or FIXTURES / "smoke.json")
+    if args.only:
+        if unknown := sorted(set(args.only) - {case["id"] for case in suite["cases"]}):
+            raise EvalError(f"unknown case ID: {', '.join(unknown)}")
+        suite["cases"] = [case for case in suite["cases"] if case["id"] in args.only]
     validate_suite(suite)
     model = args.model or MODELS[args.endpoint][0]
     validate_candidate(
@@ -540,8 +557,8 @@ def initialize(args, run):
     if probe.returncode == 0:
         raise EvalError("place the run directory outside Git repositories")
     source = args.repo.resolve(strict=True) if args.repo else None
-    if (args.suite is None) != (source is None):
-        raise EvalError("supply --suite and --repo together")
+    if (args.suite is None or args.suite.is_dir()) != (source is None):
+        raise EvalError("a suite in a file needs --repo, and no other suite takes it")
     run.mkdir(mode=0o700)
     snapshot_repo(run, source, suite["revision"])
     (run / ".lock").touch(mode=0o600, exist_ok=False)
@@ -746,7 +763,7 @@ class Script:
         self.home = folder / "home"
         self.home.mkdir(mode=0o700)
         # What `$name` stands for in a step.
-        self.names = {"cwd": str(worktree), "token": secrets.token_hex(32)}
+        self.names = {"cwd": str(worktree), "token": secrets.token_hex(32), "fixtures": str(FIXTURES)}
         # Requests and events of the daemon come in here, from threads.
         self.inbox = queue.SimpleQueue()
         self.requests, self.events, self.starts = [], [], {}
@@ -754,11 +771,11 @@ class Script:
 
     def furnish(self, model):
         """Write the daemon's folder. `model` is the stand-in, or None for a fake model of the daemon."""
-        settings = self.case.get("settings", "")
+        settings = self.fill(self.case.get("settings", ""))
         if "[titles]" not in settings:
             # A title is one more request, at no certain time.
             settings += "\n[titles]\nautomatic = false\n"
-        files = {"ocean.toml": settings}
+        files = {"ocean.toml": settings, **self.case.get("files", {})}
         self.env = {
             "OCEAN_MODEL": self.case.get("model") or self.config["model"], "OCEAN_YOLO": "0",
             "OCEAN_PROVIDER_FALLBACK": "", **self.case.get("env", {}),
@@ -776,6 +793,7 @@ class Script:
         (self.home / "ocean").mkdir(mode=0o700)
         for name, text in files.items():
             path = self.home / "ocean" / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.touch(mode=0o600)
             path.write_text(text)
 
@@ -962,8 +980,8 @@ class Script:
                 unanswered = self.waiting()
                 if self.events:
                     break
-                # A turn cannot complete while its model is silent.
-                if unanswered and wanted.get("status") == "completed":
+                # Only a cancelled turn ends while its model is silent.
+                if unanswered and wanted.get("status") in ("completed", "failed"):
                     raise StepFailed("the model was asked once more, and no step answers it")
                 self.hear()
             event = self.events.pop(0)
@@ -1347,6 +1365,7 @@ def main(argv):
     start.add_argument("--daemon", type=Path, required=True)
     start.add_argument("--suite", type=Path)
     start.add_argument("--repo", type=Path)
+    start.add_argument("--only", nargs="+", metavar="ID", help="leave the other cases out")
     start.add_argument("--endpoint", choices=MODELS, default="scripted")
     start.add_argument("--model")
     start.add_argument("--profile", choices=PROFILES, default="cli")

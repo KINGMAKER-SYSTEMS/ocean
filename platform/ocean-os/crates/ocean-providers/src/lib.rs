@@ -2962,7 +2962,7 @@ fn model_for_explicit_provider(
     let id = provider_named(provider).ok_or_else(unknown)?;
     let url = |name: &str, default: &'static str| env.setting(name).unwrap_or(default);
     let base_url = match id {
-        ProviderId::DeepSeek => DEEPSEEK_BASE_URL,
+        ProviderId::DeepSeek => url("OCEAN_DEEPSEEK_BASE_URL", DEEPSEEK_BASE_URL),
         ProviderId::OpenAi | ProviderId::OpenAiChatGpt => OPENAI_BASE_URL,
         ProviderId::OpenAiCodex => url(ENV_CODEX_BASE_URL, CODEX_BASE_URL),
         ProviderId::Anthropic | ProviderId::ClaudeCode => {
@@ -3599,6 +3599,7 @@ mod tests {
             ("anthropic/claude-opus-5", "OCEAN_ANTHROPIC_BASE_URL"),
             ("claude-code/claude-opus-5", "OCEAN_ANTHROPIC_BASE_URL"),
             ("google/gemini-9", "OCEAN_GOOGLE_BASE_URL"),
+            ("deepseek/deepseek-v4-pro", "OCEAN_DEEPSEEK_BASE_URL"),
             ("minimax/MiniMax-M4", "OCEAN_MINIMAX_BASE_URL"),
             ("kimi-coding/k3.1-pro", "OCEAN_KIMI_CODING_BASE_URL"),
             ("glm/glm-5.4", "OCEAN_GLM_BASE_URL"),
