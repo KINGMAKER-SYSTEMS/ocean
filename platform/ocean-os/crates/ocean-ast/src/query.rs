@@ -1,4 +1,4 @@
-//! Structural selection using the same grammars as code summarization.
+//! Structural selection using the same grammars as the definitions.
 
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range};
