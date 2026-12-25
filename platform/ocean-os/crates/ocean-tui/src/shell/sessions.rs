@@ -13,7 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ocean_agent_sdk::turn_notes;
 use ocean_core::{
-    classify_session, clients, SessionGrouping, SessionKind, SessionSummary, CONTINUATION_MARKER,
+    classify_session, clients, wake, SessionGrouping, SessionKind, SessionSummary,
+    CONTINUATION_MARKER,
 };
 
 use crate::shell::client::DaemonClient;
@@ -159,12 +160,16 @@ fn user_rows(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> 
 
 /// Count the persisted user entries whose cleaned text is a real operator
 /// message; the shared interactive-session rule uses this for records whose
-/// `client_type` does not say whose chat they are. The daemon's continuation of
-/// a turn is told by its stored text, because cleaning drops its first lines.
+/// `client_type` does not say whose chat they are. What the daemon wrote to go on
+/// is told by its stored text, because cleaning drops its first lines.
 fn count_real_user_messages(v: &serde_json::Value) -> usize {
     user_rows(v)
         .map(stored_text)
-        .filter(|t| !t.contains(CONTINUATION_MARKER))
+        .filter(|t| {
+            ![CONTINUATION_MARKER, wake::MARKER]
+                .iter()
+                .any(|own| t.contains(own))
+        })
         .filter(|t| is_real_message(&clean_history_text(t)))
         .count()
 }
@@ -1635,7 +1640,7 @@ mod tests {
 
     /// Older daemons renamed a chat when they continued its turn after a
     /// restart. The messages typed in it bring it back into the list; the
-    /// daemon's own message does not count as one.
+    /// daemon's own messages do not count as one.
     #[test]
     fn a_chat_renamed_by_a_restart_is_listed_from_its_second_typed_message() {
         let continuation = format!(
@@ -1648,10 +1653,15 @@ mod tests {
                 .iter()
                 .map(|text| json!({"role": "user", "content": text}))
                 .collect();
-            messages.push(json!({
-                "role": "user",
-                "content": [{"type": "text", "text": continuation}]
-            }));
+            for own in [
+                &continuation,
+                &format!("[?] {} Job 1 ended.\n\n", wake::MARKER),
+            ] {
+                messages.push(json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": own}]
+                }));
+            }
             let record = json!({
                 "id": "s-renamed",
                 "workspace_root": "/tmp/project",

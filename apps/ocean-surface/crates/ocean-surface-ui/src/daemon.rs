@@ -45,7 +45,8 @@ use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
 use crate::turn_waiting::TurnWaiting;
-use crate::waiting::{open_forms, OpenForm};
+use crate::waiting::{running_list, OpenForm};
+use crate::wake;
 
 pub(crate) mod kept;
 mod session_list;
@@ -874,7 +875,7 @@ pub enum AgentEvent {
     /// (`scope: Some`) belongs to a session and is filtered like any
     /// session-bearing event; an unscoped one (`scope: None`) is council-wide
     /// and only reaches the `?all=1` firehose. `turn_waiting.rs` reads one of
-    /// them and the reducer another; it logs and ignores the rest.
+    /// them and the reducer two others; it logs and ignores the rest.
     Extension {
         extension: String,
         #[serde(default)]
@@ -2485,6 +2486,8 @@ pub struct Daemon {
     /// after a successful snapshot decode.
     pub request_list: RwSignal<Vec<RequestSnapshot>>,
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
+    /// What chats have given to helpers, of all chats (`helpers.rs`).
+    pub helpers: RwSignal<Vec<crate::helpers::Helper>>,
     /// The forms and choices that wait, on a connected device.
     pub open_forms: RwSignal<Vec<OpenForm>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
@@ -3062,6 +3065,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            helpers: RwSignal::new(Vec::new()),
             open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
@@ -3169,6 +3173,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            helpers: RwSignal::new(Vec::new()),
             open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
@@ -3729,26 +3734,28 @@ impl Daemon {
                         }
                     }
 
-                    apply_event(
-                        &evt,
-                        turns,
-                        daemon.older_turns,
-                        session_id,
-                        streaming,
-                        status,
-                        status_detail,
-                        last_turn_tokens,
-                        session_tokens,
-                        model,
-                        active_turn_id,
-                        browser_active,
-                        browser_last_action,
-                        canvas_patches,
-                        pinned_widgets,
-                        activity_revision,
-                        session_title,
-                        cwd,
-                    );
+                    daemon.show_above_unsent(|| {
+                        apply_event(
+                            &evt,
+                            turns,
+                            daemon.older_turns,
+                            session_id,
+                            streaming,
+                            status,
+                            status_detail,
+                            last_turn_tokens,
+                            session_tokens,
+                            model,
+                            active_turn_id,
+                            browser_active,
+                            browser_last_action,
+                            canvas_patches,
+                            pinned_widgets,
+                            activity_revision,
+                            session_title,
+                            cwd,
+                        );
+                    });
                 }
 
                 clear_stream_marker(agent_stream_ready, &active_session_id, generation);
@@ -4920,17 +4927,25 @@ impl Daemon {
                 #[serde(default)]
                 requests: Vec<RequestSnapshot>,
             }
-            let (requests_response, permission_result, forms) = futures_util::join!(
+            // Forms are listed on a connected device, helpers below the chat that sent them.
+            let on_device = daemon.device.now().is_some();
+            let wants_list = on_device || daemon.session_id.with_untracked(Option::is_some);
+            let (requests_response, permission_result, list) = futures_util::join!(
                 in_time(Request::get(&format!("{base}/v1/requests"))),
                 waiting_permissions(&base),
                 async {
-                    daemon.device.now()?;
-                    open_forms(&base).await
+                    match wants_list {
+                        true => running_list(&base).await,
+                        false => None,
+                    }
                 },
             );
             attention_fetching.set(false);
-            if let Some(forms) = forms {
-                daemon.open_forms.set(forms);
+            if let Some(list) = list {
+                if on_device {
+                    daemon.open_forms.set(list.forms);
+                }
+                daemon.helpers.set(list.helpers);
             }
             if permission_result.is_err() {
                 daemon.device.look_for_computer();
@@ -7587,6 +7602,24 @@ fn apply_event(
         }
         AgentEvent::Extension {
             extension, payload, ..
+        } if extension == wake::EVENT => {
+            let wake = Turn::wake(payload["why"].as_str().unwrap_or_default());
+            turns.update(|turns| {
+                // Each kind of event has a queue, so the answer can be there first.
+                let is_its = |turn: &Turn| {
+                    turn.turn_id.is_some() && turn.turn_id.as_deref() == payload["turn_id"].as_str()
+                };
+                let at = turns.iter().position(is_its).unwrap_or(turns.len());
+                // A new connection can bring it again after the transcript.
+                let before = turns[..at].last();
+                if !before.is_some_and(|turn| turn.role == wake.role && turn.text() == wake.text())
+                {
+                    turns.insert(at, wake);
+                }
+            });
+        }
+        AgentEvent::Extension {
+            extension, payload, ..
         } if extension == "ocean.local_only" => {
             if let Some(text) = payload["text"].as_str() {
                 status.set(text.to_owned());
@@ -8363,6 +8396,15 @@ pub(crate) fn concise_error(err: &str) -> String {
     }
 }
 
+/// The message that began a turn. Not every one is from a person.
+fn begun_with(message: String) -> Turn {
+    match (wake::why(&message), wake::task(&message)) {
+        (Some(why), _) => Turn::wake(why),
+        (_, Some(task)) => Turn::task(task),
+        (None, None) => Turn::user(message),
+    }
+}
+
 /// Rebuild what a stretch of persisted messages shows: its turns, and the
 /// components pinned at its end. Of the `components` drawn before it, the pinned
 /// ones are still there; the others stand in the older turns that drew them.
@@ -8425,7 +8467,7 @@ fn turns_from_session_transcript(
             continue;
         }
         match entry.role.as_str() {
-            "user" => turns.push(Turn::user(entry.text)),
+            "user" => turns.push(begun_with(entry.text)),
             "assistant" => {
                 let mut turn = Turn::assistant(format!("snapshot-{}", turns.len()));
                 if entry.is_error.unwrap_or(false) {
@@ -9639,6 +9681,108 @@ mod tests {
         .expect("permission snapshot decodes while ignoring args");
         assert_eq!(snapshot.tool, "bash");
         assert_eq!(snapshot.reason, "run a check");
+    }
+
+    #[test]
+    fn a_helper_shows_the_task_that_it_got() {
+        let text = "<session_message id=\"1\" kind=\"task\" session=\"2\">\ncount the files\n\
+                    </session_message>\nThis is a task from another session of Ocean.";
+        let saved = json!([{ "role": "user", "text": text }]);
+        let saved: Vec<SessionTranscriptEntry> = serde_json::from_value(saved).unwrap();
+        let (turns, _) = turns_from_session_transcript(saved, &[], &[]);
+        assert_eq!(turns[0].role, Role::Ocean);
+        assert_eq!(turns[0].text(), "Task from another chat: count the files");
+    }
+
+    /// Nobody typed what starts such a turn, neither now nor in the saved chat.
+    #[test]
+    fn a_wake_never_looks_like_something_the_person_wrote() {
+        let shown = |turns: &[Turn]| {
+            let rows = turns.iter().map(|turn| (turn.role, turn.text()));
+            rows.collect::<Vec<_>>()
+        };
+        let expected = [
+            (Role::Ocean, "Ocean goes on: Job 3 has ended.".to_owned()),
+            (Role::Assistant, "It is built.".to_owned()),
+        ];
+        let saved: Vec<SessionTranscriptEntry> = serde_json::from_value(json!([
+            { "role": "user", "text": format!("{} Job 3 has ended.\n\nGo on.", wake::MARKER) },
+            { "role": "assistant", "text": "It is built." },
+        ]))
+        .unwrap();
+        let (turns, _) = turns_from_session_transcript(saved, &[], &[]);
+        assert_eq!(shown(&turns), expected);
+
+        let daemon = wrapper_daemon();
+        daemon.session_id.set(Some("s1".into()));
+        let wake = || AgentEvent::Extension {
+            extension: wake::EVENT.into(),
+            payload: json!({ "turn_id": "t1", "why": "Job 3 has ended." }),
+            scope: Some("s1".into()),
+        };
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "It is built.".into(),
+            },
+        );
+        apply_test_event(&daemon, wake());
+        apply_test_event(&daemon, wake());
+        assert_eq!(daemon.turns.with_untracked(|turns| shown(turns)), expected);
+    }
+
+    /// The network was away when the person wrote, and Ocean has woken the chat meanwhile.
+    #[test]
+    fn a_wake_is_no_answer_to_a_message_that_ocean_does_not_have() {
+        let daemon = wrapper_daemon();
+        daemon.session_id.set(Some("s1".into()));
+        let body =
+            json!({ "prompt": "how far?", "client_type": "surface-web", "decision_token": "" });
+        let message = Unsent::new(
+            "m1".into(),
+            "s1".into(),
+            body.to_string(),
+            "how far?".into(),
+            false,
+        );
+        daemon.outbox.begin(message);
+        daemon.turns.set(vec![Turn::user("how far?")]);
+        let unsent = daemon.unsent_untracked();
+        assert!(unsent.as_ref().is_some_and(|unsent| unsent.sending));
+
+        let wake = json!({ "turn_id": "t1", "why": "Job 3 has ended." });
+        let started = json!({ "type": "turn_started", "session_id": "s1", "turn_id": "t1" });
+        let said = json!({
+            "type": "assistant_text_delta", "session_id": "s1", "turn_id": "t1", "delta": "Built.",
+        });
+        let finished = json!({
+            "type": "turn_finished", "session_id": "s1", "turn_id": "t1", "status": "completed",
+        });
+        let woken = json!({
+            "type": "extension", "extension": wake::EVENT, "scope": "s1", "payload": wake,
+        });
+        for event in [started, woken, said, finished] {
+            let event: AgentEvent = serde_json::from_value(event).unwrap();
+            if let AgentEvent::TurnStarted { turn_id, .. } = &event {
+                daemon.hears_of(std::slice::from_ref(turn_id), true);
+            }
+            daemon.show_above_unsent(|| apply_test_event(&daemon, event));
+        }
+        let rows = daemon.turns.with_untracked(|turns| {
+            let rows = turns.iter().map(|turn| (turn.role, turn.text()));
+            rows.collect::<Vec<_>>()
+        });
+        assert_eq!(
+            rows,
+            [
+                (Role::Ocean, "Ocean goes on: Job 3 has ended.".to_owned()),
+                (Role::Assistant, "Built.".to_owned()),
+                (Role::User, "how far?".to_owned()),
+            ]
+        );
+        assert_eq!(daemon.unsent_untracked(), unsent, "it is still on its way");
     }
 
     #[test]

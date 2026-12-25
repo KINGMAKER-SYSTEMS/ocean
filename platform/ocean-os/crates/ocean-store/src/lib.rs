@@ -102,8 +102,10 @@ use rusqlite::{
 
 mod agent_definitions;
 mod database_version;
+mod helpers;
 mod jobs;
 pub mod places;
+mod questions;
 mod room_cards;
 mod room_connection;
 mod room_context;
@@ -118,9 +120,11 @@ mod session_messages;
 pub mod snapshot;
 pub mod storage;
 mod usage;
+mod wakes;
 
 pub use agent_definitions::RoomOfAgent;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
+pub use helpers::{TaskLimits, TaskNews};
 pub use jobs::{Job, JobEnd, JobNews, JobState};
 pub use room_cards::RoomCards;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
@@ -147,6 +151,7 @@ pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
 };
 pub use usage::{LoginReadings, UsageDatabase, UsageReader, USAGE_SCHEMA_VERSION};
+pub use wakes::{Wake, WakeTurn, WAKE_AGAIN_AFTER_MINUTES, WAKE_GATHERS_MS};
 
 /// What to change in a room artifact; None keeps what it has.
 #[derive(Debug, Clone, Copy, Default)]

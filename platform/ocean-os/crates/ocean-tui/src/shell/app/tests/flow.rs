@@ -23,7 +23,11 @@ fn working(folder: &Path, started_ms: i64) -> Vec<RunningTurn> {
 }
 
 fn listed(running: Vec<RunningTurn>, needs_you: Vec<NeedsYou>) -> Action {
-    Action::FlowRunning(Ok(RunningList { running, needs_you }))
+    Action::FlowRunning(Ok(RunningList {
+        running,
+        needs_you,
+        helpers: Vec::new(),
+    }))
 }
 
 fn now_ms() -> i64 {
@@ -357,4 +361,27 @@ fn a_poll_with_the_same_list_does_not_repaint() {
     assert!(app.action_repaints(&answer));
     app.dispatch(answer.clone());
     assert!(!app.action_repaints(&answer));
+}
+
+/// Below the chat that sent it, and below no other.
+#[test]
+fn the_open_chat_shows_its_helpers() {
+    let mut app = offline_app();
+    app.session_id = Some(ocean_agent_sdk::AgentSessionId(CHAT));
+    app.center = Center::Chat;
+    let id = uuid::Uuid::from_u128(0x91aa << 112);
+    let list = |chat: uuid::Uuid| {
+        let list = json!({
+            "running": [], "needs_you": [],
+            "helpers": [{ "id": id, "chat": chat, "title": "reader: count", "doing": "thinks" }],
+        });
+        Action::FlowRunning(Ok(serde_json::from_value(list).unwrap()))
+    };
+    let line = "reader: count · thinks · /stop 91aa";
+    app.dispatch(list(CHAT));
+    let screen = render_app_to_string(&mut app, 120, 30);
+    assert!(screen.contains(line), "{screen}");
+    app.dispatch(list(id));
+    let screen = render_app_to_string(&mut app, 120, 30);
+    assert!(!screen.contains(line), "{screen}");
 }

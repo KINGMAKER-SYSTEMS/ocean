@@ -1,7 +1,9 @@
 //! Chats that stay on their owner's own computers.
 //!
 //! A chat that starts on a local model is marked `local_only`, and so is every chat
-//! of an agent or a room with that mark. The mark goes with each request of the chat,
+//! of an agent or a room with that mark. A helper has the mark if the chat that sent it
+//! has it, or its agent: whatever its own model is, its report goes to that chat. The
+//! mark goes with each request of the chat,
 //! also with those for its title, its summary and its advisor, and
 //! `ocean_protocol::stream_simple` refuses one that would leave these computers. Only
 //! somebody who chooses a hosted model for the chat itself takes the mark away
@@ -55,7 +57,8 @@ impl PromptControl {
         let mark = session.and_then(|session| session.local_only);
         // Several people post in a room, so its own mark decides, or its agent's.
         let in_a_room = session.is_some_and(|session| session.room_session);
-        self.local_only || !in_a_room && mark.unwrap_or_else(|| selection_stays_local(asked))
+        let by_model = || !self.only_reads && selection_stays_local(asked);
+        self.local_only || !in_a_room && mark.unwrap_or_else(by_model)
     }
 
     /// Decide whether the chat stays on its owner's computers from this turn on.

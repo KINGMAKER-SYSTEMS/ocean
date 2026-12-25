@@ -3,7 +3,10 @@
 
 use chrono::{Local, NaiveTime, Utc};
 use ocean_agent_sdk::AgentSessionId;
-use ocean_core::usage_answers::{LimitWindow, LoginLimits, UsageGroup, UsageReport, UsageSums};
+use ocean_core::{
+    clients::HELPER,
+    usage_answers::{LimitWindow, LoginLimits, UsageBy, UsageGroup, UsageReport, UsageSums},
+};
 use ratatui::text::{Line, Span};
 
 use super::{bold, colored, count, since, theme, Answer, Page};
@@ -21,6 +24,8 @@ pub struct Spend {
     pub chat: Option<UsageReport>,
     pub today: UsageReport,
     pub week: UsageReport,
+    /// The part of the week that helpers used, whatever chat sent them.
+    pub helpers: UsageSums,
     /// `None` while the daemon asks for them, which can take seconds.
     pub limits: Option<Result<Vec<LoginLimits>, String>>,
 }
@@ -32,22 +37,25 @@ pub async fn ask(
     show: impl Fn(Result<Answer, String>),
 ) {
     let now = Utc::now().timestamp_millis();
+    let by_login = |since_ms, session| client.usage(UsageBy::Login, since_ms, session);
     let chat = async {
         match session {
-            Some(_) => client.usage(0, session).await.map(Some),
+            Some(_) => by_login(0, session).await.map(Some),
             None => Ok(None),
         }
     };
     let used = tokio::try_join!(
         chat,
-        client.usage(midnight_ms().unwrap_or(now), None),
-        client.usage(now - WEEK_MS, None)
+        by_login(midnight_ms().unwrap_or(now), None),
+        by_login(now - WEEK_MS, None),
+        client.usage(UsageBy::Client, now - WEEK_MS, None)
     );
     let mut spend = match used {
-        Ok((chat, today, week)) => Spend {
+        Ok((chat, today, week, clients)) => Spend {
             chat,
             today,
             week,
+            helpers: of_helpers(clients),
             limits: None,
         },
         Err(error) => return show(Err(error)),
@@ -55,6 +63,12 @@ pub async fn ask(
     show(Ok(Answer::Spend(Box::new(spend.clone()))));
     spend.limits = Some(client.limits().await);
     show(Ok(Answer::Spend(Box::new(spend))));
+}
+
+fn of_helpers(clients: UsageReport) -> UsageSums {
+    let mut groups = clients.groups.into_iter();
+    let helpers = groups.find(|group| group.client.as_deref() == Some(HELPER));
+    helpers.map(|group| group.sums).unwrap_or_default()
 }
 
 /// When today began where the user is.
@@ -66,13 +80,15 @@ fn midnight_ms() -> Option<i64> {
 impl Page {
     pub(super) fn spend(&mut self, spend: &Spend) {
         self.sums("", "cost", "tokens", "requests", theme::COMMENT);
-        let chat = spend.chat.as_ref();
-        for (label, report) in [
+        let chat = spend.chat.as_ref().map(|report| &report.total);
+        let helpers = Some(&spend.helpers).filter(|sums| sums.requests > 0);
+        for (label, total) in [
             ("This chat", chat),
-            ("Today", Some(&spend.today)),
-            ("Seven days", Some(&spend.week)),
+            ("Today", Some(&spend.today.total)),
+            ("Seven days", Some(&spend.week.total)),
+            ("· helpers", helpers),
         ] {
-            let Some(UsageReport { total, .. }) = report else {
+            let Some(total) = total else {
                 continue;
             };
             let requests = group_digits(total.requests as usize);

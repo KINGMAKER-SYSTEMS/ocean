@@ -83,8 +83,8 @@ impl Session {
         said.extend(undone.map(|files| entry(notices::undone(&files))));
         if let Some(Message::User { content, .. }) = message {
             let note = content.first().and_then(Content::as_text);
-            let jobs = note.map(notices::jobs).unwrap_or_default();
-            said.extend(jobs.into_iter().map(entry));
+            let results = note.map(notices::results).unwrap_or_default();
+            said.extend(results.into_iter().map(entry));
         }
         said
     }

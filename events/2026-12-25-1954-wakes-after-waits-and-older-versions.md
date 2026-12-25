@@ -1,0 +1,8 @@
+time:      [19:54] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/session-helpers
+type:      [review]
+area:      [backend]
+
+Corrected what independent readers found in the join of helpers and wakes with chats that wait for a provider. A wake that had already read its results, then waited for its provider and was cut off by a restart in the turn after that, is followed by another wake again: the results now go over to the turn that goes on, whether a model has read them or not. A message that could not go on, because its session file could not be written, was settled twice, and the second time stopped its helpers; now it stays open for them. The same cancel of a chat that waits, sent again by a repeated key or after a lost answer, changes nothing any more; this replaces the rule in the entry of 18:02 that a second cancel stops the helpers. That is what /stop does once the chat no longer waits, and POST /v1/messages/cancel. What a person typed into the session of a helper no longer holds the task up while it waits for a provider: the wake of the task takes its place, because the time of the task goes on. A job that ended under an older Ocean, which knows jobs and no wakes, wakes its chat at the next start, unless that was more than a day ago or somebody stopped the chat there. For that, told of a job is 1 only until its wake was planned. The document says per version what an older Ocean does with waiting messages, jobs and owed results, and names the owner's machines as the second kind of tools that a wake does not have.
+_________________________________________________________________________________

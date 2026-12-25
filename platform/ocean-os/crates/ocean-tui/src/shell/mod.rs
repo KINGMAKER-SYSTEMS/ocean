@@ -18,6 +18,7 @@ mod event;
 mod flow_panel;
 mod git;
 mod graph;
+mod helpers;
 mod herdr;
 mod highlight;
 mod history;

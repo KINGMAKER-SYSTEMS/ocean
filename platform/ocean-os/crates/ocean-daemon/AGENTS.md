@@ -358,7 +358,8 @@ target.
   policy. An `exact_model` turn is continued on the model its marker stores, and
   again as an exact-model turn. Admission stamps `TURN_ORIGIN_CONTINUATION` so an
   interrupted continuation is settled without scheduling another. Room work cards
-  are excluded. The continuation quotes the original request as fenced context. Its
+  are excluded, and so are wakes: `SessionMessages::open` plans another wake instead
+  (`wakes.rs`). The continuation quotes the original request as fenced context. Its
   client, `ocean-daemon-restart`, is a wake in `ocean_core::clients`, so the chat
   keeps its name, client text and tools, except structural edits and the owner's
   machines: they need the decision token of a turn the person sent.
@@ -477,12 +478,16 @@ target.
   stopped beside it. Resuming a row notifies as well.
   Whatever else changes a `rev` has to do the same.
   `SessionMessages::enqueue` saves work that Ocean itself gives to a session as
-  `queued`. No route does that. `message_dispatcher.rs` is the one task that starts
+  `queued`. No route does that; `helpers.rs` does. `message_dispatcher.rs` is the one task that starts
   it, through `turn_continuation::admit` like a resumed turn: with the lease and the
-  slot in hand, unattended, and only on a model that is there. It never starts a
-  message while its session has an open row, a lease or an owed continuation, and
-  takes only a program's slot. A tool list saved with the message travels
-  in `MessageClaim`, never in a request, and is the strict list of every turn of it.
+  slot in hand, unattended, and only on a model that is there. A tool list saved with the
+  message travels in `MessageClaim`, never in a request, and is the strict list of every
+  turn of it.
+  `start_ready` starts what waited for a provider first, then the wakes (`wakes.rs`), then
+  new work. `Blocked::seat` is the one way to a session and a slot, so nothing starts twice:
+  not while the session has a lease or an owed continuation, and it asks for the session
+  before it takes a slot, because a slot that is given back wakes the dispatcher at once.
+  Only what waited can have a slot that programs leave to people.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
   `TurnLimiter::freed`; both have this one listener. Whatever else can make a
@@ -490,7 +495,9 @@ target.
   while a message waits for a provider does it also look every 30 s.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
-  gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs; removing a
+  gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs. While no turn
+  of that id runs, `stop_resting` ends the wait of the message for a provider, changes
+  nothing if a cancel has ended that before, and else stops the message with all beneath it. Removing a
   connected device stops only the message that its running turn works on, and the jobs
   that its turns started. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
@@ -575,8 +582,8 @@ target.
   - A row in `jobs` exists before the command starts. Without one the command runs
     without a job; it is never refused because a disk is full.
   - A result of a call goes away only after `JobHost::saved` has seen it in the session
-    file, and an owed one becomes `seen` only there, also one that the tool `jobs`
-    returned. `Jobs::adopt` settles what a killed
+    file. An owed one is `carried` there, also one that the tool `jobs` returned, and
+    `seen` once an answer of a model is saved after it. `Jobs::adopt` settles what a killed
     daemon left, before intake, and asks the session file whether a call has its result.
   - Dropping the call kills the command, except while the daemon shuts down.
   - Never hold the lock of the store while a thread waits or sleeps: every message and
@@ -588,6 +595,73 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
+- `helpers.rs` has the tools `session_send`, `session_list` and `session_cancel` and what
+  sessions read of each other. `ocean-store/src/helpers.rs` has the rules of the rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#helpers) those for people.
+  - `SendingTurn` is what the daemon knows about the turn. No argument of a tool may say
+    who sends.
+    Its `model` is the qualified route: the bare name of the global model can belong to
+    another provider and login.
+  - `TurnMessage` holds the row of the running turn. A turn without one gets it in the
+    transaction that saves its first task, and `take` at its end waits for a send in
+    progress, so no task is saved that a stop does not find.
+  - `tools_for` is the only place that makes the list of a helper. `MessageClaim::helper`
+    makes `agent_turn_admission` call `PromptControl::reading_only` for its first turn, a
+    resume and a wake alike. A saved list names the shell `READING_SHELL`, which an Ocean
+    without that rule does not know, so it gives none.
+  - `may_leave` keeps the work of a chat that stays on its owner's computers there, and
+    `SessionMessages::enqueue` saves the mark with the task, so that every turn of the
+    helper has it. `silent` hides what a helper with the mark says from a chat that has
+    lost it. The mark of a helper never follows from its own model.
+  - The turns of a helper have the origin of a continuation, because an older Ocean goes on
+    with any other interrupted turn by itself, with all tools of the agent.
+  - A note shares `NEWS_BYTES` by `fair_limit`, and `shortened` says how much is missing. It
+    says which task a result is about, because the chat may no longer have sent it in its
+    history.
+  - Everything that another session wrote goes through `block`.
+  Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
+- `questions.rs` lets a task ask whoever gave it: `session_ask`, the answer by
+  `session_send` with `reply_to` or `POST /v1/messages/{id}/answer`, and what both sides
+  read. `ocean-store/src/questions.rs` has the rules of the rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#questions) those for people.
+  - `may_ask` says which turns have the tool: one with a message that no person sent, whose
+    agent lists it. `tools_for` leaves it to a helper whose sender lacks it.
+  - The answer is the result of the question, so tries, wakes and restarts are those of
+    `wakes.rs`. Add no second way to reach a session.
+  - Asking saves the settings of a program's message, which has none before, so that the
+    wake with the answer can go on with it (`begin_task`): all of `SendingTurn::request`
+    but its text and pictures, on the model that the turn ran on.
+  Verify with `--bin ocean-daemon questions::`.
+- `wakes.rs` starts a turn in an idle chat when a job or a helper of it has ended.
+  `ocean-store/src/wakes.rs` plans the wakes, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#wakes) has the rules for people.
+  - What a chat is owed, and when, is in its rows (`reply_*`). A try is counted before it
+    begins and plans the next one, so nothing has to be written when it fails.
+  - `may_wake` is the only place that decides against a wake. Then `let_rest` leaves the
+    results to the next turn. A refused admission leaves the planned tries alone. The
+    table names no chat whose turn runs or waits for a provider, so that no try is lost.
+    But what a person typed into the session of a helper holds no task up while it waits:
+    the wake of the task takes its place.
+  - A wake of a person's chat waits for a provider like the person's turns, on a row that
+    is marked `woken`. The turn that goes on is the same wake: it is neither counted nor
+    announced again (`TurnProvenance::goes_on`). One of a helper never waits.
+  - Only a saved stop counts as the person's (`stopped_chats`): the session file says
+    `cancelled` for a shutdown as well.
+  - If a message of its session waits, a wake goes on with that (`Start::Woken`). Else it
+    is one because Ocean started it (`held_lease`) under the name `ocean-wake`. A refused admission puts it back (`Outcome::PutBack`). Its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
+    Its message starts with `ocean_core::wake::MARKER`, and every screen and every rule
+    about what a person typed tells it by that.
+  - A session with a waiting message that has settings of its own wakes by `begin_task`, on
+    those, as the client that they name, and unattended. What stands in its way ends the
+    task. A wake of the chat itself leaves such a message alone.
+  - The session file counts the wakes in a row (`DurableSessionTurn::wakes`), at admission.
+    Never count them by the text of messages: a `Stop` hook writes some too.
+  - A web client names its model with every turn and never pins the session, so admission
+    keeps one that the session would not choose by itself (`DurableSessionTurn::model`)
+    for the wake. `Session::set_model` clears it: a later pin wins.
+  - It has no decision token, like a continuation: its questions wait for the person,
+    and `check_explicit` denies.
+  Verify with `--bin ocean-daemon wakes::`.
 - `walls.rs` makes the recording wall of the factory's commands when `[walls]` asks for
   it, and counts what it saw from the one `log stream` of this daemon into
   `walls/<config folder>/record.json` in the state folder. The guard's folder and what
@@ -686,7 +760,8 @@ target.
   `cargo test -p ocean-daemon identity::` covers the resolver and directly
   checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
-- `provider_wait.rs` lets a person's chat wait when no provider can serve it, and owns
+- `provider_wait.rs` lets a person's chat wait when no provider can serve it, also a turn
+  with which Ocean woke it, and owns
   `POST /v1/requests/{id}/start`. The turn ends for good. `begin` turns its message
   into a `waiting` row before clients hear of the end, and gives a turn without a row
   one. `look` tells the dispatcher what may go on: at its time, early when a route no
@@ -698,7 +773,9 @@ target.
   `PromptControl::going_on_after` makes it ask the unanswered round without a new
   message. That holds only while the turn that stopped is the last one of the
   session: `claim_wait` checks it under the lease, and every admitted turn and every
-  undo ends the wait (`replace_wait`). `Wait` in the saved request bounds the repeats and
+  undo ends the wait (`replace_wait`). The end of a wait is no stop: what the message has
+  sent goes on, and the message is open until that has ended. A row can wait for both, and
+  then it waits for the provider first. `Wait` in the saved request bounds the repeats and
   keeps the deadline that the message came with;
   a row that is started without it would be asked without end. Which clients wait is
   `Client::waits` in `ocean-core`: set it only for one that shows the wait and can
@@ -706,7 +783,8 @@ target.
   `--bin ocean-daemon session_messages`.
 - `running.rs` owns `GET /v1/running` and `POST /v1/running/seen`: one entry per
   request that did not end and per chat that waits for a provider, joined with the session index, and what needs a
-  person (`question`, `failed`, `stuck`, `plan_empty`). It keeps no clock and no
+  person (`question`, `failed`, `stuck`, `plan_empty`). Both say which turns are wakes, also while they wait; a
+  helper never needs a person. It keeps no clock and no
   table of its own: `AgentRuntime::turn_signs` says when a turn was last heard and
   whether that counts as silent, and `session_overview` which last turns ended
   badly. A chat counts as failed for seven days, if it is a person's
@@ -1277,7 +1355,7 @@ target.
 - Slack Socket Mode, API/credential access, reconnects, replies, files, and real Canvas delivery are `ocean-slack` extension concerns. Private `slack_canvas_fulfillment.rs` is only the temporary typed host ingress/readback, runtime lookup, scoped-event, and lifecycle-enforcement compatibility seam; do not grow it into a second Slack transport authority.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
 - `model_roles.rs` owns once-at-startup fail-open `[roles]` loading and pure turn/advisor alias precedence only. Keep `AppState`, warning call sites, provider routing/readiness, persisted model selection, and advisor execution in their existing owners; do not trim or validate role strings during extraction. Run `cargo test -p ocean-daemon model_roles` for turn precedence and empty session pin behavior.
-- Post-turn advisor execution is best-effort and isolated from the completed main turn: preserve activation/alias precedence, use only the dedicated fixed two-permit `AppState` limiter with immediate fail-open saturation, hold its owned permit across the provider call, and keep the call under a fixed 30-second timeout. Advisor Extension payloads retain `note`/`severity`/`model` and carry the authoritative originating `turn_id`; logs and Prometheus labels must never contain prompt, response, or note content, and metrics labels remain fixed-cardinality outcomes only.
+- Post-turn advisor execution is best-effort and isolated from the completed main turn: preserve activation/alias precedence, use only the dedicated fixed two-permit `AppState` limiter with immediate fail-open saturation, hold its owned permit across the provider call, and keep the call under a fixed 30-second timeout. A turn of a helper has none, because nobody reads along. Advisor Extension payloads retain `note`/`severity`/`model` and carry the authoritative originating `turn_id`; logs and Prometheus labels must never contain prompt, response, or note content, and metrics labels remain fixed-cardinality outcomes only.
 - Terminal request settlement publishes the failure cause under `error`,
   `last_event.error`, and the legacy `message` in `GET /v1/requests`. The prompt
   stderr transcript stays separate. Successful and cancelled requests omit

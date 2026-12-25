@@ -1,23 +1,59 @@
 //! Messages whose turn stopped because no provider could serve it. Such a row is
 //! `waiting` and has a time before which it does not go on.
+//!
+//! What it has sent can be open as well (`helpers.rs`). Then it waits for both, and for
+//! the provider first: its next turn gets what has come meanwhile, so its session is not
+//! woken before (`wakes.rs`). When no turn goes on with it, what it has sent goes on all
+//! the same, and the message stays open for that (`wait_on` in `helpers.rs`). Only a
+//! deadline and a stop of the message or its session take everything along.
 
-use ocean_core::{RequestId, SessionId};
-use rusqlite::params;
+use ocean_core::RequestId;
+use rusqlite::{params, Connection};
 
 use super::{
-    get_on, insert_on, read_row, stop_on, Result, SessionMessage, SessionMessageState,
+    get_on, insert_on, read_row, stop_on, wakes, Result, SessionMessage, SessionMessageState,
     SessionMessageStore, WITHOUT_JOBS,
 };
+use crate::helpers;
 
 /// The rows that wait for a provider.
-pub(super) const WAITS: &str =
+pub(crate) const WAITS: &str =
     "finished_ms IS NULL AND state = 'waiting' AND not_before_ms IS NOT NULL";
+
+/// The deadline that a message came with. While it waits for a provider, its row has the
+/// end of that wait, and its request has what was there before.
+pub(crate) const OWN_DEADLINE: &str = "CASE
+     WHEN state = 'waiting' AND not_before_ms IS NOT NULL AND json_valid(body)
+     THEN json_extract(body, '$.wait.deadline_ms') ELSE deadline_ms END";
+
+/// End what matches `overdue` and waits for a provider, with all beneath but its jobs:
+/// that a chat could not go on is no reason to stop those. Nobody goes on with its work
+/// now, so what it is owed waits for its next turn. Returned as by
+/// [`SessionMessageStore::stop`].
+pub(super) fn end_overdue_on(
+    conn: &Connection,
+    overdue: &str,
+    now: i64,
+) -> Result<Vec<SessionMessage>> {
+    let waits = format!("{overdue} AND {WAITS}");
+    let stopped = stop_on(conn, &waits, WITHOUT_JOBS, now, now)?;
+    for session in stopped.iter().filter_map(|message| message.to_session) {
+        wakes::let_rest_on(conn, session)?;
+    }
+    Ok(stopped)
+}
 
 impl SessionMessage {
     /// Why a message waits.
     pub const PROVIDER_LIMIT: &str = "provider_limit";
     /// The reason of a message that ended because its chat went on without it.
     pub const REPLACED: &str = "replaced";
+
+    /// Whether it goes on when a provider can serve it again. It can wait for what it
+    /// has sent as well.
+    pub fn waits_for_provider(&self) -> bool {
+        self.state == SessionMessageState::Waiting && self.not_before_ms.is_some()
+    }
 }
 
 impl SessionMessageStore {
@@ -86,7 +122,15 @@ impl SessionMessageStore {
         deadline_ms: Option<i64>,
         now: i64,
     ) -> Result<bool> {
-        let went_on = self.conn.execute(
+        let tx = self.write()?;
+        // What its last turn was told is this one's to answer, and if Ocean cuts this one
+        // off, all of it is owed again, also what a model has read.
+        tx.execute(
+            "UPDATE session_messages SET reply_turn = ?2
+             WHERE reply_turn = (SELECT turn_id FROM session_messages WHERE id = ?1)",
+            params![id.to_string(), turn_id.to_string()],
+        )?;
+        let went_on = tx.execute(
             &format!(
                 "UPDATE session_messages
                  SET state = 'running', reason = NULL, turn_id = ?2, attempt = attempt + 1,
@@ -102,28 +146,55 @@ impl SessionMessageStore {
                 deadline_ms
             ],
         )?;
+        if went_on == 1 {
+            tx.commit()?;
+        }
         Ok(went_on == 1)
     }
 
-    /// End what waits for a provider in a session that goes on without it, with all
-    /// beneath but its jobs. Returned as by [`Self::stop`].
-    pub fn replace_wait(&self, session: SessionId, now: i64) -> Result<Vec<SessionMessage>> {
+    /// No turn goes on with a message that waits for a provider: a person cancelled that,
+    /// or its chat has gone on without it ([`SessionMessage::REPLACED`]). What it has sent
+    /// goes on, and so do its jobs. The message ends for this `reason`, at once or when
+    /// nothing beneath it is open any more. A chat whose wait was cancelled rests until
+    /// somebody writes to it. Returned as by [`Self::stop`].
+    pub fn end_wait(&self, id: RequestId, reason: &str, now: i64) -> Result<Vec<SessionMessage>> {
         let tx = self.write()?;
-        let top = format!("to_session = ?1 AND {WAITS}");
-        let mut stopped = stop_on(&tx, &top, WITHOUT_JOBS, session.to_string(), now)?;
-        for message in &mut stopped {
-            if message.to_session == Some(session)
-                && message.state == SessionMessageState::Cancelled
-            {
-                message.reason = Some(SessionMessage::REPLACED.into());
-                tx.execute(
-                    "UPDATE session_messages SET reason = ?2 WHERE id = ?1",
-                    params![message.id.to_string(), message.reason],
-                )?;
+        let Some(row) = get_on(&tx, id)?.filter(SessionMessage::waits_for_provider) else {
+            return Ok(Vec::new());
+        };
+        if let Some(session) = row
+            .to_session
+            .filter(|_| reason == SessionMessage::CANCELLED)
+        {
+            wakes::rest_on(&tx, session, now)?;
+        }
+        let mut stopped = Vec::new();
+        if !helpers::wait_on(&tx, id, Some(reason), None)? {
+            stopped = stop_on(&tx, "id = ?1", WITHOUT_JOBS, id.to_string(), now)?;
+            for message in &mut stopped {
+                if message.state == SessionMessageState::Cancelled {
+                    message.reason = Some(reason.into());
+                    tx.execute(
+                        "UPDATE session_messages SET reason = ?2 WHERE id = ?1",
+                        params![message.id.to_string(), message.reason],
+                    )?;
+                }
             }
         }
         tx.commit()?;
         Ok(stopped)
+    }
+
+    /// Whether a person has cancelled the wait of this message, by its id or that of its
+    /// last turn, and it is still open for what it has sent.
+    pub fn rests_after_cancel(&self, id: RequestId) -> Result<bool> {
+        let sql = "SELECT EXISTS (
+            SELECT 1 FROM session_messages INDEXED BY session_messages_unfinished
+            WHERE finished_ms IS NULL AND state = 'waiting' AND reason = ?2
+              AND ?1 IN (id, turn_id)
+        )";
+        let values = params![id.to_string(), SessionMessage::CANCELLED];
+        Ok(self.conn.query_row(sql, values, |row| row.get(0))?)
     }
 }
 
@@ -132,6 +203,7 @@ mod tests {
     use super::super::tests::{enqueue, message, queued, row};
     use super::*;
     use crate::StopMessages;
+    use ocean_core::SessionId;
 
     fn session(id: u128) -> SessionId {
         SessionId::from_u128(id)
@@ -207,9 +279,13 @@ mod tests {
             store.create_job(&job, 64).unwrap().unwrap();
             assert!(!store.detach_job(job.id).unwrap());
         }
-        assert_eq!(store.replace_wait(session(7), 120).unwrap().len(), 1);
-        let cancel = StopMessages::SessionOf(RequestId::from_u128(2));
-        assert_eq!(store.stop(cancel, 120).unwrap().len(), 1);
+        for (id, reason) in [
+            (1, SessionMessage::REPLACED),
+            (2, SessionMessage::CANCELLED),
+        ] {
+            let id = RequestId::from_u128(id);
+            assert_eq!(store.end_wait(id, reason, 120).unwrap().len(), 1);
+        }
         assert_eq!(store.due(1500).unwrap().stopped.len(), 1);
         use SessionMessageState::{Cancelled, Failed};
         for (id, ended) in [(1, Cancelled), (2, Cancelled), (3, Failed)] {
@@ -234,8 +310,12 @@ mod tests {
             store.wait_for_provider(&waiting(id, chat, 500)).unwrap();
         }
         store.stop(StopMessages::Session(session(8)), 110).unwrap();
-        assert_eq!(store.replace_wait(session(9), 120).unwrap().len(), 1);
-        assert_eq!(store.replace_wait(session(9), 121).unwrap().len(), 0);
+        let replace = |now| {
+            let id = RequestId::from_u128(3);
+            store.end_wait(id, SessionMessage::REPLACED, now).unwrap()
+        };
+        assert_eq!(replace(120).len(), 1);
+        assert_eq!(replace(121).len(), 0);
         store.due(1500).unwrap();
         let ended = [2, 3, 4].map(|id| {
             let row = row(&store, id);

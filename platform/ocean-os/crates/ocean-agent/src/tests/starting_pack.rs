@@ -180,9 +180,15 @@ async fn an_agent_that_cannot_read_or_has_no_room_gets_no_code() {
             false,
         ),
         (yolo().without_tools(), false),
+        // Nobody asks for anything when Ocean wakes a chat.
+        (yolo().as_wake(true), false),
     ] {
         assert_eq!(fixture.gets_a_pack("tui", control).await, gets);
     }
+    // A helper gets the code that its task names, if it may read.
+    let helper = |tool: &str| yolo().reading_only().with_tool_allowlist(vec![tool.into()]);
+    assert!(fixture.gets_a_pack("ocean-helper", helper("read")).await);
+    assert!(!fixture.gets_a_pack("ocean-helper", helper("grep")).await);
     let state = &fixture.runtime.state;
     state.write().unwrap().model.context_window = 32_000;
     assert!(!fixture.gets_a_pack("tui", yolo()).await);

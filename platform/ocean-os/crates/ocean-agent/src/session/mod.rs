@@ -1,6 +1,6 @@
 use super::*;
 use ocean_agent_sdk::turn_notes;
-use ocean_core::{clients::ClientProfile, ContextBreakdown, SessionGoal, SessionId};
+use ocean_core::{clients::ClientProfile, wake, ContextBreakdown, SessionGoal, SessionId};
 use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
 use ocean_protocol::call_tool::with_targets;
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
@@ -505,11 +505,15 @@ impl Session {
 
     /// Pin this session to a model + provider (session-config RPC v1). The pair
     /// always moves together — `provider` is derived from the model catalog by
-    /// the caller, never trusted independently.
+    /// the caller, never trusted independently. It also takes the place of a model
+    /// that the last turn chose for itself.
     pub fn set_model(&mut self, model: String, provider: String) {
         self.model = model;
         self.provider = provider;
         self.config_revision = self.config_revision.saturating_add(1);
+        if let Some(turn) = self.durable_turn.as_mut() {
+            turn.model = None;
+        }
         self.updated_ms = ocean_protocol::now_ms();
     }
 
@@ -592,7 +596,8 @@ impl Session {
     /// title whose [`Session::title_source`] is [`TitleSource::User`] is never
     /// overwritten. Blank or preamble-only input is ignored.
     pub fn ensure_title(&mut self, original: &str) {
-        if self.title_source == Some(TitleSource::User) || self.title.is_some() {
+        let is_named = self.title_source == Some(TitleSource::User) || self.title.is_some();
+        if is_named || original.starts_with(wake::MARKER) {
             return;
         }
         let cleaned = strip_continuation_preamble(original);
@@ -1127,8 +1132,8 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>
 
 /// Whether a person asked for this, as far as the latest request goes that a
 /// handover, a compaction and a hide step repeat. Advice from the runtime, the
-/// notice of an earlier compaction, the daemon's continuation of a turn and that of a
-/// hook are no requests, except a continuation that holds the only copy of one.
+/// notice of an earlier compaction, a wake, the daemon's continuation of a turn and that
+/// of a hook are no requests, except a continuation that holds the only copy of one.
 pub(crate) fn is_request(message: &Message) -> bool {
     let Message::User { content, .. } = message else {
         return false;
@@ -1141,6 +1146,7 @@ pub(crate) fn is_request(message: &Message) -> bool {
         && text != COMPACTED_NOTICE
         && (!asked.trim().is_empty() || content.iter().any(shows))
         && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
+        && !asked.starts_with(wake::MARKER)
 }
 
 /// How many messages carry what a person or a program typed. Feeds the message
@@ -1150,10 +1156,10 @@ pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
 }
 
 /// What was typed in a user message, without the surface flag and the injected
-/// turn-prep. `None` when that is nothing, agent-injected context or the daemon's
-/// own continuation of a turn.
+/// turn-prep. `None` when that is nothing, agent-injected context, a wake or the
+/// daemon's own continuation of a turn.
 fn real_user_text(message: &Message) -> Option<String> {
-    const NOISE: [&str; 7] = [
+    const NOISE: [&str; 8] = [
         "<environment_context",
         "<user_instructions",
         "<cwd>",
@@ -1161,6 +1167,7 @@ fn real_user_text(message: &Message) -> Option<String> {
         "<system",
         "Caveat:",
         CONTINUATION_MARKER,
+        wake::MARKER,
     ];
     let Message::User { content, .. } = message else {
         return None;

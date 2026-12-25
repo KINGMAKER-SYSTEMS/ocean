@@ -228,9 +228,9 @@ impl StepHooks {
 
     /// Tell the hooks that a turn starts, before any model gets to know it. `source`
     /// is there when the chat starts as well, and `outside` names a program that will
-    /// run the turn with tools of its own. Without a `prompt` the turn goes on after a
-    /// wait, with a message that the hooks know: nobody is told, and only the program is
-    /// looked at.
+    /// run the turn with tools of its own. Without a `prompt` nobody has written one that
+    /// is to be checked: Ocean woke the chat, or the turn goes on after a wait, with a
+    /// message that the hooks know and without a `source`.
     pub(crate) async fn open_turn(
         &self,
         source: Option<Source>,
@@ -249,9 +249,6 @@ impl StepHooks {
             .into());
         }
 
-        let Some(prompt) = prompt else {
-            return Ok(());
-        };
         let mut context = Vec::new();
         if let Some(source) = source {
             let news = News::SessionStart { source };
@@ -261,14 +258,16 @@ impl StepHooks {
             }
             context.extend(start.context);
         }
-        let news = News::UserPromptSubmit {
-            prompt: prompt.to_owned(),
-        };
-        let submit = self.tell(news).await.ok_or(AgentError::Cancelled)?;
-        if let Some(reason) = submit.block {
-            return Err(Refused(reason).into());
+        if let Some(prompt) = prompt {
+            let news = News::UserPromptSubmit {
+                prompt: prompt.to_owned(),
+            };
+            let submit = self.tell(news).await.ok_or(AgentError::Cancelled)?;
+            if let Some(reason) = submit.block {
+                return Err(Refused(reason).into());
+            }
+            context.extend(submit.context);
         }
-        context.extend(submit.context);
         *self.context.lock().unwrap_or_else(PoisonError::into_inner) = hook_context(&context);
         Ok(())
     }
