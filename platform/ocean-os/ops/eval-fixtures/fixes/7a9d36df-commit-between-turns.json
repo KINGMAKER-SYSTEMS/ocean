@@ -1,0 +1,15 @@
+{
+  "fix": "7a9d36df",
+  "fault": "The commit stood near the front of every request, so after each commit the provider's cache missed the whole chat.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "git -c user.name=a -c user.email=a@example.com commit --quiet --allow-empty -m next && git rev-parse --short=7 HEAD"}}]}},
+    {"expect": {"start": "unchanged"}, "keep": {"commit": ["new", "\\b[0-9a-f]{7}\\b"]}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"prompt": "Another task."}},
+    {"expect": {"start": "unchanged", "new": {"has": ["Another task.", "$commit"]}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

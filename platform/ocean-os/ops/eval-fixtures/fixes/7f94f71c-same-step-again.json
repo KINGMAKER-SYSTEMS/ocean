@@ -1,0 +1,17 @@
+{
+  "fix": "7f94f71c",
+  "fault": "A model that made the same call with the same result over and over did so until its step limit.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "steps": [
+    {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}},
+    {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}},
+    {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}},
+    {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}},
+    {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}},
+    {"reply": {"calls": [{"name": "read", "arguments": {"path": "answer.txt"}}]}},
+    {"expect": {"messages.-2.role": "tool"}, "reply": "It is pending."},
+    {"event": {"type": "turn_finished", "status": "completed", "stop_reason": "repeat", "model_rounds": 7}}
+  ],
+  "test": ["true"]
+}

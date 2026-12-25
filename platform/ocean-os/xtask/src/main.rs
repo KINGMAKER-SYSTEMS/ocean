@@ -9,6 +9,7 @@
 //!   ci [LANE] [--dry-run]            Run a repository/compatibility/MSRV gate.
 //!   check-webrtc-cache [--fix]       Detect a poisoned/partial libwebrtc cache.
 //!   clear-webrtc-cache [--rebuild]   Remove poisoned libwebrtc build artifacts.
+//!   unused [--timings FILE]          Name code that no program reaches.
 //!   help                             Print usage.
 
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ mod ci;
 mod docs_check;
 mod ignored_tests;
 mod paths;
+mod unused;
 mod webrtc_cache;
 
 fn main() -> ExitCode {
@@ -31,6 +33,7 @@ fn main() -> ExitCode {
         Some("ci") => ci::run(&rest),
         Some("check-webrtc-cache") => check_webrtc_cache::run(&rest),
         Some("clear-webrtc-cache") => webrtc_cache::run(&rest),
+        Some("unused") => unused::run(&rest),
         Some("help") | Some("--help") | Some("-h") | None => {
             print_usage();
             ExitCode::SUCCESS
@@ -100,6 +103,16 @@ COMMANDS:
             --rebuild   After clearing, run `cargo build -p ocean-call
                         --features livekit-tap` to re-fetch + rebuild.
             --release   With --rebuild, build the release profile too.
+
+    unused [--timings FILE]
+        Print, in Markdown, which programs each package is part of, its lines
+        and last change, and the public functions that likely only tests name.
+        Deletes nothing.
+
+        Flags:
+            --timings   Add the seconds each package took to build, from the
+                        report that `cargo build --timings` wrote
+                        (target/cargo-timings/cargo-timing.html).
 
     help
         Print this message.

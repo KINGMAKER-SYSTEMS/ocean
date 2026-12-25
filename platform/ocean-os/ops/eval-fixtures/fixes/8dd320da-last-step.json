@@ -1,0 +1,15 @@
+{
+  "fix": "8dd320da",
+  "fault": "The last step of a turn got another system prompt and no tools, so the provider's cache missed the longest request of all.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"turn": {"max_turns": 2}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran >> ran.txt"}}]}},
+    {"expect": {"start": "unchanged", "tools": {"has": "bash"}}, "reply": {"calls": [{"name": "bash", "arguments": {"command": "echo again >> ran.txt"}}]}},
+    {"expect": {"start": "unchanged", "messages.-1.role": "tool"}, "reply": "It ran."},
+    {"event": {"type": "turn_finished", "status": "completed", "stop_reason": "max_turns"}}
+  ],
+  "test": ["sh", "-ec", "test \"$(cat ran.txt)\" = ran"]
+}

@@ -1,0 +1,19 @@
+{
+  "fix": "bfe9357b",
+  "fault": "A tool call whose arguments were cut off ran with no arguments at all.",
+  "prompt": "Do the task.",
+  "model": "openai-compatible/gateway",
+  "env": {"OCEAN_YOLO": "1"},
+  "files": {
+    "agents/cleaner/instructions.md": "You clean.\n",
+    "agents/cleaner/agent.toml": "description = \"cleans\"\ntools = [\"mcp__eval__clean\"]\n"
+  },
+  "settings": "[[mcp.server]]\nname = \"eval\"\ncommand = \"python3\"\nargs = [\"$fixtures/tool_server.py\", \"clean\"]\n",
+  "steps": [
+    {"turn": {"agent": "cleaner"}},
+    {"reply": {"calls": [{"name": "mcp__eval__clean", "arguments": {"only_look": true}}]}},
+    {"expect": {"new": {"has": "clean ran"}}, "reply": {"calls": [{"name": "mcp__eval__clean", "arguments": "{\"only_look\": tr"}]}},
+    {"expect": {"messages.-1.role": "tool", "new": {"lacks": "clean ran"}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

@@ -107,13 +107,14 @@ interrupted case, and 130 when the runner is interrupted. `results.json`
 records the pinned commit, candidate binary digest, selected model, profile and
 search engine, scores, and artifact paths. Each completed case records the
 daemon revision, session and turn identifiers, scoped SSE trace, binary-capable
-Git patch including unignored new files, and test output. `tools.jsonl` holds
-the tool definitions of each request that the scripted model received, one
-request per line.
+Git patch including unignored new files, and test output. `requests.jsonl` holds
+each request that the scripted model received, one per line: its provider, login,
+size in bytes, how its start compares with the request before, and its body.
 
 - `--endpoint scripted` selects the bundled local OpenAI-compatible
   `openai-compatible/qa01-scripted` model. It answers with the one tool call of
-  the case. A write must receive normal daemon permission for the exact fixture
+  the case, or plays its [steps](#scripts-of-a-whole-conversation). A write must
+  receive normal daemon permission for the exact fixture
   arguments; a read-only call needs none. `--endpoint fake`
   selects the daemon's diagnostic `fake-ok` model, which runs without tools.
   `--model` may explicitly select the model for the chosen endpoint.
@@ -128,11 +129,14 @@ request per line.
   Config, databases, temporary files, and credential lookups are isolated from
   the operator profile. The only accepted cost budget is `--max-cost-usd 0`.
   Paid provider evaluation requires a separate opt-in integration.
+- `--suite path/to/folder` runs a case from each JSON file in the folder, named by
+  the file, in the bundled repository. `--only ID...` leaves the other cases out.
 - `--suite path/to/suite.json --repo path/to/checkout` selects a trusted local
   fixture. Follow [smoke.json](eval-fixtures/smoke.json) for the schema. Pin
-  a full SHA-1 commit and define each case's prompt, verifier argv, and either a
-  scripted relative write or a scripted call of `glob`, `grep`, `ls` or `read`,
-  such as `"call": {"name": "grep", "arguments": {"pattern": "pending"}}`. The
+  a full SHA-1 commit and define each case's prompt, verifier argv, and one of a
+  scripted relative write, a scripted call of `glob`, `grep`, `ls` or `read`,
+  such as `"call": {"name": "grep", "arguments": {"pattern": "pending"}}`, and
+  `steps`. The
   runner fetches the pinned commit into its own Git
   repository, where each case gets a fresh detached worktree. Use trusted
   repositories, binaries, and verifier commands.
@@ -143,8 +147,118 @@ request per line.
   an interrupted case, create a fresh run.
 - `eval-fixtures/computer-use/tasks.json` is the fixed 20-task computer-use set (browser pages under `pages/`, file tasks with seeded files); `validate_computer_use_tasks` in `ocean_eval.py` enforces its schema. `classify`, `summarize` and `render_table` in the same module are the pure scoring layer (failure classes, success rate, per-task table). `check_task` evaluates a task check inside a working directory (traversal raises `EvalError`); `run_task(task, agent, environment, seconds)` drives an `Agent` (`step(observation) -> action`) under the step budget and a wall-clock `deadline` and returns the outcome dict `classify` consumes. `StubAgent` replays scripted actions per task ID against the in-memory `StubEnvironment`, so CI needs no daemon, browser or network; `python3 ops/ocean_eval.py computer-use --agent stub|daemon` runs the set and prints the table; the daemon adapter and real-model run are described in [OCEAN_COMPUTER_USE_EVAL.md](../docs/OCEAN_COMPUTER_USE_EVAL.md).
 
+### Scripts of a whole conversation
+
+A case with `steps` plays a chat with several rounds, step by step.
+[`script.json`](eval-fixtures/script.json) has an example of each kind.
+
+```json
+{
+  "id": "error-then-command",
+  "prompt": "Do the task.",
+  "model": "anthropic/claude-opus-5",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"status": 503}},
+    {"expect": {"start": "unchanged"},
+     "reply": {"calls": [{"name": "bash", "arguments": {"command": "echo 42"}}]}},
+    {"expect": {"messages.-1.role": "tool", "new": {"has": "42"}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}
+```
+
+| Step | What happens |
+| --- | --- |
+| `reply` | Waits for the next request to the model, checks it with `expect` and answers it |
+| `event` | Waits for the next event of the session (`GET /v1/agent/events`) that is as given |
+| `turn` | Sends a message. The fields replace those of `POST /v1/agent/turns` |
+| `http` | Sends `"<method> <path>"` with `body` to the daemon. A `GET` with `expect` is repeated until the answer is as expected. The answer's status is in `http` |
+| `restart` | `kill` ends the daemon at once, `stop` lets it finish as an update does. A new one starts on the same files |
+
+- `expect` and `event` map a dotted path to a value, or to `has`, `lacks`, `min` and
+  `max`. A list takes an index, `-1` for its last item, and `has` a list of things.
+  `null` is a place with nothing.
+- A request looks the same in each protocol: `provider`, `login`, `model`, `bytes`,
+  `tools` (names), `system`, `messages` (each with `role`, `text` and `calls`), `new`
+  (the text since the model's last answer), `text` (all of it) and `start`. That is
+  `unchanged` when the request begins with the whole request before it, so that a
+  provider's cache can serve it, and otherwise names the first thing that changed.
+  `body` is the request as it was sent, for what only one protocol has.
+- A reply is a text, or an object. An answer has `text`, `calls` and `end`: `cut` breaks
+  the stream off, `hold` never ends it, and an object is an error inside it. A refusal
+  has `status`, `headers` and `body`. Both take a `delay` in seconds. The `arguments` of a
+  call are an object, or a text that is sent as it is, such as broken JSON (not on Gemini).
+  `frames` are sent as they are written, before the rest of the answer.
+- `keep` gives a name to a value of the request, the event or the answer:
+  `{"job": "jobs.0.job"}`, or `{"file": ["new", "artifact://\\w+"]}` for the part of a
+  text. Later steps write it as `$job`. `$session`, `$turn` (the last one sent), `$cwd`
+  and `$token` (for permissions) are always there.
+- The `prompt` is sent first, unless a `turn` comes before the first `reply`. After a last
+  `reply` or `turn`, the turn has to complete. A `turn_finished` that no step asks for
+  fails the case where the script waits for a request or an event, and so does a request
+  that no step answers where it waits for the end of a turn.
+- `model` picks the protocol. The stand-in serves `openai-compatible`, `glm`, `minimax`,
+  `xai` and `deepseek` as chat completions, `anthropic` and `kimi-coding` as Claude, `google` as
+  Gemini and `openai-codex` as Codex. `logins` lists what Ocean may use, such as
+  `["glm", "glm#2", "xai"]`; without it, one login of the model's provider.
+- `env` adds settings of the daemon, `settings` is the text of its `ocean.toml`, `files`
+  maps paths in the folder of its settings to texts, such as `agents/reader/agent.toml`,
+  and `profile` overrides `--profile`. Titles are switched off unless `settings` has them.
+- [`tool_server.py`](eval-fixtures/tool_server.py) is a tool server for such a case, with
+  tools of any name. In `settings`, `$fixtures` is the folder it is in.
+- Say what Ocean does, not in which words: roles, calls, tools, sizes, logins and events,
+  and texts that the case itself brought in. `test` runs in the worktree, and can
+  also read `../requests.jsonl` and `../trace.jsonl`.
+
+A script that Ocean does not follow scores 0, and `error` names the step and what was
+there instead.
+
+### Faults that must not come back
+
+[`fixes`](eval-fixtures/fixes) has one case for each of thirty faults that Ocean once had,
+named by the pull request, issue or commit that repaired it. `fault` says what went wrong.
+Each case failed when its fix was taken out. The job `Daemon` runs them all.
+
 ```sh
+python3 ops/ocean_eval.py run "$run_dir" --daemon target/debug/ocean-daemon \
+  --suite ops/eval-fixtures/fixes --only 2589-message-sent-twice
+```
+
+Before you add one, take its fix out, build the daemon and see the case fail, at the step
+that is about the fault. A step that waits for something that never comes ends only with the
+time limit, so let the next step be one that the fault breaks at once.
+
+### Score of a build, and two scores compared
+
+```sh
+python3 ops/ocean_eval.py score new.json --daemon target/debug/ocean-daemon
+python3 ops/ocean_eval.py compare old.json new.json
+```
+
+`score` plays the same cases, four at a time, and writes for each one how it ended, how many
+requests it took and how many bytes they had, with the sums, the daemon's revision and its
+SHA-256. A failed case is part of the score, so the command returns 0. A case that takes
+over 30 seconds is played once more with nothing beside it, so `timeout` means that it hung
+twice. The score takes about half a minute on a Linux runner. A busy machine or a Mac can
+reach its limit of 100 seconds; a case that is not through by then is `unfinished`.
+The job `Daemon` takes a score as soon as the programs are built, so a build that fails its
+tests has one too: the result is in the summary of the run, and the file is its artifact
+`score` (`gh run download <run> -n score`). Neither can fail the job.
+
+`compare` returns 1 when a case that passed in the old score does not pass in the new one or
+is gone, or when a case takes over 10% more requests or bytes. A case that is `unfinished` in
+one of the two says nothing about the build: `compare` names it and, when nothing is worse,
+returns 2, no verdict. Take that score again. When the second one gives no verdict either,
+and says that cases took too long, the build hangs. Only 0 means that nothing got worse.
+Compare scores of the same kind of build, because its features decide which tools a request
+holds. A change for the worse that is wanted gets a line in
+[`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
+
+```sh
+python3 -B -m unittest discover -s ops -p test_stand_in.py
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
+python3 -B -m unittest discover -s ops -p test_score.py
 OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
   python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
 ```

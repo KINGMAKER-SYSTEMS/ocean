@@ -112,6 +112,20 @@ jobs:
       # can hide a program that does not build alone.
       - name: Build the five programs
         run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp
+      # Only reports, so nothing here may fail the job or hold it up for long. It comes
+      # before the tests, so that a build that fails them has a score too.
+      - name: Score on the old faults
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: python3 ops/ocean_eval.py score "$RUNNER_TEMP/score.json" --daemon target/debug/ocean-daemon | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the score
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: score
+          path: ${{ runner.temp }}/score.json
       - name: Script tests on the built daemon
         run: python3 ../../.github/run-script-tests.py daemon
       - name: Test
