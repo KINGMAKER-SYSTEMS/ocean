@@ -11,6 +11,7 @@ pub mod clients;
 pub mod extensions;
 mod inspect;
 mod permission;
+pub mod private_files;
 pub mod speech;
 
 pub use inspect::*;

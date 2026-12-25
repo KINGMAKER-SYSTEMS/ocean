@@ -1792,7 +1792,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   credential names and folders, among them the daemon's own config and state
   folders, that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`ocean_runtime::private_files`).
+  (`ocean_core::private_files`, `ocean_runtime::private_files`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or
