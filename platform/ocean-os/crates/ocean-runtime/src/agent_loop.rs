@@ -304,7 +304,28 @@ impl LoadedDynamicTools {
     }
 }
 
-fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<(String, bool)>> {
+/// Whose replies count when the tools that a search loaded are found again in a
+/// transcript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Searched {
+    /// Kimi K3 declares tools inside the conversation, so what it loaded once
+    /// stays loaded.
+    ByKimi,
+    /// The rows are all of the turn that goes on, whichever model wrote them.
+    InThisTurn,
+}
+
+impl Searched {
+    fn counts(self, reply: &AssistantMessage) -> bool {
+        self == Self::InThisTurn || ocean_protocol::is_kimi_k3(&reply.provider, &reply.model)
+    }
+}
+
+fn search_result_matches(
+    messages: &[Message],
+    index: usize,
+    searched: Searched,
+) -> Option<Vec<(String, bool)>> {
     let Message::ToolResult(result) = &messages[index] else {
         return None;
     };
@@ -312,7 +333,7 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
         return None;
     }
     // Provider IDs can repeat across rounds and routes. Bind the result to its
-    // own assistant batch before using it as a Kimi declaration epoch.
+    // own assistant batch before using it.
     let Message::Assistant(assistant) = messages[..index]
         .iter()
         .rev()
@@ -320,7 +341,7 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
     else {
         return None;
     };
-    if !ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model)
+    if !searched.counts(assistant)
         || !assistant.content.iter().any(|content| {
             matches!(content, Content::ToolCall { id, name, .. }
                 if id == &result.tool_call_id && name == DYNAMIC_SEARCH_TOOL)
@@ -351,8 +372,8 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
     )
 }
 
-/// Names a valid K3 search result reports as unloaded, in the order dropped.
-fn kimi_search_result_unloaded(messages: &[Message], index: usize) -> Vec<String> {
+/// Names a valid search result reports as unloaded, in the order dropped.
+fn search_result_unloaded(messages: &[Message], index: usize) -> Vec<String> {
     let Message::ToolResult(result) = &messages[index] else {
         return Vec::new();
     };
@@ -370,8 +391,14 @@ fn kimi_search_result_unloaded(messages: &[Message], index: usize) -> Vec<String
         .collect()
 }
 
-/// Whether the assistant batch holding result `index` called `name` as `id` on Kimi K3.
-fn kimi_batch_called(messages: &[Message], index: usize, id: &str, name: &str) -> bool {
+/// Whether the assistant batch holding result `index` called `name` as `id`.
+fn batch_called(
+    messages: &[Message],
+    index: usize,
+    id: &str,
+    name: &str,
+    searched: Searched,
+) -> bool {
     let Some(Message::Assistant(assistant)) = messages[..index]
         .iter()
         .rev()
@@ -379,7 +406,7 @@ fn kimi_batch_called(messages: &[Message], index: usize, id: &str, name: &str) -
     else {
         return false;
     };
-    ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model)
+    searched.counts(assistant)
         && assistant.content.iter().any(|content| {
             matches!(content, Content::ToolCall { id: called_id, name: called, .. }
                 if called_id == id && called == name)
@@ -397,6 +424,7 @@ fn after_tool_result_batch(messages: &[Message], result_index: usize) -> usize {
 fn reconstruct_loaded_dynamic_tools(
     messages: &[Message],
     all_tools: &[ocean_protocol::Tool],
+    searched: Searched,
 ) -> LoadedDynamicTools {
     let tool_defs: HashMap<&str, &ocean_protocol::Tool> = all_tools
         .iter()
@@ -405,17 +433,17 @@ fn reconstruct_loaded_dynamic_tools(
     let mut loaded = LoadedDynamicTools::default();
 
     // Replay in transcript order, so each eviction lands where the live search
-    // made it. Durable successful K3 search results are authoritative. Names
+    // made it. Durable successful search results are authoritative. Names
     // only are persisted; current full schemas are resolved from this turn's registry.
     for index in 0..messages.len() {
         let Message::ToolResult(result) = &messages[index] else {
             continue;
         };
         if result.tool_name == DYNAMIC_SEARCH_TOOL {
-            let Some(matches) = kimi_search_result_matches(messages, index) else {
+            let Some(matches) = search_result_matches(messages, index, searched) else {
                 continue;
             };
-            for name in kimi_search_result_unloaded(messages, index) {
+            for name in search_result_unloaded(messages, index) {
                 loaded.forget(&name);
             }
             for (name, _) in matches {
@@ -429,7 +457,13 @@ fn reconstruct_loaded_dynamic_tools(
         // call. Require its paired successful result: a model can guess a name
         // without activating it and must not gain visibility from that error.
         if result.is_error
-            || !kimi_batch_called(messages, index, &result.tool_call_id, &result.tool_name)
+            || !batch_called(
+                messages,
+                index,
+                &result.tool_call_id,
+                &result.tool_name,
+                searched,
+            )
         {
             continue;
         }
@@ -456,7 +490,7 @@ fn dynamic_declarations_for_messages(
     let mut last_load: HashMap<String, usize> = HashMap::new();
     for message_index in 0..messages.len() {
         for (name, already_loaded) in
-            kimi_search_result_matches(messages, message_index).unwrap_or_default()
+            search_result_matches(messages, message_index, Searched::ByKimi).unwrap_or_default()
         {
             if !already_loaded {
                 last_load.insert(name, message_index);
@@ -466,7 +500,7 @@ fn dynamic_declarations_for_messages(
 
     // Preserve each retained search epoch as its own unchanged group.
     for message_index in 0..messages.len() {
-        let Some(matches) = kimi_search_result_matches(messages, message_index) else {
+        let Some(matches) = search_result_matches(messages, message_index, Searched::ByKimi) else {
             continue;
         };
         let tools: Vec<ocean_protocol::Tool> = matches
@@ -759,8 +793,9 @@ pub async fn run_agent_with_history(
     // Session this run belongs to (if any). Stamped onto every event we emit so
     // the daemon/SDK can route by session natively instead of re-attaching it.
     let sid = config.session_id.clone();
+    let rounds_done = config.rounds_done;
 
-    if let Some(last) = messages.last().cloned() {
+    if let Some(last) = messages.last().filter(|_| rounds_done == 0).cloned() {
         emit(
             &events,
             AgentEvent::UserMessage {
@@ -828,7 +863,21 @@ pub async fn run_agent_with_history(
         let projected = context_history
             .has_projection()
             .then(|| context_history.project(&messages));
-        reconstruct_loaded_dynamic_tools(projected.as_deref().unwrap_or(&messages), &tool_defs)
+        let history = projected.as_deref().unwrap_or(&messages);
+        reconstruct_loaded_dynamic_tools(history, &tool_defs, Searched::ByKimi)
+    } else if top_level_discovery && rounds_done > 0 {
+        let replies = messages.iter().enumerate().rev();
+        let first = replies
+            .filter(|(_, message)| matches!(message, Message::Assistant(_)))
+            .take(rounds_done as usize)
+            .last()
+            .map_or(messages.len(), |(index, _)| index);
+        let found: Vec<_> = tool_defs
+            .iter()
+            .filter(|tool| !essential_tool(&tool.name))
+            .cloned()
+            .collect();
+        reconstruct_loaded_dynamic_tools(&messages[first..], &found, Searched::InThisTurn)
     } else {
         LoadedDynamicTools::default()
     };
@@ -842,7 +891,7 @@ pub async fn run_agent_with_history(
     let mut search_catalog = None;
 
     let mut session_allowed: HashSet<String> = HashSet::new();
-    let mut turn: u32 = 0;
+    let mut turn = rounds_done;
     let mut stop_reason = None;
     let mut total_usage = ocean_protocol::Usage::default();
     // Zero is the protocol's unavailable-total sentinel. Once any completed
@@ -857,7 +906,10 @@ pub async fn run_agent_with_history(
     let mut checkpointed_messages = messages.len();
     // Budget decisions use the transcript boundary before any deferred
     // diagnostic note. Delivered operator steering still takes precedence.
-    let mut round_message_end = messages.len();
+    let mut round_message_end = messages
+        .iter()
+        .rposition(|message| !message.is_runtime_note())
+        .map_or(0, |last| last + 1);
     // Minimizer M2 provider-only projections for this run (empty unless the
     // default-off gate produced one). Dropped — releasing every artifact pin —
     // on every return path.
@@ -866,9 +918,15 @@ pub async fn run_agent_with_history(
     // The reserved synthesis round can be answered with yet another tool call
     // (the tools are still listed). That call is refused, and the model gets
     // exactly one more round to write its summary.
-    let mut extra_synthesis_rounds: u32 = 0;
-    let mut wrap_up_note = Some(WRAP_UP_NOTE);
+    let mut extra_synthesis_rounds = (rounds_done + 1).saturating_sub(config.max_turns);
+    // An earlier run of this turn has saved the notes up to the round that is now
+    // asked again.
+    let mut wrap_up_note =
+        (rounds_done == 0 || rounds_done + 1 < config.max_turns).then_some(WRAP_UP_NOTE);
     let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
+    for round in 1..=rounds_done {
+        step_warnings.take_note(config.max_turns.saturating_sub(round + 1));
+    }
     // Repeated identical tool rounds: a note, then the synthesis round for the
     // rest of the turn (sticky) at SYNTHESIZE_AFTER.
     let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
@@ -896,8 +954,7 @@ pub async fn run_agent_with_history(
         // Mid-turn steering: once a round has completed, deliver whatever the
         // operator sent while it ran, as user messages after that round's tool
         // results, and persist them right away. Never before the first round:
-        // a pre-stream failover re-runs this loop from the original history,
-        // so a message drained into the failed attempt would be lost.
+        // the model has not seen the request itself yet.
         if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
             round_message_end = messages.len();
             emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
@@ -4094,7 +4151,7 @@ mod tests {
         );
         assert_eq!(live.names.len(), MAX_DYNAMIC_TOOLS);
 
-        let rebuilt = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        let rebuilt = reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi);
         assert_eq!(
             rebuilt.names, live.names,
             "the rebuilt list matches the live list"
@@ -4317,7 +4374,7 @@ mod tests {
             }),
             Message::user_text("resumed"),
         ];
-        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi);
         let declarations = dynamic_declarations_for_messages(&messages, &loaded, &tools);
         assert_eq!(loaded.names, vec!["echo"]);
         assert_eq!(declarations.len(), 1);
@@ -4328,9 +4385,11 @@ mod tests {
             unreachable!();
         };
         result.is_error = true;
-        assert!(reconstruct_loaded_dynamic_tools(&messages, &tools)
-            .names
-            .is_empty());
+        assert!(
+            reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi)
+                .names
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4396,7 +4455,7 @@ mod tests {
             Message::ToolResult(standard_result),
             Message::user_text("resumed on Kimi"),
         ]);
-        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi);
         assert_eq!(
             loaded.names,
             vec!["kept"],
@@ -5666,7 +5725,7 @@ mod tests {
     }
 
     #[test]
-    fn kimi_search_result_matches_parses_bound_k3_results_and_filters_entries() {
+    fn search_result_matches_parses_bound_k3_results_and_filters_entries() {
         let payload = serde_json::json!({
             "matches": [
                 {"name": "web_fetch", "loaded": true, "already_loaded": false},
@@ -5702,19 +5761,19 @@ mod tests {
         ];
 
         assert_eq!(
-            kimi_search_result_matches(&messages, 2),
+            search_result_matches(&messages, 2, Searched::ByKimi),
             Some(vec![
                 ("web_fetch".into(), false),
                 ("ast_grep".into(), true),
                 ("bad_flag".into(), false),
             ])
         );
-        assert_eq!(kimi_search_result_matches(&messages, 0), None);
-        assert_eq!(kimi_search_result_matches(&messages, 1), None);
+        assert_eq!(search_result_matches(&messages, 0, Searched::ByKimi), None);
+        assert_eq!(search_result_matches(&messages, 1, Searched::ByKimi), None);
     }
 
     #[test]
-    fn kimi_search_result_matches_rejects_unpaired_wrong_route_error_or_malformed() {
+    fn search_result_matches_rejects_unpaired_wrong_route_error_or_malformed() {
         let ok = r#"{"matches":[{"name":"web_fetch"}]}"#;
         let k3 = |provider, model| {
             test_assistant(provider, model, vec![test_call("c1", DYNAMIC_SEARCH_TOOL)])
@@ -5738,7 +5797,7 @@ mod tests {
             ),
         ];
         for (msgs, idx) in rejected {
-            assert_eq!(kimi_search_result_matches(&msgs, idx), None);
+            assert_eq!(search_result_matches(&msgs, idx, Searched::ByKimi), None);
         }
     }
 

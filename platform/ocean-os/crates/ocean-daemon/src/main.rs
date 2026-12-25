@@ -7408,11 +7408,12 @@ pub(crate) async fn agent_turn_admission(
     // logged and announced global while executing the pin).
     //
     // A spoken turn that nothing else picks a model for uses `[roles] voice`. It
-    // travels as an agent model, so one that can't run falls back to the global
-    // model instead of leaving the speaker with an error.
+    // travels as an agent model. One that names nothing is left out, so that the
+    // speaker gets the global model instead of an error.
     let agent_model = agent_model.or_else(|| {
         voice_default_model(runs_as, &state.roles)
             .filter(|_| session_model.is_none())
+            .filter(|model| state.runtime.model_is_routable(model))
             .map(str::to_string)
     });
     let model_resolution = resolve_turn_model(

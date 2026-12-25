@@ -57,6 +57,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   (`api_key` or `key`). It is resolved on every call, is not a model
   credential and never takes part in routing.
 
+- `turn_fallback_candidates` names the routes a turn can go on with, one per
+  provider: the chat's own last route, the last good one of all chats, then
+  `OCEAN_PROVIDER_FALLBACK` or the built-in order. A route whose login never answered
+  a turn (`last_success` in the health file) is used only when the person or the
+  agent listed it, or when the login hub is down. A native CLI is never named, and a
+  local route only gets `OCEAN_LOCAL_FALLBACK`.
+
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named
   `<account_block>#<label>` (numeric labels first), then for Codex the

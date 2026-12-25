@@ -1,6 +1,5 @@
 use ocean_providers::{
-    has_claude_fallback, has_claude_fallback_matching, ModelSelection, ProviderEnv, ProviderId,
-    ENV_PROVIDER_FALLBACK,
+    ModelSelection, ProviderConfig, ProviderEnv, ProviderId, ENV_PROVIDER_FALLBACK,
 };
 
 fn hosted_env(fallback_order: &str) -> ProviderEnv {
@@ -16,6 +15,20 @@ fn hosted_env(fallback_order: &str) -> ProviderEnv {
         auth_file: None,
         codex_auth_file: None,
     }
+}
+
+fn has_claude_fallback(
+    env: &ProviderEnv,
+    primary: &ModelSelection,
+    permits: impl Fn(&ModelSelection) -> bool,
+) -> bool {
+    let primary = ProviderConfig {
+        selection: primary.clone(),
+        credential: None,
+        hub: None,
+        account_id: None,
+    };
+    ocean_providers::has_claude_fallback(env, &[primary], None, permits)
 }
 
 fn selection(provider: ProviderId, base_url: &str) -> ModelSelection {
@@ -42,9 +55,8 @@ fn claude_code_local_and_mesh_primaries_cannot_use_claude_fallback() {
         ProviderId::Mesh,
     ] {
         let primary = selection(primary, "https://example.com/v1");
-        assert!(!has_claude_fallback(&env, &primary), "{primary:?}");
         assert!(
-            !has_claude_fallback_matching(&env, &primary, |_| true),
+            !has_claude_fallback(&env, &primary, |_| true),
             "{primary:?}"
         );
     }
@@ -53,20 +65,19 @@ fn claude_code_local_and_mesh_primaries_cannot_use_claude_fallback() {
 #[test]
 fn hosted_primary_can_use_a_claude_fallback_without_credentials() {
     let env = hosted_env("deepseek-flash, claude-sonnet-5-5");
-    assert!(has_claude_fallback(&env, &hosted()));
+    assert!(has_claude_fallback(&env, &hosted(), |_| true));
 }
 
 #[test]
 fn permits_can_veto_a_claude_fallback() {
     let env = hosted_env("deepseek-flash, claude-sonnet-5-5");
-    assert!(!has_claude_fallback_matching(&env, &hosted(), |_| false));
+    assert!(!has_claude_fallback(&env, &hosted(), |_| false));
 }
 
 #[test]
 fn fallback_order_without_a_claude_code_alias_has_no_claude_fallback() {
     let env = hosted_env("deepseek-flash, gemini-4-hydrogen");
-    assert!(!has_claude_fallback(&env, &hosted()));
-    assert!(!has_claude_fallback_matching(&env, &hosted(), |_| true));
+    assert!(!has_claude_fallback(&env, &hosted(), |_| true));
 }
 
 #[test]
@@ -78,11 +89,7 @@ fn loopback_openai_compatible_primary_has_no_claude_fallback() {
         "http://[::1]:8080/v1",
     ] {
         let primary = selection(ProviderId::OpenAiCompatible, url);
-        assert!(!has_claude_fallback(&env, &primary), "{url}");
-        assert!(
-            !has_claude_fallback_matching(&env, &primary, |_| true),
-            "{url}"
-        );
+        assert!(!has_claude_fallback(&env, &primary, |_| true), "{url}");
     }
 }
 
@@ -90,5 +97,5 @@ fn loopback_openai_compatible_primary_has_no_claude_fallback() {
 fn remote_openai_compatible_primary_keeps_its_claude_fallback() {
     let env = hosted_env("deepseek-flash, claude-sonnet-5-5");
     let primary = selection(ProviderId::OpenAiCompatible, "https://llm.example.com/v1");
-    assert!(has_claude_fallback(&env, &primary));
+    assert!(has_claude_fallback(&env, &primary, |_| true));
 }

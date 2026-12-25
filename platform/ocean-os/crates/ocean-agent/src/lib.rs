@@ -64,7 +64,6 @@ pub mod agentdir;
 mod context_record;
 mod durable;
 mod failover;
-use failover::reroute_event_route;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -112,9 +111,12 @@ pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
 /// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Teaches the health table what `provider` answers. `turn` is false for a title, a
+/// summary or another helper.
 fn readiness_observer(
     config_dir: &Path,
     provider: ProviderId,
+    turn: bool,
 ) -> ocean_protocol::ReadinessObserver {
     let store = HealthStore::in_config_dir(config_dir);
     ocean_protocol::ReadinessObserver::new(move |credential, model, observation| {
@@ -127,9 +129,12 @@ fn readiness_observer(
         let login = LoginKey::new(&provider, &credential);
         let now = ocean_protocol::now_ms() / 1_000;
         let Some(observation) = observation else {
-            return store
-                .succeeded(&login, model, now)
-                .map_err(std::io::Error::other);
+            let learned = if turn {
+                store.succeeded(&login, model, now)
+            } else {
+                store.helper_succeeded(&login, model, now)
+            };
+            return learned.map_err(std::io::Error::other);
         };
         let reason = match observation.reason {
             ocean_protocol::ReadinessReason::Unauthenticated => UnreadyReason::Unauthenticated,
@@ -1246,7 +1251,7 @@ impl AgentRuntime {
         } else {
             primary
         };
-        ocean_providers::turn_fallback_candidates(&env, &primary, |_| true)
+        ocean_providers::turn_fallback_candidates(&env, &[primary], None, false, |_| true)
             .into_iter()
             .map(|cfg| {
                 format!(
@@ -1408,6 +1413,7 @@ impl AgentRuntime {
             readiness_observer: Some(readiness_observer(
                 &self.config_dir,
                 state.provider_config.selection.provider.clone(),
+                false,
             )),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
@@ -1594,22 +1600,11 @@ impl AgentRuntime {
                     };
                 }
             },
-            // An unresolved package model uses the global model only under
-            // the legacy, unrestricted policy.
+            // An agent runs on its own model or says why it cannot.
             None => match control.agent_model.as_deref() {
                 Some(model_spec) => match self.resolve_state_for_model(model_spec) {
                     Ok(state) => Some(state),
-                    Err(e) => {
-                        if control.fallback_policy().is_some() {
-                            return provider_unavailable(e.to_string());
-                        }
-                        tracing::warn!(
-                            agent_model = %model_spec,
-                            error = %e,
-                            "agent's declared model did not resolve; using the global model"
-                        );
-                        None
-                    }
+                    Err(e) => return provider_unavailable(e.to_string()),
                 },
                 None => None,
             },
@@ -1625,12 +1620,17 @@ impl AgentRuntime {
         // otherwise send (see `refreshed_global_snapshot`).
         let global_snapshot = self.refreshed_global_snapshot(&env);
         let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
-        let primary = &turn_snapshot.provider_config.selection;
-        if primary.provider == ProviderId::ClaudeCode
-            || (!turn_snapshot.provider_config.readiness().ok
-                && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
-                    control.permits_fallback(selection)
-                }))
+        let primary = &turn_snapshot.provider_config;
+        let ready = primary.readiness().ok;
+        let chat_route = (!ready).then(|| self.chat_route(lease.id)).flatten();
+        if primary.selection.provider == ProviderId::ClaudeCode
+            || (!ready
+                && ocean_providers::has_claude_fallback(
+                    &env,
+                    std::slice::from_ref(primary),
+                    chat_route.as_deref(),
+                    |selection| control.permits_fallback(selection),
+                ))
         {
             oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
             // Re-resolve this exact route, including request/agent overrides.
@@ -1640,21 +1640,18 @@ impl AgentRuntime {
             self.refreshed_global_snapshot(&env);
         }
 
-        // Selection-time failover (OCEAN-275). If the EFFECTIVE provider for this
-        // turn is not ready (degraded / missing credential), route to a ready
-        // alternate BEFORE the turn starts — the fully-safe failover point, since
-        // nothing has run yet. `resolve_turn_state_with_failover` returns the
-        // alternate's state (logging `primary degraded → routed to alternate`), or
-        // — when no alternate is ready — a clear "all providers degraded" error
-        // rather than the bare single-provider preflight message. A ready primary
-        // passes straight through untouched.
-        let requested_model = turn_snapshot.provider_config.selection.model.clone();
-        let requested_provider = turn_snapshot.provider_config.selection.provider.clone();
-        let effective =
-            match Self::resolve_turn_state_with_failover(turn_snapshot, &env, &control, &cwd) {
-                Ok(state) => state,
-                Err(error) => return provider_unavailable(error),
-            };
+        // Selection-time failover (OCEAN-275): a provider that is not ready is
+        // replaced before the turn starts, when nothing has run yet.
+        let requested = turn_snapshot.provider_config.clone();
+        let effective = match Self::resolve_turn_state_with_failover(
+            turn_snapshot,
+            &env,
+            &control,
+            chat_route.as_deref(),
+        ) {
+            Ok(state) => state,
+            Err(error) => return provider_unavailable(error),
+        };
         if let Some(credential) = &effective.provider_config.credential {
             use ocean_providers::CredentialSource;
             let source = match &credential.source {
@@ -1735,40 +1732,30 @@ impl AgentRuntime {
         // alone: a same-model fallback through a DIFFERENT provider (e.g.
         // claude-code/claude-opus-5-5 → anthropic/claude-opus-5-5 via
         // OCEAN_PROVIDER_FALLBACK) is just as much a reroute.
-        let effective_selection = &effective.provider_config.selection;
-        if effective_selection.provider != requested_provider
-            || effective_selection.model != requested_model
+        let mut tried = Vec::new();
+        let to = &effective.provider_config.selection;
+        if (&to.provider, &to.model) != (&requested.selection.provider, &requested.selection.model)
         {
-            let reason = "provider degraded at selection (missing credential or not ready)";
-            control.requested_model = Some(requested_model.clone());
-            control.requested_provider = Some(requested_provider.as_str().to_string());
-            control.reroute_reason = Some(reason.to_string());
-            if let Some(sink) = control.event_sink.as_ref() {
-                let _ = sink.send(AgentEvent::ModelRerouted {
-                    session_id: req.session_id.map(|s| s.to_string()),
-                    requested: reroute_event_route(
-                        &requested_model,
-                        requested_provider.as_str(),
-                        &effective_selection.model,
-                    ),
-                    effective: reroute_event_route(
-                        &effective_selection.model,
-                        effective_selection.provider.as_str(),
-                        &requested_model,
-                    ),
-                    reason: reason.into(),
-                });
-            }
+            control.note_reroute(
+                req.session_id,
+                &requested.selection,
+                to,
+                "provider degraded at selection (missing credential or not ready)",
+            );
+            tried.push(requested);
         }
 
-        // Run the turn against the effective provider; on a pre-stream
-        // connect-failure with a transient/availability error, fail over once to
-        // the next ready alternate (bounded — see `run_turn_with_failover`). This
-        // never fails over mid-stream: the moment any output streamed, the attempt
-        // is final.
         let mut failure = FailedTurnOutput::default();
         let result = self
-            .run_turn_with_failover(req.clone(), control, effective, &env, lease, &mut failure)
+            .run_turn_with_failover(
+                req.clone(),
+                control,
+                effective,
+                tried,
+                &env,
+                lease,
+                &mut failure,
+            )
             .await;
 
         let response = match result {
@@ -1913,7 +1900,7 @@ impl AgentRuntime {
             // Continuations fire the hooks with `stop_hook_active: true`.
             stop_hook_active = true;
             match self
-                .dispatch_turn(follow, control.clone(), state, false)
+                .dispatch_turn(follow, control.clone(), state, None)
                 .await
             {
                 Ok((
@@ -1968,16 +1955,16 @@ impl AgentRuntime {
         )
     }
 
-    /// Dispatch a single turn to the fake echo path or the real agent loop,
-    /// exactly as the pre-failover `prompt` did. Factored out so
-    /// [`Self::run_turn_with_failover`] can invoke it for both the primary and
-    /// the fallback provider without duplicating the fake-vs-real branching.
-    /// Dispatch one provider attempt. The caller holds the session's turn lock
-    /// across the complete primary/fallback transaction.
+    /// Dispatch one provider attempt to the fake echo path or the real agent loop.
+    /// The caller holds the session's turn lock across all attempts of the turn.
     ///
-    /// The last element is the attempt's [`advisor_activity::AdvisorActivityView`]:
-    /// a bounded projection of the tool calls this attempt made, read from the
-    /// rows the attempt itself added to the transcript. It is the only thing the
+    /// `carried` is what the attempts before this one did, when the turn goes on
+    /// after them: its request is accepted and its finished rounds are saved. The
+    /// result covers the whole turn.
+    ///
+    /// The last element is the turn's [`advisor_activity::AdvisorActivityView`]:
+    /// a bounded projection of the tool calls this turn made, read from the
+    /// rows the turn itself added to the transcript. It is the only thing the
     /// daemon's advisor learns about tool activity from; the attempt re-opens no
     /// permission decision and hands nothing onward but this read-only view.
     async fn dispatch_turn(
@@ -1985,7 +1972,7 @@ impl AgentRuntime {
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
-        reuse_accepted_user: bool,
+        carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
@@ -2008,8 +1995,7 @@ impl AgentRuntime {
             && (snapshot.model.id == ocean_runtime::FAKE_TOOL_MODEL
                 || snapshot.model.id == ocean_runtime::FAKE_SURFACE_MODEL);
         if is_fake && !is_fake_real_loop {
-            self.run_fake_prompt(req, control, snapshot, reuse_accepted_user)
-                .await
+            self.run_fake_prompt(req, control, snapshot, carried).await
         } else {
             let mut snapshot = snapshot.clone();
             let env = self.turn_env();
@@ -2034,8 +2020,7 @@ impl AgentRuntime {
                 () = snapshot.refresh_model_facts(&env, WindowLookup::Load) => {}
                 never = loading => match never {},
             }
-            self.run_prompt(req, control, &snapshot, reuse_accepted_user)
-                .await
+            self.run_prompt(req, control, &snapshot, carried).await
         }
     }
 
@@ -2865,6 +2850,13 @@ impl AgentRuntime {
             .into(),
         );
         session.last_turn_error = result.saved_failure();
+        if let (true, Some(provider), Some(model)) = (
+            result.ok,
+            &session.effective_provider,
+            &session.effective_model,
+        ) {
+            session.finished_route = Some(format!("{provider}/{model}"));
+        }
         session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
         *lease.ended.lock().unwrap() = self.turn_hooks.ended(&session, now);
@@ -3097,6 +3089,7 @@ impl AgentRuntime {
             readiness_observer: Some(readiness_observer(
                 &self.config_dir,
                 snapshot.provider_config.selection.provider.clone(),
+                false,
             )),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
             hub_upstream_api: snapshot.hub_upstream_api.clone(),
@@ -3299,7 +3292,7 @@ impl AgentRuntime {
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
-        reuse_accepted_user: bool,
+        carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
@@ -3394,15 +3387,13 @@ impl AgentRuntime {
 
         // Everything past this index is this turn's; the advisor's view reads
         // only that slice, so no earlier turn's tool calls leak in.
-        let turn_start = session.messages.len();
-        if reuse_accepted_user {
-            anyhow::ensure!(
-                matches!(session.messages.last(), Some(Message::User { .. })),
-                "fallback session is missing its accepted user turn"
-            );
-        } else {
-            session.messages.push(Message::user_text(req.prompt));
-        }
+        let turn_start = match carried {
+            Some(_) => session.turn_start()?,
+            None => {
+                session.messages.push(Message::user_text(req.prompt));
+                session.messages.len()
+            }
+        };
         session.mark_request_accepted();
         session::save(&self.config_dir, &session)?;
         // OCEAN-127: emit the assistant text as a streaming delta, exactly like
@@ -3437,7 +3428,7 @@ impl AgentRuntime {
         // First user turn names the session (see `run_prompt`): adopt the
         // daemon-supplied pre-composition prompt as the label so the fake path
         // labels sessions identically to the real one.
-        if !reuse_accepted_user {
+        if carried.is_none() {
             if let Some(title) = control.display_title.as_deref() {
                 session.ensure_title(title);
             }
@@ -3447,15 +3438,15 @@ impl AgentRuntime {
         session::save(&self.config_dir, &session)?;
 
         // The fake provider does no real inference; report zero usage. It runs
-        // the real loop's transcript shape but makes no tool call, so the
-        // advisor's view of it is empty.
+        // the real loop's transcript shape but makes no tool call.
+        let earlier = carried.cloned().unwrap_or_default();
         Ok((
             session.id,
-            stdout,
-            String::new(),
-            TokenUsage::default(),
+            earlier.stdout + &stdout,
+            earlier.stderr,
+            earlier.usage,
             "completed",
-            1,
+            earlier.model_rounds + 1,
             advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
         ))
     }
@@ -3473,7 +3464,7 @@ impl AgentRuntime {
         mut req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
-        reuse_accepted_user: bool,
+        carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
@@ -3629,7 +3620,7 @@ impl AgentRuntime {
         // belongs in the new message, not in the cached system prompt. A replay
         // keeps the message, and the goal in it, that was already accepted. What
         // an undo changed since the last turn comes next, once.
-        let notes = if reuse_accepted_user {
+        let notes = if carried.is_some() {
             String::new()
         } else {
             session.next_goal_block() + &session.next_undone_block()
@@ -3648,12 +3639,7 @@ impl AgentRuntime {
         // First user message of the turn: prompt text plus any attached images
         // as `Content::Image` blocks (OCEAN-115). No images → plain-text message,
         // identical to the prior `Message::user_text` path.
-        if reuse_accepted_user {
-            anyhow::ensure!(
-                matches!(session.messages.last(), Some(Message::User { .. })),
-                "fallback session is missing its accepted user turn"
-            );
-        } else {
+        if carried.is_none() {
             // Scaling a large photo down is too slow for the async threads.
             let images = req.images.clone();
             let message = tokio::task::spawn_blocking(move || {
@@ -3666,11 +3652,11 @@ impl AgentRuntime {
         // First user turn of a fresh session names it: adopt the daemon-supplied
         // display title (the pre-composition prompt) as the session label, before
         // the first durable save so the switcher shows it immediately. Only on a
-        // genuine new user turn (`reuse_accepted_user` replays an already-accepted
-        // one) and only when unset, so resumes never relabel. `ensure_title` is a
-        // no-op when the daemon supplied no title (direct callers), leaving the
-        // read-side derivation in charge.
-        if !reuse_accepted_user {
+        // genuine new user turn (a `carried` one is already accepted) and only
+        // when unset, so resumes never relabel. `ensure_title` is a no-op when the
+        // daemon supplied no title (direct callers), leaving the read-side
+        // derivation in charge.
+        if carried.is_none() {
             if let Some(title) = display_title.as_deref() {
                 session.ensure_title(title);
             }
@@ -3710,6 +3696,18 @@ impl AgentRuntime {
             let _accept = accept_span.enter();
             session::save(&self.config_dir, &session)?;
         }
+        // The rows from here on are this turn's.
+        let turn_start = match carried {
+            Some(_) => session.turn_start()?,
+            None => session.messages.len(),
+        };
+        let FailedTurnOutput {
+            mut stdout,
+            mut stderr,
+            usage: earlier_usage,
+            model_rounds: earlier_rounds,
+            ..
+        } = carried.cloned().unwrap_or_default();
 
         // Same durable acceptance boundary as a real pre-stream refusal.
         #[cfg(test)]
@@ -3721,7 +3719,11 @@ impl AgentRuntime {
             let options = ocean_protocol::StreamOptions {
                 api_key: snapshot.api_key.clone(),
                 readiness_provider: Some(provider.as_str().into()),
-                readiness_observer: Some(readiness_observer(&self.config_dir, provider.clone())),
+                readiness_observer: Some(readiness_observer(
+                    &self.config_dir,
+                    provider.clone(),
+                    true,
+                )),
                 ..Default::default()
             };
             let refused = Err(ocean_protocol::Error::ProviderError {
@@ -3733,11 +3735,11 @@ impl AgentRuntime {
                 unreachable!("a refusal stays one");
             };
             return Err(TurnFailure {
-                stdout: String::new(),
-                stderr: String::new(),
+                stdout,
+                stderr,
                 streamed_output: false,
-                usage: TokenUsage::default(),
-                model_rounds: 0,
+                usage: earlier_usage,
+                model_rounds: earlier_rounds,
                 error: anyhow::Error::new(AgentError::Provider(error)),
             }
             .into());
@@ -4036,6 +4038,7 @@ impl AgentRuntime {
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
         cfg.undo = undo;
+        cfg.rounds_done = earlier_rounds;
         cfg.checkpoint_tools = checkpoint_tools;
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
@@ -4080,6 +4083,7 @@ impl AgentRuntime {
         cfg.stream_options.readiness_observer = Some(readiness_observer(
             &self.config_dir,
             snapshot.provider_config.selection.provider.clone(),
+            true,
         ));
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
@@ -4129,8 +4133,6 @@ impl AgentRuntime {
         // Parent-side durable transcript. The runtime sends only completed-round
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
-        // Everything past this index was produced by this turn.
-        let turn_start = history.len();
         let cfg_cloned = cfg.clone();
         // The agent loop runs on its own task, so the turn's span context does NOT
         // propagate automatically — a freshly spawned task starts with no parent
@@ -4146,23 +4148,15 @@ impl AgentRuntime {
                 .instrument(tracing::Span::current()),
         ));
 
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        // Failover safety boundary (OCEAN-275). The agent loop emits control
-        // events (`AgentStart`/`TurnStart`) *before* it connects to the provider;
-        // those are not observable side effects. The moment ANY content or tool
-        // event flows — assistant text/thinking, a tool execution, a permission
-        // outcome — the turn has begun producing real, possibly side-effecting
-        // output. We flip `streamed_output` on exactly those events so the caller
-        // (`prompt()`) can tell a pre-stream connect-failure (safe to fail over)
-        // from a mid-stream failure (UNSAFE — failing over would re-run the model
-        // and replay tool side effects). On a connect-failure the loop sees only
-        // control events, so this stays `false` and failover is allowed.
+        // Whether the round under way has shown anything: assistant text, thinking, a
+        // tool step or a permission outcome. Only a round that showed nothing may be
+        // asked again on another route ([`failover_eligible`]). The rounds before it
+        // are checkpointed by then, so nothing of them runs again.
         let mut streamed_output = false;
         let mut round_output_start = (0, 0);
         let mut native_usage = None;
-        let base_model_rounds = session.model_rounds;
-        let mut completed_model_rounds: u32 = 0;
+        let mut completed_model_rounds = earlier_rounds;
+        let base_model_rounds = session.model_rounds.saturating_sub(earlier_rounds);
         while let Some(ev) = turn_hooks::next_event(notices.as_ref(), &mut rx).await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
@@ -4172,8 +4166,13 @@ impl AgentRuntime {
                     session.context =
                         Some(context_record::measured(&request, rules, &snapshot.model));
                 }
-                AgentEvent::NativeUsage { usage, .. } => native_usage = Some(usage),
+                AgentEvent::NativeUsage { usage, .. } => {
+                    // A program that used tokens has worked, seen or not.
+                    streamed_output |= usage.input + usage.output > 0;
+                    native_usage = Some(usage);
+                }
                 AgentEvent::TurnStart { .. } => {
+                    streamed_output = false;
                     native_usage = None;
                     round_output_start = (stdout.len(), stderr.len());
                 }
@@ -4204,17 +4203,21 @@ impl AgentRuntime {
                     completed_model_rounds = completed_model_rounds.saturating_add(1);
                 }
                 AgentEvent::ToolExecutionStart {
-                    tool_name, args, ..
+                    tool_call_id,
+                    tool_name,
+                    args,
+                    ..
                 } => {
-                    streamed_output = true;
+                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
                     stderr.push_str(&format!("→ {tool_name}({args})\n"));
                 }
                 AgentEvent::ToolExecutionEnd {
+                    tool_call_id,
                     tool_name,
                     is_error,
                     ..
                 } => {
-                    streamed_output = true;
+                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
                     stderr.push_str(&format!(
                         "← {tool_name} {}\n",
                         if is_error { "error" } else { "ok" }
@@ -4265,12 +4268,10 @@ impl AgentRuntime {
         project_mcp::close(project_mcp_leases).await;
         let run = match joined.context("agent task join failed")? {
             Ok(run) => run,
-            // The agent loop failed. Carry the `streamed_output` flag out so the
-            // caller can decide whether failover is safe (only when nothing
-            // streamed). We do NOT save the session here — a failed turn commits
-            // no transcript, so a fallback retry starts from the same clean
-            // history with no partial/duplicated state.
             Err(e) => {
+                // A native program that went silent may have done anything. Only its
+                // own refusal says that it did not start.
+                streamed_output |= native_cli && !matches!(e, AgentError::Provider(_));
                 let mut usage_messages = session.messages[turn_start..].to_vec();
                 if let Some(usage) = native_usage {
                     usage_messages.push(Message::Assistant(ocean_protocol::AssistantMessage {
@@ -4317,7 +4318,7 @@ impl AgentRuntime {
             });
         }
 
-        let usage = TokenUsage {
+        let mut usage = TokenUsage {
             input: run.usage.input,
             output: run.usage.output,
             cache_read: run.usage.cache_read,
@@ -4329,6 +4330,10 @@ impl AgentRuntime {
             // and the stand-in reply were saved after the measured request.
             context_is_floor: run.stopped_at_turn_limit,
         };
+        if earlier_rounds > 0 {
+            let last = std::mem::replace(&mut usage, earlier_usage);
+            add_continuation_usage(&mut usage, &last);
+        }
 
         // Bounded view of the tool calls this turn made, for the daemon's
         // post-turn advisor observer (OMP/AD01). Projected from the rows the
@@ -4361,17 +4366,10 @@ type TurnOutcome = (
     advisor_activity::AdvisorActivityView,
 );
 
-/// A failed turn, carrying whether the provider had begun streaming output when
-/// it failed (OCEAN-275).
-///
-/// `run_prompt` wraps its underlying `anyhow::Error` in this so the failover
-/// decision in [`AgentRuntime::prompt`] can recover the `streamed_output` flag by
-/// downcast. The flag is the mid-stream-safety gate: failover is only ever
-/// attempted when `streamed_output == false` (a pre-stream connect-failure), so a
-/// turn that already emitted assistant text or ran a tool is NEVER replayed
-/// against a second provider. `Display`/`source` delegate to the inner error, so
-/// the user-facing message and `downcast_ref::<AgentError>()` (the existing 408
-/// timeout mapping) keep working unchanged.
+/// The tool call that stands for the launch of a native CLI. The runtime reports it
+/// before the program has done anything.
+const NATIVE_CLI_LAUNCH: &str = "native-cli";
+
 /// Tokio detaches a spawned task when its `JoinHandle` is dropped. Agent turns
 /// cannot use that default: the parent owns the session lock and persistence,
 /// so a detached child could keep executing side-effecting tools with no owner
@@ -4403,10 +4401,14 @@ impl<T> Drop for AbortOnDropJoinHandle<T> {
     }
 }
 
+/// A failed turn. It wraps the underlying error so that the failover decision can
+/// recover `streamed_output` by downcast. `Display`/`source` delegate to that error,
+/// so the user-facing message and `downcast_ref::<AgentError>()` keep working.
 #[derive(Debug)]
 struct TurnFailure {
     stdout: String,
     stderr: String,
+    /// The round that failed had shown something, so nobody may ask it again.
     streamed_output: bool,
     error: anyhow::Error,
     /// What the provider reported for the rounds that completed before the
@@ -4497,7 +4499,8 @@ fn unwrap_turn_failure(err: anyhow::Error) -> anyhow::Error {
     take_turn_failure(err, &mut FailedTurnOutput::default())
 }
 
-#[derive(Default)]
+/// What a turn did up to the round that failed.
+#[derive(Clone, Default)]
 struct FailedTurnOutput {
     session_id: Option<SessionId>,
     stdout: String,
@@ -4659,9 +4662,8 @@ pub struct PromptControl {
     /// Named agent whose allowlist this is, for the unknown-tool refusal.
     agent_name: Option<String>,
     /// Per-turn model declared by a folder-as-agent (`agent.toml` `model`). Used
-    /// ONLY when `model_id` (an explicit per-request override) is unset. Unlike
-    /// `model_id` it can fail soft to the global model when the agent
-    /// has no fallback policy. `None` = no agent model.
+    /// ONLY when `model_id` (an explicit per-request override) is unset. One that
+    /// does not resolve fails the turn. `None` = no agent model.
     pub agent_model: Option<String>,
     agent_fallback: Option<agentdir::ModelFallback>,
     /// The caller asked for this model or a failure, never another provider.
@@ -4758,8 +4760,7 @@ pub struct PromptControl {
     pub extra_tools: Vec<SharedTool>,
     /// Model the operator originally requested when failover rerouted this turn
     /// to an alternate, plus the clamped reason. `None` for ordinary turns; set
-    /// by `prompt_inner` (selection-time) or `run_turn_with_failover`
-    /// (pre-stream) and persisted on the session.
+    /// by [`PromptControl::note_reroute`] and persisted on the session.
     pub requested_model: Option<String>,
     /// Provider of the REQUESTED route (`requested_model`'s provider), set
     /// alongside `requested_model` when failover reroutes. The runtime keeps
@@ -5240,7 +5241,7 @@ impl PromptControl {
         self
     }
 
-    /// Set the folder-as-agent's declared model (fail-soft; see the field doc).
+    /// Set the folder-as-agent's declared model (see the field doc).
     pub fn with_agent_model(mut self, model: Option<String>) -> Self {
         self.agent_model = model.filter(|m| !m.trim().is_empty());
         self
@@ -5273,15 +5274,6 @@ impl PromptControl {
     fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
         self.fallback_policy()
             .is_none_or(|policy| policy.allows(selection))
-    }
-
-    fn with_requested_model_error(&self, attempt_error: String) -> String {
-        match (&self.requested_model, &self.reroute_reason) {
-            (Some(model), Some(reason)) => {
-                format!("{model} could not run ({reason}). {attempt_error}")
-            }
-            _ => attempt_error,
-        }
     }
 
     pub fn yolo(allow_mutating: bool) -> Self {
@@ -6236,24 +6228,34 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
         || (*provider == ProviderId::Kimi && !ocean_protocol::is_kimi_k3("kimi", model))
 }
 
-/// Drop stored reasoning that the encoders never send, so that it does not
-/// count against the context window. DeepSeek's goes only to DeepSeek and only
-/// with thinking on, and DeepSeek never receives another provider's.
+/// Drop stored reasoning that `provider` is not sent. It belongs to the provider that
+/// wrote it: another one cannot read it, or refuses the request for its signature. It
+/// must not count against the context window either. DeepSeek's goes back only with
+/// thinking on.
 fn strip_unsent_thinking(
     provider: &ProviderId,
     level: Option<ocean_protocol::ThinkingLevel>,
     messages: &mut [Message],
 ) {
-    let to_deepseek = *provider == ProviderId::DeepSeek;
-    let thinking_off = level == Some(ocean_protocol::ThinkingLevel::Off);
+    let thinking_off =
+        *provider == ProviderId::DeepSeek && level == Some(ocean_protocol::ThinkingLevel::Off);
+    let reader = reasoning_owner(provider.as_str());
     for message in messages {
         let Message::Assistant(row) = &*message else {
             continue;
         };
-        let from_deepseek = row.provider == "deepseek";
-        if from_deepseek != to_deepseek || (to_deepseek && thinking_off) {
+        if thinking_off || reasoning_owner(&row.provider) != reader {
             strip_assistant_thinking_content(std::slice::from_mut(message));
         }
+    }
+}
+
+/// A subscription speaks as the provider it belongs to. Rows name either one.
+fn reasoning_owner(provider: &str) -> &str {
+    match provider {
+        "claude-code" => "anthropic",
+        "openai-chatgpt" => "openai",
+        provider => provider,
     }
 }
 
@@ -6454,6 +6456,7 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    mod carry_on;
     mod client_names;
     mod compact_session;
     mod context_checkpoint;
@@ -8822,7 +8825,7 @@ mod tests {
             req.clone(),
             PromptControl::yolo(false),
             &rt.snapshot(),
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -13759,14 +13762,13 @@ done
         .await
         .unwrap();
         assert!(unrelated.ok, "{}", unrelated.stderr);
-        let local = ocean_providers::ModelSelection {
-            provider: ProviderId::Ollama,
-            model: "local".into(),
-            base_url: "http://127.0.0.1:11434".into(),
-            context_window: 8192,
-            max_output_tokens: 1024,
-        };
-        assert!(!ocean_providers::has_claude_fallback(&env, &local));
+        let local = provider_config(ProviderId::Ollama, "local", false);
+        assert!(!ocean_providers::has_claude_fallback(
+            &env,
+            &[local],
+            None,
+            |_| true
+        ));
         release.send(()).unwrap();
         let (response, ()) = tokio::join!(
             runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),
@@ -13923,56 +13925,6 @@ done
             .await;
         assert!(res.ok, "fake provider should run without credentials");
         assert!(res.stdout.contains("OCEAN_FAKE_OK"));
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[tokio::test]
-    async fn fallback_dispatch_reuses_durable_accepted_user_without_duplication() {
-        let config_dir = temp_config_dir("fallback-accepted-user");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-        let snapshot = runtime.state.read().unwrap().clone();
-        let session_id = SessionId::new_v4();
-        let mut stored = session::Session::new_with_id(session_id, &snapshot.model);
-        stored.bind_workspace(Path::new("."));
-        stored.replace_messages(vec![Message::user_text("hello")]);
-        session::save(&config_dir, &stored).expect("save accepted user checkpoint");
-
-        runtime
-            .run_fake_prompt(
-                PromptRequest {
-                    prompt: "hello".into(),
-                    images: None,
-                    request_id: None,
-                    session_id: Some(session_id),
-                    create_if_missing: false,
-                    max_turns: None,
-                    yolo: false,
-                    cwd: ".".into(),
-                    project_id: None,
-                    client_type: None,
-                    decision_token: None,
-                },
-                PromptControl::yolo(false),
-                &snapshot,
-                true,
-            )
-            .await
-            .expect("fallback dispatch succeeds");
-
-        let detail = runtime.session_detail(session_id).expect("session detail");
-        assert_eq!(detail.messages.len(), 2);
-        assert_eq!(
-            detail
-                .transcript
-                .iter()
-                .filter(|entry| entry.role == "user")
-                .count(),
-            1,
-            "fallback must not append the accepted prompt twice"
-        );
         let _ = std::fs::remove_dir_all(config_dir);
     }
 

@@ -63,8 +63,10 @@ transcripts by session id.
   provider identity and credential-scoped readiness observer.
 
 - `src/failover.rs` moves a turn to another provider, `src/tests/failover.rs`
-  tests it. It, the account pool, status and the model list read the one health
-  file of `ocean-providers`, and the observer on every request writes it. Explicit
+  and `src/tests/carry_on.rs` test it. It, the account pool, status and the model list read the one health
+  file of `ocean-providers`, and the observer on every request writes it. The answer
+  to a title, a summary or another helper ends a rest but is no proof that a turn
+  can run there. Explicit
   turn admission uses configuration readiness so a real turn can end a rest.
 - Named project command catalogs are invocable only when every granted source
   was completely enumerated. Missing optional source directories remain valid;
@@ -256,8 +258,8 @@ transcripts by session id.
   `SteeringInbox` together, one entry per session, and returns a
   `SteeringRegistration` whose drop closes and unregisters it (only its own
   entry, by pointer). `PromptControl::steering` carries the inbox into every
-  attempt of the turn, so a pre-stream failover retry delivers what the failed
-  attempt never read. `AgentRuntime::steer` checks the optional expected turn
+  attempt of the turn, so the next route delivers what the failed attempt never
+  read. `AgentRuntime::steer` checks the optional expected turn
   and pushes under the same registry lock, then returns the accepting turn ID.
   Missing, mismatched and closed targets return `Closed`. Room, subagent and
   direct turns carry no inbox and cannot be steered. Verify with
@@ -477,14 +479,26 @@ transcripts by session id.
   the upstream API and base URL separately from the hub destination. The
   local account pool applies only to direct routes. Verify with
   `cargo test -p ocean-agent hub_route`.
-- Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
-- Failover reads `ocean_protocol`'s failure table (`Error::failure`). Besides
-  rate limits, server errors and transport failures, a spent quota, an empty
-  balance (HTTP 402) and a model outside the plan move a turn that has shown no
-  output to another provider. A rejected login or request does not, and a native
-  CLI stays on its provider once it was launched.
-- Automatic failover skips native CLI candidates that would reject the turn's
-  controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
+- Provider failover pins one session id and holds one per-session turn lock across all attempts of a turn, reusing the accepted request and the finished rounds of the ones before; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
+- Failover reads `ocean_protocol`'s failure table (`Error::failure`): a limit, an
+  outage, a timeout, a spent quota or balance (HTTP 402), a rejected login and a
+  model outside the plan move the turn on. A bad request, refused content and a
+  cancel do not. The round retry has done its waiting by then.
+- A turn moves in any round, as long as that round showed nothing
+  (`TurnFailure::streamed_output`). The rounds before it are checkpointed, so the
+  next attempt loads them from the saved session (`dispatch_turn`'s `carried`),
+  answers only that round, and never runs a finished tool again. Output, usage,
+  round count, tool activity, `accepted_user_boundary`, undo and runtime notes
+  cover the whole turn. The prompt, tools, pictures, window and hide step are
+  built for the new route. A native CLI moves on only when it refused before any
+  text, step or token use; one that went silent never does.
+- Each route is asked at most once, in the order of
+  `ocean_providers::turn_fallback_candidates`: where this chat last finished a turn
+  (`Session::finished_route`), the last good route of all chats, then the list.
+  When every route refuses, the first refusal is reported and the others are named.
+  Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
+  and `cargo test --locked -p ocean-daemon --test provider_moves`.
+- A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
   eligible alternate reports “The mesh model is not answering.” Verify with
   `cargo test --locked -p ocean-agent --lib mesh_fallback`.
@@ -492,12 +506,12 @@ transcripts by session id.
   or `fallback = ["model-id", "provider/model-id"]` to allow exact stand-ins from
   the daemon's ordered candidates. An id that its provider retired allows the
   model that took its place. Omission preserves daemon-wide behavior.
-  Apply the policy before provider deduplication on selection-time and pre-stream
+  Apply the policy before provider deduplication on selection-time and in-turn
   failover, including local/mesh routes. A blocked reroute ends before a tool
   call and reports the requested model and reason. The selected model,
   explicit per-turn overrides, and same-provider account retries keep their
-  normal precedence. An unresolvable package model fails the turn when the
-  package declares a fallback policy. Verify the package policy with
+  normal precedence. An unresolvable agent model always fails the turn.
+  Verify the package policy with
   `cargo test --locked -p ocean-agent --lib -- fallback`.
 - `AgentTurnRequest::exact_model` runs one turn on the requested model or fails,
   whatever the daemon or the package policy allows. It never uses another
@@ -508,7 +522,7 @@ transcripts by session id.
   (`DurableSessionTurn::exact_model`), so a restart continuation runs on it or
   fails too. The TUI and web apps do not set it. Verify with
   `cargo test --locked -p ocean-agent --lib -- exact_model`.
-- Selection-time and pre-stream failover reroutes persist additive optional
+- Selection-time and in-turn failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
   `SessionDetail` (serde default + skip-if-none; legacy files deserialize them
   as `None`). `model`/`provider` are the session's AUTHORITATIVE pin (read by
@@ -525,7 +539,7 @@ transcripts by session id.
   reached`, `no balance`, `model unavailable`, `server error`, `connection
   failed`, `timed out`, `missing credential`, …), never a raw
   provider error body; the operator's ORIGINAL requested model is preserved
-  across a second-stage (pre-stream) reroute. A failover substitution must
+  across a second reroute. A failover substitution must
   never become a durable selection change: the next turn re-selects the
   pinned (requested) model, and an ordinary claude-code turn must not rewrite
   the OAuth provider pin to the wire model's protocol provider.
@@ -549,9 +563,9 @@ transcripts by session id.
   environment from the same source (`turn_env()`). Outside tests each call is a
   fresh `ProviderEnv::from_process()` read (not one cached snapshot per turn);
   under `cfg(test)` both see the injected hermetic env.
-- A provider whose logins all rest is no fallback, at selection time, before the
-  stream and in the list of `/ready`. An explicit ready primary is still asked.
-  At most one alternate runs per turn. The log line of a new rest names the
+- A provider whose logins all rest is no fallback, at selection time, in a turn and
+  in the list of `/ready`. An explicit ready primary is still asked.
+  The log line of a new rest names the
   provider, reason, refusals in a row and length, never a body, a credential or
   an account.
 - Track-0 room prompt guidance is retired; prompt assembly must not infer a closed room role from agent-turn input.

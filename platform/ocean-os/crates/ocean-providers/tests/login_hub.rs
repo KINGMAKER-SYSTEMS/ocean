@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use ocean_providers::{
-    fallback_candidates, parse_login_hub_url, resolve_provider_config, turn_fallback_candidates,
-    valid_login_hub_key, ProviderEnv, ProviderId, UnreadyReason, ENV_PROVIDER_FALLBACK,
+    parse_login_hub_url, resolve_provider_config, turn_fallback_candidates, valid_login_hub_key,
+    ProviderConfig, ProviderEnv, ProviderId, UnreadyReason, ENV_PROVIDER_FALLBACK,
     LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV, OPERATOR_KEY_FILE,
 };
 
@@ -110,6 +110,13 @@ fn hub_excludes_native_cli_and_codex() {
     }
 }
 
+/// The routes after `failed`, when the turn permits all of them or none.
+fn fallbacks(env: &ProviderEnv, failed: &ProviderConfig, permitted: bool) -> Vec<ProviderConfig> {
+    turn_fallback_candidates(env, std::slice::from_ref(failed), None, false, |_| {
+        permitted
+    })
+}
+
 #[test]
 fn hub_unreachable_is_unready_and_uses_available_local_fallback() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -126,16 +133,15 @@ fn hub_unreachable_is_unready_and_uses_available_local_fallback() {
         Some(UnreadyReason::LoginHubUnavailable)
     );
     assert!(readiness.error.unwrap().to_string().contains(&origin));
-    assert!(fallback_candidates(&env, &ProviderId::DeepSeek).is_empty());
-    assert!(turn_fallback_candidates(&env, &config, |_| true).is_empty());
+    assert!(fallbacks(&env, &config, true).is_empty());
 
     env.vars
         .insert("XAI_API_KEY".into(), "local-xai-key".into());
-    let fallback = turn_fallback_candidates(&env, &config, |_| true);
+    let fallback = fallbacks(&env, &config, true);
     assert_eq!(fallback.len(), 1);
     assert_eq!(fallback[0].selection.provider, ProviderId::Xai);
     assert!(fallback[0].hub.is_none());
-    assert!(turn_fallback_candidates(&env, &config, |_| false).is_empty());
+    assert!(fallbacks(&env, &config, false).is_empty());
 }
 
 #[test]
@@ -165,9 +171,10 @@ fn hub_health_uses_get_and_caches_success_for_fallbacks() {
     let mut env = env(&origin);
     env.vars
         .insert(ENV_PROVIDER_FALLBACK.into(), "gemini-2.0-flash".into());
-    assert!(resolve_provider_config(&env).unwrap().readiness().ok);
+    let config = resolve_provider_config(&env).unwrap();
+    assert!(config.readiness().ok);
     server.join().unwrap();
-    let fallback = fallback_candidates(&env, &ProviderId::DeepSeek);
+    let fallback = fallbacks(&env, &config, true);
     assert_eq!(fallback.len(), 1);
     assert_eq!(fallback[0].hub.as_ref().unwrap().base_url, origin);
     assert!(fallback[0].readiness().ok);

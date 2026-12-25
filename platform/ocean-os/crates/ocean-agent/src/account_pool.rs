@@ -361,6 +361,7 @@ mod tests {
                 readiness_observer: Some(crate::readiness_observer(
                     self.0.path(),
                     ProviderId::OpenAiCodex,
+                    true,
                 )),
                 ..Default::default()
             }

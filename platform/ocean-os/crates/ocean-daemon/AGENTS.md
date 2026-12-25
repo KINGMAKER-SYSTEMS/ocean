@@ -782,7 +782,8 @@ target.
   `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
 - Spoken turns (`leo-voice`, `call-voice`) that pick no model use `[roles] voice`,
   then the global model. A request `model_id`, role, named agent or session pin
-  wins. The voice model is fail-soft: one that can't resolve runs the global model.
+  wins. A voice model that can't resolve is left out here, because the
+  runtime fails a turn whose agent model is missing.
   Verify with `cargo test --locked -p ocean-daemon voice_role`.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.

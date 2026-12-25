@@ -159,7 +159,7 @@ struct LoginHealth {
 struct ModelHealth {
     /// A refusal of this model only.
     refusal: Option<Refusal>,
-    /// Unix seconds, exact to [`SUCCESS_STEP`].
+    /// The last answer to a turn, in Unix seconds, exact to [`SUCCESS_STEP`].
     last_success: Option<i64>,
 }
 
@@ -233,7 +233,7 @@ impl HealthStore {
         })
     }
 
-    /// `model` answered on this login, so neither of them rests.
+    /// `model` answered a turn on this login, so neither of them rests.
     pub fn succeeded(&self, login: &LoginKey, model: &str, now: i64) -> anyhow::Result<()> {
         if self.at(now).knows_success(login, model) {
             return Ok(());
@@ -248,6 +248,27 @@ impl HealthStore {
                     last_success: Some(now),
                 },
             );
+        })
+    }
+
+    /// `model` answered a title, a summary or another helper on this login. It ends
+    /// a rest like any answer, but it does not say that a turn can run there.
+    pub fn helper_succeeded(&self, login: &LoginKey, model: &str, now: i64) -> anyhow::Result<()> {
+        let refused = |health: &LoginHealth| {
+            let of_model = health.models.get(model).and_then(|it| it.refusal);
+            health.refusal.or(of_model).is_some()
+        };
+        if !self.at(now).logins.get(&login.0).is_some_and(refused) {
+            return Ok(());
+        }
+        self.update(now, |logins| {
+            let Some(health) = logins.get_mut(&login.0) else {
+                return;
+            };
+            health.refusal = None;
+            if let Some(of_model) = health.models.get_mut(model) {
+                of_model.refusal = None;
+            }
         })
     }
 
@@ -397,6 +418,37 @@ impl HealthTable {
         Duration::from_secs(refusal.ready_again_at.saturating_sub(self.now).max(0) as u64)
     }
 
+    /// The routes that answered a turn, the last one first, as `provider/model`.
+    pub(crate) fn proven_routes(&self) -> Vec<String> {
+        let mut routes: Vec<_> = self
+            .logins
+            .iter()
+            .filter_map(|(login, health)| Some((login.rsplit_once(':')?.0, health)))
+            .flat_map(|(provider, health)| {
+                let models = health.models.iter();
+                models.filter_map(move |(model, it)| {
+                    Some((it.last_success?, format!("{provider}/{model}")))
+                })
+            })
+            .collect();
+        routes.sort_unstable_by(|a, b| b.cmp(a));
+        routes.into_iter().map(|(_, route)| route).collect()
+    }
+
+    /// Whether `config` answered a turn before with one of the logins that it has
+    /// now. A route without a login leaves no trace here.
+    pub(crate) fn proven(&self, env: &ProviderEnv, config: &ProviderConfig) -> bool {
+        self.logins_of(env, config).is_some_and(|logins| {
+            let model = wire_model(&config.selection);
+            logins.iter().any(|login| {
+                let health = self.logins.get(&login.0);
+                health
+                    .and_then(|health| health.models.get(model)?.last_success)
+                    .is_some()
+            })
+        })
+    }
+
     fn knows_success(&self, login: &LoginKey, model: &str) -> bool {
         self.logins.get(&login.0).is_some_and(|health| {
             health.refusal.is_none()
@@ -412,11 +464,7 @@ impl HealthTable {
     /// Why none of `logins` can serve the selection now, told by the one that is
     /// back first. A rejected login may never come back, so it speaks last.
     fn unready(&self, logins: &[LoginKey], selection: &ModelSelection) -> Option<UnreadyDetails> {
-        // Requests are remembered by the id that was sent.
-        let model = match selection.provider {
-            ProviderId::Mesh => mesh_wire_model(&selection.model),
-            _ => &selection.model,
-        };
+        let model = wire_model(selection);
         logins
             .iter()
             .map(|login| self.resting(login, model))
@@ -436,14 +484,18 @@ impl HealthTable {
         env: &ProviderEnv,
         config: &ProviderConfig,
     ) -> Option<UnreadyDetails> {
+        self.unready(&self.logins_of(env, config)?, &config.selection)
+    }
+
+    /// Every login that a turn on `config` can use. `None` when it needs none.
+    fn logins_of(&self, env: &ProviderEnv, config: &ProviderConfig) -> Option<Vec<LoginKey>> {
         let provider = &config.selection.provider;
         let first = LoginKey::new(provider, &config.credential.as_ref()?.secret);
-        let refused = self.unready(std::slice::from_ref(&first), &config.selection)?;
         // The hub's own logins stand behind its key, never the local ones.
-        if config.hub.is_some() {
-            return Some(refused);
-        }
-        self.unready(&with_backups(env, provider, first), &config.selection)
+        Some(match config.hub {
+            Some(_) => vec![first],
+            None => with_backups(env, provider, first),
+        })
     }
 
     /// Overlay what is remembered on rows that are ready by configuration.
@@ -499,6 +551,14 @@ impl HealthTable {
         for route in routes {
             apply(route.id.clone(), &mut route.ready, &mut route.unready);
         }
+    }
+}
+
+/// Requests are remembered by the id that was sent.
+fn wire_model(selection: &ModelSelection) -> &str {
+    match selection.provider {
+        ProviderId::Mesh => mesh_wire_model(&selection.model),
+        _ => &selection.model,
     }
 }
 

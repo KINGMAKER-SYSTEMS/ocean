@@ -1,267 +1,151 @@
 //! Moves a turn to another provider when the one it asked cannot serve it.
+//!
+//! A turn that has not started yet moves when its provider is not ready. A turn
+//! that runs moves when a model round failed and had shown nothing: the rounds
+//! before it are saved, so the next route gets the same history and answers only
+//! that round. [`ocean_providers::turn_fallback_candidates`] says which routes
+//! there are, best first. Each one is asked at most once.
 
 use super::*;
 
 impl AgentRuntime {
-    /// Selection-time provider failover (OCEAN-275).
+    /// The state that serves the turn: `requested` when it is ready, otherwise the
+    /// first route that can stand in for it. No turn work has run yet, so this is
+    /// always safe. `Err` says why there is none.
     ///
-    /// Given the effective per-turn state, returns a state whose provider is
-    /// *ready* to serve the turn:
-    /// - if the requested provider is already ready, returns it unchanged;
-    /// - otherwise resolves the highest-priority ready *alternate* that
-    ///   passes native dispatch controls, logs the reroute, and returns its state;
-    /// - if no alternate is ready, returns `Err(message)` describing that **all**
-    ///   providers are degraded — a clear failure instead of a silent hang or a
-    ///   bare single-provider preflight error.
-    ///
-    /// This is the fully-safe failover point: it runs before any turn work, so
-    /// swapping providers here can never replay output or side effects.
-    ///
-    /// `env` is the process-environment snapshot resolved once per turn; the
-    /// fallback candidates are drawn from it so credentials line up with the
-    /// primary's. Taking it as a parameter (rather than reading the process env
-    /// here) keeps the policy deterministic and unit-testable. Remembered refusals
-    /// filter alternates only; an explicit ready primary may re-prove service.
+    /// `env` is the process-environment snapshot resolved once per turn, so
+    /// credentials line up with the primary's. Remembered refusals filter
+    /// alternates only; an explicit ready primary may re-prove service.
     pub(crate) fn resolve_turn_state_with_failover(
         requested: RuntimeState,
         env: &ProviderEnv,
         control: &PromptControl,
-        cwd: &str,
+        chat_route: Option<&str>,
     ) -> Result<RuntimeState, String> {
-        // Ready primary → use it as-is. This is the overwhelmingly common path
-        // and adds only a readiness check (no env re-resolution).
+        // The overwhelmingly common path: only a readiness check.
         let Some(primary_detail) = Self::preflight_error_for(&requested) else {
             return Ok(requested);
         };
-
-        // Primary is degraded. Look for a ready alternate, resolved from the same
-        // environment the primary used (so credentials line up).
-        let primary = requested.provider_config.selection.provider.clone();
-        let primary_model = requested.provider_config.selection.model.clone();
-        let candidates =
-            ocean_providers::turn_fallback_candidates(env, &requested.provider_config, |it| {
-                control.permits_fallback(it)
-            });
-        match compatible_fallback(candidates, control, cwd) {
-            Some(alt_state) => {
-                tracing::warn!(
-                    primary_provider = primary.as_str(),
-                    primary_model = %primary_model,
-                    fallback_provider =
-                        alt_state.provider_config.selection.provider.as_str(),
-                    fallback_model = %alt_state.provider_config.selection.model,
-                    "provider degraded at selection; routing turn to ready fallback provider"
-                );
-                Ok(alt_state)
-            }
-            None => {
-                if control.exact_model {
-                    return Err(primary_detail);
-                }
-                if let Some(fallback) = &control.agent_fallback {
-                    return Err(fallback.unavailable(&primary_model, &primary_detail));
-                }
-                Err(format!(
-                    "all providers degraded: {primary_detail}. No compatible ready fallback provider \
-                     is configured (set credentials for an alternate, or configure \
-                     {} to point at a ready one).",
-                    ocean_providers::ENV_PROVIDER_FALLBACK
-                ))
-            }
+        let primary = &requested.provider_config.selection;
+        let tried = std::slice::from_ref(&requested.provider_config);
+        if let Some(next) = next_route(env, tried, control, chat_route) {
+            let fallback = &next.provider_config.selection;
+            tracing::warn!(
+                primary_provider = primary.provider.as_str(),
+                primary_model = %primary.model,
+                fallback_provider = fallback.provider.as_str(),
+                fallback_model = %fallback.model,
+                "provider degraded at selection; routing turn to ready fallback provider"
+            );
+            return Ok(next);
         }
+        if control.exact_model {
+            return Err(primary_detail);
+        }
+        if let Some(policy) = &control.agent_fallback {
+            return Err(policy.unavailable(&primary.model, &primary_detail));
+        }
+        Err(format!(
+            "all providers degraded: {primary_detail}. No other route is ready that has answered \
+             a turn before. Choose another model, or list one in {}.",
+            ocean_providers::ENV_PROVIDER_FALLBACK
+        ))
     }
 
-    /// Run one turn against `state`, failing over once to the next ready
-    /// alternate on a **pre-stream** availability failure (OCEAN-275).
+    /// `provider/model` on which this chat last finished a turn.
+    pub(crate) fn chat_route(&self, id: SessionId) -> Option<String> {
+        let session = session::load_resumable(&self.config_dir, id).ok()?;
+        session?.finished_route
+    }
+
+    /// Run one turn, starting on `state`. While [`failover_eligible`] says so, the
+    /// round that failed goes to the next route.
     ///
-    /// Bounded and safe:
-    /// - the primary attempt runs first;
-    /// - failover is attempted only when [`failover_eligible`] is true — i.e. the
-    ///   attempt streamed *no* output (so no model output / tool side effect can
-    ///   be replayed) **and** the error is transient/availability. A mid-stream
-    ///   failure, a user/content error, or a cancellation is returned as-is;
-    /// - at most ONE alternate is tried (the highest-priority ready provider
-    ///   compatible with native dispatch controls), so failover can never fan out or
-    ///   loop. If the alternate also fails, its error is returned.
+    /// `tried` holds the route that the turn asked for when `state` already stands
+    /// in for it. The first refusal is the one reported when every route refuses.
     ///
-    /// Unwrap the internal [`TurnFailure`] and keep the underlying error type
-    /// when adding terminal context, so status mapping still sees `AgentError`.
-    ///
-    /// `env` is the same per-turn environment snapshot used for selection-time
-    /// failover, so the connect-failure fallback draws from the identical
-    /// candidate list.
-    ///
-    /// On `Err`, `failure` holds output and usage from the failed attempt, including what was already
-    /// billed for (the rounds it completed and checkpointed); it stays zero
-    /// when the attempt failed before any round finished.
+    /// The internal [`TurnFailure`] is unwrapped and the underlying error type
+    /// kept, so status mapping still sees `AgentError`. On `Err`, `failure` holds
+    /// the output and usage of the whole turn, including the rounds already billed
+    /// for (completed and checkpointed).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_turn_with_failover(
         &self,
         mut req: PromptRequest,
         mut control: PromptControl,
-        state: RuntimeState,
+        mut state: RuntimeState,
+        mut tried: Vec<ProviderConfig>,
         env: &ProviderEnv,
         lease: &SessionOperationLease,
         failure: &mut FailedTurnOutput,
     ) -> anyhow::Result<TurnOutcome> {
-        // Pin an implicit new session once for the whole primary+fallback
-        // attempt. Otherwise each dispatch mints independently, orphaning the
-        // primary's durable accepted-user checkpoint on pre-stream failover.
+        // Pin an implicit new session once for all attempts. Otherwise each
+        // dispatch mints its own and orphans the accepted request of the first.
         if req.session_id.is_none() {
             req.session_id = Some(lease.id);
             req.create_if_missing = true;
         }
         failure.session_id = req.session_id;
-
-        let session_id = req
-            .session_id
-            .expect("run_turn_with_failover pins a session id");
-        // One serialization guard owns the entire primary → optional fallback
-        // transaction. Releasing it between attempts would let another turn
-        // append after the primary's accepted-user checkpoint, so the fallback
-        // could reuse the wrong row or fail its invariant check.
+        // One serialization guard owns all attempts. Released between them, it
+        // would let another turn append after this one's accepted request.
         anyhow::ensure!(
-            lease.session_id() == session_id,
+            req.session_id == Some(lease.session_id()),
             "session operation lease does not match prompt session"
         );
 
-        let attempted_provider = state.provider_config.selection.provider.clone();
-        let (turn, effective_state) = match self
-            .dispatch_turn(req.clone(), control.clone(), &state, false)
-            .await
-        {
-            Ok(turn) => (turn, state),
-            Err(e) => {
-                if !failover_eligible(&e) {
-                    // Mid-stream, user-error, or non-availability — final. Unwrap
-                    // any TurnFailure wrapper so the caller sees the bare error.
-                    let refusal = !control.exact_model
-                        && control.agent_fallback.is_some()
-                        && e.downcast_ref::<TurnFailure>()
-                            .is_some_and(|turn| !turn.streamed_output)
-                        && auth_rejection_status(&e).is_some();
-                    let error = take_turn_failure(e, failure);
-                    return if refusal {
-                        let model = &state.provider_config.selection.model;
-                        Err(error.context(control.with_requested_model_error(format!(
-                            "{model} is not available (provider refused login)"
-                        ))))
-                    } else {
-                        Err(error)
-                    };
-                }
-                // A ready unrelated primary never waits on Claude's issuer.
-                if ocean_providers::has_claude_fallback_matching(
-                    env,
-                    &state.provider_config.selection,
-                    |selection| control.permits_fallback(selection),
-                ) {
-                    oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-                }
-                // Pre-stream availability failure: try ONE ready alternate.
-                let candidates =
-                    ocean_providers::turn_fallback_candidates(env, &state.provider_config, |it| {
-                        control.permits_fallback(it)
-                    });
-                let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
-                    let reason = reroute_reason_for(&e);
-                    let error = take_turn_failure(e, failure);
-                    return if control.exact_model {
-                        Err(error)
-                    } else if let Some(fallback) = &control.agent_fallback {
-                        let model = &state.provider_config.selection.model;
-                        Err(error.context(
-                            control.with_requested_model_error(fallback.unavailable(model, reason)),
-                        ))
-                    } else if attempted_provider == ProviderId::Mesh {
-                        Err(error.context("The mesh model is not answering."))
-                    } else {
-                        Err(error)
-                    };
-                };
-                tracing::warn!(
-                    primary_provider = attempted_provider.as_str(),
-                    fallback_provider =
-                        alt_state.provider_config.selection.provider.as_str(),
-                    fallback_model = %alt_state.provider_config.selection.model,
-                    reason = reroute_reason_for(&e),
-                    error = %e,
-                    "provider call failed before streaming; failing over to ready alternate"
-                );
-                // OCEAN-275 honesty: announce the reroute on the event stream —
-                // this is the path a 429'd/suspended provider takes, and it used
-                // to swap models with zero operator-visible signal. The reason
-                // is a FIXED class (rate limited / server error / connection
-                // failed), never the raw provider error body, which can carry
-                // upstream response content and credentials into durable storage.
-                // Also record it on the session so a later session read shows
-                // the requested model did not run.
-                let reason = reroute_reason_for(&e).to_string();
-                // Preserve the operator's ORIGINAL request across a second-stage
-                // (pre-stream) reroute: if selection-time failover already
-                // recorded A→B and B now fails pre-stream, keep A — never
-                // overwrite it with B and lose what the operator asked for.
-                if control.requested_model.is_none() {
-                    control.requested_model = Some(state.provider_config.selection.model.clone());
-                    control.requested_provider = Some(
-                        state
-                            .provider_config
-                            .selection
-                            .provider
-                            .as_str()
-                            .to_string(),
-                    );
-                }
-                control.reroute_reason = Some(reason.clone());
-                if let Some(sink) = control.event_sink.as_ref() {
-                    // Same route-pair notion as the selection-time site: the
-                    // alternate always differs in provider, but the MODEL ids
-                    // can be identical — qualify both strings then, so the
-                    // event never reads as a no-op.
-                    let alt_selection = &alt_state.provider_config.selection;
-                    let requested_model_str = control
-                        .requested_model
-                        .clone()
-                        .unwrap_or_else(|| state.provider_config.selection.model.clone());
-                    let requested_provider_str =
-                        control.requested_provider.clone().unwrap_or_else(|| {
-                            state
-                                .provider_config
-                                .selection
-                                .provider
-                                .as_str()
-                                .to_string()
-                        });
-                    let _ = sink.send(AgentEvent::ModelRerouted {
-                        session_id: req.session_id.map(|s| s.to_string()),
-                        requested: reroute_event_route(
-                            &requested_model_str,
-                            &requested_provider_str,
-                            &alt_selection.model,
-                        ),
-                        effective: reroute_event_route(
-                            &alt_selection.model,
-                            alt_selection.provider.as_str(),
-                            &requested_model_str,
-                        ),
-                        reason,
-                    });
-                }
-                // Single bounded retry on the alternate. Whatever it returns is
-                // final (success or failure) — no further fan-out.
-                // The primary already persisted the accepted user row. Reuse
-                // it rather than appending the same prompt a second time.
-                // The primary never streamed, so it made no tool call whose
-                // activity a review would need; only the attempt that ran
-                // contributes to the advisor's view.
-                let turn = match self
-                    .dispatch_turn(req.clone(), control.clone(), &alt_state, true)
-                    .await
-                {
-                    Ok(turn) => turn,
-                    Err(error) => return Err(take_turn_failure(error, failure)),
-                };
-                (turn, alt_state)
+        // The route that was not ready did not get this far.
+        let mut refusals: Vec<(String, String)> = control
+            .requested_model
+            .clone()
+            .zip(control.reroute_reason.clone())
+            .into_iter()
+            .collect();
+        let mut first_error = None;
+        let turn = loop {
+            let carried = first_error.is_some().then_some(&*failure);
+            let error = match self
+                .dispatch_turn(req.clone(), control.clone(), &state, carried)
+                .await
+            {
+                Ok(turn) => break turn,
+                Err(error) => error,
+            };
+            let moves_on = failover_eligible(&error);
+            let reason = reroute_reason_for(&error);
+            let error = take_turn_failure(error, failure);
+            if !moves_on {
+                return Err(error);
             }
+
+            let from = state.provider_config.selection.clone();
+            tried.push(state.provider_config);
+            refusals.push((from.model.clone(), reason.to_string()));
+            let chat_route = self.chat_route(lease.id);
+            // A ready unrelated primary never waits on Claude's issuer.
+            if ocean_providers::has_claude_fallback(env, &tried, chat_route.as_deref(), |it| {
+                control.permits_fallback(it)
+            }) {
+                oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
+            }
+            let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
+                let error = first_error.unwrap_or(error);
+                return Err(all_refused(&control, &tried[0].selection, &refusals, error));
+            };
+            let to = &next.provider_config.selection;
+            tracing::warn!(
+                primary_provider = from.provider.as_str(),
+                fallback_provider = to.provider.as_str(),
+                fallback_model = %to.model,
+                finished_rounds = failure.model_rounds,
+                reason,
+                error = %error,
+                "provider call failed before it showed anything; the next route answers this round"
+            );
+            // Announced on the event stream and recorded on the session: a swapped
+            // model must never be silent.
+            control.note_reroute(req.session_id, &from, to, reason);
+            first_error.get_or_insert(error);
+            state = next;
         };
 
         // Stop hooks (the ocean-hooks seam): the turn completed and persisted;
@@ -273,38 +157,104 @@ impl AgentRuntime {
         // continuation turns are part of this turn's transaction. No hooks
         // configured → zero cost, identical behavior.
         Ok(self
-            .run_stop_hook_continuations(turn, &req, &control, &effective_state)
+            .run_stop_hook_continuations(turn, &req, &control, &state)
             .await)
     }
 }
 
-/// Classify whether a failed turn is eligible for provider failover (OCEAN-275).
+impl PromptControl {
+    /// Record that the turn moves on, and tell the clients. What the operator
+    /// asked for stays the requested route, also after a second move.
+    ///
+    /// A route is a pair of provider and model: the same model through another
+    /// provider is a move too. `reason` is a FIXED class, never the raw provider
+    /// error body, which can carry upstream response content and credentials into
+    /// durable storage.
+    pub(crate) fn note_reroute(
+        &mut self,
+        session_id: Option<SessionId>,
+        from: &ocean_providers::ModelSelection,
+        to: &ocean_providers::ModelSelection,
+        reason: &str,
+    ) {
+        let (model, provider) = match (&self.requested_model, &self.requested_provider) {
+            (Some(model), Some(provider)) => (model.clone(), provider.clone()),
+            _ => (from.model.clone(), from.provider.as_str().to_string()),
+        };
+        if let Some(sink) = &self.event_sink {
+            let _ = sink.send(AgentEvent::ModelRerouted {
+                session_id: session_id.map(|id| id.to_string()),
+                requested: reroute_event_route(&model, &provider, &to.model),
+                effective: reroute_event_route(&to.model, to.provider.as_str(), &model),
+                reason: reason.to_string(),
+            });
+        }
+        self.requested_model = Some(model);
+        self.requested_provider = Some(provider);
+        self.reroute_reason = Some(reason.to_string());
+    }
+}
+
+/// The best route that is not in `tried` and that this turn allows.
+fn next_route(
+    env: &ProviderEnv,
+    tried: &[ProviderConfig],
+    control: &PromptControl,
+    chat_route: Option<&str>,
+) -> Option<RuntimeState> {
+    let policy = control.fallback_policy();
+    // An agent's list names its stand-ins one by one.
+    let named = matches!(policy, Some(agentdir::ModelFallback::Allow(_)));
+    ocean_providers::turn_fallback_candidates(env, tried, chat_route, named, |it| {
+        control.permits_fallback(it)
+    })
+    .into_iter()
+    .next()
+    .map(state_from_provider_config)
+}
+
+/// `error`, the first refusal, with the others named beside it.
+fn all_refused(
+    control: &PromptControl,
+    asked: &ocean_providers::ModelSelection,
+    refusals: &[(String, String)],
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if control.exact_model {
+        return error;
+    }
+    let ((model, reason), others) = refusals.split_first().expect("a route has refused");
+    let mut told = match &control.agent_fallback {
+        Some(policy) => policy.unavailable(model, reason),
+        None if asked.provider == ProviderId::Mesh => "The mesh model is not answering.".into(),
+        None if others.is_empty() => return error,
+        None => format!("{model} could not run ({reason}). {error}"),
+    };
+    if !others.is_empty() {
+        let others: Vec<_> = others
+            .iter()
+            .map(|(model, reason)| format!("{model} ({reason})"))
+            .collect();
+        told = format!("{told}\nAlso refused: {}", others.join(", "));
+    }
+    error.context(told)
+}
+
+/// Whether a failed turn can go on with another provider. Both must hold:
 ///
-/// Two conditions, both required:
-/// 1. **Nothing streamed.** A turn that already emitted content or a tool event
-///    must not be retried on another provider (it would replay side effects).
-///    A bare `anyhow::Error` that isn't a [`TurnFailure`] is treated as
-///    "streamed/unknown" → not eligible, the conservative default.
-/// 2. **Availability error.** The underlying failure must be transient/
-///    availability (connect/timeout, 429, 5xx, a spent quota or balance, a
-///    model outside the plan, missing credential, or an exhausted-retry
-///    wrapping one of those) — not a user/content error that would fail
-///    identically on any provider.
-///
-/// Returns `None` when not eligible, otherwise `Some(())` (the caller already
-/// holds the context it needs to pick the alternate).
+/// 1. The round that failed showed nothing. One that emitted content or ran a
+///    native step must not be asked again (it would replay side effects). A bare
+///    `anyhow::Error` that isn't a [`TurnFailure`] is treated as unknown.
+/// 2. The provider could not serve it: a limit, an outage, a timeout, a spent
+///    account, a rejected login or a model outside the plan, not a request that
+///    would fail identically on any provider.
 pub(crate) fn failover_eligible(err: &anyhow::Error) -> bool {
-    // Must be a TurnFailure that did not stream — otherwise mid-stream/unknown.
     let Some(turn) = err.downcast_ref::<TurnFailure>() else {
         return false;
     };
     if turn.streamed_output {
         return false;
     }
-    // The wrapped error must be an availability/transient one. The chain is
-    // anyhow(TurnFailure) → anyhow(inner) → AgentError → ocean_protocol::Error.
-    // Recover the protocol error: AgentError::Provider holds it; otherwise the
-    // failure isn't a provider-availability problem (e.g. a join error).
     match turn.error.downcast_ref::<AgentError>() {
         Some(AgentError::Provider(perr)) => perr.is_retryable_availability(),
         Some(
@@ -334,9 +284,8 @@ pub(crate) fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
             FailureClass::Overloaded => "server error",
             FailureClass::Interrupted | FailureClass::Unreachable => "connection failed",
             FailureClass::Cancelled => "cancelled",
-            FailureClass::LoginRejected | FailureClass::Declined | FailureClass::BadRequest => {
-                "provider error"
-            }
+            FailureClass::LoginRejected => "login rejected",
+            FailureClass::Declined | FailureClass::BadRequest => "provider error",
             FailureClass::Other => match e {
                 Error::ProviderError { .. } => "provider error",
                 Error::MissingApiKey(_) => "missing credential",
@@ -360,29 +309,6 @@ pub(crate) fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     }
 }
 
-/// Only an observed 401/403 refuses service; retry wrappers preserve the cause.
-/// Availability, request and cancellation errors carry no credential evidence.
-pub(crate) fn auth_rejection_status(error: &anyhow::Error) -> Option<u16> {
-    fn status(error: &ocean_protocol::Error) -> Option<u16> {
-        match error {
-            ocean_protocol::Error::ProviderError { status, .. }
-                if *status == 401 || *status == 403 =>
-            {
-                Some(*status)
-            }
-            ocean_protocol::Error::RetryExhausted { source, .. } => status(source),
-            _ => None,
-        }
-    }
-    let inner = error
-        .downcast_ref::<TurnFailure>()
-        .map_or(error, |turn| &turn.error);
-    match inner.downcast_ref::<AgentError>() {
-        Some(AgentError::Provider(error)) => status(error),
-        _ => None,
-    }
-}
-
 /// Render one side of a `ModelRerouted` event. A reroute is a ROUTE change
 /// (provider, model) — but when both routes carry the SAME model id, the bare
 /// model strings would be identical and the event would read as a no-op
@@ -398,17 +324,4 @@ pub(crate) fn reroute_event_route(model: &str, provider: &str, other_model: &str
     } else {
         model.to_string()
     }
-}
-
-// A rejected native route cannot serve as an automatic fallback. Keep the
-// explicit route and dispatch checks in place for all actual attempts.
-pub(crate) fn compatible_fallback(
-    candidates: Vec<ProviderConfig>,
-    control: &PromptControl,
-    cwd: &str,
-) -> Option<RuntimeState> {
-    candidates
-        .into_iter()
-        .map(state_from_provider_config)
-        .find(|state| validate_native_cli_control(&state.model, control, cwd).is_ok())
 }

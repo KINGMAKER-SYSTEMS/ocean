@@ -153,13 +153,13 @@ impl Error {
     /// - transport failures and dropped streams — the primary endpoint is
     ///   unreachable;
     /// - a rate limit or an overloaded upstream;
-    /// - a spent quota, an empty balance (HTTP `402`) or a model outside the
-    ///   plan — another provider has its own account;
+    /// - a spent quota, an empty balance (HTTP `402`), a rejected login or a model
+    ///   outside the plan — another provider has its own account;
     /// - [`Error::RetryExhausted`] around one of these.
     ///
     /// Returns `false` for everything that is a **caller/content** problem and so
-    /// would fail identically on any provider — other `4xx` (bad request, auth
-    /// rejected, content filter, context-length), invalid/empty responses,
+    /// would fail identically on any provider — other `4xx` (bad request, content
+    /// filter, context-length), invalid/empty responses,
     /// JSON/IO errors, an unsupported provider, and cancellation. Failing those
     /// over would only duplicate the failure (and any cost) against a second
     /// provider for no benefit.
@@ -171,6 +171,7 @@ impl Error {
                     | FailureClass::Overloaded
                     | FailureClass::QuotaSpent
                     | FailureClass::NoBalance
+                    | FailureClass::LoginRejected
                     | FailureClass::ModelUnavailable
                     | FailureClass::Interrupted
                     | FailureClass::Unreachable
@@ -340,19 +341,12 @@ mod tests {
             body: "bad request".into()
         }
         .is_retryable_availability());
-        // 401 auth rejected — the key is wrong, not absent; a rejected key is a
-        // caller problem we surface, not silently route around.
-        assert!(!Error::ProviderError {
-            status: 401,
-            body: "unauthorized".into()
+        // A rejected login and an empty balance: another provider has its own
+        // account.
+        for (status, body) in [(401, "unauthorized"), (402, "payment required")] {
+            let body = body.into();
+            assert!(Error::ProviderError { status, body }.is_retryable_availability());
         }
-        .is_retryable_availability());
-        // 402 is an empty balance: another provider has its own account.
-        assert!(Error::ProviderError {
-            status: 402,
-            body: "payment required".into()
-        }
-        .is_retryable_availability());
         // Content filter / unprocessable — deterministic across providers.
         assert!(!Error::ProviderError {
             status: 422,

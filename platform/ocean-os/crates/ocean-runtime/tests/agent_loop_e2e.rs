@@ -3908,3 +3908,131 @@ async fn slow_identical_failures_still_trip_the_guard() {
     assert!(notes[1].starts_with(WRAP_UP_NOTE), "{}", notes[1]);
     assert!(last_assistant_text(&run.messages).starts_with("host is down"));
 }
+
+// ===========================================================================
+// A turn that goes on after its provider stopped.
+// ===========================================================================
+
+/// Searches for a tool, calls it once a round and then answers. Refuses the round
+/// `refuses`, counted from 1.
+struct Worker {
+    rounds: usize,
+    refuses: Option<usize>,
+    offered: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl Worker {
+    fn new(rounds: usize, refuses: Option<usize>) -> Arc<Self> {
+        let offered = Default::default();
+        Arc::new(Self {
+            rounds,
+            refuses,
+            offered,
+        })
+    }
+}
+
+#[async_trait]
+impl Provider for Worker {
+    async fn stream(
+        &self,
+        _: &Model,
+        context: &Context,
+        _: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let replies = context.messages.iter();
+        let round = 1 + replies
+            .filter(|message| matches!(message, Message::Assistant(_)))
+            .count();
+        if self.refuses == Some(round) {
+            return Err(Error::ProviderError {
+                status: 402,
+                body: "pay".into(),
+            });
+        }
+        let offered = context.tools.iter().map(|tool| tool.name.clone());
+        self.offered.lock().unwrap().push(offered.collect());
+        let id = format!("call-{round}");
+        let reply = match round {
+            1 => {
+                let query = serde_json::json!({"query": "echo"});
+                done(
+                    vec![tool_call(&id, "search_tools", query)],
+                    StopReason::ToolUse,
+                )
+            }
+            round if round < self.rounds => {
+                let args = serde_json::json!({"round": round});
+                done(vec![tool_call(&id, "echo", args)], StopReason::ToolUse)
+            }
+            _ => done(vec![Content::text("done")], StopReason::Stop),
+        };
+        Ok(Box::pin(stream::iter([Ok(reply)])))
+    }
+}
+
+/// The rows of a run, without their times.
+fn rows(messages: &[Message]) -> Vec<Value> {
+    let rows = messages.iter().map(|message| {
+        let mut row = serde_json::to_value(message).unwrap();
+        row.as_object_mut().unwrap().remove("timestamp");
+        row
+    });
+    rows.collect()
+}
+
+/// Whichever round is refused, the turn ends with the rows, the notes, the tools
+/// and the round count of one that nothing stopped, and no tool runs again.
+#[tokio::test]
+async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
+    const ROUNDS: usize = 14;
+    let ran = Arc::new(AtomicUsize::new(0));
+    let config = |worker: Arc<Worker>| {
+        let mut tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(EchoTool { ran: ran.clone() })];
+        for index in 0..12 {
+            tools.push(Arc::new(NamedTool(format!("other_{index}"))));
+        }
+        AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test system")
+            .with_provider(worker)
+            .with_tools(tools)
+            .with_tool_discovery(true)
+            .with_max_turns(ROUNDS as u32)
+    };
+    let request = || vec![user("work")];
+
+    let whole = Worker::new(ROUNDS, None);
+    let expected = ocean_runtime::run_agent_with_history(&config(whole.clone()), request(), None)
+        .await
+        .unwrap();
+    assert_eq!(ran.swap(0, Ordering::SeqCst), ROUNDS - 2);
+    let notes = expected.messages.iter();
+    let notes = notes.filter(|message| message.is_runtime_note()).count();
+    assert_eq!(notes, 2, "one warning and the last call to answer");
+
+    for refused in 2..=ROUNDS {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let first = config(Worker::new(ROUNDS, Some(refused)));
+        let error = ocean_runtime::run_agent_with_history(&first, request(), Some(sink)).await;
+        assert!(error.is_err());
+        let mut saved = request();
+        for event in collect_events(&mut events) {
+            if let AgentEvent::TurnCheckpoint { messages, .. } = event {
+                saved.extend(messages);
+            }
+        }
+
+        let next = Worker::new(ROUNDS, None);
+        let mut goes_on = config(next.clone());
+        goes_on.rounds_done = refused as u32 - 1;
+        let run = ocean_runtime::run_agent_with_history(&goes_on, saved, None)
+            .await
+            .unwrap();
+        assert_eq!(rows(&run.messages), rows(&expected.messages), "{refused}");
+        assert_eq!(run.model_rounds, expected.model_rounds, "{refused}");
+        assert_eq!(run.stop_reason, expected.stop_reason, "{refused}");
+        assert_eq!(ran.swap(0, Ordering::SeqCst), ROUNDS - 2, "{refused}");
+        let offered = next.offered.lock().unwrap();
+        let without_a_stop = whole.offered.lock().unwrap();
+        assert_eq!(offered[..], without_a_stop[refused - 1..], "{refused}");
+    }
+}

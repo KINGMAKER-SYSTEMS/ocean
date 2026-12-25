@@ -107,6 +107,10 @@ pub struct Session {
     /// The provider route that actually ran (see [`Session::effective_model`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_provider: Option<String>,
+    /// `provider/model` of the last turn that finished. A turn whose provider
+    /// stops goes on here first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finished_route: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +197,8 @@ struct SessionWire {
     effective_model: Option<String>,
     #[serde(default)]
     effective_provider: Option<String>,
+    #[serde(default)]
+    finished_route: Option<String>,
     #[serde(default)]
     last_turn_status: Option<String>,
     #[serde(default)]
@@ -302,6 +308,7 @@ impl From<SessionWire> for Session {
             reroute_reason: raw.reroute_reason,
             effective_model: raw.effective_model,
             effective_provider: raw.effective_provider,
+            finished_route: raw.finished_route,
             last_turn_status: raw.last_turn_status,
             last_turn_error: raw.last_turn_error,
             model_rounds: raw.model_rounds,
@@ -371,6 +378,7 @@ impl Session {
             reroute_reason: None,
             effective_model: None,
             effective_provider: None,
+            finished_route: None,
             last_turn_status: None,
             last_turn_error: None,
             model_rounds: 0,
@@ -419,6 +427,14 @@ impl Session {
                 .get_or_insert(self.messages.len());
         }
         self.updated_ms = ocean_protocol::now_ms();
+    }
+
+    /// The rows after the accepted request of the latest turn start here.
+    pub(crate) fn turn_start(&self) -> anyhow::Result<usize> {
+        let turn = self.durable_turn.as_ref();
+        turn.and_then(|turn| turn.accepted_user_boundary)
+            .filter(|&start| start <= self.messages.len())
+            .context("the session is missing its accepted user turn")
     }
 
     /// The messages the next request is built from: one message stands for those
@@ -1806,6 +1822,7 @@ mod history_search_tests {
             reroute_reason: None,
             effective_model: None,
             effective_provider: None,
+            finished_route: None,
             last_turn_status: None,
             last_turn_error: None,
             model_rounds: 0,

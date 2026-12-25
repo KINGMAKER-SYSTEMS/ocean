@@ -44,26 +44,6 @@ async fn prompt_fails_over_degraded_primary_to_ready_alternate_and_succeeds() {
     let _ = std::fs::remove_dir_all(config_dir);
 }
 
-#[test]
-fn mesh_fallback_compatibility_skips_native_cli_with_client_tools() {
-    let native = provider_config(ProviderId::Grok, "grok-4.7", false);
-    let api = provider_config(ProviderId::Ollama, "fixture", false);
-    let control =
-        PromptControl::yolo(true).with_extra_tools(vec![tool("plugin__factory__fixture")]);
-    let selected = compatible_fallback(vec![native.clone(), api], &control, ".")
-        .expect("the API route can serve the turn");
-    assert_eq!(
-        selected.provider_config.selection.provider,
-        ProviderId::Ollama
-    );
-    assert!(compatible_fallback(vec![native.clone()], &control, ".").is_none());
-
-    let unrestricted = PromptControl::yolo(true);
-    let selected = compatible_fallback(vec![native], &unrestricted, ".")
-        .expect("an unrestricted turn can still use the native route");
-    assert_eq!(selected.model.api, "native-cli");
-}
-
 #[tokio::test]
 async fn mesh_fallback_keeps_factory_tools_and_reports_unavailable_without_an_alternate() {
     for fallback in ["cursor/auto,ollama/fixture", "cursor/auto"] {
@@ -244,7 +224,7 @@ async fn restricted_agent_fallback_reports_login_refusal_and_unresolved_model() 
     assert_eq!(response.code, Some(401));
     assert_eq!(
         response.terminal_error.as_deref(),
-        Some("deepseek-v4-pro is not available (provider refused login)"),
+        Some("deepseek-v4-pro is not available (login rejected) and this agent allows no stand-in"),
     );
     assert_eq!(
         *runtime.test_dispatch_attempts.lock().unwrap(),
@@ -273,10 +253,13 @@ async fn agent_fallback_reports_both_failures_after_a_selection_reroute() {
         )
         .await;
     let error = response.terminal_error.as_deref().expect("terminal error");
-    assert!(error.contains("deepseek-v4-pro could not run"), "{error}");
+    assert!(
+        error.contains("deepseek-v4-pro is not available"),
+        "{error}"
+    );
     assert!(error.contains("missing credential"), "{error}");
     assert!(
-        error.contains("fixture is not available (server error)"),
+        error.ends_with("Also refused: fixture (server error)"),
         "{error}"
     );
     assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["ollama"]);
@@ -1198,7 +1181,7 @@ fn selection_failover_passes_a_ready_primary_through_unchanged() {
         ready.clone(),
         &env,
         &PromptControl::yolo(false),
-        ".",
+        None,
     )
     .expect("ready primary must resolve");
     assert_eq!(
@@ -1215,19 +1198,21 @@ fn selection_failover_passes_a_ready_primary_through_unchanged() {
 #[test]
 fn selection_failover_routes_degraded_primary_to_ready_alternate() {
     // Primary deepseek has no credential here (degraded), but a Claude Code
-    // OAuth bearer is present — the default fallback order leads with
-    // claude-sonnet-5 (now ProviderId::ClaudeCode).
+    // OAuth bearer is present.
     let degraded = state_from_provider_config(provider_config(
         ProviderId::DeepSeek,
         "deepseek-v4-pro",
         false,
     ));
-    let env = provider_env(&[("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer")]);
+    let env = provider_env(&[
+        ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
+        ("OCEAN_PROVIDER_FALLBACK", "claude-sonnet-5-6"),
+    ]);
     let out = AgentRuntime::resolve_turn_state_with_failover(
         degraded,
         &env,
         &PromptControl::yolo(false),
-        ".",
+        None,
     )
     .expect("a ready alternate must be selected");
     assert_eq!(
@@ -1257,7 +1242,7 @@ fn selection_failover_errors_clearly_when_all_providers_degraded() {
         degraded,
         &env,
         &PromptControl::yolo(false),
-        ".",
+        None,
     )
     .expect_err("no ready provider anywhere must be an error");
     assert!(
@@ -1290,60 +1275,10 @@ fn selection_failover_honors_env_override_order() {
         degraded,
         &env,
         &PromptControl::yolo(false),
-        ".",
+        None,
     )
     .unwrap();
     assert_eq!(out.provider_config.selection.provider, ProviderId::DeepSeek);
-}
-
-fn provider_refusal_error(status: u16) -> anyhow::Error {
-    TurnFailure {
-        stdout: String::new(),
-        stderr: String::new(),
-        streamed_output: false,
-        usage: TokenUsage::default(),
-        model_rounds: 0,
-        error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
-            status,
-            body: "synthetic refusal".into(),
-        })),
-    }
-    .into()
-}
-
-#[test]
-fn provider_refusal_classification_preserves_wrapped_status_and_ignores_other_errors() {
-    for status in [401, 403] {
-        assert_eq!(
-            auth_rejection_status(&provider_refusal_error(status)),
-            Some(status)
-        );
-        assert_eq!(
-            auth_rejection_status(&unwrap_turn_failure(provider_refusal_error(status))),
-            Some(status)
-        );
-        let exhausted = anyhow::Error::new(AgentError::Provider(
-            ocean_protocol::Error::RetryExhausted {
-                attempts: 3,
-                retry_after: None,
-                source: Box::new(ocean_protocol::Error::ProviderError {
-                    status,
-                    body: "synthetic refusal".into(),
-                }),
-            },
-        ));
-        assert_eq!(auth_rejection_status(&exhausted), Some(status));
-    }
-    for status in [400, 404, 422, 429, 500, 503] {
-        assert_eq!(auth_rejection_status(&provider_refusal_error(status)), None);
-    }
-    for error in [AgentError::Timeout { secs: 300 }, AgentError::Cancelled] {
-        assert_eq!(auth_rejection_status(&anyhow::Error::new(error)), None);
-    }
-    assert_eq!(
-        auth_rejection_status(&anyhow::anyhow!("synthetic session failure")),
-        None
-    );
 }
 
 /// Rests the login `token` of `provider`, or ends the rest.
@@ -1376,7 +1311,7 @@ fn provider_refusal_keeps_a_login_from_standing_in_but_not_from_an_explicit_turn
             state_from_provider_config(provider_config(provider, model, ready)),
             &env,
             &PromptControl::yolo(false),
-            ".",
+            None,
         )
         .map(|state| state.provider_config.selection.provider)
     };
@@ -1395,13 +1330,20 @@ fn provider_refusal_keeps_a_login_from_standing_in_but_not_from_an_explicit_turn
     assert_eq!(select(degraded(), order), Ok(ProviderId::ClaudeCode));
 }
 
-/// A native CLI can have changed files before it reports a spent account.
-/// Its launch counts as output, so the turn stays on that provider.
+/// A native CLI can have changed files before it reports a spent account. The turn
+/// moves on only when the program refused before it did anything.
 #[tokio::test]
-async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
+async fn a_spent_native_cli_hands_over_only_before_its_first_step() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Got {
+        Nothing,
+        Launch,
+        Step,
+        Tokens,
+    }
     struct SpentCli {
         error: &'static str,
-        launched: bool,
+        got: Got,
     }
     #[async_trait]
     impl ocean_protocol::Provider for SpentCli {
@@ -1412,17 +1354,30 @@ async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
             _options: &ocean_protocol::StreamOptions,
         ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
             let error = ocean_protocol::Error::Other(self.error.into());
-            if !self.launched {
+            if self.got == Got::Nothing {
                 return Err(error);
             }
-            Ok(Box::pin(futures::stream::iter(vec![
-                Ok(ocean_protocol::AssistantMessageEvent::NativeToolStart {
-                    id: "native-cli".into(),
-                    name: "delegation".into(),
-                    arguments: serde_json::json!({}),
-                }),
-                Err(error),
-            ])))
+            let start = |id: &str| ocean_protocol::AssistantMessageEvent::NativeToolStart {
+                id: id.into(),
+                name: "fixture".into(),
+                arguments: serde_json::json!({}),
+            };
+            let mut events = vec![Ok(start("native-cli"))];
+            match self.got {
+                Got::Step => events.push(Ok(start("edit-1"))),
+                Got::Tokens => {
+                    let usage = ocean_protocol::Usage {
+                        output: 5,
+                        ..Default::default()
+                    };
+                    events.push(Ok(ocean_protocol::AssistantMessageEvent::NativeProgress {
+                        usage,
+                    }));
+                }
+                Got::Nothing | Got::Launch => {}
+            }
+            events.push(Err(error));
+            Ok(Box::pin(futures::stream::iter(events)))
         }
     }
 
@@ -1430,23 +1385,28 @@ async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
         "native CLI usage balance exhausted (status 402 Payment Required)",
         "antigravity quota exhausted; resets in 4h",
     ] {
-        for (launched, attempts) in [(false, 2), (true, 1)] {
+        for (got, moves_on) in [
+            (Got::Nothing, true),
+            (Got::Launch, true),
+            (Got::Step, false),
+            (Got::Tokens, false),
+        ] {
             let mut runtime = provider_refusal_runtime(
                 "spent-native-cli",
                 provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
             );
             runtime.test_turn_provider =
-                Some(TestCompactProvider(Arc::new(SpentCli { error, launched })));
+                Some(TestCompactProvider(Arc::new(SpentCli { error, got })));
             let result = runtime
                 .prompt(
                     provider_refusal_prompt(&runtime),
                     PromptControl::yolo(false),
                 )
                 .await;
-            assert_eq!(result.ok, !launched, "{}", result.stderr);
+            assert_eq!(result.ok, moves_on, "{}", result.stderr);
             assert_eq!(
                 runtime.test_dispatch_attempts.lock().unwrap().len(),
-                attempts,
+                1 + usize::from(moves_on),
                 "{error}"
             );
             std::fs::remove_dir_all(&runtime.config_dir).unwrap();
@@ -1472,12 +1432,7 @@ async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_f
             PromptControl::yolo(false).without_tools(),
         )
         .await;
-    assert!(!refused.ok);
-    assert!(refused.stderr.contains("status 401"));
-    assert_eq!(
-        *runtime.test_dispatch_attempts.lock().unwrap(),
-        [ProviderId::Google.as_str()]
-    );
+    assert!(refused.ok, "{}", refused.stderr);
     *runtime.state.write().unwrap() = state_from_provider_config(provider_config(
         ProviderId::DeepSeek,
         "deepseek-v4-pro",
@@ -1499,11 +1454,7 @@ async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_f
     );
     assert_eq!(
         *runtime.test_dispatch_attempts.lock().unwrap(),
-        [
-            ProviderId::Google.as_str(),
-            ProviderId::DeepSeek.as_str(),
-            ProviderId::Fake.as_str()
-        ]
+        ["google", "fake", "deepseek", "fake"]
     );
     assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
     let detail = runtime.session_detail(later.session_id.unwrap()).unwrap();
@@ -1533,17 +1484,16 @@ async fn provider_refusal_alternate_dispatch_is_excluded_from_the_next_turn() {
     runtime
         .test_dispatch_status
         .insert(ProviderId::ClaudeCode.as_str(), 401);
-    let refused = runtime
+    let third = runtime
         .prompt(
             provider_refusal_prompt(&runtime),
             PromptControl::yolo(false).without_tools(),
         )
         .await;
-    assert!(!refused.ok, "one refused alternate is final");
-    assert!(refused.stderr.contains("status 401"));
+    assert!(third.ok, "the third route serves: {}", third.stderr);
     assert_eq!(
         *runtime.test_dispatch_attempts.lock().unwrap(),
-        [ProviderId::Google.as_str(), ProviderId::ClaudeCode.as_str()]
+        ["google", "claude-code", "fake"]
     );
     assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
 
@@ -1560,12 +1510,7 @@ async fn provider_refusal_alternate_dispatch_is_excluded_from_the_next_turn() {
     );
     assert_eq!(
         *runtime.test_dispatch_attempts.lock().unwrap(),
-        [
-            ProviderId::Google.as_str(),
-            ProviderId::ClaudeCode.as_str(),
-            ProviderId::Google.as_str(),
-            ProviderId::Fake.as_str()
-        ]
+        ["google", "claude-code", "fake", "google", "fake"]
     );
     let detail = runtime.session_detail(served.session_id.unwrap()).unwrap();
     assert_eq!(

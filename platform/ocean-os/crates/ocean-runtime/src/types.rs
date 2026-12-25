@@ -548,6 +548,10 @@ pub struct AgentConfig {
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_options: StreamOptions,
     pub max_turns: u32,
+    /// Rounds of this turn that an earlier run has finished on another route. The
+    /// history ends with them. They count toward `max_turns` and
+    /// [`AgentRun::model_rounds`](crate::AgentRun::model_rounds).
+    pub rounds_done: u32,
     /// Total wall-clock ceiling for one provider round attempt, including
     /// request setup and streaming. The idle timeout applies independently.
     pub turn_timeout_secs: Option<u32>,
@@ -607,6 +611,7 @@ impl AgentConfig {
             thinking_level: None,
             stream_options: StreamOptions::default(),
             max_turns: Self::DEFAULT_MAX_TURNS,
+            rounds_done: 0,
             turn_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
