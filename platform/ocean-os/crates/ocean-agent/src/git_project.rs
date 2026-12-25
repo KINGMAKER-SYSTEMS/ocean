@@ -24,11 +24,16 @@ use ocean_core::{Project, ProjectConfig, ProjectId};
 use ocean_memory::{NoteReach, SqliteMemoryStore};
 use uuid::Uuid;
 
-use crate::{paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page};
+use crate::{
+    git_head_info, paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page,
+};
+
+#[cfg(any(test, feature = "test-observe"))]
+pub mod dead_disk;
 
 /// A folder that has said nothing for so long does not answer.
 const PATIENCE: Duration = Duration::from_secs(3);
-/// When nothing is heard for so long, those that wait behind a folder get more threads.
+/// After so long, the folders that still wait for their turn get as many threads again.
 const PAUSE: Duration = Duration::from_millis(200);
 
 /// Far above any `.git/config`, so that no other file fills the memory.
@@ -166,37 +171,52 @@ fn address(url: &str) -> Option<String> {
 
 /// A folder, as it was when somebody looked.
 #[derive(Debug, Clone)]
-pub(crate) struct Place {
+struct Place {
     /// Without links. As it was named when it does not exist.
     real: PathBuf,
     /// None when it is in no repository.
     checkout: Option<Checkout>,
+    /// None when it does not exist.
+    folder: Option<Folder>,
 }
 
 impl Place {
-    pub(crate) fn look_at(folder: &str) -> Self {
-        let real = Path::new(folder).canonicalize();
-        let checkout = real.as_ref().ok();
+    fn look_at(named: &str) -> Self {
+        let real = Path::new(named).canonicalize();
+        let Some(real) = real.ok().filter(|real| real.is_dir()) else {
+            return Self {
+                real: named.into(),
+                checkout: None,
+                folder: None,
+            };
+        };
+        let (is_checkout, branch) = git_head_info(&real);
         Self {
-            checkout: checkout.and_then(|real| real.ancestors().find_map(Checkout::at)),
-            real: real.unwrap_or_else(|_| folder.into()),
+            checkout: real.ancestors().find_map(Checkout::at),
+            folder: Some(Folder {
+                path: real.clone(),
+                is_checkout,
+                branch,
+            }),
+            real,
         }
     }
 }
 
-/// What is known about the folders of the chats and of the projects.
-#[derive(Debug, Clone)]
-pub(crate) struct GitProjects {
-    known: Arc<Mutex<Known>>,
-    /// [`Place::look_at`], except in a test.
-    look_at: fn(&str) -> Place,
+/// See [`AgentRuntime::folders`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// Without links.
+    pub path: PathBuf,
+    /// Whether it is the top folder of a working copy.
+    pub is_checkout: bool,
+    /// What is checked out there: see [`git_head_info`].
+    pub branch: Option<String>,
 }
 
-impl Default for GitProjects {
-    fn default() -> Self {
-        Self::with(Place::look_at)
-    }
-}
+/// What is known about the folders of the chats and of the projects.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GitProjects(Arc<Mutex<Known>>);
 
 #[derive(Debug, Default)]
 struct Known {
@@ -231,17 +251,10 @@ impl Drop for Looking {
 }
 
 impl GitProjects {
-    pub(crate) fn with(look_at: fn(&str) -> Place) -> Self {
-        Self {
-            known: Arc::default(),
-            look_at,
-        }
-    }
-
     /// Never hold this while the disk is asked: one that does not answer would
     /// stop everybody.
     fn known(&self) -> MutexGuard<'_, Known> {
-        lock(&self.known)
+        lock(&self.0)
     }
 
     /// Look at these folders now. One that does not answer is left out, now and until it
@@ -259,22 +272,30 @@ impl GitProjects {
         let mut open: HashSet<String> = folders.iter().cloned().collect();
         let waiting = Arc::new(Mutex::new(VecDeque::from(folders)));
         let (tell, told) = mpsc::channel();
-        let mut threads = 1;
+        let mut threads = 0;
         let mut heard = Instant::now();
+        let mut help_at = heard;
         while !open.is_empty() && heard.elapsed() < PATIENCE {
-            let left = lock(&waiting).len();
-            for _ in 0..threads.min(left) {
-                self.start_looking(&waiting, &tell);
-                heard = Instant::now();
+            let now = Instant::now();
+            if now >= help_at {
+                help_at = now + PAUSE;
+                let more = lock(&waiting).len().min(threads.max(1));
+                let started = (0..more).take_while(|_| self.start_looking(&waiting, &tell));
+                let started = started.count();
+                threads += started;
+                if started > 0 {
+                    heard = now;
+                }
+                if threads == 0 {
+                    break;
+                }
             }
-            threads *= 2;
-            while let Ok((folder, place)) = told.recv_timeout(PAUSE) {
+            if let Ok((folder, place)) =
+                told.recv_timeout(help_at.saturating_duration_since(Instant::now()))
+            {
                 open.remove(&folder);
                 found.insert(folder, place);
                 heard = Instant::now();
-                if open.is_empty() {
-                    break;
-                }
             }
         }
         // Nobody asks for these any more, should a thread come back.
@@ -288,12 +309,13 @@ impl GitProjects {
         found
     }
 
-    /// Look at one waiting folder after the other, on a new thread.
+    /// Look at one waiting folder after the other, on a new thread. False when there is
+    /// none to be had.
     fn start_looking(
         &self,
         waiting: &Arc<Mutex<VecDeque<String>>>,
         tell: &mpsc::Sender<(String, Place)>,
-    ) {
+    ) -> bool {
         let (git, waiting, tell) = (self.clone(), waiting.clone(), tell.clone());
         let look = move || loop {
             let Some(folder) = lock(&waiting).pop_front() else {
@@ -303,9 +325,10 @@ impl GitProjects {
             let _ = tell.send((folder, place));
         };
         let thread = thread::Builder::new().name("ocean-folders".into());
-        if let Err(error) = thread.spawn(look) {
-            tracing::warn!(%error, "nobody can look at the folders of the projects");
-        }
+        let started = thread.spawn(look);
+        started
+            .inspect_err(|error| tracing::warn!(%error, "no thread to look at folders with"))
+            .is_ok()
     }
 
     fn look(&self, folder: &str) -> Place {
@@ -323,7 +346,9 @@ impl GitProjects {
                 number,
             }
         };
-        let place = (self.look_at)(folder);
+        #[cfg(any(test, feature = "test-observe"))]
+        dead_disk::wait_for(folder);
+        let place = Place::look_at(folder);
         drop(looking);
         self.known().places.insert(folder.into(), place.clone());
         place
@@ -409,7 +434,7 @@ impl ProjectIndex {
 
     /// With the folder that it is registered for.
     fn registered_for<'p>(&self, place: &'p Place) -> Option<(&'p Path, &Project)> {
-        let Place { real, checkout } = place;
+        let Place { real, checkout, .. } = place;
         let is_inside = |folder: &&Path| {
             let checkout = checkout.as_ref();
             checkout.is_some_and(|checkout| folder.starts_with(&checkout.top))
@@ -494,6 +519,15 @@ impl ProjectIndex {
 }
 
 impl AgentRuntime {
+    /// These folders at this moment, by the names that were asked for. One that is not
+    /// there or whose disk does not answer is missing. Blocks, but not for ever: whoever
+    /// looks at the folder of a chat or a project in another way may wait for ever.
+    pub fn folders(&self, named: Vec<String>) -> HashMap<String, Folder> {
+        let places = self.git_projects.read(named).into_iter();
+        let there = places.filter_map(|(name, place)| Some((name, place.folder?)));
+        there.collect()
+    }
+
     /// Which project each of these folders belongs to. A folder is looked at once and
     /// then kept, so that a list of chats does not wait for the disk.
     pub fn project_index(&self, folders: Vec<String>) -> anyhow::Result<ProjectIndex> {

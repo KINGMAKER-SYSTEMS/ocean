@@ -1,15 +1,8 @@
 //! A Git repository in which somebody chats is a project.
 
 use super::*;
-use crate::git_project::{GitProjects, Place};
-use std::{
-    fs,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
-    },
-    time::{Duration, Instant},
-};
+use crate::dead_disk::DeadDisk;
+use std::{fs, time::Duration};
 
 pub(super) struct Fixture {
     pub(super) temp: tempfile::TempDir,
@@ -311,26 +304,9 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     assert_eq!(in_a_list().unwrap(), moved);
 }
 
-static DISK: Mutex<()> = Mutex::new(());
-/// How often somebody has begun to look at a folder there while it did not answer.
-static LOOKS: AtomicUsize = AtomicUsize::new(0);
-const TOO_LONG: Duration = Duration::from_secs(60);
-
-/// The folders whose names begin with `dead` are on a disk that does not answer while
-/// somebody holds [`DISK`].
-fn look_at(folder: &str) -> Place {
-    if folder.contains("/dead") && DISK.try_lock().is_err() {
-        LOOKS.fetch_add(1, Ordering::Relaxed);
-        let begun = Instant::now();
-        while DISK.try_lock().is_err() && begun.elapsed() < TOO_LONG {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    Place::look_at(folder)
-}
-
-/// Only the first to ask wait for such a disk, and nobody loses a project that is on
-/// another one, not even in the folder beside. The one that is there can be removed.
+/// Only the first to ask wait for a disk that does not answer, and nobody loses a project
+/// that is on another one, not even in the folder beside. The one that is there can be
+/// removed.
 #[tokio::test]
 async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
     let mut fixture = super::saved_notes::with_store();
@@ -344,13 +320,13 @@ async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
     }
     let app = fixture.register("app");
     let dead = fixture.register("dead");
-    fixture.runtime.git_projects = GitProjects::with(look_at);
+    // As after a start, when nobody has looked at anything.
+    fixture.runtime.git_projects = Default::default();
     let runtime = &fixture.runtime;
     assert_eq!(fixture.listed().len(), 6);
-    let looks = || LOOKS.load(Ordering::Relaxed);
 
-    let does_not_answer = DISK.lock().unwrap();
-    let begun = Instant::now();
+    let disk = DeadDisk::with("/dead");
+    let looks = || disk.looks().0;
     let linked = fixture.path("linked");
     let owner = runtime.owning_project_for_root(&linked);
     assert_eq!(owner, Some(app.clone()));
@@ -372,14 +348,31 @@ async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
     assert!(runtime.delete_project(dead.id).unwrap());
     assert_eq!(runtime.list_projects().unwrap(), [app]);
     assert_eq!(looks(), 4);
-    assert!(begun.elapsed() < TOO_LONG);
 
-    drop(does_not_answer);
+    drop(disk);
     let is_back = async || {
         while runtime.notes_in(&folder).await.is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let is_back = tokio::time::timeout(TOO_LONG, is_back());
+    let is_back = tokio::time::timeout(Duration::from_secs(60), is_back());
     is_back.await.expect("the disk answers again");
+}
+
+/// Each folder of a slow disk answers before anybody would lose patience with it.
+#[test]
+fn many_folders_of_a_slow_disk_are_looked_at_side_by_side() {
+    let fixture = Fixture::new();
+    let names: Vec<_> = (0..40)
+        .map(|n| fixture.path(&format!("slow-{n}")))
+        .collect();
+    for name in &names {
+        fs::create_dir(name).unwrap();
+    }
+    let disk = DeadDisk::slow("/slow-", Duration::from_millis(50));
+    let found = fixture.runtime.folders(names.clone());
+    assert_eq!(found.len(), names.len());
+    let (looks, at_once) = disk.looks();
+    assert_eq!(looks, names.len());
+    assert!(at_once > 1, "one after the other");
 }

@@ -8,9 +8,10 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use ocean_agent::Folder;
 use ocean_core::{Project, ProjectConfig, ProjectId, ProjectResponse};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Per-command wall-clock budget for every git subprocess spawned while
 /// enriching a project listing. On expiry the child is killed and reaped, so
@@ -120,7 +121,9 @@ pub(super) async fn projects_list(
     });
     match page.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(page) => {
-            let projects_json = enrich_projects(&page.items).await;
+            let folders = page.items.iter().map(|it| it.workspace_root.clone());
+            let folders = folders_now(&state.runtime, folders.collect()).await;
+            let projects_json = enrich_projects(&page.items, &folders).await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -144,7 +147,21 @@ pub(super) async fn projects_list(
     }
 }
 
-async fn enrich_projects(projects: &[Project]) -> Vec<serde_json::Value> {
+/// [`ocean_agent::AgentRuntime::folders`], off the async threads: one that waits for a
+/// disk that does not answer is lost to the daemon.
+pub(super) async fn folders_now(
+    runtime: &ocean_agent::AgentRuntime,
+    named: Vec<String>,
+) -> HashMap<String, Folder> {
+    let runtime = runtime.clone();
+    let look = tokio::task::spawn_blocking(move || runtime.folders(named));
+    look.await.unwrap_or_default()
+}
+
+async fn enrich_projects(
+    projects: &[Project],
+    folders: &HashMap<String, Folder>,
+) -> Vec<serde_json::Value> {
     // Enrich concurrently under a small bound so one slow checkout does
     // not serialize the whole page behind it. Handles are awaited in
     // spawn order, so the response preserves the page's newest-first
@@ -156,10 +173,11 @@ async fn enrich_projects(projects: &[Project]) -> Vec<serde_json::Value> {
     for p in projects {
         let permit = semaphore.clone().acquire_owned();
         let project = p.clone();
+        let folder = folders.get(&p.workspace_root).cloned();
         handles.push(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             async move {
                 let _permit = permit.await;
-                enriched_project_json(&project).await
+                enriched_project_json(&project, folder).await
             },
         )));
     }
@@ -264,22 +282,18 @@ pub(super) async fn project_create(
 
 /// Build a project JSON value with live git fields computed on its
 /// `workspace_root`. Git is only started for a registered project: there can be
-/// many repositories with chats, and the list must not wait for each. Non-repo or
-/// any failure → nulls/empty vec — the surface hides git chrome when the fields are absent.
-async fn enriched_project_json(project: &Project) -> serde_json::Value {
+/// many repositories with chats, and the list must not wait for each. Non-repo, a
+/// `folder` that is gone or does not answer, or any failure → nulls/empty vec — the
+/// surface hides git chrome when the fields are absent.
+async fn enriched_project_json(project: &Project, folder: Option<Folder>) -> serde_json::Value {
     let mut j = serde_json::to_value(project).unwrap_or(json!({}));
 
     let proj_root = &project.workspace_root;
     let root_path = std::path::Path::new(proj_root);
 
-    // -- git_branch (pure filesystem) ------------------------------------
-    let (is_repo, git_branch) = if !proj_root.is_empty() {
-        ocean_agent::git_head_info(root_path)
-    } else {
-        (false, None)
-    };
-    j["git_branch"] = json!(git_branch);
-    let ask_git = is_repo && !project.implicit;
+    let folder = folder.filter(|folder| folder.is_checkout);
+    j["git_branch"] = json!(folder.as_ref().and_then(|folder| folder.branch.as_ref()));
+    let ask_git = folder.is_some() && !project.implicit;
 
     // -- git_dirty (subprocess, bounded + reaped) ------------------------
     let git_dirty: Option<bool> = if ask_git {
@@ -725,6 +739,17 @@ esac
                 .collect()
         }
 
+        fn folders(&self) -> HashMap<String, Folder> {
+            let folder = |root: &std::path::PathBuf| Folder {
+                path: root.clone(),
+                is_checkout: true,
+                branch: Some("main".into()),
+            };
+            let named = |root: &std::path::PathBuf| root.to_string_lossy().into_owned();
+            let roots = self.roots.iter();
+            roots.map(|root| (named(root), folder(root))).collect()
+        }
+
         fn started(&self) -> Vec<u32> {
             self.roots
                 .iter()
@@ -800,7 +825,8 @@ esac
         let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
         std::env::set_var("PATH", fixture.root.path());
         let projects = fixture.projects();
-        let task = tokio::spawn(async move { enrich_projects(&projects).await });
+        let folders = fixture.folders();
+        let task = tokio::spawn(async move { enrich_projects(&projects, &folders).await });
         assert!(await_condition(|| fixture.started().len() == 4).await);
         assert!(fixture.roots[4..]
             .iter()
@@ -830,7 +856,8 @@ esac
         std::env::set_var("PATH", fixture.root.path());
         let projects = fixture.projects();
         let listed = projects.clone();
-        let task = tokio::spawn(async move { enrich_projects(&listed).await });
+        let folders = fixture.folders();
+        let task = tokio::spawn(async move { enrich_projects(&listed, &folders).await });
         assert!(await_condition(|| task.is_finished()).await);
         let output = task.await.unwrap();
         assert_eq!(output.len(), projects.len());
