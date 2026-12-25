@@ -610,14 +610,24 @@ impl Work {
         }
     }
 
-    /// Moves a finished copy here first, so that half of one never looks whole. The
-    /// rename needs no new folder, so it also works on a full disk.
+    /// Moves a finished copy here first, so that half of one never looks whole. A full
+    /// APFS disk has no room for the new name. There the copy goes where it is, and its
+    /// list goes first: nothing is restored from a copy without one. If this is
+    /// interrupted, the rest keeps its name and goes with the next old copies.
     fn remove(&self, copy: &Path) -> Result<()> {
-        match fs::remove_dir_all(&self.0) {
+        let gone = |removed: std::io::Result<()>| match removed {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => fs::rename(copy, &self.0).and_then(|()| fs::remove_dir_all(&self.0)),
-        }
-        .with_context(|| format!("removing {}", copy.display()))
+            _ => Ok(()),
+        };
+        gone(fs::remove_dir_all(&self.0))
+            .and_then(|()| match fs::rename(copy, &self.0) {
+                Err(error) if error.kind() == ErrorKind::StorageFull => {
+                    gone(fs::remove_file(copy.join(LIST)))?;
+                    fs::remove_dir_all(copy)
+                }
+                moved => moved.and_then(|()| fs::remove_dir_all(&self.0)),
+            })
+            .with_context(|| format!("removing {}", copy.display()))
     }
 }
 

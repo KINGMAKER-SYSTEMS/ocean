@@ -71,6 +71,8 @@ impl Ocean {
             let copy = places.copies.join(format!("{number:06}-{time}"));
             write(&copy.join(format!("copy-{number}.gz")), &file, age);
         }
+        let now = Utc::now().to_rfc3339();
+        write(&places.copies.join("last-check"), now.as_bytes(), HOUR);
         write(
             &places.copies.join("2019-07-holiday/photo"),
             &file,
@@ -471,6 +473,36 @@ fn a_build_is_left_alone_while_an_update_runs() {
     assert!(elsewhere.join("CACHEDIR.TAG").exists());
 }
 
+/// On a full disk the first files go without the lock. As soon as there is room, this has
+/// it or an update does.
+#[test]
+fn what_is_left_of_a_build_belongs_to_the_update_that_began_meanwhile() {
+    let ocean = Ocean::new(temporary(), 1);
+    let home = ocean.folder.path();
+    let path = home.join(PROGRAMS).join("update/.lock");
+    let lock = || UpdateLock {
+        path: path.clone(),
+        held: false,
+    };
+    let part = home.join("part");
+    for name in ["a", "b/c", "b/d/e"] {
+        write(&part.join(name), b"x", MINUTE);
+    }
+    fs::create_dir(&path).unwrap();
+    assert!(!empty(&part, &mut lock()).unwrap());
+    let left = ocean.files();
+    assert!(["a", "c", "e"].iter().all(|name| left.contains(*name)));
+    fs::remove_dir(&path).unwrap();
+
+    let mut mine = lock();
+    assert!(empty(&part, &mut mine).unwrap());
+    assert!(mine.held && path.exists());
+    let left = ocean.files();
+    assert!(!["a", "c", "e"].iter().any(|name| left.contains(*name)));
+    drop(mine);
+    assert!(!path.exists());
+}
+
 /// A disk of 100 MB with the usual file system, which goes with it.
 struct SmallDisk {
     folder: TempDir,
@@ -562,6 +594,22 @@ async fn on_a_full_disk_the_build_still_goes_before_anything_else() {
     disk.fill();
     let build = ["CACHEDIR.TAG", "build-of-the-updater"];
     assert_eq!(ocean.deleted().await, build);
+    assert!(!ocean.is_over());
+}
+
+/// An Ocean from npm has no build that could make the first room.
+#[tokio::test]
+async fn on_a_full_disk_the_oldest_copy_goes_alone_if_that_is_enough() {
+    let Some(disk) = SmallDisk::new() else {
+        eprintln!("skipped: no small disk can be made here");
+        return;
+    };
+    let mut ocean = Ocean::new(tempfile::tempdir_in(disk.root()).unwrap(), u64::MAX);
+    fs::remove_dir_all(ocean.target()).unwrap();
+    ocean.keeper.look().await;
+    ocean.keeper.limit = Some(ocean.limited() - FILE / 2);
+    disk.fill();
+    assert_eq!(ocean.deleted().await, ["copy-1.gz"]);
     assert!(!ocean.is_over());
 }
 

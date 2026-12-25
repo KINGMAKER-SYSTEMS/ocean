@@ -230,7 +230,8 @@ before #2694 refuse the whole copy. So a new item waits until none of those is
 in use; `needs-you-seen.json` does.
 
 - `remove_before` makes room when the limit for disk space is reached. It never removes
-  the newest copy, and works on a full disk.
+  the newest copy. It works on a full disk, also on APFS, where nothing can be renamed
+  then: there a copy loses its list first, so that nobody restores half of it.
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.
 - Chats are replaced by a rename, so size and time come from the open file.

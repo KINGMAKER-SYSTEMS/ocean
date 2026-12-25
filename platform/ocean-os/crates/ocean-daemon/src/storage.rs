@@ -307,8 +307,6 @@ fn warn(part: &str, result: Result<()>) {
 /// update builds in the same folders, and Cargo never deletes anything there.
 fn remove_build(home: &Path) -> io::Result<()> {
     let build = home.join(BUILD);
-    // As the updater takes it.
-    let lock = home.join(PROGRAMS).join("update/.lock");
     for (target, old) in TARGETS {
         let (target, old) = (build.join(target), build.join(old));
         // What a stopped daemon left of it.
@@ -316,43 +314,92 @@ fn remove_build(home: &Path) -> io::Result<()> {
         if !storage::is_from_cargo(&target) {
             continue;
         }
-        let locked = match fs::create_dir(&lock) {
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            // The updater is gone and left its build, or the disk is full. Then no update
-            // can take the lock either, and none builds without much free space.
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::StorageFull) => {
-                false
-            }
-            locked => {
-                locked?;
-                true
-            }
+        // As the updater takes it.
+        let mut lock = UpdateLock {
+            path: home.join(PROGRAMS).join("update/.lock"),
+            held: false,
         };
         // Deleting takes a while. The updater need not wait for that.
-        let moved = move_build(&target, &old);
-        if locked {
-            fs::remove_dir(&lock)?;
+        if lock.no_update_runs()? && move_build(&target, &old, &mut lock)? {
+            drop(lock);
+            remove_folder(&old)?;
         }
-        moved?;
-        remove_folder(&old)?;
     }
     Ok(())
 }
 
+/// Keeps the updater from starting.
+struct UpdateLock {
+    path: PathBuf,
+    held: bool,
+}
+
+impl UpdateLock {
+    /// Takes the lock if it can. False while an update has it. A full disk has no room
+    /// for it: then no update can take it either, but one can as soon as something is
+    /// deleted. So ask before each step.
+    fn no_update_runs(&mut self) -> io::Result<bool> {
+        if self.held {
+            return Ok(true);
+        }
+        match fs::create_dir(&self.path) {
+            Ok(()) => self.held = true,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            // Not found: the updater is gone and left its build.
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::StorageFull) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        if self.held {
+            warn("updater", fs::remove_dir(&self.path).map_err(Into::into));
+        }
+    }
+}
+
 /// APFS has no room for a new name on a full disk, so there most of the build goes before
-/// the move. Cargo's tag stays until then: without it nobody deletes the rest.
-fn move_build(target: &Path, old: &Path) -> io::Result<()> {
+/// the move. Cargo's tag stays until then: without it nobody deletes the rest. False when
+/// an update began meanwhile.
+fn move_build(target: &Path, old: &Path, lock: &mut UpdateLock) -> io::Result<bool> {
     match fs::rename(target, old) {
         Err(error) if error.kind() == ErrorKind::StorageFull => {}
-        moved => return moved,
+        moved => return moved.map(|()| true),
     }
     for entry in fs::read_dir(target)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
+        if entry.file_type()?.is_dir() && !empty(&entry.path(), lock)? {
+            return Ok(false);
         }
     }
-    fs::rename(target, old)
+    let goes_on = lock.no_update_runs()?;
+    if goes_on {
+        fs::rename(target, old)?;
+    }
+    Ok(goes_on)
+}
+
+/// Deletes what is in the folder, file by file until there is room for the lock. False
+/// when an update began meanwhile.
+fn empty(folder: &Path, lock: &mut UpdateLock) -> io::Result<bool> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !lock.no_update_runs()? {
+            return Ok(false);
+        }
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() {
+            fs::remove_file(path)?;
+        } else if lock.held {
+            fs::remove_dir_all(path)?;
+        } else if !empty(&path, lock)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn remove_folder(path: &Path) -> io::Result<()> {
