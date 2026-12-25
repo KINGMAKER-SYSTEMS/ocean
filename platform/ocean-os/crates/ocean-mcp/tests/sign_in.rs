@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ocean_mcp::{Logins, McpServerConfig, McpServers, SignInState};
+use ocean_mcp::{Logins, McpServerConfig, McpServers, SignInPage, SignInState};
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use reqwest::Url;
 use serde_json::{json, Value};
@@ -41,12 +41,15 @@ struct FakeState {
     challenge: String,
     runs: usize,
     token_delay: Duration,
+    initialize_delay: Duration,
     /// What the token endpoint answers instead of a token.
     token_answer: Option<(StatusCode, &'static str)>,
     /// The methods of the tool server that need no login.
     open: &'static [&'static str],
     /// A tool besides `run`.
     new_tool: Option<&'static str>,
+    /// One that only those see who have signed in.
+    private_tool: Option<&'static str>,
     /// What `/mcp` or the token endpoint redirects to.
     redirect: HashMap<&'static str, String>,
     /// Changes to what the two servers say about themselves. Null: nothing.
@@ -99,12 +102,16 @@ async fn answer(
     let login = headers.get("Authorization");
     let login = login.map(|login| login.to_str().unwrap().to_string());
     let body = String::from_utf8(body.to_vec()).unwrap();
-    let is_slow = uri.path() == "/login/token";
+    let delay = {
+        let state = fake.state.lock().unwrap();
+        match uri.path() {
+            "/login/token" => state.token_delay,
+            "/mcp" if body.contains("\"initialize\"") => state.initialize_delay,
+            _ => Duration::ZERO,
+        }
+    };
     let answer = answer_now(&fake, uri, login, body);
-    if is_slow {
-        let delay = fake.state.lock().unwrap().token_delay;
-        tokio::time::sleep(delay).await;
-    }
+    tokio::time::sleep(delay).await;
     answer
 }
 
@@ -145,7 +152,8 @@ fn answer_now(fake: &Fake, uri: Uri, login: Option<String>, body: String) -> Res
             let result = match method {
                 "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
                 "tools/list" => {
-                    let names = ["run"].into_iter().chain(state.new_tool);
+                    let private = state.private_tool.filter(|_| knows_who);
+                    let names = ["run"].into_iter().chain(state.new_tool).chain(private);
                     let tools: Vec<_> = names.map(|name| json!({"name": name})).collect();
                     json!({ "tools": tools })
                 }
@@ -246,12 +254,27 @@ impl Ocean {
 
     async fn signed_in(fake: &Fake) -> Self {
         let ocean = Self::new(fake, |_| {});
-        let sign_in = ocean.servers.sign_in("fake").await.unwrap();
-        let page = &sign_in.authorize_url;
-        sign_in.pasted().accept(&agree(fake, page)).unwrap();
-        sign_in.finish().await.unwrap();
-        ocean.wait_for("ready").await;
+        let page = ocean.servers.begin_sign_in("fake").await.unwrap();
+        ocean.agree_to(fake, &page).await;
         ocean
+    }
+
+    /// The owner agrees on this page, and the sign-in succeeds.
+    async fn agree_to(&self, fake: &Fake, page: &SignInPage) {
+        let agreed = agree(fake, &page.authorize_url);
+        self.servers.paste("fake", &agreed).unwrap();
+        assert_eq!(self.signed_in_or_not().await, SignInState::Succeeded);
+    }
+
+    /// How the sign-in ends.
+    async fn signed_in_or_not(&self) -> SignInState {
+        let ended = async {
+            while self.servers.sign_in_state("fake") == Some(SignInState::Pending) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.servers.sign_in_state("fake").unwrap()
+        };
+        tokio::time::timeout(LIMIT, ended).await.unwrap()
     }
 
     async fn wait_for(&self, state: &str) {
@@ -276,21 +299,24 @@ impl Ocean {
 
     /// Why a sign-in fails that the owner agrees to.
     async fn failed_sign_in(&self, fake: &Fake, iss: &str) -> String {
-        let error = match self.servers.sign_in("fake").await {
-            Err(error) => error,
-            Ok(sign_in) => {
-                let mut callback = Url::parse(&agree(fake, &sign_in.authorize_url)).unwrap();
+        let error = match self.servers.begin_sign_in("fake").await {
+            Err(error) => format!("{error:#}"),
+            Ok(page) => {
+                let mut callback = Url::parse(&agree(fake, &page.authorize_url)).unwrap();
                 let pairs: Vec<_> = callback.query_pairs().into_owned().collect();
                 let others = pairs.into_iter().filter(|(name, _)| name != "iss");
                 let iss = (!iss.is_empty()).then(|| ("iss".to_string(), iss.to_string()));
                 let all = others.chain(iss);
                 callback.query_pairs_mut().clear().extend_pairs(all);
-                sign_in.pasted().accept(callback.as_str()).unwrap();
-                sign_in.finish().await.unwrap_err()
+                self.servers.paste("fake", callback.as_str()).unwrap();
+                match self.signed_in_or_not().await {
+                    SignInState::Failed { message } => message,
+                    state => panic!("{state:?}"),
+                }
             }
         };
         assert!(!self.file().exists());
-        format!("{error:#}")
+        error
     }
 
     fn file(&self) -> PathBuf {
@@ -321,7 +347,8 @@ async fn a_sign_in_registers_ocean_and_connects_with_a_login_for_this_server() {
     let ocean = Ocean::new(&fake, |_| {});
     ocean.wait_for("needs_sign_in").await;
 
-    let sign_in = ocean.servers.sign_in("fake").await.unwrap();
+    let servers = &ocean.servers;
+    let sign_in = servers.begin_sign_in("fake").await.unwrap();
     assert_eq!(sign_in.host, "127.0.0.1");
     let page = form(sign_in.authorize_url.split_once('?').unwrap().1);
     let resource = format!("{}/mcp", fake.origin);
@@ -344,13 +371,9 @@ async fn a_sign_in_registers_ocean_and_connects_with_a_login_for_this_server() {
     let forged = callback.replace(&page["state"], "guessed");
     let answer = reqwest::get(&forged).await.unwrap();
     assert_eq!(answer.status(), 500);
-    assert!(sign_in.pasted().accept(&forged).is_err());
-    let finished = tokio::spawn(sign_in.finish());
+    assert!(servers.paste("fake", &forged).is_err());
     assert_eq!(reqwest::get(callback).await.unwrap().status(), 200);
-    finished.await.unwrap().unwrap();
-
-    // At once, and not only at the next try.
-    ocean.wait_for("ready").await;
+    assert_eq!(ocean.signed_in_or_not().await, SignInState::Succeeded);
     assert_eq!(ocean.call().await.unwrap(), "ran");
     let asked = form(&fake.seen("/login/token")[0]);
     assert_eq!(asked["resource"], resource);
@@ -375,28 +398,24 @@ async fn a_sign_in_registers_ocean_and_connects_with_a_login_for_this_server() {
 async fn an_id_a_port_and_scopes_from_the_settings_are_used_as_they_are() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
-    drop(free);
     let fake = Fake::start().await;
     let ocean = Ocean::new(&fake, |config| {
         config.client_id = Some("12.34".into());
         config.callback_port = NonZeroU16::new(port);
         config.scopes = vec!["a".into(), "b c".into()];
     });
-    let sign_in = ocean.servers.sign_in("fake").await.unwrap();
+    // A sign-in server that knows one address must not be given another.
+    let error = ocean.servers.begin_sign_in("fake").await.unwrap_err();
+    assert!(format!("{error:#}").contains("busy"), "{error:#}");
+    drop(free);
+    let sign_in = ocean.servers.begin_sign_in("fake").await.unwrap();
     let page = form(sign_in.authorize_url.split_once('?').unwrap().1);
     assert_eq!(page["client_id"], "12.34");
     assert_eq!(page["scope"], "a b c");
     let expected = format!("http://localhost:{port}/callback");
     assert_eq!(page["redirect_uri"], expected);
     assert!(fake.seen("/login/register").is_empty());
-    // A sign-in server that knows one address must not be given another.
-    let error = ocean.servers.sign_in("fake").await.err().unwrap();
-    assert!(format!("{error:#}").contains("busy"), "{error:#}");
-    sign_in
-        .pasted()
-        .accept(&agree(&fake, &sign_in.authorize_url))
-        .unwrap();
-    sign_in.finish().await.unwrap();
+    ocean.agree_to(&fake, &sign_in).await;
     assert_eq!(form(&fake.seen("/login/token")[0])["client_id"], "12.34");
 }
 
@@ -424,12 +443,12 @@ async fn a_server_of_the_older_version_signs_people_in_itself() {
     let fake = Fake::start().await;
     fake.set(|state| state.resource = Some(Value::Null));
     let ocean = Ocean::new(&fake, |_| {});
-    let sign_in = ocean.servers.sign_in("fake").await.unwrap();
+    let sign_in = ocean.servers.begin_sign_in("fake").await.unwrap();
     let agreed = format!("{}/authorize?", fake.origin);
     assert!(sign_in.authorize_url.starts_with(&agreed));
     let callback = agree(&fake, &sign_in.authorize_url).replace("%2Flogin", "");
-    sign_in.pasted().accept(&callback).unwrap();
-    sign_in.finish().await.unwrap();
+    ocean.servers.paste("fake", &callback).unwrap();
+    assert_eq!(ocean.signed_in_or_not().await, SignInState::Succeeded);
     ocean.wait_for("ready").await;
     assert_eq!(fake.seen("/register").len(), 1);
 }
@@ -493,9 +512,8 @@ async fn a_server_with_a_login_in_its_settings_takes_no_other() {
             .headers
             .insert("Authorization".into(), "${KEY}".into());
     });
-    let error = ocean.servers.sign_in("fake").await.err().unwrap();
+    let error = ocean.servers.begin_sign_in("fake").await.unwrap_err();
     assert!(format!("{error:#}").contains("already hold a login"));
-    assert!(ocean.servers.sign_in("other").await.is_err());
     assert!(fake.state.lock().unwrap().seen.is_empty());
 }
 
@@ -596,15 +614,16 @@ async fn only_a_refusal_of_the_login_itself_ends_it() {
     assert_eq!(ocean.saved(), json!({}));
 }
 
+const ALL: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "tools/list",
+    "tools/call",
+];
+const LISTS: &[&str] = ALL.split_last().unwrap().1;
+
 #[tokio::test]
 async fn a_server_that_wants_a_login_only_for_calls_needs_a_sign_in() {
-    const ALL: &[&str] = &[
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-        "tools/call",
-    ];
-    const LISTS: &[&str] = ALL.split_last().unwrap().1;
     let fake = Fake::start().await;
     fake.set(|state| state.open = LISTS);
     let ocean = Ocean::new(&fake, |_| {});
@@ -621,14 +640,36 @@ async fn a_server_that_wants_a_login_only_for_calls_needs_a_sign_in() {
     fake.set(|state| state.open = ALL);
     assert_eq!(ocean.call().await.unwrap(), "ran");
     assert_eq!(ocean.servers.status()[0].state, "ready");
+}
 
-    fake.set(|state| state.open = LISTS);
-    ocean.call().await.unwrap_err();
-    let page = ocean.servers.begin_sign_in("fake").await.unwrap();
-    let agreed = agree(&fake, &page.authorize_url);
-    ocean.servers.paste("fake", &agreed).unwrap();
-    ocean.wait_for("ready").await;
-    assert_eq!(ocean.call().await.unwrap(), "ran");
+#[tokio::test]
+async fn a_sign_in_succeeds_once_the_server_is_connected_with_it() {
+    let fake = Fake::start().await;
+    fake.set(|state| {
+        state.open = LISTS;
+        state.private_tool = Some("private");
+        state.initialize_delay = Duration::from_millis(300);
+    });
+    for settings_change in [false, true] {
+        let ocean = Ocean::new(&fake, |_| {});
+        ocean.wait_for("ready").await;
+        ocean.call().await.unwrap_err();
+        let page = ocean.servers.begin_sign_in("fake").await.unwrap();
+        if settings_change {
+            let mut slower = ocean.config.clone();
+            slower.timeout_secs = std::num::NonZeroU32::new(90);
+            ocean.servers.apply(vec![slower], Default::default());
+            ocean.wait_for("ready").await;
+        }
+        ocean.agree_to(&fake, &page).await;
+        let listed = ocean.servers.status().remove(0);
+        let tested = ocean.servers.test("fake").await.unwrap();
+        for status in [listed, tested] {
+            assert_eq!(status.state, "ready");
+            assert_eq!(status.tools, ["private", "run"]);
+        }
+        assert_eq!(ocean.call().await.unwrap(), "ran");
+    }
 }
 
 #[tokio::test]
@@ -668,7 +709,7 @@ async fn a_broken_file_of_logins_is_named_and_left_alone() {
     assert!(!reason.contains("hunter2"), "{reason}");
 
     // Before the owner is asked for anything.
-    let error = servers.sign_in("fake").await.err().unwrap();
+    let error = servers.begin_sign_in("fake").await.unwrap_err();
     assert!(format!("{error:#}").contains("mcp-logins.json"));
     let left = std::fs::read_to_string(ocean.file()).unwrap();
     assert!(left.contains("hunter2"));
@@ -694,33 +735,17 @@ async fn a_sign_in_in_the_background_says_how_it_goes_and_a_new_one_takes_its_pl
         .paste("fake", &agree(&fake, &first.authorize_url))
         .is_err());
     assert_eq!(servers.sign_in_state("fake"), Some(SignInState::Pending));
-    let ended = async {
-        while servers.sign_in_state("fake") == Some(SignInState::Pending) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        servers.sign_in_state("fake").unwrap()
-    };
-    let agreed = agree(&fake, &second.authorize_url);
-    servers.paste("fake", &agreed).unwrap();
-    assert_eq!(
-        tokio::time::timeout(LIMIT, ended).await.unwrap(),
-        SignInState::Succeeded
-    );
-    ocean.wait_for("ready").await;
+    ocean.agree_to(&fake, &second).await;
 
     let third = servers.begin_sign_in("fake").await.unwrap();
     let refused = agree(&fake, &third.authorize_url).replace("code=code", "error=access_denied");
     servers.paste("fake", &refused).unwrap();
-    let failed = async {
-        loop {
-            match servers.sign_in_state("fake") {
-                Some(SignInState::Failed { message }) => break message,
-                _ => tokio::time::sleep(Duration::from_millis(5)).await,
-            }
-        }
-    };
-    let message = tokio::time::timeout(LIMIT, failed).await.unwrap();
-    assert!(message.contains("access_denied"), "{message}");
+    let ended = ocean.signed_in_or_not().await;
+    let refused = |message: &str| message.contains("access_denied");
+    assert!(
+        matches!(&ended, SignInState::Failed { message } if refused(message)),
+        "{ended:?}"
+    );
 }
 
 #[tokio::test]
@@ -730,7 +755,7 @@ async fn signing_out_forgets_the_login_and_ends_a_sign_in() {
     let page = ocean.servers.begin_sign_in("fake").await.unwrap();
     assert!(ocean.servers.sign_out("fake").await.unwrap());
     assert_eq!(ocean.saved(), json!({}));
-    ocean.wait_for("needs_sign_in").await;
+    assert_eq!(ocean.servers.status()[0].state, "needs_sign_in");
     assert_eq!(ocean.servers.sign_in_state("fake"), None);
     let agreed = agree(&fake, &page.authorize_url);
     assert!(ocean.servers.paste("fake", &agreed).is_err());

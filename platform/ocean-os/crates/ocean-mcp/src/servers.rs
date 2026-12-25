@@ -17,17 +17,17 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Duration, Instant};
 
 use crate::backoff::Backoff;
 use crate::client::{McpClient, McpToolDef, McpUnavailable};
 use crate::config::McpServerConfig;
-use crate::login::{Logins, SignIn};
+use crate::login::Logins;
 use crate::tool::{self, ToolSpec};
 use crate::transport::{
     http_failure_status, turned_away, HttpTransport, SessionEnded, SignInNeeded, StdioTransport,
@@ -65,6 +65,8 @@ pub(crate) struct State {
     pub(crate) status: Status,
     /// As last listed. None if it never was.
     pub(crate) tools: Option<ToolList>,
+    /// The value of [`Server::connect_again`] that this is the outcome of.
+    pub(crate) attempt: u64,
 }
 
 pub(crate) type ToolList = Arc<Vec<Arc<ToolSpec>>>;
@@ -199,9 +201,11 @@ impl ServerStatus {
     }
 }
 
+type Servers = Arc<Mutex<BTreeMap<String, Server>>>;
+
 /// All configured servers, sorted by name.
 pub struct McpServers {
-    servers: Mutex<BTreeMap<String, Server>>,
+    servers: Servers,
     secrets: Secrets,
     sign_ins: SignIns,
 }
@@ -221,26 +225,10 @@ impl McpServers {
     ) -> Self {
         let lookup = Arc::new(lookup);
         Self {
-            servers: Mutex::default(),
+            servers: Servers::default(),
             secrets: Secrets { lookup, logins },
             sign_ins: SignIns::default(),
         }
-    }
-
-    /// Start to sign in to the server `name`, whether or not it has a login.
-    pub async fn sign_in(&self, name: &str) -> Result<SignIn> {
-        let (config, connect_again) = self.usable(name)?;
-        SignIn::begin(&config, &self.secrets.logins, connect_again)
-            .await
-            .with_context(|| format!("cannot sign in to the tool server `{name}`"))
-    }
-
-    /// The settings of the server `name`, and how to have it connect again.
-    fn usable(&self, name: &str) -> Result<(McpServerConfig, Arc<Notify>)> {
-        let servers = self.servers.lock().unwrap();
-        let server = servers.get(name).filter(|server| server.refused.is_none());
-        let server = server.context("there is no tool server of this name in use")?;
-        Ok((server.config.clone(), server.connect_again.clone()))
     }
 
     /// Run exactly these servers from now on. `refused` are the names of entries
@@ -350,8 +338,9 @@ struct Server {
     config: McpServerConfig,
     /// Why the entry cannot be used.
     refused: Option<String>,
-    /// Connect again now: the login has changed, or the owner asks.
-    connect_again: Arc<Notify>,
+    /// Counts the requests to connect again now: the login has changed, or the
+    /// owner asks.
+    connect_again: Arc<watch::Sender<u64>>,
     state: watch::Receiver<State>,
 }
 
@@ -365,7 +354,11 @@ impl Server {
             error: anyhow::anyhow!("{why}"),
             next_try: None,
         };
-        let (_, state) = watch::channel(State { status, tools });
+        let (_, state) = watch::channel(State {
+            status,
+            tools,
+            attempt: 0,
+        });
         Self {
             config: old.map(|old| old.config).unwrap_or_default(),
             refused: Some(why),
@@ -397,8 +390,12 @@ impl Server {
         } else {
             Status::Off
         };
-        let (tell, state) = watch::channel(State { status, tools });
-        let connect_again = Arc::new(Notify::new());
+        let (tell, state) = watch::channel(State {
+            status,
+            tools,
+            attempt: 0,
+        });
+        let connect_again = Arc::<watch::Sender<u64>>::default();
         if config.enabled {
             let (config, connect_again) = (config.clone(), connect_again.clone());
             tokio::spawn(async move {
@@ -421,12 +418,14 @@ impl Server {
 async fn keep_connected(
     config: &McpServerConfig,
     secrets: &Secrets,
-    connect_again: &Notify,
+    connect_again: &watch::Sender<u64>,
     state: &watch::Sender<State>,
 ) {
     let server = &config.name;
     let mut backoff = Backoff::default();
+    let mut connect_again = connect_again.subscribe();
     loop {
+        let attempt = *connect_again.borrow_and_update();
         let mut held = Duration::ZERO;
         let error = match connect(config, secrets).await {
             Ok((client, tools)) => {
@@ -435,11 +434,12 @@ async fn keep_connected(
                 state.send_replace(State {
                     status: Status::Ready(client.clone()),
                     tools: Some(tools),
+                    attempt,
                 });
                 let lost = tokio::select! {
                     lost = watch_connection(config, client, state) => lost,
                     // Perhaps as somebody else, for whom there are other tools.
-                    _ = connect_again.notified() => None,
+                    _ = connect_again.changed() => None,
                 };
                 let Some(error) = lost else {
                     // The server is there, perhaps started anew, and calls may be
@@ -471,10 +471,10 @@ async fn keep_connected(
                 next_try: Some(Instant::now() + pause),
             }
         };
-        state.send_modify(|state| state.status = status);
+        state.send_modify(|state| (state.status, state.attempt) = (status, attempt));
         tokio::select! {
             _ = sleep(pause) => {}
-            _ = connect_again.notified() => {
+            _ = connect_again.changed() => {
                 backoff = Backoff::default();
                 state.send_modify(|state| state.status = Status::Starting);
             }

@@ -11,7 +11,6 @@
 //! call the services here.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -21,7 +20,6 @@ use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{answer_to, http_client, request_tokens, Answer, Client, Grant, Login, Logins};
@@ -33,11 +31,10 @@ use crate::result::token;
 const CONSENT_WAIT: Duration = Duration::from_secs(300);
 
 /// A sign-in that waits for the owner's consent.
-pub struct SignIn {
+pub(crate) struct SignIn {
     /// The page to open in the owner's browser.
-    pub authorize_url: String,
-    /// The host of that page. The tool server chose it, so show it to the owner.
-    pub host: String,
+    pub(crate) authorize_url: String,
+    pub(crate) host: String,
     /// The address of the tool server, as its entry has it.
     pub(crate) address: String,
     /// Once this is cancelled, no login is saved.
@@ -49,16 +46,11 @@ pub struct SignIn {
     /// The login to save, still without its tokens.
     grant: Grant,
     login: Login,
-    signed_in: Arc<Notify>,
 }
 
 impl SignIn {
-    /// Ask everybody but the owner. `signed_in` is told when the login is saved.
-    pub(crate) async fn begin(
-        config: &McpServerConfig,
-        logins: &Logins,
-        signed_in: Arc<Notify>,
-    ) -> Result<Self> {
+    /// Ask everybody but the owner.
+    pub(crate) async fn begin(config: &McpServerConfig, logins: &Logins) -> Result<Self> {
         let address = config
             .address()
             .context("it is a program and takes its login from its `env`")?;
@@ -134,19 +126,17 @@ impl SignIn {
                 expires: None,
             },
             login: logins.place(&tool_server.address),
-            signed_in,
         })
     }
 
     /// For an owner whose browser runs on another machine: it ends at an address
     /// on `localhost` that shows nothing, and this takes that address.
-    pub fn pasted(&self) -> PastedCallback {
+    pub(crate) fn pasted(&self) -> PastedCallback {
         self.callback.pasted()
     }
 
-    /// Wait up to 5 minutes for the owner's consent, then save the login. The
-    /// tool server is connected to at once.
-    pub async fn finish(mut self) -> Result<()> {
+    /// Wait up to 5 minutes for the owner's consent, then save the login.
+    pub(crate) async fn finish(mut self) -> Result<()> {
         let consent = tokio::time::timeout(CONSENT_WAIT, self.callback.next_result());
         let consent = consent
             .await
@@ -180,9 +170,7 @@ impl SignIn {
             expires: tokens.expires,
             ..self.grant
         };
-        self.login.save(grant, self.given_up).await?;
-        self.signed_in.notify_one();
-        Ok(())
+        self.login.save(grant, self.given_up).await
     }
 }
 

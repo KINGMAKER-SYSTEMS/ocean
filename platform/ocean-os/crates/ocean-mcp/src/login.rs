@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::transport::read_http_body;
 
 mod sign_in;
-pub use sign_in::SignIn;
+pub(crate) use sign_in::SignIn;
 
 const FILE_NAME: &str = "mcp-logins.json";
 

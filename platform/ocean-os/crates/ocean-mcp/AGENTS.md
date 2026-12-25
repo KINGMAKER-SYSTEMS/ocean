@@ -17,7 +17,7 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   address, a header or a sign-in holds a login.
 - `src/login.rs` keeps the logins of tool servers in `<config_dir>/mcp-logins.json`
   and renews them. `src/login/sign_in.rs` is how the owner makes one, begun with
-  `McpServers::sign_in`. `src/servers/owner.rs` is what the owner asks of the
+  `McpServers::begin_sign_in`. `src/servers/owner.rs` is what the owner asks of the
   running servers: a sign-in in the background, a sign-out, a test, a new try. The
   port and page the browser returns to are those of `ocean-oauth`, the private and
   whole file those of `ocean-providers`.
@@ -105,6 +105,10 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   ends one that still waits, and so does `apply` if the entry is gone, refused or has
   another address. One that was ended saves nothing: `login::edit` looks at that under
   the lock of the file. A sign-out tells the sign-in server nothing.
+- A sign-in has `succeeded`, and a sign-out returns, once the server that has this
+  name now was connected to anew, or after 10 seconds. `Server::connect_again` counts
+  the requests to connect and `State::attempt` says which of them a state is the
+  outcome of, so a state from before the request is never taken for the answer.
 - `retry` wakes the task of a server that is not ready; it never opens a connection
   itself and leaves a ready one alone. `test` also has a ready server list its
   tools, and calls it down if it does not, even if its task has not noticed yet. If
