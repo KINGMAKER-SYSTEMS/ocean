@@ -752,7 +752,6 @@ differs in this:
 - Links to files below the searched folder are not searched.
 - `.git` folders below it are not searched, even when an ignore rule asks for
   hidden files. You can still name one as the path.
-- A file with a zero byte counts as binary.
 - Text in an older encoding than UTF-8 is searched, and a byte-order mark no
   longer hides a match at the start of a file.
 - A folder with more than 250,000 files is refused, with the advice to search a

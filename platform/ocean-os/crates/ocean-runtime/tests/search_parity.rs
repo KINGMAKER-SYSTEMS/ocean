@@ -496,16 +496,8 @@ fn file_kinds() -> Vec<Case> {
     let long = format!("foo{}\n", "x".repeat(597));
     vec![
         case("hidden file", ".hidden=foo", Same(NONE)),
-        case(
-            "zero byte",
-            "",
-            Differs(
-                "native treats a zero byte as binary",
-                &["a:1:foo\\0bar"],
-                NONE,
-            ),
-        )
-        .file("a", "foo\0bar\n"),
+        case("zero byte in text", "", Same(&["a:1:foo\\0bar"])).file("a", "foo\0bar\n"),
+        case("zero byte in other data", "", Same(NONE)).file("a", b"foo\0\xff\n"),
         case(
             "Latin-1",
             "",
@@ -1000,11 +992,11 @@ fn random_patterns() {
         "a", "b", "\u{e9}", "\\x{e9}", ".", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\s", "\\S",
         "\\w", "\\pL", "\\r", "\\n", "\r", "\n", " ", "#", "|", "(", ")", "*", "+", "?", "{2}",
         "[^a]", "[", "]", "\\", "(?i)", "(?m)", "(?s)", "(?x)", "(?R)", "(?U)", "(?-u)", "(?:",
-        "(?mR:$)",
+        "(?mR:$)", "\\x00",
     ];
     const TEXT: &[&str] = &[
         "a", "b", "A", "\u{e9}", "\u{c9}", "\u{85}", "\u{2028}", "\r", "\n", "\r\n", "\r\r\n", " ",
-        "#", "(", ")", "\\",
+        "#", "(", ")", "\\", "\0",
     ];
     in_an_empty_home("random_patterns", || {
         let (_guard, dir) = temporary_folder();
@@ -1034,8 +1026,6 @@ fn random_patterns() {
 enum Cause {
     /// `native` does not read links to files.
     Link,
-    /// `native` treats a zero byte as binary.
-    ZeroByte,
     /// `classic` skips a file that is not UTF-8, and keeps a byte-order mark in
     /// the first line.
     Encoding,
@@ -1057,7 +1047,6 @@ fn cause(root: &Path, row: &Row, found_by: SearchEngine) -> Cause {
     let marked = row.line == 1 && content.starts_with("\u{feff}".as_bytes());
     match found_by {
         Classic if linked => Cause::Link,
-        Classic if content.contains(&0) => Cause::ZeroByte,
         Native if std::str::from_utf8(&content).is_err() => Cause::Encoding,
         _ if marked => Cause::Encoding,
         _ => Cause::Neither,
@@ -1151,10 +1140,9 @@ fn replay(root: &Path, replay: &str) -> String {
             unexplained += count(Cause::Neither);
             write!(
                 report,
-                "only {name} {} (link {}, zero byte {}, encoding {}, neither {}); ",
+                "only {name} {} (link {}, encoding {}, neither {}); ",
                 causes.len(),
                 count(Cause::Link),
-                count(Cause::ZeroByte),
                 count(Cause::Encoding),
                 count(Cause::Neither),
             )
@@ -1176,7 +1164,6 @@ fn replay_output_is_private() {
         let (_guard, root) = temporary_folder();
         let secret = "secret-word\n";
         write(&root, "secret-folder/secret-a", secret);
-        write(&root, "secret-folder/secret-zero", "secret-word\0\n");
         write(&root, "secret-folder/secret-mark", "\u{feff}secret-word\n");
         write(&root, "secret-folder/secret-latin", b"secret-word \xe9\n");
         symlink("secret-a", root.join("secret-folder/secret-link")).unwrap();
@@ -1202,8 +1189,8 @@ fn replay_output_is_private() {
         let (_, only) = lines[0].split_once("only classic ").unwrap();
         assert_eq!(
             only,
-            "5 (link 1, zero byte 1, encoding 1, neither 2); \
-             only native 2 (link 0, zero byte 0, encoding 2, neither 0); "
+            "4 (link 1, encoding 1, neither 2); \
+             only native 2 (link 0, encoding 2, neither 0); "
         );
         assert_eq!(lines[1].matches("(incomplete)").count(), 2, "{report}");
         assert_eq!(lines[2].matches(" 2000 in ").count(), 2, "{report}");

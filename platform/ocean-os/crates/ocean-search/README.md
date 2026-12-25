@@ -48,7 +48,8 @@ behind the `grep` tool.
   regular-file validation. Windows uses the reparse-point open flag and rejects
   reparse metadata on a best-effort basis. Fixed chunks are read through the
   handle that was checked.
-- NUL classification is centralized before all modes. Files above the validated
+- A file that holds a zero byte and is not valid UTF-8 is binary: it is skipped
+  and counted in all modes. Files above the validated
   per-file byte cap (4 MiB default) are skipped and counted; no prefix is
   searched. Returned text alone may use lossy UTF-8 and is byte-bounded with
   character-boundary-safe truncation.

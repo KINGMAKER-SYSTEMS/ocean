@@ -1277,7 +1277,8 @@ where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
     beat(heartbeat)?;
-    if content.contains(&0) {
+    // Text can hold a stray zero byte.
+    if content.contains(&0) && std::str::from_utf8(content).is_err() {
         return Ok(FileWork {
             skipped: SkipCounters {
                 binary: 1,

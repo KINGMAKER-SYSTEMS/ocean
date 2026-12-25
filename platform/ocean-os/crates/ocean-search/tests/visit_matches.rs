@@ -165,12 +165,12 @@ fn a_visit_delivers_what_search_path_returns() {
         ("b/a", "miss\n"),
         ("b/windows", "miss\r\nhit\r\nmiss\r\n"),
         ("b.txt", "hit"),
-        ("binary", "hit\0"),
         ("ignored", "hit\n"),
         ("node_modules/a", "hit\n"),
         ("oversized", &"hit\n".repeat(100)),
         ("z", "miss\nhit\n"),
     ]);
+    fs::write(temp.path().join("binary"), b"hit\0\xff").unwrap();
     #[cfg(not(unix))]
     let (roots, left_out) = (["b/windows", "b/../b"], (0, 0));
     #[cfg(unix)]

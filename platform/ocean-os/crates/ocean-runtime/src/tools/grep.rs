@@ -436,7 +436,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("match"), "needle").unwrap();
         fs::write(dir.path().join("no match"), "other").unwrap();
-        fs::write(dir.path().join("binary"), "needle\0").unwrap();
+        fs::write(dir.path().join("binary"), b"needle\0\xff").unwrap();
         fs::File::create(dir.path().join("large"))
             .and_then(|file| file.set_len(MAX_FILE_BYTES + 1))
             .unwrap();

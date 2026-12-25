@@ -610,7 +610,7 @@ mod tests {
     fn skipped_files_are_counted_in_one_line() {
         let dir = folder(&[("a.txt", "needle\n")]);
         assert_eq!(text(&dir, json!({})), "a.txt:1:needle\n");
-        fs::write(dir.path().join("binary"), "needle\0").unwrap();
+        fs::write(dir.path().join("binary"), b"needle\0\xff").unwrap();
         for large in ["large", "larger"] {
             let file = fs::File::create(dir.path().join(large)).unwrap();
             file.set_len(MAX_FILE_BYTES + 1).unwrap();
