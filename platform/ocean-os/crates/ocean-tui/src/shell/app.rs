@@ -859,7 +859,7 @@ pub struct App {
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// The panel of `/context`, `/diff`, `/rules` and `/lsp`, when open.
+    /// The panel of `inspect.rs`, when open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
@@ -1747,8 +1747,8 @@ impl App {
                 _ => return,
             }
         }
-        // The panel of `/context`, `/diff`, `/rules` and `/lsp` is modal and has
-        // no text sink, so a paste must not reach the composer beneath it.
+        // The panel of `inspect.rs` is modal and has no text sink, so a paste must
+        // not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
@@ -1756,6 +1756,10 @@ impl App {
                 _ => false,
             };
             if closed {
+                let enter = matches!(evt, CrosstermEvent::Key(key) if key.code == KeyCode::Enter);
+                if let Some(command) = panel.command().filter(|_| enter) {
+                    let _ = self.actions_tx.send(Action::CopyToClipboard(command));
+                }
                 self.inspect = None;
             }
             return;
@@ -4830,7 +4834,7 @@ impl App {
                 let tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     let msg = match copy_to_clipboard(&text) {
-                        Ok(()) => "copied last reply to clipboard".to_string(),
+                        Ok(()) => "copied to clipboard".to_string(),
                         Err(e) => format!("copy failed: {e}"),
                     };
                     let _ = tx.send(Action::Status(msg));
@@ -6718,6 +6722,7 @@ impl App {
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
             let answer = match (topic, session_id) {
+                (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),

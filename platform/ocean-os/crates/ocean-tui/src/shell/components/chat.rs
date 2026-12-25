@@ -3573,6 +3573,7 @@ impl ChatComponent {
             "/memory" => Some(Action::OpenMemory),
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
+            "/extensions" => Some(Action::Inspect(Topic::Extensions)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
@@ -7933,6 +7934,16 @@ mod tests {
             chat.run_slash("/models", ""),
             Some(Action::OpenModels)
         ));
+    }
+
+    #[test]
+    fn slash_extensions_opens_its_panel() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/extensions", ""),
+            Some(Action::Inspect(Topic::Extensions))
+        ));
+        assert!(chat.turns.is_empty());
     }
 
     #[test]

@@ -345,6 +345,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   that is no longer open is dropped. A typed goal goes into the prompt history,
   so ↑ brings back one the daemon refused. Verify
   `cargo test --locked -p ocean-tui goal`.
+- `/extensions` shows the installed extensions in the panel of `/context`. Its words
+  and commands come from `ocean_core::extensions`; the web client shows the same.
+  ↑ and ↓ select one, and Enter copies its command. The panel sends one GET and
+  never a change. Tool servers are another thing and do not belong in it.
 - `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another

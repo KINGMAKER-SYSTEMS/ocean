@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub mod clients;
+pub mod extensions;
 mod inspect;
 mod permission;
 pub mod speech;

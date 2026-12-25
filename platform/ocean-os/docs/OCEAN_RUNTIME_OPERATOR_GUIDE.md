@@ -827,6 +827,10 @@ ocean extension update example.noop --path ./noop-2
 ocean extension remove example.noop
 ```
 
+`/extensions` in the terminal app and *Extensions* in the menu of the web client list
+what is installed, where it is on, how it is doing and why, and name the command for
+the next step. Both only read.
+
 [`examples/extensions/turn-counter`](examples/extensions/turn-counter/README.md) is a
 small package to try this with.
 
@@ -1057,7 +1061,7 @@ GET    /v1/observatory/events             SSE live tail with durable resume (Las
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
 # Extensions (`runtime` and `services` are the supervisor's cached status; a POST or DELETE needs the operator key and the loopback address, see "Changing extensions")
-GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
+GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>; `extension.projects` names each project with a setting of its own); 503 extension_state_busy with retryable:true while a writer holds the registry
 GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/status         cached runtime status only {id, probe_run:false, services}; starts and probes nothing; empty services when nothing is cached

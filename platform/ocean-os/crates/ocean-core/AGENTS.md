@@ -65,6 +65,12 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   nothing cut, hidden characters as codes, the agent's own reason last. It also puts
   the answer in words, with the connected device that gave it. The web
   client includes the file by path, so it may use only serde and serde_json.
+- `extensions.rs` decides what every screen says of an installed extension: its
+  state, why, where it is on, and the command for the next step. The terminal app,
+  the web client and its proxy use it, the last two by path, so it too may use only
+  serde and serde_json. `ExtensionList` is also the list of fields that the proxy
+  hands on: add none that a screen does not show. An answer without one of its
+  fields reads as an older daemon's.
 - `OceanEvent::DeviceChange` is sent live and never stored, so an older Ocean
   never has to read it. It has no number, code or secret.
 - `TokenUsage.context_is_floor` is additive and legacy-default false. It marks

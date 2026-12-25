@@ -912,7 +912,8 @@ target.
   reads that start and probe nothing. List reads one coherent generation and
   names its `state_revision`; status reads only the supervisor's in-memory
   cache. List, inspect and doctor add that cached status as `runtime`, filtered
-  by package. Only list answers a registry held by a writer with 503
+  by package, and `projects`: each registered project with a setting of its own.
+  Only list answers a registry held by a writer with 503
   `extension_state_busy` and `retryable: true`; inspect and doctor keep their
   accepted error answers.
 - `POST /v1/extensions/install`, `POST /v1/extensions/{id}/trust`, `/enable`,

@@ -25,6 +25,7 @@ use ocean_agent_sdk::{
 };
 use ocean_cli::once::{self, SendError};
 use ocean_core::{
+    extensions::{read_extensions, ListedExtension},
     CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
     PermissionControlResponse, PermissionDecision, PermissionDecisionRequest, PermissionId,
     PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse,
@@ -1485,6 +1486,8 @@ fn refused_turn(status: reqwest::StatusCode, reason: Option<String>) -> TurnSubm
     })
 }
 
+const UNREADABLE: &str = "could not read the daemon's answer";
+
 fn too_old(command: &str) -> String {
     format!("this daemon does not support {command} yet; update and restart it")
 }
@@ -1795,7 +1798,25 @@ impl DaemonClient {
         request: reqwest::RequestBuilder,
         pointer: &str,
     ) -> Result<T, String> {
-        const UNREADABLE: &str = "could not read the daemon's answer";
+        let (status, body) = Self::answer(request).await?;
+        if !status.is_success() {
+            return Err(match rejection_reason(&body) {
+                Some(reason) => reason,
+                None if status == reqwest::StatusCode::NOT_FOUND => too_old(command),
+                None => format!("the daemon answered {status}"),
+            });
+        }
+        let mut answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| UNREADABLE)?;
+        let value = answer
+            .pointer_mut(pointer)
+            .ok_or_else(|| too_old(command))?;
+        serde_json::from_value(value.take()).map_err(|_| UNREADABLE.into())
+    }
+
+    /// Whatever the daemon answers, or why it does not.
+    async fn answer(
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let response = request
             .timeout(Duration::from_secs(20))
             .send()
@@ -1809,18 +1830,14 @@ impl DaemonClient {
             })?;
         let status = response.status();
         let body = response.text().await.map_err(|_| UNREADABLE)?;
-        if !status.is_success() {
-            return Err(match rejection_reason(&body) {
-                Some(reason) => reason,
-                None if status == reqwest::StatusCode::NOT_FOUND => too_old(command),
-                None => format!("the daemon answered {status}"),
-            });
-        }
-        let mut answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| UNREADABLE)?;
-        let value = answer
-            .pointer_mut(pointer)
-            .ok_or_else(|| too_old(command))?;
-        serde_json::from_value(value.take()).map_err(|_| UNREADABLE.into())
+        Ok((status, body))
+    }
+
+    /// `GET /v1/extensions`, for the `/extensions` panel.
+    pub async fn extensions(&self) -> Result<Vec<ListedExtension>, String> {
+        let request = self.http.get(format!("{}/v1/extensions", self.base));
+        let (status, body) = Self::answer(request).await?;
+        read_extensions(status.as_u16(), &body).map_err(str::to_string)
     }
 
     /// Read the session goal, or change it, and return it as the daemon now has

@@ -372,7 +372,7 @@ pub enum Action {
     NewSessionInProject {
         cwd: PathBuf,
     },
-    /// `/copy` — put the given text (the last reply) on the system clipboard.
+    /// Put the given text on the system clipboard, as `/copy` does the last reply.
     CopyToClipboard(String),
     /// `/model <id>` — optimistically select a model, then persist it through
     /// the daemon's session-config authority when a session is bound.
@@ -446,8 +446,8 @@ pub enum Action {
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
-    /// ask the daemon what it shows.
+    /// `/context`, `/diff`, `/extensions`, `/rules` or `/lsp` — open the read-only
+    /// panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// The daemon's answer for the panel opened as number `request`.
     InspectLoaded {

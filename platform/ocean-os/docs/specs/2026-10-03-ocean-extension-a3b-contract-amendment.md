@@ -226,6 +226,11 @@ remains only Build Ocean / Build Surface; this proposal adds no CI matrix.
 
 With both rulings recorded above, updating the parent's conflicting §§10.1, 14–16, 19.4, and 21 consistently and proceeding with complete A3b implementation under its existing §4 verification and independent-review gates is authorized.
 
+### Recorded Operator Ruling (2026-12-25)
+
+- **Operator:** `Risingtides-dev`
+- **Decision (client screens):** **ACCEPTED** — `/extensions` in the terminal app and an Extensions panel in the web client list the installed extensions. Both only read. Every change stays with the CLI on the daemon's machine, and the web proxy forwards `GET /v1/extensions` alone, with the fields that the panel shows and without the operator key. The parent's exclusion of Stage C's component transport is unchanged.
+
 This documentation-only change is verified by Markdown targets,
 `cargo xtask docs-check`, `git diff --check`, and byte-unchanged accepted-manifest evidence; none proves runtime implementation.
 It authorizes no A4 Git acquisition, A5 integrated closeout or Stage A acceptance,
