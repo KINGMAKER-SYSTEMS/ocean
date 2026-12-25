@@ -162,6 +162,8 @@ mod host_sessions;
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
+/// The addresses of `OCEAN_BIND`, taken before any store opens and served together.
+mod listeners;
 /// Model catalog, current-selection, and persisted-selection HTTP adapters.
 mod local_model_discovery;
 /// Real Longhouse convene: ready-model admission, awaited council orchestration,
@@ -1264,17 +1266,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // OCEAN-259: `startup::validate_startup_config` resolved this once —
-    // trimmed, defaulted, parsed — before any runtime/DB work. Listen on that
-    // exact address instead of re-reading the raw variable here (the old
-    // disagreement let `OCEAN_BIND=`/padded values validate and then abort).
-    let addr = startup_config.bind;
-    // Reserve the serving address before opening stores or running restart
+    // Reserve the serving addresses before opening stores or running restart
     // recovery. A duplicate process must fail without interrupting live work.
-    // Keep this listener until it is handed to axum; never probe then rebind.
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding daemon listener at {addr}"))?;
+    let addresses = startup_config.bind;
+    let listeners = listeners::Listeners::bind(&addresses).await?;
     // Exclude other addresses/config aliases before runtime/store initialization.
     // It comes before the log: why a daemon may not use its data is said in the
     // output it was given.
@@ -1533,7 +1528,7 @@ async fn main() -> anyhow::Result<()> {
         room_maintenance,
         session_messages,
         provider_logins: Arc::default(),
-        debug_adapters: Arc::new(if addr.ip().is_loopback() {
+        debug_adapters: Arc::new(if addresses.iter().all(|it| it.ip().is_loopback()) {
             debug_adapter::Adapters::from_env()
         } else {
             debug_adapter::Adapters::default()
@@ -1700,7 +1695,7 @@ async fn main() -> anyhow::Result<()> {
     .into_iter()
     .map(|(entry, _)| entry)
     .collect();
-    let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
+    let allowed_hosts = AllowedHosts::new(&addresses, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
     let github_service = github::GitHubService::new()?;
     let app = app_router(
@@ -1740,30 +1735,6 @@ async fn main() -> anyhow::Result<()> {
         // `host_guard::asked_on_this_computer` reads the caller's address.
         .into_make_service_with_connect_info::<SocketAddr>();
 
-    tracing::info!(%addr, "ocean-daemon listening");
-
-    // Companion IPv6 loopback listener. macOS resolves `localhost` ::1-first,
-    // so a client holding an `http://localhost:4780` URL (WKWebView in the
-    // Tauri shell especially — its v6→v4 fallback is unreliable for
-    // EventSource) dials [::1] and gets connection-refused when we bind the
-    // IPv4 loopback only. Bind [::1] on the same port whenever OCEAN_BIND is
-    // the v4 loopback; failure is non-fatal (v6 may be disabled).
-    let listener_v6 = if addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
-        match tokio::net::TcpListener::bind(v6).await {
-            Ok(l) => {
-                tracing::info!(%v6, "ocean-daemon listening (v6 loopback companion)");
-                Some(l)
-            }
-            Err(e) => {
-                tracing::warn!(%v6, error = %e, "could not bind v6 loopback companion");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     // One signal watcher fires the daemon-wide token; each serve's
     // graceful-shutdown future then completes off that token. Firing it is
     // what terminates the live SSE streams (`/v1/events`, `/v1/agent/events`)
@@ -1782,24 +1753,7 @@ async fn main() -> anyhow::Result<()> {
     // hangs up, would hold the process here until the supervisor's SIGKILL, and
     // the turn drain below would never run. Once the signal fires, connections
     // get `shutdown_connection_grace()` to close and are then dropped.
-    let serve = async {
-        match listener_v6 {
-            Some(l6) => {
-                let (r4, r6) = tokio::join!(
-                    axum::serve(listener, app.clone())
-                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-                    axum::serve(l6, app)
-                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-                );
-                r4.and(r6)
-            }
-            None => {
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
-                    .await
-            }
-        }
-    };
+    let serve = listeners.serve(app, shutdown_token.clone());
     if let Some(served) =
         bounded_after_shutdown(serve, &shutdown_token, shutdown_connection_grace()).await
     {
