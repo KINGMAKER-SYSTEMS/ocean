@@ -2175,6 +2175,8 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/web",
     "/desk",
     "/beam",
+    "/connect",
+    "/devices",
     "/models",
     "/rename",
     "/model",
