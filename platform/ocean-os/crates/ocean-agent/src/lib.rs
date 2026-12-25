@@ -7497,6 +7497,8 @@ mod tests {
         }
 
         let mut runtime = provider_refusal_runtime("tool-discovery-ceiling", provider_env(&[]));
+        // A search result defines the tools only where the window has room for it.
+        runtime.state.write().unwrap().model.context_window = 1_000_000;
         let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
         runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(SearchProvider(
             contexts.clone(),

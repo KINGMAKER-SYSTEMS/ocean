@@ -2765,6 +2765,70 @@ async fn an_instruction_past_the_trimming_margin_is_not_brought_back() {
     assert!(user_texts(contexts.last().unwrap()).is_empty());
 }
 
+/// The folder is only in the message that began the turn, so its line comes back when
+/// the trim drops that message: for a steered turn and for a request that is too long
+/// to come back itself.
+#[tokio::test]
+async fn a_tight_window_never_costs_the_turn_its_workspace_line() {
+    let folder = std::path::Path::new("/work/ocean");
+    let line = ocean_agent_sdk::turn_notes::workspace_line(folder, folder, Some("main"), None);
+    let steer = "also run the tests";
+    for (request, steered) in [
+        ("Read with bulk.".to_owned(), None),
+        ("Read with bulk.".to_owned(), Some(steer)),
+        ("context ".repeat(300), None),
+        ("context ".repeat(300), Some(steer)),
+    ] {
+        const WINDOW: u32 = 8_000;
+        const REPLY: u32 = 1_000;
+        let inbox = Arc::new(ocean_runtime::SteeringInbox::new());
+        if let Some(text) = steered {
+            let message = ocean_runtime::SteeringMessage {
+                id: "s1".into(),
+                text: text.into(),
+            };
+            // Delivered after the first round.
+            inbox.push(message).unwrap();
+        }
+        // Different arguments, or the loop takes the rounds for repeats.
+        let mut rounds = Vec::from_iter((0..6).map(|i| {
+            let call = tool_call(&format!("bulk-{i}"), "bulk", serde_json::json!({"part": i}));
+            vec![done(vec![call], StopReason::ToolUse)]
+        }));
+        rounds.push(vec![done(vec![Content::text("done")], StopReason::Stop)]);
+        let provider = Arc::new(MockProvider::new(rounds));
+        let mut model = Model::anthropic_claude_sonnet_4_6();
+        (model.context_window, model.max_tokens) = (WINDOW, REPLY);
+        let cfg = AgentConfig::new(model, "test system")
+            .with_provider(provider.clone())
+            .with_steering(inbox)
+            .with_tools(vec![Arc::new(BulkTool { bytes: 9_000 })]);
+        let prompt = format!("[TUI] {line}{request}");
+        let run = ocean_runtime::run_agent(&cfg, user(&prompt), None)
+            .await
+            .expect("agent run succeeds");
+        // The transcript keeps what was said, and no more.
+        let saved = serde_json::to_string(&run.messages).unwrap();
+        assert_eq!(saved.matches("[workspace: ").count(), 1);
+
+        let contexts = provider.contexts();
+        let last = contexts.last().unwrap();
+        assert!(tool_results(last) < 6, "something was trimmed");
+        let first = &user_texts(last)[0];
+        match steered {
+            Some(text) => assert_eq!(*first, format!("{line}{text}")),
+            None if request.len() > 100 => assert_eq!(*first, line),
+            None => assert_eq!(*first, prompt),
+        }
+        for context in &contexts {
+            let sent = user_texts(context).concat();
+            assert_eq!(sent.matches(&line).count(), 1, "{sent}");
+            let size: usize = context.messages.iter().map(estimated_tokens).sum();
+            assert!(size <= (WINDOW - REPLY - WINDOW / 20) as usize, "{size}");
+        }
+    }
+}
+
 /// The longest goal ocean-agent accepts, on a local model's default window: the
 /// turn's request and the goal stay in every round.
 #[tokio::test]

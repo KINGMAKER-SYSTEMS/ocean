@@ -55,6 +55,18 @@ fn strip_undone(text: &str) -> &str {
 /// The prompt in a whole saved user message. `None` without a workspace line:
 /// an earlier version saved the message, or it was sent into a running turn.
 pub fn prompt(message: &str) -> Option<&str> {
+    after_workspace_line(from_workspace_line(message)?)
+}
+
+/// The workspace line in a whole saved user message, as [`workspace_line`] wrote it.
+pub fn find_workspace_line(message: &str) -> Option<&str> {
+    let text = from_workspace_line(message)?;
+    let rest = after_frame(text, WORKSPACE_START, WORKSPACE_END)?;
+    text.strip_suffix(rest)
+}
+
+/// What follows the surface flag, the goal and the undone changes.
+fn from_workspace_line(message: &str) -> Option<&str> {
     let flagged = match message.strip_prefix("[surface switch: ") {
         Some(notice) => notice.split_once("]\n")?.1,
         None => message,
@@ -63,7 +75,7 @@ pub fn prompt(message: &str) -> Option<&str> {
     if !clients::is_flag(flag) {
         return None;
     }
-    after_workspace_line(strip_undone(strip_goal(text)))
+    Some(strip_undone(strip_goal(text)))
 }
 
 fn after_workspace_line(text: &str) -> Option<&str> {
@@ -130,8 +142,12 @@ mod tests {
             for notes in ["", &goal, &undone, &format!("{goal}{undone}")] {
                 let text = format!("{notes}{line}{words}");
                 assert_eq!(strip(&text), words);
-                assert_eq!(prompt(&format!("{switch}[WEB] {text}")), Some(words));
-                assert_eq!(prompt(&format!("{switch}[WEB] {notes}{words}")), None);
+                let message = format!("{switch}[WEB] {text}");
+                assert_eq!(prompt(&message), Some(words));
+                assert_eq!(find_workspace_line(&message), Some(line.as_str()));
+                let message = format!("{switch}[WEB] {notes}{words}");
+                assert_eq!(prompt(&message), None);
+                assert_eq!(find_workspace_line(&message), None);
             }
         }
         for own in [format!("[TODO] {line}x"), format!("see {line}x"), line] {

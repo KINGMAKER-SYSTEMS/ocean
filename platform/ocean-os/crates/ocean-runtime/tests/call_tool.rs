@@ -58,6 +58,8 @@ type Log = Arc<Mutex<Vec<(String, Value)>>>;
 struct Fixture {
     name: String,
     description: String,
+    /// Bytes of a result.
+    output: usize,
     ran: Log,
 }
 
@@ -81,7 +83,8 @@ impl AgentTool for Fixture {
     }
     async fn execute(&self, _: &str, args: Value) -> Result<AgentToolResult, String> {
         self.ran.lock().unwrap().push((self.name.clone(), args));
-        Ok(AgentToolResult::text(format!("{} ran", self.name)))
+        let text = format!("{} ran. {}", self.name, "x".repeat(self.output));
+        Ok(AgentToolResult::text(text))
     }
 }
 
@@ -123,6 +126,7 @@ impl Chat {
         let tools = names.map(|name| Fixture {
             description: format!("About {name}"),
             name,
+            output: 0,
             ran: ran.clone(),
         });
         Self {
@@ -421,6 +425,49 @@ async fn the_last_round_runs_nothing_and_a_late_search_says_so() {
     assert!(chat.error("last").contains("budget"));
     assert_eq!(chat.row("last").tool_name, "call_tool");
     assert_eq!(chat.ran().len(), 1);
+}
+
+/// In a window that a few results fill, a tool that was found stays callable for the
+/// rest of the turn.
+#[tokio::test]
+async fn a_small_window_keeps_what_a_search_found() {
+    for (window, output) in [(8_192, 8_000), (12_288, 16_000), (16_384, 16_000)] {
+        let mut chat = Chat::new();
+        let url = "http://127.0.0.1:11434/v1";
+        chat.model = Model::openai_compat("ollama", "m", url, window, 2_048);
+        for tool in &mut chat.tools {
+            tool.description = format!("About {}. {}", tool.name, "d".repeat(700));
+            tool.output = output;
+        }
+        let args = json!({"path": "a"});
+        let mut replies = vec![vec![search("find", "lookup about")]];
+        replies.extend(["one", "two", "three"].map(|id| vec![call(id, "lookup", args.clone())]));
+        chat.turn(replies).await;
+        assert_eq!(chat.ran(), vec![lookup(args); 3], "{window}");
+    }
+}
+
+/// A chat that comes from another model is full of `call_tool`.
+#[tokio::test]
+async fn a_route_without_call_tool_says_to_call_the_tool_itself() {
+    let url = "http://127.0.0.1:11434/v1";
+    let small = Model::openai_compat("ollama", "m", url, 32_768, 2_048);
+    for model in [Model::codex("gpt-6.2", 272_000, 128_000), small] {
+        let mut chat = Chat::new();
+        chat.model = model;
+        let args = json!({"path": "a"});
+        chat.turn(vec![
+            vec![through("copied", "lookup", args.clone())],
+            vec![search("find", "lookup")],
+            vec![through("again", "lookup", args.clone())],
+            vec![call("run", "lookup", args.clone())],
+        ])
+        .await;
+        for id in ["copied", "again"] {
+            assert!(chat.error(id).contains("by its own name"));
+        }
+        assert_eq!(chat.ran(), [lookup(args)]);
+    }
 }
 
 #[tokio::test]

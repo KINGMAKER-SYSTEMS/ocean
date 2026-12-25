@@ -354,10 +354,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   replays a block whose prefix changed, Fable 5.2, Opus 5.6 and Sonnet 5.6 reject
   it; Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5 either do or let the block
   through ([prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)).
-  Ocean changes that prefix often:
-  the system prompt carries the git branch and commit and is rebuilt every
-  turn, so every commit the agent makes invalidates every earlier block;
-  `trim_to_context_window` drops the oldest messages; memories, re-read
+  Ocean still changes that prefix: `trim_to_context_window` drops the oldest
+  messages, and the system prompt is rebuilt every turn, so memories, re-read
   project instructions, the client profile and room context move it too.
   Nothing is sent for this until a replay is rejected: where the block is let
   through, the model keeps the reasoning, and the binding beta alone already

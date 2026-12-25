@@ -605,8 +605,11 @@ const DAEMON_BLOCKS: [(&str, &str); 4] = [
 /// client tag comes either the text or a one-line notice, a blank line and the
 /// text.
 fn typed_text(message: &str) -> &str {
-    let message = message.trim();
+    // Not trimmed at the end yet: the workspace line ends with a line break, and a
+    // picture can be sent without words after it.
+    let message = message.trim_start();
     let Some(mut text) = turn_notes::prompt(message) else {
+        let message = message.trim_end();
         return match strip_client_tag(message) {
             Some(rest) => rest
                 .split_once("\n\n")
@@ -1400,6 +1403,12 @@ mod tests {
                 );
             }
         }
+        let picture = serde_json::json!({
+            "role": "user",
+            "content": [{"type": "text", "text": format!("[WEB] {line}")}, {"type": "image"}]
+        });
+        assert!(history_from_messages(&[picture]).is_empty());
+        assert_eq!(ocean_clean_user_text(&format!("[WEB] {line}")), None);
     }
 
     /// Defect: turns the desktop app starts are stamped `[TAURI]`, and that tag

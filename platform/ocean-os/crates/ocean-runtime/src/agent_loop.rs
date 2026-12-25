@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
+use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
@@ -531,6 +532,16 @@ fn dynamic_declarations_for_messages(
     declarations
 }
 
+fn find_workspace_line(message: &Message) -> Option<&str> {
+    let Message::User { content, .. } = message else {
+        return None;
+    };
+    content
+        .iter()
+        .filter_map(Content::as_text)
+        .find_map(turn_notes::find_workspace_line)
+}
+
 /// Text of the newest user message that has any, steering included.
 fn latest_user_text(messages: &[Message]) -> String {
     messages
@@ -544,7 +555,7 @@ fn latest_user_text(messages: &[Message]) -> String {
             let text: Vec<_> = content.iter().filter_map(Content::as_text).collect();
             let text = text.join(" ");
             // The words of a folder's path would match tools that nobody asked for.
-            let text = ocean_agent_sdk::turn_notes::prompt(&text).unwrap_or(&text);
+            let text = turn_notes::prompt(&text).unwrap_or(&text);
             (!text.trim().is_empty()).then(|| text.to_owned())
         })
         .unwrap_or_default()
@@ -728,8 +739,13 @@ pub async fn run_agent(
 
 /// Whether the two OpenAI routes run searched tools through `call_tool` too. Off
 /// until a live call on the ChatGPT login route has shown that `arguments` arrive
-/// whole there. Then turn this on, and delete [`Discovery::Listed`] and its tests.
+/// whole there. Then delete this constant.
 const CALL_TOOL_ON_OPENAI: bool = false;
+
+/// The smallest context window for [`Discovery::Called`]. In a smaller one, a few
+/// tool results push the definitions that a search gave out of the request, or have
+/// them cut to fit, and the tool that the model just found cannot be called.
+const MIN_CALL_TOOL_WINDOW: u32 = 65_536;
 
 /// How the model gets at the tools that a request does not list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -757,15 +773,18 @@ fn tool_discovery(config: &AgentConfig) -> Discovery {
         && config.max_turns >= 3
         && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
             .contains(&config.tools.len());
-    match config.model.api.as_str() {
-        _ if !eligible => Discovery::Off,
-        "openai-responses" | "codex-responses" if !CALL_TOOL_ON_OPENAI => Discovery::Listed,
-        "anthropic-messages"
-        | "openai-completions"
-        | "openai-responses"
-        | "codex-responses"
-        | "google-generative-ai" => Discovery::Called,
-        _ => Discovery::Off,
+    if !eligible {
+        return Discovery::Off;
+    }
+    let call_tool = match config.model.api.as_str() {
+        "openai-responses" | "codex-responses" => CALL_TOOL_ON_OPENAI,
+        "anthropic-messages" | "openai-completions" | "google-generative-ai" => true,
+        _ => return Discovery::Off,
+    };
+    if call_tool && config.model.context_window >= MIN_CALL_TOOL_WINDOW {
+        Discovery::Called
+    } else {
+        Discovery::Listed
     }
 }
 
@@ -1072,10 +1091,19 @@ pub async fn run_agent_with_history(
             .as_ref()
             .and_then(|history| history.summarized.then_some(0));
         let protected = [summary, latest_operator_input];
-        if protected
+        // The system prompt sends the model to the newest workspace line for the
+        // folder it works in, so no request may go without it. The message that
+        // holds it can be too long to come back, or older than a steered one.
+        let workspace_line = provider_history
             .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| Some((index, find_workspace_line(message)?)));
+        if protected
+            .into_iter()
+            .chain([workspace_line.map(|(index, _)| index)])
             .flatten()
-            .any(|index| !kept.contains(index))
+            .any(|index| !kept.contains(&index))
         {
             // A summary and a session goal inside the instruction do not count
             // toward the margin: they have size limits of their own, and a long
@@ -1095,7 +1123,10 @@ pub async fn run_agent_with_history(
                         && cost <= window / 4
                 })
                 .collect();
-            let reserve: usize = protected.iter().map(|(_, cost)| cost).sum();
+            let line_cost = workspace_line.map_or(0, |(_, line)| {
+                estimate_tokens_json(&Message::user_text(line))
+            });
+            let reserve = line_cost + protected.iter().map(|(_, cost)| cost).sum::<usize>();
             if reserve > 0 {
                 kept = trim_indices_to_context_window(
                     provider_history,
@@ -1118,6 +1149,14 @@ pub async fn run_agent_with_history(
                 .collect(),
             None => provider_overrides.provider_messages(&messages, &kept),
         };
+        if let Some((_, line)) = workspace_line.filter(|(index, _)| !kept.contains(index)) {
+            // After the summary, which can repeat a request with an older line.
+            let first = usize::from(summary.is_some_and(|index| kept.first() == Some(&index)));
+            match trimmed_messages.get_mut(first) {
+                Some(Message::User { content, .. }) => content.insert(0, Content::text(line)),
+                _ => trimmed_messages.insert(first, Message::user_text(line)),
+            }
+        }
         let dynamic_tool_declarations = if kimi_declarations {
             dynamic_declarations_for_messages(&trimmed_messages, &loaded_state, &tool_defs)
         } else {
@@ -1691,6 +1730,8 @@ pub async fn run_agent_with_history(
                         ))
                     }
                 })
+            } else if wire_name == CALL_TOOL && !tool_index.contains_key(CALL_TOOL) {
+                Err(called_tools::NO_CALL_TOOL.into())
             } else {
                 Ok((wire_name.clone(), args))
             };
@@ -4085,15 +4126,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_openai_routes_wait_for_call_tool() {
+    fn the_openai_routes_and_small_windows_list_what_a_search_found() {
         let config = |model| {
             AgentConfig::new(model, "")
                 .with_tools(crate::tools::default_tools())
                 .with_tool_discovery(true)
         };
-        let compat = |provider, url| {
-            ocean_protocol::Model::openai_compat(provider, "m", url, 100_000, 8_192)
-        };
+        let compat =
+            |provider, url| ocean_protocol::Model::openai_compat(provider, "m", url, 65_536, 8_192);
+        let mut small = compat("ollama", "http://127.0.0.1:11434/v1");
+        small.context_window = 32_768;
+        assert_eq!(tool_discovery(&config(small)), Discovery::Listed);
         for model in [
             ocean_protocol::Model::anthropic_claude_sonnet_4_6(),
             ocean_protocol::Model::gemini("gemini-4-pro", 1_000_000, 65_536),
@@ -5216,7 +5259,7 @@ mod tests {
     #[test]
     fn a_folders_name_is_not_in_the_latest_user_text() {
         let folder = std::path::Path::new("/work/invoice-browser");
-        let line = ocean_agent_sdk::turn_notes::workspace_line(folder, folder, None, None);
+        let line = turn_notes::workspace_line(folder, folder, None, None);
         let messages = [user(&format!("[TUI] {line}ship it"))];
         assert_eq!(latest_user_text(&messages), "ship it");
     }

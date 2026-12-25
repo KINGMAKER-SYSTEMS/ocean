@@ -55,7 +55,8 @@ pub(crate) fn visible(messages: &[Message], tools: &HashMap<&str, &Tool>) -> Has
                 continue;
             };
             let current = tools.get(name).is_some_and(|tool| {
-                *parameters == tool.parameters && found["description"] == tool.description.as_str()
+                found["description"] == tool.description.as_str()
+                    && *parameters == as_read(&tool.parameters)
             });
             if current {
                 visible.insert(name.to_owned());
@@ -65,6 +66,12 @@ pub(crate) fn visible(messages: &[Message], tools: &HashMap<&str, &Tool>) -> Has
         }
     }
     visible
+}
+
+/// `parameters` as a search result gives them back: a number can change in its last
+/// digit when it is written as text and read again.
+fn as_read(parameters: &Value) -> Value {
+    serde_json::from_str(&parameters.to_string()).unwrap_or_default()
 }
 
 /// The result of a search. `visible` names the tools whose definition the model
@@ -116,6 +123,12 @@ pub(crate) fn search_result(found: &FoundTools<'_>, visible: &mut HashSet<String
     }
     result.to_string()
 }
+
+/// The answer to `call_tool` on a route without it. A chat that comes from another
+/// model is full of such calls.
+pub(crate) const NO_CALL_TOOL: &str = "tool not run: there is no `call_tool` for you. Call the \
+     tool that you want directly, by its own name. If it is not among your tools, find it with \
+     search_tools first and call it in the next round.";
 
 /// The answer to a call for a tool that is neither listed nor [`visible`].
 pub(crate) fn not_visible(name: &str) -> String {
@@ -215,6 +228,13 @@ mod tests {
         assert_eq!(names(visible(&[result(&old), result(&new)], &new)), ["lsp"]);
         // The model last read another definition.
         assert!(visible(&[result(&old), result(&new)], &old).is_empty());
+
+        // The largest f32, as a tool server writes it, is another f64 after it was
+        // written as text and read again.
+        let mut large = old.clone();
+        large.parameters["properties"]["max"] =
+            serde_json::from_str(r#"{"maximum": 3.4028234663852886e+38}"#).unwrap();
+        assert_eq!(names(visible(&[result(&large)], &large)), ["lsp"]);
 
         // Neither a name alone, as other routes keep it, nor a cut text counts.
         let named = json!({"matches": [{"name": "lsp", "loaded": true}]}).to_string();
