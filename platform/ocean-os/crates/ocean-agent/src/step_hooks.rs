@@ -116,7 +116,7 @@ impl StepHooks {
     }
 
     /// Whether a hook of this chat is asked before the agent reads a file.
-    pub(crate) fn check_reads(&self) -> bool {
+    pub(crate) async fn check_reads(&self) -> bool {
         let call = ToolUse {
             tool_name: claude_code_name("read").to_owned(),
             tool_input: Value::Null,
@@ -124,8 +124,12 @@ impl StepHooks {
             own_name: "read".to_owned(),
         };
         let read = Payload::new(News::PreToolUse { call }, self.about.clone());
-        let hooks = self.config.commands_for(HookEvent::PreToolUse);
-        hooks.iter().any(|hook| hook.wants(&read))
+        for hook in self.config.commands_for(HookEvent::PreToolUse) {
+            if hook.wants(&read).await {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn listen_to_stop(&self) -> bool {
@@ -232,16 +236,18 @@ impl StepHooks {
         prompt: Option<&str>,
         outside: Option<&str>,
     ) -> anyhow::Result<()> {
-        let mut blind = self.config.labelled(HookEvent::PreToolUse);
-        let blind = blind.find(|(_, hook)| {
-            hook.on_failure == OnFailure::Block && hook.native.is_none() && hook.covers(&self.about)
-        });
-        if let (Some(program), Some((hook, _))) = (outside, blind) {
-            return Err(Refused(format!(
-                "The hook `{hook}` has to check every tool, but {program} runs tools that Ocean \
-                 does not see. Choose another model, or set native = \"allow\" for the hook."
-            ))
-            .into());
+        if let Some(program) = outside {
+            for (label, hook) in self.config.labelled(HookEvent::PreToolUse) {
+                let is_strict = hook.on_failure == OnFailure::Block && hook.native.is_none();
+                if is_strict && hook.covers(&self.about).await {
+                    return Err(Refused(format!(
+                        "The hook `{label}` has to check every tool, but {program} runs tools \
+                         that Ocean does not see. Choose another model, or set native = \
+                         \"allow\" for the hook."
+                    ))
+                    .into());
+                }
+            }
         }
 
         let Some(prompt) = prompt else {

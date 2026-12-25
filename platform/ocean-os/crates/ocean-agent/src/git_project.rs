@@ -21,24 +21,18 @@ use std::{
 
 use ocean_core::{Project, ProjectConfig, ProjectId};
 use ocean_memory::{NoteReach, SqliteMemoryStore};
-use ocean_runtime::{agent_loop::announce_waiting, types::WaitPhase, AgentError};
+#[cfg(any(test, feature = "test-observe"))]
+use ocean_spawn::folder::dead_disk;
 use uuid::Uuid;
 
 use crate::{
     git_head_info, paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page,
-    PromptControl,
 };
-
-#[cfg(any(test, feature = "test-observe"))]
-pub mod dead_disk;
 
 /// A folder that has said nothing for so long does not answer.
 const PATIENCE: Duration = Duration::from_secs(3);
 /// After so long, the folders that still wait for their turn get as many threads again.
 const PAUSE: Duration = Duration::from_millis(200);
-
-/// A turn that waits for its folder looks again after so long.
-const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// Far above any `.git/config`, so that no other file fills the memory.
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -574,32 +568,6 @@ impl AgentRuntime {
         let places = self.git_projects.read(named).into_iter();
         let there = places.filter_map(|(name, place)| Some((name, place.folder?)));
         there.collect()
-    }
-
-    /// Wait until the disk with the folder of a turn answers, whether the folder is there
-    /// or not. The rest of the turn reads there on async threads, and one that waits for a
-    /// dead disk is lost to the daemon. Clients hear why nothing happens.
-    pub(crate) async fn wait_for_folder(
-        &self,
-        folder: &str,
-        control: &PromptControl,
-    ) -> Result<(), AgentError> {
-        let cancel = control.cancel.clone().unwrap_or_default();
-        let (sink, begun) = (&control.event_sink, Instant::now());
-        let tell = announce_waiting(sink, &None, WaitPhase::Folder, begun, || None);
-        let mut tell = std::pin::pin!(tell);
-        loop {
-            let (git, named) = (self.git_projects.clone(), folder.to_owned());
-            let look = move || git.ask_one(&named, |folder| folder.exists());
-            if !matches!(tokio::task::spawn_blocking(look).await, Ok(None)) {
-                return Ok(());
-            }
-            tokio::select! {
-                () = cancel.cancelled() => return Err(AgentError::Cancelled),
-                () = tokio::time::sleep(LOOK_AGAIN) => {}
-                never = &mut tell => match never {},
-            }
-        }
     }
 
     /// One of [`Self::folders`], and why it is missing.

@@ -775,11 +775,12 @@ impl RetryScope {
     }
 }
 
-/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first are
-/// about a local model.
+/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first and
+/// the last are about a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitPhase {
-    /// The disk with the folder of the turn does not answer.
+    /// The disk with the folder of the turn does not answer. [`Self::Over`] follows when it
+    /// does.
     Folder,
     /// Loading an idle model, before the request can be fitted to its window.
     Load,
@@ -787,6 +788,8 @@ pub enum WaitPhase {
     Gate,
     /// Admitted and sent, waiting for the model's first token.
     FirstToken,
+    /// Nothing any more, although the model has not said anything yet.
+    Over,
 }
 
 impl WaitPhase {
@@ -796,6 +799,7 @@ impl WaitPhase {
             Self::Load => "load",
             Self::Gate => "gate",
             Self::FirstToken => "first_token",
+            Self::Over => "over",
         }
     }
 }

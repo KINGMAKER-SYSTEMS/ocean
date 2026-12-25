@@ -61,7 +61,7 @@ impl AgentRuntime {
         // A native CLI looks for itself, and in a small window the code would push the
         // task out.
         let has_room = context_budget(model).is_some();
-        if !session.messages.is_empty() || !has_room || !control.may_read_the_project() {
+        if !session.messages.is_empty() || !has_room || !control.may_read_the_project().await {
             return String::new();
         }
         let start = Instant::now();

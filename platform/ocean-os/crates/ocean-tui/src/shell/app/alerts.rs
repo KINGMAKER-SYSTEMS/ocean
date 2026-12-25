@@ -71,10 +71,7 @@ impl App {
                 ran_ms: u64::try_from(ran_ms).unwrap_or_default(),
             });
             let title = running.map(|turn| turn.title).unwrap_or_default();
-            let call = tokio::task::spawn_blocking(move || {
-                ocean_cli::call_for_permission(&config_dir, &title, told)
-            });
-            if let Ok(Some(call)) = call.await {
+            if let Some(call) = ocean_cli::call_for_permission(config_dir, &title, told).await {
                 let _ = tx.send(Action::CallSomebody {
                     permission_id,
                     call,

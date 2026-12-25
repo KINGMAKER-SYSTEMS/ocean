@@ -4,6 +4,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
+    future::pending,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -23,7 +25,7 @@ use tokio::{
     runtime::Handle,
     sync::{mpsc::UnboundedReceiver, watch},
     task::spawn_blocking,
-    time::{timeout, Instant},
+    time::{sleep, timeout, Instant},
 };
 use tokio_util::task::TaskTracker;
 
@@ -271,7 +273,7 @@ impl TurnHooks {
         let hooks = self.clone();
         runtime.spawn(async move {
             while let Ok(left @ 1..) = u64::try_from(ends_ms - ocean_protocol::now_ms()) {
-                tokio::time::sleep(Duration::from_millis(left).min(LOOK)).await;
+                sleep(Duration::from_millis(left).min(LOOK)).await;
             }
             let ended = {
                 let mut idle = lock(&hooks.idle);
@@ -335,6 +337,7 @@ impl TurnHooks {
                 at: Instant::now(),
                 at_ms: ocean_protocol::now_ms(),
                 asking: 0,
+                waits_for_disk: false,
                 calls: Vec::new(),
             }),
             silence_told: AtomicBool::new(false),
@@ -442,6 +445,7 @@ struct Heard {
     at_ms: i64,
     /// How many tools wait for a permission now.
     asking: usize,
+    waits_for_disk: bool,
     /// The tools at work, the last one to start at the end.
     calls: Vec<Call>,
 }
@@ -462,6 +466,8 @@ pub struct TurnSigns {
     /// The id of the call that waits for the answer to a form or a choice, and
     /// since when.
     pub question: Option<(String, i64)>,
+    /// The disk with its folder does not answer, and it goes on when that does.
+    pub waits_for_disk: bool,
     /// See [`SILENCE`].
     pub silent: bool,
 }
@@ -474,6 +480,24 @@ impl Drop for Asking {
     fn drop(&mut self) {
         let mut heard = lock(&self.0 .0.heard);
         heard.asking -= 1;
+        heard.sign();
+    }
+}
+
+/// The disk with the folder of a turn does not answer until this is dropped.
+struct SilentDisk<'t>(&'t TurnNotices);
+
+impl<'t> SilentDisk<'t> {
+    fn of(turn: &'t TurnNotices) -> Self {
+        lock(&turn.0.heard).waits_for_disk = true;
+        Self(turn)
+    }
+}
+
+impl Drop for SilentDisk<'_> {
+    fn drop(&mut self) {
+        let mut heard = lock(&self.0 .0.heard);
+        heard.waits_for_disk = false;
         heard.sign();
     }
 }
@@ -528,6 +552,7 @@ impl NoticedTurn {
             question: heard
                 .question()
                 .map(|call| (call.id.clone(), call.since_ms)),
+            waits_for_disk: heard.waits_for_disk,
             silent: heard.is_silent(self.silence),
         }
     }
@@ -601,6 +626,19 @@ impl TurnNotices {
         if silent && !self.0.silence_told.swap(true, SeqCst) {
             self.tell(Waiting::Silent);
         }
+    }
+}
+
+/// Listen to a turn while it waits for its disk, which makes no events. Drop this when the
+/// wait is over.
+pub(crate) async fn notice_silent_disk(notices: Option<&TurnNotices>) -> Infallible {
+    let Some(notices) = notices else {
+        return pending().await;
+    };
+    let _waits = SilentDisk::of(notices);
+    loop {
+        sleep(notices.patience()).await;
+        notices.notice_silence();
     }
 }
 

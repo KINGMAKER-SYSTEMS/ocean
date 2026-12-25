@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::lock;
+use tokio::sync::watch;
+
+use super::{lock, PATIENCE};
 
 /// A test that is wrong ends all the same.
 const TOO_LONG: Duration = Duration::from_secs(60);
@@ -55,7 +57,20 @@ impl Drop for DeadDisk {
     }
 }
 
-pub(super) fn wait_for(folder: &str) {
+/// Tokio's clock runs ahead in a test that has paused it, unless a blocking task runs. A
+/// disk that answers at once must not seem to have taken long.
+pub(super) fn stop_the_clock<T: Send + Sync + 'static>(told: watch::Receiver<Option<T>>) {
+    let begun = Instant::now();
+    let is_open = move || told.has_changed().is_ok() && told.borrow().is_none();
+    tokio::task::spawn_blocking(move || {
+        while is_open() && begun.elapsed() < PATIENCE {
+            sleep(Duration::from_millis(1));
+        }
+    });
+}
+
+/// Call this before the disk is asked about a folder.
+pub fn wait_for(folder: &str) {
     let asked = |change: &dyn Fn(&mut Asked)| {
         let mut asked = lock(&ASKED);
         let there = asked.iter_mut().find(|asked| folder.contains(asked.part));

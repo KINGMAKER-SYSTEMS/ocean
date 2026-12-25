@@ -70,6 +70,7 @@ mod durable;
 pub use device_tool::DeviceToolHandle;
 pub use durable::replace as replace_file;
 mod folder_rules;
+mod folder_wait;
 mod git_project;
 pub use git_project::ProjectIndex;
 mod failover;
@@ -102,9 +103,9 @@ mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
-#[cfg(any(test, feature = "test-observe"))]
-pub use git_project::dead_disk;
 pub use git_project::{Folder, FolderError};
+#[cfg(any(test, feature = "test-observe"))]
+pub use ocean_spawn::folder::dead_disk;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -1853,8 +1854,11 @@ impl AgentRuntime {
         }
 
         let is_new = control.goes_on_after.is_none();
-        let opened = match &hooks {
-            Some(hooks) => {
+        // The hooks run in the folder as well.
+        let there = folder_wait::wait_for_folder(&req.cwd, &control).await;
+        let opened = match (&hooks, there) {
+            (_, Err(stopped)) => Err(stopped.into()),
+            (Some(hooks), Ok(())) => {
                 let model = &effective.model;
                 hooks.runs_on(&model.id);
                 let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
@@ -1862,7 +1866,7 @@ impl AgentRuntime {
                 let outside = (model.api == "native-cli").then_some(model.provider.as_str());
                 hooks.open_turn(source, prompt, outside).await
             }
-            None => Ok(()),
+            (None, Ok(())) => Ok(()),
         };
         if opened.is_ok() {
             self.turn_hooks.started(lease.id);
@@ -2092,7 +2096,7 @@ impl AgentRuntime {
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
-        self.wait_for_folder(&req.cwd, &control).await?;
+        folder_wait::wait_for_folder(&req.cwd, &control).await?;
         if let Some(hooks) = &control.hooks {
             hooks.runs_on(&snapshot.model.id);
         }
@@ -5536,12 +5540,17 @@ impl PromptControl {
 
     /// Whether this turn's agent may see the files of the project without a call. What
     /// a Room may see is for its own tools to say, and a hook decides call by call.
-    fn may_read_the_project(&self) -> bool {
-        let hooks = self.hooks.as_ref();
-        self.has_read()
-            && !hooks.is_some_and(|hooks| hooks.check_reads())
-            && self.authorized_capabilities.is_none()
-            && !matches!(self.memory, PromptMemory::Room(_))
+    async fn may_read_the_project(&self) -> bool {
+        if !self.has_read()
+            || self.authorized_capabilities.is_some()
+            || matches!(self.memory, PromptMemory::Room(_))
+        {
+            return false;
+        }
+        match &self.hooks {
+            Some(hooks) => !hooks.check_reads().await,
+            None => true,
+        }
     }
 
     /// Whether this turn is about the operator's work and not a Room's.
@@ -6712,6 +6721,8 @@ mod tests {
     mod device_tool;
     mod failover;
     mod folder_rules;
+    #[cfg(unix)]
+    mod folder_wait;
     mod git_projects;
     mod lessons;
     mod local_only;

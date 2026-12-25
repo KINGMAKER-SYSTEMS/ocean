@@ -945,7 +945,8 @@ pub enum AgentEvent {
     },
     /// A turn is waiting for a local model, or for the disk with its folder (`phase:
     /// "folder"`). Transient status, not transcript content: the reducer shows a short
-    /// line for the live turn (see `waiting_status`) and clears it on the next progress,
+    /// line for the live turn (see `waiting_status`) and clears it on the next progress
+    /// or the phase `"over"`,
     /// and voice says one line after a grace period (see `wait_notice`).
     ProviderWaiting {
         #[serde(default)]
@@ -7656,7 +7657,10 @@ fn apply_event(
             // Same live-turn gate as `ProviderRetrying`: a stale frame from an
             // older turn must not overwrite the current status line.
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
-                status.set(waiting_status(phase).into());
+                match phase.as_str() {
+                    crate::wait_notice::OVER_PHASE => clear_transient_status(status),
+                    phase => status.set(waiting_status(phase).into()),
+                }
             }
         }
         AgentEvent::Other => {
@@ -10073,6 +10077,17 @@ mod tests {
             );
             assert_eq!(daemon.status.get_untracked(), "connected");
         }
+    }
+
+    #[test]
+    fn a_wait_that_is_over_leaves_no_status() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        let shown = ["folder", "over"].map(|phase| {
+            apply_test_event(&daemon, provider_waiting_frame("s1", "t1", phase));
+            daemon.status.get_untracked()
+        });
+        assert_eq!(shown, [FOLDER_STATUS, "connected"]);
     }
 
     #[test]

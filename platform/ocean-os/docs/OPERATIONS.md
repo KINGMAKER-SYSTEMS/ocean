@@ -1394,8 +1394,11 @@ had when a newer Ocean first opened the file, as long as the projects are regist
 To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
 projects. One that says nothing for 3 seconds, because its disk does not answer, is left
 out until it does. Only the first to ask wait for it, projects on other disks lose
-nothing, and you can remove the one there. A turn that you start in such a folder says
-that the disk does not answer and goes on when it does; you can stop it meanwhile.
+nothing, and you can remove the one there. A turn that you start in such a folder waits,
+with its hooks, until the disk answers, and you can stop it meanwhile. A disk may need a few
+seconds to wake up. After ten, the terminal and the web app say that it does not answer, and
+after ten minutes the turn counts as silent, for the
+[`Notification` hooks](HOOKS.md#events) and in `GET /v1/running`.
 When the disk stops answering during a turn, its agent still finds notes, but none says
 that a file is gone, and a note or a lesson that is saved then does not remember its
 files. If you register or remove a project meanwhile, its chats may not keep the notes

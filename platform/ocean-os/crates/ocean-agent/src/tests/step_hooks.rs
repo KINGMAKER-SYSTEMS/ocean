@@ -74,14 +74,14 @@ impl PermissionPolicy for Person {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     folder: tempfile::TempDir,
-    runtime: AgentRuntime,
+    pub(super) runtime: AgentRuntime,
     script: Arc<Script>,
 }
 
 impl Fixture {
-    fn new(settings: &str, replies: Vec<Vec<Content>>) -> Self {
+    pub(super) fn new(settings: &str, replies: Vec<Vec<Content>>) -> Self {
         let folder = tempfile::tempdir().unwrap();
         std::fs::create_dir(folder.path().join("project")).unwrap();
         let model = ocean_runtime::FAKE_TOOL_MODEL;
@@ -102,20 +102,20 @@ impl Fixture {
     }
 
     /// The model writes a file and is done.
-    fn that_writes(settings: &str) -> Self {
+    pub(super) fn that_writes(settings: &str) -> Self {
         let write = call("write", json!({"path": "a.txt", "content": "x"}));
         Self::new(settings, vec![vec![write], vec![Content::text("Done.")]])
     }
 
-    fn settings(&self, text: &str) {
+    pub(super) fn settings(&self, text: &str) {
         std::fs::write(self.folder.path().join("ocean.toml"), text).unwrap();
     }
 
-    fn project(&self) -> PathBuf {
+    pub(super) fn project(&self) -> PathBuf {
         self.folder.path().join("project")
     }
 
-    fn request(&self, prompt: &str, session_id: Option<SessionId>) -> PromptRequest {
+    pub(super) fn request(&self, prompt: &str, session_id: Option<SessionId>) -> PromptRequest {
         let mut request = prompt_req(prompt, session_id);
         request.cwd = self.project().display().to_string();
         request.client_type = Some("tui".into());
@@ -131,7 +131,7 @@ impl Fixture {
             .expect("the turn ends")
     }
 
-    fn wrote(&self) -> bool {
+    pub(super) fn wrote(&self) -> bool {
         self.project().join("a.txt").exists()
     }
 
@@ -160,12 +160,12 @@ impl Fixture {
     }
 
     /// An entry that writes what it is told as one line of the file `told`.
-    fn listener(&self, event: &str) -> String {
+    pub(super) fn listener(&self, event: &str) -> String {
         let told = self.folder.path().join("told");
         hook(event, &format!("(cat; echo) >> {}", told.display()))
     }
 
-    fn told(&self) -> Vec<Value> {
+    pub(super) fn told(&self) -> Vec<Value> {
         let text = std::fs::read_to_string(self.folder.path().join("told")).unwrap_or_default();
         let lines = text
             .split_inclusive('\n')
@@ -175,7 +175,7 @@ impl Fixture {
             .collect()
     }
 
-    async fn wait_for(&self, count: usize) -> Vec<Value> {
+    pub(super) async fn wait_for(&self, count: usize) -> Vec<Value> {
         for _ in 0..400 {
             if self.told().len() >= count {
                 break;
@@ -188,7 +188,7 @@ impl Fixture {
     }
 }
 
-fn hook(event: &str, script: &str) -> String {
+pub(super) fn hook(event: &str, script: &str) -> String {
     format!(
         "[[hooks.{event}]]\nname = 'check'\ncommand = '/bin/sh'\nargs = ['-c', '''{script}''']\n"
     )
