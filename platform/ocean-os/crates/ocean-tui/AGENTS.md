@@ -571,6 +571,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   brings unread rows into view, and a press inside that second starts it again,
   because terminals send a held key as a run of presses. `press_approval` is the
   only code that sends `by_person`.
+  A settled card shows `ocean_core::permission_answer`, which names the connected
+  device that answered.
   Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).

@@ -96,6 +96,8 @@ POST /v1/agent/turns
   { "prompt": "<operator instruction>",   # required
     "cwd": "<working directory>",         # required (may be empty when project_id is set)
     "session_id": "<id>",                 # optional; a new session is created if omitted
+    "create_if_missing": true,            # optional; create that session when it does not
+                                          #   exist yet, instead of refusing the turn
     "client_type": "surface-tauri",       # optional render/communication medium
     "project_id": "<uuid>",               # optional; with empty cwd the daemon binds the
                                           #   turn to the project's workspace_root
@@ -108,6 +110,9 @@ POST /v1/agent/turns
     "title": "Fix the build",             # optional; what a person called this work, such as
                                           #   an issue's title. The chat gets it as if a
                                           #   person had typed it, unless a person did
+    "on_restart": "resume",               # optional, only with a message_id; what a daemon
+                                          #   restart does with the turn: "stop" it (the
+                                          #   default) or "resume" it once
     "model_id": "claude-opus-4-7" }       # optional; per-turn / per-session model override
                                           #   (OCEAN-36). Drives this turn only, leaving the
                                           #   runtime's global model selection untouched, so
@@ -140,6 +145,10 @@ of `1` or more; an older daemon knows only `factory-console`.
 
 ### Sending a turn again after a lost reply
 
+This section and the two after it describe how a program gives work to a session
+today. [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) has the whole design and marks
+what is still planned.
+
 A caller that gets no reply cannot tell whether the turn started. With its own
 `message_id` (a random UUID, new for every turn) it can send the same request
 again, also after a daemon restart:
@@ -147,8 +156,8 @@ again, also after a daemon restart:
 - Send it only when `GET /health` reports `session_messages` of `1` or more.
   An older daemon ignores the field. The reply echoes `message_id` when it was
   honoured, and the id is also the turn's `turn_id`.
-- The same request again answers `200` with `"repeated": true` and the first
-  `turn_id` and `session_id`. `status` is the state that turn has reached since.
+- The same request again answers `200` with `"repeated": true` and the `turn_id`
+  and `session_id` of that turn. `status` is the state it has reached since.
   A repeat needs no free turn slot, and it waits while the first copy is still
   being admitted.
 - The same id with a different request answers `409` `message_id_conflict`, and
@@ -161,9 +170,110 @@ again, also after a daemon restart:
   does not know whether the turn has run. Send the same request with the same id
   again, never under a new one. `status` and `session_id` say nothing here.
 
-A turn that a restart cut off is reported as `failed`. Ocean may still continue
-that work once by itself, as a new turn with an id of its own, so check the
-session before sending the work again under a new id.
+### When the daemon restarts during a turn
+
+A daemon that starts looks at every turn with a `message_id` that the one before
+it left unfinished, before it accepts requests. A turn that had ended keeps its
+outcome. A turn that was cut off, by a crash or by a shutdown that did not wait
+for it, ends as `interrupted`, and its caller decides how to go on. Ocean resumes
+it, once, only when the caller sent `"on_restart": "resume"`. A caller that does
+not send the field therefore never gets a second turn that it did not start:
+
+- A resumed turn is one more turn in the same session, with the model, thinking
+  level, turn limit and agent of the request. It is told that the daemon
+  restarted, and to check what is already done before it repeats an action. The
+  message stays `running`, with `attempt` `2` and the `turn_id` of the new turn.
+  A turn that had not started yet starts with its own prompt.
+- Nobody is there to answer a resumed turn, so whatever needs an approval is
+  denied at once. It never waits for a permission.
+- `interrupted` with the reason `daemon_restarted` means that a restart ended the
+  turn: it was sent without `resume`, it had been resumed before, or it could not
+  be resumed. That includes a request whose pictures had not reached the session
+  yet, because Ocean does not save them anywhere else, and a turn whose agent is
+  gone or whose connected device was removed. The daemon log says why, and so
+  does the refusal when you send the work again under a new id.
+- `interrupted` with the reason `unknown_outcome` means that Ocean cannot tell
+  how far the turn got, such as when the session has a newer turn, or when the
+  daemon was away for a day or more and finds no session. Check the session before
+  you send the work again under a new id.
+- A turn that was cancelled is never resumed. `POST /v1/requests/{id}/cancel`
+  takes the `message_id` as well as the `turn_id`, also while the turn waits to
+  be resumed. The reason is `cancelled`, or `by_ocean` when no caller had asked
+  for it.
+
+To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
+without the pictures, the `decision_token` and the `client_context`. Without
+`resume` it never stores the request.
+
+Send `on_restart` and `create_if_missing` only when `GET /health` reports
+`session_messages` of `3` or more. The reply echoes `on_restart` when it was
+honoured. A request with `on_restart` but no `message_id` is refused with `400`
+`on_restart_requires_message_id`.
+
+### Waiting for a turn and reading its result
+
+A caller can wait for a turn that it sent with a `message_id`, and read how it
+ended for 90 days, also after a daemon restart. Use this when `GET /health`
+reports `session_messages` of `2` or more.
+
+```text
+GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wait=30
+
+200 { "ok": true,
+      "id": "6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11",
+      "rev": "c07e51b2a3f4d680",    # send it as `after` to wait for the next change
+      "state": "done",              # running, done, failed, cancelled or interrupted
+      "reason": null,               # why, when the turn is not done
+      "session_id": "<id>",
+      "turn_id": "<id>",
+      "attempt": 1,                 # 2 once a restart has resumed the turn
+      "from_label": "acp-zed",      # the client_type of the request
+      "created_ms": 1797940800000,
+      "started_ms": 1797940800000,
+      "finished_ms": 1797940860412,
+      "question": null,             # always null for now
+      "permissions": [],            # this turn's part of GET /v1/permissions
+      "result": {                   # null while the turn runs
+        "text": "All tests pass now.\n",
+        "error": null,              # the message of a failed turn
+        "truncated": false,
+        "stop_reason": "completed",
+        "model_rounds": 3,
+        "usage": { "input": 1200, "output": 85, ... },
+        "wall_ms": 60412 } }
+```
+
+- Without `after` the answer comes at once. With `after=<rev>&wait=<seconds>`
+  (at most 55) it comes when the `rev` is another one, and otherwise when the
+  time is up. The `rev` changes when the turn ends, is resumed after a restart or
+  asks for a permission, and when a permission is no longer pending. Always send
+  the `rev` of the last answer, so that a caller who can do nothing about it is
+  held again. A daemon that shuts down answers held requests at once.
+- Every state but `running` is final. A turn is `running` until its session is
+  free, so the session's next turn can be sent at once. The state is Ocean's own verdict: a turn
+  that stopped at its round limit is `done` with `stop_reason` `max_turns`, and
+  one that kept repeating the same step is `done` with `repeat`. What that means
+  is up to the caller.
+- `text` is all that the agent said in the turn. Of more than 32 KiB only the
+  end is kept, and `truncated` is true. The session has the whole text.
+- After a restart has resumed the turn, `text`, `usage`, `model_rounds` and
+  `wall_ms` cover only the second turn. What the first one used is not in them.
+- `error` is the message that `GET /v1/requests` shows. A provider's own error
+  text is never saved, so after an hour or a restart `error` is only the kind of
+  failure, such as `provider returned an error (status 429)`. `reason` is a short
+  code, such as `provider_rejected`, and stays the same.
+- `result` is cleared 7 days after the turn. It is also null when Ocean stopped
+  before it had saved the result. The session still has the text.
+- After 90 days the message is removed, and its id would start a new turn. An
+  unknown id answers `404` `message_not_found`, and so does the id of a refused
+  turn. `503` `message_lookup_failed` means that Ocean could not read the
+  message: ask again.
+
+`GET /v1/messages?session=<id>&state=<state>&limit=<n>` lists messages, newest
+first and at most 200, without `rev`, `question`, `permissions` and `result`. It
+shows them as they are saved, so a turn can be final here a moment before its
+session is free.
+All three parameters are optional.
 
 ### Events of note
 
@@ -175,12 +285,11 @@ Beyond turn lifecycle deltas (`TurnStarted`, `AssistantTextDelta`,
   afterward. Per OCEAN-77 the emission rule is contract-honest: every browser
   tool that performs a **live browser action** (a CDP round-trip to the running
   Chrome) emits `BrowserActivity { active: true }`. This includes the
-  read-only-but-live tools `browser_list_tabs` (enumerates tabs over CDP) and
-  `browser_response_body` (issues `Network.getResponseBody`). Two tools are
-  **exempt** because they read a purely in-memory buffer with no CDP round-trip
-  (the live action that populated the buffer already flagged activity):
-  `browser_captured_requests` (netcap snapshot) and `browser_downloads`
-  (download-tracking snapshot). Source of truth:
+  read-only-but-live tool `browser_list_tabs` (enumerates tabs over CDP). Four
+  tools are **exempt** because they only touch what is in memory, with no CDP
+  round-trip: `browser_captured_requests` and `browser_response_body` (the network
+  capture), `browser_downloads` (the list of downloads) and
+  `browser_enable_downloads` (where those that complete go). Source of truth:
   `crates/ocean-runtime/src/tools/browser/mod.rs` (module-level contract comment
   + `active_result`). `BrowserActivity` is session-bearing and obeys Invariant 5.
 - **`Extension { extension, payload, scope }`** — the catch-all for council /
@@ -199,7 +308,7 @@ and `crates/ocean-store` (`RoomStore` trait for lifecycle, inherent access-proje
 
 Routes (all registered by `room_routes()` in `crates/ocean-daemon/src/main.rs`; JSON routes use typed `{ ok, error }` bodies with 400 on a bad key and 404 on an unknown or soft-closed room; SSE is streaming; retry returns strict status codes). The table below is the COMPLETE room surface — one row per registered method and path, fifty-eight of them, in the order `room_routes()` registers them — and it is executable, not descriptive: `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs` fails if the router registers a `/v1/rooms` route this table does not carry, if this table carries a row the router does not register (a wrong method is such a row), or if the rows fall out of registration order. `GET`/`PUT /v1/me`, the daemon owner identity, share the router group but are not room routes; `OCEAN_RUNTIME_OPERATOR_GUIDE.md` documents them beside the full daemon quick reference.
 
-The **Auth** column names what a caller must present BEYOND reaching the daemon. `Loopback trust only` is the honest reading of most rows: the daemon is a local trust boundary with no HTTP authentication of its own (see `OCEAN_BIND` and the browser trust set in `OCEAN_RUNTIME_OPERATOR_GUIDE.md`), so on those routes reaching the socket IS the grant. Three global layers apply to every row and are not repeated per row: every request needs an allowlisted `Host` (421 `host_not_allowed`, `crates/ocean-daemon/src/host_guard.rs`); every non-GET/HEAD/OPTIONS request is refused when it carries a `Cookie` or a present `Origin`/`Referer` outside that trust set (403 `ambient_credential_rejected` / `foreign_origin_rejected`, `crates/ocean-daemon/src/cross_site_write.rs`), so a browser page cannot drive a roster-asserted write directly; and an absent `Origin` passes, so a write laundered through a surface proxy is that proxy's gate, not this table's. All of this describes the owner's port: the door for connected devices, port 4783, serves only the routes that `RULES` in `crates/ocean-daemon/src/devices/door.rs` names, and the checks in that file replace both the loopback trust and the three layers, so a device's write carries its cookie and the door's own `Origin`, and a wrong `Host` is 403 `wrong_address`. `Roster-asserted <field>` means the caller NAMES an identity and the daemon checks that name against the live roster inside the same store guard as the write, refusing an Agent's or System's identity with a typed 403 — an assertion the room can refuse, not a credential the client holds. `X-Ocean-Operator` is the header-only operator key (`crates/ocean-daemon/src/room_operator.rs`): a cookie-bearing or foreign-origin request is refused on its shape before the value is compared, a wrong key is 403 `operator_credential_invalid`, and where the header is the only authority a missing header or an unconfigured key file is 503 (`operator_credential_missing` / `operator_identity_unavailable`) rather than a fall back to loopback trust. `+ decision_id` marks the operator mutations that also demand a replay-safe decision id (a replay with different content is a 409). `Daemon-held room bearer` marks the federation lanes: the room's Bedrock credential stays in this process and no client-supplied bearer is ever read. `Loopback trust only; per-reader room state` marks the four routes that read or replace state belonging to the local reader alone and never to the room — the read cursor (what this reader has read) and the per-room prefs (`{ muted }`, whether this reader wants the room's attention signals) — and the rule is by design: the operator key marks owner authority OVER the room (its agent bindings, resources, profile, roster retirement, run permissions and per-room agent settings), not a login for the reader's own view, so these routes carry no operator gate, no other member or federation peer ever sees the values (the store keeps them local, `ocean_core::RoomPrefs` is "owner-local; never federated"), and every first-party surface writes them without the key (the Surface web proxy lends the operator key only on `PUT /v1/me`, the run-permission decision and the agent-settings PUT). The daemon's `router_contract_operator_gates_match_the_room_route_table` test holds this column against the router: every row claiming `X-Ocean-Operator` as its only authority refuses a header-less request with 503 `operator_credential_missing`, no other row answers with that refusal, the rows marked per-reader are exactly those four, and the operator-ungated mutations are pinned as a list, so a new mutation lands here with its real auth rule or fails the test.
+The **Auth** column names what a caller must present BEYOND reaching the daemon. `Loopback trust only` is the honest reading of most rows: the daemon is a local trust boundary with no HTTP authentication of its own (see `OCEAN_BIND` and the browser trust set in `OCEAN_RUNTIME_OPERATOR_GUIDE.md`), so on those routes reaching the socket IS the grant. Three global layers apply to every row and are not repeated per row: every request needs an allowlisted `Host` (421 `host_not_allowed`, `crates/ocean-daemon/src/host_guard.rs`); every non-GET/HEAD/OPTIONS request is refused when it carries a `Cookie` or a present `Origin`/`Referer` outside that trust set (403 `ambient_credential_rejected` / `foreign_origin_rejected`, `crates/ocean-daemon/src/cross_site_write.rs`), so a browser page cannot drive a roster-asserted write directly; and an absent `Origin` passes, so a write laundered through a surface proxy is that proxy's gate, not this table's. All of this describes the owner's port: the door for connected devices, port 4783, serves only the routes that `crates/ocean-daemon/src/devices/door.rs` names, those in `RULES` for every connected device and those in `SEND` for one with the `send` right, and the checks in that file replace both the loopback trust and the three layers, so a device's write carries its cookie and the door's own `Origin`, and a wrong `Host` is 403 `wrong_address`. `Roster-asserted <field>` means the caller NAMES an identity and the daemon checks that name against the live roster inside the same store guard as the write, refusing an Agent's or System's identity with a typed 403 — an assertion the room can refuse, not a credential the client holds. `X-Ocean-Operator` is the header-only operator key (`crates/ocean-daemon/src/room_operator.rs`): a cookie-bearing or foreign-origin request is refused on its shape before the value is compared, a wrong key is 403 `operator_credential_invalid`, and where the header is the only authority a missing header or an unconfigured key file is 503 (`operator_credential_missing` / `operator_identity_unavailable`) rather than a fall back to loopback trust. `+ decision_id` marks the operator mutations that also demand a replay-safe decision id (a replay with different content is a 409). `Daemon-held room bearer` marks the federation lanes: the room's Bedrock credential stays in this process and no client-supplied bearer is ever read. `Loopback trust only; per-reader room state` marks the four routes that read or replace state belonging to the local reader alone and never to the room — the read cursor (what this reader has read) and the per-room prefs (`{ muted }`, whether this reader wants the room's attention signals) — and the rule is by design: the operator key marks owner authority OVER the room (its agent bindings, resources, profile, roster retirement, run permissions and per-room agent settings), not a login for the reader's own view, so these routes carry no operator gate, no other member or federation peer ever sees the values (the store keeps them local, `ocean_core::RoomPrefs` is "owner-local; never federated"), and every first-party surface writes them without the key (the Surface web proxy lends the operator key only on `PUT /v1/me`, the run-permission decision and the agent-settings PUT). The daemon's `router_contract_operator_gates_match_the_room_route_table` test holds this column against the router: every row claiming `X-Ocean-Operator` as its only authority refuses a header-less request with 503 `operator_credential_missing`, no other row answers with that refusal, the rows marked per-reader are exactly those four, and the operator-ungated mutations are pinned as a list, so a new mutation lands here with its real auth rule or fails the test.
 
 | Method | Path | Purpose | Auth |
 | --- | --- | --- | --- |

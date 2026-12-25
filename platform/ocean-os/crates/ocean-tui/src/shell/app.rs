@@ -8422,8 +8422,7 @@ impl App {
                 client_context: None,
                 max_turns: None,
                 advisor,
-                message_id: None,
-                title: None,
+                ..Default::default()
             };
             let on_retry = retry_status("turn", tx.clone());
             match client.agent_turn_retrying(&req, on_retry).await {
@@ -13038,6 +13037,7 @@ mod tests {
             OceanEvent::PermissionDecision {
                 allowed: false,
                 reason: None,
+                device: None,
             },
         ));
         assert!(app.decision_tokens.is_empty());

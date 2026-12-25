@@ -236,9 +236,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
         (Mode::ObeyNote, 3u32, 3u32, 1, "max_turns"),
         (Mode::ToolOnSynthesisThenSummary, 3u32, 4u32, 2, "max_turns"),
         (Mode::FinishEarly, 3u32, 1u32, 0, "completed"),
-        // Exceeds MAX_SESSION_MESSAGES (200) so the stored transcript is
-        // trimmed, yet model_rounds and last_turn_model_rounds still report the
-        // true round count.
+        // More than 200 rows in one turn: all of them stay saved.
         (Mode::ObeyNote, 105u32, 105u32, 1, "max_turns"),
         // Six identical rounds in a row, then the summary round.
         (Mode::RepeatSameCall, 105u32, 7u32, 1, "repeat"),
@@ -253,6 +251,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
                 "cwd": root,
                 "client_type": "test",
                 "max_turns": max_turns,
+                "message_id": uuid::Uuid::new_v4(),
             }))
             .send()
             .await
@@ -290,6 +289,34 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
             "the system prompt and the tools must stay the same in every round"
         );
 
+        // The message has ended once the turn has given its session up.
+        let message = tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                let message: Value = client
+                    .get(format!("{base}/v1/messages/{turn_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if message["state"] != "running" {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the message should end");
+        // Stopped at a limit is still `done`; the stop reason tells the caller.
+        assert_eq!(message["state"], "done", "{message}");
+        assert_eq!(message["reason"], Value::Null, "{message}");
+        let result = &message["result"];
+        assert_eq!(result["stop_reason"], expected_stop_reason, "{message}");
+        assert_eq!(result["model_rounds"], expected_rounds, "{message}");
+
         let detail: Value = client
             .get(format!("{base}/v1/sessions/{session_id}"))
             .send()
@@ -316,18 +343,15 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
         if expected_rounds > 100 {
             let stored_messages = detail["session"]["messages"].as_array().unwrap();
             assert!(
-                stored_messages.len() <= 200,
-                "stored message list stays trimmed at 200, got {}",
-                stored_messages.len()
+                stored_messages[0].to_string().contains("inspect workspace"),
+                "the turn's own request stays saved: {}",
+                stored_messages[0]
             );
-            let visible_assistants = stored_messages
+            let assistants = stored_messages
                 .iter()
                 .filter(|m| m["role"] == "assistant")
                 .count();
-            assert!(
-                visible_assistants < expected_rounds as usize,
-                "trimmed list should undercount assistants ({visible_assistants}) compared to true model_rounds ({expected_rounds})"
-            );
+            assert_eq!(assistants, expected_rounds as usize);
         }
     }
 

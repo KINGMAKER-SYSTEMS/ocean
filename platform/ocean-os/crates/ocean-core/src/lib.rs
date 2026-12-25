@@ -13,7 +13,7 @@ mod permission;
 pub mod speech;
 
 pub use inspect::*;
-pub use permission::{permission_details, PermissionDetail};
+pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -254,6 +254,29 @@ impl PromptResponse {
     pub fn failure_message(&self) -> &str {
         self.terminal_error.as_deref().unwrap_or(&self.stderr)
     }
+
+    /// What may be saved about a failure: the kind, and the HTTP status of a
+    /// provider's refusal, but never the body the provider sent.
+    pub fn saved_failure(&self) -> Option<String> {
+        if self.ok {
+            return None;
+        }
+        Some(match self.code {
+            Some(code) if self.stop_reason == "provider_rejected" => {
+                format!("provider returned an error (status {code})")
+            }
+            _ => self.stop_reason.clone(),
+        })
+    }
+
+    /// The stop reason that a [`Self::saved_failure`] came from.
+    pub fn saved_stop_reason(failure: &str) -> &str {
+        if failure.starts_with("provider returned an error (status ") {
+            "provider_rejected"
+        } else {
+            failure
+        }
+    }
 }
 
 /// Response payload for `POST /v1/sessions/{id}/compact`.
@@ -262,8 +285,8 @@ pub struct CompactResponse {
     pub ok: bool,
     pub session_id: SessionId,
     pub wall_ms: u64,
-    /// How many transcript messages were replaced by the summary. `0` on
-    /// failure and on the "nothing to compact" no-op.
+    /// How many messages the model now reads as a summary. All of them stay
+    /// saved. `0` on failure and on the "nothing to compact" no-op.
     #[serde(default)]
     pub elided_messages: u64,
     pub stderr: String,
@@ -655,6 +678,24 @@ pub struct DurableSessionTurn {
     /// it or fails, whatever model the session itself is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The id of the connected device that sent the turn. A continuation is the
+    /// device's work too, and removing the device stops both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+impl DurableSessionTurn {
+    /// What a continuation of this turn quotes of its request, and whether that
+    /// is all of it: the whole request until its user message is in the
+    /// transcript, then only the start of its first line.
+    pub fn quoted_request(&self) -> (String, bool) {
+        const EXCERPT_CHARS: usize = 280;
+        if self.accepted_user_boundary.is_none() {
+            return (self.prompt.clone(), true);
+        }
+        let first_line = self.prompt.lines().next().unwrap_or("").trim();
+        (first_line.chars().take(EXCERPT_CHARS).collect(), false)
+    }
 }
 
 /// Whether a [`SessionGoal`] still steers the session.
@@ -694,6 +735,9 @@ pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
 /// plainly that the daemon (not the operator) submitted the turn. Nobody typed
 /// such a message, so it does not count as one.
 pub const CONTINUATION_MARKER: &str = "[turn continuation after daemon restart]";
+/// What a continuation says when it holds the only copy of the request.
+pub const CONTINUATION_IN_FULL: &str =
+    "The request below was never saved to the transcript, so it is quoted in full.";
 
 /// The restart continuation (#635) the startup sweep owes a session whose
 /// ordinary turn it settled as interrupted. Written in the same save that
@@ -717,6 +761,10 @@ pub struct PendingContinuation {
     /// [`DurableSessionTurn::exact_model`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The connected device whose turn it was (see
+    /// [`DurableSessionTurn::device`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// Text the continuation quotes: the full interrupted request when its
     /// user message was never saved to the transcript, else a short excerpt.
     pub context: String,
@@ -843,9 +891,9 @@ pub struct SessionDetail {
 
 /// Names one message of a session's transcript.
 ///
-/// An ordinary session keeps only its newest messages, so a row number alone
-/// comes to mean another message once a turn was saved. The message's own time
-/// finds it again.
+/// Earlier versions kept only the newest messages of a session, so a row number
+/// alone may mean another message than it did. The message's own time finds it
+/// again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct TranscriptCursor {
@@ -1911,9 +1959,8 @@ pub struct PermissionSettingsResponse {
 pub enum PermissionDecision {
     Allow,
     /// Allow this call and remember the choice for the rest of the run: the same
-    /// tool will not prompt again for the duration of this session/run. Maps to
-    /// the runtime's `AllowSession` decision, which records the tool name in the
-    /// agent loop's per-run `session_allowed` set. Wire tag: `"allow_session"`.
+    /// tool will not prompt again until the run ends, or until the connected
+    /// device that answered is removed. Wire tag: `"allow_session"`.
     AllowSession,
     Deny {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2138,8 +2185,13 @@ pub enum OceanEvent {
     },
     PermissionDecision {
         allowed: bool,
+        /// Why it was denied, or [`ALWAYS_ALLOWED`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The name of the connected device that answered. None for a screen on
+        /// this computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
     },
     TurnFinished {
         ok: bool,
@@ -2285,6 +2337,24 @@ mod tests {
     #[test]
     fn default_prompt_stop_reason_is_unknown() {
         assert_eq!(default_prompt_stop_reason(), "unknown");
+    }
+
+    #[test]
+    fn a_turn_is_quoted_whole_until_the_transcript_has_its_request() {
+        let mut turn: DurableSessionTurn = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::nil(),
+            "started_ms": 1,
+            "finished_ms": null,
+            "prompt": "  paint the shed\nand its door",
+            "accepted_user_boundary": null,
+        }))
+        .unwrap();
+        assert_eq!(turn.quoted_request(), (turn.prompt.clone(), true));
+
+        turn.accepted_user_boundary = Some(1);
+        assert_eq!(turn.quoted_request(), ("paint the shed".into(), false));
+        turn.prompt = "é".repeat(300);
+        assert_eq!(turn.quoted_request(), ("é".repeat(280), false));
     }
 
     #[test]
@@ -2446,6 +2516,26 @@ mod tests {
             "timeout"
         );
         assert_eq!(failure_response(None, "").failure_message(), "");
+    }
+
+    #[test]
+    fn prompt_response_saved_failure_has_the_reason_but_never_the_provider_body() {
+        let body = "provider returned an error (status 429): private body";
+        let mut response = failure_response(Some(body), body);
+        response.code = Some(429);
+        for (reason, saved) in [
+            (
+                "provider_rejected",
+                "provider returned an error (status 429)",
+            ),
+            ("provider_error", "provider_error"),
+        ] {
+            response.stop_reason = reason.into();
+            assert_eq!(response.saved_failure().as_deref(), Some(saved));
+            assert_eq!(PromptResponse::saved_stop_reason(saved), reason);
+        }
+        response.ok = true;
+        assert_eq!(response.saved_failure(), None);
     }
 
     #[test]

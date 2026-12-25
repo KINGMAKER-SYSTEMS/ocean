@@ -627,6 +627,8 @@ pub enum StubMode {
     Unloaded = 3,
     /// Hold every request until the mode changes (simulated sleep).
     Paused = 4,
+    /// Ask for another command in every answer, so that a turn never ends.
+    Working = 5,
 }
 
 #[derive(Default)]
@@ -674,6 +676,7 @@ impl StubControl {
             2 => StubMode::Error,
             3 => StubMode::Unloaded,
             4 => StubMode::Paused,
+            5 => StubMode::Working,
             _ => StubMode::Normal,
         }
     }
@@ -725,7 +728,7 @@ fn sse_chunk(content: &str) -> Bytes {
 
 async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Response {
     control.0.request.lock().unwrap().clone_from(&request);
-    control.0.hits.fetch_add(1, Ordering::SeqCst);
+    let hit = control.0.hits.fetch_add(1, Ordering::SeqCst);
     let mut mode = control.mode();
     while mode == StubMode::Paused {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -744,6 +747,25 @@ async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Respo
         )
             .into_response(),
         StubMode::Freeze => std::future::pending().await,
+        StubMode::Working => {
+            // The default limit is 200 model rounds.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let arguments = json!({"command": format!("echo {hit}")}).to_string();
+            let call = json!({"choices": [{
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_{hit}"),
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": arguments},
+                }]},
+                "finish_reason": "tool_calls",
+            }]});
+            (
+                [("Content-Type", "text/event-stream")],
+                format!("data: {call}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        }
         StubMode::Error => (
             StatusCode::TOO_MANY_REQUESTS,
             [("Retry-After-Ms", "1")],
@@ -910,6 +932,7 @@ impl DaemonSpec {
             // deadline, so the daemon's own stall alarms stay out of it.
             .env("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS", "600")
             .env("OCEAN_PROVIDER_STALL_SECS", "600")
+            .env("OCEAN_SHUTDOWN_GRACE_SECS", "1")
             .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
             .current_dir(root);
         command
@@ -954,6 +977,18 @@ impl DaemonControl {
         let mut process = self.process.lock().unwrap();
         let _ = process.0.kill();
         let _ = process.0.wait();
+    }
+
+    /// Ask this daemon child to shut down (unix only) and wait until it has.
+    pub async fn shut_down(&self) {
+        signal_daemon(self.pid(), "TERM");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.process.lock().unwrap().0.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ocean-daemon did not shut down");
     }
 
     /// Another program with the environment of this daemon.
@@ -1216,6 +1251,35 @@ impl Harness {
             .expect("turn submission");
         let status = response.status().as_u16();
         (status, response.json().await.expect("turn answer JSON"))
+    }
+
+    /// Read a turn by its message id; returns the status and the answer.
+    pub async fn get_message(&self, id: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .get(format!("{}/v1/messages/{id}", self.base))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .expect("message read");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("message JSON"))
+    }
+
+    /// The message once its turn has ended.
+    pub async fn ended_message(&self, id: &str) -> Value {
+        tokio::time::timeout(DEFAULT_DEADLINE, async {
+            loop {
+                let (status, message) = self.get_message(id).await;
+                assert_eq!(status, 200, "{message}");
+                if message["state"] != "running" {
+                    return message;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the turn never ended")
     }
 
     /// Read one JSON route of the daemon.

@@ -2,16 +2,17 @@
 
 **Status:** Current implementation reference plus explicitly labeled target boundaries
 
-**Updated:** 2026-07-16
+**Updated:** 2026-12-23
 
 **Primary code:** `crates/ocean-longhouse`, `crates/ocean-daemon/src/main.rs`
 
 ## Purpose
 
 Longhouse provides bounded multi-model council deliberation, observable topic state,
-advisory preparation, and persisted governance titles. It does not own general
-subagent spawning. General worker definitions, prompts, model/tool policy, budgets,
-spawn/join lifecycle, and result orchestration belong to extensions.
+advisory preparation, and persisted governance titles. It starts no sessions. Messages
+and tasks between sessions belong to the daemon ([`SESSION_MESSAGES.md`](SESSION_MESSAGES.md)
+marks what is built); worker definitions, prompts, model/tool policy, budgets, graphs,
+and joins belong to folder agents and extensions.
 
 Source owns all wire shapes and route behavior. This document names stable symbols
 rather than copying complete Rust enums or the daemon's executable route inventory.
@@ -23,9 +24,9 @@ guide for the current HTTP quick reference.
 | Layer | Shipped responsibility |
 | --- | --- |
 | `ocean-longhouse` | Council model calls, correlation-aware sequential evidence, uncertainty-driven review planning, legacy net-weight quorum, in-memory topic projection, replay/tuning, advisory preparation, title/escrow primitives, and two permission-gated capability tools |
-| `ocean-daemon` | HTTP composition, event-bus publication, shared Longhouse registry, persisted title storage, board/claim/revoke/recall/breach handlers, and model-readiness validation on the explicit HTTP convene roster |
+| `ocean-daemon` | HTTP composition, event-bus publication, saved turns with a `message_id`, shared Longhouse registry, persisted title storage, board/claim/revoke/recall/breach handlers, and model-readiness validation on the explicit HTTP convene roster |
 | `ocean-runtime` | Generic capability execution, permission gates, cancellation, and tool events |
-| Extensions | General subagent roles, prompts, worker policy, dispatch, budgets, lifecycle, joins, and orchestration |
+| Folder agents and extensions | Roles, prompts, worker policy, budgets, graphs, joins, retries, and orchestration |
 
 Longhouse council calls never bypass runtime permissions for local side effects.
 The council workers themselves are bounded provider calls and receive no local toolset.
@@ -199,7 +200,8 @@ implemented.
 
 The following are target concepts, not current behavior:
 
-- extension-owned worker dispatch, joins, and cancellation cascades;
+- tasks from one session to another, with cancellation that reaches the tasks beneath, and
+  graphs and joins in extensions;
 - domain/competence routing of existing sessions;
 - a daemon-checked subsidiarity predicate over shared, irreversible, or
   cross-boundary work;

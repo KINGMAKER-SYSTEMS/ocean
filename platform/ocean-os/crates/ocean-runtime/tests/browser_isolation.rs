@@ -136,6 +136,15 @@ async fn concurrent_sessions_isolate_tabs_and_close_removes_chrome() {
         "session-b must see only its own tab: {listed_b}"
     );
 
+    let read_a = tool(&tools_a, "browser_read_page")
+        .execute("read-a", serde_json::json!({ "find": alpha, "from": "" }))
+        .await;
+    let read_a = result_text(&read_a.expect("session-a reads its page"));
+    assert!(
+        read_a.contains(r#""matches":1"#) && read_a.contains(alpha),
+        "session-a finds its own words: {read_a}"
+    );
+
     let profile = provider
         .session_profile_dir("session-a")
         .await

@@ -82,7 +82,8 @@ pub struct SettingsProblem {
 }
 
 impl SettingsProblem {
-    pub(crate) fn is_about_tool_servers(&self) -> bool {
+    /// These count from the next turn, all other settings from the next start.
+    pub fn is_about_tool_servers(&self) -> bool {
         ["mcp", MCP_SERVER].contains(&self.section.as_str())
     }
 }

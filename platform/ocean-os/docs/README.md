@@ -15,7 +15,8 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 | How do I build, run, verify, deploy, or recover it? | [`OPERATIONS.md`](OPERATIONS.md) |
 | Which package owns a change and what is its narrow test? | [`../crates/AGENTS.md`](../crates/AGENTS.md) |
 | What is still open? | [`../ROADMAP.md`](../ROADMAP.md) |
-| What changed over time? | [`../events.md`](../events.md) |
+| How does one session or program give work to another? | [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) |
+| What changed over time? | [`events/`](../../../events/) at the monorepo root, one file per entry |
 
 ## Current contracts
 
@@ -23,6 +24,9 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
   ownership and connection map.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — implemented runtime layers, state
   ownership, request flow, and client boundary.
+- [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) — messages and tasks between sessions: record,
+  states, calls, promises, limits and failures, each marked `built` or `planned`, and what still
+  has to move to them.
 - [`OPERATIONS.md`](OPERATIONS.md) — concise local and supervised operating path.
 - [`OCEAN_WORKSPACE_BINDING.md`](OCEAN_WORKSPACE_BINDING.md) — cwd/project/session binding invariants; verify source symbols rather than relying on line numbers.
 - [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md) — active behavior-neutral daemon extraction mission, progress, and target.
@@ -74,7 +78,7 @@ Active plans:
 
 - [`specs/2026-09-01-ocean-rooms-definition-of-done.md`](specs/2026-09-01-ocean-rooms-definition-of-done.md) — the production-grade finish line for Ocean Rooms across ocean-os, ocean-surface and ocean-bedrock, written 2026-09-01 from three read-only assessments. It records member-visible outcomes, current evidence, owners, and the executable checks or remaining check gaps known for each criterion. It authorizes no implementation by itself.
 - [`specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md`](specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md) — reviewed design for conservative minimization of explicitly tokenized Bash argv in active-run provider requests; live events and durable session history stay raw, while exact recovery artifacts remain pinned for the projection lifetime. Implementation is a separate characterization-first checkpoint.
-- [`specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`](specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md) — approved extension architecture, ownership boundaries, accepted Phases 0–1 evidence, and staged migration gates; Phase 1 includes strict installed/trusted/enabled state and static no-execution inspect/doctor reads, while updating, removing, the CLI commands for changes and Git installs remain pending.
+- [`specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md`](specs/2026-07-14-ocean-extensions-architecture-and-migration-manifest.md) — approved extension architecture, ownership boundaries, accepted Phases 0–1 evidence, and staged migration gates; Phase 1 includes strict installed/trusted/enabled state and static no-execution inspect/doctor reads, while updating, removing, the CLI commands for changes and Git installs remain pending. Amended 2026-12-23: messages and tasks between sessions are core.
 - [`specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md`](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md) — operator-ratified 2026-07-27 exact Crew Stage A / Extension Phases 2–3 contract for metadata-only lifecycle delivery, supervised services, and local/pinned-Git package management; only its ordered A1 → A2a → A2b → A3a → A3b → A4 → A5 sequence is authorized.
 - [`specs/2026-10-03-ocean-extension-a3b-contract-amendment.md`](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md) — accepted 2026-12-15: how a change reports facts it cannot prove, and what a confirmed trust may start or stop. The Stage A manifest carries both rulings.
 - [`specs/2026-07-25-ocean-imessage-bridge-implementation-manifest.md`](specs/2026-07-25-ocean-imessage-bridge-implementation-manifest.md) — first operator-managed iMessage adapter slice; its fixed-pair admission is superseded, while its privilege rulings stand: the metadata-only extension package exposes no service until a separately ratified FDA/Automation-capable privileged-service boundary exists.
@@ -87,7 +91,7 @@ Active plans:
 - [`specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md`](specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) — call-room ownership, lease cleanup, isolated voice turns, fallback handoff and live task wiring.
 - [`specs/2026-10-22-ocean-daemon-longhouse-convene-extraction-manifest.md`](specs/2026-10-22-ocean-daemon-longhouse-convene-extraction-manifest.md) — published behavior-neutral extraction of the real convene/title grant-bind boundary, ported by hand from `Risingtides-dev/ocean-os#538`; deterministic successful-path characterization runs through the production GLM configuration seam against a loopback endpoint, with no new trait, substate, test seam, or public API.
 - [Call HTTP extraction manifest](specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) — demo transcript, outbound SIP dialing and signed webhook handoff.
-- [`specs/2026-07-18-ocean-crew-orchestration-and-durable-workflow-manifest.md`](specs/2026-07-18-ocean-crew-orchestration-and-durable-workflow-manifest.md) — operator-accepted 2026-07-21 design ratification for extension-owned durable orchestration: the Ocean Crew task-graph extension, six generic host seams, absorbed R5 durable-workflow engine, Undertow/Offshore facade lanes, member acceptance and budget/attention semantics, staging/grace safety, and the read-only Observatory relationship. Stage A's exact implementation manifest was operator-ratified on 2026-07-27; Stages B–E each require separate implementation manifests. The generic host seams and Crew engine remain unimplemented.
+- [`specs/2026-07-18-ocean-crew-orchestration-and-durable-workflow-manifest.md`](specs/2026-07-18-ocean-crew-orchestration-and-durable-workflow-manifest.md) — operator-accepted 2026-07-21 design ratification for extension-owned durable orchestration: the Ocean Crew task-graph extension, six generic host seams, absorbed R5 durable-workflow engine, Undertow/Offshore lanes, member acceptance and budget/attention semantics, staging/grace safety, and the read-only Observatory relationship. Stage A's exact implementation manifest was operator-ratified on 2026-07-27; Stages B–E each require separate implementation manifests. Amended 2026-12-23: Crew starts, waits for and cancels its members through [session messages](SESSION_MESSAGES.md), and has no Longhouse delegation tools. The Crew engine is not implemented.
 
 Proposals awaiting independent review:
 
@@ -101,7 +105,7 @@ Active implementation reference:
 
 - [`specs/2026-08-14-session-model-pin-provenance.md`](specs/2026-08-14-session-model-pin-provenance.md) — operator-approved session-authority contract using the monotonic config revision to replace model/global equality inference, including revision-zero legacy fallback and live Stitchpad rollout gates.
 - [`specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`](specs/2026-12-03-shared-session-authority-and-protocol-contracts.md) — executable shared-session contracts (OMP MP01): view/control grants, disclosure policy, host-authoritative topology, a closed guest command allowlist, and the fixed evaluation order, plus the acceptance split between the trusted-TLS alpha and a later blind-relay E2EE transport. The wire types and pure evaluator live in `ocean-agent-sdk`; no daemon route or transport ships with it.
-- [`specs/2026-07-03-omp-port-map.md`](specs/2026-07-03-omp-port-map.md) — source-researched OMP-to-Ocean mechanism map plus the dated implementation audit, including the walker and typed-search M1 crates, which `grep` uses only behind `OCEAN_SEARCH_ENGINE`. It is a prioritized reference, not current architecture; whether that engine becomes the default is open in [`../ROADMAP.md`](../ROADMAP.md), and its original core-orchestration placement is superseded by the extension architecture.
+- [`specs/2026-07-03-omp-port-map.md`](specs/2026-07-03-omp-port-map.md) — source-researched OMP-to-Ocean mechanism map plus the dated implementation audit, including the walker and typed-search M1 crates, which `grep` uses only behind `OCEAN_SEARCH_ENGINE`. It is a prioritized reference, not current architecture; whether that engine becomes the default is open in [`../ROADMAP.md`](../ROADMAP.md), and its original core-orchestration placement is superseded: tasks and messages between sessions follow [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md), the rest belongs to extensions.
 
 Completed extraction manifests are retained evidence, not independent work orders. The broader behavior-neutral daemon refactor remains active under `DAEMON_REFACTOR_MISSION.md`; consult its progress section and the current code-health plan before selecting the next checkpoint.
 

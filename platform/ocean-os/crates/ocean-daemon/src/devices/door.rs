@@ -4,8 +4,9 @@
 //! A request passes two checks. [`from_this_person`] is about the network: it
 //! was sent to this computer's address by someone signed in as the owner. That is
 //! enough for the web app's [`pages`]. [`connected`] is about the device: it is in
-//! the list and asks for something in [`RULES`]. Only then does a handler see it,
-//! without the headers that mean something on the owner's port.
+//! the list and asks for something in [`RULES`], or in [`SEND`] if it may send.
+//! Only then does a handler see it, without the headers that mean something on the
+//! owner's port.
 //!
 //! A program on this computer can call this port too and write any header. It
 //! can also use the owner's port, so the door does not try to stop it.
@@ -55,8 +56,10 @@ const PORT: u16 = 4783;
 /// `Secure` and belongs to this one host.
 const COOKIE: &str = "__Host-ocean-device";
 
-/// All that a connected device may ask for, as `GET /` names it. A new route is
-/// closed to devices until it is added here.
+/// What every connected device may do, as `GET /` names it: read, answer an
+/// approval and stop work. A new route is closed to devices until it is added
+/// here or to [`SEND`]. None of these may start work or say something to an
+/// agent.
 const RULES: &[&str] = &[
     "GET /health",
     "GET /v1/identity",
@@ -99,7 +102,35 @@ const RULES: &[&str] = &[
     "GET /v1/rooms/persistent/{key}/events",
     "GET /v1/rooms/persistent/{key}/read-cursor",
     "PATCH /v1/rooms/persistent/{key}/read-cursor",
+    "POST /v1/permissions/{id}/decision",
+    "POST /v1/requests/{id}/cancel",
 ];
+
+/// What a device needs the right to send for. It can then have any command run
+/// on this computer.
+const SEND: &[&str] = &[
+    "POST /v1/agent/turns",
+    "POST /v1/agent/sessions",
+    "PATCH /v1/agent/sessions/{id}/config",
+    "POST /v1/agent/sessions/{id}/messages",
+    "POST /v1/agent/sessions/{id}/steer",
+    "POST /v1/component/event",
+    "POST /v1/rooms/persistent/{key}/messages",
+    "POST /v1/rooms/persistent/{key}/attachments",
+    "POST /api/stt",
+    "POST /api/tts",
+];
+
+/// The routes of the daemon and the two that the web app has under a name of its
+/// own.
+fn routes(longhouse_enabled: bool) -> Router<AppState> {
+    crate::daemon_routes(longhouse_enabled)
+        .route(
+            "/api/stt",
+            crate::with_stt_body_limit(post(crate::voice_stt)),
+        )
+        .route("/api/tts", post(crate::voice_tts))
+}
 
 pub(crate) struct Door {
     port: u16,
@@ -241,7 +272,7 @@ impl Door {
             web,
             closed: closed.clone(),
         };
-        let app = router(crate::daemon_routes(false), checks).with_state(state.clone());
+        let app = router(routes(false), checks).with_state(state.clone());
         let serving = axum::serve(listener, app)
             .with_graceful_shutdown(closed.clone().cancelled_owned())
             .into_future();
@@ -383,7 +414,7 @@ async fn from_own_page(
     Ok(next.run(request).await)
 }
 
-/// Second check: a connected device asks for something in [`RULES`].
+/// Second check: a connected device asks for something that it may do.
 async fn connected(
     State(checks): State<Checks>,
     Extension(sign_in): Extension<SignIn>,
@@ -392,11 +423,13 @@ async fn connected(
 ) -> Result<Response, ApiError> {
     let caller = caller(&checks.devices, request.headers(), &sign_in)?;
     let path = request.extensions().get::<MatchedPath>();
-    let allowed = path.is_some_and(|path| {
-        let asked = (request.method().as_str(), path.as_str());
-        RULES.iter().any(|rule| rule.split_once(' ') == Some(asked))
-    });
-    if !allowed {
+    let asked = path.map(|path| (request.method().as_str(), path.as_str()));
+    let named = |rules: &[&str]| rules.iter().any(|rule| rule.split_once(' ') == asked);
+    if !caller.send && named(SEND) {
+        return Err(ApiError::forbidden("device_may_not_send")
+            .saying("This device can read and approve. Let it send on the computer first."));
+    }
+    if !named(RULES) && !named(SEND) {
         return Err(not_allowed());
     }
     let headers = request.headers_mut();
@@ -409,17 +442,25 @@ async fn connected(
         headers.remove(name);
     }
     request.extensions_mut().insert(caller.clone());
-    let mut response = next.run(request).await;
+    let mut over = Box::pin(async move {
+        tokio::select! {
+            () = checks.closed.cancelled() => door_closed(),
+            () = checks.devices.gone(&caller) => not_connected(),
+        }
+    });
+    // A request can still be on its way in then.
+    let mut response = tokio::select! {
+        biased;
+        response = next.run(request) => response,
+        why = &mut over => return Err(why),
+    };
     // Without its length an answer that is cut would look like a whole one.
     if let Some(length) = response.body().size_hint().exact() {
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_LENGTH, length.into());
     }
-    let over = async move {
-        tokio::select! {
-            () = checks.closed.cancelled() => {}
-            () = checks.devices.gone(&caller) => {}
-        }
+    let over = async {
+        over.await;
     };
     Ok(response.map(|body| Body::from_stream(stream_until(body.into_data_stream(), over))))
 }
@@ -528,10 +569,19 @@ fn caller(
 ) -> Result<DeviceCaller, ApiError> {
     secret(headers)
         .and_then(|secret| devices.check(secret, sign_in).ok())
-        .ok_or_else(|| {
-            ApiError::unauthorized("device_not_connected")
-                .saying("This device is not connected to Ocean. Connect it with a new code.")
-        })
+        .ok_or_else(not_connected)
+}
+
+fn not_connected() -> ApiError {
+    ApiError::unauthorized("device_not_connected")
+        .saying("This device is not connected to Ocean. Connect it with a new code.")
+}
+
+fn door_closed() -> ApiError {
+    ApiError::service_unavailable("door_closed").saying(
+        "Ocean is restarting, or no longer lets devices in. If you sent something, look whether \
+         it arrived before you send it again.",
+    )
 }
 
 fn secret(headers: &HeaderMap) -> Option<&str> {

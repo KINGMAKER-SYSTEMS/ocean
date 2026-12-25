@@ -18,7 +18,7 @@ Ocean has two load-bearing pieces:
 - **`ocean-longhouse` = hive brain / coordination layer**
   - Owns advisory preparation, SOP/workflow coordination, tool/MCP discovery, and quorum/council logic. Local typed memory belongs to `ocean-memory`; shared knowledge belongs to Ocean Bedrock.
   - Coordinates and recommends; it does not bypass daemon permissions.
-  - May run bounded council model calls for quorum workflows. General subagent definitions, dispatch, lifecycle, and orchestration belong to extensions, whose local side effects still route through daemon execution authority.
+  - May run bounded council model calls for quorum workflows. It starts no sessions: messages and tasks between them belong to the daemon, and roles, graphs, joins, and retries to folder agents and extensions, whose local side effects still route through daemon execution authority.
 
 This separation lets Ocean become team-aware without turning a remote service into a root shell on every coworker laptop.
 
@@ -103,7 +103,7 @@ Existing embedded daemon routes (live in `crates/ocean-daemon/src/main.rs`):
 - `POST /v1/longhouse/breach` — breach-of-conduct report (OCEAN-272).
 - `POST /v1/skills/query` — skill-librarian prefilter (OCEAN-281).
 - `POST /v1/skills/fetch` — fetch one skill's full body by id (OCEAN-281).
-- `POST /v1/subagents/spec` — compatibility endpoint that assembles an advisory spec from skills + defaults (OCEAN-282); it does not spawn a worker and is pending a separately approved extension migration.
+- `POST /v1/subagents/spec` — compatibility endpoint that assembles an advisory spec from skills + defaults (OCEAN-282); it starts nothing.
 - `POST /v1/workflows/prepare` — read-only workflow-brief preparation step (OCEAN-340).
 
 Local/remote service shape now starts with:
@@ -165,11 +165,11 @@ Model-based reranking is future work; the shipped preparation path makes no LLM 
 The explained selection can be inspected through `POST /v1/longhouse/inspect`;
 inspection is a projection of this same scorer rather than a second debug ranker.
 
-## Extension-owned subagent boundary
+## Work for other sessions
 
-General subagents are extension-owned. Extensions own role definitions, objectives, prompts, model/tool policy, skill selection, budgets, spawn/join lifecycle, and orchestration. Here an extension is a separately shipped/runtime-loaded capability provider over Ocean's plugin, MCP, subprocess, or future WASM seams—not another named module compiled into the daemon. Core crates must not add a daemon-native `task`, `spawn_worker`, fleet scheduler, or named-subagent runtime.
+Longhouse does not start, watch, or stop sessions. A session or a program gives work to another session through a session message, which the daemon saves and delivers; [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) marks what is built. Role definitions, objectives, prompts, model/tool policy, skill selection, graphs, joins, retries, and budgets belong to folder agents and extensions. Here an extension is a separately shipped/runtime-loaded capability provider over Ocean's plugin, MCP, subprocess, or future WASM seams, not another named module compiled into the daemon.
 
-Core remains responsible only for generic permission-gated turns, cancellation, capability-provider registration, and extension event/tool transport. The existing `POST /v1/subagents/spec` assembler is read-only compatibility behavior: it returns an advisory description and never spawns a worker. Moving or removing that route and the folder-agent `subagents` metadata requires a separate migration; neither is precedent for new core orchestration.
+The existing `POST /v1/subagents/spec` assembler is read-only compatibility behavior: it returns an advisory description and starts nothing. Moving or removing that route or the folder-agent `subagents` metadata is a separate change.
 
 ## Current implementation notes
 
@@ -285,9 +285,8 @@ below:
   things should never convene a council at all) — still stubbed.
 - **Sybil hardening.** Exact resolved provider/model replicas are now
   correlation-capped inside live councils. Conserved credentials for
-  extension-owned workers, learned cross-model correlation, generalized
-  self-renewal prevention, and validator veto are not built. Longhouse does not
-  own worker spawning.
+  workers that run as sessions, learned cross-model correlation, generalized
+  self-renewal prevention, and validator veto are not built.
 
 The convergence engine, the unforgeable `claim_outcome` gate (OCEAN-229), and
 the persisted escrow trio (OCEAN-246) are real code. The remaining anti-capture

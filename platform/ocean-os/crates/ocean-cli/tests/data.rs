@@ -176,14 +176,16 @@ fn doctor_names_what_is_wrong_and_shows_no_secret() {
     let all = doctor["checks"].as_array().unwrap().iter();
     let settings: Vec<_> = all
         .filter(|finding| finding["check"] == "settings")
-        .map(|finding| (&finding["status"], finding["message"].as_str().unwrap()))
+        .map(|finding| ["status", "message", "fix"].map(|name| finding[name].as_str().unwrap()))
         .collect();
-    let [(status, disk), (_, other)] = settings[..] else {
+    let [[status, disk, fix], [_, other, other_fix]] = settings[..] else {
         panic!("{doctor}");
     };
     assert_eq!(status, "warn");
     assert!(disk.starts_with("copies, line 2: "), "{disk}");
+    assert!(fix.ends_with("and restart the daemon"), "{fix}");
     assert!(other.starts_with("mcp, line 4: "), "{other}");
+    assert!(other_fix.ends_with("the next turn reads it"), "{other_fix}");
     assert!(!other.contains("secret"), "{other}");
 
     // Everything breaks that can.

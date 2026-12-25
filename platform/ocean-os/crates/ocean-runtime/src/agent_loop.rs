@@ -697,6 +697,42 @@ pub async fn run_agent(
     run_agent_with_history(config, vec![initial_prompt], events).await
 }
 
+/// Whether a run declares its tools in messages (Kimi K3), and whether it lists
+/// only the essential ones and lets the model search for the rest.
+fn tool_discovery(config: &AgentConfig) -> (bool, bool) {
+    let kimi_declarations = config.model.supports_dynamic_tools() && !config.tools.is_empty();
+    let top_level_discovery = config.tool_discovery
+        && !kimi_declarations
+        && !config
+            .tools
+            .iter()
+            .any(|tool| tool.name() == DYNAMIC_SEARCH_TOOL)
+        && config.max_turns >= 3
+        && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
+            .contains(&config.tools.len())
+        && matches!(
+            config.model.api.as_str(),
+            "anthropic-messages"
+                | "openai-completions"
+                | "openai-responses"
+                | "codex-responses"
+                | "google-generative-ai"
+        );
+    (kimi_declarations, top_level_discovery)
+}
+
+/// The estimated tokens of a run's first request without its messages: the
+/// system prompt and the tools that it lists.
+pub(crate) fn prompt_and_tools_estimate(config: &AgentConfig) -> usize {
+    let (kimi_declarations, top_level_discovery) = tool_discovery(config);
+    let tools = config
+        .tools
+        .iter()
+        .filter(|tool| !kimi_declarations && (!top_level_discovery || essential_tool(tool.name())))
+        .map(|tool| estimate_tokens_json(&crate::types::tool_def(tool.as_ref())));
+    estimate_tokens_json(&config.system_prompt) + tools.sum::<usize>()
+}
+
 /// Continue a run with an existing transcript. Use this for `pi --resume`.
 ///
 /// Instrumented as the `agent_loop` span (OCEAN-274). This — not `run_agent` —
@@ -759,21 +795,7 @@ pub async fn run_agent_with_history(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"
         )));
     }
-    let kimi_declarations = config.model.supports_dynamic_tools() && !tool_defs.is_empty();
-    let top_level_discovery = config.tool_discovery
-        && !kimi_declarations
-        && !reserved_search_collision
-        && config.max_turns >= 3
-        && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
-            .contains(&tool_defs.len())
-        && matches!(
-            config.model.api.as_str(),
-            "anthropic-messages"
-                | "openai-completions"
-                | "openai-responses"
-                | "codex-responses"
-                | "google-generative-ai"
-        );
+    let (kimi_declarations, top_level_discovery) = tool_discovery(config);
     let discovery = kimi_declarations || top_level_discovery;
     // One system prompt for the whole turn: every message comes after it, so a
     // change would cost the provider's cache of the conversation. A turn of one
@@ -967,7 +989,7 @@ pub async fn run_agent_with_history(
             &system_prompt,
             trim_window,
             trim_reply,
-            |message| local_trim.trim_estimate(message),
+            |message| estimate_for(message, &config.model),
         );
         // Preserve the most recent real user instruction when a long tool
         // loop outlasts it, on every provider: the trim keeps the newest
@@ -980,31 +1002,54 @@ pub async fn run_agent_with_history(
         // counted, so the restored request stays inside the same budget: the
         // margin it would otherwise eat also covers the tool schemas the trim
         // does not count, and a local server refuses a prompt past its window.
+        // The summary of a compacted session comes back the same way: it is all
+        // the model has of the messages it stands for.
         let latest_operator_input = match &projected {
-            Some(history) => history.latest_operator_input,
+            Some(history) => history.latest_operator_input(),
             None => provider_history.iter().rposition(|message| {
                 matches!(message, Message::User { .. }) && !message.is_runtime_note()
             }),
         };
-        // A session goal inside the instruction does not count toward the
-        // margin: it has a size limit of its own, and a long one must not cost
-        // the model both the goal and the task. The quarter-window bound keeps
-        // the whole message from crowding out the tool output.
-        if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
-            let cost = local_trim.trim_estimate(&provider_history[index]);
-            let goal = ocean_protocol::session_goal::newest(&provider_history[index..=index])
-                .map_or(0, |(_, block)| estimate_tokens_json(&block));
+        let summary = projected
+            .as_ref()
+            .and_then(|history| history.summarized.then_some(0));
+        let protected = [summary, latest_operator_input];
+        if protected
+            .iter()
+            .flatten()
+            .any(|index| !kept.contains(index))
+        {
+            // A summary and a session goal inside the instruction do not count
+            // toward the margin: they have size limits of their own, and a long
+            // goal must not cost the model both the goal and the task. The
+            // quarter-window bound keeps the whole message from crowding out the
+            // tool output.
             let window = trim_window as usize;
-            if cost.saturating_sub(goal) <= window / 20 && cost <= window / 4 {
+            let protected: Vec<_> = protected
+                .into_iter()
+                .flatten()
+                .map(|index| (index, estimate_for(&provider_history[index], &config.model)))
+                .filter(|&(index, cost)| {
+                    let goal =
+                        ocean_protocol::session_goal::newest(&provider_history[index..=index])
+                            .map_or(0, |(_, block)| estimate_tokens_json(&block));
+                    (Some(index) == summary || cost.saturating_sub(goal) <= window / 20)
+                        && cost <= window / 4
+                })
+                .collect();
+            let reserve: usize = protected.iter().map(|(_, cost)| cost).sum();
+            if reserve > 0 {
                 kept = trim_indices_to_context_window(
                     provider_history,
                     &system_prompt,
                     trim_window,
-                    trim_reply.saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
-                    |message| local_trim.trim_estimate(message),
+                    trim_reply.saturating_add(u32::try_from(reserve).unwrap_or(u32::MAX)),
+                    |message| estimate_for(message, &config.model),
                 );
-                if !kept.contains(&index) {
-                    kept.insert(0, index);
+                for (index, _) in protected.into_iter().rev() {
+                    if !kept.contains(&index) {
+                        kept.insert(0, index);
+                    }
                 }
             }
         }
@@ -1182,10 +1227,6 @@ pub async fn run_agent_with_history(
                     };
                     let ev = match ev {
                         Ok(ev) => ev,
-                        // The provider maps a cancel-token trip to `Error::Cancelled`;
-                        // normalize it to the agent-level `Cancelled` so callers see a
-                        // single cancellation type regardless of where it tripped.
-                        Err(ocean_protocol::Error::Cancelled) => return Err(AgentError::Cancelled),
                         Err(ocean_protocol::Error::Http(ref e))
                             if e.is_timeout() && !e.is_connect() =>
                         {
@@ -2128,6 +2169,8 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
     match config.permission.check("native_cli", &args).await {
         PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        // A cancel answers the open question with a refusal.
+        PermissionDecision::Deny { .. } if is_cancelled(config) => Err(AgentError::Cancelled),
         PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
             "native_cli_permission_denied: {reason}"
         ))),
@@ -2571,38 +2614,57 @@ pub(crate) const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
 /// `ToolExecutionEnd` event — only the copy retained in the model transcript is
 /// bounded.
 fn cap_tool_content(content: Vec<Content>) -> Vec<Content> {
-    content
-        .into_iter()
-        .map(|c| match c {
-            Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
-                // Truncate at the last char boundary at or before the cap.
-                let mut end = MAX_TOOL_RESULT_BYTES;
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let elided = text.len() - end;
-                let mut truncated = text[..end].to_string();
-                truncated.push_str(&format!(
-                    "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
-                ));
-                Content::Text { text: truncated }
+    let capped = content.into_iter().map(|c| match c {
+        Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
+            // Truncate at the last char boundary at or before the cap.
+            let mut end = MAX_TOOL_RESULT_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
             }
-            Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
-                // Drop the oversized payload from the transcript, leaving a clear
-                // marker. We don't try to re-encode/resize the image here — the
-                // goal is purely to bound the bytes the model re-sends each round.
-                let bytes = data.len();
-                Content::Text {
-                    text: format!(
-                        "[image omitted: {bytes} bytes ({mime_type}) exceeds the \
+            let elided = text.len() - end;
+            let mut truncated = text[..end].to_string();
+            truncated.push_str(&format!(
+                "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
+            ));
+            Content::Text { text: truncated }
+        }
+        Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
+            // Drop the oversized payload from the transcript, leaving a clear
+            // marker. We don't try to re-encode/resize the image here — the
+            // goal is purely to bound the bytes the model re-sends each round.
+            let bytes = data.len();
+            Content::Text {
+                text: format!(
+                    "[image omitted: {bytes} bytes ({mime_type}) exceeds the \
                          {MAX_TOOL_RESULT_IMAGE_BYTES}-byte tool-result image cap; \
                          full image shown in UI]"
-                    ),
-                }
+                ),
             }
-            other => other,
-        })
-        .collect()
+        }
+        other => other,
+    });
+    separate_texts(capped)
+}
+
+/// Put every text of a tool result on a line of its own: most requests hold them
+/// as one text, with nothing between them, and a link would run into the next
+/// word. A text that shows nothing is left out, because Anthropic refuses it.
+fn separate_texts(content: impl Iterator<Item = Content>) -> Vec<Content> {
+    let mut line_is_open = false;
+    let mut separated = Vec::new();
+    for mut part in content {
+        if let Content::Text { text } = &mut part {
+            if text.trim().is_empty() {
+                continue;
+            }
+            if line_is_open && !text.starts_with('\n') {
+                text.insert(0, '\n');
+            }
+            line_is_open = !text.ends_with('\n');
+        }
+        separated.push(part);
+    }
+    separated
 }
 
 /// Append a bounded result's model-visible continuation or recovery footer
@@ -2627,7 +2689,7 @@ fn with_output_footer(content: Vec<Content>, output_meta: Option<&OutputMeta>) -
 /// same shape that goes on the wire, so it captures content, tool args, and
 /// tool results without matching every `Content` variant. Deliberately
 /// conservative-ish; we keep a generous safety margin below the real window.
-fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
+pub(crate) fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map(|s| s.len()).unwrap_or(0) / 4
 }
 
@@ -2649,8 +2711,8 @@ fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
 /// is not trusted to loosen the trim: it may be lighter only because the dense
 /// output was already trimmed out, and a looser trim would let it back in past
 /// the window. The cost is that one dense round keeps the trim tighter for the
-/// rest of that run; the next run starts over. Other providers keep the plain
-/// estimate: their windows are large and some of their usage reports sum
+/// rest of that run; the next run starts over. Other providers are not
+/// calibrated: their windows are large and some of their usage reports sum
 /// several model calls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LocalTrim {
@@ -2678,17 +2740,6 @@ impl LocalTrim {
             ),
             density: 1.0,
             sends_images: model.supports_images,
-        }
-    }
-
-    /// What `message` costs in the history trim. A local route counts an image
-    /// at its [`image_tokens`]: by its base64 length one screenshot looks
-    /// larger than a small window, and everything before it would be dropped.
-    fn trim_estimate(&self, message: &Message) -> usize {
-        if self.enabled {
-            estimate_with_images(message, self.sends_images, true)
-        } else {
-            estimate_tokens_json(message)
         }
     }
 
@@ -2756,10 +2807,8 @@ impl LocalTrim {
         if !self.enabled {
             return;
         }
-        let budget = (window as usize)
-            .saturating_sub(reply as usize)
-            .saturating_sub(estimate_tokens_json(&system_prompt))
-            .saturating_sub(window as usize / 20);
+        let budget =
+            prompt_room(window, reply).saturating_sub(estimate_tokens_json(&system_prompt));
         fit_tool_results(messages, budget, self.sends_images);
     }
 
@@ -2777,7 +2826,7 @@ impl LocalTrim {
     }
 }
 
-/// The least an image costs on a local route whose model takes images. Vision
+/// The least an image costs on a route whose model takes images. Vision
 /// encoders commonly spend about one token per 32x32 pixels, so a 1280x800
 /// screenshot is about 1,000; this leaves some room, and
 /// [`LocalTrim::observe`] corrects for a model that spends more.
@@ -2787,13 +2836,13 @@ const SENT_IMAGE_TOKENS: usize = 1_500;
 /// cost stops growing while its bytes do not.
 const MAX_IMAGE_TOKENS: usize = 4_096;
 
-/// What an image costs on a local route whose model takes none: the encoder
+/// What an image costs on a route whose model takes none: the encoder
 /// sends a note of about 200 bytes in its place.
 const OMITTED_IMAGE_TOKENS: usize = 64;
 
-/// What an image of `base64_len` costs on a local route. One that is sent
-/// grows with its bytes, so a tall full-page capture counts for more: a
-/// screenshot JPEG spends well over 64 base64 bytes on 32x32 pixels.
+/// What an image of `base64_len` costs. One that is sent grows with its bytes, so
+/// a tall full-page capture counts for more: a screenshot JPEG spends well over 64
+/// base64 bytes on 32x32 pixels.
 pub fn image_tokens(base64_len: usize, sent: bool) -> usize {
     if sent {
         (base64_len / 64).clamp(SENT_IMAGE_TOKENS, MAX_IMAGE_TOKENS)
@@ -2832,6 +2881,13 @@ pub fn estimate_with_images(message: &Message, sends_images: bool, thinking: boo
         _ => true,
     });
     estimate_tokens_json(&message) + images
+}
+
+/// What `message` costs in a request to `model`. The request trim, the check of
+/// `/compact` and the budget of a long session all count this way: with two rules,
+/// one would drop what the other takes for sent.
+pub(crate) fn estimate_for(message: &Message, model: &ocean_protocol::Model) -> usize {
+    estimate_with_images(message, model.supports_images, true)
 }
 
 /// Cuts the text of tool results so `messages` fits `budget` estimated tokens,
@@ -2875,7 +2931,7 @@ fn fit_tool_results(messages: &mut [Message], budget: usize, sends_images: bool)
                     let mut result = result.clone();
                     for part in &mut result.content {
                         if let Content::Text { text } = part {
-                            cut_text(text, cap);
+                            cut_text(text, cap, "tool result");
                         }
                     }
                     Message::ToolResult(result)
@@ -2922,9 +2978,9 @@ fn fit_tool_results(messages: &mut [Message], budget: usize, sends_images: bool)
 
 /// Keeps about `cap` bytes of `text`, three quarters from its head and a
 /// quarter from its tail (at char boundaries), with a note in place of the
-/// middle. Leaves `text` alone when the note would not make it shorter in
-/// bytes.
-fn cut_text(text: &mut String, cap: usize) {
+/// middle that calls the text a `what`. Leaves `text` alone when the note would
+/// not make it shorter in bytes.
+pub(crate) fn cut_text(text: &mut String, cap: usize, what: &str) {
     let total = text.len();
     let mut head = (cap - cap / 4).min(total);
     while head > 0 && !text.is_char_boundary(head) {
@@ -2936,7 +2992,7 @@ fn cut_text(text: &mut String, cap: usize) {
     }
     let cut = tail - head;
     let note = format!(
-        "\n\n[{cut} of this tool result's {total} bytes were cut here to fit the model's \
+        "\n\n[{cut} of this {what}'s {total} bytes were cut here to fit the model's \
          context window]\n\n"
     );
     if head + note.len() + (total - tail) >= total {
@@ -2960,8 +3016,9 @@ fn cut_text(text: &mut String, cap: usize) {
 /// originating assistant turn was trimmed away — so we drop any such leading
 /// orphan(s). (Pairing within the kept suffix is intact by construction.)
 ///
-/// Exposed `pub` so the no-orphan-tool-result invariant can be exercised by the
-/// `trim_invariants` property test in `crates/ocean-runtime/tests/`.
+/// This form counts plain JSON, pictures too. It is `pub` for the `trim_invariants`
+/// property test in `crates/ocean-runtime/tests/` and the history cost benchmark; a
+/// request is trimmed by [`estimate_for`].
 pub fn trim_to_context_window(
     messages: &[Message],
     system_prompt: &str,
@@ -2980,6 +3037,33 @@ pub fn trim_to_context_window(
     .collect()
 }
 
+/// Whether one request to `model` can hold all of `messages` beside a reply of
+/// `max_tokens`, by the rule of the request trim.
+pub fn fits_context_window(
+    messages: &[Message],
+    system_prompt: &str,
+    model: &ocean_protocol::Model,
+    max_tokens: u32,
+) -> bool {
+    let kept = trim_indices_to_context_window(
+        messages,
+        system_prompt,
+        model.context_window,
+        max_tokens,
+        |message| estimate_for(message, model),
+    );
+    kept.len() == messages.len()
+}
+
+/// The room for the prompt beside the reply, less a 5% margin for tool schemas and
+/// estimator slop.
+pub(crate) fn prompt_room(context_window: u32, max_tokens: u32) -> usize {
+    let window = context_window as usize;
+    window
+        .saturating_sub(max_tokens as usize)
+        .saturating_sub(window / 20)
+}
+
 /// [`trim_to_context_window`] expressed as the ordered indices of the kept
 /// messages, so request-only projections stay aligned to exact transcript
 /// ordinals through every trim. `cost` estimates one message's tokens.
@@ -2994,16 +3078,8 @@ fn trim_indices_to_context_window(
         return Vec::new();
     }
 
-    // Reserve room for the system prompt and the model's max output, plus a
-    // 5% margin to cover tool-schema overhead and estimator slop.
-    let window = context_window as usize;
-    let reserve_output = max_tokens as usize;
-    let system = estimate_tokens_json(&system_prompt);
-    let margin = window / 20;
-    let budget = window
-        .saturating_sub(reserve_output)
-        .saturating_sub(system)
-        .saturating_sub(margin);
+    let budget = prompt_room(context_window, max_tokens)
+        .saturating_sub(estimate_tokens_json(&system_prompt));
 
     // Walk newest → oldest, accumulating until we'd exceed the budget. Always
     // keep the last message even if it alone exceeds the budget (the provider
@@ -3331,6 +3407,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+        let token = CancellationToken::new();
+        token.cancel();
+        denied.stream_options.cancel = Some(token);
+        let cancelled = approve_native_relaunch(&denied, 2).await;
+        assert!(matches!(cancelled, Err(AgentError::Cancelled)));
 
         // Non-native rounds are never gated here.
         let plain = AgentConfig::new(
@@ -3571,22 +3652,22 @@ mod tests {
     fn a_cut_never_lengthens_a_result_and_keeps_whole_characters() {
         // Shorter than its note: left alone even at a cap of zero.
         let mut short = "Wrote 40000 bytes".to_string();
-        cut_text(&mut short, 0);
+        cut_text(&mut short, 0, "tool result");
         assert_eq!(short, "Wrote 40000 bytes");
         // Over the cap by less than the note would save: left alone.
         let mut near = "n".repeat(200);
-        cut_text(&mut near, 150);
+        cut_text(&mut near, 150, "tool result");
         assert_eq!(near, "n".repeat(200));
         // Two-byte characters: the cut lands between them, never inside one
         // (`replace_range` would panic), and the result shrinks to about cap.
         let mut wide = "é".repeat(5_000);
-        cut_text(&mut wide, 1_001);
+        cut_text(&mut wide, 1_001, "tool result");
         assert!(wide.starts_with("éé") && wide.ends_with("éé"), "{wide}");
         assert!(wide.contains("of this tool result's 10000 bytes were cut here"));
         assert!(wide.len() < 1_001 + 120, "{}", wide.len());
         // A cap of zero leaves only the note.
         let mut all = "z".repeat(5_000);
-        cut_text(&mut all, 0);
+        cut_text(&mut all, 0, "tool result");
         assert!(
             all.trim()
                 .starts_with("[5000 of this tool result's 5000 bytes"),
@@ -3630,7 +3711,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_route_counts_an_image_at_what_it_sends() {
+    fn every_route_counts_an_image_at_what_it_sends() {
         let mut shot = tool_result("shot", "the screen");
         if let Message::ToolResult(result) = &mut shot {
             result.content.push(Content::Image {
@@ -3649,9 +3730,8 @@ mod tests {
         ];
         let mut model = Model::openai_compat("ollama", "local-model", "", 16_384, 2_048);
         let kept = |model: &Model| {
-            let trim = LocalTrim::for_model(model);
             trim_indices_to_context_window(&messages, "", 16_384, 2_048, |message| {
-                trim.trim_estimate(message)
+                estimate_for(message, model)
             })
             .len()
         };
@@ -3672,9 +3752,10 @@ mod tests {
         // A multi-megabyte photo stops at the ceiling.
         assert_eq!(image_tokens(4 * 1024 * 1024, true), MAX_IMAGE_TOKENS);
         assert_eq!(image_tokens(256 * 1024, false), OMITTED_IMAGE_TOKENS);
-        // Other providers keep the plain estimate.
         model.provider = "glm".into();
-        assert!(kept(&model) < messages.len());
+        assert_eq!(kept(&model), messages.len());
+        assert!(fits_context_window(&messages, "", &model, 2_048));
+        assert!(!fits_context_window(&messages, "", &model, 14_000));
     }
 
     #[test]
@@ -5017,6 +5098,30 @@ mod tests {
     }
 
     #[test]
+    fn every_text_of_a_tool_result_has_a_line_of_its_own() {
+        let image = |bytes| Content::Image {
+            data: "A".repeat(bytes),
+            mime_type: "image/png".into(),
+        };
+        let kept = cap_tool_content(vec![
+            Content::text("Saved to https://host/shot.png"),
+            image(MAX_TOOL_RESULT_IMAGE_BYTES + 1),
+            Content::text("[link] Report: https://host/r"),
+            Content::text(" \n"),
+            image(8),
+            Content::text("Done\n"),
+            Content::text("[file]"),
+        ]);
+        assert_eq!(kept.len(), 6, "all but the text that shows nothing");
+        let text: String = kept.iter().filter_map(Content::as_text).collect();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "Saved to https://host/shot.png");
+        assert!(lines[1].starts_with("[image omitted: "), "{text}");
+        let rest = ["[link] Report: https://host/r", "Done", "[file]"];
+        assert_eq!(lines[2..], rest);
+    }
+
+    #[test]
     fn cap_tool_content_bounds_oversized_image() {
         // A tool that returns a huge image (e.g. a multi-MB screenshot or a
         // binary blob) must not pass through uncapped — that's the OOM / token
@@ -5161,6 +5266,31 @@ mod tests {
             matches!(err, AgentError::Cancelled),
             "expected AgentError::Cancelled, got {err:?}"
         );
+    }
+
+    /// The token can trip while a provider prepares its request. The provider
+    /// then reports the cancel itself, before the loop looks at the token again.
+    #[tokio::test]
+    async fn a_cancel_inside_the_provider_is_a_cancelled_run() {
+        struct CancelledWhileOpening;
+        #[async_trait]
+        impl Provider for CancelledWhileOpening {
+            async fn stream(
+                &self,
+                _model: &Model,
+                _context: &Context,
+                options: &StreamOptions,
+            ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+                options.cancel.as_ref().unwrap().cancel();
+                Err(ocean_protocol::Error::Cancelled)
+            }
+        }
+        let mut cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_provider(Arc::new(CancelledWhileOpening));
+        cfg.stream_options.cancel = Some(CancellationToken::new());
+
+        let err = run_agent(&cfg, user("hello"), None).await.err();
+        assert!(matches!(err, Some(AgentError::Cancelled)), "{err:?}");
     }
 
     /// Events the loop emits before the first provider round (UserMessage,

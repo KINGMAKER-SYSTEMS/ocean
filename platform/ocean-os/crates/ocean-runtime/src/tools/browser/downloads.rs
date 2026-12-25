@@ -1,17 +1,19 @@
-//! Download tools — Layer-3 shell control. The agent enables downloading to a
-//! known dir, triggers one (by clicking a link / navigating to a file), then
-//! reads back the completed file path so the downloaded file flows into its
-//! hands (e.g. read it, process it, route it onward).
+//! Download tools: where the files go that the browser downloads, and which there
+//! are. Downloads work from the browser's first page on.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 #[cfg(feature = "legacy-chromium")]
-use super::active_result;
+use super::given;
 use super::BrowserToolCtx;
 use crate::types::{AgentTool, AgentToolResult};
 
-/// Turn on downloading to a known directory and start tracking downloads.
+/// How long a call waits for downloads that are still running.
+#[cfg(feature = "legacy-chromium")]
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Choose where downloaded files are put.
 pub struct BrowserEnableDownloadsTool {
     pub ctx: BrowserToolCtx,
 }
@@ -22,15 +24,15 @@ impl AgentTool for BrowserEnableDownloadsTool {
         "browser_enable_downloads"
     }
     fn description(&self) -> &str {
-        "Enable file downloads to a known directory and start tracking them. Call \
-         this BEFORE clicking a download link or navigating to a file. Then use \
-         browser_downloads to see completed files and their paths."
+        "Choose the folder for files that the browser downloads from now on. Only \
+         needed for another folder than the usual one: downloads are always on, and \
+         browser_downloads says where each file is."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "dir": { "type": "string", "description": "Absolute directory to save downloads (optional; defaults to an Ocean temp dir)" }
+                "dir": { "type": "string", "description": "Absolute folder. Without it, files go to the usual folder again" }
             }
         })
     }
@@ -40,22 +42,16 @@ impl AgentTool for BrowserEnableDownloadsTool {
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]
         {
-            let dir = args
-                .get("dir")
-                .and_then(|v| v.as_str())
-                .map(std::path::PathBuf::from);
-            let path = self
-                .ctx
-                .lazy
-                .get()
-                .await?
-                .enable_downloads(dir)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(active_result(format!(
-                "downloads enabled → {}",
-                path.display()
-            )))
+            let dir = given(&args, "dir").map(std::path::Path::new);
+            let browser = self.ctx.lazy.get().await?;
+            let folder = browser.set_download_dir(dir).await;
+            // Exempt from BrowserActivity: this changes a setting in memory.
+            Ok(AgentToolResult::text(
+                match folder.map_err(|e| e.to_string())? {
+                    Some(folder) => format!("downloads go to {}", folder.display()),
+                    None => "downloads go where this browser always puts them".into(),
+                },
+            ))
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {
@@ -65,7 +61,7 @@ impl AgentTool for BrowserEnableDownloadsTool {
     }
 }
 
-/// List tracked downloads with state + resolved file path.
+/// List the downloads with their state and path.
 pub struct BrowserDownloadsTool {
     pub ctx: BrowserToolCtx,
 }
@@ -76,12 +72,13 @@ impl AgentTool for BrowserDownloadsTool {
         "browser_downloads"
     }
     fn description(&self) -> &str {
-        "List downloads since browser_enable_downloads — each with its state \
-         (InProgress/Completed/Canceled), the source url, the resolved local \
-         file_path, and an `exists` flag. file_path is validated against disk \
-         (resolving browser collision renames like `name (1).pdf`); read or \
-         process it only when `exists` is true. If `exists` is false the file \
-         isn't on disk yet (still downloading) or couldn't be located."
+        "List what this browser has downloaded: name, url, state (in_progress, \
+         completed, canceled, failed) and, when the file is there, its `path`; \
+         otherwise `problem` says why. `dropped` counts older ones that are no longer \
+         listed. Waits up to 30 seconds for downloads that are \
+         still running; call it again for longer ones, or when one that you just \
+         started is not listed yet. Copy a file that is to stay: `folder` is emptied \
+         of files older than seven days."
     }
     fn parameters(&self) -> Value {
         json!({ "type": "object", "properties": {} })
@@ -92,12 +89,12 @@ impl AgentTool for BrowserDownloadsTool {
     async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
         #[cfg(feature = "legacy-chromium")]
         {
-            let items = self.ctx.lazy.get().await?.download_list().await;
-            let json = serde_json::to_string(&items).map_err(|e| e.to_string())?;
-            // Exempt from BrowserActivity: this reads the in-memory download-tracking
-            // buffer (no CDP round-trip). The download was triggered by an earlier
-            // action that already flagged activity; polling the list is bookkeeping.
-            Ok(AgentToolResult::text(json))
+            let list = self.ctx.lazy.get().await?.download_list(PATIENCE).await;
+            let list = list.map_err(|e| e.to_string())?;
+            // Exempt from BrowserActivity: this reads a list in memory.
+            Ok(AgentToolResult::text(
+                serde_json::to_string(&list).map_err(|e| e.to_string())?,
+            ))
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {

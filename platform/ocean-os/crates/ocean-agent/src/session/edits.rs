@@ -1,7 +1,7 @@
 //! Which files a session's edit tools wrote.
 //!
-//! The rows that hold the edits are dropped or replaced as a session grows, so
-//! the record keeps the files by itself. The text of an edit is only in its row.
+//! Earlier versions dropped the rows that hold the edits as a session grew, so the
+//! record keeps the files by itself. The text of an edit is only in its row.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

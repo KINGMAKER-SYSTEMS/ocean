@@ -1,10 +1,12 @@
 //! What the real daemon tells the `TurnEnd` and `Notification` hooks.
 #![cfg(unix)]
-use real_daemon::Daemon;
-use serde_json::{json, Value};
-use std::{path::Path, process::Command, time::Duration};
 
-mod real_daemon;
+mod fixture_daemon;
+
+use std::{path::Path, time::Duration};
+
+use fixture_daemon::{fixture_root, start_with_settings, Daemon};
+use serde_json::{json, Value};
 
 fn told(root: &Path) -> Vec<Value> {
     let text = std::fs::read_to_string(root.join("told")).unwrap_or_default();
@@ -73,23 +75,12 @@ fn endings(root: &Path, turn: &Value) -> Vec<Value> {
 #[tokio::test]
 async fn a_turn_that_ends_while_the_daemon_stops_is_told_before_it_exits() {
     let home = tempfile::tempdir().unwrap();
-    let root = home.path();
+    let root = &fixture_root(&home);
     // The hook is still at work when the last turn has ended.
-    let mut daemon = Daemon::start(root, &settings(root, "sleep 1; ")).await;
+    let mut daemon = start_with_settings(root, &settings(root, "sleep 1; ")).await;
     let stopped = turn_that_waits(&daemon, root, "Stop with me").await;
 
-    let id = daemon.child.id().to_string();
-    let signal = Command::new("kill").args(["-TERM", &id]).status().unwrap();
-    assert!(signal.success());
-    let exit = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            if let Some(exit) = daemon.child.try_wait().unwrap() {
-                break exit;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    });
-    let exit = exit.await.expect("the daemon stops");
+    let exit = daemon.stop().await;
     assert!(exit.success(), "{exit}");
 
     let endings = endings(root, &stopped["turn_id"]);
@@ -100,9 +91,9 @@ async fn a_turn_that_ends_while_the_daemon_stops_is_told_before_it_exits() {
 #[tokio::test]
 async fn a_finished_a_waiting_a_stopped_and_a_killed_turn_are_told() {
     let home = tempfile::tempdir().unwrap();
-    let root = home.path();
+    let root = &fixture_root(&home);
     let settings = settings(root, "");
-    let daemon = Daemon::start(root, &settings).await;
+    let daemon = start_with_settings(root, &settings).await;
 
     let done = daemon.prompt(root).await;
     let end = json!({"hook_event_name": "TurnEnd", "turn_id": done["request_id"]});
@@ -119,7 +110,7 @@ async fn a_finished_a_waiting_a_stopped_and_a_killed_turn_are_told() {
 
     let killed = turn_that_waits(&daemon, root, "Kill me").await;
     drop(daemon);
-    let _daemon = Daemon::start(root, &settings).await;
+    let _daemon = start_with_settings(root, &settings).await;
     let interrupted = json!({"turn_id": killed["turn_id"], "outcome": "interrupted"});
     wait_for(root, interrupted).await;
 

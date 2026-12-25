@@ -18,6 +18,7 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   failures retain the existing `message` field.
   Verify `cargo test --locked -p ocean-core request_status_error_is_additive_and_optional`.
 - Prompt responses include a stable terminal reason and integer result code; decode older daemons without either field.
+- `PromptResponse::failure_message` can hold what a provider sent back, so it stays in memory. Whatever is written to disk takes `PromptResponse::saved_failure`.
 - Treat public type changes as cross-crate contract changes.
 - `RoomAgentSchedule.quiet_hours` is optional and defaults absent on legacy
   settings; the UTC window includes both endpoints and can wrap midnight.
@@ -61,7 +62,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `PermissionDecisionRequest.by_person` is the client's word that one did; set it
   only from a key press or a click. Both are additive and absent when false.
 - `permission.rs` decides what every screen shows of a waiting call: all fields,
-  nothing cut, hidden characters as codes, the agent's own reason last. The web
+  nothing cut, hidden characters as codes, the agent's own reason last. It also puts
+  the answer in words, with the connected device that gave it. The web
   client includes the file by path, so it may use only serde and serde_json.
 - `OceanEvent::DeviceChange` is sent live and never stored, so an older Ocean
   never has to read it. It has no number, code or secret.
@@ -133,7 +135,7 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 
 - Prefer explicit fields and stable enums over implicit client-specific conventions.
 - Update downstream crates when shared types change.
-- Document any migration or compatibility risk in the canonical monorepo-root `events.md` entry for the work.
+- Document any migration or compatibility risk in the monorepo-root `events/` entry for the work.
 
 ## Verification
 

@@ -121,8 +121,11 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   can also be one that must not be reachable from the network, so do not leave
   the way there.
 - It serves `daemon_routes` behind its own checks, without the layers of the
-  owner's port. A route is closed to devices until `RULES` names it. Before you
-  add one, look for a secret in its answer. `GET /v1/agents/{name}` is left out
+  owner's port. A route is closed to devices until `RULES` names it, for every
+  device, or `SEND`, for one with the `send` right. Before you add one, look for a
+  secret in its answer. `/v1/messages` stays closed: the results are for the programs
+  that sent the work, and the app reads the session. A route that starts work or says something to an agent
+  belongs in `SEND`, because that is as much as a shell on this computer. `GET /v1/agents/{name}` is left out
   because an agent's file can hold keys for its programs.
 - A `GET` that is no route of the daemon, and `/`, gets a file of `web.rs` after
   the first check alone. A device opens these before it is connected, so nothing
@@ -137,6 +140,20 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - A handler sees no cookie, owner key, `Tailscale-*` or `X-Forwarded-*` header of
   a device. It gets the `DeviceCaller` extension, which no request on the owner's
   port has.
+- A device answers any waiting call without its turn's secret
+  (`DecisionProof::Device`), as the operator decided on 2026-12-23. `by_person`
+  holds for it as for every screen. The deny reason of a device without `send` is
+  dropped, because the agent reads it.
+- What a device sends has the `client_type` `surface-web`, whatever its body says.
+  `TurnSubmission` sets it on the parsed request, after the message id is checked
+  against the body.
+- A turn that a device sent runs with a watch on `Devices::gone` that cancels it.
+  Its id is in `DurableSessionTurn.device` and `PendingContinuation.device`, and in
+  the saved request of a message. `turn_continuation::admit`, which every turn that
+  goes on after a restart passes, looks it up: the turn gets the same watch, or is
+  refused if the device is gone. A repeated `message_id` starts nothing, so it does
+  not change whose turn it is. Text that a device adds to a running turn, and its room messages, are not
+  marked and go on.
 - What a device has open ends when the device is removed, when its time is over
   and when the door closes.
 - `tailnet.rs` changes port 4783 in Tailscale and no other, and only if nothing
@@ -275,8 +292,12 @@ target.
   `strip_folder_agent_block` for legacy transcript display. The shared delivery
   regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Restart continuation (#943, #987): after building `AppState`, startup
-  schedules `continue_after_restart` in the background. Each owed session
-  queues on `turn_limiter` and holds the session operation lease from the
+  schedules `turn_continuation::take_up` in the background: first the turns with
+  a row in `session_messages`, then `continue_after_restart` for the sessions
+  whose interrupted turn has none. A turn with a row is never continued by its
+  session's owed record; `SessionMessages::open` clears that. Nothing is taken up
+  once shutdown began, and what is left stays saved for the next start. Each owed
+  session queues on `turn_limiter` and holds the session operation lease from the
   interrupted-marker and owed-record recheck through durable admission.
   Admission uses the marker cwd and the current model, permission and named-agent
   policy. An `exact_model` turn is continued on the model its marker stores, and
@@ -306,7 +327,7 @@ target.
 
 - `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
-- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`) its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
+- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
 
 - Structural edits are offered on token-bound Surface turns that advertise
   preview support. The shared Surface
@@ -324,6 +345,13 @@ target.
   call's `details` in a room. This stops automatic and blind answers, not a
   program that claims to be a person. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- always_ask_call needs_a_person passes_an_always_ask`.
+- "Always allow" is kept in `always_allowed.rs`, one list for the permission
+  policy of each run, with the device that said it. The policy returns a plain
+  Allow to the runtime, so the runtime's own list stays empty, and room authority
+  is still checked on every call. The device is looked up at each use: removing it
+  ends the answer. `check_explicit` never uses the list. Manual mode and the
+  launches of a native CLI do not fill it, and the decision event then says a plain
+  allow.
 - `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
 - Boxes have an `id` and a `kind` (`desktop` or `phone`). The takeover routes take the box `id`: the session id for the desktop box, `phone:<session_id>` for the session's phone (leased by the `phone_*` tools). Each box has its own takeover with the same rules, including the refresh form and `409 takeover_lapsed` (a phone heartbeat must never start a takeover); the desktop one is shared by the `browser_*` and `desktop_*` tools. The listing is still built field by field and must never carry `vnc_url` for either kind; `BrowserBox` has no control link for either.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
@@ -341,19 +369,47 @@ target.
 - `session_messages.rs` lets that caller send the turn again. With a
   `message_id`, `agent_turn` looks the id up before it needs a turn slot and
   holds a per-id lock through admission, so a repeat gets the first answer. The
-  id is the turn id. The row is written under the session lease before
-  `DurableTurnGuard` records the turn, and settled under the same lease through
-  `DurableTurnGuard::finish_message` or its abandoned path. Admission refuses
-  only before the session file records the turn, and a refusal deletes the row.
+  id is also the id of its first turn. The row is written under the session lease
+  before `DurableTurnGuard` records the turn, and settled under the same lease
+  through `DurableTurnGuard::finish_message` or its abandoned path. Admission
+  refuses only before the session file records the turn, and a refusal deletes the
+  row, or ends it when the turn was to be resumed. While that is not saved, the
+  next daemon could still run the turn, so the answer is `message_lookup_failed`.
   Failed writes stay in memory, are retried after 1 to 60 seconds and count as
   `message_writes_pending` in `/health`.
   A row whose admission unwound is settled as failed when `RunningMessage` is
   dropped. `message_not_saved` promises that nothing ran; an id that cannot be
   looked up answers `message_lookup_failed` instead.
-  `SessionMessages::open` settles rows a dead daemon left `running` from the
-  session file, before intake. A restart may still continue the interrupted
-  turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.
-  Turns without a `message_id` use none of this. Verify with
+  A turn with a row never runs twice, except that a restart resumes it once.
+  `after_restart` is the one place that decides this, from the row and the
+  session file: before intake for every row a dead daemon left `running`, and
+  again under the session lease just before the turn is admitted. It resumes only
+  a turn that was certainly cut off or never started. The saved request is the
+  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
+  uses it up in the same update that gives the row its new turn id. It names the
+  config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
+  nothing. The resumed turn has no caller, so its permission policy is
+  `unattended` and denies what would raise a prompt, whatever was always allowed. A
+  cancel saves `cancel_ms`
+  before it signals the turn. A turn that ends cancelled without it while the
+  daemon shuts down leaves its row `running` for the next start.
+  The final state is saved in one update with the turn's result, which
+  `GET /v1/messages/{id}` returns. A result holds at most 32 KiB of text and
+  never a provider's error body (`PromptResponse::saved_failure`); the live
+  message comes from the request list while that has it. A request held with
+  `after` and `wait` listens to one `Notify` and reads again, and never polls.
+  The permission hook of the turn notifies, and so does dropping the settled
+  `RunningMessage`, which the turn task does last: a caller finds the request list
+  final and the session free. Until then `SessionMessages::unfinished` has the
+  message, and every read shows it as `running`, whoever woke the caller. The same
+  map tells a cancel which turn to stop, so that a turn without a `message_id` is
+  cancelled without touching the table. Resuming a row notifies as well.
+  Whatever else changes a `rev` has to do the same. Results go after 7 days and
+  rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
+  routes.
+  Turns without a `message_id` use none of this. `docs/SESSION_MESSAGES.md`
+  has the design of the whole system and marks what is built; a test here
+  compares its marks with the code. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
@@ -485,14 +541,14 @@ target.
   the session and opens it again only from the new folder or another worktree of
   the same repository. The title is the user's last name for the session, else
   the program's, else the first typed words. Names and moves are appended as a
-  session goes on, so both ends of a file are searched for them. A file is read
-  again only when its size or time changed. AgentsWorld's folders, helper
-  sessions and `claude -p` runs are skipped, and so is a session whose id would
-  need quoting in a shell.
-  Codex compresses sessions after about a week (`.jsonl.zst`); those are not
-  listed. Titles are private: keep them out of logs, errors and the
-  Observatory, and do not derive `Debug` on a type that holds one. Only a
-  request made on this computer gets an answer; others get 403
+  session goes on, so both ends of a file are searched for them. A session with
+  files in two folders is listed once, from the file that changed last. A file
+  is read again only when its size or time changed. AgentsWorld's folders,
+  helper sessions and `claude -p` runs are skipped, and so is a session whose id
+  would need quoting in a shell. Codex compresses sessions after about a week
+  (`.jsonl.zst`); those are not listed. Titles are private: keep them out of
+  logs, errors and the Observatory, and do not derive `Debug` on a type that
+  holds one. Only a request made on this computer gets an answer; others get 403
   `not_this_computer`. `host_guard::asked_on_this_computer` decides that, for
   the extension changes too, and names the front that it cannot tell apart.
   `cargo test --locked -p ocean-daemon host_sessions` runs the unit tests and
@@ -1007,7 +1063,7 @@ target.
   the answer. Verify both with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_inspect` and
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_diff`.
-- Subagent roles, dispatch, lifecycle, and orchestration are extension-owned. Do not add daemon-native `task`/`spawn_worker`/fleet machinery. The daemon may expose generic permission-gated turn, cancellation, capability-provider, and extension event/tool seams; current `/v1/subagents/spec` and folder-agent subagent metadata remain compatibility surfaces until a separately approved extension migration.
+- Session messages and tasks are core; see the Work Guidance in `platform/ocean-os/AGENTS.md`. Roles, joins, retries, budgets and graphs are not. `/v1/subagents/spec` and the subagent metadata of folder agents are compatibility surfaces that start nothing.
 - Slack Socket Mode, API/credential access, reconnects, replies, files, and real Canvas delivery are `ocean-slack` extension concerns. Private `slack_canvas_fulfillment.rs` is only the temporary typed host ingress/readback, runtime lookup, scoped-event, and lifecycle-enforcement compatibility seam; do not grow it into a second Slack transport authority.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
 - `model_roles.rs` owns once-at-startup fail-open `[roles]` loading and pure turn/advisor alias precedence only. Keep `AppState`, warning call sites, provider routing/readiness, persisted model selection, and advisor execution in their existing owners; do not trim or validate role strings during extraction. Run `cargo test -p ocean-daemon model_roles` for turn precedence and empty session pin behavior.
@@ -1109,6 +1165,8 @@ target.
   supervisor that does not confirm this process and its restart, three restarts
   within an hour, or a report that cannot be saved. `/health` must never wait
   without a limit or panic, because a missing answer now ends the daemon.
+  Nothing drops the turns then, nor in `force_exit`, so both kill the commands
+  that turns wait for.
   Verify all three with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- daemon_log:: turn_log:: watchdog::`
   and `cargo test --locked -p ocean-daemon --test daemon_log`.
@@ -1174,6 +1232,9 @@ target.
   operator's own credential. The Chrome extension cannot make these calls
   safely yet (no key access, no proxy session, and its origin is refused by
   design) and keeps the authority error; the TUI makes none of these calls.
+  A connected device from the device list may answer room approvals through the
+  device door, "always allow" included (the operator's decision, 2026-12-23), with
+  `POST /v1/permissions/{id}/decision` and never with this key.
 - Capture parses and hashes one immutable, complete UTF-8 relative-path byte
   map through no-follow descriptors. New local ceilings (not original behavior)
   are 10,000 directory/file entries, depth64, 8MiB per file, and 32MiB combined
@@ -1603,7 +1664,12 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   (`attach_running_dir`); an unknown id answers `no-browser`. Omitting it
   follows the active session, or the shared profile while agents still share
   one Chrome. Idle session browsers are reaped until shutdown, and graceful
-  exit calls `shutdown_browsers`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
+  exit calls `shutdown_browsers`. Before its first browser the daemon calls
+  `ocean_browser::remove_leftovers`, which ends the Chromes and deletes the
+  `ocean-chrome-<pid>-*` directories in the temp directory and in
+  `<state dir>/browser-files` whose Ocean is gone, and `remove_old_files`, which
+  deletes the files that chats downloaded more than seven days ago; it
+  signals a process only when that exact folder is its `--user-data-dir`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
   without the feature, the filter runs against `browser_stream_stub.rs` instead.
   Per-session tab isolation and profile cleanup: `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation`.
 
