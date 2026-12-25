@@ -39,14 +39,16 @@ pub fn chat_folder(root: &Path, chat: &str) -> PathBuf {
 
 /// Delete the files that chats have had for longer than a week.
 pub fn remove_old_files(root: &Path) {
-    remove_before(root, SystemTime::now() - KEEP);
+    remove_files_before(root, SystemTime::now() - KEEP);
 }
 
 fn entries(folder: &Path) -> impl Iterator<Item = DirEntry> {
     fs::read_dir(folder).into_iter().flatten().flatten()
 }
 
-fn remove_before(root: &Path, limit: SystemTime) {
+/// Delete the files that chats have had since before `limit`. What is not in the
+/// folder of a chat stays.
+pub fn remove_files_before(root: &Path, limit: SystemTime) {
     for chat in entries(root) {
         if !chat.file_name().to_string_lossy().starts_with(CHAT_PREFIX) {
             continue;
@@ -245,7 +247,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1_100));
         fs::write(unpacked.join("deep/edited"), "2").unwrap();
         let limit = changed(&fs::metadata(unpacked.join("deep/edited")).unwrap());
-        remove_before(&scratch.0, limit);
+        remove_files_before(&scratch.0, limit);
         assert_eq!(
             fs::read_to_string(unpacked.join("deep/edited")).unwrap(),
             "2"
@@ -273,7 +275,7 @@ mod tests {
         remove_old_files(&root);
         assert!(root.join("chat-a/one").exists() && root.join("chat-a/unpacked/two").exists());
 
-        remove_before(&root, SystemTime::now() + Duration::from_secs(5));
+        remove_files_before(&root, SystemTime::now() + Duration::from_secs(5));
         assert!(!root.join("chat-a").exists());
         assert!(root.join("ocean-chrome-1-1-1/running").exists());
         assert!(root.join("a file").exists() && outside.join("kept").exists());

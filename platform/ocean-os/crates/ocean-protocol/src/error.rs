@@ -10,6 +10,13 @@ pub enum Error {
     #[error("unsupported provider/api: {0}")]
     UnsupportedProvider(String),
 
+    /// A request that has to stay on the owner's computers names a model elsewhere.
+    #[error(
+        "this stays on your own computers, and {provider}/{model} runs elsewhere: \
+         choose a model on your own computers"
+    )]
+    LeavesOwnComputers { provider: String, model: String },
+
     /// Built only by `Error::from(reqwest::Error)`: see [`HttpError`].
     #[error("http error: {0}")]
     Http(#[source] HttpError),
@@ -116,7 +123,10 @@ impl Error {
             Self::Json(_) => "json",
             Self::Io(_) => "io",
             Self::Cancelled => "cancelled",
-            Self::MissingApiKey(_) | Self::UnsupportedProvider(_) | Self::Other(_) => "other",
+            Self::MissingApiKey(_)
+            | Self::UnsupportedProvider(_)
+            | Self::LeavesOwnComputers { .. }
+            | Self::Other(_) => "other",
         }
     }
 

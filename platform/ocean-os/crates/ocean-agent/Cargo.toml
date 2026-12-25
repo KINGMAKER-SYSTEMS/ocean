@@ -23,6 +23,7 @@ legacy-chromium = ["ocean-runtime/legacy-chromium"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+clap.workspace = true
 sha2.workspace = true
 chrono.workspace = true
 ocean-core.workspace = true
@@ -33,6 +34,8 @@ ocean-mcp.workspace = true
 ocean-lsp = { path = "../ocean-lsp" }
 ocean-memory = { path = "../ocean-memory" }
 ocean-context = { path = "../ocean-context" }
+# Only the program ocean-code-replay uses it.
+ocean-code = { path = "../ocean-code" }
 ocean-plugin.workspace = true
 ocean-hooks.workspace = true
 # Longhouse council ops exposed to agents as tools via LonghouseProvider
@@ -41,6 +44,7 @@ ocean-hooks.workspace = true
 ocean-longhouse.workspace = true
 ocean-skills.workspace = true
 ocean-protocol.workspace = true
+ocean-spawn = { path = "../ocean-spawn" }
 # Consuming the provider's `AssistantMessageEventStream` in the one-shot
 # `complete_once` advisor path needs `StreamExt::next` (same 0.3 line the
 # protocol crate already pulls in).

@@ -1476,6 +1476,7 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             is_error: None,
+            call: None,
         };
         let mut snapshot = ocean_core::SessionSyncSnapshot {
             session_id: uuid::Uuid::nil(),

@@ -234,6 +234,14 @@ pub enum Action {
         note: String,
         result: Result<Option<HandoffFile>, String>,
     },
+    /// The chat came near the first message that is loaded.
+    LoadOlder(ocean_core::TranscriptCursor),
+    /// The messages before the one it names, or why there are none.
+    OlderLoaded {
+        session_id: AgentSessionId,
+        before: ocean_core::TranscriptCursor,
+        result: Result<Box<ocean_core::SessionDetail>, String>,
+    },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
     /// Async completion of compaction. Session id plus binding/operation
@@ -448,17 +456,21 @@ pub enum Action {
     Memory(super::app::memory::MemoryAction),
     /// `/rewind` — take back what a turn changed in the project.
     Rewind(super::app::rewind::RewindAction),
+    /// A chat that waits until a provider can serve it.
+    ProviderWait(super::app::provider_wait::WaitAction),
     /// `/connect` — let a phone or laptop use Ocean.
     Connect(super::app::connect::ConnectAction),
     /// `/devices` — the connected phones and laptops.
     Devices(super::app::devices::DevicesAction),
+    /// `/logout` — sign out of a provider.
+    Logout(super::app::logout::LogoutAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
     /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
     /// that the chat has, which is what `/stop` means where no turn runs.
     StopJobs(Option<i64>),
-    /// `/context`, `/diff`, `/extensions`, `/jobs`, `/rules` or `/lsp` — open the
-    /// read-only panel and ask the daemon what it shows.
+    /// `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/rules` or `/lsp` —
+    /// open the read-only panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
     /// it says.
@@ -479,7 +491,7 @@ pub enum Action {
     SwitchProject(String),
     /// The async `GET /v1/models` fetch for the picker came back.
     ModelsLoaded(crate::shell::client::ModelsResponse),
-    ModelPullProgress(String),
+    ModelPullProgress(uuid::Uuid, String),
     ModelPullFinished {
         notice: Option<String>,
         catalog: Option<crate::shell::client::ModelsResponse>,
@@ -584,9 +596,14 @@ pub enum Action {
     /// token on the POST (OCEAN-185).
     PermissionDecided {
         permission_id: ocean_core::PermissionId,
-        allow: bool,
-        /// The operator pressed ⌃Y/⌃N on the card. False when skip-all decided.
+        decision: ocean_core::PermissionDecision,
+        /// The operator pressed a key on the card. False when skip-all decided.
         by_person: bool,
+    },
+    /// A question came up while nobody looked. See `app/alerts.rs`.
+    CallSomebody {
+        permission_id: ocean_core::PermissionId,
+        call: ocean_cli::Call,
     },
     /// The operator answered a component card. App posts
     /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].

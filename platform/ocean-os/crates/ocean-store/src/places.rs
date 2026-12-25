@@ -96,12 +96,12 @@ pub fn agents(config: &Path) -> PathBuf {
 
 /// What each client tells the model: `$OCEAN_ASSISTANTS_DIR`, else `assistants` in
 /// the config folder.
-fn assistants(config: &Path) -> PathBuf {
+pub(crate) fn assistants(config: &Path) -> PathBuf {
     set("OCEAN_ASSISTANTS_DIR").unwrap_or_else(|| config.join("assistants"))
 }
 
 /// `$OCEAN_SKILLS_DIR`, else `skills` in the config folder.
-fn skills(config: &Path) -> PathBuf {
+pub(crate) fn skills(config: &Path) -> PathBuf {
     set("OCEAN_SKILLS_DIR").unwrap_or_else(|| config.join("skills"))
 }
 

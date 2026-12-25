@@ -121,8 +121,14 @@ impl AgentRuntime {
             .into_iter()
             .collect();
         let mut first_error = None;
+        // The finished rounds when a round was fitted to a smaller window. A second
+        // refusal of the same round is final.
+        let mut refitted = None;
+        let stood_in = !tried.is_empty();
         let turn = loop {
-            let carried = first_error.is_some().then_some(&*failure);
+            let goes_on =
+                first_error.is_some() || refitted.is_some() || failure.earlier_rows.is_some();
+            let carried = goes_on.then_some(&*failure);
             let error = match self
                 .dispatch_turn(req.clone(), control.clone(), &state, carried)
                 .await
@@ -132,7 +138,12 @@ impl AgentRuntime {
             };
             let moves_on = failover_eligible(&error);
             let reason = reroute_reason_for(&error);
+            let needs_refit = local_window::needs_refit(&error, &state);
             let error = take_turn_failure(error, failure);
+            if needs_refit && refitted != Some(failure.model_rounds) {
+                refitted = Some(failure.model_rounds);
+                continue;
+            }
             let from = state.provider_config.selection.clone();
             if !moves_on {
                 return Err(stand_in_failed(&refusals, first_error, &from.model, error));
@@ -143,8 +154,21 @@ impl AgentRuntime {
             let chat_route = self.chat_route(lease.id);
             renew_stand_ins(env, &tried, &control, chat_route.as_deref()).await;
             let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
+                let asked = &tried[0];
+                let limits = resting_routes(env, &tried, &control, chat_route.as_deref());
                 let error = first_error.unwrap_or(error);
-                return Err(all_refused(&control, &tried[0].selection, &refusals, error));
+                let error = all_refused(&control, &asked.selection, &refusals, error);
+                let error = with_free_again(error, limits.first());
+                let can_wait = control.goes_on_after.is_some() || !limits.is_empty();
+                // The first refusal is that of a stand-in if the turn began with one.
+                let own_is_down = can_wait
+                    && match stood_in {
+                        true => is_out_of_reach(env, asked).await,
+                        false => is_outage(&error),
+                    };
+                let own = own_is_down.then(|| RestingRoute::out_of_reach(&asked.selection));
+                control.resting.set(Resting { limits, own });
+                return Err(error);
             };
             let to = &next.provider_config.selection;
             tracing::warn!(
@@ -161,6 +185,9 @@ impl AgentRuntime {
             first_error.get_or_insert(error);
             state = next;
         };
+
+        // A continuation is no further move, and the chat has the line of this one.
+        control.reroute_notice = None;
 
         // The turn is complete and saved, and its session still belongs to it, so what
         // a `Stop` hook adds is a part of the same turn.
@@ -189,11 +216,15 @@ impl PromptControl {
             (Some(model), Some(provider)) => (model.clone(), provider.clone()),
             _ => (from.model.clone(), from.provider.as_str().to_string()),
         };
+        let requested = reroute_event_route(&model, &provider, &to.model);
+        let effective = reroute_event_route(&to.model, to.provider.as_str(), &model);
+        let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, reason);
+        self.reroute_notice = Some(notice);
         if let Some(sink) = &self.event_sink {
             let _ = sink.send(AgentEvent::ModelRerouted {
                 session_id: session_id.map(|id| id.to_string()),
-                requested: reroute_event_route(&model, &provider, &to.model),
-                effective: reroute_event_route(&to.model, to.provider.as_str(), &model),
+                requested,
+                effective,
                 reason: reason.to_string(),
             });
         }
@@ -226,15 +257,78 @@ fn next_route(
     control: &PromptControl,
     chat_route: Option<&str>,
 ) -> Option<RuntimeState> {
-    let policy = control.fallback_policy();
-    // An agent's list names its stand-ins one by one.
-    let named = matches!(policy, Some(agentdir::ModelFallback::Allow(_)));
+    let named = names_stand_ins(control);
     ocean_providers::turn_fallback_candidates(env, tried, chat_route, named, |it| {
         control.permits_fallback(it)
     })
     .into_iter()
     .next()
     .map(state_from_provider_config)
+}
+
+/// Whether the turn's agent lists its stand-ins one by one.
+fn names_stand_ins(control: &PromptControl) -> bool {
+    let policy = control.fallback_policy();
+    matches!(policy, Some(agentdir::ModelFallback::Allow(_)))
+}
+
+/// The routes that could go on with this turn once their limit is over.
+fn resting_routes(
+    env: &ProviderEnv,
+    tried: &[ProviderConfig],
+    control: &PromptControl,
+    chat_route: Option<&str>,
+) -> Vec<RestingRoute> {
+    let named = names_stand_ins(control);
+    ocean_providers::resting_routes(env, tried, chat_route, named, |it| {
+        control.permits_fallback(it)
+    })
+}
+
+/// Whether the provider is down or cannot be reached. That passes, but nobody knows when.
+fn is_outage(error: &anyhow::Error) -> bool {
+    use ocean_protocol::FailureClass::{Overloaded, Unreachable};
+    matches!(
+        error.downcast_ref(),
+        Some(AgentError::Provider(error))
+            if matches!(error.root().failure().class, Overloaded | Unreachable)
+    )
+}
+
+/// Whether `route` is not ready for a reason that passes by itself: its login hub does
+/// not answer, or its login could not be renewed just now.
+pub(crate) async fn is_out_of_reach(env: &ProviderEnv, route: &ProviderConfig) -> bool {
+    use ocean_providers::ProviderConfigError::{LoginHubUnavailable, MissingCredential};
+    match route.readiness().error {
+        Some(LoginHubUnavailable { missing_key, .. }) => !missing_key,
+        Some(MissingCredential { .. }) => {
+            let provider = &route.selection.provider;
+            // It can have been renewed while a stand-in was at work.
+            let is_there = || ocean_providers::resolve_credential_for_env(env, provider);
+            oauth_refresh::renewal_is_put_off(env, provider).await
+                || matches!(is_there(), Ok(Some(_)))
+        }
+        Some(_) => false,
+        // It was not, a moment ago.
+        None => true,
+    }
+}
+
+/// `error` with the time when `first` can answer again.
+fn with_free_again(error: anyhow::Error, first: Option<&RestingRoute>) -> anyhow::Error {
+    let again = first.and_then(|route| {
+        let at = chrono::DateTime::from_timestamp(route.until, 0)?;
+        let at = at.with_timezone(&chrono::Local);
+        let at = at.format("%Y-%m-%d %H:%M %:z");
+        Some(format!("{} can answer again at {at}.", route.model))
+    });
+    match again {
+        Some(again) => {
+            let told = format!("{error}\n{again}");
+            error.context(told)
+        }
+        None => error,
+    }
 }
 
 /// `error`, the first refusal, with the others named beside it.

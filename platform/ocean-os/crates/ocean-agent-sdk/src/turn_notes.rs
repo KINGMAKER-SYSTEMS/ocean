@@ -64,6 +64,15 @@ pub fn is_hook_context(text: &str) -> bool {
     text.starts_with(HOOKS_HEADER) && text.ends_with(HOOKS_END)
 }
 
+/// `text` that somebody else wrote, so that nobody takes it for the hooks: a page or a
+/// tool can print their frame too.
+pub fn not_from_hooks(text: String) -> String {
+    match is_hook_context(&text) {
+        true => text.replacen(HOOKS_HEADER, "(hook context)\n", 1),
+        false => text,
+    }
+}
+
 /// `text`, which follows the surface flag, without the notes it starts with.
 pub fn strip(text: &str) -> &str {
     let text = strip_hooks(strip_undone(strip_goal(text)));
@@ -128,6 +137,8 @@ mod tests {
         for text in [&*says, says.trim_end(), &format!("\n{says}")] {
             assert!(is_hook_context(text), "{text}");
         }
+        assert!(!is_hook_context(&not_from_hooks(says.clone())));
+        assert_eq!(not_from_hooks("a".into()), "a");
         for text in ["", "a", &format!("{says}a"), &format!("a\n{says}")] {
             assert!(!is_hook_context(text), "{text}");
         }

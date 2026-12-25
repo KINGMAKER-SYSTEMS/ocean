@@ -1,6 +1,8 @@
-//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/memory`, `/rules`,
-//! `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the tool
-//! servers or itself, to read and scroll through.
+//! The panel of `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/memory`,
+//! `/rules`, `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the
+//! use of the models, the tool servers or itself, to read and scroll through.
+
+pub mod spend;
 
 use std::{
     ops::Range,
@@ -47,6 +49,7 @@ pub enum Topic {
     Context,
     Extensions,
     Changes,
+    Spend,
     Jobs,
     Memory,
     Rules,
@@ -60,6 +63,7 @@ impl Topic {
             Self::Context => "CONTEXT",
             Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
+            Self::Spend => "SPEND",
             Self::Jobs => "JOBS",
             Self::Memory => "MEMORY",
             Self::Rules => "RULES",
@@ -83,6 +87,7 @@ pub enum Answer {
     Context(Option<ContextBreakdown>),
     Extensions(Vec<ListedExtension>),
     Changes(Changes),
+    Spend(Box<spend::Spend>),
     Jobs(Vec<Job>),
     Memory(Vec<SavedNote>),
     Rules(FolderRules),
@@ -300,6 +305,7 @@ impl Panel {
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Spend(spend) => page.spend(spend),
                 Answer::Jobs(jobs) => page.jobs(jobs),
                 Answer::Memory(notes) => page.list_notes(notes, self.selected, &self.search),
                 Answer::Rules(rules) => page.rules(rules, &self.home),

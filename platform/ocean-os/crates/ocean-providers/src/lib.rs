@@ -7,37 +7,46 @@
 mod auth_file;
 mod codex_token;
 mod health;
+mod hub_keys;
 mod login_hub;
 mod model_list;
 mod models;
 mod native_claude;
 mod native_cli;
 mod operator_key;
+mod resting;
+mod stays_local;
+pub use hub_keys::{HubKey, HubKeys};
+mod usage;
 pub use login_hub::{
-    parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
+    lent_selection, parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV,
+    LOGIN_HUB_URL_ENV,
 };
 
 #[cfg(unix)]
 pub use operator_key::validate_operator_key_file;
-pub use operator_key::{is_loopback_url, read_operator_key, OPERATOR_KEY_FILE};
+pub use operator_key::{is_loopback_url, operator_key_for, read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use codex_token::codex_claim;
 pub use model_list::{token_count, ListedModel};
 pub use models::{
-    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PromptCache,
-    ThinkingLevel, ThinkingLevels,
+    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PriceSource,
+    PromptCache, ThinkingLevel, ThinkingLevels,
 };
 use models::{named_model, NAMED_MODELS};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
-    antigravity_models, native_cli_executable, native_cli_status, split_antigravity_effort,
-    NativeCliStatus,
+    antigravity_models, native_cli_executable, native_cli_executable_with, native_cli_status,
+    split_antigravity_effort, NativeCliStatus,
 };
+pub use usage::{list_cost, login, PriceChange};
 
 pub use health::{
     HealthStore, HealthTable, LoginKey, Refusal, RefusalObservation, UnreadyDetails, UnreadyReason,
 };
+pub use resting::{resting_routes, route_rests, RestingRoute};
+pub use stays_local::{selection_stays_local, stays_local};
 
 use std::{
     collections::BTreeMap,
@@ -1462,7 +1471,7 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::LoginHubUnavailable { url, missing_key } => {
                 let reason = if *missing_key {
-                    "missing operator key"
+                    "OCEAN_LOGIN_HUB_KEY is not set; `ocean hub key new <name>` makes a key on the hub"
                 } else {
                     "health check failed"
                 };
@@ -1808,12 +1817,27 @@ pub fn turn_fallback_candidates(
     if is_local_selection(&asked.selection) {
         return local_fallback_candidates(env, tried, permits);
     }
+    let health = HealthStore::for_env(env).table();
+    let ready = |route: &ProviderConfig| route.readiness_with_health(env, &health).ok;
+    stand_ins(env, &health, tried, chat_route, named, permits, ready)
+}
+
+/// The stand-ins of [`turn_fallback_candidates`] for a hosted route, of those that
+/// are `wanted` now.
+fn stand_ins(
+    env: &ProviderEnv,
+    health: &HealthTable,
+    tried: &[ProviderConfig],
+    chat_route: Option<&str>,
+    named: bool,
+    permits: impl Fn(&ModelSelection) -> bool,
+    wanted: impl Fn(&ProviderConfig) -> bool,
+) -> Vec<ProviderConfig> {
     // A login hub that is down takes all its logins with it. Then those of this
     // machine step in, although no turn has needed them so far.
     let hub_down = tried
         .iter()
         .any(|route| route.hub.is_some() && !route.readiness().ok);
-    let health = HealthStore::for_env(env).table();
     let usable = |alias: &String| {
         let config = resolve_provider_config(&select_alias(env, alias)).ok()?;
         let provider = &config.selection.provider;
@@ -1821,7 +1845,7 @@ pub fn turn_fallback_candidates(
             && !tried.iter().any(|it| it.selection.provider == *provider)
             && !(hub_down && config.hub.is_some())
             && permits(&config.selection)
-            && config.readiness_with_health(env, &health).ok;
+            && wanted(&config);
         usable.then_some(config)
     };
     let configured: Vec<_> = fallback_order(env).iter().filter_map(usable).collect();

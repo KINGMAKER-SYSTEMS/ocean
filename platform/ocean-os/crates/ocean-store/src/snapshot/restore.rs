@@ -179,7 +179,8 @@ impl<'a> Restore<'a> {
             }
         }
         // Only the plan and what this Ocean does not know are left.
-        Work::new(&self.places.copies)?.remove(&folder)?;
+        let removed = Work::new(&self.places.copies)?.remove(&folder);
+        removed.with_context(|| format!("removing {}", folder.display()))?;
         Ok(Restored {
             copy: plan.copy,
             replaced: plan.replaced,

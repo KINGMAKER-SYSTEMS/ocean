@@ -102,7 +102,7 @@ const MAX_SKILLS_TOTAL_CHARS: usize = 24_000;
 /// grant is then grantable and no device action is available, which is the
 /// closed state.
 fn live_device_registry(state: &AppState) -> DeviceRegistry {
-    DeviceRegistry::load(state.runtime.config_dir()).unwrap_or_else(|error| {
+    DeviceRegistry::of(state).unwrap_or_else(|error| {
         tracing::warn!(%error, "devices.toml refused; no device authority is grantable");
         DeviceRegistry::default()
     })
@@ -229,6 +229,8 @@ pub(super) struct ResolvedPackage {
     pub(super) subprocess_capabilities: Vec<ocean_agent::agentdir::SubprocessCapability>,
     /// `Some(false)` keeps the turn out of skip-all permissions.
     pub(super) yolo: Option<bool>,
+    /// Only models on the owner's own computers may serve the turn.
+    local_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +501,7 @@ fn resolve_captured_package(
         root: definition.root,
         subprocess_capabilities: definition.config.subprocess_capabilities,
         yolo: definition.config.yolo,
+        local_only: definition.config.local_only,
     })
 }
 
@@ -2629,6 +2632,7 @@ pub(super) fn apply_admission_to_control(
     };
     control = control
         .with_agent_name(&admission.package.package_id)
+        .with_local_only(admission.package.local_only)
         .with_agent_fallback(admission.package.fallback.clone())
         .with_agent_model(states::model(
             runtime,
@@ -3086,6 +3090,7 @@ mod tests {
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
             yolo: None,
+            local_only: false,
         };
         let registry = DeviceRegistry::default();
         for ambient in [
@@ -3212,7 +3217,8 @@ mod tests {
             crate::device_actions::test_devices(),
         )
         .unwrap();
-        let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
+        let registry =
+            crate::device_actions::DeviceRegistry::load(config.path(), Some(&[])).unwrap();
         let mut package = ResolvedPackage {
             package_id: "builder".into(),
             display_name: "Builder".into(),
@@ -3228,6 +3234,7 @@ mod tests {
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
             yolo: None,
+            local_only: false,
         };
         let device_grant = "device:workbench:status";
         package

@@ -385,6 +385,11 @@ async fn notes_that_an_older_ocean_saved_for_another_project_are_found() {
     fixture.register("dev/trees");
     fixture.register("dev/two");
     found(&fixture, &expected[..3]).await;
+
+    // The chats belong to the other project of the folder, which stays.
+    assert!(fixture.runtime.delete_project(newest.id).unwrap());
+    found(&fixture, &expected[..3]).await;
+    assert!(!fixture.runtime.delete_project(newest.id).unwrap());
 }
 
 /// The owner reads names in the list and never the id of a project.

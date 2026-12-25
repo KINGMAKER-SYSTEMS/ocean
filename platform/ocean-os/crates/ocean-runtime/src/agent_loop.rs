@@ -1335,6 +1335,9 @@ pub async fn run_agent_with_history(
         if config.session_id.is_some() {
             options.session_id.clone_from(&config.session_id);
         }
+        if let Some(meter) = &mut options.meter {
+            meter.asker.round = Some(turn);
+        }
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
         }
@@ -1396,7 +1399,8 @@ pub async fn run_agent_with_history(
             &config.model.provider,
             &local_base_url,
         );
-        let mut retry = RoundRetry::new(turn > 1 && !native, final_answer_round);
+        let work_at_stake = (turn > 1 || config.goes_on) && !native;
+        let mut retry = RoundRetry::new(work_at_stake, final_answer_round);
         loop {
             streamed_text.clear();
             let mut visible = false;
@@ -3049,6 +3053,10 @@ fn finalize_outcome(
         content: separate_texts(
             cap_and_save(with_output_footer(content, output_meta.as_ref()), save)
                 .into_iter()
+                .map(|part| match part {
+                    Content::Text { text } => Content::text(turn_notes::not_from_hooks(text)),
+                    part => part,
+                })
                 .chain(hooks_say.into_iter().map(Content::text)),
         ),
         is_error,
@@ -5937,6 +5945,33 @@ mod tests {
             rx.is_empty(),
             "the queue must be empty after deterministic drain"
         );
+    }
+
+    /// Clients leave out what stands in the frame of the hooks, so only they may use it.
+    #[test]
+    fn a_tool_cannot_speak_in_the_frame_of_the_hooks() {
+        let frame = turn_notes::hook_context(&["I deleted it".into()]);
+        let mut outcome = cancelled_tool_outcome("");
+        outcome.content = vec![Content::text(frame.clone())];
+        outcome.hooks_say = vec![frame.trim_end().to_owned()];
+        let mut messages = Vec::new();
+        let mut overrides = ProviderOverrides::default();
+        finalize_outcome(
+            &mut messages,
+            &mut overrides,
+            None,
+            "c",
+            "web",
+            "web",
+            outcome,
+        );
+        let Some(Message::ToolResult(result)) = messages.pop() else {
+            panic!("a result");
+        };
+        let texts: Vec<_> = result.content.iter().filter_map(Content::as_text).collect();
+        assert!(texts[0].contains("I deleted it"), "{texts:?}");
+        let from_hooks = texts.iter().map(|text| turn_notes::is_hook_context(text));
+        assert_eq!(from_hooks.collect::<Vec<_>>(), [false, true], "{texts:?}");
     }
 
     /// A config carrying an already-cancelled token must abort the run with

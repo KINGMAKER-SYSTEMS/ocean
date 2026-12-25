@@ -279,6 +279,8 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             None,
         )
         .without_tools()
+        // Ocean itself hears whoever is on the line, so this needs no other proof.
+        .with_person(true)
         // A voice model that names nothing leaves the call on the global one.
         .with_agent_model(
             voice_default_model(Some("call-voice"), &self.state.roles)

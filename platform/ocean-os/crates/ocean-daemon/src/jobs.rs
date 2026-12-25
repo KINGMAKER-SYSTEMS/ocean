@@ -420,35 +420,64 @@ impl Jobs {
 
     /// Delete what jobs printed a week ago, and folders that no job has.
     pub(crate) async fn clean_up(self: &Arc<Self>) {
-        let jobs = Arc::clone(self);
-        let cleaned = spawn_blocking(move || -> anyhow::Result<()> {
-            let Some(place) = &jobs.place else {
-                return Ok(());
+        self.clean(|jobs, place| {
+            let week = Duration::from_secs(u64::from(LOG_DAYS) * 24 * 60 * 60);
+            jobs.delete_before(place, week, SessionMessageStore::old_jobs)?;
+            jobs.delete_strays(place, week)
+        })
+        .await;
+    }
+
+    /// Delete what jobs printed longer ago than `age`, if their chats have read it.
+    pub(crate) async fn clean_up_read(self: &Arc<Self>, age: Duration) {
+        let read = SessionMessageStore::read_jobs;
+        self.clean(move |jobs, place| jobs.delete_before(place, age, read))
+            .await;
+    }
+
+    fn delete_before(
+        &self,
+        place: &Place,
+        age: Duration,
+        jobs_before: fn(&SessionMessageStore, i64) -> StoreResult<Vec<Job>>,
+    ) -> anyhow::Result<()> {
+        let before = (Utc::now() - age).timestamp_millis();
+        let old = jobs_before(&lock(&self.store), before)?;
+        for job in old {
+            self.delete(&job, &place.folder(job.number, job.id));
+        }
+        Ok(())
+    }
+
+    /// Delete the folders that no job has. After `ocean restore` the command of one
+    /// can still run.
+    fn delete_strays(&self, place: &Place, age: Duration) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(&place.root).into_iter().flatten() {
+            let entry = entry?;
+            let Some(number) = entry.file_name().to_str().and_then(number_of) else {
+                continue;
             };
-            let age = Duration::from_secs(u64::from(LOG_DAYS) * 24 * 60 * 60);
-            let before = (Utc::now() - age).timestamp_millis();
-            let old = lock(&jobs.store).old_jobs(before)?;
-            for job in old {
-                jobs.delete(&job, &place.folder(job.number, job.id));
+            let job = lock(&self.store).job(number)?;
+            let is_its = |job: Job| place.folder(number, job.id).path() == entry.path();
+            let changed = entry.metadata()?.modified()?;
+            let is_old = SystemTime::now()
+                .duration_since(changed)
+                .is_ok_and(|since| since > age);
+            if is_old && !job.is_some_and(is_its) && !Folder::at(entry.path()).is_running() {
+                std::fs::remove_dir_all(entry.path())?;
             }
-            for entry in std::fs::read_dir(&place.root).into_iter().flatten() {
-                let entry = entry?;
-                let number = entry.file_name().to_str().and_then(|name| {
-                    let (number, _) = name.split_once('-')?;
-                    number.parse().ok()
-                });
-                let Some(number) = number else { continue };
-                let job = lock(&jobs.store).job(number)?;
-                let is_its = |job: Job| place.folder(number, job.id).path() == entry.path();
-                let changed = entry.metadata()?.modified()?;
-                let is_old = SystemTime::now()
-                    .duration_since(changed)
-                    .is_ok_and(|since| since > age);
-                if is_old && !job.is_some_and(is_its) {
-                    std::fs::remove_dir_all(entry.path())?;
-                }
-            }
-            Ok(())
+        }
+        Ok(())
+    }
+
+    async fn clean(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self, &Place) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let jobs = Arc::clone(self);
+        let cleaned = spawn_blocking(move || {
+            let place = jobs.place.as_ref();
+            place.map_or(Ok(()), |place| work(&jobs, place))
         });
         match cleaned.await {
             Ok(Ok(())) => {}
@@ -458,13 +487,21 @@ impl Jobs {
     }
 }
 
-/// End what connected devices have in the background once they are gone. Removing one
-/// ends its turn, and this ends what that left; the first look is for what happened
-/// while no daemon ran.
+/// The number of the job whose folder is called `name`, if [`Place::folder`] made it.
+fn number_of(name: &str) -> Option<i64> {
+    let (number, id) = name.split_once('-')?;
+    let is_id = id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    number.parse().ok().filter(|_| is_id)
+}
+
+/// End what connected devices have in the background once they are gone, and delete the
+/// keys of machines that never got connected. Removing a device ends its turn, and this
+/// ends what that left; the first look is for what happened while no daemon ran.
 pub(crate) async fn end_with_devices(state: AppState) {
     loop {
         let jobs = &state.session_messages.jobs;
         jobs.stop_without(|device| state.devices.is_connected(device));
+        state.devices.delete_left_keys();
         tokio::select! {
             () = state.shutdown.cancelled() => return,
             () = state.devices.removed_or_later() => {}
@@ -548,12 +585,12 @@ impl runtime_jobs::Job for SavedJob {
         let (jobs, running) = (Arc::clone(&self.jobs), Arc::clone(&self.running));
         self.starting = true;
         // It hangs in a folder on a disk that does not answer.
-        let started = spawn_blocking(move || {
+        let start = ocean_spawn::on_another_thread(move || {
             let error = jobs.start(&running, &command, limit).err()?;
             tracing::warn!(%error, "no runner for a job; its command runs without one");
             Some(command)
         });
-        let started = started.await;
+        let started = spawn_blocking(start).await;
         self.starting = false;
         started.map_err(|error| error.to_string())
     }

@@ -1,9 +1,19 @@
-//! What the editor sees of a permission question and what the daemon hears back,
-//! with the real `ocean-acp` between them over stdio.
+//! What the editor sees of a permission question, and what the daemon hears back and
+//! hears of a chosen model, with the real `ocean-acp` between them over stdio.
 
-use std::{convert::Infallible, process::Stdio, time::Duration};
+use std::{
+    convert::Infallible,
+    path::Path,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
+    http::{HeaderMap, StatusCode},
     response::sse::{Event, Sse},
     routing::{get, post},
     Json, Router,
@@ -26,6 +36,7 @@ const SESSION: Uuid = Uuid::from_u128(1);
 const TURN: Uuid = Uuid::from_u128(2);
 const FIRST: Uuid = Uuid::from_u128(3);
 const SECOND: Uuid = Uuid::from_u128(4);
+const THIRD: Uuid = Uuid::from_u128(7);
 
 async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
     timeout(Duration::from_secs(20), what)
@@ -39,6 +50,8 @@ struct Daemon {
     control: broadcast::Sender<String>,
     turns: mpsc::UnboundedReceiver<Value>,
     decisions: mpsc::UnboundedReceiver<Value>,
+    /// The models that were chosen for the chat.
+    chosen: mpsc::UnboundedReceiver<Value>,
 }
 
 impl Daemon {
@@ -47,6 +60,16 @@ impl Daemon {
         let (control, _) = broadcast::channel(16);
         let (turn_tx, turns) = mpsc::unbounded_channel();
         let (decision_tx, decisions) = mpsc::unbounded_channel();
+        let (chosen_tx, chosen) = mpsc::unbounded_channel();
+        let busy = Arc::new(AtomicBool::new(true));
+        // The last turn has not quite left the chat.
+        let choose = move |Json(choice): Json<Value>| async move {
+            if busy.swap(false, Ordering::SeqCst) {
+                return StatusCode::CONFLICT;
+            }
+            chosen_tx.send(choice).unwrap();
+            StatusCode::OK
+        };
         let feed = |events: &broadcast::Sender<String>| {
             let events = events.clone();
             get(move || async move {
@@ -63,12 +86,20 @@ impl Daemon {
                 post(|| async { Json(json!({ "session_id": SESSION, "cwd": "/proj" })) }),
             )
             .route(
+                "/v1/agent/sessions/{id}/config",
+                get(|| async { Json(json!({ "local_only": true })) }).patch(choose),
+            )
+            .route(
                 "/v1/agent/turns",
                 // Like the daemon, which answers only when the turn is over.
-                post(move |Json(turn): Json<Value>| async move {
-                    turn_tx.send(turn).unwrap();
-                    std::future::pending::<()>().await
-                }),
+                post(
+                    move |headers: HeaderMap, Json(mut turn): Json<Value>| async move {
+                        let key = headers.get("x-ocean-operator");
+                        turn["owner_key"] = key.map(|key| key.to_str().unwrap()).into();
+                        turn_tx.send(turn).unwrap();
+                        std::future::pending::<()>().await
+                    },
+                ),
             )
             .route(
                 "/v1/permissions/{id}/decision",
@@ -86,6 +117,7 @@ impl Daemon {
             control,
             turns,
             decisions,
+            chosen,
         }
     }
 
@@ -99,14 +131,18 @@ impl Daemon {
     }
 
     fn ask(&self, permission_id: Uuid) {
+        self.ask_about(permission_id, "land_pr", false);
+    }
+
+    fn ask_about(&self, permission_id: Uuid, tool: &str, can_always_allow: bool) {
         self.tell(
             permission_id,
             OceanEvent::PermissionRequest {
-                tool: "land_pr".into(),
-                reason: "permission required for land_pr".into(),
+                tool: tool.into(),
+                reason: format!("permission required for {tool}"),
                 args: json!({ "number": 7 }),
-                person_required: true,
-                can_always_allow: false,
+                person_required: !can_always_allow,
+                can_always_allow,
             },
         );
     }
@@ -119,10 +155,11 @@ struct Editor {
 }
 
 impl Editor {
-    fn start(url: &str) -> Self {
+    fn start(url: &str, config: &Path) -> Self {
         let mut bridge = Command::new(env!("CARGO_BIN_EXE_ocean-acp"))
             .args(["--daemon-url", url])
             .env("NO_PROXY", "*")
+            .env("OCEAN_CONFIG_DIR", config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -156,39 +193,72 @@ impl Editor {
         answer["result"].clone()
     }
 
+    /// Open a chat, and return its id.
+    async fn open(&mut self) -> Value {
+        let client = json!({ "protocolVersion": 1, "clientCapabilities": {} });
+        self.call(1, "initialize", client).await;
+        let chat = json!({ "cwd": "/proj", "mcpServers": [] });
+        self.call(2, "session/new", chat).await["sessionId"].clone()
+    }
+
+    async fn prompt(&mut self, session: &Value) {
+        let prompt = [json!({ "type": "text", "text": "land it" })];
+        let params = json!({ "sessionId": session, "prompt": prompt });
+        self.send(json!({ "id": 3, "method": "session/prompt", "params": params }))
+            .await;
+    }
+
     async fn allow(&mut self, question: &Value) {
-        let outcome = json!({ "outcome": "selected", "optionId": "allow" });
+        self.choose(question, "allow_once").await;
+    }
+
+    /// Take the option of this kind, as an editor does.
+    async fn choose(&mut self, question: &Value, kind: &str) {
+        let mut options = question["params"]["options"].as_array().unwrap().iter();
+        let option = options.find(|option| option["kind"] == kind).unwrap();
+        let outcome = json!({ "outcome": "selected", "optionId": option["optionId"] });
         self.send(json!({ "id": question["id"], "result": { "outcome": outcome } }))
             .await;
     }
 }
 
+/// A chat that stays on local models may leave them once its model was chosen, and the
+/// daemon takes a choice only between two turns.
+#[tokio::test]
+async fn a_chosen_model_reaches_the_daemon_before_the_next_turn() {
+    let mut daemon = Daemon::start().await;
+    let config = tempfile::tempdir().unwrap();
+    let mut editor = Editor::start(&daemon.url, config.path());
+    let session = editor.open().await;
+    let mode = json!({ "sessionId": session, "modeId": "xai/grok-4.7" });
+    editor
+        .send(json!({ "id": 9, "method": "session/set_mode", "params": mode }))
+        .await;
+    editor.prompt(&session).await;
+    let turn = soon(daemon.turns.recv()).await.unwrap();
+    assert_eq!(turn["model_id"], "xai/grok-4.7", "{turn}");
+    let chosen = daemon.chosen.try_recv().expect("the turn came first");
+    assert_eq!(chosen, json!({ "model": "xai/grok-4.7" }));
+}
+
 #[tokio::test]
 async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     let mut daemon = Daemon::start().await;
-    let mut editor = Editor::start(&daemon.url);
-    editor
-        .call(
-            1,
-            "initialize",
-            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
-        )
-        .await;
-    let session = editor
-        .call(
-            2,
-            "session/new",
-            json!({ "cwd": "/proj", "mcpServers": [] }),
-        )
-        .await["sessionId"]
-        .clone();
-    editor
-        .send(json!({ "id": 3, "method": "session/prompt", "params": {
-            "sessionId": session,
-            "prompt": [{ "type": "text", "text": "land it" }],
-        }}))
-        .await;
+    let config = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = config.path().join("operator.key");
+        std::fs::write(&file, "the-key-of-the-owner").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut editor = Editor::start(&daemon.url, config.path());
+    let session = editor.open().await;
+    editor.prompt(&session).await;
     let turn = soon(daemon.turns.recv()).await.unwrap();
+    // It proves that a person waits for this turn.
+    #[cfg(unix)]
+    assert_eq!(turn["owner_key"], "the-key-of-the-owner");
     let (session_id, turn_id) = (AgentSessionId(SESSION), AgentTurnId(TURN));
     // The stream starts with a command of a turn that somebody else began.
     let running = AgentTurnEvent::ToolCallStarted {
@@ -258,6 +328,16 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     assert_eq!(decision["decision"], "allow", "{decision}");
     assert_eq!(decision["by_person"], true, "{decision}");
     assert_eq!(decision["decision_token"], turn["decision_token"]);
+
+    daemon.ask_about(THIRD, "bash", true);
+    let third = editor.receive().await;
+    let title = third["params"]["toolCall"]["title"].as_str().unwrap();
+    assert!(title.starts_with("bash: Run in /proj\n"), "{third}");
+    editor.choose(&third, "allow_always").await;
+    let decision = soon(daemon.decisions.recv()).await.unwrap();
+    assert_eq!(decision["permission_id"], THIRD.to_string(), "{decision}");
+    assert_eq!(decision["decision"], "allow_session", "{decision}");
+    assert_eq!(decision["by_person"], true, "{decision}");
 
     let finished = AgentTurnEvent::TurnFinished {
         session_id,

@@ -2316,22 +2316,22 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 });
             }
         }
-        // Falling edge = a turn just completed.
+        // Falling edge = a turn just completed, or a message has got no reply.
         if was && !now {
-            // Native OS notification when a turn finishes off-focus, so the
-            // user is pulled back to the answer (OS-presence slice). Same
-            // falling edge the TTS speak guards; independent of `muted`.
-            if device.tells_of_ended_turns() && !window_focused() {
-                let title = "Ocean".to_string();
-                wasm_bindgen_futures::spawn_local(async move {
-                    crate::host::notify(&title, "Turn complete").await;
-                });
-            }
             turns.with_untracked(|turns| {
-                let last = turns.iter().rev().find(|t| t.role == Role::Assistant);
-                if let Some(turn) = last {
-                    narrate(turn, true);
+                let Some(reply) = narrator::last_reply(turns) else {
+                    return;
+                };
+                // Native OS notification when a turn finishes off-focus, so the
+                // user is pulled back to the answer (OS-presence slice). Same
+                // falling edge the TTS speak guards; independent of `muted`.
+                if device.tells_of_ended_turns() && !window_focused() {
+                    let title = "Ocean".to_string();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        crate::host::notify(&title, "Turn complete").await;
+                    });
                 }
+                narrate(reply, true);
             });
         }
     });
@@ -3162,6 +3162,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         // Blocking permission prompts sit just above the composer
                         // so a gated mutating turn can't be missed or scrolled past.
                         <PermissionPrompts daemon=daemon_for_perms.get_value() />
+                        <crate::turn_waiting::TurnWaitingBar daemon=daemon_for_perms.get_value() />
+                        <crate::chat_model::StaysLocalBar daemon=daemon_for_perms.get_value() />
 
                         <Show
                             when=may_send
@@ -3459,7 +3461,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                             // (halt the in-flight turn); otherwise Send (submit,
                             // disabled while empty).
                             <Show
-                                when=move || streaming.get()
+                                when=move || daemon_halt.with_value(Daemon::can_stop)
                                 fallback=move || view! {
                                     <button
                                         class="ocean-composer__send"

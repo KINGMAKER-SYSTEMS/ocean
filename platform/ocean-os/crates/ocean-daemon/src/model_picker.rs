@@ -50,6 +50,11 @@ fn is_local(provider: &str) -> bool {
     LOCAL_PROVIDERS.contains(&provider)
 }
 
+/// What a person calls the provider.
+pub(super) fn provider_name(provider: &str) -> String {
+    group_of(provider).1
+}
+
 /// (order, display name) of the group a provider's models go in.
 fn group_of(provider: &str) -> (usize, String) {
     if is_local(provider) {
@@ -294,6 +299,7 @@ mod tests {
     #[test]
     fn a_hosted_row_carries_the_facts_of_its_model() {
         let row = |provider, model| route_entry(&route(provider, model, "", true));
+        let price = ocean_providers::model_facts("claude-code", "claude-opus-5-6").price;
         assert_eq!(
             row("claude-code", "claude-opus-5-6")["facts"],
             json!({
@@ -301,7 +307,8 @@ mod tests {
                 "max_output_tokens": 128_000,
                 "images": true,
                 "cache": "marked",
-                "price": {"input": 4.0, "cached_input": 0.2, "cache_write": 5.0, "output": 20.0}
+                "price": {"input": 4.0, "cached_input": 0.2, "cache_write": 5.0, "output": 20.0,
+                    "source": price.unwrap().source}
             })
         );
         assert_eq!(

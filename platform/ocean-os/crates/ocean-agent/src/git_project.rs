@@ -221,7 +221,7 @@ pub(crate) struct NoteProject {
     /// repository when the project stands for all of it. A project of one folder in it,
     /// of one worktree or of a folder above is named as well.
     pub(crate) place: Option<String>,
-    /// The other projects that an Ocean from before 2026-12-25 may have taken for this
+    /// The other projects that an Ocean from before 2026-12-26 may have taken for this
     /// folder. A chat there keeps the notes from then.
     pub(crate) older: Vec<ProjectId>,
 }
@@ -285,7 +285,7 @@ impl ProjectIndex<'_> {
         projects.map_or(&[], Vec::as_slice)
     }
 
-    /// The projects that an Ocean from before 2026-12-25 may have taken for this place
+    /// The projects that an Ocean from before 2026-12-26 may have taken for this place
     /// in place of `now`. Of several for one folder it took the newest, and for a linked
     /// worktree that of a folder above before that of its main checkout.
     fn older(&self, place: &Place, now: ProjectId) -> Vec<ProjectId> {
@@ -430,6 +430,27 @@ impl AgentRuntime {
             tracing::warn!(%error, "older notes do not follow to a project");
         }
         Ok(project)
+    }
+
+    /// Remove a project. `false` if it did not exist. Chats are untouched. Those in its
+    /// folder that belong to another project there keep the notes that an older Ocean
+    /// saved for this one.
+    pub fn delete_project(&self, id: ProjectId) -> anyhow::Result<bool> {
+        let own = match project::find_by_id(&self.config_dir, id)? {
+            Some(project) if !project.workspace_root.is_empty() => {
+                let folder = project.workspace_root;
+                let notes = self.project_of_notes(&folder)?;
+                notes.map(|notes| (folder, notes))
+            }
+            _ => None,
+        };
+        let deleted = project::delete(&self.config_dir, id)?;
+        if let Some(chat) = own.filter(|(_, notes)| notes.older.contains(&id)) {
+            if let Err(error) = self.keep_notes(vec![chat]) {
+                tracing::warn!(%error, "older notes are only in /memory now");
+            }
+        }
+        Ok(deleted)
     }
 
     /// Whose notes the chats in the folder of a project use, before that project is

@@ -45,6 +45,28 @@ args = ["notify"]
 kinds = ["chat", "foreman"]
 ```
 
+### The terminal's own alert
+
+Without the hook, the terminal calls you itself when a tool waits for your
+permission: with the bell and, in iTerm2, WezTerm, Ghostty and Warp, with a desktop
+alert, "Ocean needs you" and the title of the chat. It does so once for a question,
+only in the terminal that started the turn, and only while its window is not in
+front. A terminal that does not report whether it is in front stays silent.
+
+One question makes one alert. With `tell-me` the hook speaks, whether or not you are
+looking, and the terminal is silent. The terminal still speaks where the hook's
+alert would not reach you: in a chat that the hook leaves out, and when you reach
+Ocean over SSH or `--url` from another computer. It cannot know what a program of
+your own does with a `Notification`, so switch it off if that one alerts you too:
+
+```toml
+[alerts]
+bell = false      # both are true without this table
+desktop = false
+```
+
+A change counts from the next question.
+
 ## Write a hook
 
 A hook reads JSON on stdin and answers with its exit code and what it prints. This one
@@ -122,7 +144,9 @@ works here and not there, compare the `PATH`: an absolute path as `command` alwa
 
 In the terminal, in the web app and in editors, a line in the chat says when a hook
 stopped something or failed. It names the hook, not what the hook printed. The same failure
-is told once per turn. A `PreCompact` hook has its line below the finished summary.
+is told once per turn. The line is there again when the chat is opened again. A `PreCompact`
+hook has its line below the finished summary, and a message that a hook stopped has it in the
+failure of its turn, both only once.
 
 `ocean hooks log` shows the last 200 runs since the daemon started, the newest at the end:
 
@@ -194,6 +218,13 @@ next one.
 - `repeat`: it kept repeating the same step;
 - `interrupted`: the daemon died. This is told after the restart. The turn ran
   for at least `duration_ms`, which counts to the last time it was saved.
+
+A turn that no provider could serve and whose chat
+[waits](OPERATIONS.md#when-a-provider-stops) tells nothing. The turn that finishes the
+work does. It goes on with a message that `SessionStart` and `UserPromptSubmit` have
+seen, so these do not run again, however long the wait was. If no turn goes on, because
+somebody cancels the wait or its time runs out, `TurnEnd` is told then, as `cancelled`
+or `failed`.
 
 Each turn ends once. A daemon that is told to stop gives the hooks of its last
 turns five seconds. If it dies between saving a turn and running its hooks, that
@@ -363,7 +394,8 @@ unless it says `native = "allow"`.
 ## `Stop`
 
 A `Stop` hook keeps the model at work: its reason is the next message of the turn. So is
-its `additionalContext`.
+its `additionalContext`. The message says that a hook wants it, and the chat shows only the
+line that the hook asked the model to go on.
 
 ```json
 {"decision": "block", "reason": "Run the tests first."}

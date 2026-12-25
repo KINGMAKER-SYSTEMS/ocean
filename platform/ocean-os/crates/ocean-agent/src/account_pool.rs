@@ -96,8 +96,7 @@ fn unix_secs() -> i64 {
 }
 
 impl AccountPoolProvider {
-    /// `None` for a single login that has nothing to renew, such as an API key: it
-    /// keeps the unwrapped route.
+    /// The logins for one turn, or `None` as from [`Self::new`].
     pub(crate) fn for_turn(
         env: ProviderEnv,
         provider: &ProviderId,
@@ -107,26 +106,38 @@ impl AccountPoolProvider {
         events: Option<WeakUnboundedSender<AgentEvent>>,
         session_id: Option<String>,
     ) -> Option<Self> {
+        let mut pool = Self::new(env, provider, accounts, health)?;
+        (pool.events, pool.session_id) = (events, session_id);
+        if std::env::var("OCEAN_ACCOUNT_SPREAD").as_deref() == Ok("1") {
+            return Some(pool.start_at_next(&ROTATION, model));
+        }
+        Some(pool)
+    }
+
+    /// The logins in priority order. `None` for a single login that has nothing to
+    /// renew, such as an API key: it keeps the unwrapped route.
+    pub(crate) fn new(
+        env: ProviderEnv,
+        provider: &ProviderId,
+        accounts: Vec<ProviderAccount>,
+        health: HealthStore,
+    ) -> Option<Self> {
         if accounts.is_empty() || (accounts.len() < 2 && !oauth_refresh::renews(provider)) {
             return None;
         }
         let accounts = accounts.into_iter();
         let accounts = accounts.map(|account| PoolAccount::new(provider, account));
-        let pool = Self {
+        Some(Self {
             env,
             provider: provider.clone(),
             accounts: Mutex::new(accounts.collect()),
             health,
-            events,
-            session_id,
+            events: None,
+            session_id: None,
             announced_skip: AtomicBool::new(false),
             start_index: 0,
             now: unix_secs,
-        };
-        if std::env::var("OCEAN_ACCOUNT_SPREAD").as_deref() == Ok("1") {
-            return Some(pool.start_at_next(&ROTATION, model));
-        }
-        Some(pool)
+        })
     }
 
     /// Start this turn at the next login that can answer with `model`.
@@ -233,6 +244,10 @@ impl AccountPoolProvider {
         let mut options = base.clone();
         options.api_key = Some(account.secret.clone());
         options.auth = account.auth;
+        if let Some(meter) = &mut options.meter {
+            meter.login.key = Some(account.login.as_str().to_owned());
+            meter.login.label = Some(account.label.clone());
+        }
         options.headers.remove(CHATGPT_ACCOUNT_HEADER);
         if let Some(id) = &account.account_id {
             options
@@ -364,6 +379,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             // It most likely refuses again, and another provider may be free.
             if ready > 0 && index == ready {
                 options.send_once();
+                options.skips_line = true;
             }
             let error = match self.ask(account, model, context, &options).await {
                 Ok(stream) => return Ok(stream),
@@ -897,7 +913,7 @@ mod tests {
     #[tokio::test]
     async fn a_resting_login_is_asked_after_the_ready_ones() {
         thread_local! {
-            static ATTEMPTS: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+            static ASKED: std::cell::RefCell<Vec<(Option<u32>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
 
         fn backup_is_spent(
@@ -906,7 +922,7 @@ mod tests {
         ) -> ocean_protocol::Result<AssistantMessageEventStream> {
             record(options);
             let attempts = options.retry_config.as_ref().map(|c| c.max_attempts);
-            ATTEMPTS.with(|seen| seen.borrow_mut().push(attempts));
+            ASKED.with(|seen| seen.borrow_mut().push((attempts, options.skips_line)));
             if options.api_key.as_deref() == Some("main-token") {
                 ok_stream()
             } else {
@@ -945,7 +961,7 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(asked(), ["two-token", "main-token"]);
-        assert_eq!(ATTEMPTS.take(), [None, Some(1)]);
+        assert_eq!(ASKED.take(), [(None, false), (Some(1), true)]);
         assert!(matches!(
             switches(&mut rx).last().unwrap(),
             (from, to, _, Some(7_190..=7_200)) if from == "2" && to == "main"

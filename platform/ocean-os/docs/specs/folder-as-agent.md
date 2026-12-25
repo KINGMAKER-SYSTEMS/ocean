@@ -21,7 +21,7 @@ reads `agent.toml` + `instructions.md`.
 ```text
 agents/
   <name>/
-    agent.toml        runtime config: model, fallback, description, tools, capabilities, yolo
+    agent.toml        runtime config: model, fallback, description, tools, capabilities, yolo, local_only
     instructions.md   base system prompt (the only required slot)
     skills/*.md       on-demand procedures, discovered by filename
     tools/*           tool allowlist entries, discovered by filename stem

@@ -28,9 +28,19 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   them again. A file that
   cannot be parsed or has another version is replaced, one that cannot be read is
   left alone. Verify with `cargo test --locked -p ocean-providers health`.
+- `src/resting.rs` names the routes that can serve a turn once their limit is over, from
+  the same file and the same order as the fallback. Only a quota and a rate limit count:
+  the other reasons need a person.
 - `HealthTable` is one reading of that file. It overlays configuration-ready
   catalog rows, `/ready` and hosted fallbacks, by the wire id. A provider is
   unready only when all its logins rest, since the account pool can use each.
+- `src/usage.rs` says what pays for a request (`login`) and what it costs at list
+  price (`list_cost`). Every price in `src/models.rs` is read from the provider's own
+  page. Whoever changes one reads that page again and moves its day in
+  `price_source`; a price that the page does not state stays out, and a model
+  without a price has no cost, never zero. `PriceChange` holds the hours or days in
+  which a provider charges a multiple. Verify with
+  `cargo test --locked -p ocean-providers usage`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
@@ -46,7 +56,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 - A login hub is configured with `OCEAN_LOGIN_HUB_URL` and
   `OCEAN_LOGIN_HUB_KEY`. A blank or absent key uses the daemon config
-  directory's owner-only `operator.key`. Local logins take precedence.
+  directory's owner-only `operator.key`, which only a hub from before the hub keys
+  takes. Local logins take precedence.
   Eligible routes use a two-second unauthenticated `GET /health` probe with
   a 15-second per-URL cache. An unavailable hub is excluded from fallback,
   and its selected turn can use another locally credentialed catalog route
@@ -55,6 +66,12 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   execution stays local. Codex (`openai-codex`), Grok, Cursor and Antigravity
   native CLIs never use the hub and need their own local login. Operator
   setup is in `../../docs/OPERATIONS.md#login-hub`.
+
+- `hub_keys.rs` owns `<config_dir>/hub-keys.json`, the hashes of the keys with which
+  other machines use this Ocean as their hub. The daemon reads it for every request;
+  `ocean hub key` changes it. `login_hub.rs::lent_selection` is what a hub resolves a
+  borrowed request with; it lends the same providers that `resolve` borrows. Verify
+  with `cargo test --locked -p ocean-providers --lib hub`.
 
 - `resolve_browser_pool_token` returns the bearer token for the browser pool:
   env `OCEAN_BROWSER_POOL_TOKEN`, then the auth-file `browser-pool` block
@@ -134,8 +151,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   The same holds for an `openai-compatible` server on the operator's own
   network (`own_network_url`): a loopback, private, link-local or tailnet
   address, a host name without a dot, or a name under `.localhost`, `.local`,
-  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `is_local_route` is the one
-  test for it: `ocean-protocol` uses it for the first-token wait, the context
+  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `stays_local` is the stricter test
+  for what a `local_only` chat may use: a local engine must have such an address too,
+  and a model of Ollama's cloud is not local. For the rest `is_local_route` is the one
+  test: `ocean-protocol` uses it for the first-token wait, the context
   probe and printed tool calls, and `ocean-runtime` for its trim.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
