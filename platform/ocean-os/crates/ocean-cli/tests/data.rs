@@ -168,6 +168,9 @@ fn doctor_names_everything_that_takes_up_space() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, &two_megabytes).unwrap();
     }
+    let target = home.join(".local/share/ocean-daemon/src/platform/ocean-os/target");
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    fs::write(target.join("CACHEDIR.TAG"), tag).unwrap();
     let (doctor, _) = ocean.doctor();
     let all = doctor["checks"].as_array().unwrap().iter();
     let spaces: Vec<_> = all
@@ -186,8 +189,8 @@ fn doctor_names_everything_that_takes_up_space() {
             "Ocean, after 14 days",
         ),
         (
-            "the source and the build of the updater",
-            ".local/share/ocean-daemon",
+            "the build of the updater",
+            ".local/share/ocean-daemon/src/platform/ocean-os/target",
             "Ocean, when the limit is reached",
         ),
     ] {
