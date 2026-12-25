@@ -6,11 +6,12 @@ use axum::{
     http::HeaderMap,
     Json,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::list::Device;
+use super::{list::Device, Overview};
 use crate::{
     room_agent_authority::{operator, ApiError, MapOnly},
     AppState,
@@ -29,6 +30,13 @@ pub(crate) struct Access {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NewCode {
     open: Option<Uuid>,
+}
+
+/// The code that the window made or shows. Another window's stays open.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnCode {
+    ends_at: DateTime<Utc>,
 }
 
 /// Either `{number, send, name}` or `{refuse: true}`.
@@ -51,7 +59,11 @@ pub(crate) struct Update {
 
 pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> Reply {
     operator(&state, &headers)?;
-    let (devices, waiting) = state.devices.overview()?;
+    let Overview {
+        devices,
+        waiting,
+        code_ends_at,
+    } = state.devices.overview()?;
     Ok(Json(json!({
         "ok": true,
         "access": state.door.shown(),
@@ -61,7 +73,17 @@ pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> R
             "sign_in": request.sign_in,
             "label": request.label,
         })),
+        "code_ends_at": code_ends_at,
     })))
+}
+
+/// Under which name devices would find this computer, or why they cannot. It
+/// changes nothing, so a person can see the name before they say yes.
+pub(crate) async fn look(State(state): State<AppState>, headers: HeaderMap) -> Reply {
+    operator(&state, &headers)?;
+    let mut answer = state.door.look().await?;
+    answer["ok"] = true.into();
+    Ok(Json(answer))
 }
 
 /// Open the door for connected devices, or close it.
@@ -101,9 +123,13 @@ pub(crate) async fn make_code(
     ))
 }
 
-pub(crate) async fn cancel_code(State(state): State<AppState>, headers: HeaderMap) -> Reply {
+pub(crate) async fn cancel_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body<OwnCode>,
+) -> Reply {
     operator(&state, &headers)?;
-    state.devices.cancel_code();
+    state.devices.cancel_code(fields(body)?.ends_at);
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -57,28 +57,28 @@ pub(crate) fn consts(provider: OAuthProvider) -> &'static ProviderConsts {
 pub(crate) fn bind_spec(provider: OAuthProvider) -> BindSpec {
     match provider {
         OAuthProvider::Claude => BindSpec {
-            callback_path: "/callback",
+            callback_path: "/callback".into(),
             preferred_port: 54545,
             allow_fallback: true,
             fixed_redirect_uri: None,
-            redirect_host: "localhost",
-            label: "claude",
+            redirect_host: "localhost".into(),
+            label: "claude".into(),
         },
         OAuthProvider::Codex => BindSpec {
-            callback_path: "/auth/callback",
+            callback_path: "/auth/callback".into(),
             preferred_port: 1455,
             allow_fallback: false,
-            fixed_redirect_uri: Some("http://localhost:1455/auth/callback"),
-            redirect_host: "localhost",
-            label: "codex",
+            fixed_redirect_uri: Some("http://localhost:1455/auth/callback".into()),
+            redirect_host: "localhost".into(),
+            label: "codex".into(),
         },
         OAuthProvider::ChatGptPlan => BindSpec {
-            callback_path: "/auth/callback",
+            callback_path: "/auth/callback".into(),
             preferred_port: 0,
             allow_fallback: true,
             fixed_redirect_uri: None,
-            redirect_host: "127.0.0.1",
-            label: "chatgpt",
+            redirect_host: "127.0.0.1".into(),
+            label: "chatgpt".into(),
         },
     }
 }
@@ -1220,7 +1220,7 @@ mod tests {
         assert_eq!(s.preferred_port, 1455);
         assert!(!s.allow_fallback);
         assert_eq!(
-            s.fixed_redirect_uri,
+            s.fixed_redirect_uri.as_deref(),
             Some("http://localhost:1455/auth/callback")
         );
         assert_eq!(s.redirect_host, "localhost");
@@ -1246,14 +1246,14 @@ mod tests {
             OAuthProvider::ChatGptPlan,
         ] {
             let s = bind_spec(provider);
-            if let Some(uri) = s.fixed_redirect_uri {
+            if let Some(uri) = &s.fixed_redirect_uri {
                 assert!(
                     !s.allow_fallback,
                     "{} fixed redirect allows fallback",
                     s.label
                 );
                 assert!(uri.contains(&s.preferred_port.to_string()), "{uri}");
-                assert!(uri.contains(s.callback_path), "{uri}");
+                assert!(uri.contains(&s.callback_path), "{uri}");
             }
         }
     }

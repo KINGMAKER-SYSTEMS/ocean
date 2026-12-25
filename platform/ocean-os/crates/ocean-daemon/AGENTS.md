@@ -91,8 +91,9 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
 through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
-page that the door serves, `routes.rs` the owner's routes. They are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
-actions). Both use paths under `/v1/devices` and the folder `devices/` in the
+page that the door serves, `web/bundle.rs` how the app is packed, `routes.rs` the
+owner's routes. They are not the machines in `devices.toml`, which Ocean acts on
+over SSH (see Device actions). Both use paths under `/v1/devices` and the folder `devices/` in the
 state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 `known_hosts/` to device actions.
 
@@ -109,6 +110,10 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `Devices::remove` first takes the entry out of the list and then cancels the
   device's token. It holds the lock that `Devices::check` takes, so no request
   can get a token in between.
+- `GET /v1/devices/access` shows the name that opening the door makes public, before
+  the owner agrees to it. It must not change anything.
+- A refusal that the owner reads has a sentence (`ApiError::saying`), which the
+  terminal shows as it is.
 - The door is a listener of its own on `127.0.0.1:4783`. Only the owner opens it,
   with `POST /v1/devices/access`. A start opens it again only if
   `device-door.json` in the config directory says that it was open. That file is
@@ -131,6 +136,11 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   the first check alone. A device opens these before it is connected, so nothing
   private may be in them. A request is looked up among the loaded files and never
   becomes a path on the disk.
+- `build.rs` puts the app from the folder `OCEAN_WEB_BUNDLE` inside the program,
+  and stops if anything in it is wrong; without the variable there is no app.
+  `packaging/build-web-bundle.sh` makes the folder. The door packs `OCEAN_WEB_DIR`
+  with the same code. `web_app` in `/health` says whether there is an app.
+  `bundle.rs` is compiled into `build.rs` too, so it can use nothing but `flate2`.
 - Each of these answers has one content security policy. It lets run what the door
   serves as a file and, by its hash, each script inside `index.html`, and nothing
   that an agent wrote. Do not add an inline script to `connect.html`, an outside
@@ -334,7 +344,7 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
-- `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
+- `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. The other `/v1/mcp` routes (reload, test, login, logout) need the owner's key, checked before `ocean.toml` is read or anything starts. They hold no state either: a sign-in lives in `McpServers`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
 - A tool with an `explicit_permission_preview` needs a person who saw that
   preview, in every approval mode. `check_explicit` marks the question
   `person_required`, always under a new permission id, and denies it when nobody
@@ -385,12 +395,13 @@ target.
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
   a turn that was certainly cut off or never started. The saved request is the
-  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
+  right to do so: only a turn that `goes_on` has one (sent with `on_restart:
+  "resume"`, or without `on_restart` by a client where a person writes), and resuming
   uses it up in the same update that gives the row its new turn id. It names the
   config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
-  nothing. The resumed turn has no caller, so its permission policy is
-  `unattended` and denies what would raise a prompt, whatever was always allowed. A
-  cancel saves `cancel_ms`
+  nothing. A turn resumed for a program has no caller, so its permission policy is
+  `unattended` and denies what would raise a prompt, whatever was always allowed.
+  What a person wrote can still ask. A cancel saves `cancel_ms`
   before it signals the turn. A turn that ends cancelled without it while the
   daemon shuts down leaves its row `running` for the next start.
   The final state is saved in one update with the turn's result, which

@@ -1168,6 +1168,7 @@ fn spawn_permission_bridge(
                         reason,
                         args,
                         person_required,
+                        ..
                     } => {
                         let Some(permission_id) = envelope.permission_id else {
                             tracing::warn!(%request_id, "permission_request without permission_id; skipping");

@@ -13,9 +13,10 @@ mod logout;
 pub use logout::{logout, LogoutOutcome, RemoteRevocation};
 
 mod account;
-mod pkce;
+pub mod pkce;
 mod providers;
 mod server;
+pub use server::{BindSpec, CallbackResult, CallbackServer, PastedCallback};
 mod store;
 mod util;
 
@@ -30,7 +31,6 @@ use anyhow::{anyhow, bail, Result};
 use ocean_providers::ProviderEnv;
 
 use providers::{bind_spec, build_authorize_url, build_block, consts, exchange};
-use server::{CallbackResult, CallbackServer};
 
 /// Browser-callback grace period before a pending login is abandoned.
 const FLOW_TIMEOUT_SECS: u64 = 300;
@@ -442,6 +442,7 @@ impl LoginSession {
                 code,
                 state,
                 client_id,
+                ..
             } => (code, state, client_id),
             CallbackResult::Err(message) => bail!("{message}"),
         };

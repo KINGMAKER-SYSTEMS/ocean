@@ -35,7 +35,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
-    app::rewind::RewindAction,
+    app::{connect::ConnectAction, devices::DevicesAction, rewind::RewindAction},
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
@@ -3576,6 +3576,7 @@ impl ChatComponent {
             "/diff" => Some(Action::Inspect(Topic::Changes)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
+            "/mcp" => Some(Action::Mcp(args.to_string())),
             "/image" => {
                 let path = if args.trim().is_empty() {
                     self.latest_image()
@@ -3639,6 +3640,8 @@ impl ChatComponent {
             // Cross-device handoff — the app resolves+copies the URL; the
             // BeamReady follow-up comes back here for the QR render.
             "/beam" => Some(Action::BeamSession),
+            "/connect" => Some(Action::Connect(ConnectAction::Open)),
+            "/devices" => Some(Action::Devices(DevicesAction::Open)),
             "/files" => Some(Action::Navigate(Nav::Files)),
             "/flow" => Some(Action::Navigate(Nav::Flow)),
             "/graph" => Some(Action::Navigate(Nav::Graph)),
@@ -5302,6 +5305,7 @@ impl Component for ChatComponent {
                     reason,
                     args,
                     person_required,
+                    ..
                 } => {
                     if let Some(pid) = env.permission_id {
                         self.show_permission(
@@ -5345,8 +5349,12 @@ impl Component for ChatComponent {
                         DeviceChangeKind::Connected => "Device connected",
                         DeviceChangeKind::Removed => "Device removed",
                     };
+                    let answer = match what {
+                        DeviceChangeKind::Waiting => ". Answer it with /connect",
+                        DeviceChangeKind::Connected | DeviceChangeKind::Removed => "",
+                    };
                     self.turns.push(Turn::Notice(sanitize_line(&format!(
-                        "{happened}: {name}, signed in as {sign_in}"
+                        "{happened}: {name}, signed in as {sign_in}{answer}"
                     ))));
                 }
                 _ => {}
@@ -7185,6 +7193,7 @@ mod tests {
                 reason: "permission required for land_pr".into(),
                 args,
                 person_required,
+                can_always_allow: false,
             },
         )
     }
@@ -7289,6 +7298,8 @@ mod tests {
             args: args.clone(),
             created_at: chrono::Utc::now(),
             person_required: true,
+            can_always_allow: false,
+            room: None,
         };
         for action in [
             asks(PermissionId::new_v4(), args, true),
@@ -7436,7 +7447,8 @@ mod tests {
         for (what, line) in [
             (
                 DeviceChangeKind::Waiting,
-                "A device asks to connect: iPhone, signed in as ana_b@example.com",
+                "A device asks to connect: iPhone, signed in as ana_b@example.com. Answer it with \
+                 /connect",
             ),
             (
                 DeviceChangeKind::Connected,
@@ -7918,6 +7930,15 @@ mod tests {
     }
 
     #[test]
+    fn slash_mcp_hands_over_the_whole_line() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/mcp", "test notes"),
+            Some(Action::Mcp(line)) if line == "test notes"
+        ));
+    }
+
+    #[test]
     fn slash_model_routes_arg_and_usage() {
         let mut chat = ChatComponent::default();
         match chat.run_slash("/model", "anthropic/claude-opus-4-8") {
@@ -8027,6 +8048,14 @@ mod tests {
         assert!(matches!(
             chat.run_slash("/beam", ""),
             Some(Action::BeamSession)
+        ));
+        assert!(matches!(
+            chat.run_slash("/connect", ""),
+            Some(Action::Connect(ConnectAction::Open))
+        ));
+        assert!(matches!(
+            chat.run_slash("/devices", ""),
+            Some(Action::Devices(DevicesAction::Open))
         ));
     }
 

@@ -3,6 +3,7 @@
 
 use leptos::prelude::*;
 
+use crate::device::Feature;
 use crate::rooms::{OutboxItemState, RoomAccessState, Rooms};
 
 /// "Join shared room?" prompt for an invitation link opened in this Ocean.
@@ -211,7 +212,7 @@ pub(super) fn OutboxPanel(rooms: Rooms) -> impl IntoView {
                                     <span class="rooms-workspace__outbox-body">
                                         {body}
                                     </span>
-                                    {if failed {
+                                    {if failed && rooms.device.offers(Feature::ManageRooms) {
                                         view! {
                                             <button
                                                 class="rooms-workspace__outbox-retry"
