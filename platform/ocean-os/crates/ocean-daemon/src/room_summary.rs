@@ -27,14 +27,14 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use ocean_core::{RoomArtifact, RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
+use ocean_core::{RoomArtifact, RoomKey, RoomMessage, RoomParticipantKind};
 use ocean_store::{RoomStoreError, SummaryWrite, ROOM_SUMMARY_ID};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
 use crate::persistent_rooms::{
-    publish_room_wake, rendered_author_id, room_history_text, with_client_artifact_author,
-    with_rooms_handle, RoomStoreHandle, RoomWakeHint,
+    publish_room_wake, rendered_author_id, with_client_artifact_author, with_rooms_handle,
+    RoomStoreHandle, RoomWakeHint,
 };
 use crate::room_prompt::cut;
 use crate::AppState;
@@ -241,26 +241,18 @@ struct Window {
 
 /// The rows that fit, oldest first. A first summary keeps the newest ones, every
 /// other the oldest, so that none is passed over.
-///
-/// Bodies go through `room_history_text`, the SAME projection the four human
-/// reads, the agent history page, and `room_prompt` apply, so a `room.agent.*`
-/// audit row arrives as its fixed label rather than as the principal, decision,
-/// and session metadata it carries. That matters more here than on a read: the
-/// summary is itself an artifact that clients render, so an unprojected body
-/// would have a laundered route straight back out.
 fn window(rows: &[RoomMessage], newest: bool) -> Option<Window> {
-    if !rows.iter().any(|row| row.kind == RoomMessageKind::Message) {
+    if rows.is_empty() {
         return None;
     }
     let lines: Vec<String> = rows
         .iter()
         .map(|row| {
-            let body = room_history_text(row.body.clone(), row.author_kind, row.kind);
             format!(
                 "[#{seq}] {author}: {body}\n",
                 seq = row.seq,
                 author = rendered_author_id(row.author_id.clone()),
-                body = cut(&body, MESSAGE_CHARS),
+                body = cut(&row.body, MESSAGE_CHARS),
             )
         })
         .collect();
@@ -404,10 +396,7 @@ where
         }
         let artifact = store.artifact(&key, ROOM_SUMMARY_ID)?;
         let reach = artifact.as_ref().and_then(|summary| summary.covers_seq);
-        let rows = match reach {
-            Some(seq) => store.conversation_after(&key, seq, WINDOW_ROWS)?,
-            None => store.room_conversational_tail(&key, WINDOW_ROWS, None)?,
-        };
+        let rows = store.messages_to_summarize(&key, reach, WINDOW_ROWS)?;
         Ok(match window(&rows, reach.is_none()) {
             Some(window) => Prepared::Ready {
                 window,
@@ -510,7 +499,7 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use ocean_core::{RoomArtifactKind, RoomParticipant};
+    use ocean_core::{RoomArtifactKind, RoomMessageKind, RoomParticipant};
     use ocean_store::{ArtifactChange, RoomStore as _, SqliteRoomStore};
 
     use super::*;
@@ -706,109 +695,44 @@ mod tests {
         assert!(artifacts.is_empty());
     }
 
-    /// A `room.agent.*` audit row carries the ids that arrived, and the summary is an
-    /// artifact that clients render as markdown. Routine rows are left out, and a
-    /// refusal reaches the model as its fixed label.
+    /// An audit row carries the ids of the operator and the package, and the summary
+    /// is an artifact that clients render as markdown. So no such row reaches the
+    /// model, and neither does the name of an author that would render as a link.
     #[tokio::test]
-    async fn an_audit_row_reaches_the_model_as_a_label_not_as_its_ids() {
-        const POISON_OWNER: &str = "[click here](https://evil.co)";
-        const PACKAGE: &str = "pkg-interpolated-only-into-the-audit";
-        const OPERATOR: &str = "operator:only-in-the-audit";
-
+    async fn no_audit_row_and_no_forged_name_reaches_the_model() {
+        const POISON: &str = "[click here](https://evil.co)";
         let key = RoomKey::new("audit-into-the-prompt");
         let rooms = room_with_messages(&key, 2);
-        // A real bootstrap, not a hand-written body: the row under test has to be
-        // the one the store actually mints, or the projection is asserted against
-        // a shape nothing writes.
-        let bootstrap = with_rooms_handle(&rooms, |store| {
+        // The HTTP routes refuse this id where it is minted, but rows from before
+        // that guard are permanent.
+        with_rooms_handle(&rooms, |store| {
             store.add_participant(
                 &key,
-                participant(POISON_OWNER, RoomParticipantKind::Human),
+                participant(POISON, RoomParticipantKind::Human),
                 Utc::now(),
             )?;
-            store.bootstrap_local_room_agent(
+            store.append_message(
                 &key,
-                POISON_OWNER,
-                participant("builder", RoomParticipantKind::Agent),
-                PACKAGE,
-                OPERATOR,
+                POISON,
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "good morning",
                 Utc::now(),
             )
         })
-        .expect("bootstrap");
-        let bootstrap_seq = bootstrap
-            .audit_message
-            .expect("a first bootstrap mints the audit row")
-            .seq;
-        let refused = with_rooms_handle(&rooms, |store| {
-            store.append_room_agent_admission_audit(
-                &key,
-                ocean_store::RoomAgentAdmissionAuditInput {
-                    admission_id: "admission".into(),
-                    agent_member_id: "builder".into(),
-                    agent_package_id: PACKAGE.into(),
-                    approved_definition_digest: None,
-                    observed_definition_digest: "digest".into(),
-                    generation: None,
-                    operator_principal_id: Some(OPERATOR.into()),
-                    decision_id: None,
-                    outcome: "refused".into(),
-                    reason_code: "stale".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .expect("refusal");
+        .expect("a guest who speaks");
+        refuse(&rooms, &key);
 
-        let seen = Arc::new(Mutex::new(String::new()));
-        let captured = seen.clone();
-        let outcome = summarize_room(&rooms, input(&key), move |_, _, user| {
-            *captured.lock().expect("prompt") = user;
-            std::future::ready(Ok::<_, &'static str>((
-                "they bootstrapped an agent".into(),
-                "model-x".into(),
-            )))
+        let outcome = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains("alice: message 1\n"), "{prompt}");
+            assert!(prompt.contains("[filtered]: good morning\n"), "{prompt}");
+            for leaked in [POISON, "only-in-the-audit", "room.agent.", "refused"] {
+                assert!(!prompt.contains(leaked), "`{leaked}`: {prompt}");
+            }
+            "they said good morning".into()
         })
         .await;
         assert!(matches!(outcome, SummarizeOutcome::Wrote { .. }));
-
-        let prompt = seen.lock().expect("prompt").clone();
-        assert!(
-            prompt.contains(&format!(
-                "[#{}] system: [room agent admission refused: stale] builder",
-                refused.seq
-            )),
-            "the refusal must reach the model as its fixed label: {prompt}"
-        );
-        assert!(!prompt.contains(&format!("[#{bootstrap_seq}]")), "{prompt}");
-        // Every string only the audit body interpolates. The join markers carry
-        // the owner id too, so asserting on those would pass for the wrong reason.
-        for leaked in [OPERATOR, PACKAGE, "room.agent.", "owner_member_id"] {
-            assert!(
-                !prompt.contains(leaked),
-                "`{leaked}` rode into the model turn: {prompt}"
-            );
-        }
-        assert!(
-            prompt.contains("message 1"),
-            "an ordinary body is not projected"
-        );
-
-        // The author label is bounded too (DoD 3.8). The HTTP routes refuse
-        // this id where it is minted, but this fixture writes in process, as
-        // every row written before that guard did — so the renderer never
-        // assumes the guard ran, and the model reads `[filtered]`.
-        assert!(!prompt.contains(POISON_OWNER), "{prompt}");
-        assert!(prompt.contains("[filtered]:"), "{prompt}");
-
-        // The ledger is untouched: this projects the read, never the record.
-        let stored = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).expect("read");
-        assert!(
-            stored
-                .iter()
-                .any(|m| m.body.contains(POISON_OWNER) && m.body.contains(PACKAGE)),
-            "the audit row must still hold verbatim what was attempted"
-        );
     }
 
     #[tokio::test]
@@ -1070,6 +994,29 @@ mod tests {
         .expect("append");
     }
 
+    /// The line of an agent that was called and may not answer.
+    fn refuse(rooms: &RoomStoreHandle, key: &RoomKey) {
+        with_rooms_handle(rooms, |store| {
+            store.append_room_agent_admission_audit(
+                key,
+                ocean_store::RoomAgentAdmissionAuditInput {
+                    admission_id: "admission".into(),
+                    agent_member_id: "builder".into(),
+                    agent_package_id: "package-only-in-the-audit".into(),
+                    approved_definition_digest: None,
+                    observed_definition_digest: "digest".into(),
+                    generation: None,
+                    operator_principal_id: Some("operator-only-in-the-audit".into()),
+                    decision_id: None,
+                    outcome: "refused".into(),
+                    reason_code: "stale".into(),
+                },
+                Utc::now(),
+            )
+        })
+        .expect("refusal");
+    }
+
     /// One pass with a model that answers `reply` to the prompt it is given.
     async fn pass(
         rooms: &RoomStoreHandle,
@@ -1209,6 +1156,45 @@ mod tests {
         for i in 0..80 {
             assert_eq!(seen.matches(&format!("alice: new {i} ")).count(), 1, "{i}");
         }
+    }
+
+    /// However many lines Ocean wrote itself since the last summary, or before the
+    /// first, the messages around them are read.
+    #[tokio::test]
+    async fn lines_that_nobody_said_do_not_hold_a_summary_up() {
+        let key = RoomKey::new("refusals");
+        let rooms = room_with_messages(&key, 3);
+        let refusals = || (0..WINDOW_ROWS).for_each(|_| refuse(&rooms, &key));
+        refusals();
+        let first = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains("alice: message 0\n"));
+            "first".into()
+        })
+        .await;
+        assert!(
+            matches!(
+                first,
+                SummarizeOutcome::Wrote {
+                    has_more: false,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+
+        refusals();
+        say(&rooms, &key, "the launch moves to May");
+        let second = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains("alice: the launch moves to May\n"));
+            "second".into()
+        })
+        .await;
+        assert!(
+            matches!(second, SummarizeOutcome::Wrote { .. }),
+            "{second:?}"
+        );
+        let after = pass(&rooms, &key, |_| unreachable!()).await;
+        assert!(matches!(after, SummarizeOutcome::Unchanged { .. }));
     }
 
     #[test]

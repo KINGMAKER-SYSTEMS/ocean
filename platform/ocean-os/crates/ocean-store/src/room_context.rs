@@ -78,24 +78,32 @@ impl SqliteRoomStore {
         Ok(rows)
     }
 
-    /// The oldest `limit` conversation rows after `seq`, without routine audits.
-    pub fn conversation_after(
+    /// What a summary is written from, oldest first: the oldest `limit` messages
+    /// after the one that the last summary reaches, or the newest when there is none.
+    /// Lines that Ocean wrote itself are left out, however many there are.
+    pub fn messages_to_summarize(
         &self,
         key: &RoomKey,
-        seq: u64,
+        reach: Option<u64>,
         limit: usize,
     ) -> Result<Vec<RoomMessage>> {
-        let after = i64::try_from(seq)
+        let after = reach
+            .map_or(Ok(-1), i64::try_from)
             .map_err(|_| RoomStoreError::Encode("message number out of range".into()))?;
-        self.rows(
+        let order = if reach.is_some() { "ASC" } else { "DESC" };
+        let mut rows = self.rows(
             &format!(
-                "room_id = ?1 AND seq > ?2 AND NOT {} ORDER BY seq",
-                Self::ROUTINE_AUDIT_SQL
+                "room_id = ?1 AND seq > ?2 AND kind = '{}' ORDER BY seq {order}",
+                encode_message_kind(RoomMessageKind::Message)
             ),
             key,
             after,
             limit,
-        )
+        )?;
+        if reach.is_none() {
+            rows.reverse();
+        }
+        Ok(rows)
     }
 
     fn rows(&self, which: &str, key: &RoomKey, seq: i64, limit: usize) -> Result<Vec<RoomMessage>> {
