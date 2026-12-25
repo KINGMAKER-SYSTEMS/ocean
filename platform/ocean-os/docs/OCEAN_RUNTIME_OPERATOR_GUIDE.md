@@ -749,10 +749,10 @@ plugins and browsers.
 A second signal while the daemon waits for its turns ends it at once with code 75,
 and so does a stage 2 that takes too long all the same. The daemon first kills the
 shell commands that its turns wait for and the `git` of the undo record, so that
-none of them goes on beside a second try. Every other program goes on until it ends by itself: what a command had
-left running in the background, the program of a hook, the program of a turn on a
-native command-line agent, and `git` and `ssh` of the offshore and device tools. A
-private browser goes on until the next start ends it.
+none of them goes on beside a second try. Every other program goes on until it ends
+by itself: what a command had left running in the background, the program of a hook,
+the program of a turn on a native command-line agent, and `git` and `ssh` of the
+offshore and device tools. A private browser goes on until the next start ends it.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
