@@ -3,7 +3,7 @@
 ## Purpose
 
 Own typed provenance-bearing SQLite memory, operator, project and admitted Room
-partitions, schema compatibility, and ingest adapters.
+partitions, and schema compatibility.
 
 ## Ownership
 
@@ -13,9 +13,9 @@ partitions, schema compatibility, and ingest adapters.
 - `src/lifecycle.rs` owns text retention and explicit-ID edits in one scope.
 - `src/notes.rs` owns which notes a chat can use (`NoteReach`), finding them, and
   saving one only once. `src/notes/list.rs` has the owner's view of them: a list to
-  search, and forgetting one of it.
+  search, and forgetting one of it. `src/notes/lessons.rs` keeps what a job learned
+  until its work is merged.
 - `src/text_index.rs` owns the table of words that a search uses.
-- `src/ingest.rs` owns existing evidence-to-memory ingestion.
 - `src/bin/ocean-memory-rollback.rs` owns the explicit offline legacy rollback
   command; it is not a daemon startup or installation hook.
 
@@ -61,6 +61,13 @@ partitions, schema compatibility, and ingest adapters.
   still typing, and it is no use of a note: it does not touch `memory_uses`.
 - The same text is not saved twice, and one that shares four fifths of its words with
   another names that one instead.
+- A lesson is a row of the job's project whose history begins with the event `lesson`
+  and the job's chat. Until the merge it is `asserted` and has a `deleted_at`, so no
+  query finds it, an older Ocean's neither: never give it to anybody some other way.
+  `settle_lessons` alone makes it `verified` and found, or `stale` and hidden, and the
+  last call counts. It leaves alone what has a row in `memory_changes`, because somebody
+  edited or forgot it. One that says what the project or the operator has already stays
+  hidden. A job without a project keeps none.
 - `SCHEMA_VERSION` is `user_version` of `memory.sqlite`. Raise it only when an
   older Ocean cannot read the data, because that Ocean then refuses to start.
 - Edits compare the expected revision under an immediate transaction. Legacy
@@ -78,7 +85,7 @@ partitions, schema compatibility, and ingest adapters.
 
 ## Work Guidance
 
-- Preserve ordinary operator-memory behavior and existing ingest vocabulary.
+- Preserve ordinary operator-memory behavior.
 - Use isolated temporary databases for migration and rollback fixtures. Never
   run fixture commands or the offline utility against an operator database.
 - Keep cross-room, owner, disabled-scope, reopen and rollback fixtures with the

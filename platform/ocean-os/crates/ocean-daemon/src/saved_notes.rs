@@ -1,5 +1,6 @@
 //! The saved notes for their owner: anybody at this computer reads them, and the
-//! owner's key adds one and forgets one. Those of the Rooms stay in the Rooms.
+//! owner's key adds one and forgets one. It also says what became of a job's work, and
+//! so whether others hear what the job learned. Notes of the Rooms stay in the Rooms.
 
 use std::path::PathBuf;
 
@@ -8,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use ocean_agent::{AgentRuntime, MemoryError};
+use ocean_agent::{AgentRuntime, MemoryError, WorkOutcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -98,6 +99,29 @@ pub(super) async fn forget(
     let Seen { revision } = fields(body)?;
     with_notes(state, move |runtime| runtime.forget_memory(id, revision)).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// `POST /v1/memory/outcome`: the work of a job was merged, dropped or taken back. Other
+/// chats get its lessons only when it was merged, and its own chat is told.
+pub(super) async fn outcome(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body<WorkOutcome>,
+) -> Answer {
+    operator(&state, &headers)?;
+    let outcome = fields(body)?;
+    if !outcome.is_valid() {
+        return Err(ApiError::bad_request("invalid_request"));
+    }
+    let lease = state.runtime.session_operation_soon(outcome.session_id);
+    let lease = lease.await.map_err(|_| {
+        ApiError::conflict("session_busy")
+            .saying("Nothing is changed: this chat works. Send it again when it is done.")
+    })?;
+    let settled = with_notes(state, move |runtime| runtime.settle_work(&lease, &outcome));
+    let mut answer = json!(settled.await?);
+    answer["ok"] = true.into();
+    Ok(Json(answer))
 }
 
 /// Works on a thread that may wait for the disk.

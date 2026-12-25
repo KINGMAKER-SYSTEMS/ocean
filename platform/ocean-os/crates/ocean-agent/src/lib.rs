@@ -70,8 +70,10 @@ pub use git_project::ProjectIndex;
 mod failover;
 mod handoff;
 mod hook_log;
+mod lessons;
 pub use handoff::HandoffError;
 pub use hook_log::{Hooks, NotedRun};
+pub use lessons::{Settled, WorkOutcome, WorkResult};
 mod memory_tools;
 mod notes;
 mod own_notes;
@@ -3795,7 +3797,8 @@ impl AgentRuntime {
         let has_notes = saved_notes.is_some();
         if let (Some(store), PromptMemory::Operator) = (&self.memory_factory, &memory) {
             tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
-            let own = saved_notes.map(|reach| store.local_tools(reach, note_chat.clone()));
+            let own = saved_notes.clone();
+            let own = own.map(|reach| store.local_tools(reach, note_chat.clone()));
             tools.extend(own.into_iter().flatten());
         }
         // Every name this turn assembles, collected before anything narrows it:
@@ -4306,6 +4309,9 @@ impl AgentRuntime {
         // turn leaks in) after the final round was checkpointed.
         let activity = advisor_activity::advisor_activity_view(&session.messages[turn_start..]);
         debug_assert_eq!(completed_model_rounds, run.model_rounds);
+        if let Some(reach) = saved_notes {
+            self.keep_lessons(&session, &req.cwd, reach).await;
+        }
         Ok((
             session.id,
             stdout,
@@ -6497,6 +6503,7 @@ mod tests {
     mod failover;
     mod folder_rules;
     mod git_projects;
+    mod lessons;
     mod logins;
     mod saved_history;
     mod saved_notes;

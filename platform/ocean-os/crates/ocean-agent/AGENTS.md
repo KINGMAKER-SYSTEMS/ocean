@@ -695,6 +695,12 @@ transcripts by session id.
   from typed admission evidence. A Room reads and writes its own notes only and is
   told none; it and a turn without memory lose the ordinary memory tools. Verify with
   `cargo test --locked -p ocean-agent --lib notes`.
+- `src/lessons.rs`: the `lesson:` lines in the last message of a job (`undo::is_factory`,
+  a turn that went well) wait in the store, with the files they name. `settle_work`, for
+  the daemon's route after the owner's key, is the only way to offer them to other chats,
+  and tells the job's chat by a runtime note at its end, once for each outcome. The
+  factory's text (`ocean-core/src/clients/factory.md`) asks for those lines. Verify with
+  `cargo test --locked -p ocean-agent --lib lessons`.
 - `src/own_notes.rs`: the owner lists, adds and forgets notes, for the daemon's routes
   after the owner's key. Such a note has the nil chat, and agents are told that the
   operator wrote it, so nothing else may save one without a chat. Without a folder it is

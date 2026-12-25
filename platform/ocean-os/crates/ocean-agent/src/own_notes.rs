@@ -72,7 +72,7 @@ impl AgentRuntime {
         Ok(store.forget_listed(&MemoryId(id), revision, unix_secs())?)
     }
 
-    fn note_store(&self) -> anyhow::Result<&MemoryToolsFactory> {
+    pub(crate) fn note_store(&self) -> anyhow::Result<&MemoryToolsFactory> {
         let store = self.memory_factory.as_ref();
         store.context("the store of saved notes did not open")
     }

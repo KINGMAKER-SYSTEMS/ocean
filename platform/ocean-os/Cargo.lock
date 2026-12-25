@@ -3888,7 +3888,6 @@ version = "0.1.0"
 dependencies = [
  "ocean-context",
  "ocean-core",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",

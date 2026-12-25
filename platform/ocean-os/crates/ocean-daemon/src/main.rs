@@ -1077,6 +1077,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(saved_notes::list).post(saved_notes::save))
         .route("/v1/memory/{id}/forget", post(saved_notes::forget))
+        .route("/v1/memory/outcome", post(saved_notes::outcome))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
@@ -2356,6 +2357,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/memory",
         "POST /v1/memory",
         "POST /v1/memory/{id}/forget",
+        "POST /v1/memory/outcome",
         "GET /v1/lsp",
         "GET /v1/hooks",
         "GET /v1/mcp/servers",
@@ -2581,6 +2583,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/memory",
             "POST /v1/memory",
             "POST /v1/memory/{id}/forget",
+            "POST /v1/memory/outcome",
             "GET /v1/lsp",
             "GET /v1/hooks",
             "GET /v1/mcp/servers",
@@ -34286,7 +34289,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 209 = 158 (through local background Ollama preloading, #1026) plus
+        // 210 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34296,11 +34299,11 @@ esac
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
         // the two undo routes, the one that discards a refused room message, the
-        // two of an agent's renewal, the list of hooks and the two that change
-        // saved notes.
+        // two of an agent's renewal, the list of hooks, the two that change saved
+        // notes and the one that says what became of a job's work.
         assert_eq!(
             banner.len(),
-            209,
+            210,
             "route baseline changed; review the manifest"
         );
 

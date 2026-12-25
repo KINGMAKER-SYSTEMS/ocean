@@ -62,7 +62,7 @@ impl NoteChat {
 }
 
 /// The files of the working copy that a text names with their folder.
-fn named_files(text: &str, root: &Path) -> Vec<String> {
+pub(crate) fn named_files(text: &str, root: &Path) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         let word = word.trim_matches(|char: char| !char.is_alphanumeric() && char != '_');
@@ -99,8 +99,11 @@ pub(crate) fn origin(note: &FoundNote, now: i64) -> String {
         }
         Some(chat) => origin += &format!("chat {}, ", first(chat, 8)),
     }
+    if note.merged {
+        origin += "merged, ";
+    }
     if let Some(commit) = &note.commit {
-        origin += &format!("at {commit}, ");
+        origin += &format!("at {}, ", first(commit, 12));
     }
     origin += &match (now - note.written_at) / (24 * 60 * 60) {
         ..=0 => "today".to_owned(),
@@ -248,6 +251,7 @@ mod tests {
             chat: None,
             client: None,
             commit: None,
+            merged: false,
             written_at: 0,
             doubt: None,
         };
@@ -270,6 +274,9 @@ mod tests {
             origin(&note, 0),
             "written by the operator, at abc1234, today"
         );
+        note.merged = true;
+        note.commit = Some("0123456789abcdef".into());
+        assert!(origin(&note, 0).ends_with("merged, at 0123456789ab, today"));
         note.doubt = Some(Doubt::FileGone("src/lib.rs".into()));
         assert_eq!(doubt(&note), "; check this: src/lib.rs is gone");
     }

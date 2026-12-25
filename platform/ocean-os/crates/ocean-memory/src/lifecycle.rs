@@ -58,6 +58,35 @@ impl NoteSource {
         };
         (body, provenance)
     }
+
+    /// A new note, whose history begins with `event`.
+    pub(crate) fn note(
+        &self,
+        owner: PrincipalId,
+        text: &str,
+        kind: MemoryKind,
+        event: &str,
+        now: i64,
+    ) -> Memory {
+        let (body, provenance) = self.row(text);
+        Memory {
+            id: MemoryId::new(),
+            scope: MemoryScope::Operator,
+            owner,
+            kind,
+            body,
+            provenance,
+            trust: ClaimStatus::Asserted,
+            seq: 0,
+            written_at: now,
+            updated_at: now,
+            history: vec![ClaimEvent {
+                at: now,
+                event: event.into(),
+                by_session: self.session.to_string(),
+            }],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,25 +117,10 @@ impl ScopedMemoryStore<'_> {
     ) -> Result<RetainedFact> {
         self.partition()?;
         let text = validate_text(text)?;
-        let source = source.into();
-        let (body, provenance) = source.row(text);
-        let stored = self.put(Memory {
-            id: MemoryId::new(),
-            scope: MemoryScope::Operator,
-            owner: self.owner.clone(),
-            kind,
-            body,
-            provenance,
-            trust: ClaimStatus::Asserted,
-            seq: 0,
-            written_at: now,
-            updated_at: now,
-            history: vec![ClaimEvent {
-                at: now,
-                event: "retain".into(),
-                by_session: source.session.to_string(),
-            }],
-        })?;
+        let note = source
+            .into()
+            .note(self.owner.clone(), text, kind, "retain", now);
+        let stored = self.put(note)?;
         Ok(RetainedFact {
             id: stored.id,
             revision: 1,

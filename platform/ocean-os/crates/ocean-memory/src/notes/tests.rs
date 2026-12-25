@@ -1,5 +1,7 @@
 use super::*;
 
+mod lessons;
+
 const NOW: i64 = 1_800_000_000;
 
 struct Room(&'static str);

@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::*;
 use crate::lifecycle::validate_text;
 
+mod lessons;
 mod list;
 pub use list::ListedNote;
 
@@ -95,6 +96,8 @@ pub struct FoundNote {
     pub chat: Option<String>,
     pub client: Option<String>,
     pub commit: Option<String>,
+    /// A lesson of a job whose work was merged, as that commit.
+    pub merged: bool,
     /// Unix seconds.
     pub written_at: i64,
     pub doubt: Option<Doubt>,
@@ -325,7 +328,7 @@ impl SqliteMemoryStore {
                     length(json_extract(m.body, '$.text')) > ?5,
                     json_extract(m.body, '$.client'), m.provenance,
                     COALESCE(c.session_id, json_extract(m.history, '$[0].by_session')),
-                    m.updated_at, max(m.updated_at, COALESCE(u.used_at, 0))
+                    m.updated_at, max(m.updated_at, COALESCE(u.used_at, 0)), m.trust = 'verified'
              FROM memories m LEFT JOIN memory_changes c USING (partition, owner, id)
                              LEFT JOIN memory_uses u USING (partition, owner, id)
              WHERE m.partition = ?1 AND m.owner = ?2 AND m.id = ?3
@@ -349,6 +352,7 @@ impl SqliteMemoryStore {
                     .as_ref()
                     .map(|from| from.commit_sha.clone())
                     .filter(|commit| !commit.is_empty()),
+                merged: row.get(11)?,
                 chat: row.get(8)?,
                 written_at: row.get(9)?,
                 doubt: None,

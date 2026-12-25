@@ -4,6 +4,7 @@ use axum::{body::Body, http::Request, Router};
 use http_body_util::BodyExt;
 use ocean_core::SavedNote;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 use super::*;
 use crate::{
@@ -14,8 +15,8 @@ use crate::{
 
 const OWNER: (&str, &str) = ("x-ocean-operator", "test-room-operator");
 
-/// The production routes, over a store in `folder` or over none.
-async fn daemon(folder: &tempfile::TempDir, store: bool) -> Router {
+/// With a store in `folder` or without one.
+async fn state_in(folder: &tempfile::TempDir, store: bool) -> AppState {
     let _lock = AUTO_CONVENE_ENV_LOCK.lock().await;
     let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
     let mut state = fake_convene_state(folder);
@@ -23,7 +24,16 @@ async fn daemon(folder: &tempfile::TempDir, store: bool) -> Router {
         let runtime = AgentRuntime::with_config_dir(folder.path().into()).unwrap();
         state.runtime = Arc::new(runtime.with_extensions(None).await);
     }
+    state
+}
+
+/// The production routes.
+fn routes(state: AppState) -> Router {
     app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state)
+}
+
+async fn daemon(folder: &tempfile::TempDir, store: bool) -> Router {
+    routes(state_in(folder, store).await)
 }
 
 async fn send(app: &Router, headers: &[(&str, &str)], route: &str, body: Value) -> (u16, Value) {
@@ -101,6 +111,10 @@ async fn nothing_changes_without_the_owner_or_a_usable_note() {
             json!({ "text": "Deploys take an hour." }),
         ),
         (&*forget, json!({ "revision": 1 })),
+        (
+            "POST /v1/memory/outcome",
+            json!({ "session_id": Uuid::nil(), "result": "merged" }),
+        ),
     ] {
         for (headers, expected) in [
             (vec![], 503),
@@ -143,4 +157,36 @@ async fn a_store_that_does_not_open_is_an_error() {
     let note = json!({ "text": "Deploys take an hour." });
     let (status, answer) = send(&app, &[OWNER], "POST /v1/memory", note).await;
     assert_eq!((status, &answer["message"]), (500, &json!(UNAVAILABLE)));
+}
+
+#[tokio::test]
+async fn an_outcome_is_taken_when_the_chat_is_free() {
+    let folder = tempfile::tempdir().unwrap();
+    let state = state_in(&folder, true).await;
+    let app = routes(state.clone());
+    let chat = Uuid::new_v4();
+    let tell = async |body: Value| send(&app, &[OWNER], "POST /v1/memory/outcome", body).await;
+    let merged = json!({
+        "session_id": chat,
+        "result": "merged",
+        "url": "https://example.com/team/app/pull/7",
+        "commit": "abc1234",
+    });
+    let turn = state.runtime.session_operation(chat).await;
+    let (status, answer) = tell(merged.clone()).await;
+    assert_eq!((status, &answer["error"]), (409, &json!("session_busy")));
+    drop(turn);
+    // Nobody knows this chat, and asking again would not help.
+    let nothing = json!({ "ok": true, "lessons": 0, "chat": false });
+    assert_eq!(tell(merged).await, (200, nothing));
+    for body in [
+        json!({ "session_id": chat }),
+        json!({ "session_id": chat, "result": "landed" }),
+        json!({ "session_id": chat, "result": "merged", "url": "pull/7" }),
+        json!({ "session_id": chat, "result": "merged", "commit": "main" }),
+        json!({ "session_id": chat, "result": "merged", "branch": "main" }),
+    ] {
+        let (status, answer) = tell(body).await;
+        assert_eq!((status, &answer["error"]), (400, &json!("invalid_request")));
+    }
 }

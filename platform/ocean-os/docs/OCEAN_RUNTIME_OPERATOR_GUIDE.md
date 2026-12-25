@@ -1265,6 +1265,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 GET    /v1/memory                         search saved notes, yours and those of all projects (?q=; without it the newest)
 POST   /v1/memory                         owner key: save a note { text, cwd } for the project of a folder, or without cwd for all
 POST   /v1/memory/{id}/forget             owner key: forget a note { revision }; 409 if its text has changed since
+POST   /v1/memory/outcome                 owner key: what became of a job's work { session_id, result: merged | dropped | reverted, url, commit }; other chats get its lessons only when merged; 409 session_busy while its chat works
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools

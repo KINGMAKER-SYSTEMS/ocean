@@ -990,6 +990,14 @@ for every project. When a note says nearly the same already, nothing is saved an
 one is shown. Adding and forgetting need the owner's key, so they work only in a terminal
 on the computer that Ocean runs on. Connected devices neither see nor change the list.
 
+A job of AgentsWorld may end its last message with up to three lines that begin with
+`lesson:`. They wait where nobody finds them, `/memory` included, until AgentsWorld says
+what became of the work (`POST /v1/memory/outcome`). When it was merged, they are notes of
+the project like others and say so, unless one says nearly the same already. When it was
+dropped, or taken back after the merge, no chat is told of them, or no longer. The job's
+own chat hears of it too, in case somebody goes on there. Without that word from
+AgentsWorld a lesson waits forever.
+
 A repository keeps its notes when you register it as a project, give it another
 `origin` or move it on the same disk. Notes from then on belong to the new project.
 Another copy with the new address does not get the older ones, because Ocean cannot

@@ -8,10 +8,10 @@ use ocean_core::{NoteResult, SavedNote};
 use serde_json::json;
 
 /// What an agent that works in this folder does with its notes.
-struct Agent(Vec<SharedTool>);
+pub(super) struct Agent(Vec<SharedTool>);
 
 impl Agent {
-    async fn of(runtime: &AgentRuntime, folder: &str) -> Self {
+    pub(super) async fn of(runtime: &AgentRuntime, folder: &str) -> Self {
         let store = runtime.memory_factory.as_ref().unwrap();
         let reach = runtime.notes_in(folder).await.unwrap();
         let chat = NoteChat {
@@ -27,22 +27,22 @@ impl Agent {
         result.content[0].as_text().unwrap().to_owned()
     }
 
-    async fn retain(&self, text: &str) {
+    pub(super) async fn retain(&self, text: &str) {
         let answer = self.call(0, json!({ "text": text })).await;
         assert!(answer.starts_with("retained"), "{answer}");
     }
 
-    async fn recall(&self, query: &str) -> String {
+    pub(super) async fn recall(&self, query: &str) -> String {
         self.call(1, json!({ "query": query })).await
     }
 }
 
-fn open_store(runtime: &mut AgentRuntime) {
+pub(super) fn open_store(runtime: &mut AgentRuntime) {
     let file = runtime.config_dir.join("memory.sqlite");
     runtime.memory_factory = Some(MemoryToolsFactory::open(&file).unwrap());
 }
 
-fn with_store() -> Fixture {
+pub(super) fn with_store() -> Fixture {
     let mut fixture = Fixture::new();
     open_store(&mut fixture.runtime);
     fixture

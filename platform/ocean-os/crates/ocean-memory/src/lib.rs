@@ -21,7 +21,6 @@
 //! [`ocean_context::ClaimEvent`]s; [`ocean_context::reverify`] still validates
 //! drift against ground truth on load.
 
-pub mod ingest;
 mod lifecycle;
 mod notes;
 mod text_index;
@@ -30,7 +29,7 @@ pub use notes::{Doubt, FoundNote, ListedNote, NoteQuery, NoteReach, Retained};
 use std::path::Path;
 
 use ocean_context::{ClaimEvent, ClaimStatus, Provenance};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 // ===========================================================================
@@ -942,6 +941,62 @@ pub struct ScopedMemoryStore<'a> {
     owner: PrincipalId,
 }
 
+/// Insert a row under its next sequence number. With `hidden_at` it is one that nobody
+/// finds, like a deleted one.
+fn insert(
+    tx: &Transaction<'_>,
+    partition: &str,
+    mem: &mut Memory,
+    hidden_at: Option<i64>,
+) -> Result<()> {
+    mem.seq = tx
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1
+             FROM memories
+             WHERE partition = ?1 AND owner = ?2",
+            params![partition, mem.owner.0],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value.max(0) as u64)?;
+    let inserted = tx.execute(
+        "INSERT INTO memories
+            (id, partition, scope, owner, kind, body, provenance, trust, seq,
+             written_at, updated_at, history, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            mem.id.0,
+            partition,
+            mem.scope.as_str(),
+            mem.owner.0,
+            mem.kind.as_str(),
+            serde_json::to_string(&mem.body)?,
+            serde_json::to_string(&mem.provenance)?,
+            trust_to_str(mem.trust),
+            mem.seq as i64,
+            mem.written_at,
+            mem.updated_at,
+            serde_json::to_string(&mem.history)?,
+            hidden_at,
+        ],
+    );
+    if let Err(error) = inserted {
+        if matches!(
+            error,
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    ..
+                },
+                _
+            )
+        ) {
+            return Err(MemoryError::BadInput("memory id is unavailable".into()));
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl ScopedMemoryStore<'_> {
     /// The fixed owner for this capability handle.
     pub fn owner(&self) -> &PrincipalId {
@@ -979,59 +1034,11 @@ impl ScopedMemoryStore<'_> {
             ));
         }
 
-        let body = serde_json::to_string(&mem.body)?;
-        let provenance = serde_json::to_string(&mem.provenance)?;
-        let history = serde_json::to_string(&mem.history)?;
-        let trust = trust_to_str(mem.trust);
         let tx = self
             .store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next_seq: u64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1
-                 FROM memories
-                 WHERE partition = ?1 AND owner = ?2",
-                params![partition, self.owner.0],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|value| value.max(0) as u64)?;
-        mem.seq = next_seq;
-        let inserted = tx.execute(
-            "INSERT INTO memories
-                (id, partition, scope, owner, kind, body, provenance, trust, seq,
-                 written_at, updated_at, history)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                mem.id.0,
-                partition,
-                mem.scope.as_str(),
-                self.owner.0,
-                mem.kind.as_str(),
-                body,
-                provenance,
-                trust,
-                next_seq as i64,
-                mem.written_at,
-                mem.updated_at,
-                history,
-            ],
-        );
-        if let Err(error) = inserted {
-            if matches!(
-                error,
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error {
-                        code: rusqlite::ErrorCode::ConstraintViolation,
-                        ..
-                    },
-                    _
-                )
-            ) {
-                return Err(MemoryError::BadInput("memory id is unavailable".into()));
-            }
-            return Err(error.into());
-        }
+        insert(&tx, &partition, &mut mem, None)?;
         tx.commit()?;
         Ok(mem)
     }
