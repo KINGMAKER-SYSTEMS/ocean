@@ -25,7 +25,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   at most. `renewed` carries the limits over to the token that replaces an
   expired one. When another program renews a Claude token, nothing tells it from the
   login of another account, so its limits start clean and one refused request learns
-  them again. A file that
+  them again. A native CLI has one entry, `LoginKey::of_native_cli`, because it keeps its
+  login to itself. Only refusals are written there: no turn moves to such a CLI, so its
+  answers prove nothing. A file that
   cannot be parsed or has another version is replaced, one that cannot be read is
   left alone. Verify with `cargo test --locked -p ocean-providers health`.
 - `src/resting.rs` names the routes that can serve a turn once their limit is over, from

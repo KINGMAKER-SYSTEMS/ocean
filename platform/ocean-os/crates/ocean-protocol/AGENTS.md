@@ -77,6 +77,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   the next request, so they count for a rate limit or overload and never for a
   spent quota. `is_local_unavailable` stays a separate check ahead of the table.
   Log lines carry `FailureClass::as_str()`; error display text does not change.
+  A reply that a provider declines in the middle is an `InvalidResponse` or an `error`
+  event whose text `declined` or `stream_failure` wrote. Those words give it its class,
+  and the session keeps nothing of such a reply.
   Verify with `cargo test --locked -p ocean-protocol --lib failure`.
 
 - `readiness.rs` classifies only observed real-turn failures and completed
@@ -89,7 +92,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   plan refusal. It passes on the reset that the provider stated, or none; the
   observer decides how long to rest (`ocean-providers/src/health.rs`). Refused
   content is never recorded: it says nothing about the account, and its body can
-  quote the prompt. `observe` is public for a reply that does not come from
+  quote the prompt. A native CLI has no credential here, so the observer gets an empty
+  one with what the CLI said about its login, its balance or the quota of one model.
+  `observe` is public for a reply that does not come from
   `stream_simple`.
 
 - `meter.rs` hands one `ocean_core::usage::ModelRequest` to the sink of
@@ -243,8 +248,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   must not show or count a note as something a person sent. On a server that the
   operator chose (`ollama`, `llama-cpp`, `mesh` and `openai-compatible` at any
   address) `convert_messages` adds it to the tool result before it, because the
-  chat templates of some open models refuse a user message there.
-  Verify with `cargo test --locked -p ocean-protocol --lib runtime_note`.
+  chat templates of some open models refuse a user message there. They also refuse
+  two in a row, which a turn without a reply leaves in the chat, so there those go as one.
+  Verify with `cargo test --locked -p ocean-protocol --lib -- runtime_note in_a_row`.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - All provider streams share one client per process (`http::streaming_client`,
   `local_client` in `openai.rs`, and the hub's own), so a round finds the

@@ -52,22 +52,28 @@ impl fmt::Debug for ReadinessObserver {
 
 /// What a failure says about the account, read from the failure table.
 fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
-    let Error::ProviderError { status, body } = error.root() else {
-        return None;
+    let (native, status, body) = match error.root() {
+        Error::ProviderError { status, body } => (false, *status, body.as_str()),
+        // How the failure of a native CLI looks.
+        Error::Other(_) => (true, 0, ""),
+        _ => return None,
     };
     let failure = error.failure();
     let (reason, model_scoped) = match failure.class {
         FailureClass::LoginRejected => (ReadinessReason::Unauthenticated, false),
         FailureClass::NoBalance => (ReadinessReason::NoBalance, false),
-        // Google names the quotas it counts per model.
-        FailureClass::QuotaSpent => (ReadinessReason::QuotaExhausted, body.contains("PerModel")),
+        // Google names the quotas it counts per model. Antigravity counts all so.
+        FailureClass::QuotaSpent => (
+            ReadinessReason::QuotaExhausted,
+            native || body.contains("PerModel"),
+        ),
         FailureClass::ModelUnavailable => (ReadinessReason::NoSubscription, true),
         // One 429 is a blip. One that survived the request retry refuses the
         // account right now, so the next turn need not repeat the wait.
         FailureClass::RateLimited if matches!(error, Error::RetryExhausted { .. }) => {
             (ReadinessReason::RateLimited, false)
         }
-        FailureClass::BadRequest => refused_access(*status, body, model)?,
+        FailureClass::BadRequest => refused_access(status, body, model)?,
         _ => return None,
     };
     Some(ReadinessObservation {
@@ -135,8 +141,10 @@ pub async fn observe(
     options: &StreamOptions,
     result: Result<AssistantMessageEventStream>,
 ) -> Result<AssistantMessageEventStream> {
+    // A native CLI keeps its login to itself: the observer gets an empty one.
+    let own_login = (model.api == "native-cli").then_some("");
     let (Some(credential), Some(_provider), Some(observer)) = (
-        options.api_key.as_deref(),
+        options.api_key.as_deref().or(own_login),
         options.readiness_provider.as_deref(),
         options.readiness_observer.clone(),
     ) else {
@@ -245,6 +253,67 @@ mod tests {
             }),
         };
         assert!(classify(&wrapped, "model-a").unwrap().model_scoped);
+    }
+
+    /// What a native CLI says about its account counts too. It has no credential that
+    /// Ocean knows, so the observer gets an empty one.
+    #[tokio::test]
+    async fn the_refusals_of_a_native_cli_are_told_without_a_credential() {
+        type Told = (String, String, Option<ReadinessObservation>);
+        let told = Arc::new(Mutex::new(Vec::<Told>::new()));
+        let observer = ReadinessObserver::new({
+            let told = told.clone();
+            move |credential, model, observation| {
+                let row = (credential.into(), model.into(), observation);
+                told.lock().unwrap().push(row);
+                Ok(())
+            }
+        });
+        let options = StreamOptions {
+            readiness_provider: Some("antigravity".into()),
+            readiness_observer: Some(observer),
+            ..Default::default()
+        };
+        let mut model = Model::openai_compat("antigravity", "m", "http://localhost", 10, 5);
+        let ask = async |model: &Model, error: &str| {
+            let refused = Err(Error::Other(error.into()));
+            let stream: AssistantMessageEventStream = Box::pin(futures::stream::iter([refused]));
+            let mut stream = observe(model, &options, Ok(stream)).await.unwrap();
+            assert!(stream.next().await.unwrap().is_err());
+            told.lock().unwrap().pop()
+        };
+        let spent = "antigravity quota exhausted; resets in 4h12m";
+        assert!(ask(&model, spent).await.is_none(), "it needs a credential");
+
+        model.api = "native-cli".into();
+        let now = crate::now_ms() / 1_000;
+        let (credential, id, seen) = ask(&model, spent).await.expect("a refusal");
+        assert_eq!((&*credential, &*id), ("", "m"));
+        let seen = seen.unwrap();
+        assert_eq!(seen.reason, ReadinessReason::QuotaExhausted);
+        assert!(seen.model_scoped);
+        let wait = seen.ready_again_at.unwrap() - now;
+        assert!((15_120..=15_125).contains(&wait), "{wait}");
+
+        for (error, reason) in [
+            (
+                "antigravity quota exhausted",
+                Some(ReadinessReason::QuotaExhausted),
+            ),
+            (
+                "antigravity CLI is not signed in",
+                Some(ReadinessReason::Unauthenticated),
+            ),
+            (
+                "native CLI usage balance exhausted (status 402 Payment Required)",
+                Some(ReadinessReason::NoBalance),
+            ),
+            ("native CLI turn failed (check CLI login/status)", None),
+        ] {
+            let seen = ask(&model, error).await.map(|(_, _, seen)| seen.unwrap());
+            assert_eq!(seen.map(|seen| seen.reason), reason, "{error}");
+            assert!(seen.is_none_or(|seen| seen.ready_again_at.is_none()));
+        }
     }
 
     /// How long an account rests is for the memory of the caller to say. Here it

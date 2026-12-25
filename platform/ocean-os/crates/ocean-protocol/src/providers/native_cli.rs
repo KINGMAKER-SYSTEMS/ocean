@@ -686,6 +686,24 @@ fn antigravity_quota_spent(text: &str) -> String {
     error
 }
 
+/// The time to the reset in an error of [`antigravity_quota_spent`].
+pub(crate) fn antigravity_reset(error: &str) -> Option<Duration> {
+    let (_, mut rest) = error.split_once("; resets in ")?;
+    let mut seconds = 0_u64;
+    while let Some(unit) = rest.find(|c: char| !c.is_ascii_digit()) {
+        let length = match rest.as_bytes()[unit] {
+            b'd' => 24 * 60 * 60,
+            b'h' => 60 * 60,
+            b'm' => 60,
+            _ => 1,
+        };
+        let count: u64 = rest[..unit].parse().ok()?;
+        seconds = seconds.checked_add(count.checked_mul(length)?)?;
+        rest = &rest[unit + 1..];
+    }
+    Some(Duration::from_secs(seconds))
+}
+
 /// `agy` names one model per effort (`gemini-4-neon-high`). Ocean lists each
 /// model once and carries the effort as the turn's thinking level, so swap the
 /// listed suffix for the picked one. Levels `agy` has no suffix for (`off`,

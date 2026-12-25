@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::in_stream_error;
+use crate::failure::{declined, in_stream_error};
 use crate::providers::{stable_session_id, thinking_level, Provider};
 use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
@@ -1000,11 +1000,9 @@ impl Provider for AnthropicProvider {
                             // A safety classifier declined, perhaps partway:
                             // whatever arrived is to be discarded, complete
                             // tool calls included.
-                            let text = delta.stop_details["explanation"]
-                                .as_str()
-                                .unwrap_or("Claude declined to answer this request");
+                            let text = declined(delta.stop_details["explanation"].as_str());
                             usage.total_tokens = total_tokens(&usage);
-                            let error = failed(&response_model, &usage, text.to_string());
+                            let error = failed(&response_model, &usage, text);
                             yield Ok(AssistantMessageEvent::Error { reason: StopReason::Error, error });
                             return;
                         }
