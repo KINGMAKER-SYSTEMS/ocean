@@ -84,7 +84,12 @@ impl WorkOutcome {
 impl AgentRuntime {
     /// Keep the lessons that a job's last message names, until somebody says what
     /// became of its work.
-    pub(crate) async fn keep_lessons(&self, session: &Session, cwd: &str, reach: NoteReach) {
+    pub(crate) async fn keep_lessons(
+        &self,
+        session: &Session,
+        cwd: &str,
+        reach: Option<NoteReach>,
+    ) {
         let Some(store) = self.memory_factory.as_ref() else {
             return;
         };
@@ -92,6 +97,12 @@ impl AgentRuntime {
             return;
         };
         let Some(said) = crate::last_assistant_text(&session.messages) else {
+            return;
+        };
+        let Some(reach) = reach else {
+            if said.to_lowercase().contains("lesson:") {
+                tracing::warn!(session_id = %session.id, "the lessons of a job are lost, because it had no saved notes");
+            }
             return;
         };
         let source = NoteSource {

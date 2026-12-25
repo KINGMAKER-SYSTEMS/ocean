@@ -305,6 +305,40 @@ fn the_same_note_is_saved_once() {
     ));
 }
 
+/// A chat on a hosted model would send there what it finds.
+#[test]
+fn what_a_local_chat_saves_is_for_local_chats() {
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let hosted = store.project_reach(Uuid::new_v4(), None).unwrap();
+    let local = hosted.clone().for_local_chat(true);
+    let counts = |store: &mut SqliteMemoryStore, hosted_finds, local_finds| {
+        for question in ["", "lemon"] {
+            assert_eq!(find(store, &hosted, question).len(), hosted_finds);
+            assert_eq!(find(store, &local, question).len(), local_finds);
+        }
+    };
+    let update = |store: &mut SqliteMemoryStore, reach, note: &RetainedFact, text| {
+        let (edit, source) = (MemoryEdit::Update(text), Uuid::nil().into());
+        store.edit_note(reach, &note.id, 1, edit, source, NOW)
+    };
+    let shared = save(&mut store, &hosted, "Lemons are yellow.");
+    let secret = save(&mut store, &local, "My lemon tree is a secret.");
+    counts(&mut store, 1, 2);
+    let edited = update(&mut store, &hosted, &secret, "Which lemon tree?");
+    assert!(matches!(edited, Err(MemoryError::NotFound)), "{edited:?}");
+
+    // Nobody hears that a local chat knows the same.
+    save(&mut store, &hosted, "My lemon tree is a secret.");
+    counts(&mut store, 2, 3);
+    // What a local chat makes of a note is as private as a new one.
+    update(&mut store, &local, &shared, "My lemons are yellow.").unwrap();
+    counts(&mut store, 1, 3);
+
+    let listed = store.list_notes(&[], 10).unwrap();
+    let private = listed.iter().filter(|note| note.local_only);
+    assert_eq!((listed.len(), private.count()), (3, 2));
+}
+
 #[test]
 fn a_note_that_may_be_wrong_comes_last() {
     let folder = tempfile::tempdir().unwrap();
@@ -320,6 +354,7 @@ fn a_note_that_may_be_wrong_comes_last() {
         client: Some("tui".into()),
         commit: Some("abc1234".into()),
         session: Uuid::nil(),
+        ..NoteSource::default()
     };
     let text = "The parser reads from src/parser.rs and tokens twice.";
     let kind = MemoryKind::Skill;

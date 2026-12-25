@@ -27,6 +27,9 @@ pub struct NoteSource {
     pub commit: Option<String>,
     /// The files that the text names, from the root of the working copy.
     pub files: Vec<String>,
+    /// See [`NoteReach::for_local_chat`](crate::NoteReach::for_local_chat). The reach
+    /// with which a note is saved decides this.
+    pub local_only: bool,
 }
 
 impl From<Uuid> for NoteSource {
@@ -44,6 +47,9 @@ impl NoteSource {
         let mut body = json!({ "text": text });
         if let Some(client) = &self.client {
             body["client"] = json!(client);
+        }
+        if self.local_only {
+            body["local_only"] = json!(true);
         }
         let anchors = self.files.iter().map(|file| Anchor {
             file: Some(file.clone()),

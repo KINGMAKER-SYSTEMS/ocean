@@ -28,7 +28,32 @@ const CANDIDATES: usize = 200;
 
 /// The notes that one chat can use. New ones go to the first place.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoteReach(Vec<Shelf>);
+pub struct NoteReach {
+    shelves: Vec<Shelf>,
+    /// The chat stays on its owner's own computers.
+    local_only: bool,
+}
+
+impl NoteReach {
+    fn of(shelves: Vec<Shelf>) -> Self {
+        Self {
+            shelves,
+            local_only: false,
+        }
+    }
+
+    /// Whether the chat stays on its owner's own computers. What such a chat saves is
+    /// for others like it, because a chat on a hosted model would send it there.
+    pub fn for_local_chat(self, local_only: bool) -> Self {
+        Self { local_only, ..self }
+    }
+}
+
+/// Leaves out the notes for chats that stay on their owner's own computers, unless this
+/// parameter says that the chat is one.
+fn may_have(local_only: &str) -> String {
+    format!("({local_only} OR json_extract(m.body, '$.local_only') IS NOT 1)")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shelf {
@@ -69,7 +94,7 @@ impl Shelf {
 /// The notes of one scope and no others.
 impl From<SessionMemoryScope> for NoteReach {
     fn from(scope: SessionMemoryScope) -> Self {
-        Self(vec![Shelf::all(scope)])
+        Self::of(vec![Shelf::all(scope)])
     }
 }
 
@@ -148,7 +173,7 @@ impl SqliteMemoryStore {
                 |row| row.get(0),
             )?;
             if !is_home {
-                self.keep_reach(&[(NoteReach(Vec::new()), project, place)])?;
+                self.keep_reach(&[(NoteReach::of(Vec::new()), project, place)])?;
             }
             let mut earlier = self.conn.prepare(
                 "SELECT project, until_seq FROM memory_homes
@@ -165,7 +190,7 @@ impl SqliteMemoryStore {
             }
         }
         shelves.push(Shelf::all(SessionMemoryScope::Operator));
-        Ok(NoteReach(shelves))
+        Ok(NoteReach::of(shelves))
     }
 
     /// Let a chat also use what an Ocean without places saved for these projects, and
@@ -180,11 +205,11 @@ impl SqliteMemoryStore {
             let Some(until) = until.optional()? else {
                 continue;
             };
-            match reach.0.iter_mut().find(|it| it.scope == shelf.scope) {
+            match reach.shelves.iter_mut().find(|it| it.scope == shelf.scope) {
                 Some(kept) => kept.until = kept.until.map(|kept| kept.max(until)),
                 None => {
                     shelf.until = Some(until);
-                    reach.0.push(shelf);
+                    reach.shelves.push(shelf);
                 }
             }
         }
@@ -198,7 +223,7 @@ impl SqliteMemoryStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (before, project, place) in moved {
-            Self::move_in(&tx, place, *project, &before.0)?;
+            Self::move_in(&tx, place, *project, &before.shelves)?;
         }
         tx.commit()?;
         Ok(())
@@ -288,19 +313,21 @@ impl SqliteMemoryStore {
     }
 
     fn newest<'a>(&self, reach: &'a NoteReach, limit: usize) -> Result<Vec<Hit<'a>>> {
-        let mut rows = self.conn.prepare(
+        let mut rows = self.conn.prepare(&format!(
             "SELECT m.id, m.updated_at
              FROM memory_text t JOIN memories m USING (partition, owner, id)
-             WHERE t.partition = ?1 AND t.owner = ?2 AND m.seq <= ?3
+             WHERE t.partition = ?1 AND t.owner = ?2 AND m.seq <= ?3 AND {}
              ORDER BY m.updated_at DESC, m.seq DESC LIMIT ?4",
-        )?;
+            may_have("?5")
+        ))?;
         let mut hits = Vec::new();
-        for shelf in &reach.0 {
+        for shelf in &reach.shelves {
             let key = params![
                 shelf.partition()?,
                 shelf.owner.0,
                 shelf.until(),
-                limit as i64
+                limit as i64,
+                reach.local_only
             ];
             let rows = rows.query_map(key, |row| {
                 Ok(Hit {
@@ -319,19 +346,26 @@ impl SqliteMemoryStore {
     }
 
     fn with_words<'a>(&self, reach: &'a NoteReach, words: &[String]) -> Result<Vec<Hit<'a>>> {
-        let mut rows = self.conn.prepare(
+        let mut rows = self.conn.prepare(&format!(
             "SELECT m.id, bm25(memory_text)
              FROM memory_text t JOIN memories m USING (partition, owner, id)
              WHERE memory_text MATCH ?1 AND t.partition = ?2 AND t.owner = ?3
-                   AND m.seq <= ?4",
-        )?;
+                   AND m.seq <= ?4 AND {}",
+            may_have("?5")
+        ))?;
         let mut hits: HashMap<(usize, String), Hit<'a>> = HashMap::new();
         for word in words.iter().take(MAX_WORDS) {
             // In quotes nothing in it is an operator.
             let word = format!("\"{}\"", word.replace('"', " "));
             let mut found: Vec<((usize, String), f64)> = Vec::new();
-            for (at, shelf) in reach.0.iter().enumerate() {
-                let key = params![word, shelf.partition()?, shelf.owner.0, shelf.until()];
+            for (at, shelf) in reach.shelves.iter().enumerate() {
+                let key = params![
+                    word,
+                    shelf.partition()?,
+                    shelf.owner.0,
+                    shelf.until(),
+                    reach.local_only
+                ];
                 let rows = rows.query_map(key, |row| Ok(((at, row.get(0)?), row.get(1)?)))?;
                 for row in rows {
                     found.push(row?);
@@ -340,7 +374,7 @@ impl SqliteMemoryStore {
             let rare = found.len() <= RARE;
             for ((at, id), rank) in found {
                 let hit = hits.entry((at, id)).or_insert_with_key(|(at, id)| Hit {
-                    shelf: &reach.0[*at],
+                    shelf: &reach.shelves[*at],
                     id: id.clone(),
                     words: 0,
                     rare: false,
@@ -425,7 +459,7 @@ impl SqliteMemoryStore {
         source: NoteSource,
         now: i64,
     ) -> Result<Retained> {
-        let mut shelves = reach.0.iter();
+        let mut shelves = reach.shelves.iter();
         let (shelf, known_to) = match personal {
             true => {
                 let shelf = shelves.find(|shelf| shelf.is_personal());
@@ -434,29 +468,42 @@ impl SqliteMemoryStore {
                 })?;
                 (shelf, std::slice::from_ref(shelf))
             }
-            false => (shelves.next().ok_or(MemoryError::Disabled)?, &*reach.0),
+            false => (
+                shelves.next().ok_or(MemoryError::Disabled)?,
+                &*reach.shelves,
+            ),
         };
         let text = validate_text(text)?;
-        if let Some(known) = self.find_same(known_to, text)? {
+        if let Some(known) = self.find_same(known_to, text, reach.local_only)? {
             return Ok(known);
         }
+        let source = NoteSource {
+            local_only: reach.local_only,
+            ..source
+        };
         let mut place = self.scoped(&shelf.scope, &shelf.owner)?;
         let fact = place.retain_fact(text, kind, source, now)?;
         Ok(Retained::New(fact))
     }
 
-    fn find_same(&self, shelves: &[Shelf], text: &str) -> Result<Option<Retained>> {
+    fn find_same(
+        &self,
+        shelves: &[Shelf],
+        text: &str,
+        local_only: bool,
+    ) -> Result<Option<Retained>> {
         let words = distinct_words(text);
         let mut similar = None;
-        let mut rows = self.conn.prepare(
+        let mut rows = self.conn.prepare(&format!(
             "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq, t.text, 0
              FROM memory_text t JOIN memories m USING (partition, owner, id)
                                 LEFT JOIN memory_changes c USING (partition, owner, id)
-             WHERE t.partition = ?1 AND t.owner = ?2 AND m.seq <= ?3
+             WHERE t.partition = ?1 AND t.owner = ?2 AND m.seq <= ?3 AND {}
              ORDER BY m.seq",
-        )?;
+            may_have("?4")
+        ))?;
         for shelf in shelves {
-            let key = params![shelf.partition()?, shelf.owner.0, shelf.until()];
+            let key = params![shelf.partition()?, shelf.owner.0, shelf.until(), local_only];
             for fact in rows.query_map(key, read_fact)? {
                 let fact = fact?;
                 if fact.text.split_whitespace().eq(text.split_whitespace()) {
@@ -480,14 +527,28 @@ impl SqliteMemoryStore {
         source: NoteSource,
         now: i64,
     ) -> Result<u64> {
-        for shelf in &reach.0 {
-            let is_later: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM memories
-                               WHERE partition = ?1 AND owner = ?2 AND id = ?3 AND seq > ?4)",
-                params![shelf.partition()?, shelf.owner.0, id.0, shelf.until()],
+        let source = NoteSource {
+            local_only: reach.local_only,
+            ..source
+        };
+        for shelf in &reach.shelves {
+            let is_in_reach: bool = self.conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM memories m
+                                   WHERE m.partition = ?1 AND m.owner = ?2 AND m.id = ?3
+                                         AND m.seq <= ?4 AND {})",
+                    may_have("?5")
+                ),
+                params![
+                    shelf.partition()?,
+                    shelf.owner.0,
+                    id.0,
+                    shelf.until(),
+                    reach.local_only
+                ],
                 |row| row.get(0),
             )?;
-            if is_later {
+            if !is_in_reach {
                 continue;
             }
             let mut place = self.scoped(&shelf.scope, &shelf.owner)?;

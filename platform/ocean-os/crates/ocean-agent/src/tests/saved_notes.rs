@@ -6,6 +6,7 @@ use super::*;
 use crate::{memory_tools::MemoryToolsFactory, notes::NoteChat};
 use ocean_core::{NoteResult, SavedNote};
 use serde_json::json;
+use std::time::Duration;
 
 /// What an agent that works in this folder does with its notes.
 pub(super) struct Agent(Vec<SharedTool>);
@@ -392,6 +393,67 @@ async fn notes_that_an_older_ocean_saved_for_another_project_are_found() {
     assert!(!fixture.runtime.delete_project(newest.id).unwrap());
 }
 
+/// Whichever of two projects for one folder is removed, the chats there keep what they
+/// could use. No other chat gets it.
+#[tokio::test]
+async fn a_folder_keeps_its_notes_while_it_has_a_project() {
+    let fixture = with_store();
+    std::fs::create_dir_all(fixture.path("dev/twice")).unwrap();
+    let runtime = &fixture.runtime;
+    fixture.register("dev");
+    let folder = fixture.path("dev/twice");
+    let projects = [(); 2].map(|()| fixture.register("dev/twice"));
+    let owner = || runtime.project_of_notes(&folder).unwrap().unwrap().id;
+    let found = async |folder: &str| {
+        let agent = Agent::of(runtime, &fixture.path(folder)).await;
+        agent.recall("lemon").await
+    };
+    let first = owner();
+    let agent = Agent::of(runtime, &folder).await;
+    agent.retain("A sour lemon.").await;
+    assert!(runtime.delete_project(first).unwrap());
+    let second = owner();
+    assert_ne!(first, second);
+    assert!(projects.iter().any(|project| project.id == second));
+    assert!(found("dev/twice").await.ends_with("A sour lemon.\n"));
+    assert_eq!(found("dev").await, "(no memories match)");
+
+    // Now the folder is a part of the one above.
+    assert!(runtime.delete_project(second).unwrap());
+    for folder in ["dev/twice", "dev"] {
+        assert_eq!(found(folder).await, "(no memories match)", "{folder}");
+    }
+}
+
+/// Some turns wait for a disk that does not answer, and the ones after them do not. The
+/// project there can be removed, and then everything is as before.
+#[test]
+fn nobody_waits_long_for_a_disk_that_does_not_answer() {
+    let fixture = with_store();
+    std::fs::create_dir(fixture.path("app")).unwrap();
+    let project = fixture.register("app");
+    let runtime = &fixture.runtime;
+    let look = || runtime.look_for_notes(fixture.path("app"));
+    let disk = Arc::new(std::sync::Mutex::new(()));
+    let does_not_answer = disk.lock().unwrap();
+    for _ in 0..4 {
+        assert!(look().is_ok());
+        let disk = disk.clone();
+        let wait = move |_: &AgentRuntime| {
+            drop(disk.lock());
+            Ok(())
+        };
+        assert!(runtime.look(Duration::from_millis(1), wait).is_err());
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let began = std::time::Instant::now();
+    assert!(look().is_err());
+    assert!(runtime.delete_project(project.id).unwrap());
+    assert_eq!(look().unwrap(), None);
+    assert!(began.elapsed() < Duration::from_secs(3));
+    drop(does_not_answer);
+}
+
 /// The owner reads names in the list and never the id of a project.
 #[tokio::test]
 async fn a_note_from_an_earlier_address_has_a_readable_project() {
@@ -523,6 +585,23 @@ async fn only_who_may_look_for_notes_is_told_some() {
             "{client}: {prompt}"
         );
     }
+}
+
+/// Nobody can tell whose notes a chat uses. Its agent has a list of tools that is right
+/// on every other day.
+#[tokio::test]
+async fn a_turn_goes_on_without_saved_notes() {
+    let config = tempfile::tempdir().unwrap();
+    let requests = Arc::<Requests>::default();
+    let mut runtime = goal_runtime(config.path(), &requests);
+    open_store(&mut runtime);
+    std::fs::write(config.path().join("projects.json"), "[{").unwrap();
+    let names = ["bash", "recall"].map(str::to_owned).to_vec();
+    let control = PromptControl::yolo(true).with_tool_allowlist(names);
+    ask(&runtime, None, "tui", "go", control).await;
+    let request = requests.0.lock().unwrap().pop().unwrap();
+    let tools: Vec<_> = request.tools.iter().map(|tool| &*tool.name).collect();
+    assert_eq!(tools, ["bash"]);
 }
 
 /// The parser drops the block by its first words, so both writers must begin with

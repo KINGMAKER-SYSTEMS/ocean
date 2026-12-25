@@ -522,6 +522,7 @@ fn note(text: &str, project: Option<&str>) -> SavedNote {
         text: text.into(),
         updated_at: chrono::Utc::now().timestamp() - 3 * 24 * 60 * 60,
         project: project.map(str::to_owned),
+        local_only: false,
     }
 }
 
@@ -535,7 +536,10 @@ fn notes_are_searched_while_typing_and_the_chosen_one_is_shown_whole() {
     let notes = vec![
         note("Phones are charged\n\nat night.", Some("ocean")),
         note(&long, Some("a-project-with-a-long-name")),
-        note("Answers are short.", None),
+        SavedNote {
+            local_only: true,
+            ..note("Answers are short.", None)
+        },
     ];
     let mut open = panel(Topic::Memory, Answer::Memory(notes.clone()));
     let rows = screen(&mut open, 100, 40);
@@ -575,7 +579,8 @@ fn notes_are_searched_while_typing_and_the_chosen_one_is_shown_whole() {
     assert_eq!(note_key(&mut open, KeyCode::Down), None);
     press(&mut open, KeyCode::Down);
     let rows = screen(&mut open, 100, 40);
-    assert_eq!(rows[3], " fact · in every project · 3d ago");
+    let where_it_counts = "in every project, only for chats that stay on your own computers";
+    assert_eq!(rows[3], format!(" fact · {where_it_counts} · 3d ago"));
     assert!(rows[29].starts_with(" x forget · enter copy · esc close "));
     let asked = note_key(&mut open, KeyCode::Char('x'));
     assert_eq!(asked, Some(NoteKey::Forget(notes[2].clone())));

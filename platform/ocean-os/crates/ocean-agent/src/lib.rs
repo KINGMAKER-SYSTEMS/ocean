@@ -3635,6 +3635,7 @@ impl AgentRuntime {
             true => self.notes_in(&req.cwd).await,
             false => None,
         };
+        let saved_notes = saved_notes.map(|reach| reach.for_local_chat(control.local_only));
 
         // Per-turn surface flag (Fix 2): every user turn is prefixed with a
         // canonical `[FLAG]` so the agent always knows which surface this turn
@@ -4466,9 +4467,7 @@ impl AgentRuntime {
         // turn leaks in) after the final round was checkpointed.
         let activity = advisor_activity::advisor_activity_view(&session.messages[turn_start..]);
         debug_assert_eq!(completed_model_rounds, run.model_rounds);
-        if let Some(reach) = saved_notes {
-            self.keep_lessons(&session, &req.cwd, reach).await;
-        }
+        self.keep_lessons(&session, &req.cwd, saved_notes).await;
         Ok((
             session.id,
             stdout,
@@ -4999,9 +4998,11 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
 }
 
 /// Built-in tools a turn offers only under its harness profile or workspace, only when
-/// the owner has machines, or only outside of a job.
-const TURN_GATED_TOOL_NAMES: [&str; 9] = [
+/// the owner has machines, only outside of a job, or only when it is known whose notes
+/// its chat uses.
+const TURN_GATED_TOOL_NAMES: [&str; 10] = [
     DEVICE_ACTION_TOOL,
+    "recall",
     "retain",
     "memory_edit",
     "jobs",

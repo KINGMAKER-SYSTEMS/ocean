@@ -174,6 +174,23 @@ fn the_last_message_with_lessons_counts() {
 
 /// It would count in every project, and a Room keeps what is said in it.
 #[test]
+fn a_lesson_from_a_local_model_is_for_local_chats() {
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let hosted = store.project_reach(Uuid::new_v4(), None).unwrap();
+    let local = hosted.clone().for_local_chat(true);
+    let message = format!("lesson: {LEARNED}");
+    let job = keep(&mut store, &local, &message);
+    assert_eq!(merged(&mut store, job), 1);
+    assert_eq!(all(&mut store, &hosted), [""; 0]);
+    assert_eq!(all(&mut store, &local), [LEARNED]);
+
+    // Another job learned it on a hosted model, so everybody may know.
+    let job = keep(&mut store, &hosted, &message);
+    assert_eq!(merged(&mut store, job), 1);
+    assert_eq!(all(&mut store, &hosted), [LEARNED]);
+}
+
+#[test]
 fn a_job_outside_a_project_keeps_no_lesson() {
     let mut store = SqliteMemoryStore::open_in_memory().unwrap();
     let room = store.trusted_room_scope(&Room("a")).unwrap().into();

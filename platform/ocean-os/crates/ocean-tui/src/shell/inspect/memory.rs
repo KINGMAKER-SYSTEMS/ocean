@@ -119,10 +119,13 @@ impl Page {
                 for line in note.text.lines().filter(|line| !line.trim().is_empty()) {
                     self.say(line, theme::FG);
                 }
-                let counts = match &note.project {
+                let mut counts = match &note.project {
                     Some(project) => format!("only in {project}"),
                     None => "in every project".into(),
                 };
+                if note.local_only {
+                    counts += ", only for chats that stay on your own computers";
+                }
                 let dot = g("·", "-");
                 let age = since(note.updated_at.saturating_mul(1_000));
                 let about = format!("{} {dot} {counts} {dot} {age}", note.kind);

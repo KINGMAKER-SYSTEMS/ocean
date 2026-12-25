@@ -116,6 +116,10 @@ pub struct SavedNote {
     /// The name of the project it belongs to. None for one of the owner's own, which
     /// count in every project.
     pub project: Option<String>,
+    /// It comes from a chat that stays on its owner's own computers, and only such chats
+    /// are told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 /// What `POST /v1/memory` did, and the note that is there now.

@@ -221,7 +221,8 @@ An agent and a room can have the same mark:
   `[roles]`.
 
 Nobody can choose these away in a chat. The mark is about requests to models. Tools
-still do what you allow them to, such as a web search, and so does speech.
+still do what you allow them to, such as a web search, and so does speech. A note that
+such a chat saves is told only to chats that stay on your own computers too.
 
 ### Backup accounts for one provider
 
@@ -1228,6 +1229,10 @@ with their chat, client, commit and age, as information and not as orders. A not
 nobody used for half a year, or that names a file that is gone, comes last and says
 "check this".
 
+What a chat that stays on your own computers saves or changes, only other chats that stay
+there find, and so it is with the lessons of a job on a local model. `/memory` says so
+beside such a note.
+
 `/memory` in the terminal lists your own notes and those of all projects, and searches
 them while you type. After ↑ or ↓, `x` forgets the chosen note once you say yes: no chat
 is told of it again, but old chats and backups still have its text. `/memory add <note>`
@@ -1253,8 +1258,9 @@ Another copy with the new address does not get the older ones, because Ocean can
 tell a renamed repository from a new one that began as a copy. Neither does a copy that
 you make by hand or restore from a backup after the change, nor a repository on
 Windows. If you remove the project of a folder that is not a whole repository, its chats
-lose the notes of that project too. `/memory` still has them all, as notes of "an earlier
-project" when nothing else tells its name.
+lose the notes of that project too, unless another project is registered for the same
+folder: then they keep what they could use. `/memory` still has them all, as notes of "an
+earlier project" when nothing else tells its name.
 
 A repository without an address is known by its folder, for notes as for projects. So
 another one without an address in the same folder has the same notes.
@@ -1262,16 +1268,20 @@ another one without an address in the same folder has the same notes.
 For some folders an Ocean from before 2026-12-26 took another project: the newest one when
 several are registered for the same folder, and that of a folder above a linked worktree
 before that of its main checkout. The chats in these folders still find what those projects
-had when a newer Ocean first opened the file, as long as the projects are registered. If
-you remove one of several projects for the same folder, the chats there keep them.
+had when a newer Ocean first opened the file, as long as the projects are registered.
 
 To know whose notes a chat uses, Ocean looks at the folders of all registered projects. If
 one of them is on a disk that does not answer, the turn goes on after 3 seconds without
-saved notes.
+saved notes: it is told none, its agent can neither look for notes nor save or change any,
+and the lessons of a job are lost. After four such turns the next ones do not wait at all.
+This lasts until the disk answers or until you change the list of projects, so remove the
+one on that disk. The chats of a project that you register or remove meanwhile may not keep
+the notes that they could use.
 
 An older Ocean opens the file, and what it saves or changes is found later, unless it is
 in one of these folders. It shows a chat only your own notes and those of registered
-projects.
+projects, and it does not know which ones are only for chats that stay on your own
+computers.
 
 ## Skills
 

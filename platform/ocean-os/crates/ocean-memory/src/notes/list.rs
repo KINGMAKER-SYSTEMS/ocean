@@ -13,6 +13,8 @@ pub struct ListedNote {
     pub kind: MemoryKind,
     pub text: String,
     pub updated_at: i64,
+    /// Told only to chats that stay on their owner's own computers.
+    pub local_only: bool,
 }
 
 impl SqliteMemoryStore {
@@ -67,7 +69,7 @@ impl SqliteMemoryStore {
                  FROM found GROUP BY partition, owner, id
              )
              SELECT m.id, COALESCE(c.revision, 1), m.kind, substr(t.text, 1, ?5),
-                    m.updated_at, m.partition
+                    m.updated_at, m.partition, json_extract(m.body, '$.local_only') IS 1
              FROM memory_text t JOIN memories m USING (partition, owner, id)
                                 LEFT JOIN memory_changes c USING (partition, owner, id)
                                 LEFT JOIN counted n USING (partition, owner, id)
@@ -95,6 +97,7 @@ impl SqliteMemoryStore {
                 kind: read_kind(row)?,
                 text: row.get(3)?,
                 updated_at: row.get(4)?,
+                local_only: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

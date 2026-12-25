@@ -34,7 +34,7 @@ impl SqliteMemoryStore {
         now: i64,
     ) -> Result<()> {
         let project = |shelf: &&Shelf| matches!(shelf.scope, SessionMemoryScope::Project(_));
-        let Some(shelf) = reach.0.first().filter(project) else {
+        let Some(shelf) = reach.shelves.first().filter(project) else {
             return Ok(());
         };
         let mut lessons = lessons_in(message).peekable();
@@ -54,6 +54,7 @@ impl SqliteMemoryStore {
         for text in lessons {
             let source = NoteSource {
                 files: files(text),
+                local_only: reach.local_only,
                 ..source.clone()
             };
             let mut note = source.note(shelf.owner.clone(), text, MemoryKind::Fact, LESSON, now);
@@ -146,7 +147,14 @@ impl SqliteMemoryStore {
             SessionMemoryScope::for_project(project),
             SessionMemoryScope::Operator,
         ];
-        let is_new = self.find_same(&shelves.map(Shelf::all), text)?.is_none();
+        let local_only = self.conn.query_row(
+            "SELECT json_extract(body, '$.local_only') IS 1 FROM memories
+             WHERE partition = ?1 AND owner = ?2 AND id = ?3",
+            params![partition, LOCAL_OWNER, id],
+            |row| row.get(0),
+        )?;
+        let known = self.find_same(&shelves.map(Shelf::all), text, local_only)?;
+        let is_new = known.is_none();
         if is_new {
             self.conn.execute(
                 "UPDATE memories SET deleted_at = NULL

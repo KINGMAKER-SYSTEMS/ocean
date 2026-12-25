@@ -11,14 +11,26 @@ use std::{
     fs::File,
     io::Read as _,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use ocean_core::{Project, ProjectConfig, ProjectId, SessionSummary};
 use ocean_memory::{NoteReach, SqliteMemoryStore};
 use uuid::Uuid;
 
 use crate::{paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page};
+
+/// How long somebody waits to hear whose notes a folder uses. That takes a look at the
+/// folders of all registered projects, and one can be on a disk that does not answer.
+const LOOK: Duration = Duration::from_secs(3);
+/// The same for a new project, whose folder can have many chats.
+const LONG_LOOK: Duration = Duration::from_secs(20);
+/// Once so many have waited longer, another one would only wait beside them.
+const MAX_STUCK: usize = 4;
+const NO_ANSWER: &str = "the disk of a project does not answer";
 
 /// Far above any `.git/config`, so that no other file fills the memory.
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -178,6 +190,21 @@ struct Known {
     places: HashMap<String, Place>,
     /// What [`ProjectIndex::unregistered`] found last.
     projects: HashMap<ProjectId, Project>,
+    /// When each [`Look`] began that has not ended.
+    looks: HashMap<u64, Instant>,
+    last_look: u64,
+}
+
+/// A thread asks the disk something. It can wait there for ever.
+struct Look {
+    git: Arc<GitProjects>,
+    number: u64,
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        self.git.known().looks.remove(&self.number);
+    }
 }
 
 impl GitProjects {
@@ -196,6 +223,24 @@ impl GitProjects {
         };
         self.known().places.insert(folder.into(), place.clone());
         place
+    }
+
+    /// Another list of projects may be without the disk that does not answer.
+    fn look_again(&self) {
+        self.known().looks.clear();
+    }
+
+    fn begin_look(self: &Arc<Self>) -> anyhow::Result<Look> {
+        let mut known = self.known();
+        let stuck = known.looks.values().filter(|began| began.elapsed() >= LOOK);
+        anyhow::ensure!(stuck.count() < MAX_STUCK, NO_ANSWER);
+        known.last_look += 1;
+        let number = known.last_look;
+        known.looks.insert(number, Instant::now());
+        Ok(Look {
+            git: self.clone(),
+            number,
+        })
     }
 
     /// The repositories of all folders that somebody asked about, also those that no
@@ -418,6 +463,29 @@ impl AgentRuntime {
         Ok(index.notes_of(folder))
     }
 
+    /// What `look` finds, unless a disk does not answer it for so long. Blocks.
+    pub(crate) fn look<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        look: impl FnOnce(&Self) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let begun = self.git_projects.begin_look()?;
+        let runtime = self.clone();
+        let (tell, answer) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("ocean-look".into())
+            .spawn(move || {
+                let _begun = begun;
+                let _ = tell.send(look(&runtime));
+            })?;
+        answer.recv_timeout(limit).context(NO_ANSWER)?
+    }
+
+    /// [`Self::project_of_notes`], or an error when a disk does not answer.
+    pub(crate) fn look_for_notes(&self, folder: String) -> anyhow::Result<Option<NoteProject>> {
+        self.look(LOOK, move |runtime| runtime.project_of_notes(&folder))
+    }
+
     /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`. The chats
     /// that belong to it from now on keep the notes that they could use.
     pub fn upsert_project(&self, project: Project, now_ms: i64) -> anyhow::Result<Project> {
@@ -426,31 +494,43 @@ impl AgentRuntime {
             Vec::new()
         });
         let project = project::upsert(&self.config_dir, project, now_ms)?;
+        self.git_projects.look_again();
         if let Err(error) = self.keep_notes(chats) {
             tracing::warn!(%error, "older notes do not follow to a project");
         }
         Ok(project)
     }
 
-    /// Remove a project. `false` if it did not exist. Chats are untouched. Those in its
-    /// folder that belong to another project there keep the notes that an older Ocean
-    /// saved for this one.
+    /// Remove a project. `false` if it did not exist. Chats are untouched. When another
+    /// project is registered for the same folder, those there keep the notes that they
+    /// could use, unless a disk does not answer: that is a reason to remove the project
+    /// there.
     pub fn delete_project(&self, id: ProjectId) -> anyhow::Result<bool> {
-        let own = match project::find_by_id(&self.config_dir, id)? {
-            Some(project) if !project.workspace_root.is_empty() => {
-                let folder = project.workspace_root;
-                let notes = self.project_of_notes(&folder)?;
-                notes.map(|notes| (folder, notes))
-            }
-            _ => None,
-        };
+        let folder = project::find_by_id(&self.config_dir, id)?
+            .map(|project| project.workspace_root)
+            .filter(|folder| !folder.is_empty() && self.memory_factory.is_some());
+        let before = folder.map(|folder| (folder.clone(), self.look_for_notes(folder)));
         let deleted = project::delete(&self.config_dir, id)?;
-        if let Some(chat) = own.filter(|(_, notes)| notes.older.contains(&id)) {
-            if let Err(error) = self.keep_notes(vec![chat]) {
-                tracing::warn!(%error, "older notes are only in /memory now");
+        self.git_projects.look_again();
+        if let Some((folder, before)) = before {
+            let kept = before.and_then(|before| self.hand_over(folder, before));
+            if let Err(error) = kept {
+                tracing::warn!(%error, "notes of a removed project may be only in /memory now");
             }
         }
         Ok(deleted)
+    }
+
+    /// The chats in this folder could use these notes until its project was removed.
+    fn hand_over(&self, folder: String, before: Option<NoteProject>) -> anyhow::Result<()> {
+        let index = self.project_index()?;
+        let real = self.git_projects.kept(&folder).real;
+        match before {
+            Some(before) if !index.registered_at(&real).is_empty() => {
+                self.keep_notes(vec![(folder, before)])
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whose notes the chats in the folder of a project use, before that project is
@@ -464,25 +544,31 @@ impl AgentRuntime {
         {
             return Ok(Vec::new());
         }
-        let mut folders = HashSet::from([root.clone()]);
-        for chat in self.list_sessions(None)? {
-            folders.extend(chat.cwd.or(chat.workspace_root));
-        }
-        let index = self.project_index()?;
-        let root = self.git_projects.read(root).real;
-        let folders = folders.into_iter().filter(|folder| {
-            let place = self.git_projects.read(folder);
-            place.real.starts_with(&root)
-        });
-        Ok(folders
-            .filter_map(|folder| {
-                let notes = index.notes_of(&folder)?;
-                Some((folder, notes))
-            })
-            .collect())
+        let root = root.clone();
+        self.look(LONG_LOOK, move |runtime| {
+            let mut folders = HashSet::from([root.clone()]);
+            for chat in runtime.list_sessions(None)? {
+                folders.extend(chat.cwd.or(chat.workspace_root));
+            }
+            let index = runtime.project_index()?;
+            let root = runtime.git_projects.read(&root).real;
+            let folders = folders.into_iter().filter(|folder| {
+                let place = runtime.git_projects.read(folder);
+                place.real.starts_with(&root)
+            });
+            Ok(folders
+                .filter_map(|folder| {
+                    let notes = index.notes_of(&folder)?;
+                    Some((folder, notes))
+                })
+                .collect())
+        })
     }
 
     fn keep_notes(&self, chats: Vec<(String, NoteProject)>) -> anyhow::Result<()> {
+        if chats.is_empty() {
+            return Ok(());
+        }
         let index = self.project_index()?;
         let moved = chats.into_iter().filter_map(|(folder, before)| {
             let now = index.notes_of(&folder)?;

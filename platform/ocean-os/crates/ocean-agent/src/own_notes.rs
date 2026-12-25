@@ -102,6 +102,7 @@ impl AgentRuntime {
                 text: note.text,
                 updated_at: note.updated_at,
                 project: note.project.map(name),
+                local_only: note.local_only,
             })
             .collect())
     }
