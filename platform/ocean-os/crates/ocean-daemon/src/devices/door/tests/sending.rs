@@ -692,10 +692,24 @@ async fn removing_a_device_stops_its_turns_and_nobody_elses() {
     for turn in [&own, &sent, &other] {
         fixture.question(turn).await;
     }
+    // The chat that the phone writes in also waits for work of its own.
+    let table = rusqlite::Connection::open(fixture.ocean.folder.path().join("messages.db"));
+    let (table, task) = (table.unwrap(), Uuid::new_v4().to_string());
+    let waiting = "INSERT INTO session_messages
+        (id, origin, turn_id, body_hash, from_label, to_session, state, created_ms)
+        VALUES (?1, ?1, ?1, '', 'tui', ?2, 'waiting', 1)";
+    let session = sent["session_id"].as_str().unwrap();
+    table.execute(waiting, [&task, session]).unwrap();
+
     let remove = format!("DELETE /v1/devices/{}", device.id);
     let (status, _) = fixture.ocean.owner(&remove, json!({})).await;
     assert_eq!(status, StatusCode::OK);
     fixture.stops(&sent).await;
+    let (_, task) = fixture
+        .ocean
+        .owner(&format!("GET /v1/messages/{task}"), json!({}))
+        .await;
+    assert_eq!(task["state"], "waiting", "{task}");
     let route = "DELETE /v1/devices/self";
     assert_eq!(fixture.device(&tablet, route, json!({})).await.0, 200);
     fixture.stops(&other).await;

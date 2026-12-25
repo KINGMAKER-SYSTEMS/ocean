@@ -1,0 +1,694 @@
+//! Queued messages, deadlines and stops, with the dispatcher that acts on them.
+
+use std::sync::atomic::Ordering;
+
+use ocean_protocol::{
+    AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, StopReason,
+};
+use tokio::sync::Semaphore;
+
+use super::*;
+use crate::{
+    message_dispatcher::{self, DISPATCH_RESERVED_SLOTS},
+    turn_limiter::TurnLimiter,
+};
+
+/// A model that answers once for each permit, and notes the tools it was offered.
+struct Model {
+    answers: Semaphore,
+    offered: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ocean_protocol::Provider for Model {
+    async fn stream(
+        &self,
+        _: &ocean_protocol::Model,
+        context: &ocean_protocol::Context,
+        _: &ocean_protocol::StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let mut tools: Vec<_> = context.tools.iter().map(|tool| tool.name.clone()).collect();
+        tools.sort();
+        lock(&self.offered).push(tools);
+        self.answers.acquire().await.unwrap().forget();
+        let message = AssistantMessage {
+            content: vec![Content::text("done")],
+            api: "fake".into(),
+            provider: "fake".into(),
+            model: ocean_runtime::FAKE_TOOL_MODEL.into(),
+            usage: Default::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: 0,
+        };
+        let done = AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message,
+        };
+        Ok(Box::pin(tokio_stream::iter([Ok(done)])))
+    }
+}
+
+/// How many answers the model gives without being asked to wait.
+const ALL: usize = 1_000;
+
+impl Fixture {
+    /// Give this daemon a model that answers so many times.
+    fn model(&mut self, answers: usize) -> Arc<Model> {
+        let model = Arc::new(Model {
+            answers: Semaphore::new(answers),
+            offered: Mutex::default(),
+        });
+        let runtime = Arc::get_mut(&mut self.state.runtime).expect("runtime not yet shared");
+        runtime.set_test_turn_provider(model.clone());
+        runtime.set_model(ocean_runtime::FAKE_TOOL_MODEL).unwrap();
+        model
+    }
+
+    fn dispatch(&self) {
+        tokio::spawn(message_dispatcher::run(self.state.clone()));
+    }
+
+    /// Work for a session that is made for it if there is none.
+    fn task(&self, to_session: Uuid, prompt: &str) -> NewTask {
+        let body = json!({
+            "prompt": prompt,
+            "cwd": canonical_test_workspace(self.dir.path()),
+            "create_if_missing": true,
+            "client_type": "test",
+        });
+        NewTask {
+            id: AgentTurnId::new_v4(),
+            to_session: AgentSessionId(to_session),
+            sender: None,
+            deadline_ms: None,
+            not_before_ms: None,
+            device: None,
+            tools: None,
+            request: serde_json::from_value(body).unwrap(),
+        }
+    }
+
+    /// The same, sent by the turn of this message.
+    async fn task_of(&self, parent: Uuid, to_session: Uuid) -> NewTask {
+        let parent = self.row(parent).await.unwrap();
+        let sender = Sender {
+            session_id: parent.to_session.unwrap(),
+            turn_id: parent.turn_id,
+            message_id: AgentTurnId(parent.id),
+        };
+        NewTask {
+            sender: Some(sender),
+            ..self.task(to_session, "beneath")
+        }
+    }
+
+    async fn enqueue(&self, task: NewTask) -> Uuid {
+        let id = task.id.0;
+        let messages = &self.state.session_messages;
+        messages.enqueue(task, &self.state.runtime).await.unwrap();
+        id
+    }
+
+    async fn state_of(&self, id: Uuid) -> (SessionMessageState, Option<String>) {
+        let row = self.row(id).await.unwrap();
+        (row.state, row.reason)
+    }
+
+    async fn has_started(&self, id: Uuid) {
+        let started = async || {
+            let message = self.message(id).await;
+            (message["state"] == "running").then_some(())
+        };
+        wait_for(started).await;
+    }
+
+    /// The final row once callers see it. A queued one is not final.
+    async fn over(&self, id: Uuid) -> SessionMessage {
+        wait_for(async || {
+            let message = self.message(id).await;
+            let open = ["queued", "running", "waiting"].map(|state| json!(state));
+            (!open.contains(&message["state"])).then_some(())
+        })
+        .await;
+        self.row(id).await.unwrap()
+    }
+
+    /// How often the dispatcher has looked at the table.
+    fn looks(&self) -> usize {
+        self.state.session_messages.looks.load(Ordering::Relaxed)
+    }
+
+    /// Wait until the dispatcher sleeps, and prove that it does.
+    async fn falls_asleep(&self) {
+        let mut looks = self.looks();
+        wait_for(async || (self.looks() > 0).then_some(())).await;
+        // What has just happened may still wake it.
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.looks() == looks {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                assert_eq!(self.looks(), looks, "it woke up without a reason");
+                return;
+            }
+            looks = self.looks();
+        }
+        panic!("the dispatcher never sleeps");
+    }
+
+    async fn post_cancel(&self, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let request = Request::post(path).header("content-type", "application/json");
+        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        send(self.state.clone(), request.body(body).unwrap()).await
+    }
+
+    fn prompts(&self, session: Uuid) -> Vec<String> {
+        let detail = self.state.runtime.session_detail(session).unwrap();
+        let sent = detail
+            .transcript
+            .into_iter()
+            .filter(|row| row.role == "user");
+        sent.map(|row| row.text).collect()
+    }
+}
+
+const STOPPED: (SessionMessageState, &str) = (SessionMessageState::Cancelled, CANCELLED);
+const LATE: (SessionMessageState, &str) = (SessionMessageState::Failed, SessionMessage::DEADLINE);
+
+fn ended_as(row: &SessionMessage) -> (SessionMessageState, &str) {
+    (row.state, row.reason.as_deref().unwrap_or_default())
+}
+
+fn in_ms(ms: i64) -> Option<i64> {
+    Some(Utc::now().timestamp_millis() + ms)
+}
+
+#[tokio::test]
+async fn queued_messages_of_a_session_run_in_order_also_after_a_restart() {
+    let mut fixture = Fixture::new().await;
+    let session = Uuid::new_v4();
+    let mut ids = Vec::new();
+    for prompt in ["one", "two", "three"] {
+        ids.push(fixture.enqueue(fixture.task(session, prompt)).await);
+    }
+    let seen = fixture.message(ids[2]).await;
+    assert_eq!(
+        (&seen["state"], &seen["started_ms"]),
+        (&json!("queued"), &Value::Null)
+    );
+
+    let owed = fixture.restart().await;
+    assert!(owed.messages.is_empty(), "nothing of them was cut off");
+    let model = fixture.model(0);
+    fixture.dispatch();
+    fixture.has_started(ids[0]).await;
+    let held = fixture.hold(&fixture.message(ids[1]).await).await;
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(ids[1]).await, queued);
+    model.answers.add_permits(1);
+    assert_eq!(answered(held).await["state"], "running");
+    model.answers.add_permits(ALL);
+
+    let mut last_end = 0;
+    for id in &ids {
+        let row = fixture.over(*id).await;
+        assert_eq!(row.state, SessionMessageState::Done, "{row:?}");
+        assert_eq!((row.turn_id, row.attempt, row.body), (*id, 1, None));
+        assert!(row.started_ms.unwrap() >= last_end, "one at a time");
+        last_end = row.finished_ms.unwrap();
+    }
+    assert_eq!(fixture.prompts(session), ["one", "two", "three"]);
+    assert_eq!(fixture.turns_started(), 3);
+    fixture.falls_asleep().await;
+}
+
+#[tokio::test]
+async fn a_message_waits_for_whatever_has_its_session() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let (session, other) = (Uuid::new_v4(), Uuid::new_v4());
+    // Not a turn, such as a person who compacts the chat.
+    let lease = fixture
+        .state
+        .runtime
+        .try_session_operation(session)
+        .unwrap();
+    let waits = fixture.enqueue(fixture.task(session, "waits")).await;
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    // It holds up no other session.
+    let runs = fixture.enqueue(fixture.task(other, "runs")).await;
+    assert_eq!(fixture.over(runs).await.state, SessionMessageState::Done);
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(waits).await, queued);
+    drop(lease);
+    assert_eq!(fixture.over(waits).await.state, SessionMessageState::Done);
+}
+
+#[tokio::test]
+async fn queued_messages_leave_turn_slots_to_people() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    fixture.state.turn_limiter = TurnLimiter::new(DISPATCH_RESERVED_SLOTS + 2);
+    let slot = || {
+        fixture
+            .state
+            .turn_limiter
+            .clone()
+            .try_acquire_owned()
+            .unwrap()
+    };
+    let people = [slot(), slot()];
+    let id = fixture.enqueue(fixture.task(Uuid::new_v4(), "waits")).await;
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    assert_eq!(fixture.turns_started(), 0);
+    let [first, _second] = people;
+    drop(first);
+    assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
+}
+
+#[tokio::test]
+async fn a_message_that_can_never_start_fails_with_the_reason() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let session = Uuid::new_v4();
+    let mut agent = fixture.task(session, "agent");
+    agent.request.agent = Some("nobody".into());
+    let mut model = fixture.task(session, "model");
+    model.request.model_id = Some("no-such-model".into());
+    let mut device = fixture.task(session, "device");
+    device.device = Some("gone".into());
+    let mut missing = fixture.task(session, "missing");
+    missing.request.create_if_missing = false;
+    let mut ids = Vec::new();
+    for task in [agent, model, device, missing] {
+        ids.push(fixture.enqueue(task).await);
+    }
+    let last = fixture.enqueue(fixture.task(session, "last")).await;
+    fixture.dispatch();
+    for (id, reason) in ids.iter().zip([
+        "named_agent_unavailable",
+        "model_unavailable",
+        "device_not_connected",
+        TURN_ADMISSION_FAILED,
+    ]) {
+        let row = fixture.over(*id).await;
+        assert_eq!(ended_as(&row), (SessionMessageState::Failed, reason));
+        let message = fixture.message(*id).await;
+        let error = message["result"]["error"].as_str().unwrap();
+        assert!(error.starts_with(reason), "{message}");
+    }
+    assert_eq!(fixture.over(last).await.state, SessionMessageState::Done);
+    assert_eq!(fixture.prompts(session), ["last"]);
+}
+
+#[tokio::test]
+async fn a_message_starts_no_sooner_than_it_may() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let (session, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut later = fixture.task(session, "later");
+    later.not_before_ms = in_ms(1_500);
+    let not_before = later.not_before_ms.unwrap();
+    let later = fixture.enqueue(later).await;
+    let behind = fixture.enqueue(fixture.task(session, "behind")).await;
+    fixture.dispatch();
+    let now = fixture.enqueue(fixture.task(other, "now")).await;
+    fixture.over(now).await;
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(later).await, queued);
+    assert_eq!(fixture.state_of(behind).await, queued, "it keeps its place");
+    fixture.over(behind).await;
+    let row = fixture.over(later).await;
+    assert!(row.started_ms.unwrap() >= not_before);
+    assert_eq!(fixture.prompts(session), ["later", "behind"]);
+}
+
+#[tokio::test]
+async fn a_saved_tool_list_holds_for_the_first_turn_and_after_a_restart() {
+    let mut fixture = Fixture::new().await;
+    let agents = fixture.dir.path().join("agents");
+    let list = |tools: &str| write_agent_fixture(&agents, "helper", tools, None);
+    list("tools = ['read', 'write', 'bash']");
+    let task = |fixture: &Fixture| {
+        let mut task = fixture.task(Uuid::new_v4(), "work");
+        task.tools = Some(vec!["read".into(), "write".into()]);
+        task.request.agent = Some("helper".into());
+        task.request.on_restart = Some(OnRestart::Resume);
+        task
+    };
+    let queued = fixture.enqueue(task(&fixture)).await;
+    // This one is cut off once its row says that it runs.
+    let cut_off = fixture.enqueue(task(&fixture)).await;
+    let messages = &fixture.state.session_messages;
+    let runtime = &fixture.state.runtime;
+    let claimed = messages.claim_queued(AgentTurnId(cut_off), runtime).await;
+    let (_, claim) = claimed.unwrap().unwrap();
+    std::mem::forget(fixture.record(&claim, &fixture.admitted(Uuid::nil())).await);
+    drop(claim);
+
+    let owed = fixture.restart().await;
+    assert_eq!(owed.messages, [AgentTurnId(cut_off)]);
+    let model = fixture.model(ALL);
+    take_up(fixture.state.clone(), owed).await;
+    fixture.dispatch();
+    for (id, attempt) in [(queued, 1), (cut_off, 2)] {
+        let row = fixture.over(id).await;
+        assert_eq!(
+            (row.state, row.attempt),
+            (SessionMessageState::Done, attempt)
+        );
+    }
+    assert_eq!(
+        *lock(&model.offered),
+        [["read", "write"], ["read", "write"]]
+    );
+
+    // What the agent has lost since is lost.
+    list("tools = ['read', 'bash']");
+    let narrowed = fixture.enqueue(task(&fixture)).await;
+    assert_eq!(
+        fixture.over(narrowed).await.state,
+        SessionMessageState::Done
+    );
+    assert_eq!(lock(&model.offered)[2], ["read"]);
+    // With nothing left the turn does not run at all.
+    list("tools = ['bash']");
+    let empty = fixture.enqueue(task(&fixture)).await;
+    assert_eq!(fixture.over(empty).await.state, SessionMessageState::Failed);
+    assert_eq!(lock(&model.offered).len(), 3);
+}
+
+#[tokio::test]
+async fn no_caller_can_set_the_tool_list() {
+    let mut fixture = Fixture::new().await;
+    let model = fixture.model(ALL);
+    let id = Uuid::new_v4();
+    let body = with(fixture.body(id), json!({"tools": ["read"]}));
+    let (status, _) = fixture.post(&body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    fixture.ended_row(id).await;
+    assert!(lock(&model.offered)[0].len() > 1);
+}
+
+#[tokio::test]
+async fn a_queued_turn_has_nobody_to_ask() {
+    let mut fixture = Fixture::new().await;
+    fixture.need_permission();
+    let session = Uuid::new_v4();
+    let id = fixture.enqueue(fixture.task(session, "write it")).await;
+    fixture.dispatch();
+    assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
+    let detail = fixture.state.runtime.session_detail(session).unwrap();
+    let messages = json!(detail.messages).to_string();
+    assert!(messages.contains("nobody can give it"), "{messages}");
+}
+
+#[tokio::test]
+async fn sixteen_messages_wait_for_one_session_and_no_more() {
+    let fixture = Fixture::new().await;
+    let session = Uuid::new_v4();
+    let messages = &fixture.state.session_messages;
+    let runtime = &fixture.state.runtime;
+    let first = fixture.enqueue(fixture.task(session, "first")).await;
+    for _ in 1..16 {
+        fixture.enqueue(fixture.task(session, "more")).await;
+    }
+    let refused = messages
+        .enqueue(fixture.task(session, "full"), runtime)
+        .await;
+    assert_eq!(refused, Err(RECEIVER_FULL));
+    // Nothing is sent by a message that is over either.
+    let mut late = fixture.task_of(first, Uuid::new_v4()).await;
+    late.request.decision_token = Some("a-secret".into());
+    fixture
+        .post_cancel(&format!("/v1/messages/{first}/cancel"), None)
+        .await;
+    assert_eq!(messages.enqueue(late, runtime).await, Err(PARENT_ENDED));
+    let mut last = fixture.task(session, "last");
+    last.request.decision_token = Some("a-secret".into());
+    fixture.enqueue(last).await;
+    fixture.stores_none_of(&["a-secret"]);
+}
+
+#[tokio::test]
+async fn a_deadline_ends_what_waits_and_what_runs() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(0);
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let mut task = fixture.task(Uuid::new_v4(), "slow");
+        task.deadline_ms = in_ms(3_000);
+        waiting.push(task);
+    }
+    let [runs, waits] = <[NewTask; 2]>::try_from(waiting).ok().unwrap();
+    let deadline = waits.deadline_ms.unwrap();
+    let busy = waits.to_session.0;
+    let _lease = fixture.state.runtime.try_session_operation(busy).unwrap();
+    let (runs, waits) = (fixture.enqueue(runs).await, fixture.enqueue(waits).await);
+    fixture.dispatch();
+    fixture.has_started(runs).await;
+    let beneath = fixture.enqueue(fixture.task_of(runs, busy).await).await;
+    for id in [runs, waits] {
+        let row = fixture.over(id).await;
+        assert_eq!(ended_as(&row), LATE);
+        assert!(row.finished_ms.unwrap() >= deadline);
+    }
+    assert_eq!(fixture.message(runs).await["result"]["error"], "deadline");
+    assert_eq!(ended_as(&fixture.over(beneath).await), STOPPED);
+    fixture.falls_asleep().await;
+}
+
+#[tokio::test]
+async fn a_deadline_that_passed_while_the_daemon_was_down_counts() {
+    let mut fixture = Fixture::new().await;
+    // One had started and could be resumed, and one had not.
+    let running = Uuid::new_v4();
+    let body = fixture.resumable(running);
+    fixture.crash_before_the_session(&body).await;
+    let queued = fixture.enqueue(fixture.task(Uuid::new_v4(), "late")).await;
+    fixture.sql("UPDATE session_messages SET deadline_ms = 1");
+    let owed = fixture.restart().await;
+    assert!(owed.messages.is_empty());
+    for id in [running, queued] {
+        assert_eq!(ended_as(&fixture.row(id).await.unwrap()), LATE);
+    }
+}
+
+/// A message that runs, with one that runs beneath it and one that waits beneath
+/// that.
+async fn chain(fixture: &Fixture) -> [Uuid; 3] {
+    let top = fixture.enqueue(fixture.task(Uuid::new_v4(), "top")).await;
+    fixture.has_started(top).await;
+    let middle = fixture
+        .enqueue(fixture.task_of(top, Uuid::new_v4()).await)
+        .await;
+    fixture.has_started(middle).await;
+    let session = fixture.row(middle).await.unwrap().to_session.unwrap();
+    let bottom = fixture
+        .enqueue(fixture.task_of(middle, session).await)
+        .await;
+    let row = fixture.row(bottom).await.unwrap();
+    assert_eq!((row.origin, row.depth), (top, 2));
+    [top, middle, bottom]
+}
+
+#[tokio::test]
+async fn a_cancel_reaches_everything_beneath_and_can_be_repeated() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(0);
+    fixture.dispatch();
+    let [top, middle, bottom] = chain(&fixture).await;
+    let other = fixture.enqueue(fixture.task(Uuid::new_v4(), "other")).await;
+    fixture.has_started(other).await;
+    let path = format!("/v1/messages/{top}/cancel");
+    let held = fixture.hold(&fixture.message(bottom).await).await;
+    let (status, answer) = fixture.post_cancel(&path, None).await;
+    assert_eq!((status, &answer["id"]), (StatusCode::OK, &json!(top)));
+    assert!(answer["cancel_ms"].is_i64(), "{answer}");
+    assert_eq!(answered(held).await["state"], "cancelled");
+    for id in [top, middle, bottom] {
+        assert_eq!(ended_as(&fixture.over(id).await), STOPPED);
+    }
+    assert_eq!(fixture.message(other).await["state"], "running");
+
+    let row = fixture.row(top).await;
+    let message = fixture.message(top).await;
+    let again = fixture.post_cancel(&path, None).await;
+    assert_eq!(again, (StatusCode::OK, message));
+    assert_eq!(fixture.row(top).await, row);
+    let unknown = format!("/v1/messages/{}/cancel", Uuid::new_v4());
+    let (status, _) = fixture.post_cancel(&unknown, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    fixture.falls_asleep().await;
+}
+
+#[tokio::test]
+async fn a_cancel_after_a_restart_reaches_everything_beneath() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(0);
+    fixture.dispatch();
+    let ids = chain(&fixture).await;
+    // As if nothing of it had a turn when the daemon stopped.
+    for (id, state) in [(ids[0], "waiting"), (ids[1], "queued")] {
+        fixture.sql(&format!(
+            "UPDATE session_messages SET state = '{state}' WHERE id = '{id}'"
+        ));
+    }
+    let owed = fixture.restart().await;
+    assert!(owed.messages.is_empty());
+    let path = format!("/v1/messages/{}/cancel", ids[0]);
+    let (status, answer) = fixture.post_cancel(&path, None).await;
+    assert_eq!(
+        (status, &answer["state"]),
+        (StatusCode::OK, &json!("cancelled"))
+    );
+    for id in ids {
+        assert_eq!(ended_as(&fixture.row(id).await.unwrap()), STOPPED);
+    }
+}
+
+#[tokio::test]
+async fn what_a_restart_interrupts_takes_everything_beneath_along() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(0);
+    fixture.dispatch();
+    let [top, middle, bottom] = chain(&fixture).await;
+    let owed = fixture.restart().await;
+    assert!(owed.messages.is_empty());
+    let interrupted = (SessionMessageState::Interrupted, DAEMON_RESTARTED);
+    assert_eq!(ended_as(&fixture.row(top).await.unwrap()), interrupted);
+    for id in [middle, bottom] {
+        assert_eq!(ended_as(&fixture.row(id).await.unwrap()), STOPPED);
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_session_stops_what_it_has_running_or_waiting() {
+    for with_turn in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.model(0);
+        fixture.dispatch();
+        let session = Uuid::new_v4();
+        let first = fixture.enqueue(fixture.task(session, "first")).await;
+        fixture.has_started(first).await;
+        let task = fixture.task_of(first, Uuid::new_v4()).await;
+        let beneath = fixture.enqueue(task).await;
+        fixture.has_started(beneath).await;
+        assert_eq!(fixture.cancel(first).await["state"], "cancelling");
+        for id in [first, beneath] {
+            assert_eq!(ended_as(&fixture.over(id).await), STOPPED);
+        }
+
+        // The session has a task whose turn is over and whose helpers go on.
+        let open = fixture.enqueue(fixture.task(Uuid::new_v4(), "open")).await;
+        fixture.has_started(open).await;
+        let task = fixture.task_of(open, Uuid::new_v4()).await;
+        let helper = fixture.enqueue(task).await;
+        fixture.has_started(helper).await;
+        let id = Uuid::new_v4();
+        let mut waiting = unfinished(id, session, None);
+        waiting.state = SessionMessageState::Waiting;
+        let messages = &fixture.state.session_messages;
+        let insert = messages.with_store(move |store| store.insert(&waiting));
+        insert.await.unwrap();
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{id}' WHERE id = '{open}'"
+        ));
+        let queued = fixture.enqueue(fixture.task(session, "queued")).await;
+
+        if with_turn {
+            // A person's own turn has no row. Stop is for the session all the same.
+            let body = json!({"message_id": null, "session_id": session});
+            let (status, turn) = fixture.post(&with(fixture.body(id), body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{turn:?}");
+            let answer = fixture.cancel(turn.turn_id.0).await;
+            assert_eq!(answer["state"], "cancelling", "{answer}");
+        } else {
+            let body = json!({"session_id": session});
+            let answer = fixture
+                .post_cancel("/v1/messages/cancel", Some(body.clone()))
+                .await;
+            assert_eq!(answer.0, StatusCode::OK);
+            let stopped = answer.1["messages"].as_array().unwrap();
+            assert_eq!(stopped.len(), 3, "{stopped:?}");
+            let again = fixture.post_cancel("/v1/messages/cancel", Some(body)).await;
+            assert_eq!(again.1, json!({"ok": true, "messages": []}));
+        }
+        for id in [id, open, helper] {
+            assert_eq!(ended_as(&fixture.over(id).await), STOPPED);
+        }
+        // What waits for the session is not its own, and goes on.
+        fixture.has_started(queued).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_cancel_does_not_reach_the_next_turn_of_the_session() {
+    let mut fixture = Fixture::new().await;
+    let model = fixture.model(1);
+    let session = Uuid::new_v4();
+    let body = json!({"message_id": null, "session_id": session, "create_if_missing": true});
+    let (status, first) = fixture.post(&with(fixture.body(session), body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first:?}");
+    drop(fixture.state.runtime.session_operation(session).await);
+    fixture.dispatch();
+    let next = fixture.enqueue(fixture.task(session, "next")).await;
+    fixture.has_started(next).await;
+    assert_eq!(fixture.cancel(first.turn_id.0).await["ok"], false);
+    fixture.falls_asleep().await;
+    model.answers.add_permits(ALL);
+    assert_eq!(fixture.over(next).await.state, SessionMessageState::Done);
+}
+
+#[tokio::test]
+async fn a_table_that_cannot_be_written_holds_messages_up_and_loses_none() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = fixture.enqueue(fixture.task(Uuid::new_v4(), "waits")).await;
+    fixture.sql(
+        "CREATE TRIGGER block BEFORE UPDATE ON session_messages
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    );
+    fixture.dispatch();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(fixture.looks() < 10, "it tries again at once");
+    assert_eq!(fixture.turns_started(), 0);
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(id).await, queued);
+    fixture.sql("DROP TRIGGER block;");
+    assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
+}
+
+#[tokio::test]
+async fn a_chat_goes_on_with_its_own_turn_before_a_queued_message() {
+    let mut fixture = Fixture::new().await;
+    let session = fixture.session(Uuid::new_v4(), None);
+    let id = fixture.enqueue(fixture.task(session, "queued")).await;
+    let owed = fixture.restart().await;
+    assert_eq!(owed.continuations.len(), 1);
+    fixture.model(ALL);
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(id).await, queued);
+    take_up(fixture.state.clone(), owed).await;
+    assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
+    let prompts = fixture.prompts(session);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].starts_with(CONTINUATION_MARKER) && prompts[1] == "queued");
+}
+
+#[tokio::test]
+async fn a_daemon_on_a_copy_of_the_table_runs_nothing() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = fixture.enqueue(fixture.task(Uuid::new_v4(), "work")).await;
+    fixture.sql("UPDATE session_messages SET body = replace(body, '\"config_dir\":\"', '\"config_dir\":\"/copy')");
+    fixture.dispatch();
+    let row = fixture.over(id).await;
+    let unknown = (SessionMessageState::Interrupted, UNKNOWN_OUTCOME);
+    assert_eq!(ended_as(&row), unknown);
+    assert_eq!(fixture.turns_started(), 0);
+}

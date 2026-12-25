@@ -540,9 +540,19 @@ pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     admitted_request: std::sync::Mutex<Option<RequestId>>,
-    /// The turn that ended under this lease. Fields are dropped in this order,
-    /// so its hooks run after the lane is free.
+    /// Fields are dropped in this order, so these two follow once the lane is
+    /// free: whoever waits for that is told, and the hooks run of a turn that
+    /// ended under this lease.
+    _freed: NotifyOnDrop,
     ended: std::sync::Mutex<Option<turn_hooks::Ended>>,
+}
+
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 #[derive(Debug)]
@@ -594,11 +604,16 @@ impl Drop for SteeringRegistration {
 }
 
 impl SessionOperationLease {
-    fn new(id: SessionId, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+    fn new(
+        id: SessionId,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        freed: &Arc<tokio::sync::Notify>,
+    ) -> Self {
         Self {
             id,
             _guard: guard,
             admitted_request: Default::default(),
+            _freed: NotifyOnDrop(Arc::clone(freed)),
             ended: Default::default(),
         }
     }
@@ -702,6 +717,8 @@ pub struct AgentRuntime {
     /// created on demand and kept for the process lifetime (one cheap Arc<Mutex>
     /// per session ever touched — negligible).
     session_locks: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// See [`AgentRuntime::session_freed`].
+    session_freed: Arc<tokio::sync::Notify>,
     /// Open mid-turn steering inboxes, one per session whose operator turn is
     /// running (see [`AgentRuntime::open_steering`]). Entries live exactly as
     /// long as the turn's [`SteeringRegistration`].
@@ -812,6 +829,7 @@ impl AgentRuntime {
             undo: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_freed: Default::default(),
             steering: SteeringRegistry::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
@@ -1051,7 +1069,14 @@ impl AgentRuntime {
 
     /// Acquire the shared mutation lane for a durable queued internal operation.
     pub async fn session_operation(&self, id: SessionId) -> SessionOperationLease {
-        SessionOperationLease::new(id, self.session_lock(id).lock_owned().await)
+        let guard = self.session_lock(id).lock_owned().await;
+        SessionOperationLease::new(id, guard, &self.session_freed)
+    }
+
+    /// Wait until some session was given up since the last call. For one caller
+    /// that looks at the sessions it waits for each time.
+    pub async fn session_freed(&self) {
+        self.session_freed.notified().await;
     }
 
     /// Open a steering inbox for the operator turn about to run on
@@ -1107,7 +1132,7 @@ impl AgentRuntime {
     ) -> Result<SessionOperationLease, SessionOperationBusy> {
         self.session_lock(id)
             .try_lock_owned()
-            .map(|guard| SessionOperationLease::new(id, guard))
+            .map(|guard| SessionOperationLease::new(id, guard, &self.session_freed))
             .map_err(|_| SessionOperationBusy)
     }
 
@@ -3192,8 +3217,7 @@ impl AgentRuntime {
         &self,
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
-        let guard = self.session_lock(id).lock_owned().await;
-        let lease = SessionOperationLease::new(id, guard);
+        let lease = self.session_operation(id).await;
         self.compact_session_with_lease(&lease).await
     }
 
@@ -12393,6 +12417,7 @@ done
             undo: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_freed: Default::default(),
             steering: SteeringRegistry::default(),
             settings,
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),

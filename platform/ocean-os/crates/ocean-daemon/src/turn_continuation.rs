@@ -32,6 +32,12 @@
 //! Nothing starts once the daemon shuts down. What is still owed then stays
 //! saved for the next daemon.
 
+use super::{
+    agent_turn_admission, core_sid, emit_agent,
+    session_messages::{MessageClaim, Owed, SavedRequest},
+    turn_limiter::TurnPermit,
+    AppState,
+};
 use axum::Json;
 use ocean_agent::SessionOperationLease;
 use ocean_agent_sdk::{
@@ -40,13 +46,6 @@ use ocean_agent_sdk::{
 pub(crate) use ocean_core::CONTINUATION_MARKER;
 use ocean_core::{PendingContinuation, RequestId, SessionId, CONTINUATION_IN_FULL};
 use serde_json::json;
-use tokio::sync::OwnedSemaphorePermit;
-
-use super::{
-    agent_turn_admission, core_sid, emit_agent,
-    session_messages::{MessageClaim, Owed, SavedRequest},
-    AppState,
-};
 
 /// `client_type` of a daemon-submitted continuation. A wake in
 /// [`ocean_core::clients`]: the turn runs as the chat it continues.
@@ -112,41 +111,48 @@ pub(crate) async fn take_up(state: AppState, owed: Owed) {
     }
 }
 
-/// Admit a turn that continues the `interrupted` one, and tell the session's
-/// clients. Runs on a task of its own, so that neither a panic nor a shutdown
-/// leaves it halfway. A turn that a connected device sent goes on as the work of
-/// that device or not at all. The error is why the turn was refused.
-async fn admit(
+/// Admit a turn that Ocean starts itself. Runs on a task of its own, so that
+/// neither a panic nor a shutdown leaves it halfway. A turn that a connected
+/// device sent goes on as the work of that device or not at all. The error is why
+/// the turn was refused.
+pub(crate) async fn admit(
     state: &AppState,
     request: AgentTurnRequest,
-    permit: OwnedSemaphorePermit,
+    permit: TurnPermit,
     lease: SessionOperationLease,
     message: Option<MessageClaim>,
     device: Option<String>,
-    interrupted: RequestId,
 ) -> Result<AgentTurnId, String> {
     let device = device
         .map(|id| state.devices.connected(&id).ok_or("device_not_connected"))
         .transpose()?;
-    let session_id = lease.session_id();
     let lease = Some(lease);
     let admission = agent_turn_admission(state.clone(), request, permit, lease, message, device);
     let (_, Json(ack)) = tokio::spawn(admission)
         .await
         .map_err(|error| error.to_string())?;
-    if let Some(refusal) = ack.error {
-        return Err(refusal);
+    match ack.error {
+        Some(refusal) => Err(refusal),
+        None => Ok(ack.turn_id),
     }
+}
+
+/// Tell the session's clients that this turn continues the `interrupted` one.
+fn tell_continued(
+    state: &AppState,
+    session_id: SessionId,
+    turn_id: AgentTurnId,
+    interrupted: RequestId,
+) {
     state.agent_events.emit(AgentTurnEvent::Extension {
         extension: TURN_CONTINUED_EXTENSION.into(),
         payload: json!({
             "session_id": session_id,
-            "turn_id": ack.turn_id,
+            "turn_id": turn_id,
             "interrupted_request_id": interrupted,
         }),
         scope: Some(AgentSessionId(session_id)),
     });
-    Ok(ack.turn_id)
 }
 
 /// Run the turn of an unfinished row once more, if the row is still owed that.
@@ -168,8 +174,9 @@ async fn resume_message(state: &AppState, id: AgentTurnId) {
     let SavedRequest {
         request, device, ..
     } = saved;
-    match admit(state, request, permit, lease, Some(claim), device, id.0).await {
+    match admit(state, request, permit, lease, Some(claim), device).await {
         Ok(turn_id) => {
+            tell_continued(state, core_sid(session_id), turn_id, id.0);
             tracing::info!(message_id = %id, %turn_id, "resumed a turn after daemon restart");
         }
         Err(refusal) => {
@@ -187,6 +194,7 @@ pub(crate) async fn continue_after_restart(
     let mut outcomes = Vec::with_capacity(pending.len());
     for (session_id, owed) in pending {
         let outcome = continue_one(&state, session_id, owed).await;
+        state.session_messages.continued(session_id);
         match &outcome {
             ContinuationOutcome::Continued(turn_id) => tracing::info!(
                 %session_id,
@@ -253,8 +261,11 @@ async fn continue_one(
         ..Default::default()
     };
     let device = owed.device.clone();
-    match admit(state, request, permit, lease, None, device, owed.request_id).await {
-        Ok(turn_id) => ContinuationOutcome::Continued(turn_id),
+    match admit(state, request, permit, lease, None, device).await {
+        Ok(turn_id) => {
+            tell_continued(state, session_id, turn_id, owed.request_id);
+            ContinuationOutcome::Continued(turn_id)
+        }
         Err(reason) => {
             fail_interrupted(state, session_id, owed.request_id, &reason).await;
             ContinuationOutcome::Refused(reason)
