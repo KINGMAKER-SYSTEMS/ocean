@@ -366,6 +366,37 @@ mod tests {
         assert_eq!(reader.limits().unwrap(), []);
     }
 
+    /// Someone signs in with another account under the same label.
+    #[test]
+    fn the_first_answer_of_another_login_ends_the_limits_of_the_one_before() {
+        let with = |key: &str, later, names: &[&str]| {
+            let mut request = answered(NOON);
+            request.login.key = Some(key.into());
+            request.limits = Some(LimitReading {
+                at_ms: NOON + later,
+                numbers: names.iter().map(|name| ((*name).into(), 0.5)).collect(),
+            });
+            request
+        };
+        let names = |reader: &UsageReader| {
+            let logins = reader.limits().unwrap();
+            let readings = logins.into_iter().flat_map(|login| login.readings);
+            let numbers = readings.flat_map(|reading| reading.numbers);
+            numbers.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        let before = [
+            with("old", 10, &["7d", "7d_opus"]),
+            with("old", 20, &["7d"]),
+        ];
+        let (_folder, mut database, reader) = saved(&before);
+        assert_eq!(names(&reader), ["7d_opus", "7d"]);
+        database.save(&[with("new", 30, &["5h"])], NOON).unwrap();
+        assert_eq!(names(&reader), ["5h"]);
+        // Its answer came before the change, and it ends only now.
+        database.save(&[with("old", 25, &["7d"])], NOON).unwrap();
+        assert_eq!(names(&reader), ["5h"]);
+    }
+
     #[test]
     fn a_missing_file_is_not_made_and_one_of_a_newer_ocean_is_refused() {
         let folder = tempfile::tempdir().unwrap();

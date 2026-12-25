@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS days (
 CREATE TABLE IF NOT EXISTS limits (
     provider TEXT NOT NULL,
     login TEXT NOT NULL,
+    login_key TEXT NOT NULL,
     name TEXT NOT NULL,
     value REAL NOT NULL,
     at_ms INTEGER NOT NULL,
@@ -137,9 +138,21 @@ ON CONFLICT DO UPDATE SET
     nano_usd = nano_usd + excluded.nano_usd"
 );
 
-/// Requests end in another order than their answers came.
+/// Another login can take over a label. Its first answer ends what was known of the
+/// one before.
+const FORGET_LOGIN_BEFORE: &str = "
+DELETE FROM limits WHERE provider = :provider AND login = ifnull(:login, '')
+    AND login_key <> ifnull(:login_key, '') AND at_ms <= :at_ms";
+
+/// Requests end in another order than their answers came, also those of the login
+/// that had the label before.
 const SET_LIMIT: &str = "
-INSERT INTO limits VALUES (:provider, ifnull(:login, ''), :name, :value, :at_ms)
+INSERT INTO limits
+SELECT :provider, ifnull(:login, ''), ifnull(:login_key, ''), :name, :value, :at_ms
+WHERE NOT EXISTS (
+    SELECT 1 FROM limits WHERE provider = :provider AND login = ifnull(:login, '')
+        AND login_key <> ifnull(:login_key, '')
+)
 ON CONFLICT DO UPDATE SET value = excluded.value, at_ms = excluded.at_ms
 WHERE excluded.at_ms >= at_ms";
 
@@ -180,6 +193,7 @@ impl UsageDatabase {
         {
             let mut add_row = work.prepare_cached(ADD_ROW)?;
             let mut add_to_day = work.prepare_cached(ADD_TO_DAY)?;
+            let mut forget_login_before = work.prepare_cached(FORGET_LOGIN_BEFORE)?;
             let mut set_limit = work.prepare_cached(SET_LIMIT)?;
             for request in requests {
                 let ModelRequest {
@@ -221,10 +235,17 @@ impl UsageDatabase {
                 })?;
                 add_to_day.execute([])?;
                 if let Some(limits) = &request.limits {
+                    forget_login_before.execute(named_params! {
+                        ":provider": login.provider,
+                        ":login": login.label,
+                        ":login_key": login.key,
+                        ":at_ms": limits.at_ms,
+                    })?;
                     for (name, value) in &limits.numbers {
                         set_limit.execute(named_params! {
                             ":provider": login.provider,
                             ":login": login.label,
+                            ":login_key": login.key,
                             ":name": name,
                             ":value": value,
                             ":at_ms": limits.at_ms,
