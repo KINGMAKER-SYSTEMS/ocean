@@ -1433,10 +1433,10 @@ you see who asks. The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
 The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
-inside the program `ocean-daemon`, so both always have the same version. `web_app` in
-`GET /health` says whether it is there. The npm package has it, and an Ocean that was
-built from source if the computer had Trunk
-([how](../ops/README.md#the-web-app-inside-the-daemon)). The daemon inside the desktop
+inside the program `ocean-daemon`, so an update brings both. An app that stays open is
+the old one until it is loaded again. `web_app` in `GET /health` says whether the app
+is there. The npm package has it, and an Ocean that was built from source if the
+computer had Trunk ([how](../ops/README.md#the-web-app-inside-the-daemon)). The daemon inside the desktop
 app does not have it yet. Without it devices can connect, but there is no app to open.
 
 To work on the app, let `OCEAN_WEB_DIR` name the folder that `trunk build --release`

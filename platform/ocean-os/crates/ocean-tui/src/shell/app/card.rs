@@ -12,7 +12,7 @@ use ratatui::{
     Frame,
 };
 
-use super::{sanitize_line, theme};
+use super::{sanitize_line, theme, App};
 
 /// How long the keyboard has to rest after a new card comes up. Keys that were
 /// meant for the card before it and pasted text do not pause. A held key does
@@ -25,8 +25,8 @@ pub(super) struct Attention {
     pub(super) shown: bool,
     /// The last key that did not count, or when the card came.
     pub(super) resting_since: Option<Instant>,
-    /// The last key came too early, and nobody has said so yet.
-    pub(super) hurried: bool,
+    /// The last key came too early, and the keyboard has not rested since.
+    hurried: bool,
 }
 
 impl Attention {
@@ -43,13 +43,30 @@ impl Attention {
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-        let rested = self
-            .resting_since
-            .is_none_or(|since| since.elapsed() >= REST);
+        let rested = self.rested();
         let counts = plain && rested && self.shown;
         self.hurried = plain && !rested && self.shown;
         self.resting_since = (!rested || !self.shown).then(Instant::now);
         counts
+    }
+
+    fn rested(&self) -> bool {
+        self.resting_since
+            .is_none_or(|since| since.elapsed() >= REST)
+    }
+}
+
+impl App {
+    /// Once the keyboard has rested, a card stops asking for that. Returns whether
+    /// one has just done so.
+    pub(super) fn card_tick(&mut self) -> bool {
+        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
+        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
+        connect.chain(devices).fold(false, |dirty, card| {
+            let over = card.hurried && card.rested();
+            card.hurried &= !over;
+            dirty | over
+        })
     }
 }
 
@@ -57,7 +74,8 @@ pub(super) struct Card {
     pub(super) title: &'static str,
     pub(super) widest: u16,
     pub(super) lines: Vec<Line<'static>>,
-    pub(super) keys: Line<'static>,
+    /// The keys that do something here, Esc last.
+    pub(super) keys: &'static str,
 }
 
 impl Card {
@@ -68,7 +86,7 @@ impl Card {
 
     /// The rows that the text can have.
     pub(super) fn room(&self, screen: Rect) -> usize {
-        let keys = wrapped(vec![self.keys.clone()]).line_count(self.columns(screen));
+        let keys = wrapped(vec![hint(self.keys)]).line_count(self.columns(screen));
         usize::from(screen.height).saturating_sub(keys + 3)
     }
 
@@ -82,20 +100,20 @@ impl Card {
     }
 
     /// Draws the card whole or not at all, and returns whether it did: nobody
-    /// can say yes to half a sentence. Tells somebody who `hurried` what to do.
-    pub(super) fn draw(mut self, frame: &mut Frame, hurried: bool) -> bool {
-        if hurried {
-            self.keys = hint("One moment, then press the key again.");
-        }
+    /// can say yes to half a sentence. Tells somebody whose key came too early what
+    /// to do, unless only Esc does something here.
+    pub(super) fn draw(mut self, frame: &mut Frame, attention: &Attention) -> bool {
         let screen = frame.area();
         let whole = self.fits(screen);
         if !whole {
             self.lines = vec![said("Make this window larger.")];
-            self.keys = hint("esc close");
+            self.keys = "esc close";
+        } else if attention.hurried && !self.keys.starts_with("esc") {
+            self.keys = "One moment, then press the key again.";
         }
         let columns = self.columns(screen);
         let text = wrapped(self.lines);
-        let keys = wrapped(vec![self.keys]);
+        let keys = wrapped(vec![hint(self.keys)]);
         let (rows, key_rows) = (text.line_count(columns), keys.line_count(columns));
         let [rows, key_rows] = [rows, key_rows].map(|rows| rows as u16);
         let (width, height) = (columns + 4, (rows + key_rows + 3).min(screen.height));
