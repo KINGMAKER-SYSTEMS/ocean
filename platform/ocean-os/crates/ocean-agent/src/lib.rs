@@ -697,7 +697,7 @@ pub struct AgentRuntime {
     config_dir: PathBuf,
     /// Answers for the whole session store without reading every file.
     session_index: Arc<session::SessionIndex>,
-    git_projects: Arc<git_project::GitProjects>,
+    git_projects: git_project::GitProjects,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -818,7 +818,7 @@ impl AgentRuntime {
         let runtime = Self {
             config_dir: config_dir.clone(),
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
-            git_projects: Arc::default(),
+            git_projects: Default::default(),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
@@ -2215,36 +2215,6 @@ impl AgentRuntime {
     /// project root (the session is project-less, which is valid).
     pub fn project_for_workspace(&self, workspace_root: &str) -> anyhow::Result<Option<Project>> {
         project::find_by_workspace(&self.config_dir, workspace_root)
-    }
-
-    /// Resolve the registered project that owns a session's workspace, following git
-    /// worktrees back to their main checkout. First tries an exact stored-root
-    /// match, then compares canonical roots (so macOS `/var` ↔ `/private/var`
-    /// aliases do not lose ownership), and finally resolves the git common-dir's
-    /// main worktree and canonically matches THAT. None on any git/lookup failure.
-    pub fn owning_project_for_root(&self, workspace_root: &str) -> Option<Project> {
-        let projects = self.list_projects().ok()?;
-        let exact_owner = |root: &str| projects.iter().find(|p| p.workspace_root == root).cloned();
-        if let Some(project) = exact_owner(workspace_root) {
-            return Some(project);
-        }
-        if projects.is_empty() {
-            return None;
-        }
-        let workspace_canonical = std::fs::canonicalize(workspace_root).ok()?;
-        let canonical_owner = |candidate: &Path| {
-            projects.iter().find_map(|project| {
-                let project_root = std::fs::canonicalize(&project.workspace_root).ok()?;
-                (project_root == candidate).then(|| project.clone())
-            })
-        };
-        if let Some(project) = canonical_owner(&workspace_canonical) {
-            return Some(project);
-        }
-
-        let checkout = git_project::Checkout::of(&workspace_canonical)?;
-        let mut homes = checkout.homes().into_iter();
-        homes.find_map(canonical_owner)
     }
 
     /// Resolve the working directory for a turn given an optional `project_id`
@@ -4011,7 +3981,7 @@ impl AgentRuntime {
         );
         if let PromptMemory::Room(room) = &memory {
             if !tools_disabled {
-                tools.extend(room.tools(note_chat));
+                tools.extend(room.tools(note_chat, control.local_only));
             }
         }
         // Behind the others, so that they stay as they were.
@@ -12255,7 +12225,7 @@ done
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
-            git_projects: Arc::default(),
+            git_projects: Default::default(),
             turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -14972,7 +14942,7 @@ done
             .upsert_project(mk(second_id, "second", shared_root, 200), 200)
             .unwrap();
 
-        let index = runtime.project_index().unwrap();
+        let index = runtime.project_index(vec![shared_root.into()]).unwrap();
         let indexed = index.project_of(shared_root).unwrap();
         assert_eq!(
             indexed.id, first_id,
@@ -15031,7 +15001,9 @@ done
             )
             .unwrap();
 
-        let index = runtime.project_index().unwrap();
+        let folders = ["", "/srv/claimed", "/srv/nobody-claims-this"];
+        let index = runtime.project_index(folders.map(str::to_owned).to_vec());
+        let index = index.unwrap();
         assert!(index.project_of("").is_none(), "an empty root owns nothing");
         assert_eq!(
             index.project_of("/srv/claimed").map(|p| p.id),

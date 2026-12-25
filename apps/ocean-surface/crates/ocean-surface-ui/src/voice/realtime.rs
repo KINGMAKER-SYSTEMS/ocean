@@ -226,14 +226,16 @@ pub fn voice_menu_realtime_entry(
 
 /// Map a raw realtime error to a user-facing message, hiding credential
 /// leak details. Errors containing "no OpenAI credential configured" get
-/// the exact text "Voice chat needs an OpenAI API key."; all other messages
-/// are kept concise and unchanged.
+/// the exact text "Voice chat needs an OpenAI API key."; of an answer of the
+/// daemon only its words are kept.
 pub fn user_facing_realtime_error(raw: &str) -> String {
     if raw.contains("no OpenAI credential configured") {
-        "Voice chat needs an OpenAI API key.".to_string()
-    } else {
-        raw.to_string()
+        return "Voice chat needs an OpenAI API key.".to_string();
     }
+    let answer = raw.find('{').map(|start| &raw[start..]);
+    let answer = answer.and_then(|answer| serde_json::from_str::<Value>(answer).ok());
+    let words = answer.as_ref().and_then(|answer| answer["error"].as_str());
+    words.unwrap_or(raw).to_string()
 }
 
 /// Install the daemon handle once from the application shell. Process-wide
@@ -534,8 +536,8 @@ fn start_with_config(daemon: Daemon, config: RealtimeConfig) {
                         live_provider().set(None);
                         level().set(0.0);
                         let humanized = user_facing_realtime_error(&msg);
+                        super::report_status(format!("voice chat failed: {humanized}"));
                         last_error().set(Some(humanized));
-                        super::report_status(format!("voice chat failed: {msg}"));
                         // The user wasn't at the menu for an automatic reconnect.
                         if RECONNECTED.with(Cell::get) {
                             super::say_failure(DISCONNECTED);
@@ -1602,6 +1604,16 @@ mod tests {
             super::user_facing_realtime_error(raw_secret_mint_error),
             "Voice chat needs an OpenAI API key."
         );
+        for (raw, shown) in [
+            (
+                r#"realtime session failed: {"error":"This chat stays."}"#,
+                "This chat stays.",
+            ),
+            ("no microphone", "no microphone"),
+            ("odd {", "odd {"),
+        ] {
+            assert_eq!(super::user_facing_realtime_error(raw), shown);
+        }
     }
 
     #[test]

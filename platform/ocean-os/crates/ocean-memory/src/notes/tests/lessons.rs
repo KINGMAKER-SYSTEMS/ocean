@@ -172,7 +172,6 @@ fn the_last_message_with_lessons_counts() {
     assert_eq!(all(&mut store, &project).len(), 3);
 }
 
-/// It would count in every project, and a Room keeps what is said in it.
 #[test]
 fn a_lesson_from_a_local_model_is_for_local_chats() {
     let mut store = SqliteMemoryStore::open_in_memory().unwrap();
@@ -190,6 +189,7 @@ fn a_lesson_from_a_local_model_is_for_local_chats() {
     assert_eq!(all(&mut store, &hosted), [LEARNED]);
 }
 
+/// It would count in every project, and a Room keeps what is said in it.
 #[test]
 fn a_job_outside_a_project_keeps_no_lesson() {
     let mut store = SqliteMemoryStore::open_in_memory().unwrap();

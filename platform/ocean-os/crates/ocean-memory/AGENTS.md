@@ -42,6 +42,11 @@ partitions, and schema compatibility.
 - `NoteReach` lists the shelves whose notes a chat can use, and only this crate makes
   one. A Room's has that Room alone. A project's has the project, those that the chat's
   place used before, and the operator's own.
+- What a chat that stays on its owner's own computers saves or changes, and a lesson of
+  such a job, has `local_only` in its body, because a chat on a hosted model would send it
+  there. The reach says which kind of chat it is (`for_local_chat`), nothing else does. A
+  query for a chat must filter with `may_have`; only the owner's list shows all. An older
+  Ocean does not know the mark.
 - `memory_homes` says which projects the chats of a place have used. When the place
   comes to another project, it keeps the notes that it could use so far (`until_seq`),
   and no others: not later ones of the project that it left, and nothing for the other
@@ -66,7 +71,8 @@ partitions, and schema compatibility.
   note in that list only. Its search also takes a part of a word, because somebody is
   still typing, and it is no use of a note: it does not touch `memory_uses`.
 - The same text is not saved twice, and one that shares four fifths of its words with
-  another names that one instead.
+  another names that one instead. Only a chat that may leave saves again what a local one
+  has saved: it must not hear of that.
 - A lesson is a row of the job's project whose history begins with the event `lesson`
   and the job's chat. Until the merge it is `asserted` and has a `deleted_at`, so no
   query finds it, an older Ocean's neither: never give it to anybody some other way.

@@ -143,10 +143,11 @@ impl AdmittedRoomMemory {
         self
     }
 
-    pub(crate) fn tools(&self, chat: NoteChat) -> Vec<SharedTool> {
+    /// `local_only` when this agent stays on its owner's own computers.
+    pub(crate) fn tools(&self, chat: NoteChat, local_only: bool) -> Vec<SharedTool> {
         MemoryToolContext {
             store: self.store.clone(),
-            reach: self.reach.clone(),
+            reach: self.reach.clone().for_local_chat(local_only),
             chat,
             is_room: true,
             authority: self.operation_authority.clone(),
@@ -523,6 +524,28 @@ mod tests {
             .contains("no memories match"));
     }
 
+    /// Only one of the agents in a Room stays on its owner's own computers.
+    #[tokio::test]
+    async fn an_agent_on_a_hosted_model_hears_no_note_of_a_local_one_in_its_room() {
+        let factory = MemoryToolsFactory {
+            store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
+        };
+        let room = factory.admit_room(&TestAdmission("one".into())).unwrap();
+        let [local, hosted] = [true, false].map(|local_only| room.tools(chat(), local_only));
+        for (tools, text) in [(&local, "A secret lemon."), (&hosted, "A yellow lemon.")] {
+            tools[0]
+                .execute("a", json!({ "text": text }))
+                .await
+                .unwrap();
+        }
+        for (tools, count) in [(local, 2), (hosted, 1)] {
+            let found = tools[1].execute("b", json!({ "query": "lemon" })).await;
+            let found = found.unwrap().content[0].as_text().unwrap().to_owned();
+            assert_eq!(found.lines().count(), count, "{found}");
+            assert!(found.contains("yellow"), "{found}");
+        }
+    }
+
     #[tokio::test]
     async fn retain_rejects_dumps() {
         let factory = MemoryToolsFactory {
@@ -564,7 +587,7 @@ mod tests {
             .admit_room(&TestAdmission("unrelated-room".into()))
             .unwrap();
         let operator = factory.local_tools(own(), chat());
-        for other in [operator, room.tools(chat())] {
+        for other in [operator, room.tools(chat(), false)] {
             assert_eq!(
                 other[2].execute("edit", update.clone()).await.unwrap_err(),
                 "memory_not_found"
@@ -606,8 +629,8 @@ mod tests {
         let room_a = factory.admit_room(&TestAdmission("room-a".into())).unwrap();
         let room_b = factory.admit_room(&TestAdmission("room-b".into())).unwrap();
         let operator_tools = factory.local_tools(own(), chat());
-        let tools_a = room_a.tools(chat());
-        let tools_b = room_b.tools(chat());
+        let tools_a = room_a.tools(chat(), false);
+        let tools_b = room_b.tools(chat(), false);
 
         operator_tools
             .iter()
@@ -678,8 +701,8 @@ mod tests {
         let second = factory
             .admit_room(&TestAdmission("shared-room".into()))
             .unwrap();
-        let first_tools = first.tools(chat());
-        let second_tools = second.tools(chat());
+        let first_tools = first.tools(chat(), false);
+        let second_tools = second.tools(chat(), false);
 
         first_tools
             .iter()
@@ -730,7 +753,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools(chat());
+        let tools = admitted.tools(chat(), false);
         // A refusal must complete while the store is deliberately unavailable.
         // Always release before joining/asserting, so a regression fails boundedly.
         let store = factory.store.clone();
@@ -777,7 +800,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools(chat());
+        let tools = admitted.tools(chat(), false);
         tools[0]
             .execute("before", json!({"text":"room fact"}))
             .await
@@ -799,7 +822,7 @@ mod tests {
         let check = factory
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap();
-        let recalled = check.tools(chat())[1]
+        let recalled = check.tools(chat(), false)[1]
             .execute("verify", json!({}))
             .await
             .unwrap();
@@ -857,7 +880,7 @@ mod tests {
                 .admit_room(&TestAdmission("lock-wait-room".into()))
                 .unwrap()
                 .with_operation_authority(authority.clone());
-            let tool = admitted.tools(chat()).remove(tool_index);
+            let tool = admitted.tools(chat(), false).remove(tool_index);
             let store = factory.store.clone();
             let held = store.lock().unwrap();
             let worker = std::thread::spawn(move || {
@@ -888,7 +911,7 @@ mod tests {
             let result = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(check.tools(chat())[1].execute("verify", json!({})))
+                .block_on(check.tools(chat(), false)[1].execute("verify", json!({})))
                 .unwrap();
             assert!(!result.content[0]
                 .as_text()

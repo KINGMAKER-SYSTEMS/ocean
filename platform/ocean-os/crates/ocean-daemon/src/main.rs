@@ -5730,6 +5730,7 @@ async fn session(
 }
 
 async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
+    session.owning_project = project_of_chat(state, session.workspace_root.clone()).await;
     let requests = state.requests.read().await;
     let mut matching = requests
         .values()
@@ -5802,24 +5803,25 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
             session.last_turn_error = Some("daemon_restarted".into());
         }
     }
+}
 
-    // Session→project binding (OCEAN-228): map the session's bound
-    // `workspace_root` back to the project that claims that directory or its main
-    // checkout, or else to its repository, so a client viewing this session sees
-    // the project it belongs to. Resolving it on read (rather than storing a
-    // project id on the session) means a renamed/rebound project is always
-    // reflected without rewriting session files. A folder in no repository simply
-    // leaves this `None`; a lookup error is logged and treated as "no project" so
-    // it can never fail a session read.
-    session.owning_project = session.workspace_root.as_deref().and_then(|root| {
-        match state.runtime.project_of_folder(root) {
-            Ok(found) => found.map(ProjectRef::from),
-            Err(error) => {
-                tracing::warn!(%error, workspace_root = root, "owning-project lookup failed");
-                None
-            }
-        }
+/// Session→project binding (OCEAN-228): map the session's bound `workspace_root` back to
+/// the project that claims that directory or its main checkout, or else to its
+/// repository, so a client viewing this session sees the project it belongs to.
+/// Resolving it on read (rather than storing a project id on the session) means a
+/// renamed/rebound project is always reflected without rewriting session files. A folder
+/// in no repository has none; a lookup error is logged and treated as "no project" so it
+/// can never fail a session read.
+async fn project_of_chat(state: &AppState, folder: Option<String>) -> Option<ProjectRef> {
+    let (runtime, folder) = (state.runtime.clone(), folder?);
+    let look = tokio::task::spawn_blocking(move || {
+        let found = runtime.project_of_folder(&folder);
+        let warn = |error: &anyhow::Error| {
+            tracing::warn!(%error, workspace_root = folder, "owning-project lookup failed");
+        };
+        found.inspect_err(warn).ok()?
     });
+    look.await.ok()?.map(ProjectRef::from)
 }
 
 /// `POST /v1/sessions/{id}/compact` — one-shot no-tools model-summary
@@ -9014,7 +9016,8 @@ async fn agent_sessions(
         let page = q.page(q.choose(sessions));
         // One index for the whole page: it reads `projects.json` once and looks at
         // each folder once, not for every row and every list.
-        let index = runtime.project_index().ok();
+        let folders = page.items.iter().filter_map(|it| it.workspace_root.clone());
+        let index = runtime.project_index(folders.collect()).ok();
         let project = |session: &ocean_core::SessionSummary| {
             let project = index
                 .as_ref()?
@@ -10206,7 +10209,9 @@ async fn validated_conversation_workspace(
     if root.chars().count() > voice_realtime::PLANNER_WORKSPACE_ROOT_MAX_CHARS {
         return None;
     }
-    let project = runtime.owning_project_for_root(root)?;
+    let (owners, folder) = (runtime.clone(), root.to_owned());
+    let owner = tokio::task::spawn_blocking(move || owners.owning_project_for_root(&folder));
+    let project = owner.await.ok()??;
     validate_voice_planner_context(
         runtime,
         &voice_realtime::VoicePlannerContext {
@@ -10231,6 +10236,9 @@ async fn voice_realtime_client_secret(
         .as_deref()
         .and_then(|raw| raw.parse::<SessionId>().ok())
         .and_then(|id| state.runtime.session_detail(id).ok());
+    if let Some(refusal) = local_only::no_voice(&state.runtime, session_detail.as_ref()) {
+        return refusal;
+    }
 
     // Validate planner mode/context before credential resolution. Conversation
     // mode never accepts a browser-supplied workspace; it derives a registered
@@ -10470,6 +10478,9 @@ async fn voice_realtime_session(
         .as_deref()
         .and_then(|raw| raw.parse::<SessionId>().ok())
         .and_then(|id| state.runtime.session_detail(id).ok());
+    if let Some(refusal) = local_only::no_voice(&state.runtime, session_detail.as_ref()) {
+        return refusal;
+    }
 
     let planner = match req.purpose {
         voice_realtime::RealtimePurpose::Conversation => {
@@ -10936,10 +10947,11 @@ fn resolved_lifecycle_project_id(
     let workspace_root = state
         .runtime
         .workspace_root_for(std::path::Path::new(workspace));
+    let below = Some(workspace).filter(|it| workspace_root != std::path::Path::new(it));
     let authoritative = workspace_root
         .to_str()
         .and_then(|root| state.runtime.owning_project_for_root(root))
-        .or_else(|| state.runtime.owning_project_for_root(workspace));
+        .or_else(|| state.runtime.owning_project_for_root(below?));
 
     let registered = match explicit {
         Some(id) => state
