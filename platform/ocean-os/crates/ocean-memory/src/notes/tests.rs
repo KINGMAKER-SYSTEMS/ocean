@@ -126,8 +126,56 @@ fn a_room_shares_with_nobody() {
         NOW,
     );
     assert!(matches!(own, Err(MemoryError::BadInput(_))));
-    let listed = store.list_notes(100).unwrap();
+    let listed = store.list_notes(&[], 100).unwrap();
     assert_eq!(listed.len(), 2, "{listed:?}");
+}
+
+#[test]
+fn the_owner_searches_all_notes_but_those_of_rooms_and_forgets_one() {
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let id = Uuid::new_v4();
+    let project = store.project_reach(id, None).unwrap();
+    let room = NoteReach::from(store.trusted_room_scope(&Room("one")).unwrap());
+    let secret = save(&mut store, &room, "The room deploys a phone.");
+    let phone = save_at(&mut store, &personal(), "Charge the phone.", NOW - 9);
+    let both = save_at(&mut store, &project, "Deployments to a phone.", NOW - 20);
+    save(&mut store, &project, "Deploys take an hour.");
+
+    let find = |store: &SqliteMemoryStore, typed| -> Vec<_> {
+        let found = store.list_notes(&words(typed), 25).unwrap();
+        found.into_iter().map(|note| note.text).collect()
+    };
+    // More of the words first, then the newest. A word that is not yet whole counts.
+    assert_eq!(
+        find(&store, "deploy pho"),
+        [
+            "Deployments to a phone.",
+            "Deploys take an hour.",
+            "Charge the phone."
+        ]
+    );
+    assert_eq!(find(&store, "deploym"), ["Deployments to a phone."]);
+    assert_eq!(find(&store, "zebra"), [""; 0]);
+    assert_eq!(find(&store, "\""), [""; 0]);
+    assert_eq!(store.list_notes(&words("phone"), 1).unwrap().len(), 1);
+
+    let listed = store.listed_note(&both.id).unwrap().unwrap();
+    assert_eq!((listed.project, listed.revision), (Some(id), 1));
+    let edit = MemoryEdit::Update("Deployments to two phones.");
+    let source = || Uuid::nil().into();
+    let edited = store.edit_note(&project, &both.id, 1, edit, source(), NOW);
+    assert_eq!(edited.unwrap(), 2);
+    // Somebody else changed it since the owner saw it.
+    let old = store.forget_listed(&both.id, 1, NOW);
+    assert!(matches!(old, Err(MemoryError::Conflict)));
+    store.forget_listed(&both.id, 2, NOW).unwrap();
+    store.forget_listed(&phone.id, 1, NOW).unwrap();
+    assert_eq!(find(&store, ""), ["Deploys take an hour."]);
+    for gone in [&both.id, &secret.id] {
+        let again = store.forget_listed(gone, 1, NOW);
+        assert!(matches!(again, Err(MemoryError::NotFound)));
+    }
+    assert_eq!(self::find(&mut store, &room, "phone").len(), 1);
 }
 
 /// A repository keeps the notes that it could use, whatever its project is later,
@@ -153,7 +201,7 @@ fn a_repository_that_changes_its_project_keeps_its_notes() {
         ["The product ships on Monday."]
     );
     // What came to the template since then cannot be edited from here either.
-    let later = store.list_notes(100).unwrap();
+    let later = store.list_notes(&[], 100).unwrap();
     let later = later.iter().find(|note| note.text.contains("sale"));
     let id = &later.unwrap().id;
     let forget = |store: &mut SqliteMemoryStore, id| {

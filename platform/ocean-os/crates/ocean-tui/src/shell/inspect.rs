@@ -1,6 +1,6 @@
-//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/rules`, `/lsp` and
-//! `/mcp`: what the daemon knows about the session, its folder, the tool servers or
-//! itself, to read and scroll through.
+//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/memory`, `/rules`,
+//! `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the tool
+//! servers or itself, to read and scroll through.
 
 use std::{
     ops::Range,
@@ -11,7 +11,7 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ocean_core::{
     extensions::ListedExtension, ContextBreakdown, DiffFile, FileChange, FolderRules, RulesFile,
-    SessionDiff, UntrustedSkills,
+    SavedNote, SessionDiff, UntrustedSkills,
 };
 use ratatui::{
     layout::Rect,
@@ -35,6 +35,8 @@ use super::{
 };
 
 mod extensions;
+mod memory;
+pub use memory::NoteKey;
 
 const NOT_MEASURED: &str = "Not measured yet. Ocean measures the window at each answer, except \
                             from models that run in their own command line program.";
@@ -46,6 +48,7 @@ pub enum Topic {
     Extensions,
     Changes,
     Jobs,
+    Memory,
     Rules,
     LanguageServers,
     ToolServers,
@@ -58,6 +61,7 @@ impl Topic {
             Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
             Self::Jobs => "JOBS",
+            Self::Memory => "MEMORY",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
             Self::ToolServers => "TOOL SERVERS",
@@ -66,7 +70,7 @@ impl Topic {
 
     fn widest(self) -> u16 {
         match self {
-            Self::Changes | Self::Jobs | Self::ToolServers => 120,
+            Self::Changes | Self::Jobs | Self::Memory | Self::ToolServers => 120,
             // The digest in a command stays on one line.
             Self::Extensions => 130,
             _ => 76,
@@ -80,6 +84,7 @@ pub enum Answer {
     Extensions(Vec<ListedExtension>),
     Changes(Changes),
     Jobs(Vec<Job>),
+    Memory(Vec<SavedNote>),
     Rules(FolderRules),
     LanguageServers(Vec<LspServer>),
     /// What `ocean mcp` says.
@@ -113,8 +118,9 @@ pub struct Panel {
     page: Page,
     /// The row at the top.
     scroll: usize,
-    /// The extension whose reason and command are shown.
+    /// The extension or note that is shown whole.
     selected: usize,
+    search: memory::Search,
     area: Rect,
 }
 
@@ -128,14 +134,21 @@ impl Panel {
             page: Page::default(),
             scroll: 0,
             selected: 0,
+            search: memory::Search::default(),
             area: Rect::default(),
         }
+    }
+
+    pub fn is(&self, topic: Topic) -> bool {
+        self.topic == topic
     }
 
     pub fn answered(&mut self, request: u64, answer: &Result<Arc<Answer>, String>) {
         if request == self.request {
             self.answer = Some(answer.clone());
             self.page = Page::default();
+            self.search.waits = false;
+            self.selected = self.selected.min(self.entries().saturating_sub(1));
         }
     }
 
@@ -221,9 +234,12 @@ impl Panel {
             self.page = self.lay_out(columns);
         }
         let rows = self.page.rows.len();
-        let height = u16::try_from(rows + 2)
-            .unwrap_or(u16::MAX)
-            .min(full.height.saturating_sub(4));
+        let height = match self.topic {
+            // It stays where it is while somebody types.
+            Topic::Memory => 30,
+            _ => u16::try_from(rows + 2).unwrap_or(u16::MAX),
+        };
+        let height = height.min(full.height.saturating_sub(4));
         self.area = Rect::new(
             full.x + (full.width - width) / 2,
             full.y + (full.height - height) / 2,
@@ -237,6 +253,11 @@ impl Panel {
         if let Some((_, file)) = files.rev().find(|(row, _)| *row <= self.scroll) {
             title += &format!("{} {} ", g("·", "-"), sanitize_line(file));
         }
+        let mut keys = Span::raw("");
+        if self.topic == Topic::Memory {
+            title += &self.searched(columns.saturating_sub(title.len()));
+            keys = colored(self.keys(), theme::COMMENT);
+        }
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme::EDGE).bg(theme::SLATE))
@@ -248,11 +269,13 @@ impl Panel {
                     .add_modifier(Modifier::BOLD),
             ));
         let end = rows.min(self.scroll + self.visible());
-        if end < rows || self.scroll > 0 {
-            let position = format!(" {}-{end} of {rows} ", self.scroll + 1);
+        let position = format!(" {}-{end} of {rows} ", self.scroll + 1);
+        let fits = keys.width() + position.len() <= columns;
+        if fits && (end < rows || self.scroll > 0) {
             let position = Span::styled(position, Style::default().fg(theme::COMMENT));
             block = block.title_bottom(Line::from(position).right_aligned());
         }
+        block = block.title_bottom(keys);
         let inner = block.inner(self.area);
         frame.render_widget(Clear, self.area);
         frame.render_widget(block, self.area);
@@ -278,6 +301,7 @@ impl Panel {
                 Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
                 Answer::Jobs(jobs) => page.jobs(jobs),
+                Answer::Memory(notes) => page.list_notes(notes, self.selected, &self.search),
                 Answer::Rules(rules) => page.rules(rules, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
                 Answer::ToolServers(said) => {
@@ -296,8 +320,8 @@ struct Page {
     rows: Vec<Line<'static>>,
     /// The changed files whose patch is shown, each with the row it starts at.
     files: Vec<(usize, String)>,
-    /// The rows of each extension.
-    extensions: Vec<Range<usize>>,
+    /// The rows of each extension or note.
+    entries: Vec<Range<usize>>,
 }
 
 impl Page {

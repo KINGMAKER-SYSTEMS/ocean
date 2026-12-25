@@ -243,6 +243,8 @@ mod room_summary;
 mod room_tools;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
+/// The routes of the saved notes.
+mod saved_notes;
 #[cfg(test)]
 mod scripted_model;
 mod session_diff;
@@ -1073,7 +1075,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/auth/providers/{provider}/logout",
             post(provider_auth::logout),
         )
-        .route("/v1/memory", get(memory_list))
+        .route("/v1/memory", get(saved_notes::list).post(saved_notes::save))
+        .route("/v1/memory/{id}/forget", post(saved_notes::forget))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
@@ -2351,6 +2354,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/models/pull",
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
+        "POST /v1/memory",
+        "POST /v1/memory/{id}/forget",
         "GET /v1/lsp",
         "GET /v1/hooks",
         "GET /v1/mcp/servers",
@@ -2574,6 +2579,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/models/pull",
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
+            "POST /v1/memory",
+            "POST /v1/memory/{id}/forget",
             "GET /v1/lsp",
             "GET /v1/hooks",
             "GET /v1/mcp/servers",
@@ -4365,21 +4372,6 @@ async fn sessions(
         Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
         Err(_) => Json(json!({"ok": false, "error": "session list task failed"})),
     }
-}
-
-/// `GET /v1/memory` — the operator's retained long-term memories and those of all
-/// projects (from the `retain` tool), newest first, for the TUI `/memory` picker.
-/// Read-only; a store that cannot be read yields an empty list.
-async fn memory_list(State(state): State<AppState>) -> Json<serde_json::Value> {
-    const CAP: usize = 500;
-    let runtime = state.runtime.clone();
-    let memories = tokio::task::spawn_blocking(move || runtime.list_memories(CAP)).await;
-    let memories = memories.ok().and_then(|memories| {
-        memories
-            .inspect_err(|error| tracing::warn!(%error, "no list of memories"))
-            .ok()
-    });
-    Json(json!({ "ok": true, "memories": memories.unwrap_or_default() }))
 }
 
 #[derive(serde::Deserialize)]
@@ -34294,7 +34286,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 207 = 158 (through local background Ollama preloading, #1026) plus
+        // 209 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34304,10 +34296,11 @@ esac
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
         // the two undo routes, the one that discards a refused room message, the
-        // two of an agent's renewal and the list of hooks.
+        // two of an agent's renewal, the list of hooks and the two that change
+        // saved notes.
         assert_eq!(
             banner.len(),
-            207,
+            209,
             "route baseline changed; review the manifest"
         );
 

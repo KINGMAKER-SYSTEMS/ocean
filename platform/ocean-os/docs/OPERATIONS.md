@@ -980,7 +980,15 @@ project. The notes of a room stay in the room.
 The first message of a chat tells the agent up to five notes that fit your question,
 with their chat, client, commit and age, as information and not as orders. A note that
 nobody used for half a year, or that names a file that is gone, comes last and says
-"check this". `/memory` in the terminal lists your own notes and those of all projects.
+"check this".
+
+`/memory` in the terminal lists your own notes and those of all projects, and searches
+them while you type. After ↑ or ↓, `x` forgets the chosen note once you say yes: no chat
+is told of it again, but old chats and backups still have its text. `/memory add <note>`
+saves one for the project of the terminal's folder, and `/memory add --personal <note>`
+for every project. When a note says nearly the same already, nothing is saved and that
+one is shown. Adding and forgetting need the owner's key, so they work only in a terminal
+on the computer that Ocean runs on. Connected devices neither see nor change the list.
 
 A repository keeps its notes when you register it as a project, give it another
 `origin` or move it on the same disk. Notes from then on belong to the new project.

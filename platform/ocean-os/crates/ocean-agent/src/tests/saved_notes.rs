@@ -4,6 +4,7 @@ use super::git_projects::Fixture;
 use super::session_goal::{bytes, goal_runtime, Requests};
 use super::*;
 use crate::{memory_tools::MemoryToolsFactory, notes::NoteChat};
+use ocean_core::{NoteResult, SavedNote};
 use serde_json::json;
 
 /// What an agent that works in this folder does with its notes.
@@ -94,10 +95,64 @@ async fn all_copies_of_a_repository_share_their_notes() {
         "{found}"
     );
 
-    let listed = fixture.runtime.list_memories(10).unwrap();
+    let listed = fixture.runtime.list_memories("", 10).unwrap();
     let projects: Vec<_> = listed.iter().map(|note| note.project.is_some()).collect();
     assert_eq!(projects.iter().filter(|project| **project).count(), 1);
     assert_eq!(listed.len(), 3);
+}
+
+/// What the owner adds in a folder reaches the chats there, and those of all projects
+/// without one. What the owner forgets reaches none.
+#[tokio::test]
+async fn the_owner_adds_and_forgets_notes() {
+    let fixture = with_store();
+    fixture.repository("app", Some("https://example.com/team/app"));
+    fixture.repository("other", None);
+    let app = PathBuf::from(fixture.path("app"));
+    std::fs::create_dir(app.join("src")).unwrap();
+    std::fs::write(app.join("src/parser.rs"), "").unwrap();
+    let runtime = &fixture.runtime;
+    let text = "The parser is in src/parser.rs, written by hand.";
+    let added = runtime.save_memory(text, Some(&app)).unwrap();
+    assert_eq!(added.result, NoteResult::Saved);
+    assert_eq!(added.memory.project.as_deref(), Some("app"));
+    let own = runtime.save_memory("Answers are short.", None).unwrap();
+    assert_eq!(own.memory.project, None);
+
+    let agent = Agent::of(runtime, &fixture.path("app")).await;
+    let found = agent.recall("parser answers").await;
+    assert!(found.contains("; written by the operator, "), "{found}");
+    assert!(found.contains("; the operator's own, today] "), "{found}");
+    let elsewhere = Agent::of(runtime, &fixture.path("other")).await;
+    let found = elsewhere.recall("parser answers").await;
+    assert!(
+        !found.contains("parser") && found.contains("short"),
+        "{found}"
+    );
+    std::fs::remove_file(app.join("src/parser.rs")).unwrap();
+    let found = agent.recall("parser").await;
+    assert!(found.contains("src/parser.rs is gone"), "{found}");
+
+    let again = runtime.save_memory(text, Some(&app)).unwrap();
+    assert_eq!(
+        (again.result, &again.memory),
+        (NoteResult::Known, &added.memory)
+    );
+    let close = "The parser is in src/parser.rs, written by Ana.";
+    let close = runtime.save_memory(close, Some(&app)).unwrap();
+    assert_eq!(
+        (close.result, &close.memory),
+        (NoteResult::Similar, &added.memory)
+    );
+    assert_eq!(runtime.list_memories("", 10).unwrap().len(), 2);
+    assert_eq!(runtime.list_memories("pars", 10).unwrap(), [added.memory]);
+
+    let SavedNote { id, revision, .. } = close.memory;
+    let old = runtime.forget_memory(id.clone(), revision + 1).unwrap_err();
+    let old = old.downcast_ref::<MemoryError>();
+    assert!(matches!(old, Some(MemoryError::Conflict)), "{old:?}");
+    runtime.forget_memory(id, revision).unwrap();
+    assert_eq!(agent.recall("parser").await, "(no memories match)");
 }
 
 /// Neither another `origin`, a move nor a registration takes a note away, and one

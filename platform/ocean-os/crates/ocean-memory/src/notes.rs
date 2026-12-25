@@ -12,6 +12,9 @@ use uuid::Uuid;
 use super::*;
 use crate::lifecycle::validate_text;
 
+mod list;
+pub use list::ListedNote;
+
 const DAY: i64 = 24 * 60 * 60;
 /// A note that nobody has used for so long may no longer be true.
 const UNUSED: i64 = 180 * DAY;
@@ -87,7 +90,8 @@ pub struct FoundNote {
     pub fact: RetainedFact,
     /// One of the operator's own, not of the chat's project or Room.
     pub personal: bool,
-    /// The chat that wrote the text as it is, and its client and commit.
+    /// The chat that wrote the text as it is, nil for the operator, and its client
+    /// and commit.
     pub chat: Option<String>,
     pub client: Option<String>,
     pub commit: Option<String>,
@@ -112,17 +116,6 @@ pub enum Retained {
     Known(RetainedFact),
     /// This one has four fifths of the words, so it is the one to edit.
     Similar(RetainedFact),
-}
-
-/// One line of the operator's list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListedNote {
-    pub id: MemoryId,
-    /// None for one of the operator's own.
-    pub project: Option<Uuid>,
-    pub kind: MemoryKind,
-    pub text: String,
-    pub updated_at: i64,
 }
 
 /// How well a note fits, and where it is.
@@ -459,38 +452,6 @@ impl SqliteMemoryStore {
             }
         }
         Err(MemoryError::NotFound)
-    }
-
-    /// The operator's own notes and those of all projects, the newest first. Those
-    /// of a Room stay in the Room.
-    pub fn list_notes(&self, limit: usize) -> Result<Vec<ListedNote>> {
-        let mut rows = self.conn.prepare(
-            "SELECT m.id, m.partition, m.kind, substr(t.text, 1, ?5), m.updated_at
-             FROM memory_text t JOIN memories m USING (partition, owner, id)
-             WHERE t.owner = ?1 AND (t.partition = ?2 OR substr(t.partition, 1, length(?3)) = ?3)
-                   AND length(CAST(m.id AS BLOB)) <= ?4
-             ORDER BY m.updated_at DESC, m.seq DESC LIMIT ?6",
-        )?;
-        let key = params![
-            LOCAL_OWNER,
-            OPERATOR_PARTITION,
-            PROJECT_PARTITION,
-            MAX_FACT_ID_BYTES as i64,
-            MAX_FACT_CHARS as i64,
-            clamp_page_limit(Some(limit)) as i64,
-        ];
-        let rows = rows.query_map(key, |row| {
-            let partition: String = row.get(1)?;
-            let project = partition.strip_prefix(PROJECT_PARTITION);
-            Ok(ListedNote {
-                id: MemoryId(row.get(0)?),
-                project: project.and_then(|id| id.parse().ok()),
-                kind: read_kind(row)?,
-                text: row.get(3)?,
-                updated_at: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 

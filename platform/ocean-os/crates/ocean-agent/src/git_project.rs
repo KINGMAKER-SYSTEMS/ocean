@@ -195,6 +195,14 @@ impl GitProjects {
         place
     }
 
+    /// The repositories of all folders that somebody asked about, also those that no
+    /// chat ran in.
+    pub(crate) fn seen(&self) -> Vec<Project> {
+        let known = self.known();
+        let checkouts = known.places.values().flat_map(|place| &place.checkout);
+        checkouts.map(Checkout::project).collect()
+    }
+
     fn kept(&self, folder: &str) -> Place {
         let kept = self.known().places.get(folder).cloned();
         kept.unwrap_or_else(|| self.read(folder))

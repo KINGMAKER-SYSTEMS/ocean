@@ -695,6 +695,10 @@ transcripts by session id.
   from typed admission evidence. A Room reads and writes its own notes only and is
   told none; it and a turn without memory lose the ordinary memory tools. Verify with
   `cargo test --locked -p ocean-agent --lib notes`.
+- `src/own_notes.rs`: the owner lists, adds and forgets notes, for the daemon's routes
+  after the owner's key. Such a note has the nil chat, and agents are told that the
+  operator wrote it, so nothing else may save one without a chat. Without a folder it is
+  one of the operator's own. The same command verifies it.
 - An opaque Room memory handle may carry `RoomMemoryAuthority`, attached by
   every daemon admission. All three memory tools invoke it before the mutex
   wait and again under the acquired memory guard before SQLite I/O, with fixed

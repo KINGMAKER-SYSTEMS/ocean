@@ -1,4 +1,4 @@
-//! The popup of `/connect` and `/devices`: a card that asks a person something,
+//! The popup of `/connect`, `/devices` and `/memory`: a card that asks a person something,
 //! and what makes a key press an answer to it.
 
 use std::time::{Duration, Instant};
@@ -57,12 +57,18 @@ impl Attention {
 }
 
 impl App {
+    /// The attention of each open card.
+    pub(super) fn cards(&mut self) -> impl Iterator<Item = &mut Attention> {
+        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
+        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
+        let forget = self.forget.iter_mut().map(|view| &mut view.attention);
+        connect.chain(devices).chain(forget)
+    }
+
     /// Once the keyboard has rested, a card stops asking for that. Returns whether
     /// one has just done so.
     pub(super) fn card_tick(&mut self) -> bool {
-        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
-        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
-        connect.chain(devices).fold(false, |dirty, card| {
+        self.cards().fold(false, |dirty, card| {
             let over = card.hurried && card.rested();
             card.hurried &= !over;
             dirty | over

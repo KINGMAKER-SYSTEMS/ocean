@@ -365,11 +365,17 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
-  panel is dropped. `/rules` is the one that can change something: `y` trusts the
+  panel is dropped. `/rules` and `/memory` can change something. In `/rules`, `y` trusts the
   project whose skills it counts, with the owner's key. A number that the provider
   did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/memory [words]` is a page of the same panel (`inspect/memory.rs`). Each letter goes
+  into the search, and the daemon answers it; the last list stays until then, and Enter
+  waits for it. Only after ↑ or ↓ does `x` mean the chosen note. `shell/app/memory.rs`
+  asks before it forgets one, in a card behind `Attention::counts`, and saves what
+  `/memory add [--personal] <note>` says. A note that says nearly the same is shown
+  instead. Verify `cargo test --locked -p ocean-tui memory` and `inspect`.
 - `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
   and shows its text in the same panel. A command goes on when the panel is
   closed, and its last line is also a notice. Add a command there, not here.
@@ -819,7 +825,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Dictation capture, non-blocking transcription, one-step cursor insertion, and
   `OCEAN_VOICE_SEND` auto-send:
   `cargo test -p ocean-tui -- transcri voice_send`.
-- Shell app helper regressions (pane geometry, truncation, memory badges,
+- Shell app helper regressions (pane geometry, truncation,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.

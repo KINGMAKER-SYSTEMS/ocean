@@ -74,15 +74,14 @@ pub use handoff::HandoffError;
 pub use hook_log::{Hooks, NotedRun};
 mod memory_tools;
 mod notes;
+mod own_notes;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
 mod web_search;
-pub use memory_tools::{
-    AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
-};
+pub use memory_tools::{AdmittedRoomMemory, RoomMemoryAuthority, RoomMemoryAuthorityError};
 pub use ocean_hooks::payload::Outcome as TurnEnding;
-pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
+pub use ocean_memory::{MemoryError, RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
 mod oauth_refresh;

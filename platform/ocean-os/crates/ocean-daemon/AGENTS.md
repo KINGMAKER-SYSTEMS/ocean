@@ -355,6 +355,11 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
+- `saved_notes.rs` serves `GET /v1/memory?q=`, which needs no key, and `POST /v1/memory`
+  and `POST /v1/memory/{id}/forget`, which need the owner's. A store that cannot be read
+  is a 500, never an empty list. A `cwd` that is no folder is refused, because its note
+  would count in every project. Connected devices get none of the three. Validate with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon saved_notes`.
 - `hooks.rs` serves `GET /v1/hooks`: the hooks, the mistakes in their settings and the last runs, all from `AgentRuntime::hooks`. It is readable without the owner's key, so it must never carry a command, an argument or the output of a hook. Validate with `cargo test --locked -p ocean-daemon --test step_hooks`.
 - `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. The other `/v1/mcp` routes (reload, test, login, logout) need the owner's key, checked before `ocean.toml` is read or anything starts. They hold no state either: a sign-in lives in `McpServers`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
 - A tool with an `explicit_permission_preview` needs a person who saw that

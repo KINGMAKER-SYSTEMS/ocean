@@ -12,7 +12,8 @@ partitions, schema compatibility, and ingest adapters.
 - `src/lib.rs` owns memory vocabulary, scoped store authority and migration.
 - `src/lifecycle.rs` owns text retention and explicit-ID edits in one scope.
 - `src/notes.rs` owns which notes a chat can use (`NoteReach`), finding them, and
-  saving one only once.
+  saving one only once. `src/notes/list.rs` has the owner's view of them: a list to
+  search, and forgetting one of it.
 - `src/text_index.rs` owns the table of words that a search uses.
 - `src/ingest.rs` owns existing evidence-to-memory ingestion.
 - `src/bin/ocean-memory-rollback.rs` owns the explicit offline legacy rollback
@@ -55,6 +56,9 @@ partitions, schema compatibility, and ingest adapters.
   comes before the operator's own among equals. A note that nobody has found or been
   told for 180 days (`memory_uses`), or that names a file that is gone, comes last with
   a `Doubt`. Only notes of a project remember files, and only with their folder.
+- The owner's list has all notes but those of the Rooms, and `forget_listed` finds a
+  note in that list only. Its search also takes a part of a word, because somebody is
+  still typing, and it is no use of a note: it does not touch `memory_uses`.
 - The same text is not saved twice, and one that shares four fifths of its words with
   another names that one instead.
 - `SCHEMA_VERSION` is `user_version` of `memory.sqlite`. Raise it only when an

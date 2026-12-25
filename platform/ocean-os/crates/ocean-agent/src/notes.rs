@@ -9,7 +9,7 @@ use ocean_memory::{Doubt, FoundNote, NoteQuery, NoteReach, NoteSource};
 use ocean_skills::TurnBrief;
 use uuid::Uuid;
 
-use crate::{memory_tools::MemoryToolsFactory, session::probe_git, AgentRuntime, MemoryView};
+use crate::{memory_tools::MemoryToolsFactory, session::probe_git, AgentRuntime};
 
 /// So many notes the first message tells, and so much of each, in characters.
 const TOLD: usize = 5;
@@ -39,6 +39,7 @@ pub(crate) fn words(question: &str) -> Vec<String> {
 /// Who saves a note, as Ocean knows it.
 #[derive(Debug, Clone)]
 pub(crate) struct NoteChat {
+    /// Nil when the owner saves it, and no chat.
     pub(crate) session_id: Uuid,
     /// As the sender calls itself.
     pub(crate) client: Option<String>,
@@ -89,8 +90,14 @@ pub(crate) fn origin(note: &FoundNote, now: i64) -> String {
     if let Some(client) = &note.client {
         origin += &format!("{client} ");
     }
-    if let Some(chat) = note.chat.as_ref().filter(|chat| !chat.is_empty()) {
-        origin += &format!("chat {}, ", first(chat, 8));
+    match note.chat.as_deref() {
+        None | Some("") => {}
+        Some(chat) if chat == Uuid::nil().to_string() => {
+            if !note.personal {
+                origin += "written by the operator, ";
+            }
+        }
+        Some(chat) => origin += &format!("chat {}, ", first(chat, 8)),
     }
     if let Some(commit) = &note.commit {
         origin += &format!("at {commit}, ");
@@ -198,30 +205,6 @@ impl AgentRuntime {
             .inspect_err(|error| tracing::warn!(%error, "no saved notes in this turn"))
             .ok()
     }
-
-    /// The operator's own notes and those of all projects, the newest first, for a
-    /// person to read. It waits for the disk.
-    pub fn list_memories(&self, limit: usize) -> anyhow::Result<Vec<MemoryView>> {
-        let Some(store) = &self.memory_factory else {
-            return Ok(Vec::new());
-        };
-        let notes = store.lock().list_notes(limit)?;
-        let known = self.list_projects_page(None, Some(usize::MAX))?.items;
-        let name = |id: Uuid| {
-            let project = known.iter().find(|project| project.id == id);
-            project.map_or_else(|| id.to_string(), |project| project.name.clone())
-        };
-        Ok(notes
-            .into_iter()
-            .map(|note| MemoryView {
-                id: note.id.0,
-                kind: note.kind.as_str().to_owned(),
-                text: note.text,
-                updated_at: note.updated_at,
-                project: note.project.map(name),
-            })
-            .collect())
-    }
 }
 
 #[cfg(test)]
@@ -280,6 +263,13 @@ mod tests {
             "the operator's own, tui chat 01234567, at abc1234, 40 days ago"
         );
         assert_eq!(doubt(&note), "");
+        note.personal = false;
+        note.client = None;
+        note.chat = Some(Uuid::nil().to_string());
+        assert_eq!(
+            origin(&note, 0),
+            "written by the operator, at abc1234, today"
+        );
         note.doubt = Some(Doubt::FileGone("src/lib.rs".into()));
         assert_eq!(doubt(&note), "; check this: src/lib.rs is gone");
     }

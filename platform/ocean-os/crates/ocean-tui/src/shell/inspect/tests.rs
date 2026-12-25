@@ -514,6 +514,82 @@ fn no_extensions_come_with_the_command_that_installs_one() {
     assert_eq!(open.command(), None);
 }
 
+fn note(text: &str, project: Option<&str>) -> SavedNote {
+    SavedNote {
+        id: text.into(),
+        revision: 1,
+        kind: "fact".into(),
+        text: text.into(),
+        updated_at: chrono::Utc::now().timestamp() - 3 * 24 * 60 * 60,
+        project: project.map(str::to_owned),
+    }
+}
+
+fn note_key(panel: &mut Panel, code: KeyCode) -> Option<NoteKey> {
+    panel.note_key(&KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+#[test]
+fn notes_are_searched_while_typing_and_the_chosen_one_is_shown_whole() {
+    let long = format!("Deploys take an hour. {}", "word ".repeat(40));
+    let notes = vec![
+        note("Phones are charged\n\nat night.", Some("ocean")),
+        note(&long, Some("a-project-with-a-long-name")),
+        note("Answers are short.", None),
+    ];
+    let mut open = panel(Topic::Memory, Answer::Memory(notes.clone()));
+    let rows = screen(&mut open, 100, 40);
+    assert!(rows[0].starts_with(" MEMORY search ▏ "), "{rows:#?}");
+    assert_eq!(
+        rows[1..4],
+        [
+            " Phones are charged",
+            " at night.",
+            " fact · only in ocean · 3d ago"
+        ]
+    );
+    assert!(rows[4].starts_with(" a-project-with-a-lon  Deploys take an hour. word"));
+    assert!(rows[4].ends_with('…'), "{rows:#?}");
+    assert_eq!(rows[5], " Answers are short.");
+    assert!(rows[29].starts_with(" ↑↓ choose · enter copy · esc close "));
+
+    // Every letter is for the search until a note is chosen, `q` and `x` too.
+    for letter in "qx".chars() {
+        let key = note_key(&mut open, KeyCode::Char(letter));
+        assert_eq!(key, Some(NoteKey::Search));
+    }
+    assert_eq!(
+        note_key(&mut open, KeyCode::Backspace),
+        Some(NoteKey::Search)
+    );
+    assert_eq!(open.wait_for(2), "q");
+    // Enter would copy a note of the list from before.
+    assert_eq!(note_key(&mut open, KeyCode::Enter), Some(NoteKey::Nothing));
+    open.answered(1, &Err("an old answer".into()));
+    let rows = screen(&mut open, 100, 40);
+    assert!(rows[0].starts_with(" MEMORY search q▏ "), "{rows:#?}");
+    assert_eq!(rows[1], " Phones are charged");
+    open.answered(2, &Ok(Arc::new(Answer::Memory(notes[1..].to_vec()))));
+    assert_eq!(note_key(&mut open, KeyCode::Enter), None);
+
+    assert_eq!(note_key(&mut open, KeyCode::Down), None);
+    press(&mut open, KeyCode::Down);
+    let rows = screen(&mut open, 100, 40);
+    assert_eq!(rows[3], " fact · in every project · 3d ago");
+    assert!(rows[29].starts_with(" x forget · enter copy · esc close "));
+    let asked = note_key(&mut open, KeyCode::Char('x'));
+    assert_eq!(asked, Some(NoteKey::Forget(notes[2].clone())));
+    // The list is one shorter afterwards.
+    open.answered(2, &Ok(Arc::new(Answer::Memory(notes[1..2].to_vec()))));
+    assert_eq!(open.note(), Some(&notes[1]));
+    note_key(&mut open, KeyCode::Char('z'));
+    assert_eq!(open.wait_for(3), "qz");
+    open.answered(3, &Ok(Arc::new(Answer::Memory(Vec::new()))));
+    let rows = screen(&mut open, 40, 12);
+    assert_eq!(rows[1], " No note has any of these words.");
+    assert!(rows[7].starts_with(" esc close "), "{rows:#?}");
+}
+
 #[test]
 fn a_failed_request_takes_the_place_of_the_loading_line() {
     let mut open = Panel::new(Topic::LanguageServers, 7, PathBuf::new());

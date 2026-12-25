@@ -267,9 +267,7 @@ impl Fixture {
 
     pub(super) fn press_after(&mut self, rest: Duration, key: KeyCode) {
         let long_ago = Instant::now().checked_sub(rest);
-        let connect = self.app.connect.iter_mut().map(|view| &mut view.attention);
-        let devices = self.app.devices.iter_mut().map(|view| &mut view.attention);
-        connect.chain(devices).for_each(|card| {
+        self.app.cards().for_each(|card| {
             card.resting_since = card.resting_since.and(long_ago);
         });
         self.at_once(key);

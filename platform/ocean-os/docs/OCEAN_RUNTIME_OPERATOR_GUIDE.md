@@ -1262,7 +1262,9 @@ POST   /v1/models/pull                    start a background Ollama download, 20
 GET    /v1/models/pull/{id}                read Ollama download progress and outcome
 
 # Memory and workspace intelligence
-GET    /v1/memory                         list retained long-term memories, yours and those of all projects
+GET    /v1/memory                         search saved notes, yours and those of all projects (?q=; without it the newest)
+POST   /v1/memory                         owner key: save a note { text, cwd } for the project of a folder, or without cwd for all
+POST   /v1/memory/{id}/forget             owner key: forget a note { revision }; 409 if its text has changed since
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools

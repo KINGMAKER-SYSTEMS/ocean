@@ -147,17 +147,6 @@ impl AdmittedRoomMemory {
     }
 }
 
-/// One saved note for a person to read, as in the terminal's `/memory`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct MemoryView {
-    pub id: String,
-    pub kind: String,
-    pub text: String,
-    pub updated_at: i64,
-    /// The name of the project it belongs to. None for one of the operator's own.
-    pub project: Option<String>,
-}
-
 pub(crate) fn is_memory_tool(name: &str) -> bool {
     matches!(name, "retain" | "recall" | "memory_edit")
 }
