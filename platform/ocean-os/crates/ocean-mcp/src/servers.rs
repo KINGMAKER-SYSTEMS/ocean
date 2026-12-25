@@ -12,6 +12,7 @@
 //! work already. Only a server that has forgotten our session says for certain
 //! that it did not; see [`send`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Duration, Instant};
 
@@ -33,7 +34,10 @@ use crate::transport::{
 };
 
 mod brave_search;
+mod owner;
 pub use brave_search::{BraveSearchError, BraveSearchHit};
+use owner::SignIns;
+pub use owner::{SignInPage, SignInState};
 
 /// How long one attempt to connect may take, up to the first tool list. A
 /// program started with `npx` may have to be downloaded first.
@@ -151,11 +155,11 @@ fn reason(error: &anyhow::Error) -> String {
 }
 
 /// One server as the owner sees it.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub name: String,
     /// `starting`, `ready`, `needs_sign_in`, `down` or `off`.
-    pub state: &'static str,
+    pub state: Cow<'static, str>,
     /// Why it is down.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -170,13 +174,13 @@ impl ServerStatus {
     fn new(name: &str, state: &State) -> Self {
         let mut status = Self {
             name: name.to_string(),
-            state: match &state.status {
+            state: Cow::Borrowed(match &state.status {
                 Status::Starting => "starting",
                 Status::Ready(_) => "ready",
                 Status::NeedsSignIn => "needs_sign_in",
                 Status::Down { .. } => "down",
                 Status::Off => "off",
-            },
+            }),
             reason: None,
             next_try_in_secs: None,
             tools: state
@@ -197,6 +201,7 @@ impl ServerStatus {
 pub struct McpServers {
     servers: Mutex<BTreeMap<String, Server>>,
     secrets: Secrets,
+    sign_ins: SignIns,
 }
 
 impl std::fmt::Debug for McpServers {
@@ -216,20 +221,24 @@ impl McpServers {
         Self {
             servers: Mutex::default(),
             secrets: Secrets { lookup, logins },
+            sign_ins: SignIns::default(),
         }
     }
 
     /// Start to sign in to the server `name`, whether or not it has a login.
     pub async fn sign_in(&self, name: &str) -> Result<SignIn> {
-        let (config, signed_in) = {
-            let servers = self.servers.lock().unwrap();
-            let server = servers.get(name).filter(|server| server.refused.is_none());
-            let server = server.context("there is no tool server of this name in use")?;
-            (server.config.clone(), server.signed_in.clone())
-        };
-        SignIn::begin(&config, &self.secrets.logins, signed_in)
+        let (config, connect_again) = self.usable(name)?;
+        SignIn::begin(&config, &self.secrets.logins, connect_again)
             .await
             .with_context(|| format!("cannot sign in to the tool server `{name}`"))
+    }
+
+    /// The settings of the server `name`, and how to have it connect again.
+    fn usable(&self, name: &str) -> Result<(McpServerConfig, Arc<Notify>)> {
+        let servers = self.servers.lock().unwrap();
+        let server = servers.get(name).filter(|server| server.refused.is_none());
+        let server = server.context("there is no tool server of this name in use")?;
+        Ok((server.config.clone(), server.connect_again.clone()))
     }
 
     /// Run exactly these servers from now on. `refused` are the names of entries
@@ -334,8 +343,8 @@ struct Server {
     config: McpServerConfig,
     /// Why the entry cannot be used.
     refused: Option<String>,
-    /// There is a new login: connect again.
-    signed_in: Arc<Notify>,
+    /// Connect again now: the login has changed, or the owner asks.
+    connect_again: Arc<Notify>,
     state: watch::Receiver<State>,
 }
 
@@ -353,7 +362,7 @@ impl Server {
         Self {
             config: old.map(|old| old.config).unwrap_or_default(),
             refused: Some(why),
-            signed_in: Arc::default(),
+            connect_again: Arc::default(),
             state,
         }
     }
@@ -377,20 +386,20 @@ impl Server {
             Status::Off
         };
         let (tell, state) = watch::channel(State { status, tools });
-        let signed_in = Arc::new(Notify::new());
+        let connect_again = Arc::new(Notify::new());
         if config.enabled {
-            let (config, signed_in) = (config.clone(), signed_in.clone());
+            let (config, connect_again) = (config.clone(), connect_again.clone());
             tokio::spawn(async move {
                 tokio::select! {
                     _ = tell.closed() => {}
-                    _ = keep_connected(&config, &secrets, &signed_in, &tell) => {}
+                    _ = keep_connected(&config, &secrets, &connect_again, &tell) => {}
                 }
             });
         }
         Self {
             config,
             refused: None,
-            signed_in,
+            connect_again,
             state,
         }
     }
@@ -400,7 +409,7 @@ impl Server {
 async fn keep_connected(
     config: &McpServerConfig,
     secrets: &Secrets,
-    signed_in: &Notify,
+    connect_again: &Notify,
     state: &watch::Sender<State>,
 ) {
     let server = &config.name;
@@ -418,7 +427,7 @@ async fn keep_connected(
                 let lost = tokio::select! {
                     lost = watch_connection(config, client, state) => lost,
                     // Perhaps as somebody else, for whom there are other tools.
-                    _ = signed_in.notified() => None,
+                    _ = connect_again.notified() => None,
                 };
                 let Some(error) = lost else {
                     // The server is there, perhaps started anew, and calls may be
@@ -455,7 +464,7 @@ async fn keep_connected(
         state.send_modify(|state| state.status = status);
         tokio::select! {
             _ = sleep(pause) => {}
-            _ = signed_in.notified() => {
+            _ = connect_again.notified() => {
                 backoff = Backoff::default();
                 state.send_modify(|state| state.status = Status::Starting);
             }

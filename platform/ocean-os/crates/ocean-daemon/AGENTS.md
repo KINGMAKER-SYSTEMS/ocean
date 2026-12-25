@@ -334,7 +334,7 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
-- `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
+- `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. The other `/v1/mcp` routes (reload, test, login, logout) need the owner's key, checked before `ocean.toml` is read or anything starts. They hold no state either: a sign-in lives in `McpServers`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
 - A tool with an `explicit_permission_preview` needs a person who saw that
   preview, in every approval mode. `check_explicit` marks the question
   `person_required`, always under a new permission id, and denies it when nobody

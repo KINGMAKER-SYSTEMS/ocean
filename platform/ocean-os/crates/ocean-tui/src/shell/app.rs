@@ -857,7 +857,7 @@ pub struct App {
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// The panel of `/context`, `/diff`, `/rules` and `/lsp`, when open.
+    /// The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`, when open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
@@ -1745,8 +1745,8 @@ impl App {
                 _ => return,
             }
         }
-        // The panel of `/context`, `/diff`, `/rules` and `/lsp` is modal and has
-        // no text sink, so a paste must not reach the composer beneath it.
+        // The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp` is modal and
+        // has no text sink, so a paste must not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
@@ -4600,6 +4600,7 @@ impl App {
                 self.memory_sel = 0;
             }
             Action::Inspect(topic) => self.open_inspect(*topic),
+            Action::Mcp(line) => self.run_mcp(line.clone()),
             Action::InspectLoaded { request, answer } => {
                 if let Some(panel) = &mut self.inspect {
                     panel.answered(*request, answer);
@@ -6701,9 +6702,7 @@ impl App {
             self.set_notice("no session yet — send a message first".into());
             return;
         }
-        self.inspect_request += 1;
-        let request = self.inspect_request;
-        self.inspect = Some(inspect::Panel::new(topic, request, Self::home_dir()));
+        let request = self.open_panel(topic);
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
@@ -6716,10 +6715,48 @@ impl App {
                     .session_diff(id)
                     .await
                     .map(|diff| Answer::Changes(diff.into())),
-                (Topic::Context | Topic::Changes, None) => return,
+                (Topic::Context | Topic::Changes, None) | (Topic::ToolServers, _) => return,
             };
             let answer = answer.map(Arc::new);
             let _ = tx.send(Action::InspectLoaded { request, answer });
+        });
+    }
+
+    /// Open an empty panel. Its answers carry the number that this gives back.
+    fn open_panel(&mut self, topic: Topic) -> u64 {
+        self.inspect_request += 1;
+        self.inspect = Some(inspect::Panel::new(
+            topic,
+            self.inspect_request,
+            Self::home_dir(),
+        ));
+        self.inspect_request
+    }
+
+    /// Run what was typed after `/mcp`. The panel shows all that it said so far. A
+    /// sign-in goes on when the panel is closed, so the end is a notice as well.
+    fn run_mcp(&mut self, line: String) {
+        let request = self.open_panel(Topic::ToolServers);
+        let url = self.client.base_url().to_owned();
+        let cwd = self.workspace_root.clone();
+        let tx = self.actions_tx.clone();
+        tokio::spawn(async move {
+            let said = std::sync::Mutex::new(String::new());
+            let say = |text: String| {
+                let mut said = said.lock().unwrap();
+                said.push_str(&text);
+                said.push('\n');
+                let answer = Ok(Arc::new(Answer::ToolServers(said.clone())));
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
+            if let Err(error) = ocean_cli::typed_mcp(&line, &url, &cwd, &say).await {
+                say(format!("{error:#}"));
+            }
+            let said = said.into_inner().unwrap();
+            let end = said.trim_end().lines().last().unwrap_or_default();
+            if !line.trim().is_empty() {
+                let _ = tx.send(Action::Status(end.to_owned()));
+            }
         });
     }
 

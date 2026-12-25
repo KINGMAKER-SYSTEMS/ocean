@@ -17452,7 +17452,7 @@ mod undo;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
 use tool_servers::ConfiguredServers;
-pub use tool_servers::ToolServers;
+pub use tool_servers::{without_value, ToolServers};
 
 #[cfg(test)]
 mod native_cli_tests {

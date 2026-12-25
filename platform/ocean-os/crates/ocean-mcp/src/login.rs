@@ -63,6 +63,20 @@ impl Logins {
         Ok(login.grant()?.map(|_| login))
     }
 
+    /// Forget the login for the server at `address`. Whether there was one. The
+    /// sign-in server is not told.
+    pub async fn remove(&self, address: &str) -> Result<bool> {
+        let Ok(address) = address.trim().parse() else {
+            return Ok(false);
+        };
+        let login = self.place(&address);
+        let known = parse(std::fs::read(&self.file))?.contains_key(&login.address);
+        if known {
+            login.replace(None, None).await?;
+        }
+        Ok(known)
+    }
+
     /// Whether a login could be added to the file.
     fn check(&self) -> Result<()> {
         parse(std::fs::read(&self.file)).map(drop)

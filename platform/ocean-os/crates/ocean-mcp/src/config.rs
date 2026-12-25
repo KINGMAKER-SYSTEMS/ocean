@@ -34,6 +34,7 @@ pub struct McpServerConfig {
     /// and identifies it in logs. Required, unique.
     pub name: String,
 
+    #[serde(skip_serializing_if = "is_default")]
     pub transport: McpTransportKind,
 
     /// The address of a server that is reached over HTTP.
@@ -45,11 +46,13 @@ pub struct McpServerConfig {
     pub command: Option<String>,
 
     /// Arguments to the executable. e.g. `["-y", "@modelcontextprotocol/server-brave-search"]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
 
     /// Names of environment variables this server needs (secrets). Resolved by
     /// name at spawn and injected into the child, which otherwise gets only a
     /// basic environment. NEVER put secret *values* here — names only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
 
     /// How long one tool call may run, in seconds. Without it the general tool
@@ -66,6 +69,7 @@ pub struct McpServerConfig {
     pub deny_tools: Vec<String>,
 
     /// Set false to keep an entry in the manifest but skip launching it.
+    #[serde(skip_serializing_if = "Clone::clone")]
     pub enabled: bool,
 
     /// Headers for every HTTP request, e.g. `Authorization = "Bearer ${TOKEN}"`.
@@ -116,7 +120,7 @@ impl Default for McpServerConfig {
 
 impl McpServerConfig {
     /// Where the server is, if it is reached over HTTP.
-    pub(crate) fn address(&self) -> Option<&str> {
+    pub fn address(&self) -> Option<&str> {
         let command = self.command.as_deref();
         self.url
             .as_deref()
@@ -141,6 +145,13 @@ impl McpServerConfig {
     pub(crate) fn call_limit(&self) -> Option<Duration> {
         self.timeout_secs
             .map(|secs| Duration::from_secs(secs.get().into()))
+    }
+
+    /// The names of the variables whose values the server needs.
+    pub fn variables(&self) -> Vec<&str> {
+        let headers = self.headers.values().filter_map(|value| named_value(value));
+        let env = self.env.iter().map(String::as_str);
+        env.chain(headers.map(|(_, name)| name)).collect()
     }
 
     /// Refuse settings that cannot work. An entry that is turned off only needs
@@ -249,6 +260,10 @@ impl McpServerConfig {
         }
         Ok(headers)
     }
+}
+
+fn is_default(kind: &McpTransportKind) -> bool {
+    *kind == McpTransportKind::default()
 }
 
 /// Anything else in a name, above all `__`, would make `mcp__<name>__<tool>`
@@ -458,6 +473,9 @@ mod tests {
                 .to_string();
             assert!(problem.contains("tools.env") && !problem.contains("hunter2"));
         }
+        let mut both = with("Bearer ${TOKEN}");
+        both.env = vec!["KEY".into()];
+        assert_eq!(both.variables(), ["KEY", "TOKEN"]);
         let error = with("Bearer ${OTHER}").resolve_headers(lookup).unwrap_err();
         assert_eq!(error.to_string(), "OTHER has no value");
     }

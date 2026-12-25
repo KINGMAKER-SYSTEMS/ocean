@@ -659,7 +659,7 @@ async fn a_server_that_wants_a_login_needs_a_sign_in() {
     let (servers, tools) = tools(&config(&address)).await;
     assert!(tools.is_empty());
     let status = &servers.status()[0];
-    assert_eq!((status.state, &status.reason), ("needs_sign_in", &None));
+    assert_eq!((&*status.state, &status.reason), ("needs_sign_in", &None));
 }
 
 #[tokio::test]
@@ -764,7 +764,7 @@ async fn a_refused_entry_is_down_with_its_reason_and_keeps_its_tools() {
     servers.apply(Vec::new(), refused.into());
     assert_eq!(names_of(&servers).await, before);
     for (status, name) in servers.status().iter().zip(["fake", "new"]) {
-        assert_eq!((status.name.as_str(), status.state), (name, "down"));
+        assert_eq!((status.name.as_str(), &*status.state), (name, "down"));
         assert_eq!(status.reason.as_deref(), Some("`command` is wrong"));
         assert_eq!(status.next_try_in_secs, None);
     }

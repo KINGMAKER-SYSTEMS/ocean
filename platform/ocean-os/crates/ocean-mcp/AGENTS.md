@@ -17,7 +17,8 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   address, a header or a sign-in holds a login.
 - `src/login.rs` keeps the logins of tool servers in `<config_dir>/mcp-logins.json`
   and renews them. `src/login/sign_in.rs` is how the owner makes one, begun with
-  `McpServers::sign_in`. The port and page the browser returns to are those of
+  `McpServers::sign_in`. `src/servers/owner.rs` is what the owner asks of the
+  running servers: a sign-in in the background, a sign-out, a test, a new try. The port and page the browser returns to are those of
   `ocean-oauth`, the private and whole file those of `ocean-providers`.
 - `src/result.rs` maps a `tools/call` result onto Ocean's content model.
 - `src/bin/ocean_mcp.rs` owns the `ocean-mcp serve` stdio bridge and read-only
@@ -95,6 +96,11 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   asked, and a sign-in server only if it names itself and supports PKCE with S256.
   All addresses must be HTTPS. Only a server on this machine may name addresses on
   this machine, and those may be HTTP.
+- Of each server only the last sign-in is kept, in memory. A new one or a sign-out
+  ends one that still waits. A sign-out tells the sign-in server nothing.
+- `retry` wakes the task of a server that is not ready; it never opens a connection
+  itself and leaves a ready one alone. `test` also has a ready server list its
+  tools, and calls it down if it does not, even if its task has not noticed yet.
 - A server with `tools.listChanged` gets one GET stream, opened after the
   handshake and reopened after 1 second, doubling to 5 minutes. A 405 or any
   other refusal ends it.

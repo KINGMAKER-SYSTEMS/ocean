@@ -444,6 +444,9 @@ pub enum Action {
     /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
     /// ask the daemon what it shows.
     Inspect(inspect::Topic),
+    /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
+    /// it says.
+    Mcp(String),
     /// The daemon's answer for the panel opened as number `request`.
     InspectLoaded {
         request: u64,

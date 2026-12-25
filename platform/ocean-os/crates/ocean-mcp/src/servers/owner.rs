@@ -1,0 +1,189 @@
+//! What the owner asks of the running servers: sign in, sign out, try again.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{Context, Result};
+use ocean_oauth::PastedCallback;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
+use tokio::time::{timeout_at, Instant};
+
+use super::{reason, send, McpServers, Server, ServerStatus, State, Status};
+use super::{CONNECT_TIMEOUT, STARTING_WAIT};
+use crate::client::{McpClient, McpUnavailable};
+use crate::transport::turned_away;
+
+/// The page where the owner agrees to a sign-in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignInPage {
+    pub authorize_url: String,
+    /// The host of that page. The tool server chose it, so show it to the owner.
+    pub host: String,
+}
+
+/// How the last sign-in to a server is going.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SignInState {
+    Pending,
+    Succeeded,
+    Failed { message: String },
+}
+
+/// The last sign-in to each server since the start.
+pub(super) type SignIns = Mutex<HashMap<String, Attempt>>;
+
+/// A sign-in on a task of its own. It ends when this is dropped.
+pub(super) struct Attempt {
+    pasted: PastedCallback,
+    ended: Arc<OnceLock<Result<(), String>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl McpServers {
+    /// Begin to sign in to the server `name` and wait for the owner in the
+    /// background. A sign-in to it that still waits ends.
+    pub async fn begin_sign_in(&self, name: &str) -> Result<SignInPage> {
+        // First, so that its port is free by the time the new one needs it.
+        self.sign_ins.lock().unwrap().remove(name);
+        let sign_in = self.sign_in(name).await?;
+        let page = SignInPage {
+            authorize_url: sign_in.authorize_url.clone(),
+            host: sign_in.host.clone(),
+        };
+        let pasted = sign_in.pasted();
+        let ended = Arc::new(OnceLock::new());
+        let tell = ended.clone();
+        let task = tokio::spawn(async move {
+            let result = sign_in.finish().await.map_err(|error| reason(&error));
+            let _ = tell.set(result);
+        });
+        let attempt = Attempt {
+            pasted,
+            ended,
+            task,
+        };
+        self.sign_ins.lock().unwrap().insert(name.into(), attempt);
+        Ok(page)
+    }
+
+    /// How the last sign-in to the server `name` is going. None if there was none.
+    pub fn sign_in_state(&self, name: &str) -> Option<SignInState> {
+        let sign_ins = self.sign_ins.lock().unwrap();
+        Some(match sign_ins.get(name)?.ended.get() {
+            None => SignInState::Pending,
+            Some(Ok(())) => SignInState::Succeeded,
+            Some(Err(message)) => SignInState::Failed {
+                message: message.clone(),
+            },
+        })
+    }
+
+    /// Take the address at which the owner's browser ended, if it runs on another
+    /// machine. An address that does not belong to this sign-in changes nothing.
+    pub fn paste(&self, name: &str, address: &str) -> Result<()> {
+        let sign_ins = self.sign_ins.lock().unwrap();
+        let attempt = sign_ins.get(name);
+        let attempt = attempt.context("no sign-in to this tool server is under way")?;
+        attempt.pasted.accept(address)
+    }
+
+    /// Forget the login of the server `name`, and end a sign-in to it. Whether
+    /// there was a login.
+    pub async fn sign_out(&self, name: &str) -> Result<bool> {
+        self.sign_ins.lock().unwrap().remove(name);
+        let (config, connect_again) = self.usable(name)?;
+        let Some(address) = config.address() else {
+            return Ok(false);
+        };
+        let removed = self.secrets.logins.remove(address).await?;
+        if removed {
+            connect_again.notify_one();
+        }
+        Ok(removed)
+    }
+
+    /// Let every server that is not ready try again now, and wait up to 10
+    /// seconds for that.
+    pub async fn retry(&self) {
+        let attempts: Vec<_> = {
+            let servers = self.servers.lock().unwrap();
+            servers.values().map(Server::retry).collect()
+        };
+        let deadline = Instant::now() + STARTING_WAIT;
+        for attempt in attempts {
+            let _ = timeout_at(deadline, attempt).await;
+        }
+    }
+
+    /// Connect to the server `name` unless it is ready, and have it list its tools
+    /// now. A server that does not is down in the answer. None if there is no
+    /// server of this name.
+    pub async fn test(&self, name: &str) -> Option<ServerStatus> {
+        let (attempt, mut state) = {
+            let servers = self.servers.lock().unwrap();
+            let server = servers.get(name)?;
+            (server.retry(), server.state.clone())
+        };
+        attempt.await;
+        let error = match state.borrow().client(name) {
+            Err(_) => None,
+            Ok(client) => {
+                let deadline = Instant::now() + CONNECT_TIMEOUT;
+                let list = |client: Arc<McpClient>| async move { client.list_tools().await };
+                let listed = send(&state, name, client.clone(), deadline, list).await;
+                listed.err().map(|error| (client, error))
+            }
+        };
+        if let Some((client, error)) = &error {
+            if turned_away(error) || error.is::<McpUnavailable>() {
+                // The connection is lost. Its task finds out what that means.
+                client.tools_changed_signal().notify_one();
+                let found = |state: &State| {
+                    let same =
+                        matches!(&state.status, Status::Ready(now) if Arc::ptr_eq(now, client));
+                    !same && state.is_settled()
+                };
+                let deadline = Instant::now() + STARTING_WAIT;
+                if let Ok(Ok(state)) = timeout_at(deadline, state.wait_for(found)).await {
+                    return Some(ServerStatus::new(name, &state));
+                }
+            }
+        }
+        let mut status = ServerStatus::new(name, &state.borrow());
+        if let Some((_, error)) = error {
+            status.state = "down".into();
+            status.reason = Some(reason(&error));
+        }
+        Some(status)
+    }
+}
+
+impl Server {
+    /// Let the server try again now, unless it is ready or trying already. Ends
+    /// when the attempt has.
+    fn retry(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut state = self.state.clone();
+        let waits = matches!(
+            state.borrow_and_update().status,
+            Status::NeedsSignIn | Status::Down { .. }
+        );
+        if waits {
+            self.connect_again.notify_one();
+        }
+        async move {
+            if waits {
+                let _ = state.changed().await;
+            }
+            let _ = state.wait_for(State::is_settled).await;
+        }
+    }
+}

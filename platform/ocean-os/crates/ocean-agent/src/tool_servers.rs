@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ocean_mcp::{Logins, McpServers, ServerStatus};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::WebSearchConfig;
 use crate::{AgentRuntime, Settings, SettingsProblem};
 
 /// Every tool server and its state.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ToolServers {
     pub servers: Vec<ServerStatus>,
     /// Why they may not be those of `ocean.toml`, as the last turn found it.
@@ -115,6 +115,13 @@ fn problems_of(settings: &Settings) -> Vec<SettingsProblem> {
         .collect()
 }
 
+/// Those of the variables that have no value in `tools.env`.
+pub fn without_value<'a>(config_dir: &Path, mut variables: Vec<&'a str>) -> Vec<&'a str> {
+    let values = crate::load_tools_env(config_dir);
+    variables.retain(|name| values.get(*name).is_none_or(String::is_empty));
+    variables
+}
+
 impl AgentRuntime {
     /// Get the tool servers ready for a turn, unless `cancel` stops it. `named`
     /// are the tools its agent asks for by name: the turn waits until their
@@ -148,6 +155,14 @@ impl AgentRuntime {
             .into_iter()
             .filter(|tool| servers.may_still_list(tool));
         unlisted.cloned().collect()
+    }
+
+    /// The tool servers after a look at `ocean.toml`, for what the owner asks of
+    /// them. None if this runtime connects to none.
+    pub fn current_tool_servers(&self) -> Option<Arc<McpServers>> {
+        let configured = self.tool_servers.as_ref()?;
+        configured.follow();
+        Some(configured.provider())
     }
 
     /// The tool servers in use and their states.

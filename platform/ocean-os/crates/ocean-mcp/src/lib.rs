@@ -39,5 +39,5 @@ pub use client::{McpClient, McpToolDef, PROTOCOL_VERSION};
 pub use config::{is_server_name, McpServerConfig, McpTransportKind};
 pub use login::{Logins, SignIn};
 pub use result::McpCallResult;
-pub use servers::{McpServers, ServerStatus};
+pub use servers::{McpServers, ServerStatus, SignInPage, SignInState};
 pub use transport::{HttpTransport, McpTransportError, StdioTransport, Transport};

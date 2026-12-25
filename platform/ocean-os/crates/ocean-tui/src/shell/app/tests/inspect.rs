@@ -137,6 +137,39 @@ async fn the_panel_shows_the_daemons_answer_or_its_refusal() {
 }
 
 #[tokio::test]
+async fn mcp_shows_what_the_command_says_and_its_end_as_a_notice() {
+    let servers = json!({"settings_problems": [], "servers": [
+        {"name": "notes", "state": "needs_sign_in", "tools": []},
+    ]});
+    let (client, server) = prepared_daemon(vec![("200 OK", servers.to_string())]).await;
+    let mut app = offline_app();
+    app.client = client;
+    app.dispatch(Action::Mcp(String::new()));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(shown.contains("TOOL SERVERS"), "{shown}");
+    assert!(
+        shown.contains("needs a sign-in: `/mcp login notes`"),
+        "{shown}"
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests[0].0, "GET /v1/mcp/servers HTTP/1.1");
+
+    app.dispatch(Action::Mcp("add 'notes".into()));
+    // Closed before it ends.
+    app.on_crossterm(key_event(KeyCode::Esc));
+    settle(&mut app).await;
+    settle(&mut app).await;
+    assert_eq!(app.status, "a quote is not closed");
+    assert!(app.inspect.is_none());
+
+    app.dispatch(Action::Mcp("forget notes".into()));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(shown.contains("Usage: /mcp"), "{shown}");
+}
+
+#[tokio::test]
 async fn the_open_panel_owns_the_input() {
     let mut app = offline_app();
     app.dispatch(Action::Inspect(Topic::Rules));
