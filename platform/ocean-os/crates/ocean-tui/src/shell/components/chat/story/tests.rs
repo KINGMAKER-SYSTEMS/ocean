@@ -67,6 +67,45 @@ fn finished(id: u128, output: &str, ok: bool) -> Action {
     }))
 }
 
+/// Nobody typed them, also not in the messages that a page brings later.
+#[test]
+fn a_wake_and_the_task_of_a_helper_show_who_wrote_them() {
+    let why = "Helper reader has ended: done.";
+    let woken = format!("{} {why}\n\nNobody wrote this message.", wake::MARKER);
+    let task = "<session_message id=\"1\" kind=\"task\" session=\"2\">\ncount the files\n\
+                </session_message>\nThis is a task from another session of Ocean.";
+    let rows = json!([
+        {"role": "user", "text": task},
+        {"role": "assistant", "text": "three"},
+        {"role": "user", "text": woken},
+        {"role": "assistant", "text": "They are three."},
+    ]);
+    let is_right = |turns: &[Turn]| {
+        let expected = [
+            matches!(&turns[0], Turn::Task(text) if text == "count the files"),
+            matches!(&turns[1], Turn::Assistant(_)),
+            matches!(&turns[2], Turn::Woken(text) if text == why),
+            matches!(&turns[3], Turn::Assistant(_)),
+        ];
+        expected == [true; 4]
+    };
+    let mut chat = opened(&session(0, rows.clone(), json!([])));
+    assert!(is_right(&chat.turns));
+    let shown = screen(&mut chat);
+    for line in [
+        "task from another chat: count the files",
+        "Ocean goes on: Helper reader",
+    ] {
+        assert!(shown.contains(line), "{shown}");
+    }
+
+    let newer = session(4, json!([{"role": "user", "text": "thanks"}]), json!([]));
+    let mut chat = opened(&newer);
+    let before = newer.transcript_start.unwrap();
+    assert!(chat.load_older(before, Some(&session(0, rows, json!([])))));
+    assert!(chat.turns.len() == 5 && is_right(&chat.turns));
+}
+
 /// Closed and opened again, a chat with an edit, a failed command, a switch of
 /// login and of model and a failed turn looks as it did.
 #[test]

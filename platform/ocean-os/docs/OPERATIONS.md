@@ -192,6 +192,11 @@ finished, and a restart of Ocean does not change it. Meanwhile you can
 - choose another model, which goes on at once;
 - write something else, which takes its place and has the unfinished work before it.
 
+A turn with which [Ocean woke the chat](SESSION_MESSAGES.md#wakes) waits in the same way.
+Commands in the background and helpers go on in any case. After a cancel nothing wakes the
+chat for them: what they left comes with your next message. To stop them as well, use
+`/stop` once the terminal no longer shows the wait.
+
 A login without credit, a rejected login and a model outside the plan do not come back by
 themselves, so nothing waits for those.
 
@@ -218,7 +223,8 @@ passes on.
 
 An agent and a room can have the same mark:
 
-- `local_only = true` in the `agent.toml` of an agent.
+- `local_only = true` in the `agent.toml` of an agent. It can be a
+  [helper](SESSION_MESSAGES.md#helpers) only of a chat that stays there too.
 - `PUT /v1/rooms/persistent/{key}/prefs` with `{"local_only":true}` for a room. Its
   agents and its summary then need a local model, so name one as `summarize` in
   `[roles]`.
@@ -475,8 +481,10 @@ No turn waits for this file. When it cannot be written, turns go on, `problems` 
 `/health` has `usage-not-saved`, and `usage_rows_lost` counts the rows that are
 missing. The daemon log has the reason. It is not in the [copies](#copies) yet.
 
-`/spend` in the terminal shows what this chat, today and the last seven days used,
-the cost for each login, and what is left of the limits. Two routes answer the same
+`/spend` in the terminal shows what this chat, today and the last seven days used, how
+much of that week [helpers](SESSION_MESSAGES.md#helpers) used, the cost for each login,
+and what is left of the limits. A helper is the client `ocean-helper`, and a chat that
+Ocean woke counts as itself. Two routes answer the same
 for other programs. They need `usage_rows` of `1` or more in `/health`.
 
 ```bash

@@ -271,11 +271,7 @@ async fn a_refused_message_never_reaches_a_model() {
             "the secret",
             "/",
             None,
-            None,
-            false,
-            None,
-            None,
-            None,
+            TurnProvenance::default(),
         );
     admitted.unwrap();
     let control = PromptControl::yolo(true);
@@ -292,6 +288,21 @@ async fn a_refused_message_never_reaches_a_model() {
     assert!(session.messages.is_empty());
 
     assert!(fixture.prompt("hello", None).await.ok);
+}
+
+/// Nobody has written what begins it, so there is no message that a hook could refuse.
+#[tokio::test]
+async fn a_wake_starts_a_chat_and_submits_no_message() {
+    let fixture = Fixture::new("", vec![vec![Content::text("Done.")]]);
+    let listeners = ["SessionStart", "UserPromptSubmit"].map(|event| fixture.listener(event));
+    let refuses = hook("UserPromptSubmit", "echo 'not now' >&2; exit 2");
+    fixture.settings(&(listeners.concat() + &refuses));
+    let request = fixture.request("[Ocean woke this chat] Job 1 has ended.", None);
+    let control = PromptControl::yolo(true).as_wake(true);
+    let answer = fixture.runtime.prompt(request, control).await;
+    assert!(answer.ok, "{}", answer.stderr);
+    let told = fixture.wait_for(1).await;
+    assert_eq!(told[0]["hook_event_name"], "SessionStart");
 }
 
 #[tokio::test]

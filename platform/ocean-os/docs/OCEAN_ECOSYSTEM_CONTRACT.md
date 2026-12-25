@@ -246,7 +246,15 @@ nothing. `POST /v1/messages/cancel` with `{"session_id": "<id>"}` stops all that
 session has running or waiting, and answers with the messages that it stopped, as
 in the list. That includes its [jobs](SESSION_MESSAGES.md#jobs), whose `kind` is
 `job`. `POST /v1/requests/{id}/cancel` stops the turn and does the same for its
-session, but its jobs go on. A message stays `running` until its turn has stopped.
+session, but its jobs go on. For a message that [waits for a
+provider](SESSION_MESSAGES.md#waiting-for-a-provider) it ends only that wait, and what the
+message has sent goes on, also when the same cancel comes again. A message stays `running` until its turn has stopped.
+
+A turn of the terminal, Zed or the Surface clients can send [helpers](SESSION_MESSAGES.md#helpers).
+Its message is then `waiting`, without a result, until they have reported, and ends with
+the text of its last turn. A turn that was sent without an id gets a message for this,
+under its turn id. A turn of another client waits only for the answer to a question,
+which comes only from an agent that [may ask](#answering-what-a-message-asks).
 
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
 without the pictures, the `decision_token` and the `client_context`. It never stores
@@ -282,7 +290,7 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
       "deadline_ms": null,          # when it has to be finished
       "not_before_ms": null,        # until when it waits
       "cancel_ms": null,            # when it was asked to stop
-      "question": null,             # always null for now
+      "question": null,             # what the turn asks, see below
       "permissions": [],            # this turn's part of GET /v1/permissions
       "result": {                   # null while the turn runs
         "text": "All tests pass now.\n",
@@ -298,7 +306,8 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
 - Without `after` the answer comes at once. With `after=<rev>&wait=<seconds>`
   (at most 55) it comes when the `rev` is another one, and otherwise when the
   time is up. The `rev` changes when the turn ends, is resumed after a restart or
-  asks for a permission, and when a permission is no longer pending. Always send
+  asks for a permission, when a permission is no longer pending, and when a question
+  is asked or closed. Always send
   the `rev` of the last answer, so that a caller who can do nothing about it is
   held again. A daemon that shuts down answers held requests at once.
 - Every state but `queued`, `running` and `waiting` is final. A turn that a program
@@ -318,8 +327,8 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   code, such as `provider_rejected`, and stays the same.
 - `free_again_ms` is there when no route could serve the turn and at least one will
   be back when its limit ends (`session_messages` of `6` or more). A program decides itself whether to send the work
-  again then. A person's chat in the terminal or the web app does it by itself: its
-  message is `waiting` with the reason `provider_limit`
+  again then. A person's chat in the terminal or the web app does it by itself, also when
+  Ocean had woken it: its message is `waiting` with the reason `provider_limit`
   ([design](SESSION_MESSAGES.md#waiting-for-a-provider)).
 - `result` is cleared 7 days after the turn. It is also null when Ocean stopped
   before it had saved the result. The session still has the text.
@@ -332,7 +341,40 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
 first and at most 200, without `rev`, `question`, `permissions` and `result`. It
 shows them as they are saved, so a turn can be final here a moment before its
 session is free.
-All three parameters are optional.
+All three parameters are optional. Questions are in this list too, with the `kind`
+`question` and the id of what asked as `parent_id`.
+
+### Answering what a message asks
+
+A turn that a program sends can stop and ask, if it runs as an `agent` whose
+`agent.toml` lists the tool `session_ask`. Any other never does, so a program that
+cannot answer has nothing to change. Use this when `GET /health` reports
+`session_messages` of `7` or more.
+
+The message is then `waiting` with the reason `question`, and its `question` is no
+longer `null`:
+
+```text
+"question": { "id": "7be2...", "text": "Which configuration is in use?",
+              "asked_ms": 1797940860412, "until_ms": 1798027260412 }
+
+POST /v1/messages/7be2.../answer    { "text": "The second one." }
+
+200 { "ok": true, "id": "7be2...", "answer": "The second one." }
+```
+
+- `POST` takes the id of the question, not that of the message. The first answer
+  counts. Whoever sends another one, or the same one again after a lost reply, gets
+  `200` with the first one.
+- Ocean then goes on with the message in a new turn of the same session. It runs as
+  the same agent on the same model, with the same `exact_model`, `thinking_level`,
+  `max_turns` and `guidance`, and nobody can approve anything in it. `result`
+  has the text of the last turn only.
+- Nobody has to answer. After `until_ms`, which is 24 hours later, the agent is told
+  that no answer came, and goes on without. An answer after that gets `409`
+  `question_closed`, and so does one for a message that was cancelled meanwhile.
+- `400` means that `text` is empty or has more than 32 KiB, and `404`
+  `message_not_found` that there is no such question.
 
 ### Events of note
 
@@ -363,7 +405,7 @@ timestamps, an append-only transcript, and an optional trigger policy. Its
 lifecycle is namespaced under `/v1/rooms/persistent`. Source of truth:
 `crates/ocean-core/src/lib.rs` (`Room`, `RoomKey`, `RoomParticipant`,
 `RoomMessage`, `RoomTriggerPolicy`, `RoomTriggerEvent`, `evaluate_trigger_policy`)
-and `crates/ocean-store` (`RoomStore` trait for lifecycle, inherent access-projection and outbox APIs, `RoomStoreError`).
+and `crates/ocean-store` (`RoomReader` for every read, `RoomWriter` and its `RoomStore` trait for every change, `RoomStoreError`).
 
 Routes (all registered by `room_routes()` in `crates/ocean-daemon/src/main.rs`; JSON routes use typed `{ ok, error }` bodies with 400 on a bad key and 404 on an unknown or soft-closed room; SSE is streaming; retry returns strict status codes). The table below is the COMPLETE room surface — one row per registered method and path, in the order `room_routes()` registers them — and it is executable, not descriptive: `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs` fails if the router registers a `/v1/rooms` route this table does not carry, if this table carries a row the router does not register (a wrong method is such a row), or if the rows fall out of registration order. `GET`/`PUT /v1/me`, the daemon owner identity, share the router group but are not room routes; `OCEAN_RUNTIME_OPERATOR_GUIDE.md` documents them beside the full daemon quick reference.
 
@@ -427,9 +469,10 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `PUT` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Replace the per-room agent overrides; empty fields clear them. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Case-insensitive chat-message body search (`?q=&limit=`), newest first. | Loopback trust only |
 | `GET` | `/v1/rooms/inbox` | Mentions of, and thread replies to, the local owner across the most recently active open rooms (`?limit=`). | Loopback trust only; "me" is daemon-derived |
+| `GET` | `/v1/rooms/changes` | SSE for a client that keeps the room list: `ready` when no later change can be missed (load the list then), and `room_change` `{ key, last_seq, read_seq, room }` for each room that changes, at most once a second per room. `room` is the row as `GET /v1/rooms/persistent` has it, or `null` once the room left the list; `last_seq` and `read_seq` are its `read_states`. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/prefs` | The local reader's per-room prefs `{ muted, archived, local_only }`; kept here, never federated. `local_only` keeps the room's agents and summary on models on the owner's own computers. | Loopback trust only; per-reader room state |
 | `PUT` | `/v1/rooms/persistent/{key}/prefs` | Replace the local reader's per-room prefs (strict body, 400 `invalid_request`); the mute is this reader's attention setting, not a room setting other members see. | Loopback trust only; per-reader room state — by design no operator gate, like the read cursor; the Surface writes it without the key |
-| `GET` | `/v1/rooms/persistent/{key}/events` | Merged SSE: the initial full `room_access` projection, then id-bearing `room_message` replay from `?after_seq=` or `Last-Event-ID`, plus the access, read-cursor and agent-run tails; open non-`call:` rooms only. | Loopback trust only |
+| `GET` | `/v1/rooms/persistent/{key}/events` | Merged SSE: the initial full `room_access` projection, then id-bearing `room_message` replay from `?after_seq=` or `Last-Event-ID`, plus the access, read-cursor and agent-run tails, and with `?list=true` also the events of `/v1/rooms/changes`; open non-`call:` rooms only. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/read-cursor` | The daemon-owned read-cursor projection for a Local room, or the mirrored upstream cursor for a Live room; other access states are 409 `room_read_cursor_unsupported`. | Loopback trust only; per-reader room state; the Live mirror rides the daemon-held room bearer (403 `membership_revoked` from upstream) |
 | `PATCH` | `/v1/rooms/persistent/{key}/read-cursor` | Advance the read cursor `{ read_seq }` monotonically and publish the `room_read_cursor` wake. | Loopback trust only; per-reader room state — by design no operator gate; same Live-room bearer rule as the read |
 | `POST` | `/v1/rooms/persistent/{key}/outbox/retry` | Durably requeue one locally-authored federated event `{ client_event_id }` still awaiting Bedrock confirmation; 202, and no network call of its own. | Loopback trust only (403 `room_access_revoked` for a revoked room) |
@@ -463,7 +506,7 @@ P2-C splits Local and federated intent authority at credential installation. Loc
 
 The daemon-only control plane adds owner invite creation, idempotent `{code, redemption_id, token}` recovery plus bodyless self-join, and ordered safe-agent registration. `OCEAN_FEDERATION_OWNER_TOKEN` is used only to register a Local room and is never surface-submitted. Every pending redemption survives restart; existing rooms start first, then a concurrency-four worker attempts every listed triple once. Registration keys are domain-separated SHA-256 over stable instance/room/agent identity and cross only in the daemon-to-Bedrock agent batch alongside the allowlisted public description/model/skill-count/subagent-name fields. Bearers cross only in daemon-authenticated Bedrock requests. Neither bearer nor registration key enters a surface request, projection, transcript, log, or error; local paths/tools/provider credentials and permission posture never cross Bedrock.
 
-**Merged SSE** (`GET /v1/rooms/persistent/{key}/events`) delivers both `room_access` and `room_message` frames on a single stream. The initial frame is a full `room_access` projection (no `event.id`) reflecting the committed access state; `room_message` replay follows via `Last-Event-ID` (numeric or 400, wins over `after_seq`). Post-commit, the tail sends access-update frames on a dedicated `RoomAccessWakeBus` and unchanged id-bearing message frames on `RoomWakeBus` — separate buses so heavy transcript traffic never back-pressures access subscribers. Both bus wake hints are payload-free; relevant and lagged hints reread from SQLite. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404; `call:` rooms return the typed unsupported rejection.
+**Merged SSE** (`GET /v1/rooms/persistent/{key}/events`) delivers both `room_access` and `room_message` frames on a single stream. The initial frame is a full `room_access` projection (no `event.id`) reflecting the committed access state; `room_message` replay follows via `Last-Event-ID` (numeric or 400, wins over `after_seq`). Each open stream has one task. After a change is saved, a hint reaches only the streams of its room; it carries no content, and the task rereads SQLite, also after hints that it missed. `room_read_cursor` and `room_agent_run` frames follow the same way. With `list=true` the `ready` and `room_change` events of `GET /v1/rooms/changes` come on the same stream, also before the first `room_access`, so that a browser needs one connection for a room and the list. A stream stays open after its room is closed and gets no message after the marker. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404; `call:` rooms return the typed unsupported rejection.
 
 ## Implementation Anchors
 

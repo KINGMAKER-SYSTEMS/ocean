@@ -41,7 +41,7 @@ use super::{
 use axum::Json;
 use ocean_agent::SessionOperationLease;
 use ocean_agent_sdk::{
-    AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, AgentTurnStatus,
+    AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, AgentTurnStatus, ThinkingLevel,
 };
 pub(crate) use ocean_core::CONTINUATION_MARKER;
 use ocean_core::{PendingContinuation, RequestId, SessionId, CONTINUATION_IN_FULL};
@@ -251,6 +251,7 @@ async fn continue_one(
             return ContinuationOutcome::Refused("recheck_failed".into());
         }
     };
+    let thinking_level = owed.thinking_level.as_deref();
     // Keep the same lease through durable admission so newer work cannot slip in.
     let request = AgentTurnRequest {
         session_id: Some(AgentSessionId(session_id)),
@@ -261,6 +262,7 @@ async fn continue_one(
         agent: owed.agent.clone(),
         require_named_agent: owed.agent_strict,
         exact_model: owed.exact_model.is_some(),
+        thinking_level: thinking_level.and_then(ThinkingLevel::from_name),
         ..Default::default()
     };
     let device = owed.device.clone();

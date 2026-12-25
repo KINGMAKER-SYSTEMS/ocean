@@ -6,7 +6,7 @@
 use ocean_core::RoomKey;
 use rusqlite::{params, OptionalExtension};
 
-use super::{Result, RoomStoreError, SqliteRoomStore};
+use super::{Result, RoomReader, RoomStoreError, RoomWriter};
 
 pub(super) const ROOM_LOCAL_ONLY_DDL: &str = r#"
     CREATE TABLE IF NOT EXISTS room_local_only (
@@ -14,7 +14,7 @@ pub(super) const ROOM_LOCAL_ONLY_DDL: &str = r#"
     );
 "#;
 
-impl SqliteRoomStore {
+impl RoomReader {
     /// Whether what this open room sends to a model stays on the owner's computers.
     pub fn room_local_only(&self, key: &RoomKey) -> Result<bool> {
         if !self.room_is_open(key)? {
@@ -30,7 +30,9 @@ impl SqliteRoomStore {
             .optional()?;
         Ok(marked.is_some())
     }
+}
 
+impl RoomWriter {
     pub fn set_room_local_only(&mut self, key: &RoomKey, local_only: bool) -> Result<()> {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
@@ -48,7 +50,7 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomStore as _;
+    use crate::{RoomStore as _, SqliteRoomStore};
     use chrono::Utc;
 
     #[test]

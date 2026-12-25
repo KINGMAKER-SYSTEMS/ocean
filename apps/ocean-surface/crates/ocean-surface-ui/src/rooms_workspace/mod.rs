@@ -37,6 +37,7 @@ mod threads;
 mod working_directory;
 mod workspace_binding;
 
+use futures_util::future::AbortHandle;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -197,11 +198,18 @@ pub fn RoomsWorkspace(
     let show_left_rail = RwSignal::new(false);
 
     // Refresh owner identity and room list when bootstrap resolves the origin.
+    let list_follower = StoredValue::new(None::<AbortHandle>);
+    let stop_following = move || {
+        if let Some(Some(follower)) = list_follower.try_update_value(Option::take) {
+            follower.abort();
+        }
+    };
     Effect::new(move |_| {
         let _origin = rooms.url.get();
         rooms.sync_room_origin();
         rooms.fetch_me();
-        rooms.fetch_rooms();
+        stop_following();
+        list_follower.set_value(Some(rooms.follow_list()));
     });
 
     // ── Center-rail: composer signal + focus/scroll refs ────────────────
@@ -416,7 +424,6 @@ pub fn RoomsWorkspace(
     // of following.
     let transcript_follow_pinned = RwSignal::new(true);
     let pending_read_advance = RwSignal::new(None::<ReadAdvanceRequest>);
-    let refresh_handle = RwSignal::new(None::<IntervalHandle>);
     Effect::new(move |prev: Option<Option<u64>>| {
         let newest = transcript.with(|rows| room_messages::newest_conversation_seq(rows));
         let open_key = rooms.open_key.get();
@@ -564,23 +571,8 @@ pub fn RoomsWorkspace(
         }));
     };
 
-    Effect::new(move |_| {
-        if refresh_handle.get().is_none() {
-            let rooms = rooms;
-            let handle = leptos::prelude::set_interval_with_handle(
-                move || rooms.fetch_rooms_silent(),
-                std::time::Duration::from_secs(8),
-            )
-            .expect("rooms refresh interval");
-            refresh_handle.set(Some(handle));
-        }
-    });
-
     Owner::on_cleanup(move || {
-        if let Some(Some(handle)) = refresh_handle.try_get_untracked() {
-            handle.clear();
-        }
-        refresh_handle.try_set(None);
+        stop_following();
         // Rooms is parent-owned: hiding this workspace does not dispose its
         // signals. Retire callbacks and native decisions on every exit path.
         rooms.close_room();

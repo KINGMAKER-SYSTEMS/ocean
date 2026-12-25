@@ -38,8 +38,9 @@ async fn a_wake_changes_nothing_in_the_chat_it_arrives_in() {
         "agentsworld-chat",
         "agentsworld-thread",
     ] {
-        let turns = chat(&[name, "agentsworld-wake", "ocean-daemon-restart", name]).await;
-        assert_eq!(names(&turns), [name; 4]);
+        let wakes = ["agentsworld-wake", "ocean-daemon-restart", "ocean-wake"];
+        let turns = chat(&[&[name][..], &wakes, &[name]].concat()).await;
+        assert_eq!(names(&turns), [name; 5]);
         let text = format!("[{}] go on", clients::client(Some(name)).flag);
         let (first, before) = &turns[0];
         for (request, detail) in &turns {

@@ -50,7 +50,7 @@ pub(crate) fn send_request(mail: ocean_store::ReservedRoomMail) -> MailSendReque
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use chrono::Utc;
     use ocean_core::{RoomKey, RoomMailDraftDecision, RoomMailDraftKind};
@@ -60,9 +60,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::persistent_rooms::{
-        dispatch_approved_room_mail, MailDispatchOutcome, RoomStoreHandle,
-    };
+    use crate::persistent_rooms::{dispatch_approved_room_mail, MailDispatchOutcome};
+    use crate::rooms::Rooms;
 
     #[derive(Default)]
     struct FakeTransport {
@@ -106,10 +105,7 @@ mod tests {
         }
     }
 
-    fn setup(
-        kind: RoomMailDraftKind,
-        decision: RoomMailDraftDecision,
-    ) -> (RoomStoreHandle, RoomKey, String) {
+    fn setup(kind: RoomMailDraftKind, decision: RoomMailDraftDecision) -> (Rooms, RoomKey, String) {
         let mut store = SqliteRoomStore::open_in_memory().unwrap();
         let room = RoomKey::new("mail-room");
         store
@@ -140,7 +136,7 @@ mod tests {
                 .unwrap(),
             MailDraftDecisionOutcome::Decided(_)
         ));
-        (Arc::new(Mutex::new(store)), room, version.version_id)
+        (Rooms::new(store), room, version.version_id)
     }
 
     #[tokio::test]
@@ -212,21 +208,21 @@ mod tests {
             setup(RoomMailDraftKind::Compose, RoomMailDraftDecision::Approve);
         // A later immutable version supersedes the approved version.
         rooms
-            .lock()
-            .unwrap()
-            .put_room_mail_draft_version(
-                &room,
-                &RoomMailDraftInput {
-                    draft_id: "draft".into(),
-                    agent_member_id: "kobe".into(),
-                    run_id: "run-2".into(),
-                    kind: RoomMailDraftKind::Compose,
-                    recipient: "other@example.test".into(),
-                    subject: "Changed".into(),
-                    body: "Changed".into(),
-                },
-                Utc::now(),
-            )
+            .write(|store| {
+                store.put_room_mail_draft_version(
+                    &room,
+                    &RoomMailDraftInput {
+                        draft_id: "draft".into(),
+                        agent_member_id: "kobe".into(),
+                        run_id: "run-2".into(),
+                        kind: RoomMailDraftKind::Compose,
+                        recipient: "other@example.test".into(),
+                        subject: "Changed".into(),
+                        body: "Changed".into(),
+                    },
+                    Utc::now(),
+                )
+            })
             .unwrap();
         assert_eq!(
             dispatch_approved_room_mail(&rooms, Some(&fake), enabled, &room, "draft", &version)
@@ -250,34 +246,34 @@ mod tests {
             MailDispatchOutcome::AlreadyAttempted
         );
         let second = rooms
-            .lock()
-            .unwrap()
-            .put_room_mail_draft_version(
-                &room,
-                &RoomMailDraftInput {
-                    draft_id: "second".into(),
-                    agent_member_id: "kobe".into(),
-                    run_id: "run-2".into(),
-                    kind: RoomMailDraftKind::Compose,
-                    recipient: "two@example.test".into(),
-                    subject: "Two".into(),
-                    body: "Two".into(),
-                },
-                Utc::now(),
-            )
+            .write(|store| {
+                store.put_room_mail_draft_version(
+                    &room,
+                    &RoomMailDraftInput {
+                        draft_id: "second".into(),
+                        agent_member_id: "kobe".into(),
+                        run_id: "run-2".into(),
+                        kind: RoomMailDraftKind::Compose,
+                        recipient: "two@example.test".into(),
+                        subject: "Two".into(),
+                        body: "Two".into(),
+                    },
+                    Utc::now(),
+                )
+            })
             .unwrap();
         let card = ocean_store::room_mail_draft_card_of(&second);
         rooms
-            .lock()
-            .unwrap()
-            .decide_room_mail_draft(
-                &room,
-                &card,
-                RoomMailDraftDecision::Approve,
-                "owner",
-                "operator",
-                Utc::now(),
-            )
+            .write(|store| {
+                store.decide_room_mail_draft(
+                    &room,
+                    &card,
+                    RoomMailDraftDecision::Approve,
+                    "owner",
+                    "operator",
+                    Utc::now(),
+                )
+            })
             .unwrap();
         assert_eq!(
             dispatch_approved_room_mail(

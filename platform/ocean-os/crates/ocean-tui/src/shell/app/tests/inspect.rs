@@ -361,9 +361,12 @@ async fn spend_shows_what_was_used_and_then_what_is_left() {
             "nano_usd": nano_usd, "total_ms": 1,
         })
     };
+    // One of the questions is by client.
+    let mut helpers = sums(3, 450_000_000);
+    helpers["client"] = json!(ocean_core::clients::HELPER);
     let report = |total: Value| {
         let usage = json!({
-            "by": "login", "since_ms": 0, "total": total, "groups": [], "left_out": 0,
+            "by": "client", "since_ms": 0, "total": total, "groups": [helpers], "left_out": 0,
         });
         ("200 OK", json!({"ok": true, "usage": usage}).to_string())
     };
@@ -377,6 +380,7 @@ async fn spend_shows_what_was_used_and_then_what_is_left() {
         report(sums(12, 1_230_000_000)),
         report(sums(12, 1_230_000_000)),
         report(sums(12, 1_230_000_000)),
+        report(sums(12, 1_230_000_000)),
         ("200 OK", limits.to_string()),
     ])
     .await;
@@ -386,7 +390,14 @@ async fn spend_shows_what_was_used_and_then_what_is_left() {
     app.dispatch(Action::Inspect(Topic::Spend));
     settle(&mut app).await;
     let shown = render_app_to_string(&mut app, 100, 40);
-    for text in ["This chat ", "Today ", "Seven days ", "$1.23", "asking…"] {
+    for text in [
+        "This chat ",
+        "Today ",
+        "Seven days ",
+        "$1.23",
+        "· helpers      $0.45",
+        "asking…",
+    ] {
         assert!(shown.contains(text), "{text}\n{shown}");
     }
     settle(&mut app).await;
@@ -396,8 +407,13 @@ async fn spend_shows_what_was_used_and_then_what_is_left() {
 
     let mut requests: Vec<String> = server.await.unwrap().into_iter().map(|it| it.0).collect();
     assert_eq!(requests.pop().unwrap(), "GET /v1/limits HTTP/1.1");
-    // The three questions about sums arrive in any order.
+    // The questions about sums arrive in any order.
     requests.sort();
+    let by_client = requests.remove(0);
+    assert!(
+        by_client.starts_with("GET /v1/usage?by=client&since="),
+        "{by_client}"
+    );
     let of_chat = format!("GET /v1/usage?by=login&since=0&session={} HTTP/1.1", id(7));
     assert_eq!(requests.remove(0), of_chat);
     let since = |line: &str| -> i64 {
@@ -420,7 +436,7 @@ async fn spend_shows_what_was_used_and_then_what_is_left() {
 
 #[tokio::test]
 async fn spend_says_that_the_daemon_is_too_old() {
-    let (client, server) = prepared_daemon(vec![("404 Not Found", String::new()); 2]).await;
+    let (client, server) = prepared_daemon(vec![("404 Not Found", String::new()); 3]).await;
     let mut app = offline_app();
     app.client = client;
     app.dispatch(Action::Inspect(Topic::Spend));

@@ -97,6 +97,41 @@ async fn a_while() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// Nobody wrote anything in that turn, so the next message of the person has the call.
+#[tokio::test]
+async fn the_answer_to_a_wake_costs_no_title() {
+    let folder = tempfile::tempdir().unwrap();
+    let provider = Provider::new(&[], 2);
+    let rt = chat_runtime(folder.path(), &provider);
+    let id = SessionId::new_v4();
+    turn(&rt, id, "can you please look at this", "tui").await;
+    until("the call that fails", || provider.calls() == 1).await;
+    let lease = rt.session_operation(id).await;
+    let mut never_asked = session::load(&rt.config_dir, id).unwrap();
+    never_asked.title_calls = 0;
+    session::save(&rt.config_dir, &never_asked).unwrap();
+
+    let prompt = format!("{} Job 1 has ended.\n\nGo on.", ocean_core::wake::MARKER);
+    let mut request = prompt_req(&prompt, Some(id));
+    let turn_id = RequestId::new_v4();
+    request.request_id = Some(turn_id);
+    request.client_type = Some("ocean-wake".into());
+    let provenance = TurnProvenance {
+        origin: Some(TURN_ORIGIN_WAKE.into()),
+        ..Default::default()
+    };
+    rt.record_provenanced_turn_started_with_lease(&lease, turn_id, &prompt, None, provenance)
+        .unwrap();
+    let control = PromptControl::yolo(true).as_wake(true);
+    let answer = rt.prompt_with_lease(request, control, &lease).await;
+    assert!(answer.ok, "{}", answer.stderr);
+    drop(lease);
+    a_while().await;
+    assert_eq!(provider.calls(), 1);
+    turn(&rt, id, "and what is left?", "tui").await;
+    until("the call of the next message", || provider.calls() == 2).await;
+}
+
 #[tokio::test]
 async fn a_chat_gets_a_title_and_later_a_better_one() {
     let folder = tempfile::tempdir().unwrap();

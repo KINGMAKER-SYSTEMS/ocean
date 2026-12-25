@@ -14,10 +14,10 @@ use ocean_core::{
     bounded_prose, RoomArtifact, RoomArtifactState, RoomAttachment, RoomKey, RoomMessage,
     RoomParticipant,
 };
-use ocean_store::{ContextPolicy, SqliteRoomStore, ROOM_SUMMARY_ID};
+use ocean_store::{ContextPolicy, RoomReader, ROOM_SUMMARY_ID};
 
 use crate::persistent_rooms::{
-    rendered_author_id, room_history_text, room_message_at_seq, with_rooms, SCHEDULED_TURN_SEQ,
+    rendered_author_id, room_history_text, room_message_at_seq, SCHEDULED_TURN_SEQ,
 };
 use crate::room_agent_authority::{self, AdmissionTrigger, RoomAgentAdmission};
 use crate::AppState;
@@ -53,7 +53,7 @@ pub(super) fn admitted_context(
     triggered_by_seq: u64,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> RoomContext {
-    with_rooms(state, |store| {
+    state.rooms.read(|store| {
         let current = !cancel.is_cancelled()
             && room_agent_authority::current_binding_on(
                 store,
@@ -78,7 +78,7 @@ pub(super) fn admitted_context(
 }
 
 fn read(
-    store: &SqliteRoomStore,
+    store: &RoomReader,
     room: &RoomKey,
     policy: ContextPolicy,
     ask: Option<u64>,

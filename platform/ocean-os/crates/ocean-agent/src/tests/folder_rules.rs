@@ -1,4 +1,4 @@
-use super::session_goal::{bytes, goal_runtime, turn_in, Requests};
+use super::session_goal::{bytes, goal_runtime, Requests};
 use super::*;
 use ocean_protocol::{AssistantMessageEvent, AssistantMessageEventStream, Context, StreamOptions};
 use serde_json::json;
@@ -54,10 +54,15 @@ async fn an_agent_at_the_root_is_told_the_rule_of_a_file_once() {
 
     let reader = Arc::<Reader>::default();
     let chat = SessionId::new_v4();
-    for prompt in ["one", "two"] {
+    for (prompt, is_wake) in [("one", false), ("two", false), ("Job 1 has ended.", true)] {
         let mut runtime = goal_runtime(config.path(), &Arc::<Requests>::default());
         runtime.set_test_turn_provider(reader.clone());
-        turn_in(&runtime, chat, prompt, "tui", &project).await;
+        let mut request = prompt_req(prompt, Some(chat));
+        request.cwd = project.display().to_string();
+        request.client_type = Some("tui".into());
+        let control = PromptControl::yolo(true).as_wake(is_wake);
+        let answer = runtime.prompt(request, control).await;
+        assert!(answer.ok, "{prompt}: {}", answer.stderr);
         let detail = runtime.session_detail(chat).unwrap();
         let shown = detail.transcript.iter().any(|row| row.text.contains(rule));
         assert!(!shown, "a person did not write it");
@@ -68,7 +73,7 @@ async fn an_agent_at_the_root_is_told_the_rule_of_a_file_once() {
         .iter()
         .map(|request| bytes(&request.messages).matches(rule).count())
         .collect();
-    assert_eq!(held, [0, 1, 1, 1, 1, 1]);
+    assert_eq!(held, [0, 1, 1, 1, 1, 1, 1, 1, 1]);
     let Some(Message::User { content, .. }) = requests[1].messages.last() else {
         panic!("the note comes last")
     };

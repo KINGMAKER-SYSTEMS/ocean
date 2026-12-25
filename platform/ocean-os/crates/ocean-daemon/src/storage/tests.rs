@@ -120,7 +120,7 @@ impl Ocean {
             places: Arc::new(places),
             home: Some(home),
             limit: Some(limit),
-            jobs: Jobs::new(store, Arc::default(), Some(place), stop.clone()),
+            jobs: Jobs::new(store, Default::default(), Some(place), stop.clone()),
             undo: None,
             stop,
             report: Box::leak(Box::new(Report::new())),
@@ -264,10 +264,12 @@ fn add_job(store: &SessionMessageStore, name: &str) -> (i64, RequestId) {
             reason: None,
             result: "{}".into(),
         };
-        store.finish_job(job.id, &end).unwrap();
+        store.finish_job(job.id, &end, at).unwrap();
     }
     if name == "job-read" {
-        store.told_about_jobs(&[job.id], &[]).unwrap();
+        let turn = RequestId::new_v4();
+        store.told_about_jobs(turn, &[job.id], &[], at).unwrap();
+        store.answered(job.session, turn).unwrap();
     }
     (number, job.id)
 }

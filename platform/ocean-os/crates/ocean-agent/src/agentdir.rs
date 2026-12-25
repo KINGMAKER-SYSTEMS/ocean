@@ -775,7 +775,8 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
     // Tools listed in the allowlist but absent from the builtin registry may
     // narrow the agent unexpectedly. Warn rather than error — future sideloaded
     // tools via subprocess:/wasm: may legitimately extend the set.
-    let builtins = builtin_tool_names();
+    let mut builtins = builtin_tool_names();
+    builtins.extend(crate::TURN_GATED_TOOL_NAMES);
     let limit = def.config.capability_limit();
     for tool in def.effective_tools().unwrap_or_default() {
         if limit
