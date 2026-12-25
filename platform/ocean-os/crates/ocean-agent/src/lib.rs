@@ -5472,10 +5472,12 @@ impl PromptControl {
         !self.tools_disabled && named.all(|names| names.iter().any(|name| name == "read"))
     }
 
-    /// Whether this turn's agent may see the files of the project. What a Room may
-    /// see is for its own tools to say.
+    /// Whether this turn's agent may see the files of the project without a call. What
+    /// a Room may see is for its own tools to say, and a hook decides call by call.
     fn may_read_the_project(&self) -> bool {
+        let hooks = self.hooks.as_ref();
         self.has_read()
+            && !hooks.is_some_and(|hooks| hooks.check_reads())
             && self.authorized_capabilities.is_none()
             && !matches!(self.memory, PromptMemory::Room(_))
     }

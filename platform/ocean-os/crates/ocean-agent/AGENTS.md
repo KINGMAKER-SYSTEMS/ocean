@@ -382,7 +382,8 @@ transcripts by session id.
   a summary repeats is without it, and it does not count where a trim asks how long the
   request is. The trial goes by the last digit of the chat's id, which
   `docs/OPERATIONS.md` counts by, so keep the two together. A pack must not show code to
-  an agent that may not `read` it. Verify with
+  an agent that may not `read` it, nor in a chat where a `PreToolUse` hook runs for
+  `Read`: that hook would not see it. Verify with
   `cargo test --locked -p ocean-agent --lib starting` and
   `cargo test --locked -p ocean-daemon --test starting_code`.
 - `src/handoff.rs` writes the handover of a session into
