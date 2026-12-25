@@ -458,13 +458,14 @@ impl Jobs {
     }
 }
 
-/// End what connected devices have in the background once they are gone. Removing one
-/// ends its turn, and this ends what that left; the first look is for what happened
-/// while no daemon ran.
+/// End what connected devices have in the background once they are gone, and delete the
+/// keys of machines that never got connected. Removing a device ends its turn, and this
+/// ends what that left; the first look is for what happened while no daemon ran.
 pub(crate) async fn end_with_devices(state: AppState) {
     loop {
         let jobs = &state.session_messages.jobs;
         jobs.stop_without(|device| state.devices.is_connected(device));
+        state.devices.delete_left_keys();
         tokio::select! {
             () = state.shutdown.cancelled() => return,
             () = state.devices.removed_or_later() => {}

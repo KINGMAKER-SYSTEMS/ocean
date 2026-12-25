@@ -82,12 +82,12 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/connect",
-        desc: "connect a phone or laptop to Ocean",
+        desc: "connect a phone, a laptop or a machine to Ocean",
         group: "session",
     },
     SlashCommand {
         name: "/devices",
-        desc: "connected phones and laptops: what they may do, remove one",
+        desc: "connected phones, laptops and machines: what they may do, remove one",
         group: "session",
     },
     SlashCommand {

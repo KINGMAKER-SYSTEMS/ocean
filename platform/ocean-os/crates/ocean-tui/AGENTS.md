@@ -112,7 +112,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   refused or oversized steer goes back to the composer. Results for a session
   or binding generation the view no longer holds are dropped. Verify with
   `cargo test --locked -p ocean-tui steer`.
-- `/connect` (`shell/app/connect.rs`) lets a phone or laptop use Ocean, and `/devices`
+- `/connect` (`shell/app/connect.rs`) lets a phone or laptop use Ocean, or after `m` lets
+  Ocean ask a machine (`For::Machine`), and `/devices`
   (`shell/app/devices.rs`) lists and removes them. The daemon decides and its sentences
   are shown as they are. Both ask in a card (`shell/app/card.rs`), and a key answers a
   card only if the whole card is on the screen and the keyboard rested for a second since

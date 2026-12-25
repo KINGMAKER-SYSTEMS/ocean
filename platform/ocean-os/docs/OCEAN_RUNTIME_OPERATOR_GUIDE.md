@@ -133,8 +133,9 @@ While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
-applying a structural edit, the room tools that stop, answer, land or pause AgentsWorld
-work, and any call for which a [hook](HOOKS.md) answers `ask`. For such a call:
+applying a structural edit, [an action that changes a machine](DEVICE_ACTIONS.md#changes),
+the room tools that stop, answer, land or pause AgentsWorld work, and any call for which a
+[hook](HOOKS.md) answers `ask`. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
   full card of the web client, the room card, `ocean prompt` and the question
@@ -1239,14 +1240,14 @@ POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file bloc
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
 # Connected devices (X-Ocean-Operator)
-GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+GET    /v1/devices                        list connected devices and machines, the one that waits for a yes, and access
 GET    /v1/devices/access                 the name this computer has for devices, or what is in the way; changes nothing
 POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
-POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
+POST   /v1/devices/codes                  make a one-time code { open? } or { machine: true }; open is the session the device opens first
 DELETE /v1/devices/codes                  end your code { ends_at } or its waiting request, not a newer one
-POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
+POST   /v1/devices/{device}/decision      yes { number, send, name }, for a machine { number, name }, or no { refuse: true }
 PATCH  /v1/devices/{device}               change { send?, name? }
-DELETE /v1/devices/{device}               remove a device
+DELETE /v1/devices/{device}               remove a device or machine; message says what is left to do on a machine
 
 # Projects (named directory-bound workspaces)
 GET    /v1/projects                       list registered projects, then the Git repositories of the chats (implicit: true)
@@ -1499,6 +1500,9 @@ There you let one send or stop it from sending, remove it, or turn phone access 
 all. Turning access off keeps the list, so the devices work again after the next
 `/connect`.
 
+It lists the machines that Ocean may ask as well. They join in `/connect` too, after `m`:
+see [Device actions](DEVICE_ACTIONS.md#connect-a-machine).
+
 If you lose a device, remove it in `/devices`. It is cut off at once, and the chat turns
 that it started stop. Then remove it from your network in Tailscale as well, which you
 can do in any browser. Removing it does not take back what it approved or wrote before.
@@ -1569,9 +1573,12 @@ longer reach any of them: turn access on again in the one that you use. Turn
 access off in an Ocean you no longer use before you open the door in another one;
 otherwise either of them may get the port at the next start.
 
-Only a person with the same Tailscale sign-in as this computer gets to the door.
-If the computer is signed in by tag, everyone in the network may try a code, and
-you see who asks. The door keeps other computers out. It does not keep out the
+Of phones and laptops, only those with the same Tailscale sign-in as this computer get
+to the door. If the computer is signed in by tag, everyone in the network may try a
+code, and you see who asks. The routes for machines, below, also answer computers that
+are signed in by tag, and they give everyone in your Tailscale network the script that
+connects a machine. It holds no secret: without a code from you it connects nothing.
+The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
 The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
@@ -1683,9 +1690,19 @@ app was opened once.
 A browser keeps the device's secret in a cookie. It sends cookies to every port of
 the same computer name, so serve only pages that you trust from that name.
 
+A machine joins with a code of its own kind (`{"machine": true}`); neither kind works for the
+other. Its script comes from `GET /connect/machine` and uses `POST
+/v1/devices/machine/knock`, `GET` and `DELETE /v1/devices/machine/self` and `POST
+/v1/devices/machine/added`, which answer in plain text. A machine may be signed in by tag,
+so on these routes Ocean asks Tailscale who has the address that the request came from.
+After the yes `joining` in `GET /v1/devices` says how far the machine is: `adding` until the
+person there agrees, `checking`, `connected`, or `failed` with a `message`. The key is
+`devices/keys/<id>` in the state folder and is deleted unless the machine is kept. If
+Ocean stops in the middle, the next one deletes it once it is half an hour old.
+
 The list is `devices/devices.json` in Ocean's state folder
 (`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each
-device's secret, not the secret, and the push address of a device with alerts on. If the file is damaged
+device's secret, not the secret, how to reach each machine, and the push address of a device with alerts on. If the file is damaged
 (`device_list_unreadable`) or from a newer Ocean
 (`device_list_from_newer_ocean`), no device is connected, the routes that need
 the list answer 503 with that code, and Ocean does not write over the file.

@@ -15,6 +15,8 @@ use super::{DaemonClient, TURN_LIMIT};
 pub(super) const LIMIT: Duration = Duration::from_secs(20);
 /// The daemon runs `tailscale` up to four times, for at most 20 seconds each.
 const ACCESS_LIMIT: Duration = Duration::from_secs(90);
+/// The daemon asks a machine to clean itself up, which may be off.
+const REMOVE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Why an owner's request came to nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,18 +96,63 @@ pub struct Device {
     pub ends_at: DateTime<Utc>,
 }
 
+/// A machine that Ocean may ask for something.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Machine {
+    pub id: String,
+    pub name: String,
+    /// Ocean's account there.
+    pub user: String,
+    pub sign_in: String,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// A machine that the owner has said yes to, until it is in the list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Joining {
+    pub id: String,
+    pub name: String,
+    pub state: JoiningState,
+    /// Why it failed.
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoiningState {
+    /// The person there has to agree.
+    Adding,
+    Checking,
+    Connected,
+    Failed,
+}
+
+/// The account that a machine offers, and the name that it could have.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AskingMachine {
+    pub name: String,
+    pub user: String,
+}
+
 /// A device that sent the code in and shows its number.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Asking {
     pub id: String,
     pub sign_in: String,
     pub label: String,
+    /// None for a phone or laptop.
+    #[serde(default)]
+    pub machine: Option<AskingMachine>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Devices {
     pub access: Access,
     pub devices: Vec<Device>,
+    #[serde(default)]
+    pub machines: Vec<Machine>,
+    #[serde(default)]
+    pub joining: Option<Joining>,
     pub waiting: Option<Asking>,
     /// Of the open code. It is a different one for each code.
     pub code_ends_at: Option<DateTime<Utc>>,
@@ -180,6 +227,8 @@ impl DaemonClient {
         }
         let code = answer["error"].as_str().unwrap_or_default();
         Err(match (status, code, answer["message"].as_str()) {
+            // This terminal asks for something that the daemon does not know yet.
+            (StatusCode::BAD_REQUEST, "invalid_request", None) => OwnerError::TooOld,
             (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, "", _) => OwnerError::TooOld,
             (_, code, _) if code.starts_with("operator_") => OwnerError::NoKey,
             (_, code, Some(message)) => OwnerError::Refused {
@@ -231,6 +280,13 @@ impl DaemonClient {
             .await
     }
 
+    /// Make a code that only a machine can use.
+    pub async fn make_machine_code(&self) -> Result<Code, OwnerError> {
+        let body = Some(json!({ "machine": true }));
+        self.ask_owner(Method::POST, "/v1/devices/codes", body, LIMIT)
+            .await
+    }
+
     /// End the code that ends at `ends_at`, or the request of the device that used it.
     pub async fn cancel_device_code(&self, ends_at: DateTime<Utc>) -> Result<(), OwnerError> {
         let body = Some(json!({ "ends_at": ends_at }));
@@ -257,6 +313,20 @@ impl DaemonClient {
         Ok(answer.device.name)
     }
 
+    /// Say yes to the machine that shows `number`. The person there answers next.
+    pub async fn connect_machine(
+        &self,
+        id: &str,
+        number: u8,
+        name: &str,
+    ) -> Result<(), OwnerError> {
+        let path = format!("/v1/devices/{id}/decision");
+        let body = Some(json!({ "number": number, "name": name }));
+        self.ask_owner::<Value>(Method::POST, &path, body, LIMIT)
+            .await
+            .map(drop)
+    }
+
     pub async fn refuse_device(&self, id: &str) -> Result<(), OwnerError> {
         let path = format!("/v1/devices/{id}/decision");
         let body = Some(json!({ "refuse": true }));
@@ -273,11 +343,13 @@ impl DaemonClient {
             .map(drop)
     }
 
-    pub async fn remove_device(&self, id: &str) -> Result<(), OwnerError> {
+    /// Returns what the person still has to do.
+    pub async fn remove_device(&self, id: &str) -> Result<Option<String>, OwnerError> {
         let path = format!("/v1/devices/{id}");
-        self.ask_owner::<Value>(Method::DELETE, &path, None, LIMIT)
-            .await
-            .map(drop)
+        let answer: Value = self
+            .ask_owner(Method::DELETE, &path, None, REMOVE_LIMIT)
+            .await?;
+        Ok(answer["message"].as_str().map(String::from))
     }
 }
 
@@ -385,6 +457,11 @@ mod tests {
             ),
             ("500 Internal Server Error", "", "(500 Internal"),
             ("400 Bad Request", r#"{"error":"odd"}"#, "(odd)"),
+            (
+                "400 Bad Request",
+                r#"{"error":"invalid_request"}"#,
+                "This Ocean is too old for that.",
+            ),
             ("200 OK", "[]", "does not know"),
         ] {
             let (mut client, server) = answering(status, body).await;

@@ -184,6 +184,56 @@ async fn removing_the_last_device_offers_to_turn_access_off() {
 }
 
 #[tokio::test]
+async fn a_machine_stands_in_the_list_and_is_removed_with_what_is_left_to_do() {
+    let mut fixture = Fixture::new().await;
+    let now = |machines: Value| {
+        json!({
+            "ok": true, "access": access(true), "devices": [device("d1", "Ana's phone", true, 0)],
+            "machines": machines, "joining": null, "waiting": null, "code_ends_at": null,
+        })
+    };
+    let machine = json!([{
+        "id": "m1", "name": "render", "user": "gardener", "host": "192.0.2.1", "port": 22,
+        "sign_in": "tag:server", "last_seen_at": chrono::Utc::now(),
+    }]);
+    fixture.daemon.answers(LIST, now(machine));
+    fixture.app.dispatch(Action::Devices(DevicesAction::Open));
+    let row = "render a machine, account gardener, used in the last hour";
+    fixture.until(row).await;
+    fixture.press(KeyCode::Down);
+    fixture.press(KeyCode::Down);
+    // A machine has no right to send, so `s` asks nothing.
+    fixture.type_in("\ns");
+    let card = fixture.card();
+    for text in [
+        "Signed in to Tailscale as tag:server.",
+        "r remove · esc back",
+    ] {
+        assert!(card.contains(text), "{text}: {card}");
+    }
+    assert!(!card.contains("send"), "{card}");
+    fixture.type_in("r");
+    let card = fixture.card();
+    assert!(
+        card.contains("Remove render? Ocean can then ask it for nothing."),
+        "{card}"
+    );
+    let to_do = "Run on that machine: ~/.ocean-gate/gate m1 leave";
+    let gone = "DELETE /v1/devices/m1";
+    fixture
+        .daemon
+        .answers(gone, json!({ "ok": true, "message": to_do }));
+    fixture.daemon.answers(LIST, now(json!([])));
+    fixture.type_in("y");
+    let card = fixture.until("render is removed.").await;
+    assert!(
+        card.contains(to_do) && card.contains("› Ana's phone"),
+        "{card}"
+    );
+    assert_eq!(fixture.daemon.asked(), [(gone.to_string(), Value::Null)]);
+}
+
+#[tokio::test]
 async fn access_is_turned_off_for_all_and_a_problem_is_said() {
     let mut fixture = opened(access(true), two()).await;
     let mut stuck = access(false);

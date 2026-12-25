@@ -51,6 +51,12 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
   from the file. The pure half of a run lives here too: argument rules, the fixed
   argv with the requester that Ocean fills in, and `read_output`, which passes on
   only the declared fields of an answer.
+  `merged` puts the machines that joined through `/connect` into the same registry, under
+  their names and with `status`. A table of the file with such a name may only add actions,
+  and one without `host` and without a joined machine is an error, so a removed machine
+  does not come back. Everything that needs the registry calls `DeviceRegistry::of`.
+- `joined.rs` is what a machine has to show before `devices/machine.rs` keeps it, and the
+  call that has its gate clean up.
 - `ssh.rs` starts ssh with fixed options and one device's settings: one identity
   through `-o IdentityFile=`, which unlike `-i` has no fallback to a person's own
   keys, and one host key in a known-hosts file that Ocean writes. Every remote word
@@ -60,9 +66,20 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
   or an edit, and daily; only a clear refusal after a login by key passes. A
   connection that breaks before the answer is `connection_lost`, not a failed check.
 - `device_actions.rs` authorizes, reserves, runs and records one attempt, for a Room
-  agent (`Caller::Room`) or for `POST /v1/devices/{device}/actions/{action}`
-  (`Caller::Owner`: reading actions only, no Room line). The device hears the
-  package name or `owner`; the ledger keeps the member ID.
+  agent (`Caller::Room`), for a chat of the owner (`Caller::Chat`) or for
+  `POST /v1/devices/{device}/actions/{action}` (`Caller::Owner`: reading actions
+  only). The device hears the package name or `owner`; the ledger keeps the member ID,
+  or the chat's ID. Only a Room agent's attempt gets a Room line.
+- `chat.rs` offers every action of the file to a chat, the first 40 at most. Who gets
+  it is `harness_profile::machines`: the `machines` field of the client that sent the
+  turn, not of the chat it runs in, and the turn's decision token; a turn that Ocean
+  starts itself gets none. A chat needs no grant, so `authorize` loads the file again
+  right before ssh and wants the action and its machine unchanged.
+- An action that writes asks through `explicit_permission_preview`, so in every
+  approval mode, for a Room as well as for a chat. `DeviceToolBinding::prepare` is the
+  one place that decides whether a call can run at all; the question and the run both
+  begin there. `execute` refuses a change with `not_asked` unless the same input was
+  asked about.
 - What a machine prints on stderr reaches only the daemon log. Nothing a machine
   says reaches the ledger or a Room.
 - Binding projections always include `device_action_grants` (empty or effective
@@ -74,12 +91,13 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 - The audit payload (#601) has only the input kind, up to 16 checked ASCII argument
   names and an omission flag (1136 serialized bytes at most). A reason is attached
   only at dispatch and serialized only for attempts that were sent.
-- Every attempt is reserved in the durable ledger after `check_limits` and before the
-  action is sent (#602), against bounded snapshots per requester and grant; legacy
-  rows are streamed once. An attempt that did not run gives its use back and starts
-  no cooldown. `pending` counts writing actions only: one that a crash cut off blocks
-  the next until a person clears it as the reference says. Without an absolute Ocean
-  state path the ledger falls back to the daemon's config folder.
+- Every attempt is reserved after `check_limits` and before the action is sent (#602),
+  in the durable ledger and in `uses.rs`: one small file per machine and action, which
+  all callers share. An attempt that did not run gives its use back and starts no
+  cooldown. `open_since` is the start of a change whose end nobody saw, also after a
+  crash. It blocks nothing for good: the next question shows it, and `reserve` accepts
+  the call only if every question showed the value that is stored now. Without an
+  absolute Ocean state path both files are in the daemon's config folder.
 - A stopped turn drops the whole call. `AttemptGuard` then records what may have
   happened: `not_known_whether_it_ran` for a writing action from the moment its ssh
   starts, with or without a login.
@@ -93,10 +111,11 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
 page that the door serves, `web/bundle.rs` how the app is packed, `alerts.rs` the
 alerts of a device that is locked, `routes.rs` the
-owner's routes. They are not the machines in `devices.toml`, which Ocean acts on
-over SSH (see Device actions). Both use paths under `/v1/devices` and the folder `devices/` in the
-state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `keys/` and
-`known_hosts/` to device actions.
+owner's routes. `machine.rs` lets a machine join that Ocean acts on over SSH, with the
+door's routes for it in `machine/routes.rs`; what is done with it afterwards belongs to Device actions. Both use paths under `/v1/devices` and the folder `devices/` in the
+state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `known_hosts/` to device
+actions. `keys/<id>` is the key of a joined machine; other files there were made by hand and
+are never touched.
 
 - `devices/devices.json` in the state folder is read for every question and
   changed only under `devices.lock`, because all Oceans of one user share it.
@@ -180,6 +199,21 @@ state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `k
   is as good as a secret: no answer and no log may have it. A damaged
   `alert-key.pk8` stays, because a new key ends every subscription. Tests put a fake
   `Push` in `Devices`; none may call a real push service.
+- `machine/join.sh` and `machine/gate.sh` are the product: people read them before they
+  paste. Keep them short, POSIX sh, free of `eval`, and clean under `shellcheck -s sh`. The
+  door puts the gate and its own address into the script (`script_for`). In the script only
+  the last line runs anything, nothing is written before the y, and every end but a
+  connection takes back what was written; it does that with the gate's own `leave`, which
+  leaves all other bytes of `authorized_keys` alone.
+- A code is for a phone or for a machine (`Attempt::machine`). After the yes a machine is
+  `Pending` in memory. `Key` deletes its file when it is dropped, so every way out but
+  `kept` leaves no key. `Devices::checked` saves the machine only if nobody has stopped it
+  meanwhile. The list keeps the hash of the machine's secret, so that a script that asks
+  late still hears how it ended and does not take its line away.
+- The routes under `/v1/devices/machine` are open to whoever has the address in
+  `X-Forwarded-For` that Tailscale's `whois` calls the owner's or tagged. Never take the
+  address from a body. The tests run the real scripts in a real terminal with a temporary
+  home; no test may read the real `~/.ssh`, start a real ssh connection or `tailscale`.
 - `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
   older Ocean could not read it.
 
@@ -326,8 +360,8 @@ target.
   interrupted continuation is settled without scheduling another. Room work cards
   are excluded. The continuation quotes the original request as fenced context. Its
   client, `ocean-daemon-restart`, is a wake in `ocean_core::clients`, so the chat
-  keeps its name, client text and tools, except structural edits: they need the
-  decision token of a turn the person sent.
+  keeps its name, client text and tools, except structural edits and the owner's
+  machines: they need the decision token of a turn the person sent.
   When admission refuses, for example because the named agent or the model is
   gone, the interrupted turn ends as failed with the reason, in its session and as
   a `turn_finished` event; any other refusal only clears the matching owed record.
