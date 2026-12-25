@@ -1,19 +1,15 @@
 //! The web app that the door serves, and its Connect page.
 //!
 //! All of this is public code. It is the same for everybody, because a device
-//! has to open it before it is connected. The files are read and compressed
-//! once, when the door opens. A request only names one of them and never becomes
-//! a path on the disk.
+//! has to open it before it is connected. The files are part of this program and
+//! stay compressed. A request only names one of them and never becomes a path on
+//! the disk.
 
+mod bundle;
 #[cfg(test)]
 pub(super) mod tests;
 
-use std::{
-    collections::HashMap,
-    fs,
-    io::{self, Write as _},
-    path::Path,
-};
+use std::{collections::HashMap, io::Read as _, path::Path};
 
 use axum::{
     body::{Body, Bytes},
@@ -21,13 +17,26 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use flate2::{write::GzEncoder, Compression};
+use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
 
+use self::bundle::{gzip, kind, pack};
 use crate::room_agent_authority::ApiError;
 
 const APP_PAGE: &str = "/index.html";
 const CONNECT_PAGE: &str = "/connect.html";
+
+/// The app that this Ocean was built with: the path of each file, and the file
+/// compressed. `build.rs` makes the list.
+static BUILT_IN: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web_app.rs"));
+
+/// Whether this Ocean has an app for the door to serve. `folder` is the one that
+/// takes the place of its own.
+pub(super) fn has_app(folder: Option<&Path>) -> bool {
+    folder.map_or(!BUILT_IN.is_empty(), |folder| {
+        folder.join("index.html").is_file()
+    })
+}
 
 pub(super) struct Web {
     files: HashMap<String, File>,
@@ -37,40 +46,38 @@ pub(super) struct Web {
 struct File {
     kind: &'static str,
     cache: &'static str,
-    plain: Form,
-    gzip: Option<Form>,
-}
-
-/// A file as it is sent. Compressed it has another tag.
-struct Form {
-    tag: HeaderValue,
-    bytes: Bytes,
+    /// Of the compressed bytes, and with them of the file.
+    hash: String,
+    gzip: Bytes,
 }
 
 impl Web {
-    /// The Connect page for this computer, and the app from a Trunk `dist`
-    /// folder. Devices can connect without the app too.
-    pub(super) fn load(app: Option<&Path>, computer: &str) -> Self {
-        let mut found = HashMap::new();
-        if let Some(folder) = app {
-            if let Err(error) = read_app(folder, &mut found) {
-                tracing::warn!(folder = %folder.display(), %error, "the web app was not read");
-                found.clear();
+    /// The Connect page for this computer, and the app: from `folder` if there is
+    /// one, otherwise from this program. Devices can connect without the app too.
+    pub(super) fn load(folder: Option<&Path>, computer: &str) -> Self {
+        let mut files = HashMap::new();
+        let mut add = |path: &str, gzip: Bytes| {
+            let file = File::new(path, gzip).map(|file| (path.to_string(), file));
+            files.extend(file);
+        };
+        match folder.map(pack) {
+            None => {
+                for (path, gzip) in BUILT_IN {
+                    add(path, Bytes::from_static(gzip));
+                }
             }
+            Some(Ok(app)) => {
+                for (path, gzip) in app {
+                    add(&path, gzip.into());
+                }
+            }
+            Some(Err(error)) => tracing::warn!(?folder, %error, "the web app was not read"),
         }
-        let policy = policy(found.get(APP_PAGE).map_or(&[], Vec::as_slice));
         let connect = include_str!("connect.html").replace("{computer}", computer);
-        found.insert(CONNECT_PAGE.into(), connect.into());
-        let script = include_str!("connect.js");
-        found.insert("/connect.js".into(), script.into());
-        let files = found.into_iter().filter_map(|(path, bytes)| {
-            let file = File::new(&path, bytes)?;
-            Some((path, file))
-        });
-        Self {
-            files: files.collect(),
-            policy,
-        }
+        add(CONNECT_PAGE, gzip(connect.as_bytes()).into());
+        add("/connect.js", gzip(include_bytes!("connect.js")).into());
+        let policy = policy(&files.get(APP_PAGE).map_or_else(Vec::new, File::unpack));
+        Self { files, policy }
     }
 
     pub(super) fn has_app(&self) -> bool {
@@ -104,99 +111,54 @@ impl Web {
 }
 
 impl File {
-    fn new(path: &str, bytes: Vec<u8>) -> Option<Self> {
-        let (kind, is_text) = kind(path)?;
-        let is_wasm = path.ends_with(".wasm");
-        let gzip = (is_text || is_wasm).then(|| {
-            let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-            let packed = gzip.write_all(&bytes).and_then(|()| gzip.finish());
-            Form::new(packed.expect("writing to memory works"))
-        });
+    fn new(path: &str, gzip: Bytes) -> Option<Self> {
         // A proxy that changes the bytes of a module breaks it.
-        let cache = match (is_hashed(path), is_wasm) {
+        let cache = match (is_hashed(path), path.ends_with(".wasm")) {
             (true, true) => "public, max-age=31536000, immutable, no-transform",
             (true, false) => "public, max-age=31536000, immutable",
             (false, true) => "no-cache, no-transform",
             (false, false) => "no-cache",
         };
         Some(Self {
-            kind,
+            kind: kind(path)?,
             cache,
-            plain: Form::new(bytes),
+            hash: format!("{:x}", Sha256::digest(&gzip)),
             gzip,
         })
     }
 
+    fn unpack(&self) -> Vec<u8> {
+        let mut plain = Vec::new();
+        let read = GzDecoder::new(&self.gzip[..]).read_to_end(&mut plain);
+        read.expect("Ocean packed this itself");
+        plain
+    }
+
     fn answer(&self, headers: &HeaderMap) -> Response {
-        let packed = self.gzip.as_ref().filter(|_| takes_gzip(headers));
-        let form = packed.unwrap_or(&self.plain);
+        let packed = takes_gzip(headers);
+        // Compressed it has another tag.
+        let form = if packed { "-gzip" } else { "" };
+        let tag = HeaderValue::try_from(format!("\"{}{form}\"", self.hash));
+        let tag = tag.expect("a hash can be a header");
+        let has_already = has_already(headers, &tag);
         let mut response = Response::new(Body::empty());
         let own = response.headers_mut();
-        own.insert(header::ETAG, form.tag.clone());
+        own.insert(header::ETAG, tag);
         own.insert(header::CACHE_CONTROL, HeaderValue::from_static(self.cache));
         own.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-        if has_already(headers, &form.tag) {
+        if has_already {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
         }
         own.insert(header::CONTENT_TYPE, HeaderValue::from_static(self.kind));
-        if packed.is_some() {
+        *response.body_mut() = if packed {
             own.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        }
-        *response.body_mut() = Body::from(form.bytes.clone());
+            self.gzip.clone().into()
+        } else {
+            self.unpack().into()
+        };
         response
     }
-}
-
-impl Form {
-    fn new(bytes: Vec<u8>) -> Self {
-        let tag = format!("\"{:x}\"", Sha256::digest(&bytes));
-        Self {
-            tag: HeaderValue::try_from(tag).expect("a hash can be a header"),
-            bytes: bytes.into(),
-        }
-    }
-}
-
-fn read_app(folder: &Path, found: &mut HashMap<String, Vec<u8>>) -> io::Result<()> {
-    // Any other folder is a mistake, and could hold anything.
-    if !folder.join("index.html").is_file() {
-        return Err(io::Error::other("it has no index.html"));
-    }
-    read_folder(folder, "", found)
-}
-
-/// Everything below `folder` that has a known ending, by the path it is asked
-/// for with. Links are not followed.
-fn read_folder(folder: &Path, at: &str, found: &mut HashMap<String, Vec<u8>>) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let path = format!("{at}/{}", entry.file_name().to_string_lossy());
-        let kind_of_entry = entry.file_type()?;
-        if kind_of_entry.is_dir() {
-            read_folder(&entry.path(), &path, found)?;
-        } else if kind_of_entry.is_file() && kind(&path).is_some() {
-            found.insert(path, fs::read(entry.path())?);
-        }
-    }
-    Ok(())
-}
-
-/// What a file with this ending is sent as, and whether it is text. Files with
-/// any other ending are not served.
-fn kind(path: &str) -> Option<(&'static str, bool)> {
-    Some(match path.rsplit_once('.')?.1 {
-        "html" => ("text/html; charset=utf-8", true),
-        "js" | "mjs" => ("text/javascript; charset=utf-8", true),
-        "css" => ("text/css; charset=utf-8", true),
-        "svg" => ("image/svg+xml", true),
-        "txt" => ("text/plain; charset=utf-8", true),
-        "webmanifest" => ("application/manifest+json", true),
-        "wasm" => ("application/wasm", false),
-        "png" => ("image/png", false),
-        "woff2" => ("font/woff2", false),
-        _ => return None,
-    })
 }
 
 /// Whether Trunk put a hash of the contents into the name, as in
