@@ -75,11 +75,12 @@ pub fn read_extensions(status: u16, body: &str) -> Result<Vec<ListedExtension>, 
             .map_err(|_| UNSUPPORTED),
         404 => Err(UNSUPPORTED),
         429 | 503 => Err("Being changed, try again"),
-        502 => Err("The daemon cannot be reached"),
-        _ => Err(
+        401 | 403 => Err("The extensions are shown only on the computer that Ocean runs on"),
+        500 => Err(
             "The daemon cannot read its extensions. Starting it again repairs a change \
                   that was cut off.",
         ),
+        _ => Err("The daemon cannot be reached"),
     }
 }
 
@@ -595,6 +596,12 @@ mod tests {
                 "Being changed, try again",
             ),
             (502, "daemon unreachable", "The daemon cannot be reached"),
+            (504, "", "The daemon cannot be reached"),
+            (
+                403,
+                r#"{"error":"not_allowed_from_device"}"#,
+                "The extensions are shown only on the computer that Ocean runs on",
+            ),
         ] {
             assert_eq!(read_extensions(status, body), Err(expected));
         }

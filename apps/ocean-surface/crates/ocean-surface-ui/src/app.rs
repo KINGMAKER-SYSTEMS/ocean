@@ -1962,7 +1962,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("What is installed and how it is doing".into()),
             scope: CommandScope::App,
             slash: Some("/extensions"),
-            enabled: always,
+            enabled: Signal::derive(move || !daemon.on_device.get()),
             run: Callback::new(move |_| extensions.show()),
         });
         registry.register(Command {
@@ -2893,17 +2893,19 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     "Coding plans"
                                 </button>
                             </Show>
-                            <button
-                                class="ocean-more__item"
-                                type="button"
-                                role="menuitem"
-                                on:click=move |_| {
-                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
-                                    extensions.show();
-                                }
-                            >
-                                "Extensions"
-                            </button>
+                            <Show when=move || !daemon.on_device.get()>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        extensions.show();
+                                    }
+                                >
+                                    "Extensions"
+                                </button>
+                            </Show>
                             <Show when=crate::daemon::running_as_extension>
                                 <button
                                     class="ocean-more__item"

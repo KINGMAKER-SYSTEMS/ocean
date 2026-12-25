@@ -2322,7 +2322,7 @@ pub struct Daemon {
     /// Google Maps JS API key from /api/config, used by the map component to
     /// load the Maps script. Empty until bootstrap (and when no key is set).
     pub maps_key: RwSignal<String>,
-    /// This is a connected device, which has no maps.
+    /// This is a connected device, which has no maps and no list of extensions.
     pub on_device: RwSignal<bool>,
     /// Map ID for the map's visual style (from /api/config).
     pub maps_map_id: RwSignal<String>,

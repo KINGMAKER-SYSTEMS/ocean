@@ -1584,6 +1584,7 @@ ships today and are updated slice by slice.
   terminal app says the same. It has no button that changes one: the daemon takes a
   change only from a terminal on its own machine. Reached from the header `⋯` row and
   the command palette; `tests/extensions_panel.rs` pins the row and the single GET.
+  A connected device does not offer the panel, because Ocean refuses it the list.
 - The proxy routes `GET /v1/extensions` and nothing else below that path. It hands on
   the fields of `ExtensionList` only, without the operator key; a package's source
   folder, its grants and process ids stay behind. A list without those fields comes
