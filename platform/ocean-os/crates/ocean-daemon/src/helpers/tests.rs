@@ -451,6 +451,12 @@ async fn a_chat_sends_two_helpers_and_is_woken_with_both_results() {
 
         let detail = fixture.state.runtime.session_detail(session).unwrap();
         assert_eq!(detail.client_type.as_deref(), Some("ocean-helper"));
+        // An older Ocean goes on by itself with an interrupted turn of any other origin.
+        let origin = detail.durable_turn.unwrap().origin;
+        assert_eq!(
+            origin.as_deref(),
+            Some(ocean_core::TURN_ORIGIN_CONTINUATION)
+        );
         let helper = fixture.saved(session);
         assert!(helper.contains(&format!(
             "<session_message id=\"{}\" kind=\"task\" session=\"{}\">",

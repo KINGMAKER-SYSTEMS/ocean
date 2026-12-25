@@ -24,6 +24,7 @@ use ocean_core::wake::MARKER;
 use serde_json::{json, Value};
 
 const HOUR: i64 = 3600;
+const GLM: &str = "glm/glm-5.4";
 const XAI: &str = "xai/grok-4.7";
 
 /// What the models do.
@@ -39,6 +40,8 @@ struct Script {
     silent: bool,
     /// The messages of each request of the chat.
     asked: Vec<String>,
+    /// The same of those for its title and to its advisor.
+    beside: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -82,7 +85,8 @@ async fn xai(State(script): State<Shared>, Json(request): Json<Value>) -> Respon
 
 async fn glm(State(script): State<Shared>, Json(request): Json<Value>) -> Response {
     if request["tools"].is_null() {
-        // The title of the chat.
+        let messages = request["messages"].to_string();
+        script.lock().unwrap().beside.push(messages);
         return StatusCode::BAD_REQUEST.into_response();
     }
     let messages = request["messages"].as_array().unwrap();
@@ -158,7 +162,8 @@ impl Fixture {
             format!("[[hooks.{event}]]\ncommand = \"/bin/sh\"\nargs = {args}\nkinds = [\"chat\"]\n")
         };
         let hooks = ["UserPromptSubmit", "TurnEnd"].map(hook).concat();
-        std::fs::write(root.join("config/ocean.toml"), hooks).unwrap();
+        let settings = format!("{hooks}[roles]\nadvisor = '{GLM}'\n");
+        std::fs::write(root.join("config/ocean.toml"), settings).unwrap();
         let mut fixture = Self {
             daemon: None,
             script,
@@ -176,9 +181,8 @@ impl Fixture {
         let (root, providers) = (&self.root, &self.providers);
         let daemon = start(root, |command| {
             command
-                .env("OCEAN_MODEL", "glm/glm-5.4")
-                // The chat must not go on where its helpers have got answers.
-                .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4")
+                .env("OCEAN_MODEL", GLM)
+                .env("OCEAN_PROVIDER_FALLBACK", GLM)
                 .env("OCEAN_GLM_API_KEY", "fixture-key")
                 .env("OCEAN_GLM_BASE_URL", format!("{providers}/glm"))
                 .env("XAI_API_KEY", "fixture-key")
@@ -215,10 +219,11 @@ impl Fixture {
         answer.json().await.unwrap()
     }
 
-    /// Write to the chat, or to a new one. Returns its id and that of the turn.
-    async fn say(&self, chat: Option<&str>, prompt: &str, model: Option<&str>) -> (String, String) {
+    /// Write to the chat, or to a new one. Returns its id and that of the turn. Nothing
+    /// may stand in for its model, or the chat would go on where its helpers got answers.
+    async fn say(&self, chat: Option<&str>, prompt: &str, model: &str) -> (String, String) {
         let turn = json!({
-            "prompt": prompt, "session_id": chat, "model_id": model,
+            "prompt": prompt, "session_id": chat, "model_id": model, "exact_model": true,
             "client_type": "tui", "cwd": self.root.join("project"),
         });
         let ack = self.post("/v1/agent/turns", turn).await;
@@ -266,6 +271,23 @@ impl Fixture {
         waiting(&answer).unwrap().clone()
     }
 
+    /// What the hooks of the person's chats were told, once so many turns have ended:
+    /// how often a message was sent, and how each turn ended.
+    async fn told(&self, turns: usize) -> (usize, Vec<String>) {
+        for _ in 0..200 {
+            let told = std::fs::read_to_string(self.root.join("told.jsonl")).unwrap();
+            let told = serde_json::Deserializer::from_str(&told).into_iter::<Value>();
+            let told: Vec<_> = told.map_while(Result::ok).collect();
+            let outcomes = told.iter().filter_map(|told| told["outcome"].as_str());
+            let outcomes: Vec<_> = outcomes.map(str::to_owned).collect();
+            if outcomes.len() >= turns {
+                return (told.len() - outcomes.len(), outcomes);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no {turns} turns have ended");
+    }
+
     async fn cancel(&self, message: &str) -> Value {
         let path = format!("/v1/requests/{message}/cancel");
         self.post(&path, json!({})).await
@@ -281,7 +303,7 @@ impl Fixture {
     /// that of its message.
     async fn woken(&self, helpers: usize) -> (String, String) {
         let prompt = format!("SEND-{helpers}");
-        let (chat, message) = self.say(None, &prompt, None).await;
+        let (chat, message) = self.say(None, &prompt, GLM).await;
         self.ended(&chat, &message).await;
         self.spend(true);
         self.script(|script| script.reports = 1);
@@ -317,7 +339,7 @@ const NO_HELPER: fn(&Value) -> bool = |answer| answer["helpers"] == json!([]);
 async fn a_chat_that_waits_is_not_woken_beside_the_turn_that_goes_on() {
     let fixture = Fixture::new().await;
     fixture.script(|script| script.spent_after = Some(1));
-    let (_, message) = fixture.say(None, "SEND-1", None).await;
+    let (_, message) = fixture.say(None, "SEND-1", GLM).await;
     let shown = fixture.waits().await;
     assert_eq!(shown["wake"], false, "{shown}");
     assert_eq!(shown["waiting"]["message"], json!(message));
@@ -341,7 +363,7 @@ async fn a_chat_that_waits_is_not_woken_beside_the_turn_that_goes_on() {
 #[tokio::test]
 async fn a_chat_whose_last_turn_was_taken_back_does_nothing_by_itself() {
     let fixture = Fixture::new().await;
-    let (chat, turn) = fixture.say(None, "WRITE-IT", None).await;
+    let (chat, turn) = fixture.say(None, "WRITE-IT", GLM).await;
     fixture.ended(&chat, &turn).await;
     let file = fixture.root.join("project/a.txt");
     assert!(file.exists());
@@ -359,7 +381,7 @@ async fn a_chat_whose_last_turn_was_taken_back_does_nothing_by_itself() {
     fixture.message(&turn, "done").await;
     tokio::time::sleep(NO_WAKE).await;
     assert_eq!(fixture.asked().len(), 2);
-    let (_, turn) = fixture.say(Some(&chat), "and now?", None).await;
+    let (_, turn) = fixture.say(Some(&chat), "and now?", GLM).await;
     fixture.ended(&chat, &turn).await;
     let words = [MARKER, "report-1", "task=\\\"look-1\\\""];
     assert_eq!(count(&fixture.asked(), words), [0, 1, 1]);
@@ -377,8 +399,8 @@ async fn a_wake_waits_for_its_provider_and_is_still_the_same_wake_after_that() {
     }
     assert_eq!(fixture.asked().len(), 3, "nothing else has woken it");
 
-    fixture.spend(false);
-    fixture.go_on(&message, None).await;
+    // The person lets it go on with another model.
+    fixture.go_on(&message, Some(XAI)).await;
     fixture.message(&message, "done").await;
     assert_eq!(fixture.asked().len(), 4);
     assert_eq!(count(&fixture.asked(), BOTH), [1, 1, 0]);
@@ -392,22 +414,24 @@ async fn a_wake_waits_for_its_provider_and_is_still_the_same_wake_after_that() {
 
     // The person wrote one message, and two turns have ended: the one that waited told
     // nothing.
-    let told = std::fs::read_to_string(fixture.root.join("told.jsonl")).unwrap();
-    let events = ["\"UserPromptSubmit\"", "\"TurnEnd\""];
-    let events = events.map(|event| told.matches(event).count());
-    assert_eq!(events, [1, 2], "{told}");
+    let ended = ["completed"; 2].map(str::to_owned).to_vec();
+    assert_eq!(fixture.told(2).await, (1, ended));
 
-    // Its requests count for the chat, and those of the helper for helpers.
+    // An advisor speaks to who reads the chat. Nobody reads along with the helper.
+    let beside = fixture.script.lock().unwrap().beside.clone();
+    let advised = |answer: &str| {
+        let answer = format!("ASSISTANT RESPONSE:\\n{answer}");
+        beside.iter().any(|asked| asked.contains(&answer))
+    };
+    assert!(advised("done") && !advised("report-1"), "{beside:?}");
+
+    // Its requests count for the chat, and those of the helper for helpers. The advisor's
+    // name no client.
     let usage = fixture.daemon().get("/v1/usage?by=client&since=0").await;
     let usage = usage.unwrap()["usage"].clone();
     let groups = usage["groups"].as_array().unwrap().iter();
     let mut used: Vec<_> = groups
-        .map(|group| {
-            (
-                group["client"].as_str().unwrap(),
-                group["requests"].as_u64(),
-            )
-        })
+        .filter_map(|group| Some((group["client"].as_str()?, group["requests"].as_u64())))
         .collect();
     used.sort_unstable();
     assert_eq!(used[0], ("ocean-helper", Some(1)), "{usage}");
@@ -434,9 +458,14 @@ async fn a_cancel_ends_the_wait_and_leaves_the_helpers_alone() {
     fixture.script(|script| script.reports = 2);
     assert_eq!(fixture.message(&message, "cancelled").await, "cancelled");
     assert_eq!(fixture.asked().len(), 3);
-    let (_, turn) = fixture.say(Some(&chat), "and now?", None).await;
+    let (_, turn) = fixture.say(Some(&chat), "and now?", GLM).await;
     fixture.ended(&chat, &turn).await;
     assert_eq!(count(&fixture.asked(), BOTH), [1, 1, 1]);
+    let ended = ["completed", "cancelled", "completed"];
+    assert_eq!(
+        fixture.told(3).await,
+        (2, ended.map(str::to_owned).to_vec())
+    );
 
     // Another chat, whose person cancels twice.
     fixture.script(|script| *script = Script::default());
@@ -454,7 +483,7 @@ async fn a_cancel_ends_the_wait_and_leaves_the_helpers_alone() {
 async fn another_message_takes_the_place_of_a_wake_that_waits() {
     let fixture = Fixture::new().await;
     let (chat, message) = fixture.woken(2).await;
-    let (_, turn) = fixture.say(Some(&chat), "something else", Some(XAI)).await;
+    let (_, turn) = fixture.say(Some(&chat), "something else", XAI).await;
     fixture.ended(&chat, &turn).await;
     assert_eq!(count(&fixture.asked(), BOTH), [1, 1, 0]);
     assert_eq!(fixture.message(&message, "waiting").await, "replaced");
@@ -469,7 +498,7 @@ async fn another_message_takes_the_place_of_a_wake_that_waits() {
 #[tokio::test]
 async fn a_wake_without_a_message_waits_as_well_and_a_crash_wakes_the_chat_again() {
     let mut fixture = Fixture::new().await;
-    let (chat, turn) = fixture.say(None, "RUN-IT", None).await;
+    let (chat, turn) = fixture.say(None, "RUN-IT", GLM).await;
     fixture.ended(&chat, &turn).await;
     fixture.spend(true);
     std::fs::write(Path::new(&fixture.root).join("project/go"), "").unwrap();
@@ -498,6 +527,6 @@ async fn a_wake_without_a_message_waits_as_well_and_a_crash_wakes_the_chat_again
         })
         .await;
     assert_eq!(fixture.asked().len(), asked + 2);
-    let words = [MARKER, "kind=\\\"job\\\"", "an earlier turn for this"];
-    assert_eq!(count(&fixture.asked(), words)[..2], [2, 1]);
+    let words = [MARKER, "kind=\\\"job\\\"", "An earlier turn for this"];
+    assert_eq!(count(&fixture.asked(), words), [2, 1, 1]);
 }

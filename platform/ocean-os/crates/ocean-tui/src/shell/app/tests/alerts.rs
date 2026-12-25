@@ -122,8 +122,6 @@ async fn a_terminal_without_alerts_rings_and_one_that_cannot_answer_is_quiet() {
     assert!(app.actions_rx.try_recv().is_err());
 }
 
-/// The alert of the hook appears on the computer that runs the daemon, so the
-/// terminal speaks for somebody who sits at another one.
 /// Nobody has started the turn, so nobody else would call.
 #[tokio::test]
 async fn a_question_calls_in_a_chat_that_ocean_woke() {
@@ -147,6 +145,8 @@ async fn a_question_calls_in_a_chat_that_ocean_woke() {
     assert!(app.actions_rx.try_recv().is_err());
 }
 
+/// The alert of the hook appears on the computer that runs the daemon, so the
+/// terminal speaks for somebody who sits at another one.
 #[tokio::test]
 async fn the_hook_speaks_in_place_of_the_terminal_on_the_same_computer() {
     let config = tempfile::tempdir().unwrap();

@@ -129,6 +129,7 @@ impl Fixture {
         for (agent, model, local_only) in [
             ("reader", None, false),
             ("cloud", Some(ELSEWHERE), false),
+            ("here", Some(HERE), false),
             ("private", Some(HERE), true),
         ] {
             let folder = root.join("agents").join(agent);
@@ -326,6 +327,25 @@ async fn a_helper_that_stays_tells_nothing_to_a_chat_that_does_not() {
         assert!(saved.contains(why), "{saved}");
     }
     assert_eq!(fixture.tasks().await.len(), 2);
+}
+
+/// That its model is a local one is no mark. What it reports may go where its chat is.
+#[tokio::test]
+async fn a_helper_that_only_runs_here_works_for_any_chat() {
+    let fixture = Fixture::new().await;
+    let (chat, _) = fixture
+        .sends(None, &[task("here", "look")], Some(ELSEWHERE))
+        .await;
+    fixture.is_over().await;
+    let hosted = fixture.hosted();
+    assert!(hosted.contains("the secret report"), "{hosted}");
+    let helper = &fixture.tasks().await[0]["session_id"];
+    let more = json!({ "session_id": helper, "text": "look again" });
+    fixture.sends(Some(&chat), &[more], None).await;
+    fixture.is_over().await;
+    let tasks = fixture.tasks().await;
+    let states: Vec<_> = tasks.iter().map(|task| &task["state"]).collect();
+    assert_eq!(states, ["done", "done"]);
 }
 
 #[tokio::test]

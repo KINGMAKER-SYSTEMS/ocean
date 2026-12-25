@@ -358,7 +358,8 @@ holds every turn of a helper to it.
   there are no helpers.
 - `/spend` says what helpers cost in the last seven days, and `GET /v1/usage?by=client`
   has them as `ocean-helper`.
-- It never stands among what needs a person, and no alert goes off for its turns.
+- It never stands among what needs a person, no alert goes off for its turns, and no
+  advisor looks at them.
 
 A turn that has no message gets one with the first task that it sends. So a stop of the
 chat always finds its helpers. When somebody stops only a helper, its sender is told.

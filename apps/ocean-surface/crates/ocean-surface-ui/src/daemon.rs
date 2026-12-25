@@ -9666,7 +9666,6 @@ mod tests {
         assert_eq!(snapshot.reason, "run a check");
     }
 
-    /// Nobody typed what starts such a turn, neither now nor in the saved chat.
     #[test]
     fn a_helper_shows_the_task_that_it_got() {
         let text = "<session_message id=\"1\" kind=\"task\" session=\"2\">\ncount the files\n\
@@ -9678,6 +9677,7 @@ mod tests {
         assert_eq!(turns[0].text(), "Task from another chat: count the files");
     }
 
+    /// Nobody typed what starts such a turn, neither now nor in the saved chat.
     #[test]
     fn a_wake_never_looks_like_something_the_person_wrote() {
         let shown = |turns: &[Turn]| {

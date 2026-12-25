@@ -8487,7 +8487,8 @@ pub(crate) async fn agent_turn_admission(
         // ACK already returned. Model selection precedence (resolve_advisor_alias):
         // a per-turn `advisor` override wins over the global `[roles].advisor`
         // config; `None` = today's global-only behavior. Zero cost when unset.
-        if res.ok {
+        // Nobody reads along with a helper, so no advisor looks at one.
+        if res.ok && !is_helper {
             if let Some(advisor_alias) =
                 resolve_advisor_alias(advisor_ctl.as_ref(), &bg_state.roles)
             {

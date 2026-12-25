@@ -2010,7 +2010,7 @@ async fn proxy_requests(State(state): State<Arc<AppState>>, req: Request) -> imp
     proxy_get_json(&state, "/v1/requests", req.uri().query()).await
 }
 
-/// Reverse-proxy GET /v1/running: what runs, with the helpers of each chat.
+/// Reverse-proxy GET /v1/running: what runs or waits, with the helpers of each chat.
 async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/running", None).await
 }
@@ -2103,7 +2103,6 @@ async fn proxy_start(
     proxy_post_json(&state, &path, body).await
 }
 
-/// Reverse-proxy GET /v1/running (the turns that run or wait now).
 fn livekit_token_daemon_path(room_id: &str) -> String {
     format!(
         "/v1/rooms/{}/livekit-token",
@@ -3194,10 +3193,6 @@ mod tests {
             (
                 "/v1/devices/self/alerts",
                 "as /v1/devices/self: alerts are for connected devices",
-            ),
-            (
-                "/v1/running",
-                "the app asks for open forms and choices only on a connected device",
             ),
             (
                 "/v1/voice/stt",
