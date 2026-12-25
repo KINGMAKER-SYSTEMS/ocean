@@ -35,6 +35,24 @@ pub struct TurnWaiting {
 }
 
 impl TurnWaiting {
+    pub(crate) fn is_on(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let waiting = Waiting {
+            message: "m1".into(),
+            turn: "t1".into(),
+            provider: "Claude".into(),
+            until_ms: 0,
+        };
+        Self {
+            waiting: Some(waiting),
+            revision: 1,
+        }
+    }
+
     fn set(&mut self, waiting: Option<Waiting>) {
         self.waiting = waiting;
         self.revision += 1;

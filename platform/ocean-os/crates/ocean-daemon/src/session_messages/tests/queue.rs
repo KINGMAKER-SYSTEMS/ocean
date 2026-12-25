@@ -344,7 +344,7 @@ async fn a_saved_tool_list_holds_for_the_first_turn_and_after_a_restart() {
     let cut_off = fixture.enqueue(task(&fixture)).await;
     let messages = &fixture.state.session_messages;
     let runtime = &fixture.state.runtime;
-    let claimed = messages.claim_queued(AgentTurnId(cut_off), runtime).await;
+    let claimed = messages.claim_due(AgentTurnId(cut_off), runtime).await;
     let (_, claim) = claimed.unwrap().unwrap();
     std::mem::forget(fixture.record(&claim, &fixture.admitted(Uuid::nil())).await);
     drop(claim);
@@ -798,7 +798,8 @@ async fn a_message_that_waited_runs_at_its_time_and_a_restart_may_resume_it() {
     let row = fixture.over(id).await;
     assert_eq!((row.state, row.attempt), (SessionMessageState::Done, 3));
     let prompts = fixture.prompts(session);
-    assert!(prompts[0].starts_with(CONTINUATION_MARKER), "{prompts:?}");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0] == "ping" && prompts[1].starts_with(CONTINUATION_MARKER));
 }
 
 /// An older Ocean knows nothing of the wait, and lets the chat go on beside it.

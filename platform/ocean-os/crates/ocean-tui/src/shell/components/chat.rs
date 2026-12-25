@@ -2733,7 +2733,7 @@ impl ChatComponent {
     }
 
     fn submit_next_queued_prompt(&mut self) -> Option<Action> {
-        if self.busy || self.queued_prompts_paused {
+        if self.busy || self.queued_prompts_paused || self.waits_for().is_some() {
             return None;
         }
         let prompt = self.queued_prompts.pop_front()?;
@@ -5622,6 +5622,8 @@ impl Component for ChatComponent {
                         self.turns.push(Turn::Interrupted);
                     } else if let Some(note) = self.wait_note(*turn_id) {
                         self.turns.push(Turn::ErrorNotice { note });
+                        // What is queued follows once that turn has gone on.
+                        return None;
                     } else if failed {
                         let note = if let Some(e) = error {
                             format!(

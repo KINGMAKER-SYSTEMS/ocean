@@ -25,14 +25,19 @@ impl ChatComponent {
     }
 
     pub fn set_provider_wait(&mut self, wait: Option<ProviderWait>) {
+        let ended = self.waits_for().is_some() && wait.is_none();
         self.provider_wait = wait;
+        if ended && !self.queued_prompts.is_empty() {
+            // They were to follow the turn that waited. Enter sends the next one.
+            self.pause_queued_prompts_for_terminal();
+        }
     }
 
     /// Take the state of the chat from an extension event, if it is about that.
     pub(super) fn hear_provider_wait(&mut self, extension: &str, payload: &serde_json::Value) {
         if extension == EXTENSION {
             // Damaged or null: it does not wait.
-            self.provider_wait = serde_json::from_value(payload["waiting"].clone()).ok();
+            self.set_provider_wait(serde_json::from_value(payload["waiting"].clone()).ok());
         }
     }
 

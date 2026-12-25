@@ -43,6 +43,7 @@ use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::turn_waiting::TurnWaiting;
 
 mod session_list;
 mod session_pages;
@@ -2502,7 +2503,7 @@ pub struct Daemon {
     /// in `app.rs` turns it into at most one spoken notice per turn.
     pub provider_wait: RwSignal<Option<(String, u64)>>,
     /// What the open chat waits for while no provider can serve it.
-    pub turn_waiting: RwSignal<crate::turn_waiting::TurnWaiting>,
+    pub turn_waiting: RwSignal<TurnWaiting>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -4351,10 +4352,11 @@ impl Daemon {
     }
 
     /// Send the oldest queued prompt if the session is free. A no-op while a
-    /// turn streams, the last message has no answer yet, a busy-retry timer is
-    /// pending, or the queue is empty.
+    /// turn streams or waits for a provider, the last message has no answer yet, a
+    /// busy-retry timer is pending, or the queue is empty.
     fn drain_queued_prompt(&self) {
         if self.streaming.get_untracked()
+            || self.turn_waiting.with_untracked(TurnWaiting::is_on)
             || self.queue_retry_pending.get_untracked()
             || self.unsent_untracked().is_some()
         {
@@ -4390,10 +4392,11 @@ impl Daemon {
     /// shell calls this once at mount; it does nothing until something is
     /// queued.
     pub fn install_queue_drain(&self) {
-        let streaming = self.streaming;
+        let (streaming, waiting) = (self.streaming, self.turn_waiting);
         let daemon = self.clone();
         Effect::new(move |_| {
-            if !streaming.get() && daemon.unsent_here().is_none() {
+            let idle = !streaming.get() && !waiting.with(TurnWaiting::is_on);
+            if idle && daemon.unsent_here().is_none() {
                 daemon.drain_queued_prompt();
             }
         });
@@ -16369,6 +16372,10 @@ mod tests {
             "retry pending"
         );
         daemon.queue_retry_pending.set(false);
+        daemon.turn_waiting.set(TurnWaiting::for_test());
+        daemon.drain_queued_prompt();
+        assert_eq!(daemon.queued_prompts.get_untracked().len(), 1, "waiting");
+        daemon.turn_waiting.set(TurnWaiting::default());
         daemon.outbox.begin(first_message());
         daemon.drain_queued_prompt();
         assert_eq!(

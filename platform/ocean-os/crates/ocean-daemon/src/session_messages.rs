@@ -313,14 +313,14 @@ pub(crate) struct SavedRequest {
     /// The [`config_dir`] of the daemon that got the request. A daemon started on
     /// a copy of the database has another one and must not run the turn, which
     /// may still be running where the copy came from.
-    config_dir: String,
+    pub(crate) config_dir: String,
     /// The connected device that sent it. The turn is the device's work, also
     /// after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) device: Option<String>,
     /// All that its turns may ever use, whatever the agent lists by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<String>>,
+    pub(crate) tools: Option<Vec<String>>,
     /// Set while it waits for a provider and in the turn after that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait: Option<Wait>,
@@ -1102,6 +1102,10 @@ impl Claim {
         let response = AgentTurnResponse {
             status: match row.state {
                 SessionMessageState::Queued => AgentTurnStatus::Queued,
+                // Its turn has ended, and the one that goes on has another id.
+                SessionMessageState::Waiting if row.not_before_ms.is_some() => {
+                    AgentTurnStatus::Failed
+                }
                 SessionMessageState::Running | SessionMessageState::Waiting => {
                     AgentTurnStatus::Running
                 }
@@ -2285,7 +2289,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 4);
+        assert_eq!(health().await["session_messages"], 5);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages

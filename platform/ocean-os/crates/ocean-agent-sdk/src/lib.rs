@@ -2182,6 +2182,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/rename",
     "/model",
     "/thinking",
+    "/now",
     "/advisor",
     "/login",
     "/cd",

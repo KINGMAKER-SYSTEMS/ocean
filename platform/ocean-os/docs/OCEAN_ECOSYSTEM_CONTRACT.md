@@ -285,7 +285,7 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   failure, such as `provider returned an error (status 429)`. `reason` is a short
   code, such as `provider_rejected`, and stays the same.
 - `free_again_ms` is there when no route could serve the turn and at least one will
-  be back when its limit ends. A program decides itself whether to send the work
+  be back when its limit ends (`session_messages` of `5` or more). A program decides itself whether to send the work
   again then. A person's chat in the terminal or the web app does it by itself: its
   message is `waiting` with the reason `provider_limit`
   ([design](SESSION_MESSAGES.md#waiting-for-a-provider)).

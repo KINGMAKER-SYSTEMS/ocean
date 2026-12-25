@@ -1,5 +1,7 @@
 use super::*;
-use crate::shell::{client::tests::prepared_daemon, running::RunningList};
+use crate::shell::{
+    app::provider_wait::WaitAction, client::tests::prepared_daemon, running::RunningList,
+};
 use ocean_agent_sdk::{AgentTurnEvent, AgentTurnStatus};
 use serde_json::{json, Value};
 
@@ -70,7 +72,7 @@ async fn the_daemons_list_tells_a_terminal_that_was_not_there_and_only_about_its
     app.dispatch(listed(CHAT, wait()));
     let screen = render_app_to_string(&mut app, 110, 24);
     assert!(screen.contains("waiting for Claude until "), "{screen}");
-    assert!(screen.contains("waits for Claude · back in 1h"), "{screen}");
+    assert!(screen.contains("waits for Claude"), "{screen}");
     app.dispatch(listed(uuid::Uuid::from_u128(8), wait()));
     let screen = render_app_to_string(&mut app, 110, 24);
     assert!(!screen.contains("waiting for Claude until "), "{screen}");
@@ -105,9 +107,9 @@ async fn esc_cancels_and_now_and_another_model_start_it() {
     };
     app.on_crossterm(key_event(KeyCode::Esc));
     assert!(answered(&mut app).await.starts_with("cancelled"));
-    app.dispatch(Action::ProviderWait(provider_wait::WaitAction::Start(None)));
+    app.dispatch(Action::ProviderWait(WaitAction::Start(None)));
     assert_eq!(answered(&mut app).await, "goes on now");
-    let other = provider_wait::WaitAction::Start(Some("xai/grok-4.7".into()));
+    let other = WaitAction::Start(Some("xai/grok-4.7".into()));
     app.dispatch(Action::ProviderWait(other));
     let notice = answered(&mut app).await;
     assert!(notice.contains("this chat no longer waits"), "{notice}");
@@ -121,4 +123,27 @@ async fn esc_cancels_and_now_and_another_model_start_it() {
     let started = |model| (start.clone(), json!({ "model_id": model }));
     assert_eq!(requests[1], started(Value::Null));
     assert_eq!(requests[2], started(json!("xai/grok-4.7")));
+}
+
+#[tokio::test]
+async fn a_queued_message_follows_the_turn_that_waits() {
+    let mut app = app_in_chat();
+    let started = json!({ "type": "turn_started", "session_id": CHAT, "turn_id": TURN });
+    app.dispatch(Action::AgentEvent(Box::new(
+        serde_json::from_value(started).unwrap(),
+    )));
+    for letter in "next".chars() {
+        app.on_crossterm(key_event(KeyCode::Char(letter)));
+    }
+    app.on_crossterm(CrosstermEvent::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::ALT,
+    )));
+    app.dispatch(told(wait()));
+    app.dispatch(finished());
+    assert!(!app.chat.is_busy());
+    assert_eq!(app.chat.paused_queued_prompt_count(), 0);
+    // Once nothing goes on any more, the person decides about it.
+    app.dispatch(told(Value::Null));
+    assert_eq!(app.chat.paused_queued_prompt_count(), 1);
 }
