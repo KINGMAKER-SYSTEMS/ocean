@@ -507,6 +507,26 @@ mod tests {
         assert!(vanished > 0);
     }
 
+    /// Counting a match takes one check of the search, and delivering it a second.
+    #[test]
+    fn matches_that_are_neither_shown_nor_saved_are_not_delivered() {
+        const MATCHES: usize = 900;
+        let dir = folder(&[("a", "needle\n"), ("b", &"needle\n".repeat(MATCHES))]);
+        let mut window = ResultWindow::new(1, 1, false);
+        let mut options = request(&json!({}), dir.path(), "needle", false, &mut window).unwrap();
+        options.search.limits.path_window = 1;
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            checks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let (window, _) = search(&options, Some(dir.path()), window, check).unwrap();
+        let result = window.finish("grep", None, "", "");
+        assert_eq!(result.details["records"]["total"], MATCHES + 1);
+        let checks = checks.into_inner();
+        assert!(checks < 2 * MATCHES, "{checks}");
+    }
+
     /// The records for one file: every match with the lines around it, but each
     /// line only once, with the first match that is near enough.
     fn records(lines: &[&str], context: usize) -> Vec<String> {
