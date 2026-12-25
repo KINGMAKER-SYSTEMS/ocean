@@ -31,7 +31,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   writer lends its reader through `Deref`, and `SqliteRoomStore` is another name
   for it. A method of `RoomReader` takes `&self`, writes nothing and never mints
   what is missing. A change that looks at the rows first starts with
-  `begin_write`, which takes the write lock before that look.
+  `begin_write`, which takes the write lock before that look. `RoomReader::open`
+  is a connection of its own that SQLite lets read only; two reads that must agree
+  need one `snapshot`, so no method of `RoomReader` begins a transaction itself.
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
   credential, access history or pending redemption, and never replaces an origin.

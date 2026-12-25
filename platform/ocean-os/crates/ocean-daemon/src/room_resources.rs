@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::persistent_rooms::{persisted_room_workspace, publish_room_wake};
+use crate::persistent_rooms::persisted_room_workspace;
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
@@ -447,7 +447,7 @@ pub(super) async fn room_resource_grant(
                 .map_err(ApiError::from)
         })?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         Ok((
             if created {
@@ -507,7 +507,7 @@ async fn set_status(
             })
             .map_err(ApiError::from)?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         Ok(json!({
             "ok": true,

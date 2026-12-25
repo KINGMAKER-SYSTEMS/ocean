@@ -1,4 +1,7 @@
-use std::{collections::HashSet, convert::Infallible, pin::Pin, sync::Arc};
+mod changes;
+mod events;
+
+use std::{collections::HashSet, sync::Arc};
 
 #[cfg(test)]
 use std::sync::Mutex;
@@ -6,36 +9,37 @@ use std::sync::Mutex;
 use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::sse::{Event, KeepAlive, Sse},
     Json,
 };
 use chrono::Utc;
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
 use ocean_core::{
     evaluate_trigger_policy, PermissionMode, PromptRequest, PublicAgentDescriptor, RequestState,
-    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentSchedule, RoomAgentSettings,
-    RoomArtifactKind, RoomArtifactState, RoomKey, RoomMessage, RoomMessageKind, RoomParticipant,
-    RoomParticipantKind, RoomPrefs, RoomReadCursorProjection, RoomReadCursorUpdateRequest,
-    RoomTriggerEvent, RoomTriggerPolicy,
+    RoomAccessProjection, RoomAccessState, RoomAgentSchedule, RoomAgentSettings, RoomArtifactKind,
+    RoomArtifactState, RoomKey, RoomMessage, RoomMessageKind, RoomParticipant, RoomParticipantKind,
+    RoomPrefs, RoomReadCursorUpdateRequest, RoomTriggerEvent, RoomTriggerPolicy,
 };
 #[cfg(test)]
-use ocean_core::{OutboxItemState, RoomOutboxItem};
+use ocean_core::{OutboxItemState, RoomAgentRun, RoomOutboxItem};
 use ocean_store::{
     ContextPolicy, PostedOnce, RoomReader, RoomStore, RoomStoreError, RoomWriter, ThreadAppendError,
 };
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub(super) use changes::room_changes;
+use changes::RoomRow;
+pub(super) use events::room_events;
 
 use super::room_retirement;
 use super::{
     build_room_prompt_control, core_sid, emit_session_changed, record_prompt_result,
-    resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, DecisionProof,
-    DurableTurnGuard, PermissionDecisionBody, PermissionId, SSE_KEEPALIVE_INTERVAL,
+    resolve_permission_waiter, sdk_sid, AppState, DecisionProof, DurableTurnGuard,
+    PermissionDecisionBody, PermissionId,
 };
 use crate::request_control::{
     attach_request_handle, cancel_permission_waiter, register_room_agent_request_checked,
@@ -179,170 +183,6 @@ pub(super) fn persisted_room_workspace(workspace_root: &str) -> Option<String> {
     canonical.to_str().map(str::to_string)
 }
 
-/// A room-scoped wake hint. It deliberately carries no transcript payload:
-/// SQLite remains the durable authority and every subscriber pages the store
-/// after a hint, closing lag and replay/live seam gaps without trusting the
-/// bounded channel for delivery.
-#[derive(Debug, Clone)]
-pub(super) struct RoomWakeHint {
-    pub(super) room: RoomKey,
-    seq: u64,
-}
-
-/// Daemon-wide bounded wake channel for durable room transcript tails.
-#[derive(Clone)]
-pub(super) struct RoomWakeBus {
-    tx: broadcast::Sender<RoomWakeHint>,
-}
-
-impl Default for RoomWakeBus {
-    fn default() -> Self {
-        Self::new(256)
-    }
-}
-
-impl RoomWakeBus {
-    pub(super) fn new(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
-    }
-
-    pub(super) fn subscribe(&self) -> broadcast::Receiver<RoomWakeHint> {
-        self.tx.subscribe()
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_subscribe(&self) -> broadcast::Receiver<RoomWakeHint> {
-        self.subscribe()
-    }
-
-    fn publish(&self, room: &RoomKey, message: &RoomMessage) {
-        let _ = self.tx.send(RoomWakeHint {
-            room: room.clone(),
-            seq: message.seq,
-        });
-    }
-
-    #[cfg(test)]
-    fn receiver_count(&self) -> usize {
-        self.tx.receiver_count()
-    }
-}
-
-/// Publish only after the store adapter has returned, which means the allocating
-/// SQLite transaction has committed. A missing subscriber is harmless: hints
-/// are advisory and reconnect/recovery always pages the durable log.
-pub(super) fn publish_room_wake(state: &AppState, room: &RoomKey, message: &RoomMessage) {
-    publish_room_wake_on(&state.room_wakes, room, message);
-}
-
-/// Post-commit transcript wake seam for sibling background producers.
-/// SQLite remains authoritative; callers invoke this only after the store
-/// transaction has returned successfully.
-pub(super) fn publish_room_wake_on(wakes: &RoomWakeBus, room: &RoomKey, message: &RoomMessage) {
-    wakes.publish(room, message);
-}
-
-// ── RoomAccessWakeBus: separate bounded channel for access projection hints ──
-
-/// A room access-projection wake hint. Carries no payload: SQLite remains the
-/// durable authority and every subscriber re-reads the access projection after
-/// a hint. Separate from transcript `RoomWakeBus` so a heavy transcript SSE tail
-/// does not back-pressure access-projection subscribers.
-#[derive(Debug, Clone)]
-pub(super) struct RoomAccessWakeHint {
-    room: RoomKey,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct RoomReadCursorWakeHint {
-    room: RoomKey,
-}
-
-/// Daemon-wide bounded wake channel for room access projection changes.
-#[derive(Clone)]
-pub(super) struct RoomAccessWakeBus {
-    tx: broadcast::Sender<RoomAccessWakeHint>,
-}
-
-impl Default for RoomAccessWakeBus {
-    fn default() -> Self {
-        Self::new(64)
-    }
-}
-
-impl RoomAccessWakeBus {
-    pub(super) fn new(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
-    }
-
-    pub(super) fn subscribe(&self) -> broadcast::Receiver<RoomAccessWakeHint> {
-        self.tx.subscribe()
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_subscribe(&self) -> broadcast::Receiver<RoomAccessWakeHint> {
-        self.subscribe()
-    }
-
-    #[cfg(test)]
-    fn receiver_count(&self) -> usize {
-        self.tx.receiver_count()
-    }
-
-    fn publish(&self, room: &RoomKey) {
-        let _ = self.tx.send(RoomAccessWakeHint { room: room.clone() });
-    }
-}
-
-/// Daemon-wide bounded wake channel for room read-cursor projection changes.
-#[derive(Clone)]
-pub(super) struct RoomReadCursorWakeBus {
-    tx: broadcast::Sender<RoomReadCursorWakeHint>,
-}
-
-impl Default for RoomReadCursorWakeBus {
-    fn default() -> Self {
-        Self::new(64)
-    }
-}
-
-impl RoomReadCursorWakeBus {
-    pub(super) fn new(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(capacity);
-        Self { tx }
-    }
-
-    pub(super) fn subscribe(&self) -> broadcast::Receiver<RoomReadCursorWakeHint> {
-        self.tx.subscribe()
-    }
-
-    fn publish(&self, room: &RoomKey) {
-        let _ = self.tx.send(RoomReadCursorWakeHint { room: room.clone() });
-    }
-}
-
-pub(super) fn publish_room_read_cursor_wake(state: &AppState, room: &RoomKey) {
-    publish_room_read_cursor_wake_on(&state.room_read_cursor_wakes, room);
-}
-
-pub(super) fn publish_room_read_cursor_wake_on(wakes: &RoomReadCursorWakeBus, room: &RoomKey) {
-    wakes.publish(room);
-}
-
-/// Publish an access-projection wake hint only after the store adapter has
-/// returned (the allocating SQLite transaction has committed).
-pub(super) fn publish_room_access_wake(state: &AppState, room: &RoomKey) {
-    publish_room_access_wake_on(&state.room_access_wakes, room);
-}
-
-/// Post-commit access-projection wake seam for sibling background producers.
-/// The hint carries no payload; subscribers reread SQLite.
-pub(super) fn publish_room_access_wake_on(wakes: &RoomAccessWakeBus, room: &RoomKey) {
-    wakes.publish(room);
-}
-
 /// Append one durable transcript row and issue its post-commit wake hint.
 fn append_room_message(
     state: &AppState,
@@ -355,7 +195,7 @@ fn append_room_message(
     let message = state.rooms.write(|store| {
         store.append_message(room, author_id, author_kind, kind, body, Utc::now())
     })?;
-    publish_room_wake(state, room, &message);
+    state.rooms.wakes().message(room, &message);
     Ok(message)
 }
 
@@ -427,7 +267,7 @@ pub(super) fn append_room_agent_reply(
         session_id,
         "agent reply must persist the daemon-derived session id"
     );
-    publish_room_wake(state, room, &message);
+    state.rooms.wakes().message(room, &message);
     Ok(message)
 }
 
@@ -524,8 +364,8 @@ pub(super) fn append_authorized_room_agent_reply(
         }
         Err(ThreadAppendError::Store(error)) => return Err(error),
     };
-    publish_room_wake(state, &admission.room, &reply);
-    publish_room_wake(state, &admission.room, &audit);
+    state.rooms.wakes().message(&admission.room, &reply);
+    state.rooms.wakes().message(&admission.room, &audit);
     Ok(reply)
 }
 
@@ -546,8 +386,8 @@ fn append_authorized_room_agent_failure(
             &session_id.to_string(),
         )
     })?;
-    publish_room_wake(state, &admission.room, &failure);
-    publish_room_wake(state, &admission.room, &audit);
+    state.rooms.wakes().message(&admission.room, &failure);
+    state.rooms.wakes().message(&admission.room, &audit);
     Ok(())
 }
 
@@ -1174,10 +1014,13 @@ pub(super) async fn room_create(
         )
     });
     match result {
-        Ok(rec) => (
-            StatusCode::CREATED,
-            Json(json!({ "ok": true, "room": rec.room })),
-        ),
+        Ok(rec) => {
+            state.rooms.wakes().listing(&rec.room.id);
+            (
+                StatusCode::CREATED,
+                Json(json!({ "ok": true, "room": rec.room })),
+            )
+        }
         Err(e) => room_store_error_response(e),
     }
 }
@@ -1290,10 +1133,13 @@ pub(super) async fn room_update(
         )
     });
     match result {
-        Ok(rec) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "room": rec.room })),
-        ),
+        Ok(rec) => {
+            state.rooms.wakes().listing(&key);
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "room": rec.room })),
+            )
+        }
         Err(e) => room_store_error_response(e),
     }
 }
@@ -1329,8 +1175,8 @@ pub(super) struct CloseRoomQuery {
 /// did.
 ///
 /// **Afterwards** the room is frozen, not gone: `GET /v1/rooms/persistent/{key}`
-/// 404s, every write refuses, `/events` refuses a new connection and the tails
-/// on existing ones end, and `/snapshot` answers `closed: true` with the
+/// 404s, every write refuses, `/events` refuses a new connection and the open
+/// ones get the marker and no message after it, and `/snapshot` answers `closed: true` with the
 /// transcript still pageable in both directions and the roster and agent
 /// ownership rows intact. Nothing here touches Bedrock — a federated room's
 /// credential, outbox and access projection are untouched, and closing is a
@@ -1418,8 +1264,8 @@ pub(super) async fn room_close(
             // transcript hint first so a tail flushes the close marker it is
             // about to stop on, then the access hint. Both are payload-free —
             // subscribers re-read SQLite, which is now the closed truth.
-            publish_room_wake(&state, &key, &message);
-            publish_room_access_wake(&state, &key);
+            state.rooms.wakes().message(&key, &message);
+            state.rooms.wakes().access(&key);
             // Stop the room's federation task, if it has one.
             //
             // The STORE is what guarantees a closed room takes no more rows —
@@ -1545,7 +1391,7 @@ struct PersistentRoomReadState {
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 struct PersistentRoomsListResponse {
     ok: bool,
-    rooms: Vec<ocean_core::Room>,
+    rooms: Vec<serde_json::Value>,
     read_states: Vec<PersistentRoomReadState>,
     // Deliberately NOT `skip_serializing_if`: pre-existing pollers rely on the
     // key always being present (`"next_cursor": null` on the final page), so
@@ -1563,79 +1409,29 @@ pub(super) async fn rooms_list_persistent(
     State(state): State<AppState>,
     Query(q): Query<RoomsListQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match state.rooms.read(|reg| {
-        let page = reg.list_page_by_archive(q.cursor.as_deref(), q.limit, q.archived)?;
-        let read_states = page
+    let page = state.rooms.read(|store| {
+        let page = store.list_page_by_archive(q.cursor.as_deref(), q.limit, q.archived)?;
+        let rows = page
             .rooms
             .iter()
-            .map(|room| {
-                let key = room.id.clone();
-                let access = reg.room_access(&key)?;
-                let principal: Option<String> = match access.state {
-                    RoomAccessState::Local => Some(local_room_read_cursor_principal().to_string()),
-                    RoomAccessState::Live
-                    | RoomAccessState::Connecting
-                    | RoomAccessState::Recovering
-                    | RoomAccessState::Revoked => reg
-                        .room_credential(&key)?
-                        .map(|credential| credential.local_human_member_id),
-                };
-                let cursor = match principal.as_deref() {
-                    Some(principal) => reg.room_read_cursor(&key, principal)?,
-                    None => RoomReadCursorProjection {
-                        read_seq: None,
-                        mirrored_upstream_read_seq: None,
-                    },
-                };
-                let latest_seq = match access.state {
-                    RoomAccessState::Local => reg.room_latest_attention_seq(&key)?,
-                    RoomAccessState::Live => access.last_confirmed_global_sequence,
-                    RoomAccessState::Connecting
-                    | RoomAccessState::Recovering
-                    | RoomAccessState::Revoked => access.last_confirmed_global_sequence,
-                };
-                let read_seq = match access.state {
-                    RoomAccessState::Local => cursor.read_seq,
-                    RoomAccessState::Live
-                    | RoomAccessState::Connecting
-                    | RoomAccessState::Recovering
-                    | RoomAccessState::Revoked => cursor.mirrored_upstream_read_seq,
-                };
-                Ok::<_, ocean_store::RoomStoreError>(PersistentRoomReadState {
-                    room_id: room.id.to_string(),
-                    latest_seq: latest_seq.map(|seq| seq.to_string()),
-                    read_seq: read_seq.map(|seq| seq.to_string()),
-                })
-            })
-            .collect::<Result<Vec<_>, ocean_store::RoomStoreError>>()?;
-        let prefs = page
-            .rooms
-            .iter()
-            .map(|room| reg.room_prefs(&room.id))
-            .collect::<Result<Vec<_>, ocean_store::RoomStoreError>>()?;
-        Ok::<_, ocean_store::RoomStoreError>((
-            PersistentRoomsListResponse {
+            .map(|room| RoomRow::read(store, room))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, RoomStoreError>((rows, page.next_cursor, page.has_more))
+    });
+    match page {
+        Ok((rows, next_cursor, has_more)) => {
+            let (rooms, read_states) = rows
+                .into_iter()
+                .map(|row| (row.room, row.read_state))
+                .unzip();
+            let body = PersistentRoomsListResponse {
                 ok: true,
-                rooms: page.rooms,
+                rooms,
                 read_states,
-                next_cursor: page.next_cursor,
-                has_more: page.has_more,
-            },
-            prefs,
-        ))
-    }) {
-        Ok((response, prefs)) => {
-            let mut body = serde_json::to_value(response).unwrap();
-            // Project owner-local preferences alongside the room metadata.
-            if let Some(rooms) = body.get_mut("rooms").and_then(|r| r.as_array_mut()) {
-                for (room, prefs) in rooms.iter_mut().zip(prefs) {
-                    if let Some(obj) = room.as_object_mut() {
-                        obj.insert("muted".into(), json!(prefs.muted));
-                        obj.insert("archived".into(), json!(prefs.archived));
-                    }
-                }
-            }
-            (StatusCode::OK, Json(body))
+                next_cursor,
+                has_more,
+            };
+            (StatusCode::OK, Json(json!(body)))
         }
         Err(e) => room_store_error_response(e),
     }
@@ -1876,7 +1672,10 @@ pub(super) async fn room_prefs_put(
         store.put_room_prefs(&key, &prefs)?;
         Ok(prefs)
     }) {
-        Ok(prefs) => (StatusCode::OK, Json(json!({ "ok": true, "prefs": prefs }))),
+        Ok(prefs) => {
+            state.rooms.wakes().listing(&key);
+            (StatusCode::OK, Json(json!({ "ok": true, "prefs": prefs })))
+        }
         Err(e) => room_store_error_response(e),
     }
 }
@@ -2328,7 +2127,7 @@ pub(super) async fn room_join(
     });
     match result {
         Ok((rec, message)) => {
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "room": rec.room })),
@@ -2440,7 +2239,7 @@ pub(super) async fn room_create_artifact(
         Ok(Some((artifact, message))) => {
             // The transcript line is live on the room's SSE, so every client
             // learns the artifact exists without polling.
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::CREATED,
                 Json(json!({ "ok": true, "artifact": artifact })),
@@ -2483,7 +2282,7 @@ pub(super) async fn room_amend_artifact(
     });
     match result {
         Ok(Some((artifact, message))) => {
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "artifact": artifact })),
@@ -2703,7 +2502,7 @@ pub(super) async fn room_leave(
     room_agent_authority::cleanup_cancelled(&state, cancelled).await;
     match result {
         Ok((rec, message)) => {
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "room": rec.room })),
@@ -3058,7 +2857,7 @@ pub(super) async fn room_post_message(
         }
         Err(LocalPostError::Store(e)) => return room_store_error_response(e),
     };
-    publish_room_wake(&state, &key, &msg);
+    state.rooms.wakes().message(&key, &msg);
 
     // ---- Auto-convene wiring point (OCEAN-65 / OCEAN-111) -------------------
     //
@@ -5081,7 +4880,7 @@ pub(super) async fn room_patch_read_cursor(
         Ok(Err(access.state))
     }) {
         Ok(Ok(read_seq)) => {
-            publish_room_read_cursor_wake(&state, &key);
+            state.rooms.wakes().cursor(&key);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -5127,419 +4926,6 @@ pub(super) async fn room_patch_read_cursor(
         },
         Ok(Err(state)) => room_read_cursor_unsupported_response(state),
         Err(e) => room_store_error_response(e),
-    }
-}
-
-#[derive(Debug, serde::Deserialize, Default)]
-pub(super) struct RoomEventsQuery {
-    /// Replay starts strictly after this room-scoped sequence number.
-    #[serde(default)]
-    after_seq: Option<u64>,
-}
-
-type RoomEventsError = (StatusCode, Json<serde_json::Value>);
-type RoomTailSeam = (oneshot::Sender<()>, oneshot::Receiver<()>);
-
-fn room_events_error(status: StatusCode, code: &str, error: impl Into<String>) -> RoomEventsError {
-    (
-        status,
-        Json(json!({ "ok": false, "code": code, "error": error.into() })),
-    )
-}
-
-fn room_resume_seq(
-    headers: &HeaderMap,
-    query: &RoomEventsQuery,
-) -> Result<Option<u64>, RoomEventsError> {
-    let Some(raw) = headers.get("last-event-id") else {
-        return Ok(query.after_seq);
-    };
-    let value = raw.to_str().map_err(|_| {
-        room_events_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_last_event_id",
-            "Last-Event-ID must be an unsigned integer",
-        )
-    })?;
-    value.parse::<u64>().map(Some).map_err(|_| {
-        room_events_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_last_event_id",
-            "Last-Event-ID must be an unsigned integer",
-        )
-    })
-}
-
-/// Page every durable row after `last_sent_seq`, sending in ascending seq order.
-/// Each query is bounded; newly committed rows may extend the loop, while a
-/// caught-up empty/final page returns control to the wake receiver.
-async fn send_room_catch_up(
-    state: &AppState,
-    room: &RoomKey,
-    last_sent_seq: &mut Option<u64>,
-    tx: &mpsc::Sender<RoomMessage>,
-) -> Result<bool, ocean_store::RoomStoreError> {
-    loop {
-        let page = state.rooms.read(|store| {
-            store.transcript_page_including_closed(room, *last_sent_seq, Some(128))
-        })?;
-        if page.messages.is_empty() {
-            return Ok(true);
-        }
-        for message in page.messages {
-            if last_sent_seq.is_some_and(|last| message.seq <= last) {
-                continue;
-            }
-            let seq = message.seq;
-            if tx.send(message).await.is_err() {
-                return Ok(false);
-            }
-            *last_sent_seq = Some(seq);
-        }
-        if !page.has_more {
-            return Ok(true);
-        }
-    }
-}
-
-async fn run_room_tail(
-    state: AppState,
-    room: RoomKey,
-    resume: Option<u64>,
-    mut hints: broadcast::Receiver<RoomWakeHint>,
-    tx: mpsc::Sender<RoomMessage>,
-    seam: Option<RoomTailSeam>,
-) {
-    let mut last_sent_seq = resume;
-    match send_room_catch_up(&state, &room, &mut last_sent_seq, &tx).await {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            tracing::warn!(room = %room, %error, "room SSE replay failed");
-            return;
-        }
-    }
-
-    if !room_tail_still_open(&state, &room, &mut last_sent_seq, &tx).await {
-        return;
-    }
-    // Tests can hold this exact replay/live seam open. The broadcast receiver was
-    // already subscribed, so hints accumulate while replay is paused; production
-    // passes `None` and continues immediately.
-    if let Some((ready, release)) = seam {
-        let _ = ready.send(());
-        tokio::select! {
-            _ = tx.closed() => return,
-            _ = release => {}
-        }
-    }
-
-    loop {
-        let hint = tokio::select! {
-            _ = tx.closed() => return,
-            hint = hints.recv() => hint,
-        };
-        match hint {
-            Ok(hint) if hint.room != room => continue,
-            Ok(hint) if Some(hint.seq) <= last_sent_seq => {
-                if !room_tail_still_open(&state, &room, &mut last_sent_seq, &tx).await {
-                    return;
-                }
-                continue;
-            }
-            Ok(hint) => {
-                let expected = last_sent_seq.map_or(0, |last| last.saturating_add(1));
-                if hint.seq > expected {
-                    tracing::debug!(
-                        room = %room,
-                        observed_seq = hint.seq,
-                        ?last_sent_seq,
-                        "room SSE observed seq gap; paging durable log"
-                    );
-                }
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(room = %room, skipped, "room SSE wake receiver lagged; paging durable log");
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
-        }
-
-        match send_room_catch_up(&state, &room, &mut last_sent_seq, &tx).await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                tracing::warn!(room = %room, %error, "room SSE durable catch-up failed");
-                return;
-            }
-        }
-        if !room_tail_still_open(&state, &room, &mut last_sent_seq, &tx).await {
-            return;
-        }
-    }
-}
-
-/// Answers whether the tail should keep waiting on `room`. A room observed
-/// closed gets one final durable catch-up first: `close_with_marker` commits the
-/// marker and `closed_at` atomically, so a close that lands between the previous
-/// page read and this openness check would otherwise end the stream before the
-/// marker row is sent. Closed rooms accept no further rows, so this last page is
-/// complete.
-async fn room_tail_still_open(
-    state: &AppState,
-    room: &RoomKey,
-    last_sent_seq: &mut Option<u64>,
-    tx: &mpsc::Sender<RoomMessage>,
-) -> bool {
-    // `is_open`, never `get`: this runs after every wake hint for every open
-    // room SSE subscriber, so `get` cost one MAX_TRANSCRIPT_LIMIT-row decode
-    // per connected client per new message.
-    if state
-        .rooms
-        .read(|store| store.is_open(room).unwrap_or(false))
-    {
-        return true;
-    }
-    if let Err(error) = send_room_catch_up(state, room, last_sent_seq, tx).await {
-        tracing::warn!(room = %room, %error, "room SSE final catch-up failed");
-    }
-    false
-}
-
-#[allow(dead_code)]
-fn room_message_tail(
-    state: AppState,
-    room: RoomKey,
-    resume: Option<u64>,
-    hints: broadcast::Receiver<RoomWakeHint>,
-    seam: Option<RoomTailSeam>,
-) -> ReceiverStream<RoomMessage> {
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(run_room_tail(state, room, resume, hints, tx, seam));
-    ReceiverStream::new(rx)
-}
-
-/// `GET /v1/rooms/persistent/{key}/events?after_seq=N` — durable replay plus a
-/// room-scoped live SSE tail. Every frame is `event: room_message`, `id: <seq>`
-/// with the exact existing `RoomMessage` JSON. SQLite is authoritative; the
-/// bounded broadcast carries wake hints only.
-///
-/// S2-P1 merged SSE: also carries `event: room_access` frames (no `id`) with
-/// RoomAccessProjection JSON. An initial access frame ships before any messages;
-/// a separate access-tail task re-reads on access wake hints.
-pub(super) async fn room_events(
-    State(state): State<AppState>,
-    Path(raw_key): Path<String>,
-    Query(query): Query<RoomEventsQuery>,
-    headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, RoomEventsError> {
-    let resume = room_resume_seq(&headers, &query)?;
-    let trimmed = raw_key.trim();
-    if trimmed.is_empty() {
-        return Err(room_events_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_room_key",
-            "invalid room key; must be non-empty",
-        ));
-    }
-    let room = RoomKey::new(trimmed);
-    if room.as_str().starts_with("call:") {
-        return Err(room_events_error(
-            StatusCode::BAD_REQUEST,
-            "call_room_events_unsupported",
-            "call-prefixed rooms do not support room event streams",
-        ));
-    }
-
-    // Subscribe to ALL wake buses BEFORE the first replay query. The cursor
-    // tail gets its own independent access-bus subscription (in addition to
-    // `access_hints` consumed by `run_room_access_tail` below) so an access
-    // wake alone — e.g. a federated Connecting/Recovering -> Live transition
-    // that does not itself carry a fresh upstream cursor frame — is enough to
-    // make the cursor tail re-check and emit (see `run_room_read_cursor_tail`).
-    let message_hints = state.room_wakes.subscribe();
-    let access_hints = state.room_access_wakes.subscribe();
-    let cursor_access_hints = state.room_access_wakes.subscribe();
-    let cursor_hints = state.room_read_cursor_wakes.subscribe();
-    // Team-platform P3: agent-run cards ride the access wake bus (a run write
-    // publishes an access wake; the access tail dedups unchanged projections).
-    let run_hints = state.room_access_wakes.subscribe();
-
-    // Verify room exists (open rooms only) and read initial access snapshot.
-    //
-    // `initial_cursor` is `None` for the transitional/dead access states
-    // (Connecting/Recovering/Revoked) where the read-cursor projection is
-    // undefined (F1/F3). The cursor tail below is spawned unconditionally
-    // regardless of the *current* access state: it re-reads access fresh on
-    // every wake hint, so a connection opened mid-Connecting/Recovering stays
-    // subscribed through the transition and still emits the current cursor
-    // the moment access becomes Live, without requiring the client to
-    // reconnect (see `run_room_read_cursor_tail`).
-    let (initial_access, initial_cursor) = match state.rooms.read(|store| {
-        if !store.is_open(&room)? {
-            return Err(ocean_store::RoomStoreError::UnknownRoom(room.clone()));
-        }
-        let access = store.room_access(&room)?;
-        let cursor = match access.state {
-            RoomAccessState::Local => Some(RoomReadCursorBody {
-                room_id: room.as_str().to_string(),
-                read_seq: store
-                    .room_read_cursor(&room, local_room_read_cursor_principal())?
-                    .read_seq
-                    .map(|seq| seq.to_string()),
-            }),
-            RoomAccessState::Live => Some(RoomReadCursorBody {
-                room_id: room.as_str().to_string(),
-                read_seq: match live_room_read_cursor_principal(store, &room)? {
-                    Some(principal) => store
-                        .room_read_cursor(&room, &principal)?
-                        .mirrored_upstream_read_seq
-                        .map(|seq| seq.to_string()),
-                    None => None,
-                },
-            }),
-            _ => None,
-        };
-        Ok((access, cursor))
-    }) {
-        Ok(proj) => proj,
-        Err(ocean_store::RoomStoreError::UnknownRoom(_)) => {
-            return Err(room_events_error(
-                StatusCode::NOT_FOUND,
-                "room_not_found",
-                format!("no open room with key '{room}'"),
-            ));
-        }
-        Err(error) => return Err(room_store_error_response(error)),
-    };
-
-    // Existing message tail as a stream of SSE events.
-    let msg_stream = room_message_tail(state.clone(), room.clone(), resume, message_hints, None)
-        .map(|message| -> Result<Event, Infallible> {
-            let seq = message.seq.to_string();
-            let data = serde_json::to_string(&projected_room_message(message.clone()))
-                .expect("RoomMessage serializable");
-            Ok(Event::default().id(seq).event("room_message").data(data))
-        });
-
-    // Access tail.
-    let (access_tx, access_rx) = mpsc::channel::<RoomAccessProjection>(16);
-    tokio::spawn(run_room_access_tail(
-        state.clone(),
-        room.clone(),
-        Some(initial_access.clone()),
-        access_hints,
-        access_tx,
-    ));
-    let acc_stream = ReceiverStream::new(access_rx).map(|proj| -> Result<Event, Infallible> {
-        let data = serde_json::to_string(&proj).expect("RoomAccessProjection serializable");
-        Ok(Event::default().event("room_access").data(data))
-    });
-
-    // Cursor tail: spawned unconditionally, regardless of the access state
-    // observed above. If `/events` is opened while a federated room is
-    // Connecting or Recovering — normal startup/reconnect states — the tail
-    // must stay subscribed on `cursor_hints` for this same long-lived
-    // connection rather than being dropped, so it can wake and emit the
-    // current cursor the instant access becomes Live without requiring the
-    // client to reconnect. `run_room_read_cursor_tail` re-reads access fresh
-    // on every wake hint and already suppresses emissions for the
-    // unsupported states (Connecting/Recovering/Revoked) on its own.
-    let (cursor_tx, cursor_rx) = mpsc::channel::<RoomReadCursorBody>(16);
-    tokio::spawn(run_room_read_cursor_tail(
-        state.clone(),
-        room.clone(),
-        initial_cursor.clone(),
-        cursor_hints,
-        cursor_access_hints,
-        cursor_tx,
-    ));
-    let cursor_stream = ReceiverStream::new(cursor_rx).map(|cursor| -> Result<Event, Infallible> {
-        let data = serde_json::to_string(&cursor).expect("RoomReadCursorBody serializable");
-        Ok(Event::default().event("room_read_cursor").data(data))
-    });
-
-    // Merge: initial access frame first, then interleave messages + access updates.
-    let init_data =
-        serde_json::to_string(&initial_access).expect("RoomAccessProjection serializable");
-    let init_event = Ok(Event::default().event("room_access").data(init_data));
-    let cursor_init = initial_cursor
-        .map(|cursor| {
-            let data = serde_json::to_string(&cursor).expect("RoomReadCursorBody serializable");
-            Ok(Event::default().event("room_read_cursor").data(data))
-        })
-        .into_iter();
-    let cursor_events: Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(tokio_stream::iter(cursor_init).chain(cursor_stream));
-
-    // Agent-run tail: recent runs first, then every changed run.
-    let (run_tx, run_rx) = mpsc::channel::<RoomAgentRun>(32);
-    tokio::spawn(run_room_agent_run_tail(
-        state.clone(),
-        room.clone(),
-        run_hints,
-        run_tx,
-    ));
-    let run_stream = ReceiverStream::new(run_rx).map(|run| -> Result<Event, Infallible> {
-        let data = serde_json::to_string(&run).expect("RoomAgentRun serializable");
-        Ok(Event::default().event("room_agent_run").data(data))
-    });
-
-    let merged = tokio_stream::once(init_event)
-        .chain(msg_stream.merge(acc_stream))
-        .merge(cursor_events)
-        .merge(run_stream);
-    let stream = sse_until_shutdown(merged, state.shutdown.clone());
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL)))
-}
-
-// ── Team-platform P3 agent-run SSE tail ──────────────────────────────────────
-
-/// Agent-run tail: send the room's recent runs, then on every access wake (or
-/// lag) re-read them and send each run whose projection changed. Selects
-/// `tx.closed()` while idle so client disconnect cleans up.
-async fn run_room_agent_run_tail(
-    state: AppState,
-    room: RoomKey,
-    mut hints: broadcast::Receiver<RoomAccessWakeHint>,
-    tx: mpsc::Sender<RoomAgentRun>,
-) {
-    let mut seen: std::collections::HashMap<String, RoomAgentRun> =
-        std::collections::HashMap::new();
-    let mut first = true;
-    loop {
-        if !first {
-            let should_read = tokio::select! {
-                _ = tx.closed() => return,
-                res = hints.recv() => match res {
-                    Ok(hint) => hint.room == room,
-                    Err(broadcast::error::RecvError::Lagged(_)) => true,
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
-            };
-            if !should_read {
-                continue;
-            }
-        }
-        first = false;
-        let runs = match state
-            .rooms
-            .read(|store| store.room_agent_runs(&room, crate::room_agent_runs::ROOM_RUNS_LIMIT))
-        {
-            Ok(runs) => runs,
-            Err(e) => {
-                tracing::warn!(room = %room, %e, "room agent run tail read failed");
-                return;
-            }
-        };
-        for run in runs {
-            if seen.get(&run.run_id) == Some(&run) {
-                continue;
-            }
-            seen.insert(run.run_id.clone(), run.clone());
-            if tx.send(run).await.is_err() {
-                return;
-            }
-        }
     }
 }
 
@@ -5878,159 +5264,6 @@ pub(super) async fn room_agent_settings_put(
     }))
 }
 
-// ── S2-P1 access projection SSE tail ─────────────────────────────────────────
-
-/// Run an access-projection tail: on a same-room wake hint (or lag), re-read the
-/// durable access projection and send it downstream if changed. Selects
-/// `tx.closed()` while idle so client disconnect cleans up.
-async fn run_room_access_tail(
-    state: AppState,
-    room: RoomKey,
-    mut last_access: Option<RoomAccessProjection>,
-    mut hints: broadcast::Receiver<RoomAccessWakeHint>,
-    tx: mpsc::Sender<RoomAccessProjection>,
-) {
-    loop {
-        let should_read = tokio::select! {
-            _ = tx.closed() => return,
-            res = hints.recv() => match res {
-                Ok(hint) => hint.room == room,
-                Err(broadcast::error::RecvError::Lagged(_)) => true,
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
-        };
-        if !should_read {
-            continue;
-        }
-        if !state
-            .rooms
-            .read(|store| store.is_open(&room).unwrap_or(false))
-        {
-            return;
-        }
-        let proj = match state.rooms.read(|store| store.room_access(&room)) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(room = %room, %e, "room access tail read failed");
-                return;
-            }
-        };
-        if last_access.as_ref() != Some(&proj) {
-            last_access = Some(proj.clone());
-            if tx.send(proj).await.is_err() {
-                return;
-            }
-        }
-    }
-}
-
-/// Read-cursor tail: on a same-room wake hint (or lag), re-derive the wire-safe
-/// `RoomReadCursorBody` and send it downstream if changed. `read_seq` is
-/// stringified here (not left as a raw `u64` on the wire) so this event uses
-/// the exact same JS-number-precision-safe schema as the REST
-/// `GET`/`PATCH .../read-cursor` handlers (`RoomReadCursorBody`) — one shape
-/// for both Local and Live rooms, chosen by which store field is
-/// authoritative for the current access state (F3).
-///
-/// Local and Live are the only access states with a defined, trustworthy
-/// read-cursor projection (this matches `room_read_cursor_unsupported_response`
-/// in the REST handlers, which reject Connecting/Recovering/Revoked the same
-/// way). For those three transitional/dead states this tail must NOT fall
-/// back to reading under `local_room_read_cursor_principal()` — that principal
-/// was never written to for a federated room, so doing so would silently
-/// replace a real federated cursor value with an empty one and flicker the
-/// client to a cleared "local" cursor on every Connecting/Recovering/Revoked
-/// hop. Instead it skips the emission entirely, leaving `last_cursor`
-/// (and the client's last-rendered projection) untouched. The federated
-/// credential row is never touched by this skip, so the moment the room
-/// returns to Live the credential-scoped principal resolves exactly as
-/// before and the tail resumes emitting from where it left off (F1).
-///
-/// Also selects on `access_hints`: the upstream mirror does not necessarily
-/// re-emit a `room_read_cursor` federation frame at the exact moment access
-/// flips Connecting/Recovering -> Live (that mirror value may already be
-/// durable from before the reconnect), so an access wake alone must be
-/// enough to re-derive and emit the current cursor for a connection that was
-/// opened mid-transition and has been sitting on a stale/absent projection.
-async fn run_room_read_cursor_tail(
-    state: AppState,
-    room: RoomKey,
-    mut last_cursor: Option<RoomReadCursorBody>,
-    mut hints: broadcast::Receiver<RoomReadCursorWakeHint>,
-    mut access_hints: broadcast::Receiver<RoomAccessWakeHint>,
-    tx: mpsc::Sender<RoomReadCursorBody>,
-) {
-    loop {
-        let should_read = tokio::select! {
-            _ = tx.closed() => return,
-            res = hints.recv() => match res {
-                Ok(hint) => hint.room == room,
-                Err(broadcast::error::RecvError::Lagged(_)) => true,
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
-            res = access_hints.recv() => match res {
-                Ok(hint) => hint.room == room,
-                Err(broadcast::error::RecvError::Lagged(_)) => true,
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
-        };
-        if !should_read {
-            continue;
-        }
-        if !state
-            .rooms
-            .read(|store| store.is_open(&room).unwrap_or(false))
-        {
-            return;
-        }
-        let read_seq = match state
-            .rooms
-            .read(|store| -> Result<_, ocean_store::RoomStoreError> {
-                let access = store.room_access(&room)?;
-                match access.state {
-                    RoomAccessState::Local => Ok(Some(
-                        store
-                            .room_read_cursor(&room, local_room_read_cursor_principal())?
-                            .read_seq,
-                    )),
-                    RoomAccessState::Live => match live_room_read_cursor_principal(store, &room)? {
-                        Some(principal) => Ok(Some(
-                            store
-                                .room_read_cursor(&room, &principal)?
-                                .mirrored_upstream_read_seq,
-                        )),
-                        None => Ok(Some(None)),
-                    },
-                    // Read-cursor is unsupported while the federated link is not
-                    // confirmed Live — skip the emission (F1) rather than
-                    // resolving a principal at all.
-                    RoomAccessState::Connecting
-                    | RoomAccessState::Recovering
-                    | RoomAccessState::Revoked => Ok(None),
-                }
-            }) {
-            Ok(read_seq) => read_seq,
-            Err(e) => {
-                tracing::warn!(room = %room, %e, "room read cursor tail read failed");
-                return;
-            }
-        };
-        let Some(read_seq) = read_seq else {
-            continue;
-        };
-        let cursor = RoomReadCursorBody {
-            room_id: room.as_str().to_string(),
-            read_seq: read_seq.map(|seq| seq.to_string()),
-        };
-        if last_cursor.as_ref() != Some(&cursor) {
-            last_cursor = Some(cursor.clone());
-            if tx.send(cursor).await.is_err() {
-                return;
-            }
-        }
-    }
-}
-
 // ── S2-P1 outbox retry and discard endpoints ────────────────────────────────
 
 /// One failed outbox item. The id must be non-empty.
@@ -6142,7 +5375,7 @@ fn settled_outbox_response(
 ) -> (StatusCode, Json<serde_json::Value>) {
     match settled {
         Ok(access) => {
-            publish_room_access_wake(state, key);
+            state.rooms.wakes().access(key);
             (status, Json(json!({ "ok": true, "access": access })))
         }
         Err(error) => retry_outbox_error_response(error),
@@ -6151,7 +5384,9 @@ fn settled_outbox_response(
 
 #[cfg(test)]
 mod tests {
+    use super::events::{open_view, room_resume_seq, RoomEventsQuery, RoomFrame};
     use super::*;
+    use crate::room_wakes::RoomHint;
     use crate::tests::{
         authorize_room_agent_fixture, authorize_room_agent_package_fixture,
         canonical_test_workspace, fake_convene_state, write_agent_fixture, TestEnvRestore,
@@ -6163,6 +5398,8 @@ mod tests {
     };
     use ocean_store::ActivationPolicy;
     use serde_json::Value;
+    use tokio::sync::oneshot;
+    use tokio_stream::StreamExt as _;
     use tower::ServiceExt;
 
     #[test]
@@ -6838,9 +6075,6 @@ mod tests {
         state.room_federation = crate::room_federation::FederationSupervisor::for_test(
             base,
             state.rooms.clone(),
-            state.room_wakes.clone(),
-            state.room_access_wakes.clone(),
-            state.room_read_cursor_wakes.clone(),
             state.shutdown.clone(),
             std::time::Duration::from_secs(60),
         );
@@ -7825,27 +7059,8 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.mirrored_upstream_read_seq, Some(77));
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let hints = state.room_read_cursor_wakes.subscribe();
-        let access_hints = state.room_access_wakes.test_subscribe();
-        tokio::spawn(run_room_read_cursor_tail(
-            state.clone(),
-            key.clone(),
-            Some(RoomReadCursorBody {
-                room_id: key.as_str().to_string(),
-                read_seq: None,
-            }),
-            hints,
-            access_hints,
-            tx,
-        ));
-        publish_room_read_cursor_wake(&state, &key);
-        let tailed = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(tailed.room_id, key.as_str());
-        assert_eq!(tailed.read_seq, Some("77".to_string()));
+        let mut cursors = cursor_view(&state, &key);
+        assert_eq!(next_cursor(&mut cursors).await.as_deref(), Some("77"));
 
         server.abort();
         state.room_federation.shutdown().await;
@@ -7885,46 +7100,45 @@ mod tests {
         state.room_federation.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn room_projection_tails_check_openness_only_on_relevant_wakes() {
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
-        let tmp = tempfile::tempdir().unwrap();
-        let state = fake_convene_state(&tmp);
-        let key = RoomKey::new("projection-tail-room");
-        let other = RoomKey::new("other-room");
-        create_plain_room(&state, &key);
+    /// What one busy room says concerns nobody who shows another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_of_other_rooms_read_nothing_while_one_room_is_busy() {
+        let rooms = Rooms::new(ocean_store::RoomWriter::open_in_memory().unwrap());
+        let (busy, quiet) = (RoomKey::new("busy"), RoomKey::new("quiet"));
+        for key in [&busy, &quiet] {
+            rooms
+                .write(|store| store.create(key.clone(), "Room", None, Utc::now()))
+                .unwrap();
+        }
+        let mut views = Vec::new();
+        for _ in 0..200 {
+            let mut view = open_view(&rooms, &quiet, None).unwrap().unwrap();
+            assert!(matches!(view.next().await, Some(RoomFrame::Access(_))));
+            assert!(matches!(view.next().await, Some(RoomFrame::ReadCursor(_))));
+            views.push(view);
+        }
+        // Each view has read what it shows and then the messages.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while rooms.reads() < 400 {
+                tokio::task::yield_now().await;
+            }
+        });
+        settled.await.expect("every view has replayed");
 
-        let (access_tx, _access_rx) = mpsc::channel(1);
-        let (cursor_tx, _cursor_rx) = mpsc::channel(1);
-        let mut access_tail = std::pin::pin!(run_room_access_tail(
-            state.clone(),
-            key.clone(),
-            None,
-            state.room_access_wakes.subscribe(),
-            access_tx,
-        ));
-        let mut cursor_tail = std::pin::pin!(run_room_read_cursor_tail(
-            state.clone(),
-            key.clone(),
-            None,
-            state.room_read_cursor_wakes.subscribe(),
-            state.room_access_wakes.subscribe(),
-            cursor_tx,
-        ));
+        for _ in 0..500 {
+            rooms.wakes().access(&busy);
+            rooms.wakes().cursor(&busy);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(rooms.reads(), 400);
 
-        // Stage the close before its own wake so any premature openness check
-        // would finish the tail while processing an unrelated wake.
-        state.rooms.write(|store| store.close(&key)).unwrap();
-        publish_room_access_wake(&state, &other);
-        assert!(futures::poll!(&mut access_tail).is_pending());
-        assert!(futures::poll!(&mut cursor_tail).is_pending());
-        publish_room_read_cursor_wake(&state, &other);
-        assert!(futures::poll!(&mut cursor_tail).is_pending());
-
-        publish_room_access_wake(&state, &key);
-        assert!(futures::poll!(&mut access_tail).is_ready());
-        assert!(futures::poll!(&mut cursor_tail).is_ready());
+        rooms.wakes().access(&quiet);
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while rooms.reads() < 600 {
+                tokio::task::yield_now().await;
+            }
+        });
+        woken.await.expect("a hint of their own room reaches all");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7940,20 +7154,8 @@ mod tests {
             })
             .unwrap();
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let hints = state.room_read_cursor_wakes.subscribe();
-        let access_hints = state.room_access_wakes.test_subscribe();
-        tokio::spawn(run_room_read_cursor_tail(
-            state.clone(),
-            key.clone(),
-            Some(RoomReadCursorBody {
-                room_id: key.as_str().to_string(),
-                read_seq: None,
-            }),
-            hints,
-            access_hints,
-            tx,
-        ));
+        let mut cursors = cursor_view(&state, &key);
+        assert_eq!(next_cursor(&mut cursors).await, None);
 
         state
             .rooms
@@ -7974,14 +7176,9 @@ mod tests {
                 Ok::<_, ocean_store::RoomStoreError>(())
             })
             .unwrap();
-        publish_room_read_cursor_wake(&state, &key);
+        state.rooms.wakes().cursor(&key);
 
-        let cursor = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(cursor.room_id, key.as_str());
-        assert_eq!(cursor.read_seq, Some("0".to_string()));
+        assert_eq!(next_cursor(&mut cursors).await.as_deref(), Some("0"));
     }
 
     /// F1 regression: while the federated link is not confirmed Live
@@ -8009,24 +7206,8 @@ mod tests {
             })
             .unwrap();
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let hints = state.room_read_cursor_wakes.subscribe();
-        let access_hints = state.room_access_wakes.test_subscribe();
-        tokio::spawn(run_room_read_cursor_tail(
-            state.clone(),
-            key.clone(),
-            None,
-            hints,
-            access_hints,
-            tx,
-        ));
-
-        publish_room_read_cursor_wake(&state, &key);
-        let live = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(live.read_seq, Some("5".to_string()));
+        let mut cursors = cursor_view(&state, &key);
+        assert_eq!(next_cursor(&mut cursors).await.as_deref(), Some("5"));
 
         // Connecting: read-cursor unsupported. Must skip, not flicker.
         state
@@ -8035,9 +7216,9 @@ mod tests {
                 store.update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
             })
             .unwrap();
-        publish_room_read_cursor_wake(&state, &key);
+        state.rooms.wakes().cursor(&key);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+            tokio::time::timeout(std::time::Duration::from_millis(200), cursors.next())
                 .await
                 .is_err(),
             "expected no room_read_cursor emission while access is Connecting"
@@ -8050,9 +7231,9 @@ mod tests {
                 store.update_room_access_safe(&key, Some(RoomAccessState::Revoked), None, None)
             })
             .unwrap();
-        publish_room_read_cursor_wake(&state, &key);
+        state.rooms.wakes().cursor(&key);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+            tokio::time::timeout(std::time::Duration::from_millis(200), cursors.next())
                 .await
                 .is_err(),
             "expected no room_read_cursor emission while access is Revoked"
@@ -8068,12 +7249,8 @@ mod tests {
                 store.set_room_read_cursor_mirror(&key, "federated-principal", Some(5), Some(9))
             })
             .unwrap();
-        publish_room_read_cursor_wake(&state, &key);
-        let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(resumed.read_seq, Some("9".to_string()));
+        state.rooms.wakes().cursor(&key);
+        assert_eq!(next_cursor(&mut cursors).await.as_deref(), Some("9"));
     }
 
     /// PR #366 review comment 3727657446 regression: `/events` opened while a
@@ -8162,7 +7339,7 @@ mod tests {
                 Ok::<_, ocean_store::RoomStoreError>(())
             })
             .unwrap();
-        publish_room_access_wake(&state, &key);
+        state.rooms.wakes().access(&key);
 
         let mut saw_access_live = false;
         let mut saw_cursor = false;
@@ -10187,73 +9364,74 @@ mod tests {
         });
     }
 
-    async fn paused_tail(
-        state: &AppState,
-        key: &RoomKey,
-        resume: Option<u64>,
-    ) -> (ReceiverStream<RoomMessage>, oneshot::Sender<()>) {
-        let hints = state.room_wakes.subscribe();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        let stream = room_message_tail(
-            state.clone(),
-            key.clone(),
-            resume,
-            hints,
-            Some((ready_tx, release_rx)),
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(1), ready_rx)
-            .await
-            .expect("tail replay ready timeout")
-            .expect("tail replay task dropped");
-        (stream, release_tx)
+    type View<T> = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = T> + Send>>;
+
+    /// The messages that an open view of the room gets.
+    fn message_view(state: &AppState, key: &RoomKey, resume: Option<u64>) -> View<RoomMessage> {
+        let view = open_view(&state.rooms, key, resume).unwrap().unwrap();
+        Box::pin(view.filter_map(|frame| match frame {
+            RoomFrame::Message(message) => Some(message),
+            _ => None,
+        }))
     }
 
-    async fn next_message(stream: &mut ReceiverStream<RoomMessage>) -> RoomMessage {
+    /// The read cursors that an open view of the room gets.
+    fn cursor_view(state: &AppState, key: &RoomKey) -> View<RoomReadCursorBody> {
+        let view = open_view(&state.rooms, key, None).unwrap().unwrap();
+        Box::pin(view.filter_map(|frame| match frame {
+            RoomFrame::ReadCursor(cursor) => Some(cursor),
+            _ => None,
+        }))
+    }
+
+    async fn next_cursor(view: &mut View<RoomReadCursorBody>) -> Option<String> {
+        tokio::time::timeout(std::time::Duration::from_secs(1), view.next())
+            .await
+            .expect("no read cursor within a second")
+            .expect("the view ended")
+            .read_seq
+    }
+
+    async fn next_message(stream: &mut View<RoomMessage>) -> RoomMessage {
         tokio::time::timeout(std::time::Duration::from_millis(250), stream.next())
             .await
             .expect("room message exceeded 250ms")
             .expect("room tail ended")
     }
 
-    async fn wait_for_wake_receivers(state: &AppState, expected: usize) {
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if state.room_wakes.receiver_count() == expected {
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("room tail retained its wake receiver after client disconnect");
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_tail_releases_wake_receiver_when_client_disconnects_idle() {
+    async fn a_view_stops_watching_when_its_client_leaves() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("disconnect-release");
         create_plain_room(&state, &key);
-        assert_eq!(state.room_wakes.receiver_count(), 0);
+        for seq in 0..200 {
+            append_room_message(
+                &state,
+                &key,
+                "human",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                &format!("line-{seq}"),
+            )
+            .unwrap();
+        }
 
-        // Disconnect while the test seam is paused: the tail must observe the
-        // closed mpsc receiver without waiting forever on the seam release.
-        let (paused, release) = paused_tail(&state, &key, None).await;
-        assert_eq!(state.room_wakes.receiver_count(), 1);
-        drop(paused);
-        wait_for_wake_receivers(&state, 0).await;
-        assert!(release.send(()).is_err(), "paused tail task still alive");
-
-        // Disconnect again after entering the ordinary idle live wait. No room
-        // hint is published, so only `tx.closed()` can release the task.
-        let (live, release) = paused_tail(&state, &key, None).await;
-        assert_eq!(state.room_wakes.receiver_count(), 1);
-        release.send(()).expect("release live tail");
-        tokio::task::yield_now().await;
-        drop(live);
-        wait_for_wake_receivers(&state, 0).await;
+        // One waits for a hint, the other in the middle of its replay for its client.
+        let idle = message_view(&state, &key, Some(199));
+        let replaying = message_view(&state, &key, None);
+        assert_eq!(state.rooms.wakes().watchers(&key), 2);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(state.rooms.wakes().watchers(&key), 2);
+        drop((idle, replaying));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.rooms.wakes().watchers(&key) > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a view without a client is still there");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10267,10 +9445,8 @@ mod tests {
         // seq 0, so both tails resume after it and the posts are seq 1 and 2.
         join_human(&state, &key);
 
-        let (mut first, release_first) = paused_tail(&state, &key, Some(0)).await;
-        let (mut second, release_second) = paused_tail(&state, &key, Some(0)).await;
-        release_first.send(()).unwrap();
-        release_second.send(()).unwrap();
+        let mut first = message_view(&state, &key, Some(0));
+        let mut second = message_view(&state, &key, Some(0));
 
         let (status, _) = room_post_message(
             State(state.clone()),
@@ -10338,8 +9514,7 @@ mod tests {
             .unwrap();
         }
 
-        let (mut resumed, release) = paused_tail(&state, &key, Some(1)).await;
-        release.send(()).unwrap();
+        let mut resumed = message_view(&state, &key, Some(1));
         assert_eq!(next_message(&mut resumed).await.seq, 2);
         assert_eq!(next_message(&mut resumed).await.seq, 3);
         append_room_message(
@@ -10368,8 +9543,7 @@ mod tests {
         let room_b = RoomKey::new("room-b");
         create_plain_room(&state, &room_a);
         create_plain_room(&state, &room_b);
-        let (mut tail_a, release) = paused_tail(&state, &room_a, None).await;
-        release.send(()).unwrap();
+        let mut tail_a = message_view(&state, &room_a, None);
 
         append_room_message(
             &state,
@@ -10403,8 +9577,7 @@ mod tests {
         seed_owner(&state, "amy", "Amy");
         let plain = RoomKey::new("roster-live");
         create_plain_room(&state, &plain);
-        let (mut roster_tail, release) = paused_tail(&state, &plain, None).await;
-        release.send(()).unwrap();
+        let mut roster_tail = message_view(&state, &plain, None);
 
         let (status, _) = room_join(
             State(state.clone()),
@@ -10467,8 +9640,7 @@ mod tests {
             .last()
             .expect("authority audit")
             .seq;
-        let (mut convene_tail, release) = paused_tail(&state, &convene, Some(authority_seq)).await;
-        release.send(()).unwrap();
+        let mut convene_tail = message_view(&state, &convene, Some(authority_seq));
         let (post_status, _) = room_post_message(
             State(state),
             Path(convene.as_str().to_string()),
@@ -10491,56 +9663,38 @@ mod tests {
         assert!(audit.body.starts_with("auto-convene: helper"));
     }
 
+    /// The view stands still in the middle of its replay, because nobody takes its
+    /// frames, while far more is said than hints can wait. It misses hints and no message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_tail_buffers_replay_live_seam_hint() {
+    async fn a_view_that_falls_behind_gets_every_message_once_and_in_order() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = fake_convene_state(&tmp);
-        let key = RoomKey::new("seam");
-        create_plain_room(&state, &key);
-        let (mut tail, release) = paused_tail(&state, &key, None).await;
-        append_room_message(
-            &state,
-            &key,
-            "human",
-            RoomParticipantKind::Human,
-            RoomMessageKind::Message,
-            "during seam",
-        )
-        .unwrap();
-        release.send(()).unwrap();
-        let message = next_message(&mut tail).await;
-        assert_eq!(message.seq, 0);
-        assert_eq!(message.body, "during seam");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_tail_recovers_forced_broadcast_lag_from_durable_pages() {
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut state = fake_convene_state(&tmp);
-        state.room_wakes = RoomWakeBus::new(2);
         let key = RoomKey::new("lagged");
         create_plain_room(&state, &key);
-        let (mut tail, release) = paused_tail(&state, &key, None).await;
-        for i in 0..40 {
-            append_room_message(
-                &state,
-                &key,
-                "human",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                &format!("line-{i}"),
-            )
-            .unwrap();
-        }
-        release.send(()).unwrap();
+        let say = |range: std::ops::Range<u64>| {
+            for seq in range {
+                append_room_message(
+                    &state,
+                    &key,
+                    "human",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    &format!("line-{seq}"),
+                )
+                .unwrap();
+            }
+        };
+        say(0..200);
+        let mut tail = message_view(&state, &key, None);
+        assert_eq!(next_message(&mut tail).await.seq, 0);
+        say(200..500);
 
-        let mut seen = Vec::new();
-        for _ in 0..40 {
-            seen.push(next_message(&mut tail).await.seq);
+        for seq in 1..500 {
+            assert_eq!(next_message(&mut tail).await.seq, seq);
         }
-        assert_eq!(seen, (0..40).collect::<Vec<_>>());
+        say(500..501);
+        assert_eq!(next_message(&mut tail).await.seq, 500);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), tail.next())
                 .await
@@ -14448,7 +13602,7 @@ env = { FIXTURE = "1" }
         assert_eq!(frame.data["outbox"][0]["client_event_id"], json!("evt-a"));
 
         // 1) Publish same-room unchanged hint → must produce NO access frame.
-        publish_room_access_wake(&state, &room_a);
+        state.rooms.wakes().access(&room_a);
         assert!(
             !saw_access(&mut body_a, Duration::from_millis(300)).await,
             "same-room unchanged hint produced spurious access frame"
@@ -14469,134 +13623,6 @@ env = { FIXTURE = "1" }
         assert!(
             !saw_access(&mut body_a, Duration::from_millis(300)).await,
             "room_a received access frame from room_b retry"
-        );
-    }
-
-    /// (1) Lag recovery (direct mpsc, deterministic): pre-subscribe cap-1
-    /// receiver, capture initial=0, store 42, overflow BEFORE spawning tail,
-    /// spawn with last_access=0, assert mpsc = exact 42, no second frame.
-    #[tokio::test]
-    async fn merged_sse_access_lag_recovers_durable_no_rescue_hint() {
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut state = fake_convene_state(&tmp);
-        state.room_access_wakes = RoomAccessWakeBus::new(1);
-        let key = RoomKey::new("s2-acc-lag");
-
-        // Seed initial: seq=0.
-        let initial = RoomAccessProjection {
-            local_member_id: None,
-            caller_member_id: None,
-            state: RoomAccessState::Live,
-            last_confirmed_global_sequence: Some(0),
-            members: vec![],
-            outbox: vec![],
-        };
-        seed_access(&state, &key, initial.clone());
-
-        // Pre-subscribe cap-1 receiver BEFORE spawning the tail.
-        let hints = state.room_access_wakes.subscribe();
-
-        // Store durable seq=42.
-        state.rooms.write(|store| {
-            store
-                .replace_room_access(
-                    &key,
-                    &RoomAccessProjection {
-                        local_member_id: None,
-                        caller_member_id: None,
-                        state: RoomAccessState::Live,
-                        last_confirmed_global_sequence: Some(42),
-                        members: vec![],
-                        outbox: vec![],
-                    },
-                )
-                .expect("replace");
-        });
-
-        // Overflow the bus with unrelated hints so only Lagged can trigger a read.
-        let other = RoomKey::new("other-room");
-        for _ in 0..10 {
-            state.room_access_wakes.publish(&other);
-        }
-
-        // Spawn tail with last_access=0 + pre-filled receiver.
-        let (tx, mut rx) = mpsc::channel::<RoomAccessProjection>(16);
-        tokio::spawn(run_room_access_tail(
-            state.clone(),
-            key.clone(),
-            Some(initial),
-            hints,
-            tx,
-        ));
-
-        // Tail must detect Lagged, re-read durable (seq=42), send it.
-        let proj = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("timeout")
-            .expect("channel closed");
-        assert_eq!(
-            proj.last_confirmed_global_sequence,
-            Some(42),
-            "lag did not recover durable seq=42"
-        );
-
-        // No second hint.
-        let second = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
-        assert!(second.is_err(), "spurious second projection after lag");
-    }
-
-    // ── Dual receiver cleanup ─────────────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn merged_sse_drop_releases_both_message_and_access_receivers() {
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state = fake_convene_state(&tmp);
-        let key = RoomKey::new("s2-cleanup");
-        seed_access(&state, &key, local_access());
-
-        assert_eq!(state.room_wakes.receiver_count(), 0);
-        assert_eq!(state.room_access_wakes.receiver_count(), 0);
-
-        let app = room_routes().with_state(state.clone());
-        let resp = app
-            .oneshot(
-                axum::http::Request::get(format!("/v1/rooms/persistent/{key}/events"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(state.room_wakes.receiver_count(), 1);
-        // Three independent subscriptions: the access-projection tail, one
-        // dedicated to the cursor tail (so an access wake alone can make the
-        // cursor tail re-check on a federated Connecting/Recovering -> Live
-        // transition; see `run_room_read_cursor_tail`), and the agent-run tail
-        // (team-platform P3; see `run_room_agent_run_tail`).
-        assert_eq!(state.room_access_wakes.receiver_count(), 3);
-
-        drop(resp);
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if state.room_wakes.receiver_count() == 0
-                && state.room_access_wakes.receiver_count() == 0
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            state.room_wakes.receiver_count(),
-            0,
-            "message receiver not released"
-        );
-        assert_eq!(
-            state.room_access_wakes.receiver_count(),
-            0,
-            "access receiver not released"
         );
     }
 
@@ -14842,7 +13868,10 @@ env = { FIXTURE = "1" }
         let key = RoomKey::new("s2-202-env");
         seed_live_with_failed(&state, &key, "evt-env");
 
-        let mut pre_rx = state.room_access_wakes.subscribe();
+        let mut hints = state
+            .rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
 
         let app = room_routes().with_state(state.clone());
         let resp = app
@@ -14885,11 +13914,10 @@ env = { FIXTURE = "1" }
         assert_eq!(body, expected, "exact 202 envelope mismatch");
 
         // Exactly one wake, no second.
-        let _ = tokio::time::timeout(Duration::from_millis(500), pre_rx.recv())
+        tokio::time::timeout(Duration::from_millis(500), hints.next())
             .await
-            .expect("first wake timeout")
-            .expect("first wake not sent");
-        let second = tokio::time::timeout(Duration::from_millis(100), pre_rx.recv()).await;
+            .expect("first wake timeout");
+        let second = tokio::time::timeout(Duration::from_millis(100), hints.next()).await;
         assert!(second.is_err(), "woke more than once on single success");
     }
 
@@ -14897,7 +13925,6 @@ env = { FIXTURE = "1" }
     /// 400 / 403 / 404 / 409 / 500 paths.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retry_outbox_no_access_wake_any_error_class() {
-        use tokio::sync::broadcast::error::TryRecvError;
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
 
         // --- 400: malformed body ---
@@ -14906,7 +13933,7 @@ env = { FIXTURE = "1" }
             let state = fake_convene_state(&tmp);
             let key = RoomKey::new("s2-nw-400");
             seed_access(&state, &key, local_access());
-            let mut rx = state.room_access_wakes.subscribe();
+            let mut rx = state.rooms.wakes().watch(&key);
             let _keep = state.clone(); // survives router move
             let app = room_routes().with_state(state);
             let resp = app
@@ -14919,11 +13946,7 @@ env = { FIXTURE = "1" }
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-            // Only Err(Empty) proves no wake was published.
-            assert!(
-                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-                "wake on 400"
-            );
+            assert!(rx.waiting().is_none(), "wake on 400");
         }
 
         // --- 403: revoked ---
@@ -14952,7 +13975,7 @@ env = { FIXTURE = "1" }
                     }],
                 },
             );
-            let mut rx = state.room_access_wakes.subscribe();
+            let mut rx = state.rooms.wakes().watch(&key);
             let _keep = state.clone();
             let app = room_routes().with_state(state);
             let resp = app
@@ -14965,17 +13988,14 @@ env = { FIXTURE = "1" }
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-            assert!(
-                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-                "wake on 403"
-            );
+            assert!(rx.waiting().is_none(), "wake on 403");
         }
 
         // --- 404: unknown room ---
         {
             let tmp = tempfile::TempDir::new().unwrap();
             let state = fake_convene_state(&tmp);
-            let mut rx = state.room_access_wakes.subscribe();
+            let mut rx = state.rooms.wakes().watch(&RoomKey::new("nonexistent"));
             let _keep = state.clone();
             let app = room_routes().with_state(state);
             let resp = app
@@ -14988,10 +14008,7 @@ env = { FIXTURE = "1" }
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            assert!(
-                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-                "wake on 404"
-            );
+            assert!(rx.waiting().is_none(), "wake on 404");
         }
 
         // --- 409: local room ---
@@ -15004,7 +14021,7 @@ env = { FIXTURE = "1" }
                     .create(key.clone(), "Local", None, Utc::now())
                     .expect("create");
             });
-            let mut rx = state.room_access_wakes.subscribe();
+            let mut rx = state.rooms.wakes().watch(&key);
             let _keep = state.clone();
             let app = room_routes().with_state(state);
             let resp = app
@@ -15017,10 +14034,7 @@ env = { FIXTURE = "1" }
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::CONFLICT);
-            assert!(
-                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-                "wake on 409"
-            );
+            assert!(rx.waiting().is_none(), "wake on 409");
         }
 
         // --- 500: real store error via rusqlite corruption ---
@@ -15029,7 +14043,7 @@ env = { FIXTURE = "1" }
             let (state, db_path) = fake_convene_file_state(&tmp);
             let key = RoomKey::new("s2-nw-500");
             seed_live_with_failed(&state, &key, "evt-500");
-            let mut rx = state.room_access_wakes.subscribe();
+            let mut rx = state.rooms.wakes().watch(&key);
 
             // Corrupt: drop the room_access table via a separate connection.
             let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -15069,10 +14083,7 @@ env = { FIXTURE = "1" }
             assert_eq!(body, expected, "500 body not exact sanitized form");
 
             // Zero wake on 500.
-            assert!(
-                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-                "wake on 500"
-            );
+            assert!(rx.waiting().is_none(), "wake on 500");
         }
     }
 
@@ -15164,47 +14175,6 @@ env = { FIXTURE = "1" }
                 body
             );
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn room_tail_close_after_final_catch_up_still_sends_the_marker() {
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_CONFIG_DIR",
-            "OCEAN_MODEL",
-            "OCEAN_YOLO",
-            "OCEAN_AGENTS_DIR",
-            "OCEAN_AUTH_FILE",
-            "OCEAN_CODEX_AUTH_FILE",
-        ]);
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state = crate::tests::isolated_room_fixture_state(&tmp);
-        let key = RoomKey::new("close-after-catch-up");
-        create_plain_room(&state, &key);
-        join_human(&state, &key);
-
-        // `paused_tail` releases only after the initial catch-up has captured
-        // the room as open. Close in that exact gap before the task interprets
-        // the captured state and enters its live wait.
-        let (mut tail, release) = paused_tail(&state, &key, None).await;
-        let (status, _) = room_close(
-            State(state),
-            Path(key.as_str().to_string()),
-            HeaderMap::new(),
-            Query(CloseRoomQuery {
-                actor_id: Some("human".into()),
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        release.send(()).expect("release tail after close");
-
-        assert_eq!(next_message(&mut tail).await.body, "Human joined");
-        assert_eq!(next_message(&mut tail).await.body, "human closed the room");
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(1), tail.next())
-            .await
-            .expect("closed tail must end after its marker");
-        assert!(ended.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15509,58 +14479,8 @@ env = { FIXTURE = "1" }
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    #[tokio::test]
-    async fn a_close_between_replay_and_openness_check_still_sends_the_marker() {
-        let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_CONFIG_DIR",
-            "OCEAN_MODEL",
-            "OCEAN_YOLO",
-            "OCEAN_AGENTS_DIR",
-            "OCEAN_AUTH_FILE",
-            "OCEAN_CODEX_AUTH_FILE",
-        ]);
-        let tmp = tempfile::tempdir().unwrap();
-        let state = crate::tests::isolated_room_fixture_state(&tmp);
-        let key = RoomKey::new("tail-close-gap-room");
-        state
-            .rooms
-            .write(|store| store.create(key.clone(), "Tail Close Gap", None, Utc::now()))
-            .unwrap();
-        join_participant(&state, &key, "alice", RoomParticipantKind::Human, "Alice");
-
-        // The tail has replayed everything up to the join row...
-        let (tx, mut rx) = mpsc::channel(8);
-        let mut last_sent_seq = None;
-        assert!(send_room_catch_up(&state, &key, &mut last_sent_seq, &tx)
-            .await
-            .unwrap());
-        assert_eq!(rx.recv().await.unwrap().body, "Alice joined");
-
-        // ...then the close commits before its openness check runs.
-        let (status, _) = room_close(
-            State(state.clone()),
-            Path(key.as_str().to_string()),
-            HeaderMap::new(),
-            Query(CloseRoomQuery {
-                actor_id: Some("alice".into()),
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-
-        assert!(!room_tail_still_open(&state, &key, &mut last_sent_seq, &tx).await);
-        drop(tx);
-        let marker = tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv())
-            .await
-            .expect("tail channel closed promptly")
-            .expect("the close marker is sent before the tail ends");
-        assert_eq!(marker.body, "alice closed the room");
-        assert!(rx.recv().await.is_none(), "no rows follow the close marker");
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn closing_a_room_ends_the_message_tail_after_the_marker() {
+    async fn an_open_view_of_a_closed_room_gets_the_marker_and_stays_quiet() {
         let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _restore = TestEnvRestore::capture(&[
             "OCEAN_CONFIG_DIR",
@@ -15579,9 +14499,7 @@ env = { FIXTURE = "1" }
             .unwrap();
         join_participant(&state, &key, "alice", RoomParticipantKind::Human, "Alice");
 
-        let hints = state.room_wakes.subscribe();
-        let mut stream = room_message_tail(state.clone(), key.clone(), None, hints, None);
-        wait_for_wake_receivers(&state, 1).await;
+        let mut stream = message_view(&state, &key, None);
 
         let (status, _) = room_close(
             State(state.clone()),
@@ -15600,12 +14518,13 @@ env = { FIXTURE = "1" }
         assert_eq!(joined.body, "Alice joined");
         let marker = next_message(&mut stream).await;
         assert_eq!(marker.body, "alice closed the room");
-        // ...and then the stream ENDS, rather than idling on a room that can
-        // never produce another row.
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-            .await
-            .expect("the tail must end, not idle, on a closed room");
-        assert!(ended.is_none(), "no rows follow the close marker");
+        // Ending the stream would only make the client ask for a room that it gets no
+        // more, again and again.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), stream.next())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -17051,7 +15970,7 @@ env = { FIXTURE = "1" }
                 )
             })
             .expect("the mention is stored as a thread reply");
-        publish_room_wake(&state, &key, &trigger);
+        state.rooms.wakes().message(&key, &trigger);
         // The transcript this turn inherits: every seeded exchange plus the
         // mention itself. The turn under test appends exactly four rows after
         // it (asserted below), so the post-terminal count proves no other

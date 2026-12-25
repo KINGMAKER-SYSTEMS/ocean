@@ -43,10 +43,6 @@ use behind::{Retries, RoomsBehind};
 pub(super) use behind::{RoomBehind, Trouble};
 use reading::{Damage, Events, IncomingMessage, Row};
 
-use crate::persistent_rooms::{
-    publish_room_access_wake_on, publish_room_read_cursor_wake_on, publish_room_wake_on,
-    RoomAccessWakeBus, RoomReadCursorWakeBus, RoomWakeBus,
-};
 use crate::rooms::Rooms;
 
 /// Resolve human-readable agent names against the current room roster before
@@ -494,9 +490,6 @@ struct SupervisorInit {
     owner_token: Option<String>,
     invalid_config: bool,
     rooms: Rooms,
-    room_wakes: RoomWakeBus,
-    access_wakes: RoomAccessWakeBus,
-    read_cursor_wakes: RoomReadCursorWakeBus,
     trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
     shutdown: CancellationToken,
     scan_interval: Duration,
@@ -507,9 +500,6 @@ struct SupervisorInner {
     owner_token: Option<String>,
     invalid_config: bool,
     rooms: Rooms,
-    room_wakes: RoomWakeBus,
-    access_wakes: RoomAccessWakeBus,
-    read_cursor_wakes: RoomReadCursorWakeBus,
     trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
     shutdown: CancellationToken,
     slots: Mutex<HashMap<RoomKey, Arc<RoomSlot>>>,
@@ -617,9 +607,6 @@ struct RunningRoom {
 impl FederationSupervisor {
     pub(super) fn from_env(
         rooms: Rooms,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
         trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
         shutdown: CancellationToken,
     ) -> Self {
@@ -643,9 +630,6 @@ impl FederationSupervisor {
             owner_token,
             invalid_config,
             rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
             trigger_tx,
             shutdown,
             scan_interval: SENDER_SCAN_INTERVAL,
@@ -727,23 +711,11 @@ impl FederationSupervisor {
     pub(super) fn for_test(
         base: &str,
         rooms: Rooms,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
         shutdown: CancellationToken,
         scan_interval: Duration,
     ) -> Self {
         let (trigger_tx, _) = mpsc::unbounded_channel();
-        Self::for_test_with_trigger(
-            base,
-            rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
-            trigger_tx,
-            shutdown,
-            scan_interval,
-        )
+        Self::for_test_with_trigger(base, rooms, trigger_tx, shutdown, scan_interval)
     }
 
     #[cfg(test)]
@@ -751,9 +723,6 @@ impl FederationSupervisor {
     fn for_test_with_trigger(
         base: &str,
         rooms: Rooms,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
         trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
         shutdown: CancellationToken,
         scan_interval: Duration,
@@ -763,9 +732,6 @@ impl FederationSupervisor {
             owner_token: Some("test-owner-token".into()),
             invalid_config: false,
             rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
             trigger_tx,
             shutdown,
             scan_interval,
@@ -773,22 +739,13 @@ impl FederationSupervisor {
     }
 
     #[cfg(test)]
-    pub(super) fn test_disabled(
-        rooms: Rooms,
-        room_wakes: RoomWakeBus,
-        access_wakes: RoomAccessWakeBus,
-        read_cursor_wakes: RoomReadCursorWakeBus,
-        shutdown: CancellationToken,
-    ) -> Self {
+    pub(super) fn test_disabled(rooms: Rooms, shutdown: CancellationToken) -> Self {
         let (trigger_tx, _) = mpsc::unbounded_channel();
         Self::new_inner(SupervisorInit {
             client: None,
             owner_token: None,
             invalid_config: false,
             rooms,
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes,
             trigger_tx,
             shutdown,
             scan_interval: SENDER_SCAN_INTERVAL,
@@ -802,9 +759,6 @@ impl FederationSupervisor {
                 owner_token: init.owner_token,
                 invalid_config: init.invalid_config,
                 rooms: init.rooms,
-                room_wakes: init.room_wakes,
-                access_wakes: init.access_wakes,
-                read_cursor_wakes: init.read_cursor_wakes,
                 trigger_tx: init.trigger_tx,
                 shutdown: init.shutdown,
                 slots: Mutex::new(HashMap::new()),
@@ -1121,7 +1075,7 @@ impl FederationSupervisor {
             }
             _ => IntentError::Store,
         })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().access(key);
         self.wake_sender(key).await;
         Ok(queued)
     }
@@ -1224,8 +1178,8 @@ impl FederationSupervisor {
             }
             _ => IntentError::Store,
         })?;
-        publish_room_wake_on(&self.inner.room_wakes, key, &audit);
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().message(key, &audit);
+        self.inner.rooms.wakes().access(key);
         self.wake_sender(key).await;
         Ok(projection)
     }
@@ -1316,7 +1270,7 @@ impl FederationSupervisor {
             }
             _ => IntentError::Store,
         })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().access(key);
         self.wake_sender(key).await;
         Ok(queued)
     }
@@ -1447,7 +1401,7 @@ impl FederationSupervisor {
                     ocean_store::RoomStoreError::FederationCorruption(_) => IntentError::Conflict,
                     _ => IntentError::Store,
                 })?;
-            publish_room_access_wake_on(&self.inner.access_wakes, key);
+            self.inner.rooms.wakes().access(key);
             self.start_room(key.clone()).await;
             credential
         };
@@ -1691,7 +1645,7 @@ impl FederationSupervisor {
                 | ocean_store::RoomStoreError::FederationCorruption(_) => IntentError::Conflict,
                 _ => IntentError::Store,
             })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, &key);
+        self.inner.rooms.wakes().access(&key);
         self.start_room(key.clone()).await;
         Ok(RedeemedInvite {
             room_key: key,
@@ -1871,7 +1825,7 @@ impl FederationSupervisor {
         if applied
             && (epoch.is_none() || projection.mirrored_upstream_read_seq != expected_prior_mirror)
         {
-            publish_room_read_cursor_wake_on(&self.inner.read_cursor_wakes, key);
+            self.inner.rooms.wakes().cursor(key);
         }
         Ok(projection)
     }
@@ -2007,7 +1961,7 @@ impl FederationSupervisor {
         let applied = cas.was_applied();
         let projection = cas.into_projection();
         if applied {
-            publish_room_read_cursor_wake_on(&self.inner.read_cursor_wakes, key);
+            self.inner.rooms.wakes().cursor(key);
         }
         Ok(projection)
     }
@@ -2171,7 +2125,7 @@ impl FederationSupervisor {
                 GuardedMutationError::NotFound => IntentError::NotFound,
                 GuardedMutationError::Store => IntentError::Store,
             })?;
-        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.inner.rooms.wakes().access(key);
         Ok(projection)
     }
 
@@ -2452,7 +2406,7 @@ fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name:
     match changed {
         Ok(rooms) => {
             for key in rooms {
-                publish_room_access_wake_on(&inner.access_wakes, &key);
+                inner.rooms.wakes().access(&key);
             }
         }
         Err(_) => tracing::warn!(
@@ -3431,8 +3385,8 @@ fn step_past_message(
         return Ok(IngestDisposition::Duplicate);
     };
     tracing::info!(room = %key, global_sequence, reason = %damage, "a message could not be shown");
-    publish_room_wake_on(&inner.room_wakes, key, &line);
-    publish_room_access_wake_on(&inner.access_wakes, key);
+    inner.rooms.wakes().message(key, &line);
+    inner.rooms.wakes().access(key);
     Ok(IngestDisposition::Committed)
 }
 
@@ -3548,8 +3502,11 @@ async fn ingest_message(
                     );
                 }
             }
-            publish_room_wake_on(&inner.room_wakes, &credential.room_id, &commit.message);
-            publish_room_access_wake_on(&inner.access_wakes, &credential.room_id);
+            inner
+                .rooms
+                .wakes()
+                .message(&credential.room_id, &commit.message);
+            inner.rooms.wakes().access(&credential.room_id);
             for target_member_id in commit.claimed_trigger_targets {
                 if inner
                     .trigger_tx
@@ -4269,8 +4226,8 @@ fn ingest_workspace_row(
             // Same post-commit wake pair as a message: the transcript wake is
             // what lets an open client repaint on workspace activity instead
             // of polling for it.
-            publish_room_wake_on(&inner.room_wakes, key, &commit.message);
-            publish_room_access_wake_on(&inner.access_wakes, key);
+            inner.rooms.wakes().message(key, &commit.message);
+            inner.rooms.wakes().access(key);
             // Same dispatch loop as the message path: a claim recorded in the
             // store without a matching send here would consume the row's
             // one convene and wake nobody.
@@ -4310,7 +4267,7 @@ fn advance_non_message(
         .rooms
         .write(|store| store.update_room_access_safe(key, None, None, Some(sequence)))
         .map_err(|_| BridgeError::Store)?;
-    publish_room_access_wake_on(&inner.access_wakes, key);
+    inner.rooms.wakes().access(key);
     Ok(IngestDisposition::Committed)
 }
 
@@ -4350,7 +4307,7 @@ fn commit_access(
         .rooms
         .write(|store| store.update_room_access_safe(key, Some(state), members, cursor));
     if committed.is_ok() {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
         true
     } else {
         false
@@ -4427,7 +4384,7 @@ fn apply_presence_frame(
     // still errors, etc.), silently wiping the in-memory presence view the
     // next roster fetch (`fetch_roster`/`project_roster`) derives from.
     *live_human_member_ids = live_humans;
-    publish_room_access_wake_on(&inner.access_wakes, key);
+    inner.rooms.wakes().access(key);
     true
 }
 
@@ -4553,7 +4510,7 @@ async fn revoke_room(inner: &Arc<SupervisorInner>, key: &RoomKey) {
         .rooms
         .write(|store| revoke_pending_room_store(store, key, &pending));
     if committed.is_ok() {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
 }
 
@@ -4619,7 +4576,7 @@ async fn persist_epoch_lease_lost(
         .await
         .unwrap_or(Ok(false))?;
     if changed {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
     Ok(changed)
 }
@@ -4670,7 +4627,7 @@ async fn revoke_epoch_room(
     });
     drop(open);
     if matches!(changed, Ok(true)) {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
 }
 
@@ -4679,7 +4636,7 @@ fn fail_row_and_wake(inner: &Arc<SupervisorInner>, key: &RoomKey, client_event_i
         .rooms
         .write(|store| store.fail_outbox_pending(key, client_event_id));
     if matches!(changed, Ok(true)) {
-        publish_room_access_wake_on(&inner.access_wakes, key);
+        inner.rooms.wakes().access(key);
     }
 }
 
@@ -4749,6 +4706,7 @@ fn parse_canonical_u64(text: &str) -> Result<u64, BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::{behind::reconnect_delay, *};
+    use crate::room_wakes::RoomHint;
     use std::{
         convert::Infallible,
         sync::{
@@ -4776,9 +4734,6 @@ mod tests {
     fn connection_supervisor() -> FederationSupervisor {
         FederationSupervisor::test_disabled(
             Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap()),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
         )
     }
@@ -5119,9 +5074,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5184,7 +5136,9 @@ mod tests {
         *fake.read_cursor_response.lock().await =
             json!({"room_id":key.as_str(),"sequence":"50","changed":true});
         supervisor.room_patch_read_cursor(&key, 50).await.unwrap();
-        let mut wakes = supervisor.inner.read_cursor_wakes.subscribe();
+        let mut wakes = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         for old in old_frames {
             cursor_hint(&key, old, &notify);
             tokio::time::timeout(Duration::from_secs(2), fake.read_cursor_called.notified())
@@ -5198,7 +5152,7 @@ mod tests {
                 .unwrap();
             assert_eq!(cursor.mirrored_upstream_read_seq, Some(50));
             assert!(
-                wakes.try_recv().is_err(),
+                wakes.waiting().is_none(),
                 "unchanged refresh must not wake clients"
             );
         }
@@ -5228,14 +5182,15 @@ mod tests {
             json!({"room_id":key.as_str(),"sequence":"50","changed":true});
         supervisor.room_patch_read_cursor(&key, 50).await.unwrap();
         let (notify, cancel, worker, _fatal) = cursor_worker(&supervisor, &key).await;
-        let mut wakes = supervisor.inner.read_cursor_wakes.subscribe();
+        let mut wakes = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         for (response, expected) in [(json!("30"), Some(30)), (Value::Null, None)] {
             *fake.read_cursor_response.lock().await =
                 json!({"room_id":key.as_str(),"sequence":response});
             cursor_hint(&key, Some("999"), &notify);
-            tokio::time::timeout(Duration::from_secs(2), wakes.recv())
+            tokio::time::timeout(Duration::from_secs(2), wakes.next())
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(
                 rooms
@@ -5501,7 +5456,9 @@ mod tests {
         let (supervisor, rooms, fake, server) = cursor_fixture(&key).await;
         fake.snapshot_high_water.store(10, Ordering::Release);
         *fake.read_cursor_response.lock().await = json!({"room_id":key.as_str(),"sequence":"20"});
-        let mut wakes = supervisor.inner.read_cursor_wakes.subscribe();
+        let mut wakes = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         supervisor.start_room(key.clone()).await;
         let tx = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -5521,9 +5478,8 @@ mod tests {
         )))
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), wakes.recv())
+        tokio::time::timeout(Duration::from_secs(2), wakes.next())
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(
             rooms.read(|store| store.room_access(&key)).unwrap().state,
@@ -5843,9 +5799,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5913,8 +5866,9 @@ mod tests {
             )
             .unwrap();
         let rooms = Rooms::new(store);
-        let wakes = RoomReadCursorWakeBus::default();
-        let mut rx = wakes.subscribe();
+        let mut rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.read_cursor_response.lock().await = json!({
             "room_id": key.as_str(),
@@ -5926,9 +5880,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            wakes,
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5941,7 +5892,7 @@ mod tests {
             .read(|store| store.room_read_cursor(&key, "principal"))
             .unwrap();
         assert_eq!(cursor.mirrored_upstream_read_seq, None);
-        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.next())
             .await
             .is_err());
         server.abort();
@@ -5966,8 +5917,9 @@ mod tests {
             .install_room_credential(&key, "bearer", "principal")
             .unwrap();
         let rooms = Rooms::new(store);
-        let wakes = RoomReadCursorWakeBus::default();
-        let mut rx = wakes.subscribe();
+        let mut rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Cursor);
         let fake = FakeBedrock::new(key.as_str(), "bearer");
         *fake.read_cursor_response.lock().await = json!({
             "room_id": key.as_str(),
@@ -5979,9 +5931,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            wakes,
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -5995,7 +5944,7 @@ mod tests {
             .read(|store| store.room_read_cursor(&key, "principal"))
             .unwrap();
         assert_eq!(cursor.mirrored_upstream_read_seq, Some(7));
-        assert!(tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx.next())
             .await
             .is_ok());
         server.abort();
@@ -6030,9 +5979,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(25),
         );
@@ -6136,9 +6082,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -6763,9 +6706,6 @@ mod tests {
         FederationSupervisor::for_test(
             base,
             rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         )
@@ -6821,15 +6761,11 @@ mod tests {
             )
             .unwrap();
         let rooms = Rooms::new(store);
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.subscribe();
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            RoomWakeBus::default(),
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
+        let supervisor =
+            FederationSupervisor::test_disabled(rooms.clone(), CancellationToken::new());
 
         let body = "@floor-desk what is the floor working on?";
         let projection = supervisor
@@ -6870,8 +6806,8 @@ mod tests {
             vec![agent]
         );
         assert!(rooms.read(|s| s.transcript(&key, None)).unwrap().is_empty());
-        access_rx.recv().await.unwrap();
-        access_rx.recv().await.unwrap();
+        access_rx.next().await;
+        access_rx.next().await;
 
         rooms.write(|s| s.close(&key)).unwrap();
         assert_eq!(
@@ -6880,7 +6816,7 @@ mod tests {
                 .await,
             Err(IntentError::NotFound)
         );
-        assert!(access_rx.try_recv().is_err());
+        assert!(access_rx.waiting().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6898,13 +6834,8 @@ mod tests {
             .update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)
             .unwrap();
         let rooms = Rooms::new(store);
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let supervisor =
+            FederationSupervisor::test_disabled(rooms.clone(), CancellationToken::new());
         let slot = supervisor.slot_for(&key).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
 
@@ -7060,13 +6991,8 @@ mod tests {
             )
             .unwrap();
         let rooms = Rooms::new(store);
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let supervisor =
+            FederationSupervisor::test_disabled(rooms.clone(), CancellationToken::new());
 
         assert_eq!(
             supervisor
@@ -7168,9 +7094,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test_with_trigger(
             "http://127.0.0.1:1",
             rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7298,9 +7221,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test_with_trigger(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7401,9 +7321,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test_with_trigger(
             "http://127.0.0.1:1",
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7599,9 +7516,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_secs(60),
         );
@@ -7679,9 +7593,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test_with_trigger(
             "http://127.0.0.1:1",
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -7868,13 +7779,7 @@ mod tests {
     #[tokio::test]
     async fn p2c_missing_invite_keys_do_not_grow_room_slots() {
         let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
-        let supervisor = FederationSupervisor::test_disabled(
-            rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
-            CancellationToken::new(),
-        );
+        let supervisor = FederationSupervisor::test_disabled(rooms, CancellationToken::new());
         for index in 0..64 {
             assert!(matches!(
                 supervisor
@@ -8164,9 +8069,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test_with_trigger(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             trigger_tx,
             CancellationToken::new(),
             Duration::from_secs(60),
@@ -8891,9 +8793,6 @@ mod tests {
             owner_token: None,
             invalid_config: false,
             rooms,
-            room_wakes: RoomWakeBus::default(),
-            access_wakes: RoomAccessWakeBus::default(),
-            read_cursor_wakes: RoomReadCursorWakeBus::default(),
             trigger_tx,
             shutdown: CancellationToken::new(),
             slots: Mutex::new(HashMap::new()),
@@ -8932,9 +8831,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -9049,9 +8945,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -9231,9 +9124,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -9502,17 +9392,15 @@ mod tests {
             )
             .unwrap();
         let rooms = Rooms::new(store);
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.test_subscribe();
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let fake = FakeBedrock::new(key.as_str(), "hanging-bearer");
         fake.hold_events_response.store(true, Ordering::Release);
         let (base, server) = start_fake_bedrock(fake.clone()).await;
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -9524,11 +9412,10 @@ mod tests {
             .members
             .iter()
             .all(|m| m.derived_presence == Some(MemberPresence::Unavailable)));
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("atomic startup access wake")
-            .expect("access bus open");
-        assert!(access_rx.try_recv().is_err());
+            .expect("atomic startup access wake");
+        assert!(access_rx.waiting().is_none());
         supervisor.shutdown().await;
         fake.release_events_response.notify_waiters();
         server.abort();
@@ -9571,9 +9458,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -9625,18 +9509,15 @@ mod tests {
             .update_room_access_safe(&key, Some(RoomAccessState::Live), Some(&members), Some(9))
             .unwrap();
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.test_subscribe();
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let (trigger_tx, _) = mpsc::unbounded_channel();
         let supervisor = FederationSupervisor::new_inner(SupervisorInit {
             client: None,
             owner_token: None,
             invalid_config: true,
             rooms: rooms.clone(),
-            room_wakes,
-            access_wakes,
-            read_cursor_wakes: RoomReadCursorWakeBus::default(),
             trigger_tx,
             shutdown: CancellationToken::new(),
             scan_interval: Duration::from_millis(20),
@@ -9649,12 +9530,11 @@ mod tests {
             .members
             .iter()
             .all(|m| m.derived_presence == Some(MemberPresence::Unavailable)));
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("state+presence access wake")
-            .expect("access bus open");
+            .expect("state+presence access wake");
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "one combined transition wake"
         );
         supervisor.shutdown().await;
@@ -9693,10 +9573,12 @@ mod tests {
             )
             .unwrap();
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut message_rx = room_wakes.test_subscribe();
-        let mut access_rx = access_wakes.test_subscribe();
+        let mut message_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| matches!(hint, RoomHint::Message(_)));
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let fake = FakeBedrock::new(key.as_str(), "secret-bearer");
         *fake.members.lock().await = json!({
             "members": [
@@ -9737,9 +9619,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            room_wakes,
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
             shutdown,
             Duration::from_millis(20),
         );
@@ -9843,7 +9722,7 @@ mod tests {
         })
         .await
         .expect("presence projection applied");
-        while access_rx.try_recv().is_ok() {}
+        while access_rx.waiting().is_some() {}
         let projection = rooms.read(|s| s.room_access(&key)).unwrap();
         assert_eq!(
             projection.members[0].derived_presence,
@@ -9896,23 +9775,21 @@ mod tests {
         })
         .await
         .expect("SSE confirmation committed");
-        tokio::time::timeout(Duration::from_secs(60), message_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), message_rx.next())
             .await
-            .expect("message wake")
-            .expect("message wake open");
+            .expect("message wake");
         // Startup + roster can precede this; assert at least one access wake.
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("access wake")
-            .expect("access wake open");
+            .expect("access wake");
         assert_eq!(
             rooms.read(|s| s.room_access(&key)).unwrap().state,
             RoomAccessState::Live
         );
 
         // Drain startup/ingest/state wakes before precise replay assertions.
-        while message_rx.try_recv().is_ok() {}
-        while access_rx.try_recv().is_ok() {}
+        while message_rx.waiting().is_some() {}
+        while access_rx.waiting().is_some() {}
 
         // Exact SSE replay reaches store dedup: no transcript/access wake.
         tx.send(Ok(Event::default()
@@ -9923,11 +9800,11 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert!(
-            message_rx.try_recv().is_err(),
+            message_rx.waiting().is_none(),
             "Duplicate emits no message wake"
         );
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "Duplicate emits no access wake"
         );
 
@@ -9970,11 +9847,10 @@ mod tests {
                 .len(),
             1
         );
-        assert!(message_rx.try_recv().is_err());
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        assert!(message_rx.waiting().is_none());
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("non-message access wake")
-            .expect("access bus open");
+            .expect("non-message access wake");
 
         // Control-frame id may be inherited from an earlier event; branch by
         // event type and ignore it. Heartbeat refreshes roster using cached
@@ -9985,10 +9861,9 @@ mod tests {
             .data(json!({"sequence":"2"}).to_string())))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("heartbeat roster wake")
-            .expect("access bus open");
+            .expect("heartbeat roster wake");
         assert_eq!(
             rooms
                 .read(|s| s.room_access(&key))
@@ -10083,18 +9958,16 @@ mod tests {
             Some(MemberPresence::Live),
             "unknown-author roster refresh must preserve epoch live-human presence for remote human"
         );
-        tokio::time::timeout(Duration::from_secs(60), message_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), message_rx.next())
             .await
-            .expect("unknown-author message wake")
-            .expect("message bus open");
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+            .expect("unknown-author message wake");
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("unknown-author coalesced access wake")
-            .expect("access bus open");
+            .expect("unknown-author coalesced access wake");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(message_rx.try_recv().is_err());
+        assert!(message_rx.waiting().is_none());
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "unknown-author Ingested emits exactly one access wake"
         );
 
@@ -10118,9 +9991,9 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(75)).await;
-        assert!(message_rx.try_recv().is_err());
+        assert!(message_rx.waiting().is_none());
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "unknown-author Duplicate is a total no-op"
         );
 
@@ -10152,9 +10025,6 @@ mod tests {
         let restarted = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10227,9 +10097,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10345,9 +10212,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10437,9 +10301,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10472,9 +10333,6 @@ mod tests {
         let restarted = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10520,9 +10378,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms,
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10598,9 +10453,9 @@ mod tests {
             )
             .unwrap();
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let access_wakes = RoomAccessWakeBus::default();
-        let mut access_rx = access_wakes.test_subscribe();
+        let mut access_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| *hint == RoomHint::Access);
         let fake = FakeBedrock::new(key.as_str(), "revoke-bearer");
         fake.hold_ledger_response.store(true, Ordering::Release);
         *fake.members.lock().await = json!({
@@ -10616,9 +10471,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            room_wakes,
-            access_wakes,
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );
@@ -10640,7 +10492,7 @@ mod tests {
         })
         .await
         .expect("one POST admitted before revoke");
-        while access_rx.try_recv().is_ok() {}
+        while access_rx.waiting().is_some() {}
         let posts_before = fake.posts.lock().await.len();
 
         fake.sse_tx
@@ -10677,16 +10529,15 @@ mod tests {
         })
         .await
         .expect("revoke cleanup committed");
-        tokio::time::timeout(Duration::from_secs(60), access_rx.recv())
+        tokio::time::timeout(Duration::from_secs(60), access_rx.next())
             .await
-            .expect("one revoke access wake")
-            .expect("access bus open");
+            .expect("one revoke access wake");
         // The pre-gate request may finish remotely now, but its dead-epoch
         // response cannot mutate local state and no post-gate request starts.
         fake.release_ledger_response.notify_waiters();
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert!(
-            access_rx.try_recv().is_err(),
+            access_rx.waiting().is_none(),
             "revoke publishes one wake total"
         );
         let projection = rooms.read(|s| s.room_access(&key)).unwrap();
@@ -10760,9 +10611,6 @@ mod tests {
             owner_token: None,
             invalid_config: false,
             rooms,
-            room_wakes: RoomWakeBus::default(),
-            access_wakes: RoomAccessWakeBus::default(),
-            read_cursor_wakes: RoomReadCursorWakeBus::default(),
             trigger_tx,
             shutdown: CancellationToken::new(),
             slots: Mutex::new(HashMap::new()),
@@ -11712,7 +11560,9 @@ mod tests {
             .unwrap();
         let rooms = Rooms::new(store);
         let inner = test_supervisor_inner(rooms.clone());
-        let mut message_rx = inner.room_wakes.test_subscribe();
+        let mut message_rx = rooms
+            .wakes()
+            .watch_only(&key, |hint| matches!(hint, RoomHint::Message(_)));
 
         let row = || WireLedgerRow {
             id: "ledger-ws-1".into(),
@@ -11757,14 +11607,14 @@ mod tests {
             "marker ingest advances the durable cursor like any confirmed row"
         );
         message_rx
-            .try_recv()
+            .waiting()
             .expect("marker commit wakes open transcripts");
 
         // SSE replay of the same ledger row rebuilds identical synthesized
         // meta and must be a total no-op: no row, no cursor move, no wake.
         let outcome = ingest_workspace_row(&inner, &key, row()).unwrap();
         assert_eq!(outcome, IngestDisposition::Duplicate);
-        assert!(message_rx.try_recv().is_err(), "replay emits no wake");
+        assert!(message_rx.waiting().is_none(), "replay emits no wake");
         let transcript = rooms.read(|s| s.get(&key)).unwrap().unwrap().transcript;
         assert_eq!(transcript.len(), 1);
 
@@ -12118,9 +11968,6 @@ mod tests {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_millis(20),
         );

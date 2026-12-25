@@ -35,7 +35,6 @@ use uuid::Uuid;
 
 use super::{
     device_actions::{split_grant, DeviceRegistry},
-    persistent_rooms::publish_room_wake,
     AppState,
 };
 use crate::request_control::{cancel_permission_waiter, RequestControl};
@@ -1665,10 +1664,10 @@ pub(super) async fn room_agent_bootstrap(
                 Ok((bootstrap, proof, binding, store.room_profile(&room)?))
             })?;
         if let Some(message) = bootstrap.participant_message.as_ref() {
-            publish_room_wake(&state, &room, message);
+            state.rooms.wakes().message(&room, message);
         }
         if let Some(message) = bootstrap.audit_message.as_ref() {
-            publish_room_wake(&state, &room, message);
+            state.rooms.wakes().message(&room, message);
         }
         let registry = live_device_registry(&state);
         let package_preview = package_preview_projection(
@@ -1885,7 +1884,7 @@ pub(super) async fn room_agent_authorize(
                 .map_err(ApiError::from)
         })?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         Ok((
             if created {
@@ -2042,7 +2041,7 @@ async fn status_mutation(
                 .map_err(ApiError::from)
         })?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         Ok((
             StatusCode::OK,
@@ -2209,7 +2208,7 @@ fn append_admission_audit(
             )
         })
         .map_err(ApiError::from)?;
-    publish_room_wake(state, room, &message);
+    state.rooms.wakes().message(room, &message);
     Ok(())
 }
 
@@ -2242,7 +2241,7 @@ fn append_unresolved_package_audit(
             )
         })
         .map_err(ApiError::from)?;
-    publish_room_wake(state, room, &message);
+    state.rooms.wakes().message(room, &message);
     Ok(())
 }
 
@@ -2372,7 +2371,7 @@ pub(super) async fn admit_room_agent(
             })
             .map_err(ApiError::from)?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(state, room, audit);
+            state.rooms.wakes().message(room, audit);
         }
         let cancelled =
             cancel_superseded_locked(&mut requests, room, agent_member_id, stale.generation);
@@ -2556,7 +2555,7 @@ pub(super) fn append_admission_allow(
             )
             .map_err(ApiError::from)
     })?;
-    publish_room_wake(state, &admission.room, &message);
+    state.rooms.wakes().message(&admission.room, &message);
     Ok(())
 }
 
@@ -2591,7 +2590,7 @@ pub(super) fn append_remote_output_outcome(
             )
         })
         .map_err(ApiError::from)?;
-    publish_room_wake(state, &admission.room, &message);
+    state.rooms.wakes().message(&admission.room, &message);
     Ok(())
 }
 

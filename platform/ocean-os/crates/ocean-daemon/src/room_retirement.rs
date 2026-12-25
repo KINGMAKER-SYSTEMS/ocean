@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::persistent_rooms::publish_room_wake;
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
@@ -143,7 +142,7 @@ pub(super) async fn room_participant_retire(
             Err(error) => return Err(ApiError::from(error)),
         };
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         let (owner, alias_projection) = state
             .rooms

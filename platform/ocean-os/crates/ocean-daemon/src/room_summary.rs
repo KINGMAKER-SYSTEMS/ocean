@@ -32,13 +32,11 @@ use ocean_core::{
     RoomArtifact, RoomKey, RoomMessage, RoomParticipantKind,
 };
 use ocean_store::{RoomStoreError, SummaryWrite, ROOM_SUMMARY_ID};
-use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
-use crate::persistent_rooms::{
-    publish_room_wake, rendered_author_id, with_client_artifact_author, RoomWakeHint,
-};
+use crate::persistent_rooms::{rendered_author_id, with_client_artifact_author};
 use crate::room_prompt::cut;
+use crate::room_wakes::RoomChanges;
 use crate::rooms::Rooms;
 use crate::AppState;
 
@@ -148,17 +146,18 @@ pub(super) async fn summarize(
     // Post-commit only: the store adapter has returned, so the artifact and the
     // System transcript line are both durable before any tail re-reads.
     if let SummarizeOutcome::Wrote { message, .. } = &outcome {
-        publish_room_wake(state, key, message);
+        state.rooms.wakes().message(key, message);
     }
     Some(outcome)
 }
 
 /// Keep the summaries current that room agents read, one room at a time, until
-/// `shutdown`. Every message of a room wakes this; a written summary does too, so a
+/// `shutdown`. Every change of a room wakes this; a written summary does too, so a
 /// room that was far behind is caught up pass by pass.
 pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) {
-    let (rooms, wakes) = (state.rooms.clone(), state.room_wakes.subscribe());
-    keep_current(&rooms, wakes, &shutdown, |key| {
+    let rooms = state.rooms.clone();
+    let changes = rooms.wakes().changes();
+    keep_current(&rooms, changes, &shutdown, |key| {
         let state = state.clone();
         async move { summarize(&state, &key, None).await }
     })
@@ -167,7 +166,7 @@ pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) 
 
 async fn keep_current<Fut>(
     rooms: &Rooms,
-    mut wakes: broadcast::Receiver<RoomWakeHint>,
+    mut changes: RoomChanges,
     shutdown: &CancellationToken,
     pass: impl Fn(RoomKey) -> Fut,
 ) where
@@ -175,44 +174,40 @@ async fn keep_current<Fut>(
 {
     let mut failed: HashMap<RoomKey, Instant> = HashMap::new();
     loop {
-        let wake = tokio::select! {
+        let changed = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            wake = wakes.recv() => wake,
+            changed = changes.next() => changed,
         };
-        let key = match wake {
-            Ok(hint) => hint.room,
-            // The next message of a missed room wakes this again.
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => return,
-        };
-        if failed
-            .get(&key)
-            .is_some_and(|at| at.elapsed() < RETRY_AFTER)
-        {
-            continue;
-        }
-        let due = rooms.read(|store| store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES));
-        match due {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                tracing::warn!(room = %key, %error, "room summary: could not count new messages");
+        for key in changed {
+            if failed
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < RETRY_AFTER)
+            {
                 continue;
             }
-        }
-        let outcome = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            outcome = pass(key.clone()) => outcome,
-        };
-        match outcome {
-            None => {}
-            Some(SummarizeOutcome::Wrote { .. } | SummarizeOutcome::Unchanged { .. }) => {
-                failed.remove(&key);
+            let due = rooms.read(|store| store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES));
+            match due {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(room = %key, %error, "room summary: could not count new messages");
+                    continue;
+                }
             }
-            Some(_) => {
-                failed.insert(key, Instant::now());
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                outcome = pass(key.clone()) => outcome,
+            };
+            match outcome {
+                None => {}
+                Some(SummarizeOutcome::Wrote { .. } | SummarizeOutcome::Unchanged { .. }) => {
+                    failed.remove(&key);
+                }
+                Some(_) => {
+                    failed.insert(key, Instant::now());
+                }
             }
         }
     }
@@ -1227,7 +1222,6 @@ mod tests {
     /// the room keeps the summary it had.
     #[tokio::test]
     async fn enough_new_messages_write_a_summary_without_a_person() {
-        use crate::persistent_rooms::{publish_room_wake_on, RoomWakeBus};
         let key = RoomKey::new("busy");
         let few = SUMMARY_AFTER_MESSAGES as usize - 1;
         let rooms = room_with_messages(&key, few);
@@ -1253,14 +1247,14 @@ mod tests {
             })
             .unwrap();
 
-        let bus = RoomWakeBus::default();
         let shutdown = CancellationToken::new();
         let (passes, mut passed) = tokio::sync::mpsc::unbounded_channel();
         let task = {
-            let (rooms, wakes, shutdown) = (rooms.clone(), bus.subscribe(), shutdown.clone());
+            let (rooms, changes, shutdown) =
+                (rooms.clone(), rooms.wakes().changes(), shutdown.clone());
             tokio::spawn(async move {
                 let count = std::sync::atomic::AtomicUsize::new(0);
-                keep_current(&rooms, wakes, &shutdown, |key| {
+                keep_current(&rooms, changes, &shutdown, |key| {
                     let works = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let (rooms, passes) = (rooms.clone(), passes.clone());
                     async move {
@@ -1284,7 +1278,7 @@ mod tests {
         let speak = || {
             say(&rooms, &key, "one more");
             let newest = rooms.read(|store| store.transcript(&key, None)).unwrap();
-            publish_room_wake_on(&bus, &key, newest.last().unwrap());
+            rooms.wakes().message(&key, newest.last().unwrap());
         };
         let within = Duration::from_secs(20);
         speak();

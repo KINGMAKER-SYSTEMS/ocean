@@ -241,6 +241,7 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+mod room_wakes;
 mod rooms;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
@@ -334,11 +335,11 @@ use people::Proven;
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
-    me_get, me_put, room_create, room_create_invite, room_db_path, room_discard_outbox,
-    room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
-    room_patch_read_cursor, room_post_message_route, room_redeem_invite, room_register_agents,
-    room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
-    run_federated_trigger_dispatcher, RoomAccessWakeBus, RoomReadCursorWakeBus, RoomWakeBus,
+    me_get, me_put, room_changes, room_create, room_create_invite, room_db_path,
+    room_discard_outbox, room_events, room_get, room_get_read_cursor, room_inspect, room_join,
+    room_leave, room_patch_read_cursor, room_post_message_route, room_redeem_invite,
+    room_register_agents, room_retry_outbox, room_snapshot, room_transcript, room_update,
+    rooms_list_persistent, run_federated_trigger_dispatcher,
 };
 use project_registry::{
     canonical_git_common_dir, discover_project_worktrees, project_create, project_delete,
@@ -455,16 +456,8 @@ struct AppState {
     /// The `room_maintenance` card `GET /health` serves: what the last sweep
     /// did and the configuration it did it under.
     room_maintenance: room_maintenance::MaintenanceHandle,
-    /// Bounded room-scoped wake hints for persistent transcript SSE tails. The
-    /// payload is only `(room, seq)`; SQLite remains authoritative for replay,
-    /// live delivery, lag recovery, ordering, and deduplication.
-    room_wakes: RoomWakeBus,
     /// Turns sent with a `message_id`: their rows and unsaved outcomes.
     session_messages: Arc<session_messages::SessionMessages>,
-    /// Bounded room-scoped wake hints for access-projection changes.
-    room_access_wakes: RoomAccessWakeBus,
-    /// Bounded room-scoped wake hints for read-cursor changes.
-    room_read_cursor_wakes: RoomReadCursorWakeBus,
     /// AppState-owned cloneable outbound Bedrock supervisor. P2-C reuses its
     /// idempotent start/wake/stop seam after redeem and local outbox enqueue.
     room_federation: FederationSupervisor,
@@ -1471,9 +1464,6 @@ async fn serve() -> anyhow::Result<()> {
     );
 
     let rooms = Rooms::new(room_store);
-    let room_wakes = RoomWakeBus::default();
-    let room_access_wakes = RoomAccessWakeBus::default();
-    let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
 
     // Observatory retention (G3): the Gate 0 7-day / 1-GiB bounds were dead
     // code with no production caller. Run a pass shortly after boot and then
@@ -1516,14 +1506,8 @@ async fn serve() -> anyhow::Result<()> {
 
     let (federated_trigger_tx, federated_trigger_rx) = tokio::sync::mpsc::unbounded_channel();
     let federated_dispatch_cancel = CancellationToken::new();
-    let room_federation = FederationSupervisor::from_env(
-        rooms.clone(),
-        room_wakes.clone(),
-        room_access_wakes.clone(),
-        room_read_cursor_wakes.clone(),
-        federated_trigger_tx,
-        shutdown.clone(),
-    );
+    let room_federation =
+        FederationSupervisor::from_env(rooms.clone(), federated_trigger_tx, shutdown.clone());
 
     let events = EventBus::new(1024);
     let door = Arc::new(devices::Door::new(
@@ -1561,9 +1545,6 @@ async fn serve() -> anyhow::Result<()> {
         }),
         devices: Arc::new(devices::Devices::new(&state_dir, events)),
         door,
-        room_wakes,
-        room_access_wakes,
-        room_read_cursor_wakes,
         room_federation,
         titles: Arc::new(Mutex::new(title_registry)),
         revoker: Arc::new(ocean_longhouse::Revoker::new()),
@@ -2312,6 +2293,7 @@ fn banner_routes() -> &'static [&'static str] {
         "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
         "GET /v1/rooms/persistent/{key}/search",
         "GET /v1/rooms/inbox",
+        "GET /v1/rooms/changes",
         "GET /v1/rooms/persistent/{key}/prefs",
         "PUT /v1/rooms/persistent/{key}/prefs",
         "GET /v1/rooms/persistent/{key}/events",
@@ -2537,6 +2519,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
             "GET /v1/rooms/persistent/{key}/search",
             "GET /v1/rooms/inbox",
+            "GET /v1/rooms/changes",
             "GET /v1/rooms/persistent/{key}/prefs",
             "PUT /v1/rooms/persistent/{key}/prefs",
             "GET /v1/rooms/persistent/{key}/events",
@@ -2891,6 +2874,7 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
     .ok()
     .flatten();
     state.metrics.render_rooms(&mut body, projection);
+    state.rooms.render_times(&mut body);
     body.push_str(&metrics::render_mesh_peers(
         &local_model_discovery::mesh_peer_health(),
     ));
@@ -4685,6 +4669,7 @@ fn room_routes() -> Router<AppState> {
             get(persistent_rooms::room_search),
         )
         .route("/v1/rooms/inbox", get(persistent_rooms::room_inbox))
+        .route("/v1/rooms/changes", get(room_changes))
         .route(
             "/v1/rooms/persistent/{key}/prefs",
             get(persistent_rooms::room_prefs_get).put(persistent_rooms::room_prefs_put),
@@ -5294,7 +5279,9 @@ impl PersistJob {
                 let key = RoomKey::new(room_key.as_str());
                 store.close(&key).map(|_| ())
             }
-        })
+        })?;
+        rooms.wakes().listing(&RoomKey::new(self.room_key()));
+        Ok(())
     }
 }
 
@@ -16807,7 +16794,9 @@ mod tests {
                 .unwrap()
                 + start];
         let author = body.find("let append = state.rooms.write(").unwrap();
-        let wake = body.find("publish_room_wake(&state, &key, &msg)").unwrap();
+        let wake = body
+            .find("state.rooms.wakes().message(&key, &msg)")
+            .unwrap();
         let admission = body
             .find("room_agent_authority::admit_room_agent(")
             .unwrap();
@@ -18272,17 +18261,8 @@ mod tests {
             })
             .expect("seed owner");
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let events = EventBus::new(64);
         AppState {
             runtime,
@@ -18313,9 +18293,6 @@ mod tests {
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
                 ocean_longhouse::SqliteTitleRegistry::open_in_memory().expect("in-mem titles"),
@@ -22844,17 +22821,8 @@ esac
             })
             .expect("seed owner");
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let events = EventBus::new(1024);
         AppState {
             runtime,
@@ -22885,9 +22853,6 @@ esac
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
                 ocean_longhouse::SqliteTitleRegistry::open_in_memory().expect("in-mem titles"),
@@ -24198,17 +24163,8 @@ esac
         let db_path = tmp.path().join("rooms.db");
         let store = ocean_store::SqliteRoomStore::open(&db_path).expect("file-backed store");
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let events = EventBus::new(1024);
         let state = AppState {
             runtime,
@@ -24239,9 +24195,6 @@ esac
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
                 ocean_longhouse::SqliteTitleRegistry::open_in_memory().expect("in-mem titles"),
@@ -26493,17 +26446,8 @@ esac
             })
             .expect("seed owner");
         let rooms = Rooms::new(store);
-        let room_wakes = RoomWakeBus::default();
-        let room_access_wakes = RoomAccessWakeBus::default();
-        let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
         let shutdown = CancellationToken::new();
-        let room_federation = FederationSupervisor::test_disabled(
-            rooms.clone(),
-            room_wakes.clone(),
-            room_access_wakes.clone(),
-            room_read_cursor_wakes.clone(),
-            shutdown.clone(),
-        );
+        let room_federation = FederationSupervisor::test_disabled(rooms.clone(), shutdown.clone());
         let titles = ocean_longhouse::SqliteTitleRegistry::open(dir.join("titles.db"))
             .expect("on-disk titles");
         let events = EventBus::new(64);
@@ -26536,9 +26480,6 @@ esac
             room_maintenance: room_maintenance::new_handle(
                 &room_maintenance::MaintenanceConfig::from_env(),
             ),
-            room_wakes,
-            room_access_wakes,
-            room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(titles)),
             revoker: Arc::new(ocean_longhouse::Revoker::new()),
@@ -34070,6 +34011,7 @@ esac
             "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
             "GET /v1/rooms/persistent/{key}/search",
             "GET /v1/rooms/inbox",
+            "GET /v1/rooms/changes",
             "GET /v1/rooms/persistent/{key}/prefs",
             "PUT /v1/rooms/persistent/{key}/prefs",
             "POST /v1/rooms/{room_id}/livekit-token",
@@ -34262,7 +34204,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 209 = 158 (through local background Ollama preloading, #1026) plus
+        // 210 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34272,11 +34214,11 @@ esac
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
         // the two undo routes, the one that discards a refused room message, the
-        // two of an agent's renewal, the list of hooks, and the usage of the models
-        // with what is left of the limits.
+        // two of an agent's renewal, the list of hooks, the usage of the models
+        // with what is left of the limits, and the changes of the room list.
         assert_eq!(
             banner.len(),
-            209,
+            210,
             "route baseline changed; review the manifest"
         );
 
@@ -37841,7 +37783,7 @@ prunable gitdir file points to non-existent location
         let token = ocean_core::mint_decision_token();
         // Subscribed before the invoke so the post-commit hint for the reply
         // row cannot be missed (see `await_pending_outbox_row`).
-        let access_wakes = state.room_access_wakes.test_subscribe();
+        let access_hints = state.rooms.wakes().watch(&room);
         let (status, queued) = operator_room_http_request(app, axum::http::Method::POST, &path,
             Some(json!({"invoked_by":SOVEREIGN_MEMBER,"message_seq":authored.seq,"decision_token":token})), &[]).await;
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -37884,7 +37826,7 @@ prunable gitdir file points to non-existent location
             ))
         );
         drop(requests);
-        let outbox = await_pending_outbox_row(&state, &room, access_wakes).await;
+        let outbox = await_pending_outbox_row(&state, &room, access_hints).await;
         assert_eq!(outbox.len(), 1);
         assert_eq!(outbox[0].author_member_id, SOVEREIGN_MEMBER_AGENT);
         assert!(!serde_json::to_string(&outbox).unwrap().contains(&token));
@@ -37898,7 +37840,7 @@ prunable gitdir file points to non-existent location
     /// settles the work card `Done`. The registry state therefore promises
     /// nothing about the outbox row; a reader that polls `Completed` and reads
     /// the outbox at once sees an empty outbox under scheduler load (1 in 3
-    /// parallel suite runs). The enqueue publishes a `RoomAccessWakeBus` hint
+    /// parallel suite runs). The enqueue publishes an access hint
     /// only after its SQLite transaction committed, so this rereads the
     /// durable row on every hint from a receiver the caller subscribed BEFORE
     /// the invoke (a hint published between a reread and the next `recv` is
@@ -37908,7 +37850,7 @@ prunable gitdir file points to non-existent location
     async fn await_pending_outbox_row(
         state: &AppState,
         room: &RoomKey,
-        mut access_wakes: broadcast::Receiver<persistent_rooms::RoomAccessWakeHint>,
+        mut hints: room_wakes::RoomWatcher,
     ) -> Vec<ocean_core::RoomOutboxItem> {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -37916,12 +37858,7 @@ prunable gitdir file points to non-existent location
                 if !outbox.is_empty() {
                     break outbox;
                 }
-                match access_wakes.recv().await {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => {
-                        panic!("room access wake bus closed before the reply reached the outbox")
-                    }
-                }
+                let _ = hints.next().await;
             }
         })
         .await

@@ -780,7 +780,7 @@ impl DeviceToolBinding {
             })
             .ok();
         if let Some(message) = committed {
-            crate::persistent_rooms::publish_room_wake(&self.state, room, &message);
+            self.state.rooms.wakes().message(room, &message);
         }
     }
 }

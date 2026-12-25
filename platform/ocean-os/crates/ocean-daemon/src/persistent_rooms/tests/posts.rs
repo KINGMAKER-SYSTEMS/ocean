@@ -139,7 +139,10 @@ async fn only_a_refused_message_can_be_discarded() {
     let tmp = tempfile::tempdir().unwrap();
     let state = fake_convene_state(&tmp);
     let key = room(&state, true);
-    let mut hints = state.room_access_wakes.test_subscribe();
+    let mut hints = state
+        .rooms
+        .wakes()
+        .watch_only(&key, |hint| *hint == RoomHint::Access);
     ask(
         &state,
         "messages",
@@ -156,11 +159,11 @@ async fn only_a_refused_message_can_be_discarded() {
         .rooms
         .write(|store| store.fail_outbox_pending(&key, ID))
         .unwrap();
-    while hints.try_recv().is_ok() {}
+    while hints.waiting().is_some() {}
     let (status, answer) = ask(&state, "outbox/discard", item.clone()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["access"]["outbox"], Value::Null);
-    assert_eq!(hints.try_recv().unwrap().room, key, "other windows hear it");
+    assert!(hints.waiting().is_some(), "other windows hear it");
 
     let (status, gone) = ask(&state, "outbox/discard", item).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

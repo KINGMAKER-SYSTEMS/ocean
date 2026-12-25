@@ -38,7 +38,7 @@ use ocean_core::{RoomKey, RoomParticipantKind};
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
 
-use crate::persistent_rooms::{append_authorized_room_agent_reply, publish_room_wake};
+use crate::persistent_rooms::append_authorized_room_agent_reply;
 use crate::room_agent_authority::{self, current_binding_on, RoomAgentAdmission};
 use crate::room_agent_runs::RunTracker;
 use crate::room_github_read;
@@ -638,7 +638,11 @@ impl AgentTool for RoomPostTool {
         };
         match posted {
             Ok(message) => {
-                publish_room_wake(&self.binding.state, &destination, &message);
+                self.binding
+                    .state
+                    .rooms
+                    .wakes()
+                    .message(&destination, &message);
                 self.binding
                     .audit(ROOM_POST_CAPABILITY, "allowed", "posted");
                 Ok(AgentToolResult::text(format!(

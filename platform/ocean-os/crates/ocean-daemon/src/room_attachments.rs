@@ -74,9 +74,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::persistent_rooms::{
-    invalid_request_response, publish_room_wake, room_store_error_response,
-};
+use crate::persistent_rooms::{invalid_request_response, room_store_error_response};
 use crate::AppState;
 
 /// Hard ceiling on one attachment. A room context file is a spec, a screenshot,
@@ -523,7 +521,7 @@ pub(super) async fn room_upload_attachment(
         Ok((attachment, message)) => {
             // The marker is live on the room's SSE tail, so every client learns
             // the file exists without polling.
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::CREATED,
                 Json(json!({ "ok": true, "attachment": attachment })),
@@ -684,7 +682,7 @@ pub(super) async fn room_delete_attachment(
             if let Some(dir) = custody {
                 let _ = dir.remove(id);
             }
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "removed": removed })),

@@ -1198,6 +1198,7 @@ GET    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  per-room agent ove
 PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room agent overrides; empty body fields clear them
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
 GET    /v1/rooms/inbox                                    ?limit= mentions of and thread replies to the local owner across the 50 most recently active open rooms, newest first (limit 1..100, default 30)
+GET    /v1/rooms/changes                                  SSE: ready, then room_change {key, last_seq, read_seq, room} with the row of the room list, at most once a second per room; room is null once it left the list
 GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted}; local only, never federated
 PUT    /v1/rooms/persistent/{key}/prefs                   replace per-room owner prefs ({"muted":bool})
 GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; open non-call rooms only

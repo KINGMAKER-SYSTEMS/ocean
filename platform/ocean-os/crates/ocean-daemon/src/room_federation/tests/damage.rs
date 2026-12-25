@@ -157,9 +157,6 @@ impl Studio {
         let supervisor = FederationSupervisor::for_test(
             &base,
             rooms.clone(),
-            RoomWakeBus::default(),
-            RoomAccessWakeBus::default(),
-            RoomReadCursorWakeBus::default(),
             CancellationToken::new(),
             Duration::from_secs(60),
         );

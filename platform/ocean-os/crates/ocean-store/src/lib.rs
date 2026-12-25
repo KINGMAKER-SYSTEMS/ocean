@@ -34,7 +34,7 @@
 //!   dragging `sqlx`/`tokio` into the storage layer.
 //! * **Bundled SQLite.** No system `libsqlite3` dependency — the C library is
 //!   compiled in, so builds are hermetic on any operator machine.
-//! * **Simplicity.** Local-first single-writer storage is exactly SQLite's
+//! * **Simplicity.** One writer with a few readers beside it is exactly SQLite's
 //!   sweet spot; an async pool buys nothing here.
 //!
 //! # Seq semantics
@@ -57,10 +57,11 @@
 //!
 //! The daemon holds one [`RoomWriter`] behind the lock of its `Rooms`
 //! (`ocean-daemon/src/rooms.rs`), opened once at startup with
-//! `RoomWriter::open(config_dir.join("rooms.db"))`. `open` enforces
+//! `RoomWriter::open(config_dir.join("rooms.db"))`, and beside it a few
+//! [`RoomReader`]s with a connection each. `open` enforces
 //! owner-only `0600` on the DB and sidecars BEFORE any DB work (Unix), then
 //! runs [`RoomWriter::migrate`] idempotently, so it is safe on an
-//! existing DB. Methods are sync: `Rooms::read` lends the reader and
+//! existing DB. Methods are sync: `Rooms::read` lends a reader and
 //! `Rooms::write` the writer, never across an `.await`. `close`
 //! **soft-closes** (marks `closed_at`) rather than deleting, so transcripts
 //! survive an audit; use
@@ -95,7 +96,9 @@ use ocean_core::{
     RoomMessage, RoomMessageKind, RoomOutboxItem, RoomParticipant, RoomParticipantKind, RoomPrefs,
     RoomReadCursorProjection, RoomReadCursorUpdateRequest, RoomTriggerPolicy,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 
 mod agent_definitions;
 mod database_version;
@@ -1902,6 +1905,38 @@ impl RoomWriter {
         Ok(store)
     }
 
+    /// The file that [`RoomReader::open`] can open too. `None` for a database in
+    /// memory, which has this one connection.
+    pub fn path(&self) -> Option<&Path> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
+    }
+
+    /// Undoes what a crash in the middle of a change left open. Every later change
+    /// would fail with it, and other connections would wait for its lock.
+    pub fn end_abandoned_transaction(&mut self) -> Result<()> {
+        if self.is_in_transaction() {
+            self.conn.execute_batch("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
+    /// Puts what the log beside the database holds into the database and empties
+    /// the log. `false` if somebody is reading or writing: it does not wait for
+    /// them, and what was not copied stays in the log.
+    pub fn empty_log(&mut self) -> Result<bool> {
+        self.conn.busy_timeout(Duration::ZERO)?;
+        let busy = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, bool>(0)
+            });
+        self.conn.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(!busy?)
+    }
+
     /// Takes the write lock at once, so nothing changes between a check and the
     /// change that it guards.
     fn begin_write(&mut self) -> rusqlite::Result<Transaction<'_>> {
@@ -1911,7 +1946,36 @@ impl RoomWriter {
     }
 }
 
+/// While it exists, every read of its [`RoomReader`] sees the same moment.
+pub struct RoomSnapshot<'a> {
+    _transaction: Transaction<'a>,
+}
+
 impl RoomReader {
+    /// A connection of its own to the file of a [`RoomWriter`], which has made it
+    /// and brought it up to date. SQLite refuses every write on it.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        apply_durability_pragmas(&conn)?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Self { conn })
+    }
+
+    /// The moment is that of the first read after this. It takes no lock that a
+    /// change waits for.
+    pub fn snapshot(&self) -> Result<RoomSnapshot<'_>> {
+        Ok(RoomSnapshot {
+            _transaction: self.conn.unchecked_transaction()?,
+        })
+    }
+
+    pub fn is_in_transaction(&self) -> bool {
+        !self.conn.is_autocommit()
+    }
+
     /// Read the durability settings back off the live connection.
     ///
     /// Every field is queried from SQLite, not remembered from what
@@ -2825,26 +2889,18 @@ impl RoomReader {
 
     /// Does an open room exist for this key?
     fn room_is_open(&self, key: &RoomKey) -> Result<bool> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
-                params![key.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
+        Self::room_is_open_on(&self.conn, key)
     }
 
-    /// [`room_is_open`](Self::room_is_open) asked INSIDE a transaction.
+    /// [`room_is_open`](Self::room_is_open) on a connection that is INSIDE a
+    /// transaction.
     ///
-    /// The `&self` form reads on the store's own connection, which is a
-    /// different read from the one a live transaction sees: a close landing
-    /// between an unguarded check and the write it gates is exactly the race
-    /// every IMMEDIATE transaction here exists to remove. A mutation that
-    /// refuses a closed room must therefore ask this one.
-    fn room_is_open_on(tx: &rusqlite::Transaction<'_>, key: &RoomKey) -> Result<bool> {
-        let exists: Option<i64> = tx
+    /// A close landing between an unguarded check and the write it gates is
+    /// exactly the race every IMMEDIATE transaction here exists to remove. A
+    /// mutation that refuses a closed room must therefore ask this one, with its
+    /// own transaction.
+    fn room_is_open_on(conn: &Connection, key: &RoomKey) -> Result<bool> {
+        let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
                 params![key.as_str()],
@@ -5428,7 +5484,7 @@ impl RoomWriter {
 
 impl RoomReader {
     fn authorized_room_agent_binding_on(
-        conn: &rusqlite::Transaction<'_>,
+        conn: &Connection,
         key: &RoomKey,
         agent_member_id: &str,
         expected_generation: u64,
@@ -5680,9 +5736,10 @@ impl RoomReader {
     /// Read one bounded backwards transcript page under an exact active
     /// room-agent generation.
     ///
-    /// Binding validation and the room-scoped `seq < before_seq` query share
-    /// one SQLite read transaction, so a racing suspend/revoke orders wholly
-    /// before the page (and refuses it) or wholly after its snapshot. Rows are
+    /// Call it under a [`snapshot`](Self::snapshot): binding validation and the
+    /// room-scoped `seq < before_seq` query then see one moment, so a racing
+    /// suspend/revoke orders wholly before the page (and refuses it) or wholly
+    /// after it. Rows are
     /// newest-first and a `limit + 1` sentinel computes `has_more` without an
     /// unbounded count.
     pub fn authorized_room_history_page(
@@ -5697,11 +5754,14 @@ impl RoomReader {
         let fetch_limit = limit.saturating_add(1);
         let sql_fetch_limit = i64::try_from(fetch_limit)
             .map_err(|_| RoomStoreError::Encode("history page limit out of range".into()))?;
-        let tx = self.conn.unchecked_transaction()?;
-        Self::authorized_room_agent_binding_on(&tx, key, agent_member_id, expected_generation)?;
+        Self::authorized_room_agent_binding_on(
+            &self.conn,
+            key,
+            agent_member_id,
+            expected_generation,
+        )?;
         let before = match before_seq {
             Some(0) => {
-                tx.commit()?;
                 return Ok(AuthorizedRoomHistoryPage {
                     messages: Vec::new(),
                     has_more: false,
@@ -5711,7 +5771,7 @@ impl RoomReader {
             None => None,
         };
         let mut rows = if let Some(before) = before {
-            let mut statement = tx.prepare(&format!(
+            let mut statement = self.conn.prepare(&format!(
                 "SELECT {MESSAGE_ROW_COLUMNS} FROM messages
                   WHERE room_id = ?1 AND seq < ?2
                   ORDER BY seq DESC LIMIT ?3"
@@ -5726,7 +5786,7 @@ impl RoomReader {
             }
             messages
         } else {
-            let mut statement = tx.prepare(&format!(
+            let mut statement = self.conn.prepare(&format!(
                 "SELECT {MESSAGE_ROW_COLUMNS} FROM messages
                   WHERE room_id = ?1
                   ORDER BY seq DESC LIMIT ?2"
@@ -5741,7 +5801,6 @@ impl RoomReader {
         };
         let has_more = rows.len() > limit;
         rows.truncate(limit);
-        tx.commit()?;
         Ok(AuthorizedRoomHistoryPage {
             messages: rows,
             has_more,
@@ -15341,6 +15400,83 @@ mod tests {
         let d = store().durability().unwrap();
         assert!(d.foreign_keys, "FK clauses would be inert without this");
         assert_ne!(d.journal_mode, "wal", "a :memory: DB cannot be in WAL");
+    }
+
+    #[test]
+    fn a_reader_beside_the_writer_sees_one_moment_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = RoomWriter::open(dir.path().join("rooms.db")).unwrap();
+        let (first, second) = (RoomKey::new("first"), RoomKey::new("second"));
+        writer.create(first.clone(), "First", None, now()).unwrap();
+        let reader = RoomReader::open(writer.path().unwrap()).unwrap();
+        let durability = reader.durability().unwrap();
+        assert_eq!(durability, writer.durability().unwrap());
+
+        let snapshot = reader.snapshot().unwrap();
+        assert!(reader.is_open(&first).unwrap());
+        writer
+            .create(second.clone(), "Second", None, now())
+            .unwrap();
+        writer.close(&first).unwrap();
+        assert!(reader.is_open(&first).unwrap());
+        assert!(!reader.is_open(&second).unwrap());
+        drop(snapshot);
+        assert!(!reader.is_in_transaction());
+        assert!(!reader.is_open(&first).unwrap());
+        assert!(reader.is_open(&second).unwrap());
+
+        let refused = reader.conn.execute("DELETE FROM rooms", []).unwrap_err();
+        assert_eq!(
+            refused.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ReadOnly)
+        );
+        assert!(RoomReader::open(dir.path().join("missing.db")).is_err());
+        assert_eq!(RoomWriter::open_in_memory().unwrap().path(), None);
+    }
+
+    #[test]
+    fn the_log_is_emptied_unless_somebody_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = RoomWriter::open(dir.path().join("rooms.db")).unwrap();
+        let reader = RoomReader::open(writer.path().unwrap()).unwrap();
+        let log = || {
+            std::fs::metadata(dir.path().join("rooms.db-wal"))
+                .unwrap()
+                .len()
+        };
+
+        let snapshot = reader.snapshot().unwrap();
+        assert!(!reader.is_open(&RoomKey::new("floor")).unwrap());
+        writer
+            .create(RoomKey::new("floor"), "Floor", None, now())
+            .unwrap();
+        let begun = std::time::Instant::now();
+        assert!(!writer.empty_log().unwrap());
+        assert!(begun.elapsed() < BUSY_TIMEOUT / 2, "it must not wait");
+        assert!(log() > 0);
+        drop(snapshot);
+        assert!(writer.empty_log().unwrap());
+        assert_eq!(log(), 0);
+        assert_eq!(
+            writer.durability().unwrap().busy_timeout_ms,
+            BUSY_TIMEOUT.as_millis() as i64
+        );
+    }
+
+    #[test]
+    fn an_abandoned_change_is_undone_before_the_next_one() {
+        let mut writer = SqliteRoomStore::open_in_memory().unwrap();
+        let floor = RoomKey::new("floor");
+        writer.create(floor.clone(), "Floor", None, now()).unwrap();
+        let tx = writer.begin_write().unwrap();
+        tx.execute("DELETE FROM rooms", []).unwrap();
+        std::mem::forget(tx);
+        assert!(writer.is_in_transaction());
+        assert!(writer.close(&floor).is_err());
+
+        writer.end_abandoned_transaction().unwrap();
+        assert!(writer.is_open(&floor).unwrap());
+        writer.close(&floor).unwrap();
     }
 
     /// Two writers on ONE store file: the second WAITS for the first's write

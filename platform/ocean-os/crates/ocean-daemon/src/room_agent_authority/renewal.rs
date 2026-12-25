@@ -32,7 +32,6 @@ use super::{
     ReauthorizeAgentBody, ResolvedPackage, GITHUB_READ_CAPABILITY,
 };
 use crate::device_actions::DeviceRegistry;
-use crate::persistent_rooms::publish_room_wake;
 use crate::AppState;
 
 /// What an agent may do in one room.
@@ -169,7 +168,7 @@ pub(super) fn renew(
             .map_err(ApiError::from)
     })?;
     if let Some(audit) = audit.as_ref() {
-        publish_room_wake(state, &room, audit);
+        state.rooms.wakes().message(&room, audit);
     }
     Ok((binding, applied))
 }

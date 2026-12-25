@@ -428,6 +428,14 @@ fn run_sweep_into(
             outcome.error.get_or_insert(error);
         }
     }
+    // The log only grows while somebody always reads. Nobody waits for this: if
+    // somebody reads now, the next sweep tries again.
+    if let Err(error) = rooms.write(|store| store.empty_log()) {
+        tracing::warn!(%error, "the log of the room database could not be emptied");
+        outcome
+            .error
+            .get_or_insert_with(|| "could not empty the log of the room database".into());
+    }
     if outcome.error.is_some() {
         outcome.failure_stage.get_or_insert(outcome.stage);
     }
@@ -1451,6 +1459,33 @@ mod tests {
             handle.sweep.try_lock().is_err(),
             "fallback retains custody through completion"
         );
+    }
+
+    #[test]
+    fn a_sweep_empties_the_log_of_the_database_unless_somebody_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = Rooms::new(ocean_store::RoomWriter::open(dir.path().join("rooms.db")).unwrap());
+        let create = |key: &str| {
+            rooms
+                .write(|store| store.create(RoomKey::new(key), "Room", None, Utc::now()))
+                .unwrap();
+        };
+        let sweep = || {
+            let config = MaintenanceConfig::default();
+            let outcome = run_sweep(&rooms, &dir.path().join("files"), &config, Utc::now());
+            assert_eq!(outcome.error, None);
+            std::fs::metadata(dir.path().join("rooms.db-wal"))
+                .unwrap()
+                .len()
+        };
+        create("first");
+        let left = rooms.read(|store| {
+            assert!(store.is_open(&RoomKey::new("first")).unwrap());
+            create("second");
+            sweep()
+        });
+        assert!(left > 0, "a sweep does not wait for a reader");
+        assert_eq!(sweep(), 0);
     }
 
     #[test]
