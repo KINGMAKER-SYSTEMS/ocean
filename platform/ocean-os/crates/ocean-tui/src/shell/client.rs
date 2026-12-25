@@ -39,7 +39,7 @@ use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
 pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
-use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
+use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
 #[derive(Clone, serde::Deserialize)]
@@ -2176,10 +2176,10 @@ impl DaemonClient {
     // ── persistent rooms (board projection surface) ──────────────────────
     //
     // The board view is a projection over a room transcript. These are the
-    // only room endpoints the TUI consumes: hydrate reads (`snapshot` +
-    // `transcript` paging), the live tail (`events` SSE), and the single
-    // existing write path (`messages` POST). There is no board-specific write
-    // authority anywhere in this lane.
+    // only room endpoints the TUI consumes: the roster (`snapshot`), the board
+    // that the daemon folds (`board`), the live tail (`events` SSE), and the
+    // single existing write path (`messages` POST). There is no board-specific
+    // write authority anywhere in this lane.
 
     pub async fn room_owner(&self) -> Result<RoomOwner, String> {
         self.http
@@ -2205,39 +2205,46 @@ impl DaemonClient {
         Ok(url)
     }
 
-    /// `GET /v1/rooms/persistent/{key}/snapshot` — roster + first bounded
-    /// transcript page + cursors, the board hydrate's first read.
-    pub async fn room_snapshot(&self, room_key: &str) -> Result<RoomSnapshot, String> {
-        let payload = self
-            .http
-            .get(self.room_url(room_key, "snapshot")?)
-            .send()
-            .await
-            .map_err(|e| format!("room snapshot could not reach the daemon: {e}"))?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| format!("room snapshot response was not valid JSON: {e}"))?;
-        RoomSnapshot::from_payload(&payload)
+    /// What `/board` opens with. The daemon classifies post authors by exact
+    /// id+kind roster match, so the operator joins an open room before any card
+    /// op can land; the board comes last and names the message it reaches.
+    pub async fn open_room_board(&self, room_key: &str) -> Result<RoomBoard, String> {
+        let roster: RoomRoster = self
+            .read_room(room_key, "snapshot", &[("tail", "true"), ("limit", "1")])
+            .await?;
+        if !roster.closed {
+            let owner = self.room_owner().await?;
+            let joined = roster.participants.iter().any(|participant| {
+                participant.id == owner.participant_id
+                    && participant.kind == ocean_core::RoomParticipantKind::Human
+            });
+            if !joined {
+                self.join_room(room_key, &owner.participant_id, &owner.display_name)
+                    .await?;
+            }
+        }
+        self.read_room(room_key, "board", &[]).await
     }
 
-    /// `GET /v1/rooms/persistent/{key}/transcript?after_seq=` — one bounded
-    /// page of the transcript for the hydrate page walk.
-    pub async fn room_transcript_page(
+    /// `GET /v1/rooms/persistent/{key}/{endpoint}`.
+    async fn read_room<T: serde::de::DeserializeOwned>(
         &self,
         room_key: &str,
-        after_seq: u64,
-    ) -> Result<TranscriptPage, String> {
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, String> {
         let payload = self
             .http
-            .get(self.room_url(room_key, "transcript")?)
-            .query(&[("after_seq", after_seq)])
+            .get(self.room_url(room_key, endpoint)?)
+            .query(query)
             .send()
             .await
-            .map_err(|e| format!("room transcript could not reach the daemon: {e}"))?
+            .map_err(|e| format!("room {endpoint} could not reach the daemon: {e}"))?
             .json::<serde_json::Value>()
             .await
-            .map_err(|e| format!("room transcript response was not valid JSON: {e}"))?;
-        TranscriptPage::from_payload(&payload)
+            .map_err(|e| format!("room {endpoint} response was not valid JSON: {e}"))?;
+        ok_or_payload_error(&payload)?;
+        serde_json::from_value(payload).map_err(|e| format!("invalid room {endpoint}: {e}"))
     }
 
     /// `POST /v1/rooms/persistent/{key}/participants` — join the roster. The
@@ -2293,23 +2300,53 @@ impl DaemonClient {
         ok_or_payload_error(&payload)
     }
 
+    /// `POST /v1/rooms/persistent/{key}/outbox/{retry,discard}`. The change of the
+    /// outbox arrives over the events tail.
+    pub async fn settle_unsent(
+        &self,
+        room_key: &str,
+        client_event_id: &str,
+        settle: Settle,
+    ) -> Result<(), String> {
+        let mut url = self.room_url(room_key, "outbox")?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(match settle {
+                Settle::Retry => "retry",
+                Settle::Discard => "discard",
+            });
+        }
+        let payload = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({ "client_event_id": client_event_id }))
+            .send()
+            .await
+            .map_err(|e| format!("the message could not reach the daemon: {e}"))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("the answer about the message was not valid JSON: {e}"))?;
+        ok_or_payload_error(&payload)
+    }
+
     /// `GET /v1/rooms/persistent/{key}/events?after_seq=` — the room's live
     /// tail. Mirrors [`Self::spawn_event_stream`]: the default total timeout
     /// would silently kill a long-lived SSE body, so the request overrides it;
     /// reconnects resume from `Last-Event-ID` (the daemon replays strictly
-    /// after it — no gaps, no duplicates). `room_access` frames are roster
-    /// projections the board view does not consume.
+    /// after it — no gaps, no duplicates). A `room_access` frame has the messages
+    /// that are not sent.
     pub fn spawn_room_event_stream(
         &self,
         room_key: String,
-        after_seq: u64,
+        after_seq: Option<u64>,
         generation: u64,
         actions: mpsc::UnboundedSender<Action>,
     ) -> tokio::task::JoinHandle<()> {
         let http = self.http.clone();
         let url = self.room_url(&room_key, "events").map(|mut url| {
-            url.query_pairs_mut()
-                .append_pair("after_seq", &after_seq.to_string());
+            if let Some(after_seq) = after_seq {
+                url.query_pairs_mut()
+                    .append_pair("after_seq", &after_seq.to_string());
+            }
             url
         });
         tokio::spawn(async move {
@@ -2343,15 +2380,8 @@ impl DaemonClient {
                             if let Some(id) = parse_sse_id(&frame) {
                                 last_event_id = Some(id);
                             }
-                            if parse_sse_event(&frame) != Some("room_message") {
-                                continue;
-                            }
-                            if let Some(message) = parse_sse_data::<ocean_core::RoomMessage>(&frame)
-                            {
-                                let _ = actions.send(Action::BoardRoomMessage {
-                                    generation,
-                                    message: Box::new(message),
-                                });
+                            if let Some(action) = board_action(&frame, generation) {
+                                let _ = actions.send(action);
                             }
                         }
                         if buf.len() > 1024 * 1024 || actions.is_closed() {
@@ -2368,59 +2398,41 @@ impl DaemonClient {
     }
 }
 
+/// What one frame of a room's events means for its board.
+fn board_action(frame: &str, generation: u64) -> Option<Action> {
+    match parse_sse_event(frame)? {
+        "room_message" => Some(Action::BoardRoomMessage {
+            generation,
+            message: Box::new(parse_sse_data(frame)?),
+        }),
+        "room_access" => Some(Action::BoardUnsent {
+            generation,
+            items: parse_sse_data::<ocean_core::RoomAccessProjection>(frame)?.outbox,
+        }),
+        _ => None,
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct RoomOwner {
     pub participant_id: String,
     pub display_name: String,
 }
 
-/// The pieces of `GET .../snapshot` the board hydrate needs.
-#[derive(Debug, Clone)]
-pub struct RoomSnapshot {
-    pub closed: bool,
-    pub participants: Vec<ocean_core::RoomParticipant>,
-    pub transcript: Vec<ocean_core::RoomMessage>,
-    pub next_seq: Option<u64>,
-    pub has_more: bool,
-    /// Highest transcript seq in this snapshot (0 for an empty room) — the
-    /// resume point for both paging and the events tail.
-    pub last_seq: u64,
+/// The pieces of `GET .../snapshot` that say who is in the room.
+#[derive(serde::Deserialize)]
+struct RoomRoster {
+    closed: bool,
+    participants: Vec<ocean_core::RoomParticipant>,
 }
 
-impl RoomSnapshot {
-    fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
-        ok_or_payload_error(payload)?;
-        Ok(Self {
-            closed: payload["closed"].as_bool().unwrap_or(false),
-            participants: serde_json::from_value(payload["participants"].clone())
-                .map_err(|e| format!("invalid room roster in snapshot: {e}"))?,
-            transcript: serde_json::from_value(payload["transcript"].clone())
-                .map_err(|e| format!("invalid room transcript in snapshot: {e}"))?,
-            next_seq: payload["next_seq"].as_u64(),
-            has_more: payload["has_more"].as_bool().unwrap_or(false),
-            last_seq: payload["last_seq"].as_u64().unwrap_or(0),
-        })
-    }
-}
-
-/// One bounded page of `GET .../transcript`.
-#[derive(Debug, Clone)]
-pub struct TranscriptPage {
-    pub messages: Vec<ocean_core::RoomMessage>,
-    pub next_seq: Option<u64>,
-    pub has_more: bool,
-}
-
-impl TranscriptPage {
-    fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
-        ok_or_payload_error(payload)?;
-        Ok(Self {
-            messages: serde_json::from_value(payload["transcript"].clone())
-                .map_err(|e| format!("invalid room transcript page: {e}"))?,
-            next_seq: payload["next_seq"].as_u64(),
-            has_more: payload["has_more"].as_bool().unwrap_or(false),
-        })
-    }
+/// `GET .../board`.
+#[derive(serde::Deserialize)]
+pub struct RoomBoard {
+    pub board: ocean_board::Board,
+    /// The room's newest message in this board, where the events tail resumes.
+    /// `None` reads the room from its start, as an empty one is read.
+    pub last_seq: Option<u64>,
 }
 
 /// Room endpoints answer errors as `{ "ok": false, "error": ... }` with a
@@ -2709,6 +2721,22 @@ pub(crate) mod tests {
             client.steer_session("session-1", "use tabs", None).await,
             Err(SteerError::Transport)
         );
+    }
+
+    #[test]
+    fn a_board_hears_of_messages_and_of_what_is_not_sent() {
+        let access = r#"{"state":"live","outbox":[{"client_event_id":"a","source_id":"s",
+            "source_sequence":1,"author_member_id":"ann","event_type":"message",
+            "payload":{"body":"hi"},"mention_member_ids":[],"state":"failed"}]}"#
+            .replace('\n', "");
+        let action = board_action(&format!("event: room_access\ndata: {access}"), 7);
+        assert!(matches!(
+            action,
+            Some(Action::BoardUnsent { generation: 7, items }) if items[0].client_event_id == "a"
+        ));
+        let sent = board_action("event: room_access\ndata: {\"state\":\"live\"}", 7);
+        assert!(matches!(sent, Some(Action::BoardUnsent { items, .. }) if items.is_empty()));
+        assert!(board_action("event: room_agent_run\ndata: {}", 7).is_none());
     }
 
     #[test]

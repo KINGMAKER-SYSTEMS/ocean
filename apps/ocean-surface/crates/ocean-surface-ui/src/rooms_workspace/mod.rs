@@ -27,7 +27,9 @@ mod composer;
 mod format;
 mod members;
 mod mentions;
+mod notes;
 mod read_cursor;
+mod renewal;
 mod room_list;
 #[cfg(test)]
 mod test_support;
@@ -57,6 +59,7 @@ use composer::{
 use format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time, today_day_key};
 use members::MembersPanel;
 use mentions::{mention_roster, MentionState};
+use notes::NotesSection;
 use read_cursor::{
     applied_read_seq, first_unread_root_seq, read_advance_needs_queue, read_advance_request,
     ready_read_target, transcript_is_near_bottom, transcript_pass_action, transcript_read_hydrated,
@@ -1434,13 +1437,14 @@ pub fn RoomsWorkspace(
                                 />
                             }.into_any()
                         } else {
-                            // Room details: the roster, then the room's
-                            // default folder (design §5.2) with its Bind /
+                            // Room details: the roster, what the room keeps
+                            // for its agents, then the room's default folder (design §5.2) with its Bind /
                             // Unbind through the daemon PATCH. Sections, not
                             // tabs, until `inspect` lands (S6/S7).
                             view! {
                                 <div class="rooms-workspace__right-section-title">"Members"</div>
                                 <MembersPanel rooms=rooms />
+                                <NotesSection rooms=rooms />
                                 <DefaultFolderSection rooms=rooms projects=projects />
                             }.into_any()
                         }

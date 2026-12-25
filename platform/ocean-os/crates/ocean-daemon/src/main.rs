@@ -233,6 +233,8 @@ mod room_mail_dispatch;
 mod room_maintenance;
 mod room_operator;
 mod room_profile;
+/// What a room agent reads of its room when it wakes.
+mod room_prompt;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
 mod room_retirement;
@@ -326,10 +328,10 @@ use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
-    me_get, me_put, room_create, room_create_invite, room_db_path, room_events, room_get,
-    room_get_read_cursor, room_inspect, room_join, room_leave, room_patch_read_cursor,
-    room_post_message_route, room_redeem_invite, room_register_agents, room_retry_outbox,
-    room_snapshot, room_transcript, room_update, rooms_list_persistent,
+    me_get, me_put, room_create, room_create_invite, room_db_path, room_discard_outbox,
+    room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
+    room_patch_read_cursor, room_post_message_route, room_redeem_invite, room_register_agents,
+    room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
     run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
     RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
 };
@@ -1621,6 +1623,11 @@ async fn serve() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    tokio::spawn(room_summary::run_summaries(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
+
     tokio::spawn(state.session_messages.clone().clean_up_daily());
 
     // Mesh peers' readiness counts from their last answer: re-list them on a
@@ -2237,6 +2244,8 @@ fn banner_routes() -> &'static [&'static str] {
         "PUT /v1/me",
         "GET /v1/rooms/connection",
         "PUT /v1/rooms/connection",
+        "GET /v1/rooms/agents/{package_id}/renewal",
+        "POST /v1/rooms/agents/{package_id}/renewal",
         "GET /v1/rooms/persistent",
         "POST /v1/rooms/persistent",
         "GET /v1/rooms/persistent/{key}",
@@ -2295,6 +2304,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/rooms/persistent/{key}/read-cursor",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "POST /v1/rooms/persistent/{key}/outbox/discard",
         "GET /v1/sessions",
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
@@ -2455,6 +2465,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PUT /v1/me",
             "GET /v1/rooms/connection",
             "PUT /v1/rooms/connection",
+            "GET /v1/rooms/agents/{package_id}/renewal",
+            "POST /v1/rooms/agents/{package_id}/renewal",
             "GET /v1/rooms/persistent",
             "POST /v1/rooms/persistent",
             "GET /v1/rooms/persistent/{key}",
@@ -2513,6 +2525,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/rooms/persistent/{key}/read-cursor",
             "PATCH /v1/rooms/persistent/{key}/read-cursor",
             "POST /v1/rooms/persistent/{key}/outbox/retry",
+            "POST /v1/rooms/persistent/{key}/outbox/discard",
             "GET /v1/sessions",
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
@@ -2658,6 +2671,12 @@ struct HealthEnvelope {
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
+    /// Level of what a post in a room may carry: `1` or more when `message_id` is
+    /// honoured there too.
+    room_messages: u32,
+    /// The shared rooms that do not have their newest messages, and why. Additive.
+    #[serde(default)]
+    rooms_behind: Vec<room_federation::RoomBehind>,
     /// Level of client names this daemon knows (`ocean_core::clients`).
     clients: u32,
     /// Speech-to-text readiness (issue #1717), additive so existing
@@ -2763,6 +2782,8 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
         session_messages: session_messages::VERSION,
         message_writes_pending: state.session_messages.writes_pending(),
+        room_messages: persistent_rooms::ROOM_MESSAGES,
+        rooms_behind: state.room_federation.rooms_behind(),
         clients: clients::VERSION,
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
@@ -4453,6 +4474,13 @@ fn room_routes() -> Router<AppState> {
             "/v1/rooms/connection",
             get(room_connection::get).put(room_connection::put),
         )
+        // One agent folder and all the rooms that approved it. Outside
+        // `/v1/rooms/persistent/{key}`, so that it never shadows a room.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(room_agent_authority::room_agent_renewal)
+                .post(room_agent_authority::room_agent_renew),
+        )
         .route(
             "/v1/rooms/persistent",
             get(rooms_list_persistent).post(room_create),
@@ -4649,6 +4677,10 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/persistent/{key}/outbox/retry",
             post(room_retry_outbox),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/outbox/discard",
+            post(room_discard_outbox),
         )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
@@ -24703,6 +24735,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper can you summarize the plan?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -24958,6 +24991,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper status?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -25078,6 +25112,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper status?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -29079,6 +29114,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@dana what did you think?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -29260,6 +29296,7 @@ esac
             persistent_rooms::room_board(State(state.clone()), Path("board-fixture".into())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["board"]["cards"]["card-1"]["title"], "Ship the fix");
+        assert_eq!(value["last_seq"], 1);
         let (status, _) = persistent_rooms::room_board(State(state), Path("absent".into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -35515,7 +35552,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 202 = 158 (through local background Ollama preloading, #1026) plus
+        // 205 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -35523,11 +35560,12 @@ esac
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
-        // two message reads, the two message cancels, the three routes of jobs
-        // and the two undo routes.
+        // two message reads, the two message cancels, the three routes of jobs,
+        // the two undo routes, the one that discards a refused room message and
+        // the two of an agent's renewal.
         assert_eq!(
             banner.len(),
-            202,
+            205,
             "route baseline changed; review the manifest"
         );
 
@@ -35705,6 +35743,7 @@ esac
         "PUT /v1/rooms/persistent/{key}/prefs",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "POST /v1/rooms/persistent/{key}/outbox/discard",
         "POST /v1/rooms/{room_id}/livekit-token",
     ];
 

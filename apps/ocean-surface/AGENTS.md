@@ -1250,8 +1250,8 @@ ships today and are updated slice by slice.
   roster and mention id comes only from the safe access member projection.
   Composer writes are enabled only for `Local` and `Live` access.
 - Federated outbox items render outside the confirmed transcript. Pending items
-  are informational; only failed items expose the daemon retry action, and the
-  returned access projection applies immediately behind the room-generation
+  are informational; only failed items expose the daemon retry and discard
+  actions (no retry in a revoked room), and the returned access projection applies immediately behind the room-generation
   guard before any duplicate SSE projection arrives.
 - Invite creation and redemption use daemon-owned outbound routes. Native
   `ocean://room/{key}/join?code={code}` links are strict attacker-triggerable
@@ -1315,6 +1315,14 @@ ships today and are updated slice by slice.
   activation the binding will carry, requested capabilities and digest.
   Decline, expiry or cancellation received natively
   before the dispatch claim sends zero authorization/revoke requests.
+- A reauthorization starts with the grants that the daemon would keep
+  (`kept_grants` of its preview, `held_grants` in the shell), ticked in the sheet, so that approving a changed agent takes
+  nothing away unnoticed. `room_consent/renewal.rs` approves a changed agent in all
+  rooms that wait for it: Rust reads what changed, one native dialog shows it with
+  the grants each room keeps, and the daemon gets exactly that digest and those rooms.
+  `rooms_workspace/renewal.rs` shows the change on every host; only the native one can
+  approve. `rooms_workspace/notes.rs` shows the summary and the notes that members pin
+  for the room's agents.
 - Activation choice (ocean#167 follow-up; ruling from
   `docs/OCEAN_ROOMS_DESIGN_DIRECTION.md` §5.1 step 3, "three radio groups
   with the daemon defaults selected and nothing else pre-ticked: activation

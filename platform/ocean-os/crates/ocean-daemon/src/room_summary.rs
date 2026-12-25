@@ -1,12 +1,15 @@
-//! One-shot room-transcript summarization into the room's well-known artifact.
+//! The summary of a room: what was said in it, for somebody who was not there.
 //!
 //! A long room is unreadable, and the honest fix is not another wall of chat: it
-//! is a durable thing the room OWNS. This module reads a bounded tail of the
-//! transcript, runs exactly ONE model turn through the existing
-//! [`AgentRuntime::complete_once`] seam, and folds the result into a single
-//! well-known `room-summary` artifact — created once, then amended in place
-//! forever under the store's compare-and-swap. Re-summarizing a room does not
-//! litter it with `summary-1`, `summary-2`, …; it moves one artifact forward.
+//! is a durable thing the room OWNS, the one artifact `room-summary`. Each pass
+//! reads the last summary and the messages after the one it reaches, runs exactly
+//! ONE model turn through the existing [`AgentRuntime::complete_once`] seam, and
+//! writes the words and the new reach in one transaction. So facts of the first
+//! message can still stand in the hundredth summary, and no pass reads the room.
+//!
+//! It runs from a button, and on its own after [`SUMMARY_AFTER_MESSAGES`] new
+//! messages in a room whose agents read it. When a pass fails, the old summary
+//! stays.
 //!
 //! The provider call arrives as a `complete` CLOSURE rather than an
 //! `AgentRuntime`, exactly as `advisor.rs` takes it. That is deliberate:
@@ -14,60 +17,55 @@
 //! so wiring the runtime in here would make every test of this logic depend on
 //! process-global env. With the seam, the whole feature is exercised against an
 //! in-memory store and a fake closure — no env, no provider, no `AppState`.
+//!
+//! [`AgentRuntime::complete_once`]: ocean_agent::AgentRuntime::complete_once
 
-use std::{collections::HashMap, future::Future, time::Duration};
-
-use chrono::{DateTime, Utc};
-use ocean_core::{RoomArtifact, RoomArtifactKind, RoomKey, RoomMessage, RoomParticipantKind};
-use ocean_store::{RoomStoreError, SqliteRoomStore};
-
-use crate::persistent_rooms::{
-    read_transcript_page, room_history_text, with_client_artifact_author, with_rooms_handle,
-    RoomStoreHandle,
+use std::{
+    collections::HashMap,
+    future::Future,
+    time::{Duration, Instant},
 };
 
-/// The well-known artifact id every summarize call writes to. It is a constant,
-/// not a caller parameter, because "the room's summary" is a singular thing:
-/// repeated calls must amend it, not accumulate near-duplicates.
-pub(super) const ROOM_SUMMARY_ARTIFACT_ID: &str = "room-summary";
-/// Title used when the artifact is first created. Amends never rewrite it, so a
-/// room that later renames the artifact by hand keeps that name.
-pub(super) const ROOM_SUMMARY_TITLE: &str = "Room summary";
+use chrono::{DateTime, Utc};
+use ocean_core::{RoomArtifact, RoomKey, RoomMessage, RoomParticipantKind};
+use ocean_store::{RoomStoreError, SummaryWrite, ROOM_SUMMARY_ID};
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio_util::sync::CancellationToken;
+
+use crate::persistent_rooms::{
+    publish_room_wake, rendered_author_id, with_client_artifact_author, with_rooms_handle,
+    RoomStoreHandle, RoomWakeHint,
+};
+use crate::room_prompt::cut;
+use crate::AppState;
+
+/// How many new messages a summary waits for before it is written on its own.
+const SUMMARY_AFTER_MESSAGES: u32 = 200;
+/// A pass that failed is not repeated on its own sooner than this.
+const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Ceiling on the single provider call. Generous relative to the advisor's 30s
 /// because a summary reads far more input, but still bounded: the caller holds a
-/// turn permit for the whole handler and must not hold it indefinitely.
-pub(super) const ROOM_SUMMARY_TIMEOUT: Duration = Duration::from_secs(45);
+/// turn permit for the whole pass and must not hold it indefinitely.
+const ROOM_SUMMARY_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Everything the summarize pass needs that is not the store or the provider.
-pub(super) struct SummarizeInput {
-    pub(super) key: RoomKey,
-    /// Roster participant the artifact is attributed to. The store requires a
-    /// real roster author (`require_roster_author_on`) and rooms are created
-    /// with an EMPTY roster, so there is no daemon-authored artifact to fall
-    /// back on — the requester owns the write, with model provenance recorded
-    /// in the body.
-    pub(super) requested_by: String,
-    pub(super) limit: Option<usize>,
-    /// Pins an explicit window instead of the newest `limit` rows. Omitted is
-    /// the ordinary case and the one that matters.
-    pub(super) after_seq: Option<u64>,
-    pub(super) alias: String,
-    pub(super) timeout: Duration,
+/// What one pass reads at most. What does not fit waits for the next pass.
+const WINDOW_ROWS: usize = 600;
+const WINDOW_CHARS: usize = 120_000;
+const MESSAGE_CHARS: usize = 2_000;
+const PREVIOUS_CHARS: usize = 8_000;
+
+/// Everything a pass needs that is not the store or the provider.
+struct SummarizeInput {
+    key: RoomKey,
+    /// The member who asked, or None when Ocean writes the summary on its own.
+    requested_by: Option<String>,
+    alias: String,
+    timeout: Duration,
 }
 
-/// What the store write did. `Unchanged` is not a failure: the model looked at
-/// the same conversation and said the same thing, which the store correctly
-/// refuses to record as a new version.
-#[derive(Debug)]
-pub(super) enum SummaryWrite {
-    Created(RoomArtifact),
-    Amended(RoomArtifact),
-    Unchanged(RoomArtifact),
-}
-
-/// Terminal result of one summarize pass. Every variant except `Store` is a
-/// clean, expected answer — a model that returned nothing and a room with no
-/// messages are both ordinary, not server faults.
+/// Terminal result of one pass. Every variant except `Store` is a clean, expected
+/// answer — a model that returned nothing and a room with no messages are both
+/// ordinary, not server faults.
 #[derive(Debug)]
 pub(super) enum SummarizeOutcome {
     Wrote {
@@ -77,15 +75,15 @@ pub(super) enum SummarizeOutcome {
         messages_summarized: usize,
         from_seq: u64,
         to_seq: u64,
-        /// True when transcript rows were omitted before or after this window.
+        /// Messages that this pass did not read: older ones in a first summary,
+        /// newer ones in every other.
         has_more: bool,
         /// The System transcript row the store wrote in the SAME transaction.
         /// The caller publishes a wake for it AFTER the store returns. Boxed
-        /// only to keep this variant from dominating the enum's size — every
-        /// non-write outcome would otherwise carry a full message's worth of
-        /// unused stack.
+        /// only to keep this variant from dominating the enum's size.
         message: Box<RoomMessage>,
     },
+    /// Nothing new was said, or nothing that changes the words.
     Unchanged {
         artifact: RoomArtifact,
     },
@@ -109,7 +107,7 @@ pub(super) enum SummarizeOutcome {
 /// already running, which is honest if not cheap. Blank role values are skipped
 /// so an empty `[roles]` entry cannot resolve to an unusable model spec. Preserve
 /// the bound provider too: a bare wire model can select a different auth route.
-pub(super) fn resolve_summary_alias(
+fn resolve_summary_alias(
     roles: &HashMap<String, String>,
     global_provider: &str,
     global_model: &str,
@@ -122,223 +120,231 @@ pub(super) fn resolve_summary_alias(
     format!("{global_provider}/{global_model}")
 }
 
-/// Derive the `after_seq` cursor that makes the existing ascending, `LIMIT`ed
-/// transcript page return the room's NEWEST rows.
-///
-/// This exists because `load_transcript_page` is `WHERE seq > ?2 ORDER BY seq
-/// LIMIT ?3`: reading with the default `None` cursor returns the room's OLDEST
-/// rows. Summarizing a thousand-message room would then confidently describe its
-/// first two hundred messages and label the result "the room summary" — a
-/// false-success of exactly the kind this codebase exists to remove. No new
-/// store query is needed: `room_latest_durable_seq` already reports the highest
-/// committed `seq`.
-///
-/// The off-by-one is real and load-bearing. `seq` starts at 0 and `after_seq` is
-/// EXCLUSIVE, so a room whose latest seq is 5 holds SIX rows. A naive
-/// `latest.saturating_sub(limit)` on a short room yields a cursor that silently
-/// drops message 0.
-fn tail_cursor(
-    latest: Option<u64>,
-    effective_limit: usize,
-    explicit_after: Option<u64>,
-) -> Option<u64> {
-    // An explicit window is the caller's business; never second-guess it.
-    if explicit_after.is_some() {
-        return explicit_after;
-    }
-    let latest = latest?;
-    let limit = effective_limit as u64;
-    // `latest + 1` is the row count. Skip rows only when the room is longer than
-    // the window; otherwise read from the very beginning (`None`).
-    (latest.saturating_add(1) > limit).then(|| latest - limit)
-}
-
-/// The summarizer's instruction. It writes for someone who was absent, not for
-/// the people who were there, and it never invents what was not said.
-fn summary_system_prompt() -> &'static str {
-    "You are summarizing a collaboration room's transcript for someone who was \
-     not present. Write a compact summary in plain prose: what the room is \
-     working on, the decisions it reached, the open questions, and anything \
-     someone is expected to do next. Attribute claims to the participant who \
-     made them where it matters. Do not invent anything that is not in the \
-     transcript, do not narrate that you are summarizing, and do not address \
-     the room."
-}
-
-/// Render the transcript window as the model's user turn. Oldest → newest, one
-/// line per message, in the same `[#seq] author: body` shape `build_room_prompt`
-/// hands a convened agent. The two model-facing renderers differ in their
-/// framing and in nothing about how a row is rendered.
-///
-/// Bodies go through `room_history_text`, the SAME projection the four human
-/// reads, the agent history page, and `build_room_prompt` apply, so a
-/// `room.agent.*` audit row arrives as its fixed label rather than as the
-/// principal, decision, and session metadata it carries. That matters more here
-/// than on a read: the audit interpolates the ids that arrived, and the summary
-/// this prompt produces is itself an artifact ocean-surface markdown-renders —
-/// an unprojected body would have a laundered route straight back out.
-///
-/// The AUTHOR label is deliberately left raw. It reaches every human read raw
-/// as well, and bounding the id belongs where it is MINTED rather than in one
-/// of four renderers: `room_agent_authority::validate_member_id` refuses one
-/// over 128 characters or carrying a control character or `[`/`]` at both
-/// mutation routes. That is the HTTP boundary only — the store still accepts
-/// whatever an in-process caller hands it and rows written before the guard are
-/// permanent — so this renderer may not assume it ran. Quoting the label here
-/// alone would still only move the gap.
-fn summary_user_prompt(room: &RoomKey, room_name: &str, msgs: &[RoomMessage]) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "Room \"{room_name}\" (key `{}`). The transcript window below is oldest \
-         first.\n\n--- room transcript ---\n",
-        room.as_str(),
-    ));
-    for m in msgs {
-        out.push_str(&format!(
-            "[#{seq}] {author}: {body}\n",
-            seq = m.seq,
-            author = super::persistent_rooms::rendered_author_id(m.author_id.clone()),
-            body = room_history_text(m.body.clone(), m.author_kind, m.kind),
-        ));
-    }
-    out.push_str("--- end transcript ---\n\nYour summary:");
-    out
-}
-
-/// A model that returned only whitespace said nothing. Writing that into the
-/// room as "the summary" would be worse than writing nothing at all.
-fn clean_summary_text(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-/// Build the artifact body: a provenance header, then the model's prose.
-///
-/// The header exists because the transcript line the store writes says
-/// "alice updated 'Room summary' (v3)" — alice asked, but a model wrote the
-/// words, and over which messages is not otherwise recoverable. `has_more`
-/// reports omitted rows on either side of the selected window.
-fn summary_body(
-    model_id: &str,
-    text: &str,
-    from_seq: u64,
-    to_seq: u64,
-    count: usize,
-    has_more: bool,
-    now: DateTime<Utc>,
-) -> String {
-    let coverage = if has_more {
-        " Messages exist outside this window; this summary is partial."
-    } else {
-        ""
-    };
-    format!(
-        "_Generated by `{model_id}` at {ts} from {count} message(s), #{from_seq}–#{to_seq}.{coverage}_\n\n{text}\n",
-        ts = now.to_rfc3339(),
-    )
-}
-
-/// Reuse generated provenance only when the model and prose are identical.
-/// Round-trip the complete known header grammar so arbitrary human prose is
-/// never stripped. Keeping the old body also keeps its old coverage claim.
-fn unchanged_summary_body<'a>(
-    existing: &'a RoomArtifact,
-    model: &str,
-    text: &str,
-) -> Option<&'a str> {
-    let (header, _) = existing.body.split_once("\n\n")?;
-    let metadata = header.strip_prefix(&format!("_Generated by `{model}` at "))?;
-    let (timestamp, window) = metadata.split_once(" from ")?;
-    let timestamp = DateTime::parse_from_rfc3339(timestamp)
-        .ok()?
-        .with_timezone(&Utc);
-    let (count, range) = window.split_once(" message(s), #")?;
-    let (range, partial) = if let Some(range) =
-        range.strip_suffix(". Messages exist outside this window; this summary is partial._")
-    {
-        (range, true)
-    } else {
-        (range.strip_suffix("._")?, false)
-    };
-    let (from, to) = range.split_once("–#")?;
-    let expected = summary_body(
-        model,
-        text,
-        from.parse().ok()?,
-        to.parse().ok()?,
-        count.parse().ok()?,
-        partial,
-        timestamp,
-    );
-    (expected == existing.body).then_some(existing.body.as_str())
-}
-
-/// Publish against the artifact version/absence captured BEFORE model work.
-/// The store checks that expectation before detecting an unchanged write.
-fn upsert_summary_artifact(
-    store: &mut SqliteRoomStore,
+/// One pass over a room of this daemon. None when the daemon is at its limit of
+/// turns: a summary claims a turn like every other provider call, and never waits
+/// for one.
+pub(super) async fn summarize(
+    state: &AppState,
     key: &RoomKey,
-    author: &str,
-    expected: Option<&RoomArtifact>,
-    body: &str,
-    now: DateTime<Utc>,
-) -> Result<(SummaryWrite, Option<RoomMessage>), RoomStoreError> {
-    match expected {
-        None => {
-            let (artifact, message) = store.create_artifact(
-                key,
-                ROOM_SUMMARY_ARTIFACT_ID,
-                RoomArtifactKind::Note,
-                ROOM_SUMMARY_TITLE,
-                body,
-                author,
-                now,
-            )?;
-            Ok((SummaryWrite::Created(artifact), Some(message)))
+    requested_by: Option<String>,
+) -> Option<SummarizeOutcome> {
+    let _turn_permit = state.turn_limiter.clone().try_acquire_owned().ok()?;
+    let (provider, model) = state.runtime.current_model();
+    let input = SummarizeInput {
+        key: key.clone(),
+        requested_by,
+        alias: resolve_summary_alias(&state.roles, &provider, &model),
+        timeout: ROOM_SUMMARY_TIMEOUT,
+    };
+    let runtime = state.runtime.clone();
+    let outcome = summarize_room(&state.rooms, input, |alias, system, user| async move {
+        runtime.complete_once(&alias, &system, &user).await
+    })
+    .await;
+    // Post-commit only: the store adapter has returned, so the artifact and the
+    // System transcript line are both durable before any tail re-reads.
+    if let SummarizeOutcome::Wrote { message, .. } = &outcome {
+        publish_room_wake(state, key, message);
+    }
+    Some(outcome)
+}
+
+/// Keep the summaries current that room agents read, one room at a time, until
+/// `shutdown`. Every message of a room wakes this; a written summary does too, so a
+/// room that was far behind is caught up pass by pass.
+pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) {
+    let (rooms, wakes) = (state.rooms.clone(), state.room_wakes.subscribe());
+    keep_current(&rooms, wakes, &shutdown, |key| {
+        let state = state.clone();
+        async move { summarize(&state, &key, None).await }
+    })
+    .await;
+}
+
+async fn keep_current<Fut>(
+    rooms: &RoomStoreHandle,
+    mut wakes: broadcast::Receiver<RoomWakeHint>,
+    shutdown: &CancellationToken,
+    pass: impl Fn(RoomKey) -> Fut,
+) where
+    Fut: Future<Output = Option<SummarizeOutcome>>,
+{
+    let mut failed: HashMap<RoomKey, Instant> = HashMap::new();
+    loop {
+        let wake = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            wake = wakes.recv() => wake,
+        };
+        let key = match wake {
+            Ok(hint) => hint.room,
+            // The next message of a missed room wakes this again.
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        if failed
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < RETRY_AFTER)
+        {
+            continue;
         }
-        Some(existing) => {
-            // Title and state are deliberately left alone: a room that renamed
-            // its summary or marked it done keeps that, and only the body moves.
-            match store.amend_artifact(
-                key,
-                ROOM_SUMMARY_ARTIFACT_ID,
-                existing.version,
-                None,
-                Some(body),
-                None,
-                author,
-                now,
-            ) {
-                Ok((artifact, message)) => Ok((SummaryWrite::Amended(artifact), Some(message))),
-                // The model reproduced the identical body. The store refuses a
-                // no-op amend on purpose (a version bump would write a transcript
-                // line claiming a change that never happened); that refusal is
-                // the correct answer here, not an error to surface.
-                Err(RoomStoreError::ArtifactUnchanged { .. }) => {
-                    Ok((SummaryWrite::Unchanged(existing.clone()), None))
-                }
-                Err(e) => Err(e),
+        let due = with_rooms_handle(rooms, |store| {
+            store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES)
+        });
+        match due {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(room = %key, %error, "room summary: could not count new messages");
+                continue;
+            }
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            outcome = pass(key.clone()) => outcome,
+        };
+        match outcome {
+            None => {}
+            Some(SummarizeOutcome::Wrote { .. } | SummarizeOutcome::Unchanged { .. }) => {
+                failed.remove(&key);
+            }
+            Some(_) => {
+                failed.insert(key, Instant::now());
             }
         }
     }
 }
 
+/// The summarizer's instruction. It writes for someone who was absent, not for
+/// the people who were there, and it never invents what was not said.
+fn summary_system_prompt() -> &'static str {
+    "You keep the summary of a collaboration room for someone who was not present. \
+     You get the summary so far, if there is one, and the messages that came after \
+     it. Write the new summary in plain prose, at most 3000 characters: what the \
+     room is working on, the decisions it reached, the open questions, and anything \
+     someone is expected to do next. Keep every fact of the summary so far that \
+     still holds, because nobody will read the old messages again; drop what the new \
+     messages settled or replaced. Attribute claims to the participant who made \
+     them where it matters. Do not invent anything that is not in the text, do not \
+     narrate that you are summarizing, and do not address the room."
+}
+
+/// What one pass reads of the room.
+struct Window {
+    text: String,
+    messages: usize,
+    from_seq: u64,
+    to_seq: u64,
+    has_more: bool,
+}
+
+/// The rows that fit, oldest first. A first summary keeps the newest ones, every
+/// other the oldest, so that none is passed over.
+fn window(rows: &[RoomMessage], newest: bool) -> Option<Window> {
+    if rows.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "[#{seq}] {author}: {body}\n",
+                seq = row.seq,
+                author = rendered_author_id(row.author_id.clone()),
+                body = cut(&row.body, MESSAGE_CHARS),
+            )
+        })
+        .collect();
+    let mut left = WINDOW_CHARS;
+    let mut fits = |line: &&String| {
+        let chars = line.chars().count();
+        left = left.saturating_sub(chars);
+        left > 0
+    };
+    let kept = if newest {
+        lines.iter().rev().take_while(&mut fits).count()
+    } else {
+        lines.iter().take_while(&mut fits).count()
+    };
+    let range = if newest {
+        lines.len() - kept..lines.len()
+    } else {
+        0..kept
+    };
+    Some(Window {
+        text: lines[range.clone()].concat(),
+        messages: kept,
+        from_seq: rows[range.start].seq,
+        to_seq: rows[range.end - 1].seq,
+        has_more: kept < rows.len() || rows.len() == WINDOW_ROWS,
+    })
+}
+
+fn summary_user_prompt(
+    room: &RoomKey,
+    room_name: &str,
+    previous: Option<&str>,
+    window: &Window,
+) -> String {
+    let previous = previous.map_or(String::new(), |words| {
+        format!(
+            "--- summary so far ---\n{}\n--- end summary so far ---\n\n",
+            cut(words, PREVIOUS_CHARS)
+        )
+    });
+    format!(
+        "Room \"{room_name}\" (key `{key}`). The messages below are oldest first.\n\n\
+         {previous}--- room transcript ---\n{text}--- end transcript ---\n\nYour summary:",
+        key = room.as_str(),
+        text = window.text,
+    )
+}
+
+const PARTIAL: &str = " Older messages were not read; this summary is partial.";
+
+/// Build the artifact body: a provenance header, then the model's prose.
+///
+/// The header exists because the transcript line the store writes may say
+/// "alice updated 'Room summary' (v3)" — alice asked, but a model wrote the
+/// words, and how far they reach is not otherwise readable.
+fn summary_body(
+    model_id: &str,
+    text: &str,
+    to_seq: u64,
+    partial: bool,
+    now: DateTime<Utc>,
+) -> String {
+    let coverage = if partial { PARTIAL } else { "" };
+    format!(
+        "_Generated by `{model_id}` at {ts}, up to message #{to_seq}.{coverage}_\n\n{text}\n",
+        ts = now.to_rfc3339(),
+    )
+}
+
+/// The words of a summary and whether they are partial. A body that a person wrote
+/// has no header and is all words.
+fn words(body: &str) -> (&str, bool) {
+    match body.split_once("\n\n") {
+        Some((header, text)) if header.starts_with("_Generated by `") && header.ends_with('_') => {
+            (text.trim(), header.contains(PARTIAL))
+        }
+        _ => (body.trim(), false),
+    }
+}
+
 /// What phase 1 resolved before any provider work happens.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one short-lived value per summarize pass, moved out immediately"
-)]
 enum Prepared {
     Ready {
-        page: ocean_store::TranscriptPage,
+        window: Window,
         room_name: String,
         artifact: Option<RoomArtifact>,
     },
+    Nothing(Option<RoomArtifact>),
     ForgedAuthor,
 }
 
-/// Run one summarize pass: read a bounded tail, one model turn, one artifact
-/// write.
+/// Run one pass: read what is new, one model turn, one artifact write.
 ///
 /// STRICTLY THREE PHASES, and the split is a hard requirement rather than a
 /// style preference (`crates/ocean-daemon/AGENTS.md`): the room store lives
@@ -346,11 +352,11 @@ enum Prepared {
 /// call would hold it for the whole model latency and stall every other room
 /// route in the daemon.
 ///
-///   1. one synchronous store read (preconditions + tail page + room name),
-///      guard dropped before returning;
+///   1. one synchronous store read (preconditions + new messages), guard dropped
+///      before returning;
 ///   2. the `.await` on the provider, holding nothing;
 ///   3. one synchronous store write, guard dropped before returning.
-pub(super) async fn summarize_room<F, Fut, E>(
+async fn summarize_room<F, Fut, E>(
     rooms: &RoomStoreHandle,
     input: SummarizeInput,
     complete: F,
@@ -362,77 +368,61 @@ where
     let SummarizeInput {
         key,
         requested_by,
-        limit,
-        after_seq,
         alias,
         timeout,
     } = input;
 
     // ── Phase 1: read ────────────────────────────────────────────────────────
     let prepared = with_rooms_handle(rooms, |store| {
-        // An OPEN room is a precondition, asserted before anything else.
-        // `create_artifact`/`amend_artifact` both begin with `room_is_open` →
-        // `UnknownRoom`, so a soft-closed room can never gain this artifact. The
-        // transcript read would happily succeed against the frozen audit view,
-        // which would mean paying for a model turn and then 404ing on the write.
-        // Refusing here gives the caller the identical 404 for free.
+        // An OPEN room and an author who may write are preconditions, asserted
+        // before the provider call: a refused request never costs a model turn.
         let Some(room) = store.load_room(&key, false)? else {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         };
-        // Same rule and same rejection as `room_create_artifact`: `requested_by`
-        // is caller-supplied, and Agent|System are daemon-only author kinds. It
-        // is checked BEFORE the provider call so a forged request never costs a
-        // model turn.
-        let claimed_kind = room
-            .participants
-            .iter()
-            .find(|p| p.id == requested_by)
-            .map(|p| p.kind);
-        if claimed_kind.is_none() {
-            return Err(RoomStoreError::ArtifactAuthorNotInRoster {
-                room: key.clone(),
-                author: requested_by.clone(),
-            });
+        if let Some(author) = &requested_by {
+            let kind = room.participants.iter().find(|p| &p.id == author);
+            match kind.map(|p| p.kind) {
+                None => {
+                    return Err(RoomStoreError::ArtifactAuthorNotInRoster {
+                        room: key.clone(),
+                        author: author.clone(),
+                    })
+                }
+                Some(RoomParticipantKind::Agent | RoomParticipantKind::System) => {
+                    return Ok(Prepared::ForgedAuthor)
+                }
+                Some(_) => {}
+            }
         }
-        if matches!(
-            claimed_kind,
-            Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
-        ) {
-            return Ok(Prepared::ForgedAuthor);
-        }
-        let effective_limit = ocean_store::clamp_transcript_limit(limit);
-        let latest = store.room_latest_durable_seq(&key)?;
-        let cursor = tail_cursor(latest, effective_limit, after_seq);
-        // Paging stays in its owning module so there is exactly one
-        // implementation. Its soft-closed audit fallback is unreachable from
-        // here by construction — the open-room precondition above already ran.
-        let page = read_transcript_page(store, &key, cursor, Some(effective_limit))?;
-        Ok(Prepared::Ready {
-            page,
-            room_name: room.name,
-            artifact: store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?,
+        let artifact = store.artifact(&key, ROOM_SUMMARY_ID)?;
+        let reach = artifact.as_ref().and_then(|summary| summary.covers_seq);
+        let rows = store.messages_to_summarize(&key, reach, WINDOW_ROWS)?;
+        Ok(match window(&rows, reach.is_none()) {
+            Some(window) => Prepared::Ready {
+                window,
+                room_name: room.name,
+                artifact,
+            },
+            None => Prepared::Nothing(artifact),
         })
     });
-    let (page, room_name, artifact) = match prepared {
+    let (window, room_name, artifact) = match prepared {
         Ok(Prepared::Ready {
-            page,
+            window,
             room_name,
             artifact,
-        }) => (page, room_name, artifact),
+        }) => (window, room_name, artifact),
+        Ok(Prepared::Nothing(Some(artifact))) => return SummarizeOutcome::Unchanged { artifact },
+        Ok(Prepared::Nothing(None)) => return SummarizeOutcome::NoMessages,
         Ok(Prepared::ForgedAuthor) => return SummarizeOutcome::ForgedAuthor,
         Err(e) => return SummarizeOutcome::Store(e),
     };
-    // An empty room has nothing to summarize, and writing "there was no
-    // conversation" into an artifact is noise. Nothing is written.
-    let (Some(first), Some(last)) = (page.messages.first(), page.messages.last()) else {
-        return SummarizeOutcome::NoMessages;
-    };
-    let (from_seq, to_seq) = (first.seq, last.seq);
-    let messages_summarized = page.messages.len();
-    let has_more = page.has_more || from_seq > 0;
+    let first = artifact.as_ref().is_none_or(|a| a.covers_seq.is_none());
+    let previous = artifact.as_ref().map(|artifact| words(&artifact.body));
 
     // ── Phase 2: the single model turn, holding no lock ──────────────────────
-    let user_prompt = summary_user_prompt(&key, &room_name, &page.messages);
+    let user_prompt =
+        summary_user_prompt(&key, &room_name, previous.map(|(text, _)| text), &window);
     let completion = complete(alias, summary_system_prompt().to_string(), user_prompt);
     let (raw, model) = match tokio::time::timeout(timeout, completion).await {
         Err(_) => {
@@ -448,62 +438,56 @@ where
         }
         Ok(Ok(pair)) => pair,
     };
-    let Some(text) = clean_summary_text(&raw) else {
+    // A model that returned only whitespace said nothing. Writing that into the
+    // room as "the summary" would be worse than writing nothing at all.
+    let text = raw.trim();
+    if text.is_empty() {
         tracing::info!(room = %key, "room summarize: model returned nothing; not writing");
         return SummarizeOutcome::EmptySummary;
-    };
+    }
 
     // ── Phase 3: write ───────────────────────────────────────────────────────
     let now = Utc::now();
-    let body = summary_body(
-        &model,
-        &text,
-        from_seq,
-        to_seq,
-        messages_summarized,
-        has_more,
-        now,
-    );
-    // Identical model/prose keeps the stored coverage and generation timestamp,
-    // even when the previous summary's own audit row advanced the default tail.
-    let body = artifact
-        .as_ref()
-        .and_then(|prior| unchanged_summary_body(prior, &model, &text))
-        .unwrap_or(&body);
+    let same = previous.is_some_and(|(words, _)| words == text);
+    let partial = (first && window.has_more) || previous.is_some_and(|(_, partial)| partial);
+    let body = summary_body(&model, text, window.to_seq, partial, now);
+    let write = SummaryWrite {
+        previous: artifact.as_ref().map(|artifact| artifact.version),
+        body: (!same).then_some(body.as_str()),
+        covers_seq: window.to_seq,
+        author: requested_by.as_deref(),
+    };
     // The requester may have left and rejoined as an Agent/System during the
-    // provider call. Recheck kind under the same guard as the captured-CAS
-    // write, including an identical-output no-op.
-    let written = with_client_artifact_author(rooms, &key, &requested_by, |store| {
-        upsert_summary_artifact(store, &key, &requested_by, artifact.as_ref(), body, now)
-    });
+    // provider call. Recheck kind under the same guard as the write.
+    let written = match &requested_by {
+        Some(author) => with_client_artifact_author(rooms, &key, author, |store| {
+            store.write_room_summary(&key, write, now)
+        }),
+        None => {
+            with_rooms_handle(rooms, |store| store.write_room_summary(&key, write, now)).map(Some)
+        }
+    };
     match written {
         Ok(None) => SummarizeOutcome::ForgedAuthor,
-        Ok(Some((SummaryWrite::Unchanged(artifact), _))) => {
+        Ok(Some((artifact, None))) => {
             tracing::info!(room = %key, "room summarize: summary unchanged");
             SummarizeOutcome::Unchanged { artifact }
         }
-        Ok(Some((write, message))) => {
-            let (artifact, created) = match write {
-                SummaryWrite::Created(a) => (a, true),
-                SummaryWrite::Amended(a) => (a, false),
-                SummaryWrite::Unchanged(_) => unreachable!("handled above"),
-            };
-            let message = message.expect("a create/amend always commits its System line");
+        Ok(Some((artifact, Some(message)))) => {
             tracing::info!(
                 room = %key,
-                created,
                 version = artifact.version,
-                messages_summarized,
+                messages_summarized = window.messages,
                 "room summarize: summary written"
             );
             SummarizeOutcome::Wrote {
+                created: artifact.version == 1,
                 artifact,
-                created,
                 model,
-                messages_summarized,
-                from_seq,
-                to_seq,
-                has_more,
+                messages_summarized: window.messages,
+                from_seq: window.from_seq,
+                to_seq: window.to_seq,
+                has_more: window.has_more,
                 message: Box::new(message),
             }
         }
@@ -515,8 +499,8 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use ocean_core::{RoomMessageKind, RoomParticipant};
-    use ocean_store::RoomStore as _;
+    use ocean_core::{RoomArtifactKind, RoomMessageKind, RoomParticipant};
+    use ocean_store::{ArtifactChange, RoomStore as _, SqliteRoomStore};
 
     use super::*;
 
@@ -564,12 +548,10 @@ mod tests {
         Arc::new(Mutex::new(store))
     }
 
-    fn input(key: &RoomKey, limit: Option<usize>) -> SummarizeInput {
+    fn input(key: &RoomKey) -> SummarizeInput {
         SummarizeInput {
             key: key.clone(),
-            requested_by: "alice".into(),
-            limit,
-            after_seq: None,
+            requested_by: Some("alice".into()),
             alias: "test-alias".into(),
             timeout: Duration::from_secs(5),
         }
@@ -678,248 +660,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tail_cursor_reads_the_newest_rows_without_dropping_message_zero() {
-        // Long room: 1000 rows (seq 0..=999), window of 200 → the last 200 rows
-        // are seq 800..=999, which is `after_seq = 799`.
-        assert_eq!(tail_cursor(Some(999), 200, None), Some(799));
-        // Short room: 6 rows (seq 0..=5) and a window of 200 — read from the
-        // very beginning. `latest.saturating_sub(limit)` would give 0 here and
-        // silently drop message 0, since `after_seq` is EXCLUSIVE.
-        assert_eq!(tail_cursor(Some(5), 200, None), None);
-        // Exactly full: 200 rows (seq 0..=199) in a 200 window still starts at
-        // the beginning, again because seq 0 must survive.
-        assert_eq!(tail_cursor(Some(199), 200, None), None);
-        // One row past full.
-        assert_eq!(tail_cursor(Some(200), 200, None), Some(0));
-        // An explicit window always wins, including one that reads nothing.
-        assert_eq!(tail_cursor(Some(999), 200, Some(12)), Some(12));
-        assert_eq!(tail_cursor(None, 200, Some(12)), Some(12));
-        // No messages at all: no cursor.
-        assert_eq!(tail_cursor(None, 200, None), None);
-    }
-
-    #[test]
-    fn user_prompt_names_the_room_and_renders_oldest_to_newest() {
-        let key = RoomKey::new("map-fix");
-        let msgs = vec![
-            RoomMessage {
-                seq: 7,
-                author_id: "alice".into(),
-                author_kind: RoomParticipantKind::Human,
-                kind: RoomMessageKind::Message,
-                body: "we should revert".into(),
-                created_at: Utc::now(),
-                federated: None,
-                thread_parent_seq: None,
-                session_id: None,
-                attachment_id: None,
-            },
-            RoomMessage {
-                seq: 8,
-                author_id: "bob".into(),
-                author_kind: RoomParticipantKind::Human,
-                kind: RoomMessageKind::Message,
-                body: "agreed".into(),
-                created_at: Utc::now(),
-                federated: None,
-                thread_parent_seq: None,
-                session_id: None,
-                attachment_id: None,
-            },
-        ];
-        let prompt = summary_user_prompt(&key, "Map fix", &msgs);
-        assert!(prompt.contains("Map fix"));
-        assert!(prompt.contains("map-fix"));
-        let first = prompt.find("[#7] alice: we should revert").expect("row 7");
-        let second = prompt.find("[#8] bob: agreed").expect("row 8");
-        assert!(first < second, "transcript must render oldest first");
-    }
-
-    #[test]
-    fn whitespace_only_summaries_are_not_summaries() {
-        assert_eq!(clean_summary_text("   \n\t "), None);
-        assert_eq!(clean_summary_text(""), None);
-        assert_eq!(
-            clean_summary_text("  the room reverted the map change.  "),
-            Some("the room reverted the map change.".to_string())
-        );
-    }
-
-    #[test]
-    fn summary_body_records_provenance_and_admits_a_partial_window() {
-        let now = Utc::now();
-        let complete = summary_body("haiku-x", "they reverted it", 800, 999, 200, false, now);
-        assert!(complete.contains("haiku-x"));
-        assert!(complete.contains("#800–#999"));
-        assert!(complete.contains("200 message(s)"));
-        assert!(complete.contains("they reverted it"));
-        assert!(!complete.contains("partial"));
-        let partial = summary_body("haiku-x", "they reverted it", 800, 999, 200, true, now);
-        assert!(
-            partial.contains("partial"),
-            "a window that did not reach the start of the room must say so"
-        );
-    }
-
-    #[test]
-    fn first_summary_creates_the_well_known_note_and_explains_itself() {
-        let key = RoomKey::new("upsert-create");
-        let rooms = room_with_messages(&key, 1);
-        let (write, message) = with_rooms_handle(&rooms, |store| {
-            let expected = store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?;
-            upsert_summary_artifact(
-                store,
-                &key,
-                "alice",
-                expected.as_ref(),
-                "first body",
-                Utc::now(),
-            )
-        })
-        .expect("create");
-
-        let SummaryWrite::Created(artifact) = write else {
-            panic!("first write must create");
-        };
-        assert_eq!(artifact.id, ROOM_SUMMARY_ARTIFACT_ID);
-        assert_eq!(artifact.title, ROOM_SUMMARY_TITLE);
-        assert_eq!(artifact.kind, RoomArtifactKind::Note);
-        assert_eq!(artifact.version, 1);
-        assert_eq!(artifact.body, "first body");
-        let message = message.expect("a create commits its System line");
-        assert_eq!(message.kind, RoomMessageKind::System);
-    }
-
-    #[test]
-    fn repeated_summaries_amend_one_artifact_rather_than_accumulating() {
-        let key = RoomKey::new("upsert-amend");
-        let rooms = room_with_messages(&key, 1);
-        with_rooms_handle(&rooms, |store| {
-            let expected = store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?;
-            upsert_summary_artifact(
-                store,
-                &key,
-                "alice",
-                expected.as_ref(),
-                "first body",
-                Utc::now(),
-            )
-        })
-        .expect("create");
-        let (write, message) = with_rooms_handle(&rooms, |store| {
-            let expected = store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?;
-            upsert_summary_artifact(
-                store,
-                &key,
-                "alice",
-                expected.as_ref(),
-                "second body",
-                Utc::now(),
-            )
-        })
-        .expect("amend");
-
-        let SummaryWrite::Amended(artifact) = write else {
-            panic!("second write must amend");
-        };
-        assert_eq!(artifact.version, 2);
-        assert_eq!(artifact.body, "second body");
-        assert!(message.is_some());
-        // The whole point of the well-known id: the room owns ONE summary.
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).expect("list");
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "summarizing twice must not add a second artifact"
-        );
-    }
-
-    #[test]
-    fn an_identical_summary_moves_nothing_and_writes_no_transcript_line() {
-        let key = RoomKey::new("upsert-unchanged");
-        let rooms = room_with_messages(&key, 1);
-        with_rooms_handle(&rooms, |store| {
-            let expected = store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?;
-            upsert_summary_artifact(
-                store,
-                &key,
-                "alice",
-                expected.as_ref(),
-                "same body",
-                Utc::now(),
-            )
-        })
-        .expect("create");
-        let before = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).expect("read");
-
-        let (write, message) = with_rooms_handle(&rooms, |store| {
-            let expected = store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?;
-            upsert_summary_artifact(
-                store,
-                &key,
-                "alice",
-                expected.as_ref(),
-                "same body",
-                Utc::now(),
-            )
-        })
-        .expect("unchanged is not an error here");
-
-        let SummaryWrite::Unchanged(artifact) = write else {
-            panic!("an identical body must not bump the version");
-        };
-        assert_eq!(artifact.version, 1);
-        assert!(message.is_none());
-        let after = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).expect("read");
-        assert_eq!(
-            before.len(),
-            after.len(),
-            "a no-op summary must not tell the room something changed"
-        );
-    }
-
-    #[test]
-    fn a_non_roster_author_cannot_own_the_summary() {
-        let key = RoomKey::new("upsert-stranger");
-        let rooms = room_with_messages(&key, 1);
-        let err = with_rooms_handle(&rooms, |store| {
-            let expected = store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)?;
-            upsert_summary_artifact(
-                store,
-                &key,
-                "mallory",
-                expected.as_ref(),
-                "body",
-                Utc::now(),
-            )
-        })
-        .expect_err("a stranger is not in the room");
-        assert!(matches!(
-            err,
-            RoomStoreError::ArtifactAuthorNotInRoster { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_room_with_no_rows_never_reaches_the_provider() {
-        // A valid roster author requesting an empty window costs no model turn.
-        let key = RoomKey::new("bare");
-        let rooms = room_with_messages(&key, 0);
-        let mut request = input(&key, None);
-        request.after_seq = Some(u64::MAX);
-
-        let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let outcome = summarize_room(&rooms, request, provider_must_not_run(invoked.clone())).await;
-        assert!(matches!(outcome, SummarizeOutcome::NoMessages));
-        assert!(
-            !invoked.load(std::sync::atomic::Ordering::SeqCst),
-            "a room with no messages must never cost a model turn"
-        );
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).expect("list");
-        assert!(artifacts.is_empty(), "nothing is written for an empty room");
-    }
-
     #[tokio::test]
     async fn a_provider_failure_writes_nothing_and_never_formats_the_error() {
         struct SecretProviderError {
@@ -928,7 +668,7 @@ mod tests {
 
         let key = RoomKey::new("provider-error");
         let rooms = room_with_messages(&key, 3);
-        let outcome = summarize_room(&rooms, input(&key, None), |_, _, _| async {
+        let outcome = summarize_room(&rooms, input(&key), |_, _, _| async {
             Err::<(String, String), _>(SecretProviderError {
                 _secret: "must-never-be-formatted-or-logged",
             })
@@ -946,7 +686,7 @@ mod tests {
     async fn a_whitespace_only_model_reply_writes_nothing() {
         let key = RoomKey::new("empty-summary");
         let rooms = room_with_messages(&key, 3);
-        let outcome = summarize_room(&rooms, input(&key, None), |_, _, _| async {
+        let outcome = summarize_room(&rooms, input(&key), |_, _, _| async {
             Ok::<_, &'static str>(("  \n  ".into(), "model-x".into()))
         })
         .await;
@@ -955,137 +695,44 @@ mod tests {
         assert!(artifacts.is_empty());
     }
 
+    /// An audit row carries the ids of the operator and the package, and the summary
+    /// is an artifact that clients render as markdown. So no such row reaches the
+    /// model, and neither does the name of an author that would render as a link.
     #[tokio::test]
-    async fn a_long_room_summarizes_its_newest_window_not_its_oldest() {
-        let key = RoomKey::new("long");
-        // 1 join marker + 30 chat rows ⇒ seq 0..=30.
-        let rooms = room_with_messages(&key, 30);
-        let outcome = summarize_room(&rooms, input(&key, Some(10)), |_, _, user| async move {
-            // The prompt must carry the LAST ten rows, not the first ten.
-            assert!(
-                user.contains("message 29"),
-                "newest row must be in the window"
-            );
-            assert!(
-                !user.contains("message 0\n"),
-                "the oldest rows must be outside a tail window"
-            );
-            Ok::<_, &'static str>(("tail summary".into(), "model-x".into()))
-        })
-        .await;
-
-        let SummarizeOutcome::Wrote {
-            artifact,
-            created,
-            model,
-            messages_summarized,
-            from_seq,
-            to_seq,
-            has_more,
-            ..
-        } = outcome
-        else {
-            panic!("expected a written summary");
-        };
-        assert!(created);
-        assert_eq!(model, "model-x");
-        assert_eq!(messages_summarized, 10);
-        assert_eq!((from_seq, to_seq), (21, 30));
-        assert!(has_more, "a bounded tail omits earlier room history");
-        assert!(artifact.body.contains("summary is partial"));
-        assert_eq!(artifact.version, 1);
-        assert!(artifact.body.contains("tail summary"));
-        assert!(artifact.body.contains("#21–#30"));
-    }
-
-    /// The fifth read of a `room.agent.*` audit row, and one of the two that
-    /// laundered it — `build_room_prompt` is the other, pinned by
-    /// `a_convened_agents_transcript_tail_projects_an_audit_row`.
-    /// The artifact this pass writes is markdown-rendered by ocean-surface, so a
-    /// raw body was a route from an operator-supplied string through a model
-    /// turn and into a room-attributed link. `validate_member_id` now refuses
-    /// the `owner_member_id` used below at both mutation routes, but this
-    /// fixture mints its row in process, the way every row written before that
-    /// guard was minted.
-    #[tokio::test]
-    async fn a_bootstrap_audit_row_reaches_the_model_as_a_label_not_as_its_ids() {
-        const POISON_OWNER: &str = "[click here](https://evil.co)";
-        const PACKAGE: &str = "pkg-interpolated-only-into-the-audit";
-        const OPERATOR: &str = "operator:only-in-the-audit";
-
+    async fn no_audit_row_and_no_forged_name_reaches_the_model() {
+        const POISON: &str = "[click here](https://evil.co)";
         let key = RoomKey::new("audit-into-the-prompt");
         let rooms = room_with_messages(&key, 2);
-        // A real bootstrap, not a hand-written body: the row under test has to be
-        // the one the store actually mints, or the projection is asserted against
-        // a shape nothing writes.
-        let bootstrap = with_rooms_handle(&rooms, |store| {
+        // The HTTP routes refuse this id where it is minted, but rows from before
+        // that guard are permanent.
+        with_rooms_handle(&rooms, |store| {
             store.add_participant(
                 &key,
-                participant(POISON_OWNER, RoomParticipantKind::Human),
+                participant(POISON, RoomParticipantKind::Human),
                 Utc::now(),
             )?;
-            store.bootstrap_local_room_agent(
+            store.append_message(
                 &key,
-                POISON_OWNER,
-                participant("builder", RoomParticipantKind::Agent),
-                PACKAGE,
-                OPERATOR,
+                POISON,
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "good morning",
                 Utc::now(),
             )
         })
-        .expect("bootstrap");
-        let audit_seq = bootstrap
-            .audit_message
-            .expect("a first bootstrap mints the audit row")
-            .seq;
+        .expect("a guest who speaks");
+        refuse(&rooms, &key);
 
-        let seen = Arc::new(Mutex::new(String::new()));
-        let captured = seen.clone();
-        let outcome = summarize_room(&rooms, input(&key, None), move |_, _, user| {
-            *captured.lock().expect("prompt") = user;
-            std::future::ready(Ok::<_, &'static str>((
-                "they bootstrapped an agent".into(),
-                "model-x".into(),
-            )))
+        let outcome = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains("alice: message 1\n"), "{prompt}");
+            assert!(prompt.contains("[filtered]: good morning\n"), "{prompt}");
+            for leaked in [POISON, "only-in-the-audit", "room.agent.", "refused"] {
+                assert!(!prompt.contains(leaked), "`{leaked}`: {prompt}");
+            }
+            "they said good morning".into()
         })
         .await;
         assert!(matches!(outcome, SummarizeOutcome::Wrote { .. }));
-
-        let prompt = seen.lock().expect("prompt").clone();
-        assert!(
-            prompt.contains(&format!(
-                "[#{audit_seq}] system: [room agent bootstrap audit]"
-            )),
-            "the audit row must reach the model as its fixed label: {prompt}"
-        );
-        // Every string only the audit body interpolates. The join markers carry
-        // the owner id too, so asserting on those would pass for the wrong reason.
-        for leaked in [OPERATOR, "room.agent.bootstrap", "owner_member_id"] {
-            assert!(
-                !prompt.contains(leaked),
-                "`{leaked}` rode into the model turn: {prompt}"
-            );
-        }
-        assert!(
-            prompt.contains("message 1"),
-            "an ordinary body is not projected"
-        );
-
-        // The author label is bounded too (DoD 3.8). The HTTP routes refuse
-        // this id where it is minted, but this fixture writes in process, as
-        // every row written before that guard did — so the renderer never
-        // assumes the guard ran, and the model reads `[filtered]`.
-        assert!(!prompt.contains(POISON_OWNER), "{prompt}");
-        assert!(prompt.contains("[filtered]:"), "{prompt}");
-
-        // The ledger is untouched: this projects the read, never the record.
-        let stored = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).expect("read");
-        assert!(
-            stored
-                .iter()
-                .any(|m| m.body.contains(POISON_OWNER) && m.body.contains(PACKAGE)),
-            "the audit row must still hold verbatim what was attempted"
-        );
     }
 
     #[tokio::test]
@@ -1101,8 +748,8 @@ mod tests {
         })
         .expect("register agent");
 
-        let mut forged = input(&key, None);
-        forged.requested_by = "scribe".into();
+        let mut forged = input(&key);
+        forged.requested_by = Some("scribe".into());
         let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = summarize_room(&rooms, forged, provider_must_not_run(invoked.clone())).await;
         assert!(matches!(outcome, SummarizeOutcome::ForgedAuthor));
@@ -1120,7 +767,7 @@ mod tests {
         let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = summarize_room(
             &rooms,
-            input(&missing, None),
+            input(&missing),
             provider_must_not_run(invoked.clone()),
         )
         .await;
@@ -1133,12 +780,8 @@ mod tests {
         // (`create_artifact`/`amend_artifact` require `room_is_open`), so the
         // 404 is raised up front instead of after paying for a model turn.
         with_rooms_handle(&rooms, |store| store.close(&key)).expect("close");
-        let outcome = summarize_room(
-            &rooms,
-            input(&key, None),
-            provider_must_not_run(invoked.clone()),
-        )
-        .await;
+        let outcome =
+            summarize_room(&rooms, input(&key), provider_must_not_run(invoked.clone())).await;
         assert!(matches!(
             outcome,
             SummarizeOutcome::Store(RoomStoreError::UnknownRoom(_))
@@ -1153,7 +796,7 @@ mod tests {
     async fn a_stalled_provider_is_bounded_by_the_timeout() {
         let key = RoomKey::new("stalled");
         let rooms = room_with_messages(&key, 2);
-        let mut stalling = input(&key, None);
+        let mut stalling = input(&key);
         stalling.timeout = Duration::from_millis(10);
         let outcome = summarize_room(&rooms, stalling, |_, _, _| {
             std::future::pending::<Result<(String, String), &'static str>>()
@@ -1165,44 +808,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn re_summarizing_an_unchanged_room_reports_unchanged_not_an_error() {
-        let key = RoomKey::new("stable");
-        let rooms = room_with_messages(&key, 2);
-        let first = summarize_room(&rooms, input(&key, None), |_, _, _| async {
-            Ok::<_, &'static str>(("stable summary".into(), "model-x".into()))
-        })
-        .await;
-        let SummarizeOutcome::Wrote {
-            artifact: first, ..
-        } = first
-        else {
-            panic!("expected a written summary");
-        };
-        let before = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap();
-        let second = summarize_room(&rooms, input(&key, None), |_, _, _| async {
-            Ok::<_, &'static str>(("stable summary".into(), "model-x".into()))
-        })
-        .await;
-        let SummarizeOutcome::Unchanged { artifact } = second else {
-            panic!("identical model/prose must preserve the existing artifact");
-        };
-        // Preserve the original provenance, not a claim of newly covered rows.
-        assert_eq!(
-            serde_json::to_value(&artifact).unwrap(),
-            serde_json::to_value(&first).unwrap()
-        );
-        assert_eq!(
-            with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap(),
-            before
-        );
-    }
-
-    #[tokio::test]
     async fn unknown_author_is_refused_before_provider_work() {
         let key = RoomKey::new("unknown-author");
         let rooms = room_with_messages(&key, 2);
-        let mut request = input(&key, None);
-        request.requested_by = "mallory".into();
+        let mut request = input(&key);
+        request.requested_by = Some("mallory".into());
         let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = summarize_room(&rooms, request, provider_must_not_run(invoked.clone())).await;
         assert!(matches!(
@@ -1227,55 +837,50 @@ mod tests {
                             } else {
                                 "initial summary"
                             },
-                            0,
                             2,
-                            3,
                             false,
                             Utc::now(),
                         );
                         store.create_artifact(
                             &key,
-                            ROOM_SUMMARY_ARTIFACT_ID,
+                            ROOM_SUMMARY_ID,
                             RoomArtifactKind::Note,
-                            ROOM_SUMMARY_TITLE,
+                            "Room summary",
                             &body,
                             "alice",
                             Utc::now(),
                         )?;
                     }
-                    store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)
+                    store.artifact(&key, ROOM_SUMMARY_ID)
                 })
                 .unwrap();
                 let during = rooms.clone();
                 let provider_key = key.clone();
                 let interleaved_transcript = Arc::new(Mutex::new(None));
                 let captured_transcript = interleaved_transcript.clone();
-                let outcome =
-                    summarize_room(&rooms, input(&key, None), move |_, _, _| async move {
-                        let transcript = with_rooms_handle(&during, |store| {
-                            store.remove_participant(&provider_key, "alice", Utc::now())?;
-                            store.add_participant(
-                                &provider_key,
-                                participant("alice", replacement_kind),
-                                Utc::now(),
-                            )?;
-                            store.transcript(&provider_key, None)
-                        })
-                        .unwrap();
-                        *captured_transcript.lock().unwrap() = Some(transcript);
-                        Ok::<_, &'static str>(("provider result".into(), "model-x".into()))
+                let outcome = summarize_room(&rooms, input(&key), move |_, _, _| async move {
+                    let transcript = with_rooms_handle(&during, |store| {
+                        store.remove_participant(&provider_key, "alice", Utc::now())?;
+                        store.add_participant(
+                            &provider_key,
+                            participant("alice", replacement_kind),
+                            Utc::now(),
+                        )?;
+                        store.transcript(&provider_key, None)
                     })
-                    .await;
+                    .unwrap();
+                    *captured_transcript.lock().unwrap() = Some(transcript);
+                    Ok::<_, &'static str>(("provider result".into(), "model-x".into()))
+                })
+                .await;
                 assert!(
                     matches!(outcome, SummarizeOutcome::ForgedAuthor),
                     "kind={replacement_kind:?}, present={present}, same_output={same_output}: {outcome:?}"
                 );
                 with_rooms_handle(&rooms, |store| {
                     assert_eq!(
-                        serde_json::to_value(
-                            store.artifact(&key, ROOM_SUMMARY_ARTIFACT_ID).unwrap()
-                        )
-                        .unwrap(),
+                        serde_json::to_value(store.artifact(&key, ROOM_SUMMARY_ID).unwrap())
+                            .unwrap(),
                         serde_json::to_value(&before).unwrap(),
                         "refusal must preserve the entire artifact or its absence"
                     );
@@ -1301,9 +906,7 @@ mod tests {
                 } else {
                     "initial summary"
                 },
-                0,
                 2,
-                3,
                 false,
                 Utc::now(),
             );
@@ -1311,9 +914,9 @@ mod tests {
                 with_rooms_handle(&rooms, |store| {
                     store.create_artifact(
                         &key,
-                        ROOM_SUMMARY_ARTIFACT_ID,
+                        ROOM_SUMMARY_ID,
                         RoomArtifactKind::Note,
-                        ROOM_SUMMARY_TITLE,
+                        "Room summary",
                         &initial_body,
                         "alice",
                         Utc::now(),
@@ -1324,25 +927,26 @@ mod tests {
             let before = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap();
             let during = rooms.clone();
             let write_key = key.clone();
-            let outcome = summarize_room(&rooms, input(&key, None), move |_, _, _| async move {
+            let outcome = summarize_room(&rooms, input(&key), move |_, _, _| async move {
                 with_rooms_handle(&during, |store| {
                     if present {
                         store.amend_artifact(
                             &write_key,
-                            ROOM_SUMMARY_ARTIFACT_ID,
+                            ROOM_SUMMARY_ID,
                             1,
-                            None,
-                            Some("newer human edit"),
-                            None,
+                            ArtifactChange {
+                                body: Some("newer human edit"),
+                                ..Default::default()
+                            },
                             "alice",
                             Utc::now(),
                         )
                     } else {
                         store.create_artifact(
                             &write_key,
-                            ROOM_SUMMARY_ARTIFACT_ID,
+                            ROOM_SUMMARY_ID,
                             RoomArtifactKind::Note,
-                            ROOM_SUMMARY_TITLE,
+                            "Room summary",
                             "newer summary",
                             "alice",
                             Utc::now(),
@@ -1358,10 +962,7 @@ mod tests {
                     || matches!(outcome, SummarizeOutcome::Store(RoomStoreError::ArtifactAlreadyExists { .. }) if !present)
             );
             with_rooms_handle(&rooms, |store| {
-                let artifact = store
-                    .artifact(&key, ROOM_SUMMARY_ARTIFACT_ID)
-                    .unwrap()
-                    .unwrap();
+                let artifact = store.artifact(&key, ROOM_SUMMARY_ID).unwrap().unwrap();
                 assert_eq!(
                     artifact.body,
                     if present {
@@ -1379,40 +980,323 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unchanged_detection_requires_exact_generated_header_and_content() {
-        let key = RoomKey::new("header-contract");
-        let rooms = room_with_messages(&key, 1);
-        let body = summary_body("model-x", "same prose", 0, 1, 2, false, Utc::now());
-        let mut artifact = with_rooms_handle(&rooms, |store| {
-            store.create_artifact(
-                &key,
-                ROOM_SUMMARY_ARTIFACT_ID,
-                RoomArtifactKind::Note,
-                ROOM_SUMMARY_TITLE,
-                &body,
+    fn say(rooms: &RoomStoreHandle, key: &RoomKey, body: &str) {
+        with_rooms_handle(rooms, |store| {
+            store.append_message(
+                key,
                 "alice",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                body,
                 Utc::now(),
             )
         })
-        .unwrap()
-        .0;
-        assert_eq!(
-            unchanged_summary_body(&artifact, "model-x", "same prose"),
-            Some(body.as_str())
-        );
-        assert!(unchanged_summary_body(&artifact, "different-model", "same prose").is_none());
-        assert!(unchanged_summary_body(&artifact, "model-x", "new prose").is_none());
-        for invalid in [
-            "Human notes\n\nsame prose\n".to_string(),
-            "_Generated by `model-x` at not-a-time from 2 message(s), #0–1._\n\nsame prose\n"
-                .into(),
-            body.replace("from 2 message(s)", "from two message(s)"),
-            body.replace("#0–#1._", "#0–#1. edited by a human_"),
-            format!("{body}A human annotation"),
-        ] {
-            artifact.body = invalid;
-            assert!(unchanged_summary_body(&artifact, "model-x", "same prose").is_none());
+        .expect("append");
+    }
+
+    /// The line of an agent that was called and may not answer.
+    fn refuse(rooms: &RoomStoreHandle, key: &RoomKey) {
+        with_rooms_handle(rooms, |store| {
+            store.append_room_agent_admission_audit(
+                key,
+                ocean_store::RoomAgentAdmissionAuditInput {
+                    admission_id: "admission".into(),
+                    agent_member_id: "builder".into(),
+                    agent_package_id: "package-only-in-the-audit".into(),
+                    approved_definition_digest: None,
+                    observed_definition_digest: "digest".into(),
+                    generation: None,
+                    operator_principal_id: Some("operator-only-in-the-audit".into()),
+                    decision_id: None,
+                    outcome: "refused".into(),
+                    reason_code: "stale".into(),
+                },
+                Utc::now(),
+            )
+        })
+        .expect("refusal");
+    }
+
+    /// One pass with a model that answers `reply` to the prompt it is given.
+    async fn pass(
+        rooms: &RoomStoreHandle,
+        key: &RoomKey,
+        reply: impl FnOnce(&str) -> String,
+    ) -> SummarizeOutcome {
+        summarize_room(rooms, input(key), |_, _, prompt| {
+            let reply = reply(&prompt);
+            async move { Ok::<_, &'static str>((reply, "model-x".into())) }
+        })
+        .await
+    }
+
+    /// Every fact of the last summary reaches the model again, however far the room
+    /// went on, and the messages it covers do not.
+    #[tokio::test]
+    async fn a_second_summary_is_written_from_the_first_and_what_is_new() {
+        let key = RoomKey::new("second");
+        let rooms = room_with_messages(&key, 2);
+        let first = pass(&rooms, &key, |_| "Berlin was chosen.".into()).await;
+        let SummarizeOutcome::Wrote {
+            created: true,
+            artifact: first,
+            to_seq,
+            has_more: false,
+            message,
+            ..
+        } = first
+        else {
+            panic!("expected a first summary: {first:?}");
+        };
+        assert_eq!(first.covers_seq, Some(to_seq));
+        assert_eq!(message.body, "alice created note 'Room summary'");
+        assert!(first.body.starts_with("_Generated by `model-x` at "));
+
+        say(&rooms, &key, "the launch moves to May");
+        let second = pass(&rooms, &key, |prompt| {
+            let (_, rest) = prompt.split_once("--- summary so far ---\n").unwrap();
+            let (so_far, rest) = rest.split_once("\n--- end").unwrap();
+            assert!(rest.contains("the launch moves to May"));
+            assert!(!prompt.contains("message 1"), "it was covered: {prompt}");
+            assert_eq!(so_far, "Berlin was chosen.", "no header, just the words");
+            format!("{so_far} The launch is in May.")
+        })
+        .await;
+        let SummarizeOutcome::Wrote {
+            created: false,
+            artifact: second,
+            ..
+        } = second
+        else {
+            panic!("expected a second summary: {second:?}");
+        };
+        assert!(second
+            .body
+            .ends_with("Berlin was chosen. The launch is in May.\n"));
+        assert!(second.covers_seq > first.covers_seq);
+        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).unwrap();
+        assert_eq!(artifacts.len(), 1, "a room has one summary");
+    }
+
+    #[tokio::test]
+    async fn the_same_words_move_the_reach_and_nothing_else() {
+        let key = RoomKey::new("same");
+        let rooms = room_with_messages(&key, 2);
+        pass(&rooms, &key, |_| "Nothing happens.".into()).await;
+        let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nothing_new =
+            summarize_room(&rooms, input(&key), provider_must_not_run(invoked.clone())).await;
+        assert!(matches!(nothing_new, SummarizeOutcome::Unchanged { .. }));
+        assert!(!invoked.load(std::sync::atomic::Ordering::SeqCst));
+
+        say(&rooms, &key, "still nothing");
+        let rows = |store: &mut SqliteRoomStore| store.transcript(&key, None).unwrap().len();
+        let before = with_rooms_handle(&rooms, rows);
+        let same = pass(&rooms, &key, |_| " Nothing happens. ".into()).await;
+        let SummarizeOutcome::Unchanged { artifact } = same else {
+            panic!("the words are the same: {same:?}");
+        };
+        assert_eq!(artifact.version, 1);
+        assert_eq!(artifact.covers_seq, Some(before as u64 - 1));
+        assert_eq!(with_rooms_handle(&rooms, rows), before);
+    }
+
+    #[tokio::test]
+    async fn a_room_with_no_messages_never_reaches_the_provider() {
+        let key = RoomKey::new("bare");
+        let rooms = room_with_messages(&key, 0);
+        let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outcome =
+            summarize_room(&rooms, input(&key), provider_must_not_run(invoked.clone())).await;
+        assert!(matches!(outcome, SummarizeOutcome::NoMessages));
+        assert!(!invoked.load(std::sync::atomic::Ordering::SeqCst));
+        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).unwrap();
+        assert!(artifacts.is_empty(), "nothing is written for an empty room");
+    }
+
+    /// The first summary of a long room begins at its end and says that it is
+    /// partial, and so does each one written from it. Every other pass takes the
+    /// oldest messages first, so that none is passed over.
+    #[tokio::test]
+    async fn a_long_room_starts_at_its_end_and_then_passes_nothing_over() {
+        let key = RoomKey::new("long");
+        let rooms = room_with_messages(&key, WINDOW_ROWS + 5);
+        let first = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains(&format!("message {}\n", WINDOW_ROWS + 4)));
+            assert!(!prompt.contains("message 0\n"));
+            "the end".into()
+        })
+        .await;
+        let SummarizeOutcome::Wrote {
+            artifact,
+            messages_summarized: WINDOW_ROWS,
+            has_more: true,
+            ..
+        } = first
+        else {
+            panic!("expected a full window: {first:?}");
+        };
+        assert!(artifact.body.contains(PARTIAL));
+
+        for i in 0..80 {
+            say(&rooms, &key, &format!("new {i} {}", "x".repeat(5_000)));
         }
+        let mut seen = String::new();
+        for _ in 0..2 {
+            let next = pass(&rooms, &key, |prompt| {
+                seen.push_str(prompt);
+                format!("summary {}", seen.len())
+            })
+            .await;
+            let SummarizeOutcome::Wrote { artifact, .. } = next else {
+                panic!("expected a summary: {next:?}");
+            };
+            assert!(artifact.body.contains(PARTIAL));
+        }
+        for i in 0..80 {
+            assert_eq!(seen.matches(&format!("alice: new {i} ")).count(), 1, "{i}");
+        }
+    }
+
+    /// However many lines Ocean wrote itself since the last summary, or before the
+    /// first, the messages around them are read.
+    #[tokio::test]
+    async fn lines_that_nobody_said_do_not_hold_a_summary_up() {
+        let key = RoomKey::new("refusals");
+        let rooms = room_with_messages(&key, 3);
+        let refusals = || (0..WINDOW_ROWS).for_each(|_| refuse(&rooms, &key));
+        refusals();
+        let first = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains("alice: message 0\n"));
+            "first".into()
+        })
+        .await;
+        assert!(
+            matches!(
+                first,
+                SummarizeOutcome::Wrote {
+                    has_more: false,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+
+        refusals();
+        say(&rooms, &key, "the launch moves to May");
+        let second = pass(&rooms, &key, |prompt| {
+            assert!(prompt.contains("alice: the launch moves to May\n"));
+            "second".into()
+        })
+        .await;
+        assert!(
+            matches!(second, SummarizeOutcome::Wrote { .. }),
+            "{second:?}"
+        );
+        let after = pass(&rooms, &key, |_| unreachable!()).await;
+        assert!(matches!(after, SummarizeOutcome::Unchanged { .. }));
+    }
+
+    #[test]
+    fn words_of_a_person_are_taken_whole() {
+        for body in [
+            "Human notes\n\nmore",
+            "_Generated by hand_\n\nmore",
+            "plain",
+        ] {
+            assert_eq!(words(body), (body, false));
+        }
+        let made = |partial| summary_body("m", "text\n\nmore", 7, partial, Utc::now());
+        assert!(made(false).contains("up to message #7._"));
+        assert_eq!(words(&made(false)), ("text\n\nmore", false));
+        assert_eq!(words(&made(true)), ("text\n\nmore", true));
+    }
+
+    /// The daemon's own loop: the messages of a room whose agent reads the summary
+    /// lead to one, without anybody asking. A model that fails is left in peace, and
+    /// the room keeps the summary it had.
+    #[tokio::test]
+    async fn enough_new_messages_write_a_summary_without_a_person() {
+        use crate::persistent_rooms::{publish_room_wake_on, RoomWakeBus};
+        let key = RoomKey::new("busy");
+        let few = SUMMARY_AFTER_MESSAGES as usize - 1;
+        let rooms = room_with_messages(&key, few);
+        with_rooms_handle(&rooms, |store| {
+            let decision = ocean_store::AuthorizeAgentInput {
+                agent_member_id: "helper".into(),
+                agent_package_id: "helper".into(),
+                agent_definition_digest: "digest".into(),
+                agent_definition_revision: None,
+                display_name: "Helper".into(),
+                owner_member_id: "alice".into(),
+                authorized_by: "operator".into(),
+                activation_policy: ocean_store::ActivationPolicy::Mention,
+                context_policy: ocean_store::ContextPolicy::RoomHistory,
+                memory_scope: ocean_store::MemoryScope::None,
+                requested_capabilities: vec![],
+                room_capability_grants: vec![],
+                decision_id: "decision".into(),
+                request_digest: "request".into(),
+            };
+            store.authorize_room_agent(&key, decision, Utc::now())
+        })
+        .unwrap();
+
+        let bus = RoomWakeBus::default();
+        let shutdown = CancellationToken::new();
+        let (passes, mut passed) = tokio::sync::mpsc::unbounded_channel();
+        let task = {
+            let (rooms, wakes, shutdown) = (rooms.clone(), bus.subscribe(), shutdown.clone());
+            tokio::spawn(async move {
+                let count = std::sync::atomic::AtomicUsize::new(0);
+                keep_current(&rooms, wakes, &shutdown, |key| {
+                    let works = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    let (rooms, passes) = (rooms.clone(), passes.clone());
+                    async move {
+                        let input = SummarizeInput {
+                            requested_by: None,
+                            ..input(&key)
+                        };
+                        let outcome = summarize_room(&rooms, input, |_, _, _| async move {
+                            works
+                                .then(|| ("The words.".to_string(), "model-x".to_string()))
+                                .ok_or("no model")
+                        })
+                        .await;
+                        passes.send(()).unwrap();
+                        Some(outcome)
+                    }
+                })
+                .await;
+            })
+        };
+        let speak = || {
+            say(&rooms, &key, "one more");
+            let newest = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap();
+            publish_room_wake_on(&bus, &key, newest.last().unwrap());
+        };
+        let within = Duration::from_secs(20);
+        speak();
+        tokio::time::timeout(within, passed.recv())
+            .await
+            .expect("the message that makes it enough starts a pass");
+        for _ in 0..few + 3 {
+            speak();
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(within, passed.recv())
+            .await
+            .expect("as many again start the next one");
+        shutdown.cancel();
+        task.await.unwrap();
+        assert!(passed.try_recv().is_err(), "it failed and is not repeated");
+        let summary = with_rooms_handle(&rooms, |store| store.artifact(&key, ROOM_SUMMARY_ID))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (summary.created_by.as_str(), summary.version),
+            ("system", 1)
+        );
+        assert!(summary.body.ends_with("The words.\n"));
     }
 }

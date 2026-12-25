@@ -785,6 +785,11 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // outside `/v1/rooms/persistent/{key}` so it never shadows a room
         // keyed `inbox`; same buffered forwarder.
         .route("/v1/rooms/inbox", get(proxy_rooms_persistent))
+        // What changed in an agent folder. Read only: the native shell approves it.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(proxy_rooms_persistent),
+        )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
             post(proxy_livekit_token),
@@ -2395,8 +2400,8 @@ async fn proxy_rooms_persistent(
         };
     }
 
-    // The path is always under /v1/rooms/persistent or exactly /v1/rooms/inbox
-    // (the only routes wired to this handler); it is forwarded unchanged, with
+    // The path is always under /v1/rooms/persistent, /v1/rooms/inbox or an
+    // agent's renewal (the only routes wired to this handler); it is forwarded unchanged, with
     // the query string preserved so the transcript tail's ?after_seq= and an
     // attachment upload's metadata reach the daemon.
     // An attachment upload declares its own type; every other forward in this

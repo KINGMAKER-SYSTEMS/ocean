@@ -660,6 +660,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -1107,6 +1108,8 @@ GET    /v1/me                             daemon owner identity { participant_id
 PUT    /v1/me                             rename the owner { display_name } (1-64 chars); requires X-Ocean-Operator; id is stable; renames the owner's Human roster rows
 GET    /v1/rooms/connection                            operator-owned first team-service selection (configured origin + status; no credentials)
 PUT    /v1/rooms/connection                            set the first team-service origin {origin} once; refuses already-configured/existing federation; requires X-Ocean-Operator; activates at restart
+GET    /v1/rooms/agents/{package_id}/renewal           what changed in an agent folder since each room approved it, and what a renewal keeps
+POST   /v1/rooms/agents/{package_id}/renewal           approve the folder { expected_definition_digest, room_ids } where the agent stopped because it changed; operator header required
 GET    /v1/rooms/persistent               list persistent rooms (each room carries additive owner-local "muted")
 POST   /v1/rooms/persistent               create a room { key, name, trigger_policy?, workspace_root? }
 GET    /v1/rooms/persistent/{key}         room + one page of its transcript (query as for /transcript)
@@ -1117,7 +1120,7 @@ POST   /v1/rooms/persistent/{key}/agents  authorize existing owned agent; operat
 POST   /v1/rooms/persistent/{key}/agents/bootstrap  bootstrap Local owned agent, without executable authority; operator header required
 GET    /v1/rooms/persistent/{key}/agents/preview/{package_id}  read captured package preview; no operator key required
 GET    /v1/rooms/persistent/{key}/agents/{agent_member_id}  read one binding; no operator key required
-POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize  replace authorization and generation; operator header required
+POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize  replace authorization and generation, rights not named stay; operator header required
 POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/suspend  suspend and cancel prior-generation requests; operator header required
 POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/resume  resume with a new generation; operator header required
 POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke  revoke and cancel prior-generation requests; operator header required
@@ -1138,16 +1141,16 @@ POST   /v1/rooms/persistent/{key}/resources/{resource_id}/suspend  suspend a gra
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/resume  resume a suspended grant
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/list  operator preview: confined listing
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/read  operator preview: confined file read
-POST   /v1/rooms/persistent/{key}/summarize      one bounded model turn folded into the room's summary artifact (amends in place)
+POST   /v1/rooms/persistent/{key}/summarize      write the room's summary from the last one and the newer messages { requested_by }; one bounded model turn
 GET    /v1/rooms/persistent/{key}/profile        room profile and credential-slot status (never a value)
 PUT    /v1/rooms/persistent/{key}/profile        replace the room profile (operator decision, replay-safe)
-POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq? }; a human post is always authored by the daemon owner (author_id ignored)
-GET    /v1/rooms/persistent/{key}/board                   project the room transcript into a card board
+POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq?, message_id? }; a human post is always authored by the daemon owner (author_id ignored)
+GET    /v1/rooms/persistent/{key}/board                   the room's card board + last_seq (then /events?after_seq=)
 GET    /v1/rooms/persistent/{key}/transcript              read one page, oldest row first (?limit=M): ?after_seq=N for the rows after N, ?before_seq=N for the newest ones before N, ?tail=true for the newest of all; next_seq / prev_seq lead on and back; ?thread=N reads the thread that starts at row N
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first
 GET    /v1/rooms/persistent/{key}/artifacts/{artifact_id}  read one artifact; the cheap half of the CAS loop (409 -> re-read -> retry in one round trip); 404 unknown
-POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in place under compare-and-swap { expected_version, title?, body?, state?, author_id }; 200 { artifact }, 409 { code: artifact_version_conflict, expected_version, actual_version } when the artifact moved on — re-read and retry, never a silent merge; 404 unknown artifact
+POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in place under compare-and-swap { expected_version, title?, body?, state?, pinned?, author_id }; 200 { artifact }, 409 { code: artifact_version_conflict, expected_version, actual_version } when the artifact moved on — re-read and retry, never a silent merge; 404 unknown artifact
 GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+prev_seq+has_more (query as for /transcript)
 GET    /v1/rooms/persistent/{key}/inspect                 bounded read-only room identity + local owner + aliases (no transcript/workspace data)
 GET    /v1/rooms/persistent/{key}/runs                    recent agent work cards (RoomAgentRun, oldest first, max 50); live updates arrive as room_agent_run SSE frames
@@ -1162,6 +1165,7 @@ GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room
 GET    /v1/rooms/persistent/{key}/read-cursor             fetch the daemon-owned read cursor projection for Local/Live rooms; closed/pending/revoked return typed unsupported
 PATCH  /v1/rooms/persistent/{key}/read-cursor             advance the daemon-owned read cursor { read_seq }; Local/Live only, monotonic, publishes room_read_cursor wake on success
 POST   /v1/rooms/persistent/{key}/outbox/retry            retry a locally-authored federated event awaiting Bedrock confirmation { client_event_id }; 202 on success, 403 revoked, 404 unknown room/item, 409 pending/local, 400 malformed body, 500 sanitized store error
+POST   /v1/rooms/persistent/{key}/outbox/discard          delete a refused federated event { client_event_id }; 200 on success, 404 unknown room/item, 409 pending/local, 400 malformed body
 POST   /v1/rooms/persistent/{key}/invites                 bootstrap owner if Local, then mint invite { recipient_name?, ttl_minutes? }; raw InviteResponse 201
 POST   /v1/rooms/persistent/invites/redeem                restart-safe redeem/self-join { code }; raw RoomAccessProjection 200
 POST   /v1/rooms/persistent/{key}/members/agents          register safe local agent descriptors { agent_names }; raw RoomAccessProjection 200
@@ -1766,11 +1770,12 @@ What is in source today, and what is not:
 
    An existing binding is changed with
    `POST .../agents/<agent_member_id>/reauthorize` and a fresh
-   `decision_id`; that issues a new generation. The body takes only
-   `decision_id`, the three policies, and the optional
-   `expected_definition_digest` and `room_capability_grants`: it names the
-   agent in the path and keeps the binding's owner and package, so omit
-   `agent_member_id`, `agent_package_id`, and `owner_member_id`. The route
+   `decision_id`; that issues a new generation. Beside `decision_id` the body
+   takes only the three policies, `room_capability_grants` and
+   `expected_definition_digest`, all optional. A policy or the grants keep their
+   value when they are left out; `"room_capability_grants": []` takes every grant
+   away. The path names the agent and the binding keeps its owner and package, so
+   omit `agent_member_id`, `agent_package_id`, and `owner_member_id`. The route
    rejects unknown fields with HTTP 400 `invalid_request`, so do not forward
    the authorize body unchanged.
 

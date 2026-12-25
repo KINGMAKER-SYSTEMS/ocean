@@ -1083,6 +1083,12 @@ pub struct RoomArtifact {
     pub on_behalf_of: Option<String>,
     /// Monotonic per-artifact. A writer must present the version it read.
     pub version: u64,
+    /// Room agents that read the room find it in their prompt.
+    #[serde(default)]
+    pub pinned: bool,
+    /// The newest message that the room's summary covers; only a summary has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers_seq: Option<u64>,
 }
 
 /// A file attached to a room: the doc, the spec, the screenshot everybody in
