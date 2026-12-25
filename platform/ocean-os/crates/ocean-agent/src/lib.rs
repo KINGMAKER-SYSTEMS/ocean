@@ -2789,7 +2789,7 @@ impl AgentRuntime {
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         self.record_strict_provenanced_turn_started_with_lease(
-            lease, request_id, prompt, cwd, agent, false, None, origin,
+            lease, request_id, prompt, cwd, agent, false, None, origin, None,
         )
     }
 
@@ -2806,6 +2806,7 @@ impl AgentRuntime {
         agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
+        device: Option<String>,
     ) -> anyhow::Result<()> {
         let session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
@@ -2818,6 +2819,7 @@ impl AgentRuntime {
             agent_strict,
             exact_model,
             origin,
+            device,
         )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
@@ -2838,6 +2840,7 @@ impl AgentRuntime {
         agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
+        device: Option<String>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.session_exists_with_lease(lease)?,
@@ -2855,6 +2858,7 @@ impl AgentRuntime {
             agent_strict,
             exact_model,
             origin,
+            device,
         )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
@@ -2866,7 +2870,9 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None, None)
+        self.admit_provenanced_turn(
+            session, request_id, prompt, None, None, false, None, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2880,6 +2886,7 @@ impl AgentRuntime {
         agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
+        device: Option<String>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             session.durable_turn.as_ref().is_none_or(|turn| {
@@ -2908,6 +2915,7 @@ impl AgentRuntime {
             agent_strict,
             exact_model,
             origin,
+            device,
         );
         if superseded {
             // Any successor turn — the user's own, or the daemon's
@@ -2929,6 +2937,7 @@ impl AgentRuntime {
         agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
+        device: Option<String>,
     ) {
         if session
             .durable_turn
@@ -2949,6 +2958,7 @@ impl AgentRuntime {
             agent,
             agent_strict,
             exact_model,
+            device,
         });
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
@@ -3024,6 +3034,7 @@ impl AgentRuntime {
             agent: turn.agent.clone(),
             agent_strict: turn.agent_strict,
             exact_model: turn.exact_model.clone(),
+            device: turn.device.clone(),
             context,
             full_request,
         })
@@ -3622,6 +3633,7 @@ impl AgentRuntime {
                 false,
                 None,
                 None,
+                None,
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3826,6 +3838,7 @@ impl AgentRuntime {
                 Some(req.cwd.clone()),
                 None,
                 false,
+                None,
                 None,
                 None,
             );
@@ -9316,6 +9329,7 @@ mod tests {
             true,
             Some("fake/fake-ok".into()),
             None,
+            Some("phone".into()),
         )
         .unwrap();
         drop(lease);
@@ -9326,6 +9340,7 @@ mod tests {
             agent: Some("reader".into()),
             agent_strict: true,
             exact_model: Some("fake/fake-ok".into()),
+            device: Some("phone".into()),
             context: "read it".into(),
             full_request: true,
         };
@@ -9368,6 +9383,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
                 None,
             );
@@ -9479,6 +9495,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         );
@@ -10504,6 +10521,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
         );
@@ -12242,6 +12260,7 @@ done
             None,
             None,
             false,
+            None,
             None,
             None,
         );

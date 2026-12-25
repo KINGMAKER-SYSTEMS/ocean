@@ -1,3 +1,5 @@
+mod sending;
+
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use async_trait::async_trait;
@@ -821,21 +823,22 @@ async fn a_device_gets_what_the_rules_name_and_nothing_else() {
     let (_, secret) = join(&ocean.state.devices, "iPhone", true);
     // In place of every handler, so that a hole here does nothing.
     let reached = from_fn(|_: Request, _: Next| async { StatusCode::IM_A_TEAPOT });
-    let app = ocean.app(crate::daemon_routes(true).route_layer(reached));
+    let app = ocean.app(routes(true).route_layer(reached));
     let ask = async |route: &str| {
         let mut headers = ocean.headers(&secret);
         headers.insert(OPERATOR_HEADER, HeaderValue::from_static(OWNER.1));
         json_of(through(&app, &route.replace(['{', '}'], ""), headers).await).await
     };
     let routes = crate::banner_routes();
-    for rule in RULES {
-        assert!(routes.contains(rule), "{rule}");
+    let rules = [RULES, SEND].concat();
+    for rule in &rules {
+        assert!(routes.contains(rule) || rule.contains(" /api/"), "{rule}");
         assert_eq!(ask(rule).await.0, StatusCode::IM_A_TEAPOT, "{rule}");
     }
     // The web app is at `/`.
     let others = routes
         .iter()
-        .filter(|route| !RULES.contains(route) && **route != "GET /");
+        .filter(|route| !rules.contains(route) && **route != "GET /");
     for route in others.chain(&[
         "GET /v1/elsewhere",
         "GET /api/elsewhere",
@@ -948,7 +951,7 @@ async fn what_ends_in_the_list_ends_what_is_open() {
     };
     for end in [&ended as &dyn Fn(&str), &removed_elsewhere] {
         let (device, secret) = join(&ocean.state.devices, "iPhone", true);
-        let app = ocean.app(crate::daemon_routes(false));
+        let app = ocean.app(routes(false));
         let stream = through(&app, "GET /v1/events", ocean.headers(&secret)).await;
         let mut stream = stream.into_body();
         let mut over = Box::pin(async { while stream.frame().await.is_some() {} });

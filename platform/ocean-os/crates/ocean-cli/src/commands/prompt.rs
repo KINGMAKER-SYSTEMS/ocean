@@ -8,8 +8,8 @@ use std::{
 use anyhow::Context;
 use clap::ValueEnum;
 use ocean_core::{
-    permission_details, EventEnvelope, OceanEvent, PermissionControlResponse, PermissionDecision,
-    PermissionDecisionRequest, PermissionDetail, PromptRequest, PromptResponse,
+    permission_answer, permission_details, EventEnvelope, OceanEvent, PermissionControlResponse,
+    PermissionDecision, PermissionDecisionRequest, PermissionDetail, PromptRequest, PromptResponse,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -464,18 +464,28 @@ async fn permission_bridge(
                 }
             },
             // Our own answers come back here too; their questions are gone.
-            (OceanEvent::PermissionDecision { reason, .. }, Some(permission_id)) => {
+            (
+                OceanEvent::PermissionDecision {
+                    allowed,
+                    reason,
+                    device,
+                },
+                Some(permission_id),
+            ) => {
                 let settled = questions
                     .iter()
                     .position(|question| question.permission_id == permission_id);
                 let Some(index) = settled else { continue };
                 if let Some(question) = questions.remove(index) {
+                    let from_device = device
+                        .as_deref()
+                        .map(|name| permission_answer(allowed, reason.as_deref(), Some(name)));
                     eprintln!(
                         "\n[ocean-rs] tool '{}' no longer waits for an answer: {}",
                         question.tool,
-                        reason
-                            .as_deref()
-                            .unwrap_or("it was answered somewhere else")
+                        from_device
+                            .or(reason)
+                            .unwrap_or_else(|| "it was answered somewhere else".into())
                     );
                 }
                 if let Some(next) = questions.front().filter(|_| index == 0) {

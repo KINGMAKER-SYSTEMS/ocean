@@ -824,6 +824,11 @@ ships today and are updated slice by slice.
   exactly `PUT /v1/me`, `POST .../runs/{run_id}/permission` and
   `PUT .../agents/{agent_id}/settings`; every other operator-gated route is
   unchanged, and a client-supplied operator header is never forwarded.
+  A connected device from the device list may answer room approvals through the
+  device door, "always allow" included (operator decision, 2026-12-23). The ban
+  on judging a caller by its network or device is about the password web server,
+  not about this door. The operator key never passes through it: a device answers
+  with `POST /v1/permissions/{id}/decision`.
   Decision 2026-12-21 (ocean-vm build lead, under Eric Cromartie's
   delegation; for maintainer confirmation in the PR): browser-pool takeover
   joins these on the same custody terms: `POST

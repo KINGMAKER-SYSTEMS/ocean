@@ -63,8 +63,10 @@ use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    pending_permissions_snapshot, turn_continuation::continuation_prompt, turn_failure, AppState,
-    PermissionWaitHook, RequestRegistry,
+    devices::{DeviceCaller, DEVICE_CLIENT},
+    pending_permissions_snapshot,
+    turn_continuation::continuation_prompt,
+    turn_failure, AppState, PermissionWaitHook, RequestRegistry,
 };
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
@@ -104,6 +106,8 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// the JSON it came from. Rejects exactly what `Json<AgentTurnRequest>` does.
 pub(crate) struct TurnSubmission {
     pub(crate) request: AgentTurnRequest,
+    /// The connected device that sent it; none on this computer's own port.
+    pub(crate) device: Option<DeviceCaller>,
     body_hash: String,
 }
 
@@ -113,7 +117,11 @@ impl TurnSubmission {
             Some(_) => body_hash(&body(&request)),
             None => String::new(),
         };
-        Self { request, body_hash }
+        Self {
+            request,
+            device: None,
+            body_hash,
+        }
     }
 }
 
@@ -133,7 +141,8 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
         // their order and its size limit all stay its own.
         let chunks = Arc::new(Mutex::new(Vec::<Bytes>::new()));
         let seen = Arc::clone(&chunks);
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
+        let device = parts.extensions.remove::<DeviceCaller>();
         let body = Body::from_stream(body.into_data_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
                 lock(&seen).push(bytes.clone());
@@ -141,7 +150,12 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
             chunk
         }));
         let Json(request) = Json::from_request(Request::from_parts(parts, body), state).await?;
-        Ok(Self::new(request, |_| lock(&chunks).concat()))
+        let mut submission = Self::new(request, |_| lock(&chunks).concat());
+        if device.is_some() {
+            submission.request.client_type = Some(DEVICE_CLIENT.to_string());
+        }
+        submission.device = device;
+        Ok(submission)
     }
 }
 
@@ -224,12 +238,16 @@ impl Outcome {
 
 /// What a row keeps so that a restart can resume its turn.
 #[derive(Serialize, Deserialize)]
-struct SavedRequest {
+pub(crate) struct SavedRequest {
     /// The [`config_dir`] of the daemon that got the request. A daemon started on
     /// a copy of the database has another one and must not run the turn, which
     /// may still be running where the copy came from.
     config_dir: String,
-    request: AgentTurnRequest,
+    /// The connected device that sent it. The turn is the device's work, also
+    /// after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) device: Option<String>,
+    pub(crate) request: AgentTurnRequest,
 }
 
 /// The folder with this daemon's sessions, whatever alias it was given.
@@ -244,10 +262,7 @@ fn config_dir(runtime: &AgentRuntime) -> String {
 ///
 /// The session file tells how far the turn got. When it cannot tell, the turn
 /// does not run again.
-fn after_restart(
-    row: &SessionMessage,
-    runtime: &AgentRuntime,
-) -> Result<AgentTurnRequest, Outcome> {
+fn after_restart(row: &SessionMessage, runtime: &AgentRuntime) -> Result<SavedRequest, Outcome> {
     let session = match row.to_session {
         Some(id) => runtime.session_detail_optional(id).map_err(|error| {
             tracing::warn!(message_id = %row.id, %error, "session of an unfinished message is unreadable");
@@ -281,38 +296,39 @@ fn after_restart(
         return Err(Outcome::ended(SessionMessageState::Cancelled, CANCELLED));
     }
     let body = row.body.as_deref().unwrap_or_default();
-    let saved: SavedRequest =
+    let mut saved: SavedRequest =
         serde_json::from_str(body).map_err(|_| Outcome::interrupted(DAEMON_RESTARTED))?;
     if saved.config_dir != config_dir(runtime) {
         return Err(Outcome::interrupted(UNKNOWN_OUTCOME));
     }
-    let saved = saved.request;
+    let request = saved.request;
     if turn.is_none() {
         // Without a file the turn never started, unless it was in a session
         // that existed or the file is old enough to have been cleaned up.
         let age_ms = Utc::now().timestamp_millis() - row.created_ms;
-        if !saved.create_if_missing || age_ms >= DAY.as_millis() as i64 {
+        if !request.create_if_missing || age_ms >= DAY.as_millis() as i64 {
             return Err(Outcome::interrupted(UNKNOWN_OUTCOME));
         }
     }
     let sent = turn.is_some_and(|turn| turn.accepted_user_boundary.is_some());
-    if saved.images.is_some() && !sent {
+    if request.images.is_some() && !sent {
         // The pictures were not saved, neither here nor in the session.
         return Err(Outcome::interrupted(DAEMON_RESTARTED));
     }
-    Ok(match turn {
-        None => saved,
+    saved.request = match turn {
+        None => request,
         Some(turn) => {
-            let (request, whole) = turn.quoted_request();
+            let (quoted, whole) = turn.quoted_request();
             AgentTurnRequest {
-                prompt: continuation_prompt(&request, whole),
+                prompt: continuation_prompt(&quoted, whole),
                 images: None,
                 create_if_missing: false,
-                model_id: turn.exact_model.clone().or(saved.model_id),
-                ..saved
+                model_id: turn.exact_model.clone().or(request.model_id),
+                ..request
             }
         }
-    })
+    };
+    Ok(saved)
 }
 
 /// What a row keeps of how its turn ended. The stop reason is the runtime's
@@ -498,7 +514,7 @@ impl SessionMessages {
         self: &Arc<Self>,
         row: SessionMessage,
         runtime: &Arc<AgentRuntime>,
-    ) -> Option<AgentTurnRequest> {
+    ) -> Option<SavedRequest> {
         let id = AgentTurnId(row.id);
         let runtime = Arc::clone(runtime);
         let decided = tokio::task::spawn_blocking(move || after_restart(&row, &runtime)).await;
@@ -517,7 +533,7 @@ impl SessionMessages {
         self: &Arc<Self>,
         id: AgentTurnId,
         runtime: &Arc<AgentRuntime>,
-    ) -> Option<AgentTurnRequest> {
+    ) -> Option<SavedRequest> {
         match self.lookup(id).await {
             Ok(Some(row)) if row.state == SessionMessageState::Running => {
                 self.reconcile(row, runtime).await
@@ -537,7 +553,7 @@ impl SessionMessages {
         self: &Arc<Self>,
         id: AgentTurnId,
         runtime: &Arc<AgentRuntime>,
-    ) -> Option<(AgentTurnRequest, MessageClaim)> {
+    ) -> Option<(SavedRequest, MessageClaim)> {
         let admission = self.admission(id).await;
         let request = self.owed(id, runtime).await?;
         let claim = MessageClaim {
@@ -780,12 +796,13 @@ impl MessageClaim {
         self.new.is_none()
     }
 
-    /// Write the row of the turn as it was `admitted`. The caller holds the
-    /// session lease and has not recorded the turn yet. On an error nothing may
+    /// Write the row of the turn as it was `admitted`, sent by this connected
+    /// device if by any. The caller holds the session lease and has not recorded the turn yet. On an error nothing may
     /// run.
     pub(crate) async fn record(
         &self,
         admitted: &PromptRequest,
+        device: Option<String>,
         runtime: &AgentRuntime,
     ) -> Result<RunningMessage, &'static str> {
         let now = Utc::now().timestamp_millis();
@@ -802,6 +819,7 @@ impl MessageClaim {
             Some(new) => {
                 let body = new.resumable.as_deref().map(|request| SavedRequest {
                     config_dir: config_dir(runtime),
+                    device,
                     request: AgentTurnRequest {
                         session_id: admitted.session_id.map(AgentSessionId),
                         create_if_missing: admitted.create_if_missing,
@@ -963,12 +981,11 @@ fn listed(row: &SessionMessage) -> Value {
 }
 
 /// A short value that differs once the state, the turn or its pending
-/// permissions do. The same tool call asked again has the same permission id,
-/// so the time it was asked counts too.
+/// permissions do.
 fn rev(row: &SessionMessage, permissions: &[PermissionStatus]) -> String {
     let mut parts: Vec<_> = permissions
         .iter()
-        .map(|asked| format!("{} {}", asked.permission_id, asked.created_at))
+        .map(|asked| asked.permission_id.to_string())
         .collect();
     parts.sort();
     parts.push(format!("{} {}", row.state.as_str(), row.turn_id));
@@ -1283,7 +1300,7 @@ mod tests {
 
         /// Save the row of a claimed turn, as admission does.
         async fn record(&self, claim: &MessageClaim, admitted: &PromptRequest) -> RunningMessage {
-            let running = claim.record(admitted, &self.state.runtime).await;
+            let running = claim.record(admitted, None, &self.state.runtime).await;
             running.unwrap()
         }
 
@@ -1889,7 +1906,7 @@ mod tests {
         let admitted = fixture.admitted(Uuid::new_v4());
         let runtime = Arc::clone(&fixture.state.runtime);
         let admission = tokio::spawn(async move {
-            let _running = claim.record(&admitted, &runtime).await.unwrap();
+            let _running = claim.record(&admitted, None, &runtime).await.unwrap();
             panic!("fixture: admission unwinds");
         });
         assert!(admission.await.unwrap_err().is_panic());
@@ -1909,7 +1926,7 @@ mod tests {
         let claim = fixture.claim(&body).await;
         let request = serde_json::from_value(body).unwrap();
         let slot = state.turn_limiter.clone().try_acquire_owned().unwrap();
-        let (status, _) = agent_turn_admission(state, request, slot, None, Some(claim)).await;
+        let (status, _) = agent_turn_admission(state, request, slot, None, Some(claim), None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -2667,7 +2684,7 @@ mod tests {
         let sent = with(settings.clone(), sent);
         let resumed = |body: &Value, session| {
             let row = unfinished(id, session, Some(fixture.saved(body).to_string()));
-            serde_json::to_value(after_restart(&row, runtime).unwrap()).unwrap()
+            serde_json::to_value(after_restart(&row, runtime).unwrap().request).unwrap()
         };
         let got_to = |accepted, model: Option<&str>| {
             let mut stored = runtime.session_write_for_test(session);

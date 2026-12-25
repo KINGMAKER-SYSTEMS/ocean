@@ -30,6 +30,12 @@
 //! only credential, and every other operator-gated route still requires the
 //! operator's own key.
 //!
+//! A connected device from the device list may answer room approvals through the
+//! device door, "always allow" included (operator decision, 2026-12-23). The ban on
+//! judging a caller by its network or device is about the password web server, not
+//! about this door. This key never passes through it: `devices/door.rs` takes the
+//! header off, so every route that needs the key stays closed to devices.
+//!
 //! # The three rules
 //!
 //! 1. **Header-only.** The credential is read from `X-Ocean-Operator` and from

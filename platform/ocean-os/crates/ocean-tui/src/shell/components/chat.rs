@@ -16,8 +16,8 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ocean_agent_sdk::{AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel, ToolCallId};
 use ocean_core::{
-    permission_details, DeviceChangeKind, OceanEvent, PermissionDetail, PermissionId, RequestId,
-    SessionGoal, SessionGoalStatus, SessionGoalUpdate,
+    permission_answer, permission_details, DeviceChangeKind, OceanEvent, PermissionDetail,
+    PermissionId, RequestId, SessionGoal, SessionGoalStatus, SessionGoalUpdate,
 };
 use ratatui::{
     buffer::Buffer,
@@ -190,7 +190,7 @@ enum Turn {
     /// Operator interrupted the running turn and sent this prompt next.
     InterruptedSent(String),
     /// A gated tool waiting on the operator (OCEAN-185). `resolved` is `None`
-    /// while waiting, then Some(allowed).
+    /// while waiting, then whether it was allowed and how that reads.
     Permission {
         permission_id: PermissionId,
         request_id: Option<RequestId>,
@@ -200,7 +200,7 @@ enum Turn {
         details: Vec<String>,
         /// ⌃Y allows it only after the whole card has been on screen.
         person_required: bool,
-        resolved: Option<bool>,
+        resolved: Option<(bool, String)>,
     },
     /// A surface-neutral `component_render` artifact projected into terminal
     /// cells. The payload remains canonical JSON; this client supplies only the
@@ -2954,7 +2954,7 @@ impl ChatComponent {
         });
     }
 
-    fn resolve_permission(&mut self, id: PermissionId, allowed: bool) {
+    fn resolve_permission(&mut self, id: PermissionId, allowed: bool, answer: String) {
         for t in self.turns.iter_mut().rev() {
             if let Turn::Permission {
                 permission_id,
@@ -2963,7 +2963,7 @@ impl ChatComponent {
             } = t
             {
                 if *permission_id == id {
-                    *resolved = Some(allowed);
+                    *resolved = Some((allowed, answer));
                     return;
                 }
             }
@@ -5247,9 +5247,15 @@ impl Component for ChatComponent {
                         );
                     }
                 }
-                OceanEvent::PermissionDecision { allowed, .. } => {
+                OceanEvent::PermissionDecision {
+                    allowed,
+                    reason,
+                    device,
+                } => {
                     if let Some(pid) = env.permission_id {
-                        self.resolve_permission(pid, *allowed);
+                        let answer =
+                            permission_answer(*allowed, reason.as_deref(), device.as_deref());
+                        self.resolve_permission(pid, *allowed, answer);
                     }
                 }
                 OceanEvent::TurnFinished { .. }
@@ -5951,18 +5957,16 @@ impl Component for ChatComponent {
                                 first..lines.len(),
                             ));
                         }
-                        Some(true) => {
-                            let st = sanitize_line(tool);
+                        Some((allowed, answer)) => {
+                            let (mark, color) = if *allowed {
+                                (g("✓", "+"), theme::GREEN)
+                            } else {
+                                (g("✗", "x"), theme::RED)
+                            };
+                            let line = sanitize_line(&format!("{answer}: {tool}"));
                             lines.push(Line::from(Span::styled(
-                                format!("  {} allowed: {st}", g("✓", "+")),
-                                Style::default().fg(theme::GREEN),
-                            )));
-                        }
-                        Some(false) => {
-                            let st = sanitize_line(tool);
-                            lines.push(Line::from(Span::styled(
-                                format!("  {} denied: {st}", g("✗", "x")),
-                                Style::default().fg(theme::RED),
+                                format!("  {mark} {line}"),
+                                Style::default().fg(color),
                             )));
                         }
                     }
@@ -7113,12 +7117,52 @@ mod tests {
             OceanEvent::PermissionDecision {
                 allowed: true,
                 reason: None,
+                device: None,
             },
         ));
         assert!(
             chat.waiting_permissions().is_empty(),
             "card should be resolved"
         );
+    }
+
+    #[test]
+    fn a_settled_card_says_which_device_answered() {
+        for (allowed, reason, device, line) in [
+            (true, None, None, "allowed: land_pr"),
+            (
+                true,
+                None,
+                Some("Ana's phone"),
+                "allowed from Ana's phone: land_pr",
+            ),
+            (
+                true,
+                Some("allow_session"),
+                Some("Ana's phone"),
+                "always allowed from Ana's phone: land_pr",
+            ),
+            (
+                false,
+                Some("no"),
+                Some("Ana's phone"),
+                "denied from Ana's phone: land_pr",
+            ),
+        ] {
+            let mut chat = ChatComponent::default();
+            let pid = PermissionId::new_v4();
+            chat.update(&asks(pid, json!({}), false));
+            chat.update(&perm_envelope(
+                pid,
+                OceanEvent::PermissionDecision {
+                    allowed,
+                    reason: reason.map(str::to_string),
+                    device: device.map(str::to_string),
+                },
+            ));
+            let screen = render_chat_to_string(&mut chat, 80, 24);
+            assert!(screen.contains(line), "{line}: {screen}");
+        }
     }
 
     #[test]
@@ -7256,7 +7300,7 @@ mod tests {
 
         // A press meant for a card that has just settled answers nothing.
         render_chat_to_string(&mut chat, 60, 40);
-        chat.resolve_permission(first, false);
+        chat.resolve_permission(first, false, "denied".into());
         assert_eq!(press(&mut chat, 'y'), None);
         render_chat_to_string(&mut chat, 60, 40);
         assert_eq!(press(&mut chat, 'y'), Some(second));
@@ -8110,7 +8154,7 @@ mod tests {
             reason: "already answered".into(),
             details: Vec::new(),
             person_required: false,
-            resolved: Some(true),
+            resolved: Some((true, "allowed".into())),
         });
         chat.turns.push(Turn::Permission {
             permission_id: pending,
@@ -8817,6 +8861,7 @@ mod tests {
             OceanEvent::PermissionDecision {
                 allowed: true,
                 reason: None,
+                device: None,
             },
         ));
         chat.handle_key(ctrl('y'));
