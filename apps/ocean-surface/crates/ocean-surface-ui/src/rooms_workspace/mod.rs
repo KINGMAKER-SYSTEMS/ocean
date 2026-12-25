@@ -40,6 +40,7 @@ mod workspace_binding;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::device::Feature;
 use crate::older::ReadBack;
 use crate::room_messages;
 use crate::rooms::{author_display_name, local_speaker_id, RoomMessage, Rooms};
@@ -961,7 +962,7 @@ pub fn RoomsWorkspace(
                                         </span>
                                     })}
                                     <div class="rooms-workspace__center-actions">
-                                        {(!joined).then(|| view! {
+                                        {move || (!joined && rooms.device.offers(Feature::ManageRooms)).then(|| view! {
                                             <button
                                                 class="rooms-workspace__join-btn"
                                                 type="button"
@@ -1193,7 +1194,11 @@ pub fn RoomsWorkspace(
                                                             {crate::room_markdown::body_view(room_messages::conversation_body(&m), member_ids)}
                                                         </div>
                                                         {move || {
-                                                            if should_show_thread_button(&m) {
+                                                            let has_replies = move || {
+                                                                reply_counts.with(|counts| counts.contains_key(&root_seq))
+                                                            };
+                                                            let can_open = rooms.device.offers(Feature::Sending) || has_replies();
+                                                            if should_show_thread_button(&m) && can_open {
                                                                 let reply_count = move || {
                                                                     reply_counts.with(|counts| counts.get(&root_seq).copied().unwrap_or(0))
                                                                 };
@@ -1319,6 +1324,9 @@ pub fn RoomsWorkspace(
                                 <OutboxPanel rooms=rooms />
 
                                 <crate::room_attention::WorkingIndicator rooms=rooms />
+                                {move || rooms.device.is_on().then(|| view! {
+                                    <crate::approvals::RoomApprovals daemon=daemon_sv.get_value() rooms=rooms />
+                                })}
                                 // Composer + status line
                                 // The attach control takes the local-store
                                 // gate, not the composer's: an upload lands

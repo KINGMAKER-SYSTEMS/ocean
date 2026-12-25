@@ -54,6 +54,7 @@ GROUPS = {
         platform/ocean-os/ops/phone-pool                python3 -B -m unittest test_phone_runner.py
         platform/ocean-os/ops/phone-pool                python3 -B -m unittest test_phone_runtime.py
         platform/ocean-os/ops/phone-pool                python3 -B -m unittest test_phone_service.py
+        platform/ocean-os/packaging                     python3 -B -m unittest test_build_web_bundle.py
         platform/ocean-os/packaging                     python3 -B -m unittest test_license_inventory.py
         platform/ocean-os/plugins/ocean-subagents       python3 -B -m unittest test_ocean_subagents.py
         platform/ocean-os/plugins/ocean-subagents       python3 -B test_wire.py

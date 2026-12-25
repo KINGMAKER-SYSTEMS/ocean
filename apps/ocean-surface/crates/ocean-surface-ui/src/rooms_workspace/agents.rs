@@ -9,6 +9,7 @@
 use leptos::prelude::*;
 
 use super::format::avatar_identity_class;
+use crate::device::Feature;
 use crate::rooms::{
     AgentSummary, ConsentActivation, InvocationState, RoomAgentBinding, RoomAgentRun, RoomMessage,
     Rooms,
@@ -460,6 +461,9 @@ pub(super) fn InvokeMenu(rooms: Rooms, message: RoomMessage) -> impl IntoView {
     let open = RwSignal::new(false);
     let message_seq = message.seq;
     move || {
+        if !rooms.device.offers(Feature::ManageRooms) {
+            return None;
+        }
         let caller = crate::rooms::invoke_caller(
             rooms.access.get().as_ref(),
             rooms.open_room.get().as_ref(),

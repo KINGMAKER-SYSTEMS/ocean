@@ -55,6 +55,13 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   for local rooms, and `client_event_id` within one producer's stream for shared ones.
   The same id with another text is `MessageIdTaken`. Verify with `cargo test --locked
   -p ocean-store --lib room_message_ids`.
+- `src/jobs.rs` owns `jobs`: one row per shell command that a turn runs as a job. When
+  the command goes on after its call, `detach_job` adds a row of kind `job` with the
+  same id to `session_messages`, below the message of the turn, and `finish_job` ends
+  both in one transaction and marks the result `owed`. Such a row has no `to_session`,
+  so it never holds up a queued message, and `running`, `list` and the start of the
+  daemon leave it out. `StopMessages` says which stops reach jobs. A number is never
+  given out twice.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is

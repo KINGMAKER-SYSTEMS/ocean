@@ -11,6 +11,8 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
+mod owner;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -36,6 +38,7 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
+pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
@@ -45,6 +48,10 @@ pub(super) struct DaemonHealth {
     _health: HealthResponse,
     pub revision: Option<String>,
     pub release: Option<String>,
+    /// Whether it has the web app that a connected device opens. None if it is
+    /// too old to say.
+    #[serde(default)]
+    pub web_app: Option<bool>,
 }
 
 /// Submission certainty matters because a turn may contain side-effecting
@@ -77,6 +84,9 @@ pub struct DaemonClient {
     /// a wedged daemon, but normal turns return as soon as they are accepted and
     /// continue over SSE.
     turn_http: reqwest::Client,
+    /// Follows no proxy and no redirect, for what carries the owner's key.
+    pub(super) direct: reqwest::Client,
+    pub(super) owner_key: PathBuf,
     base: String,
     /// Asks the global event stream for the permissions that wait now.
     permissions_wanted: Arc<Notify>,
@@ -99,9 +109,18 @@ impl DaemonClient {
             .timeout(Duration::from_secs(1800))
             .pool_max_idle_per_host(0)
             .build()?;
+        let direct = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .build()?;
+        let config =
+            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
+            direct,
+            owner_key: config.join(ocean_providers::OPERATOR_KEY_FILE),
             base: base_url.trim_end_matches('/').to_string(),
             permissions_wanted: Arc::default(),
         })
@@ -1754,43 +1773,18 @@ impl DaemonClient {
             .map_err(|_| "The daemon returned invalid download progress.".to_owned())
     }
 
-    /// Preloading uses the local daemon's operator key, kept off proxies and redirects.
+    /// Preloading uses the owner's key.
     pub async fn load_model(&self, route: &str) -> Result<(), String> {
-        let dir = ocean_providers::default_config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from(".ocean-rs"));
-        self.load_model_with_key_file(route, dir.join(ocean_providers::OPERATOR_KEY_FILE))
+        let body = serde_json::json!({ "route": route });
+        let limit = Duration::from_secs(20);
+        let response = self
+            .owner(Method::POST, "/v1/models/load", Some(&body), limit)
             .await
-    }
-
-    async fn load_model_with_key_file(
-        &self,
-        route: &str,
-        key_file: std::path::PathBuf,
-    ) -> Result<(), String> {
-        let url = reqwest::Url::parse(&format!("{}/v1/models/load", self.base))
-            .map_err(|_| "Invalid daemon address.".to_owned())?;
-        if !ocean_providers::is_loopback_url(&url) {
-            return Err("Loading requires a local Ocean daemon.".into());
-        }
-        let key =
-            tokio::task::spawn_blocking(move || ocean_providers::read_operator_key(&key_file))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or("Could not read the local Ocean operator key.")?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| "Could not create the model load request.")?;
-        let response = client
-            .post(url)
-            .header("x-ocean-operator", key)
-            .json(&serde_json::json!({ "route": route }))
-            .send()
-            .await
-            .map_err(|_| "Could not reach the daemon to load the model.")?;
+            .map_err(|error| match error {
+                OwnerError::Elsewhere => "Loading requires a local Ocean daemon.",
+                OwnerError::NoKey => "Could not read the local Ocean operator key.",
+                _ => "Could not reach the daemon to load the model.",
+            })?;
 
         use reqwest::StatusCode;
         // The conflict body can include endpoint-controlled names. Map status
@@ -1910,6 +1904,44 @@ impl DaemonClient {
     pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
         let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
         self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/jobs`: the commands that a chat runs or had in the background.
+    pub async fn jobs(&self, session_id: AgentSessionId) -> Result<Vec<Job>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/jobs", self.base))
+            .query(&[("session_id", session_id.to_string())]);
+        self.ask("/jobs", request, "/jobs").await
+    }
+
+    /// Stop one job, or everything that a chat without a running turn still has.
+    /// Returns what to tell the person.
+    pub async fn stop_jobs(
+        &self,
+        session_id: AgentSessionId,
+        number: Option<i64>,
+    ) -> Result<String, String> {
+        if let Some(number) = number {
+            let request = self
+                .http
+                .post(format!("{}/v1/jobs/{number}/stop", self.base));
+            let state: String = self.ask("/jobs", request, "/job/state").await?;
+            return Ok(match state.as_str() {
+                "running" => format!("job {number} has been told to stop"),
+                state => format!("job {number}: {state}"),
+            });
+        }
+        let request = self
+            .http
+            .post(format!("{}/v1/messages/cancel", self.base))
+            .json(&serde_json::json!({ "session_id": session_id }));
+        let stopped: Vec<serde_json::Value> = self.ask("/stop", request, "/messages").await?;
+        Ok(match stopped.len() {
+            0 => "nothing is running".into(),
+            1 => "stopped 1 command in the background".into(),
+            many => format!("stopped {many} commands in the background"),
+        })
     }
 
     /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.
@@ -2414,6 +2446,19 @@ fn ok_or_payload_error(payload: &serde_json::Value) -> Result<(), String> {
             .unwrap_or("the daemon rejected the room request")
             .to_string())
     }
+}
+
+/// One command from `GET /v1/jobs`, for the `/jobs` panel.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Job {
+    pub job: i64,
+    pub command: String,
+    pub state: String,
+    pub exit: Option<i32>,
+    /// Whether it goes on, or went on, after its call.
+    pub background: bool,
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
 }
 
 /// One language server from `GET /v1/lsp`, for the `/lsp` panel.
@@ -3061,8 +3106,9 @@ pub(crate) mod tests {
         let key = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(key.path(), "test-operator-key").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
+        let mut client =
             DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        client.owner_key = key.path().to_owned();
         let route = "mesh/glm-4.7-flash@studio";
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -3101,10 +3147,7 @@ pub(crate) mod tests {
                 .unwrap();
         });
 
-        client
-            .load_model_with_key_file(route, key.path().to_owned())
-            .await
-            .unwrap();
+        client.load_model(route).await.unwrap();
         server.await.unwrap();
     }
 

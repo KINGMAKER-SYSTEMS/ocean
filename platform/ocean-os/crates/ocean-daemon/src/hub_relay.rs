@@ -129,16 +129,6 @@ fn shape_refusal(provider: &str, api: &str) -> Option<Response> {
         .then(|| unprocessable("hub_provider_unknown"))
 }
 
-/// Auth-file OAuth blocks a provider's access token may be read from. Refreshed
-/// before resolution exactly as a turn would, so the hub relays a fresh token.
-fn oauth_blocks(provider: ProviderId) -> &'static [&'static str] {
-    match provider {
-        ProviderId::ClaudeCode => &["claude-code", "anthropic-oauth"],
-        ProviderId::OpenAiChatGpt => &["openai-chatgpt"],
-        _ => &[],
-    }
-}
-
 /// The hub's own credential for `provider`, against the daemon's provider
 /// environment and through the chain `resolve_credential_from_env` runs. `Ok`
 /// with `None` means a keyless local provider (Ollama, llama.cpp, mesh) that is
@@ -149,16 +139,7 @@ async fn hub_credential(
 ) -> Result<Option<ResolvedCredential>, Response> {
     let name = provider.as_str();
     let requires_credential = provider.requires_credential();
-    if let Some(auth_file) = env.auth_file.clone() {
-        for block in oauth_blocks(provider.clone()) {
-            ocean_agent::ensure_oauth_provider_fresh(&auth_file, block).await;
-        }
-    }
-    if provider == ProviderId::ClaudeCode {
-        // A borrowed Claude Code CLI login renews here, on the hub, before the
-        // credential is read. No-op when it is fresh or not borrowed.
-        ocean_agent::ensure_native_claude_fresh(env.clone()).await;
-    }
+    ocean_agent::ensure_login_fresh(&env, &provider).await;
     // Auth-file and keychain reads are blocking I/O.
     let resolved = tokio::task::spawn_blocking(move || {
         ocean_providers::resolve_credential_for_env(&env, &provider)
@@ -906,25 +887,6 @@ mod tests {
             "native-cli",
         ] {
             assert_eq!(provider_from_wire(unknown), None, "unknown={unknown:?}");
-        }
-    }
-
-    #[test]
-    fn oauth_blocks_returns_provider_refresh_blocks() {
-        assert_eq!(
-            oauth_blocks(ProviderId::ClaudeCode),
-            &["claude-code", "anthropic-oauth"]
-        );
-        assert_eq!(oauth_blocks(ProviderId::OpenAiChatGpt), &["openai-chatgpt"]);
-        for provider in WIRE_PROVIDERS {
-            if matches!(provider, ProviderId::ClaudeCode | ProviderId::OpenAiChatGpt) {
-                continue;
-            }
-            assert!(
-                oauth_blocks(provider.clone()).is_empty(),
-                "unexpected oauth blocks for {:?}",
-                provider
-            );
         }
     }
 }

@@ -1,0 +1,8 @@
+time:      [05:14] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/command-jobs
+type:      [feature-request]
+area:      [backend]
+
+A shell command can outlive its call, its turn and the daemon. In a chat with a person, bash runs each command under a small program of its own, the daemon's binary in the role --run-job, which leaves the output in a folder below the state folder. A command goes on in the background as a numbered job when a person's message waits, after two minutes without a time limit of its own, or when the model asks for it. Its result is owed to the chat in session_messages (new column reply, new table jobs) and arrives once, as a runtime note between two steps or with the next turn. Nothing wakes an idle chat yet, and no text says so. A restart finds the same jobs again: one whose call was cut off is announced, and one whose runner was killed is lost. Stop kills the command that a call waits for; background jobs end with /stop on an idle chat, /jobs stop, the jobs tool, POST /v1/jobs/{n}/stop or their cancelled message. When a command is cut off without having been asked to go on, the other calls of the same step do not start. The undo record of a call ends when its command goes on. Programs such as the factory, and turns from connected devices, keep the old behaviour. New: GET /v1/jobs, GET /v1/jobs/{n}/output, POST /v1/jobs/{n}/stop, and /jobs in the terminal. A systemd unit needs KillMode=process. Checked with cargo test for the touched packages on Linux, among them tests that kill real daemons while fifty commands run, and Clippy.
+_________________________________________________________________________________

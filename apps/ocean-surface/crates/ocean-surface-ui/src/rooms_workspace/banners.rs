@@ -3,6 +3,7 @@
 
 use leptos::prelude::*;
 
+use crate::device::Feature;
 use crate::rooms::{OutboxItemState, OutboxSettle, RoomAccessState, Rooms};
 
 /// "Join shared room?" prompt for an invitation link opened in this Ocean.
@@ -196,6 +197,8 @@ pub(super) fn OutboxPanel(rooms: Rooms) -> impl IntoView {
                         key=|item| item.client_event_id.clone()
                         children=move |item| {
                             let failed = item.state == OutboxItemState::Failed;
+                            let may_settle =
+                                failed && rooms.device.offers(Feature::ManageRooms);
                             let revoked = rooms.access.with_untracked(|access| {
                                 access.as_ref().is_some_and(|access| {
                                     access.state == RoomAccessState::Revoked
@@ -232,12 +235,12 @@ pub(super) fn OutboxPanel(rooms: Rooms) -> impl IntoView {
                                     <span class="rooms-workspace__outbox-body">
                                         {body}
                                     </span>
-                                    {(failed && !revoked).then(|| button(
+                                    {(may_settle && !revoked).then(|| button(
                                         "Retry",
                                         "Retry failed message",
                                         OutboxSettle::Retry,
                                     ))}
-                                    {failed.then(|| button(
+                                    {may_settle.then(|| button(
                                         "Discard",
                                         "Discard failed message",
                                         OutboxSettle::Discard,

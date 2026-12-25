@@ -91,8 +91,9 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
 through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
-page that the door serves, `routes.rs` the owner's routes. They are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
-actions). Both use paths under `/v1/devices` and the folder `devices/` in the
+page that the door serves, `web/bundle.rs` how the app is packed, `routes.rs` the
+owner's routes. They are not the machines in `devices.toml`, which Ocean acts on
+over SSH (see Device actions). Both use paths under `/v1/devices` and the folder `devices/` in the
 state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 `known_hosts/` to device actions.
 
@@ -109,6 +110,10 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `Devices::remove` first takes the entry out of the list and then cancels the
   device's token. It holds the lock that `Devices::check` takes, so no request
   can get a token in between.
+- `GET /v1/devices/access` shows the name that opening the door makes public, before
+  the owner agrees to it. It must not change anything.
+- A refusal that the owner reads has a sentence (`ApiError::saying`), which the
+  terminal shows as it is.
 - The door is a listener of its own on `127.0.0.1:4783`. Only the owner opens it,
   with `POST /v1/devices/access`. A start opens it again only if
   `device-door.json` in the config directory says that it was open. That file is
@@ -131,6 +136,11 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   the first check alone. A device opens these before it is connected, so nothing
   private may be in them. A request is looked up among the loaded files and never
   becomes a path on the disk.
+- `build.rs` puts the app from the folder `OCEAN_WEB_BUNDLE` inside the program,
+  and stops if anything in it is wrong; without the variable there is no app.
+  `packaging/build-web-bundle.sh` makes the folder. The door packs `OCEAN_WEB_DIR`
+  with the same code. `web_app` in `/health` says whether there is an app.
+  `bundle.rs` is compiled into `build.rs` too, so it can use nothing but `flate2`.
 - Each of these answers has one content security policy. It lets run what the door
   serves as a file and, by its hash, each script inside `index.html`, and nothing
   that an agent wrote. Do not add an inline script to `connect.html`, an outside
@@ -325,7 +335,7 @@ target.
 
 - Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 
-- `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
+- `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `no answer`, `CLI unavailable`; only the first is ready) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
 - `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
 
@@ -334,7 +344,7 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
-- `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
+- `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. The other `/v1/mcp` routes (reload, test, login, logout) need the owner's key, checked before `ocean.toml` is read or anything starts. They hold no state either: a sign-in lives in `McpServers`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
 - A tool with an `explicit_permission_preview` needs a person who saw that
   preview, in every approval mode. `check_explicit` marks the question
   `person_required`, always under a new permission id, and denies it when nobody
@@ -385,12 +395,13 @@ target.
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
   a turn that was certainly cut off or never started. The saved request is the
-  right to do so: only a turn sent with `on_restart: "resume"` has one, and resuming
+  right to do so: only a turn that `goes_on` has one (sent with `on_restart:
+  "resume"`, or without `on_restart` by a client where a person writes), and resuming
   uses it up in the same update that gives the row its new turn id. It names the
   config folder of its daemon, so a daemon on a copy of `rooms.db` resumes
-  nothing. The resumed turn has no caller, so its permission policy is
-  `unattended` and denies what would raise a prompt, whatever was always allowed. A
-  cancel saves `cancel_ms`
+  nothing. A turn resumed for a program has no caller, so its permission policy is
+  `unattended` and denies what would raise a prompt, whatever was always allowed.
+  What a person wrote can still ask. A cancel saves `cancel_ms`
   before it signals the turn. A turn that ends cancelled without it while the
   daemon shuts down leaves its row `running` for the next start.
   The final state is saved in one update with the turn's result, which
@@ -419,8 +430,9 @@ target.
   message startable has to wake it, and a pass that changes nothing must not.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
-  gone. `POST /v1/requests/{id}/cancel` stops the whole session; removing a
-  connected device stops only the message that its running turn works on. Results go after 7 days and
+  gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs; removing a
+  connected device stops only the message that its running turn works on, and the jobs
+  that its turns started. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
   routes.
   `docs/SESSION_MESSAGES.md` has the design of the whole system and marks what is built; a test here
@@ -456,8 +468,9 @@ target.
   before replacement/logout. Logout retains its operation lease in an owned task through local credential removal and bounded remote revocation even if the HTTP waiter drops. The response exposes `remote_revocation` and a fixed message so local sign-out never implies confirmed remote revocation.
   Status runs custody/native reads off Tokio workers and projects the shared
   runtime resolver's token-free origin separately from stored OAuth facts.
-  Login rows expose ready, resting, or rejected status. Rejected credentials
-  have no reset time.
+  Login rows expose ready, resting, or rejected status from the provider health
+  file. A rejected credential has no reset time and stays rejected until it
+  answers or is replaced.
   Login failure logs and responses contain only fixed classifications/provider
   identifiers; never log callback descriptions or arbitrary error chains.
 
@@ -483,6 +496,30 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `jobs.rs` keeps the commands that outlive their calls: `ocean_runtime::jobs` runs
+  them, `ocean-store/src/jobs.rs` has their rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#jobs) says what people are
+  promised. It also has `GET /v1/jobs`, `/v1/jobs/{n}/output` and `/v1/jobs/{n}/stop`,
+  which are closed to devices and which the Surface proxy does not forward. Rules:
+  - `Whose` says who gets the result: the waiting call, the chat or nobody. It changes
+    only under its lock, where the watching thread also looks at it, so an end is seen
+    to exactly once.
+  - A row in `jobs` exists before the command starts. Without one the command runs
+    without a job; it is never refused because a disk is full.
+  - A result of a call goes away only after `JobHost::saved` has seen it in the session
+    file, and an owed one becomes `seen` only there, also one that the tool `jobs`
+    returned. `Jobs::adopt` settles what a killed
+    daemon left, before intake, and asks the session file whether a call has its result.
+  - Dropping the call kills the command, except while the daemon shuts down.
+  - Never hold the lock of the store while a thread waits or sleeps: every message and
+    every command needs it.
+  - Which clients have jobs is the field `jobs` in `ocean_core::clients`. Another client
+    of a person hears of the jobs of its chat and starts none (`JobHost::runs_commands`).
+    A turn from a connected device gets the tools of `surface-web`, unchanged: they are
+    the first part of what a provider caches. `end_with_devices` kills its jobs when the
+    device is gone.
+  - `main` handles every role of this program before the async runtime starts.
+  Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.
@@ -618,7 +655,7 @@ target.
 - `GET /v1/models` awaits borrowed Claude CLI file renewal before computing
   model, route, and provider account readiness using the same provider environment. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_renews_expired_borrowed_claude_login -- --exact`.
-- `model_catalog.rs` projects remembered refusals after merging discovery and
+- `model_catalog.rs` projects the provider health table after merging discovery and
   account catalogs, before building the picker.
 - For #1105, `local_model_discovery::catalog_twins` matches advertised Ollama
   and mesh routes on a normalized serving root and digest, falling back to
@@ -817,7 +854,8 @@ target.
   `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
 - Spoken turns (`leo-voice`, `call-voice`) that pick no model use `[roles] voice`,
   then the global model. A request `model_id`, role, named agent or session pin
-  wins. The voice model is fail-soft: one that can't resolve runs the global model.
+  wins. A voice model that can't resolve is left out here, because the
+  runtime fails a turn whose agent model is missing.
   Verify with `cargo test --locked -p ocean-daemon voice_role`.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.

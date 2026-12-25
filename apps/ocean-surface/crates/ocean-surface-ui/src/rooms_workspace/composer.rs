@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::access::access_allows_writes;
 use super::attachments::{upload_control_enabled, RoomAttachmentsState};
 use super::mentions::MentionState;
+use crate::device::{Feature, ReadOnlyNote};
 use crate::rooms::{OutboxItemState, Rooms};
 
 /// Whether the composer should clear after the normalized wire body is
@@ -160,6 +161,7 @@ pub(super) fn ChannelComposer(
     };
     view! {
         <div class="rooms-workspace__composer">
+            <Show when=move || rooms.device.offers(Feature::Sending) fallback=ReadOnlyNote>
             <form
                 class="rooms-workspace__composer-row"
                 on:submit=move |ev| {
@@ -223,6 +225,7 @@ pub(super) fn ChannelComposer(
                     {move || if send_in_flight.get() { "Sending…" } else { "Send" }}
                 </button>
             </form>
+            </Show>
 
             // A file refusal (too large, no usable name, the daemon's typed
             // code) lands here, beside the control that caused it, whether

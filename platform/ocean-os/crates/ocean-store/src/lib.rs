@@ -99,6 +99,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 mod agent_definitions;
 mod database_version;
+mod jobs;
 pub mod places;
 mod room_cards;
 mod room_connection;
@@ -113,6 +114,7 @@ mod session_messages;
 pub mod snapshot;
 pub use agent_definitions::RoomOfAgent;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
+pub use jobs::{Job, JobEnd, JobNews, JobState};
 pub use room_cards::RoomCards;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_context::{SummaryWrite, ROOM_SUMMARY_ID};

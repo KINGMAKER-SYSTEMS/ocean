@@ -11697,6 +11697,8 @@ env = { FIXTURE = "1" }
                     args: json!({}),
                     created_at: Utc::now(),
                     person_required: false,
+                    can_always_allow: false,
+                    room: None,
                 },
                 sender: Some(tx),
                 decision_token: Some(token.into()),
@@ -13110,6 +13112,8 @@ env = { FIXTURE = "1" }
                 args: json!({"command": "rm -rf build"}),
                 created_at: Utc::now(),
                 person_required: false,
+                can_always_allow: false,
+                room: None,
             });
         let (sink, events) = mpsc::unbounded_channel();
         for event in [
@@ -16118,6 +16122,7 @@ env = { FIXTURE = "1" }
         let sources = [
             include_str!("../../ocean-store/src/agent_definitions.rs"),
             include_str!("../../ocean-store/src/database_version.rs"),
+            include_str!("../../ocean-store/src/jobs.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
             include_str!("../../ocean-store/src/places.rs"),
             include_str!("../../ocean-store/src/room_cards.rs"),

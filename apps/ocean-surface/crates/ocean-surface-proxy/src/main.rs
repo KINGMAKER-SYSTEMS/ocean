@@ -1415,12 +1415,26 @@ fn is_hashed_asset(path: &str) -> bool {
 
 /// Health check. STT/TTS routes are always available — per-request errors
 /// carry the daemon's credential state (the proxy no longer holds the xAI key).
-async fn health() -> Json<Value> {
+///
+/// `session_messages` is the daemon's own: the web app sends a message again only
+/// to an Ocean that starts it once. It is 0 for a daemon that does not know the
+/// field, and null as long as no daemon answers.
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let daemon = async {
+        let url = format!("{}/health", state.daemon_url.trim_end_matches('/'));
+        let answer = state.http_json.get(url).send().await.ok()?;
+        let health = answer.error_for_status().ok()?.json::<Value>().await.ok()?;
+        let known = health.as_object()?.get("session_messages");
+        Some(known.cloned().unwrap_or(json!(0)))
+    };
+    // Whoever looks after this proxy waits only two seconds.
+    let session_messages = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
     Json(json!({
         "ok": true,
         "service": "ocean-surface-proxy",
         "stt": true,
         "tts": true,
+        "session_messages": session_messages.ok().flatten(),
         "release_revision": std::env::var("OCEAN_SURFACE_RELEASE_REVISION").ok(),
         "proxy_sha256": std::env::var("OCEAN_SURFACE_RELEASE_PROXY_SHA256").ok(),
     }))
@@ -2841,6 +2855,9 @@ mod tests {
     // direct unit tests over built HeaderMaps, no router.
     mod session_cookie_headers;
 
+    // What `/health` passes on from the daemon.
+    mod health;
+
     // The tag that spares an open sessions panel an unchanged list.
     mod session_list;
 
@@ -3094,6 +3111,10 @@ mod tests {
         // Paths the surface builds that deliberately bypass this proxy. Each
         // needs a reason; an entry without one is a hole, not an exemption.
         const NOT_PROXIED: &[(&str, &str)] = &[
+            (
+                "/v1/devices/self",
+                "only the daemon's door for connected devices has it, and the app asks only there",
+            ),
             (
                 "/v1/voice/stt",
                 "no-proxy route: with a proxy present the surface calls /api/stt",

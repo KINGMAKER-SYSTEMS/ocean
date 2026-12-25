@@ -88,6 +88,11 @@ impl NativeClaudeRefresh {
         &self.path
     }
 
+    /// The token that a renewal replaces. A secret.
+    pub fn access_token(&self) -> Option<&str> {
+        self.expected_oauth["accessToken"].as_str()
+    }
+
     /// Secret used only at the issuer's token endpoint.
     pub fn refresh_token(&self) -> &str {
         self.refresh.expose()

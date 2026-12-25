@@ -20,7 +20,9 @@ const FILTER_LIMIT: Duration = Duration::from_millis(500);
 /// The `si_code` of a process that has ended: `CLD_EXITED`, `CLD_KILLED` and
 /// `CLD_DUMPED`, which `libc` does not define for macOS.
 #[cfg(unix)]
-const ENDED: std::ops::RangeInclusive<i32> = 1..=3;
+const ENDED: std::ops::RangeInclusive<i32> = EXITED..=3;
+#[cfg(unix)]
+const EXITED: i32 = 1;
 
 /// Programs that end by themselves when their input does, and may only then
 /// print.
@@ -41,6 +43,8 @@ pub enum Purpose {
     Probe,
     /// Git for the undo record: it reads a project and writes to Ocean's own data.
     Record,
+    /// Ocean's own program that watches one command, also after Ocean has ended.
+    Watcher,
 }
 
 /// A command that will run `program`. Start it with [`Group::start`].
@@ -134,7 +138,7 @@ impl Group {
         return Ok((command.spawn()?, Self {}));
         #[cfg(unix)]
         {
-            lead_session(command);
+            lead_session(command.as_std_mut());
             {
                 let mut running = running();
                 if running.ending {
@@ -152,6 +156,13 @@ impl Group {
         }
     }
 
+    /// Whether no process of the command is left. A leader that has ended does not
+    /// count.
+    #[cfg(unix)]
+    pub fn is_empty(&self) -> bool {
+        self.leader.is_none_or(|leader| members(leader).is_empty())
+    }
+
     /// Let what is left go on. Call this once the program has been reaped,
     /// because its id can then belong to another process.
     pub fn disarm(&mut self) {
@@ -164,19 +175,30 @@ impl Group {
     /// Whether the leader has ended. This does not reap it, so its id stays its
     /// own. Never true without Unix sessions.
     pub fn leader_has_ended(&self) -> bool {
+        self.leader_exit().is_some()
+    }
+
+    /// The exit code of a leader that has ended, or -1 if a signal ended it. This
+    /// does not reap it either.
+    pub fn leader_exit(&self) -> Option<i32> {
         #[cfg(unix)]
         if let Some(leader) = self.leader {
             let question = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
             // SAFETY: zeros are a valid `siginfo_t`, and the system writes to
             // nothing else. It leaves them while the leader is running, but macOS
-            // also answers for one that is only paused.
+            // also answers for one that is only paused. One that has ended has a
+            // status.
             return unsafe {
                 let mut answer: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question) == 0
-                    && ENDED.contains(&answer.si_code)
+                let asked = libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question);
+                (asked == 0 && ENDED.contains(&answer.si_code)).then(|| match answer.si_code {
+                    // macOS gives more than the 8 bits that `waitpid` keeps.
+                    EXITED => answer.si_status() & 0xff,
+                    _ => -1,
+                })
             };
         }
-        false
+        None
     }
 
     /// The shell command that stops what is still running, if that is in the
@@ -231,6 +253,19 @@ impl Group {
         #[cfg(unix)]
         kill_commands(self.leader.into_iter().collect());
     }
+}
+
+/// Start `command` in a Unix session of its own, so that it goes on when this
+/// process ends. Nothing here ever kills it, and neither does
+/// [`kill_running_commands`]. This is for a program of Ocean's own that watches a
+/// command and has another way to be told to stop.
+#[cfg(unix)]
+pub fn start_apart(command: &mut Command) -> std::io::Result<std::process::Child> {
+    if running().ending {
+        return Err(std::io::Error::other("Ocean is ending"));
+    }
+    lead_session(command);
+    command.spawn()
 }
 
 /// Kill every process of the commands with these leaders, as [`Group::kill`] does.
@@ -300,7 +335,8 @@ impl Drop for Group {
 /// also when the daemon has one, so a password prompt fails instead of waiting for
 /// the time limit.
 #[cfg(unix)]
-fn lead_session(command: &mut tokio::process::Command) {
+fn lead_session(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
     let daemon = std::process::id();
     // SAFETY: both calls are allowed between fork and exec.
     unsafe {

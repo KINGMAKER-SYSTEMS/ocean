@@ -1,5 +1,5 @@
 //! Sign-out keeps ChatGPT registration identity but detaches all credentials.
-use crate::{resolve_auth_path, store, OAuthProvider};
+use crate::{login_env, login_key, store, OAuthProvider};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -28,18 +28,24 @@ impl LogoutOutcome {
     }
 }
 
+/// Sign out the main login of `provider`, or the backup named `account`.
 /// Detach credential usability before network work so concurrent refresh cannot
 /// restore this session. The bounded task retains its credentials even if its
 /// waiter is cancelled. Callers serialize login/logout for the same provider.
-pub async fn logout(provider: OAuthProvider, auth_file: Option<PathBuf>) -> Result<LogoutOutcome> {
-    let path = resolve_auth_path(auth_file)?;
+pub async fn logout(
+    provider: OAuthProvider,
+    account: Option<&str>,
+    auth_file: Option<PathBuf>,
+) -> Result<LogoutOutcome> {
+    let (_, path) = login_env(auth_file)?;
+    let key = login_key(provider, account)?;
     tokio::spawn(async move {
         let prior = tokio::task::spawn_blocking(move || {
-            if provider == OAuthProvider::ChatGptPlan {
+            // The main block also holds the registration of this installation.
+            if key == OAuthProvider::ChatGptPlan.auth_json_key() {
                 store::detach_chatgpt_tokens(&path)
             } else {
-                store::remove_and_write(&path, provider.auth_json_key())
-                    .map(|removed| removed.then_some(Value::Bool(true)))
+                store::remove_and_write(&path, &key)
             }
         })
         .await

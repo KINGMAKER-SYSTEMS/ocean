@@ -465,8 +465,9 @@ pub struct AgentTurnRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// What happens to a turn with a `message_id` when the daemon restarts
-    /// before it ended. `None` means [`OnRestart::Stop`], so a caller that does
-    /// not know the field never gets a second turn that it did not start. A turn
+    /// before it ended. `None` means [`OnRestart::Stop`], so a program that does
+    /// not know the field never gets a second turn that it did not start. What a
+    /// person wrote in a chat client goes on, and can still ask that person. A turn
     /// without a `message_id` is refused when it sets this. Send it only when
     /// `GET /health` reports `session_messages` of 3 or more: older daemons
     /// ignore the field and do not echo it.
@@ -733,10 +734,10 @@ pub enum AgentTurnEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
-    /// The daemon rerouted this turn to a different model than requested — the
-    /// pinned provider was degraded at selection, or its call failed before any
-    /// output streamed (OCEAN-275 failover). Surfaces should tell the operator:
-    /// "you asked for `requested`, this turn ran on `effective`".
+    /// The turn goes on with `effective`, not with the `requested` model: that
+    /// provider was not ready, or a model round failed before it showed anything.
+    /// It can come before any round, and more than once in a turn. The text and tool
+    /// results shown so far stay valid. Surfaces should tell the operator.
     ModelRerouted {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
@@ -2168,6 +2169,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/new",
     "/stop",
     "/abort",
+    "/jobs",
     "/restart",
     "/resume",
     "/sessions",
@@ -2175,6 +2177,8 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/web",
     "/desk",
     "/beam",
+    "/connect",
+    "/devices",
     "/models",
     "/rename",
     "/model",
@@ -2200,6 +2204,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/context",
     "/diff",
     "/lsp",
+    "/mcp",
     "/rules",
     "/memory",
     "/goal",

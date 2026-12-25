@@ -22,9 +22,7 @@ use std::{
 
 use axum::{extract::State, Json};
 use chrono::{DateTime, Utc};
-use ocean_agent::{
-    AgentRuntime, BadEnding, CoolingAccount, SessionOverview, TurnEnding, TurnSigns,
-};
+use ocean_agent::{AgentRuntime, BadEnding, SessionOverview, TurnEnding, TurnSigns};
 use ocean_core::{
     classify_session, PermissionStatus, RequestId, RequestState, RequestStatus, SessionId,
     SessionKind, SessionSummary,
@@ -34,6 +32,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
+use crate::provider_auth::{spent_logins, SpentLogin};
 use crate::{
     pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError, AppState,
 };
@@ -214,10 +213,14 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         .collect();
     let runtime = state.runtime.clone();
     let ids = ids.into_iter().collect::<Vec<_>>();
-    let sessions = spawn_blocking(move || runtime.session_overview(&ids)).await;
-    let sessions = match sessions {
-        Ok(Ok(sessions)) => sessions,
-        Ok(Err(error)) => {
+    let provider_logins = state.provider_logins.clone();
+    let read = spawn_blocking(move || {
+        let logins = spent_logins(&provider_logins.provider_env());
+        (runtime.session_overview(&ids), logins)
+    });
+    let (sessions, logins) = match read.await {
+        Ok((Ok(sessions), logins)) => (sessions, logins),
+        Ok((Err(error), _)) => {
             tracing::warn!(%error, "the sessions could not be read for the list of running turns");
             return Err(unavailable());
         }
@@ -227,7 +230,7 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         requests,
         permissions,
         sessions,
-        logins: ocean_agent::cooling_accounts(),
+        logins,
         now_ms: Utc::now().timestamp_millis(),
     };
     Ok(facts.joined(&state.runtime))
@@ -239,7 +242,7 @@ struct Facts {
     requests: Vec<RequestStatus>,
     permissions: Vec<PermissionStatus>,
     sessions: SessionOverview,
-    logins: Vec<CoolingAccount>,
+    logins: Vec<SpentLogin>,
     now_ms: i64,
 }
 
@@ -293,8 +296,7 @@ impl Facts {
                 })
                 .map(failure),
         );
-        let logins = self.logins.into_iter();
-        needs_you.extend(logins.filter(|login| login.plan_spent).map(empty_plan));
+        needs_you.extend(self.logins.into_iter().map(empty_plan));
         needs_you.sort_by_key(|entry| Reverse(entry.since_ms));
         Overview { running, needs_you }
     }
@@ -359,13 +361,13 @@ fn failure((chat, ending): (SessionSummary, BadEnding)) -> NeedsYou {
     turn.needs_you(Kind::Failed, since_ms.to_string(), since_ms, text)
 }
 
-fn empty_plan(login: CoolingAccount) -> NeedsYou {
+fn empty_plan(login: SpentLogin) -> NeedsYou {
     let kind = Kind::PlanEmpty;
-    let CoolingAccount {
+    let SpentLogin {
         provider,
         account,
         since_ms,
-        ..
+        until_ms,
     } = login;
     NeedsYou {
         id: format!("{}:{provider}:{account}:{since_ms}", kind.name()),
@@ -376,7 +378,7 @@ fn empty_plan(login: CoolingAccount) -> NeedsYou {
         folder: None,
         since_ms,
         text: format!("The plan of the login `{account}` is used up."),
-        until_ms: Some(login.until_ms),
+        until_ms: Some(until_ms),
     }
 }
 

@@ -8,7 +8,7 @@
 //! a header without its value is never sent.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
 use anyhow::{ensure, Context};
@@ -34,6 +34,7 @@ pub struct McpServerConfig {
     /// and identifies it in logs. Required, unique.
     pub name: String,
 
+    #[serde(skip_serializing_if = "is_default")]
     pub transport: McpTransportKind,
 
     /// The address of a server that is reached over HTTP.
@@ -45,11 +46,13 @@ pub struct McpServerConfig {
     pub command: Option<String>,
 
     /// Arguments to the executable. e.g. `["-y", "@modelcontextprotocol/server-brave-search"]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
 
     /// Names of environment variables this server needs (secrets). Resolved by
     /// name at spawn and injected into the child, which otherwise gets only a
     /// basic environment. NEVER put secret *values* here — names only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
 
     /// How long one tool call may run, in seconds. Without it the general tool
@@ -66,11 +69,26 @@ pub struct McpServerConfig {
     pub deny_tools: Vec<String>,
 
     /// Set false to keep an entry in the manifest but skip launching it.
+    #[serde(skip_serializing_if = "Clone::clone")]
     pub enabled: bool,
 
     /// Headers for every HTTP request, e.g. `Authorization = "Bearer ${TOKEN}"`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+
+    /// The id under which the server's sign-in server knows Ocean, if it does not
+    /// take up new programs by itself. It is not a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+
+    /// What the login may do, instead of what the server asks for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+
+    /// The port the browser returns to after the sign-in, if the sign-in server
+    /// knows Ocean by one exact address: `http://localhost:<port>/callback`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<NonZeroU16>,
 
     /// Not a setting: `[web_search]` sends queries here. They go to exactly this
     /// address, so no redirect is followed.
@@ -92,6 +110,9 @@ impl Default for McpServerConfig {
             deny_tools: Vec::new(),
             enabled: true,
             headers: BTreeMap::new(),
+            client_id: None,
+            scopes: Vec::new(),
+            callback_port: None,
             web_search: false,
         }
     }
@@ -99,7 +120,7 @@ impl Default for McpServerConfig {
 
 impl McpServerConfig {
     /// Where the server is, if it is reached over HTTP.
-    pub(crate) fn address(&self) -> Option<&str> {
+    pub fn address(&self) -> Option<&str> {
         let command = self.command.as_deref();
         self.url
             .as_deref()
@@ -111,10 +132,26 @@ impl McpServerConfig {
         (self.address().or(self.command.as_deref()), &self.args)
     }
 
+    /// Whether the entry itself says how to log in, so that no sign-in is needed.
+    pub(crate) fn has_login(&self) -> bool {
+        let address = self.address().and_then(|address| address.parse().ok());
+        !self.headers.is_empty()
+            || address.is_some_and(|address: reqwest::Url| {
+                !address.username().is_empty() || address.password().is_some()
+            })
+    }
+
     /// How long one call may run, if the entry says so.
     pub(crate) fn call_limit(&self) -> Option<Duration> {
         self.timeout_secs
             .map(|secs| Duration::from_secs(secs.get().into()))
+    }
+
+    /// The names of the variables whose values the server needs.
+    pub fn variables(&self) -> Vec<&str> {
+        let headers = self.headers.values().filter_map(|value| named_value(value));
+        let env = self.env.iter().map(String::as_str);
+        env.chain(headers.map(|(_, name)| name)).collect()
     }
 
     /// Refuse settings that cannot work. An entry that is turned off only needs
@@ -137,10 +174,16 @@ impl McpServerConfig {
             given(&self.url) || given(&self.command),
             "it needs a `url` or a `command`"
         );
+        let signs_in =
+            self.client_id.is_some() || !self.scopes.is_empty() || self.callback_port.is_some();
         let Some(address) = self.address() else {
             ensure!(
                 self.headers.is_empty(),
                 "`headers` are for a server with a `url`"
+            );
+            ensure!(
+                !signs_in,
+                "`client_id`, `scopes` and `callback_port` are for a server with a `url`"
             );
             return Ok(());
         };
@@ -161,6 +204,15 @@ impl McpServerConfig {
                 .all(|value| named_value(value).is_some()),
             "a value is written out in `headers`; put it into tools.env and name it here, as in \
              \"Bearer ${{NAME}}\""
+        );
+        ensure!(
+            !(signs_in && self.has_login()),
+            "`client_id`, `scopes` and `callback_port` are for a sign-in in the browser, and it \
+             has a login already"
+        );
+        ensure!(
+            self.client_id.as_deref() != Some(""),
+            "`client_id` is empty"
         );
         Ok(())
     }
@@ -208,6 +260,10 @@ impl McpServerConfig {
         }
         Ok(headers)
     }
+}
+
+fn is_default(kind: &McpTransportKind) -> bool {
+    *kind == McpTransportKind::default()
 }
 
 /// Anything else in a name, above all `__`, would make `mcp__<name>__<tool>`
@@ -346,6 +402,17 @@ mod tests {
                 "url = \"https://a.test\"\nheaders = {\"a hunter2\" = \"${B}\"}",
                 "name of a header",
             ),
+            ("command = \"npx\"\nclient_id = \"hunter2\"", "`url`"),
+            ("command = \"npx\"\nscopes = [\"hunter2\"]", "`url`"),
+            ("url = \"https://a.test\"\nclient_id = \"\"", "`client_id`"),
+            (
+                "url = \"https://a.test\"\ncallback_port = 1\nheaders = {A = \"${B}\"}",
+                "has a login already",
+            ),
+            (
+                "url = \"https://user:hunter2@a.test\"\nclient_id = \"hunter2\"",
+                "has a login already",
+            ),
         ] {
             let problem = remote(toml).check().unwrap_err().to_string();
             assert!(problem.contains(expected), "{toml}: {problem}");
@@ -357,6 +424,20 @@ mod tests {
             cfg.name = name.into();
             let problem = cfg.check().unwrap_err().to_string();
             assert!(problem.contains("`name`"), "{name:?}: {problem}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_can_be_prepared_in_the_settings() {
+        let cfg = remote(
+            "url = \"https://a.test\"\nclient_id = \"1.2\"\nscopes = [\"a:read\"]\ncallback_port = 3118",
+        );
+        cfg.check().unwrap();
+        assert!(!cfg.has_login());
+        assert_eq!(cfg.callback_port, NonZeroU16::new(3118));
+        for port in ["0", "70000"] {
+            let toml = format!("name = \"x\"\ncallback_port = {port}");
+            assert!(toml::from_str::<McpServerConfig>(&toml).is_err(), "{port}");
         }
     }
 
@@ -392,6 +473,9 @@ mod tests {
                 .to_string();
             assert!(problem.contains("tools.env") && !problem.contains("hunter2"));
         }
+        let mut both = with("Bearer ${TOKEN}");
+        both.env = vec!["KEY".into()];
+        assert_eq!(both.variables(), ["KEY", "TOKEN"]);
         let error = with("Bearer ${OTHER}").resolve_headers(lookup).unwrap_err();
         assert_eq!(error.to_string(), "OTHER has no value");
     }

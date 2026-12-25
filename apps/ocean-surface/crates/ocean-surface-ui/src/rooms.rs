@@ -41,6 +41,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
+use crate::device::Device;
 use crate::older::{BeforeInsert, OlderRows};
 use crate::permission::PermissionDetail;
 
@@ -767,6 +768,7 @@ pub struct Rooms {
     /// origin learned at bootstrap (phone-via-tunnel resolves it asynchronously,
     /// so we must read it live at request time, not snapshot it at construction).
     pub url: RwSignal<String>,
+    pub(crate) device: Device,
     /// All persistent rooms (from `GET /v1/rooms/persistent`).
     pub list: RwSignal<Vec<Room>>,
     /// Whether the first `fetch_rooms` has resolved (success or failure). Starts
@@ -968,17 +970,18 @@ impl Rooms {
     /// always targets the origin resolved by bootstrap. Room collaboration is
     /// daemon-native text; LiveKit state is intentionally outside this type.
     pub fn new(daemon: &crate::daemon::Daemon) -> Self {
-        Self::with_url(daemon.url)
+        Self::with_url(daemon.url, daemon.device)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(url: &str) -> Self {
-        Self::with_url(RwSignal::new(url.into()))
+        Self::with_url(RwSignal::new(url.into()), Device::new())
     }
 
-    fn with_url(url: RwSignal<String>) -> Self {
+    fn with_url(url: RwSignal<String>, device: Device) -> Self {
         Self {
             url,
+            device,
             list: RwSignal::new(Vec::new()),
             rooms_loaded: RwSignal::new(false),
             rooms_loading: RwSignal::new(false),
@@ -2839,10 +2842,16 @@ impl Rooms {
             {
                 Ok(req) => match req.send().await {
                     Ok(resp) if resp.ok() => Ok(()),
-                    Ok(resp) => Err(format!(
-                        "message failed: {}",
-                        resp.text().await.unwrap_or_default()
-                    )),
+                    Ok(resp) => {
+                        if resp.status() == 403 {
+                            // This device may have lost the right to send.
+                            me.device.look_for_computer();
+                        }
+                        Err(format!(
+                            "message failed: {}",
+                            resp.text().await.unwrap_or_default()
+                        ))
+                    }
                     Err(err) => Err(format!("message post error: {err}")),
                 },
                 Err(err) => Err(format!("message encode error: {err}")),
@@ -2936,6 +2945,9 @@ impl Rooms {
             let mut reconnecting = false;
 
             loop {
+                if reconnecting {
+                    me.device.find_computer().await;
+                }
                 if !me.room_is_current(generation_id, &key) {
                     break;
                 }
@@ -7478,7 +7490,7 @@ mod tests {
     #[test]
     fn owner_responses_retire_on_origin_switch_and_newer_read() {
         let url = RwSignal::new("https://old.example".into());
-        let rooms = Rooms::with_url(url);
+        let rooms = Rooms::with_url(url, Device::new());
         let owner = |id: &str, name: &str| OwnerIdentity {
             participant_id: id.into(),
             display_name: name.into(),
@@ -7515,7 +7527,7 @@ mod tests {
         let owner = Owner::new();
         owner.set();
         let url = RwSignal::new("https://first.example".to_string());
-        let rooms = Rooms::with_url(url);
+        let rooms = Rooms::with_url(url, Device::new());
         let ticket = RwSignal::new(1_u64);
         let slot = RwSignal::new(None::<String>);
         rooms.open_key.set(Some("room-a".into()));
@@ -7573,7 +7585,7 @@ mod tests {
         let owner = Owner::new();
         owner.set();
         let url = RwSignal::new("https://first.example".to_string());
-        let rooms = Rooms::with_url(url);
+        let rooms = Rooms::with_url(url, Device::new());
         let message: RoomMessage = serde_json::from_str(r#"{"seq":7,"author_id":"ada","author_kind":"human","kind":"message","body":"root","created_at":"2026-10-04T05:33:00Z"}"#).unwrap();
         rooms.transcript.set(vec![message]);
         rooms.open_key.set(Some("previous".into()));
