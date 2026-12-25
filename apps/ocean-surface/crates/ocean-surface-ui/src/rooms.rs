@@ -67,6 +67,9 @@ pub enum RoomParticipantKind {
     Bot,
     Tool,
     System,
+    /// A program that a person brought into the room. It writes, and nothing
+    /// wakes it.
+    Service,
 }
 
 impl RoomParticipantKind {
@@ -81,6 +84,7 @@ impl RoomParticipantKind {
             RoomParticipantKind::Bot => view! { <crate::icons::Cog /> }.into_any(),
             RoomParticipantKind::Tool => view! { <crate::icons::Wrench /> }.into_any(),
             RoomParticipantKind::System => view! { <crate::icons::Spark /> }.into_any(),
+            RoomParticipantKind::Service => view! { <crate::icons::Puzzle /> }.into_any(),
         }
     }
 
@@ -94,6 +98,7 @@ impl RoomParticipantKind {
             RoomParticipantKind::Bot => "bot",
             RoomParticipantKind::Tool => "tool",
             RoomParticipantKind::System => "system",
+            RoomParticipantKind::Service => "service",
         }
     }
 }
@@ -5262,6 +5267,16 @@ pub(crate) fn livekit_token_path_for_room(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mirrors `ocean_core::RoomParticipantKind`: with one kind missing here, no
+    /// room that has such a member opens.
+    #[test]
+    fn every_kind_of_member_is_known() {
+        for kind in ["human", "agent", "bot", "tool", "system", "service"] {
+            let known: RoomParticipantKind = serde_json::from_value(kind.into()).unwrap();
+            assert_eq!(known.label(), kind);
+        }
+    }
 
     #[test]
     fn workspace_patch_status_maps_codes_and_statuses_to_sentences() {

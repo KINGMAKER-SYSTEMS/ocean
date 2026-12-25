@@ -155,6 +155,10 @@ public attack surface.
 
 ## Revisions
 
+- **2026-12-23 — connected devices may "always allow".** Operator ruling: a device
+  that the owner connected answers with allow once, always allow (that tool, until
+  the run ends or the device is removed) and deny. This replaces the part of the
+  ruling below that keeps it to allow and deny.
 - **2026-07-19 — Phase 1 accepted + implemented.** Operator ruling: proceed
   with the recommended answers to Q1–Q4 (notification body is tool name
   only; Phase 3 push gated behind the posture floor; compact UI keeps

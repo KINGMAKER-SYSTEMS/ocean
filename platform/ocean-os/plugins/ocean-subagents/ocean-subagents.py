@@ -867,7 +867,8 @@ class DaemonClient:
 
     def session_detail(self, session_id: str) -> dict[str, Any]:
         quoted = urllib.parse.quote(session_id, safe="")
-        session = self.request("GET", f"/v1/sessions/{quoted}").get("session")
+        # The newest messages are enough, and a long session is many MB.
+        session = self.request("GET", f"/v1/sessions/{quoted}?limit=200").get("session")
         return session if isinstance(session, dict) else {}
 
     def worker_agent(self) -> dict[str, Any]:

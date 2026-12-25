@@ -402,7 +402,7 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 - `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`. `/v1/browser/screencast` and `/v1/browser/input` take an optional `session_id` and attach only to that session's Chrome; omit it and they follow the most recently active session. A session with no live browser answers `no-browser`. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; locally it is copied into each session's private profile, without the files of a running Chrome, and is never written to, so every session starts with its logins; an everyday Chrome profile is refused. On the remote backend it names a profile on the pool host.
 - `remote` (always per session; `local_mode` is ignored): the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back `release_after_turn_secs` after the session's last turn finished (Ocean has no "session ended" event, so this stands in for it; a later turn simply leases again), when the browser idles out, or when the daemon stops. `/v1/browser/screencast` and `/v1/browser/input` report `no-browser` in this mode, even if a Chrome from an earlier shared-mode run is still open. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}` (`api_key` also works); it is never set in `ocean.toml`.
 - With `remote`, every session turn also gets the `desktop_*` tools (screenshot, click, move, drag, type, key, scroll) for the whole leased computer, not only its browser page; with `phones = true` it also gets the `phone_*` tools, and the phone is leased the first time one runs. They are plain HTTP to the pool and work in default builds. Their errors start with `desktop_` or `phone_` followed by `host_unavailable:`, `busy:`, `invalid_request:`, `action_failed:` or `operator_control:`. The phone, and a computer only the `desktop_*` tools used, are given back after `idle_secs` unused or `release_after_turn_secs` after the session's last turn, and at daemon shutdown. The pool must be new enough to have these routes: against an older pool the tools answer `desktop_host_unavailable:` / `phone_host_unavailable:` and say to update the pool.
-- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
+- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser. An agent copies a file that is to stay: the folder is part of the state folder, so it cannot move or delete files there, the file routes do not open them, and the copies of Ocean's data leave them out. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
@@ -442,6 +442,10 @@ headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
 
 A session keeps every message. When a long one outgrows its model, a turn hides the oldest messages from the model in one step, with a note in their place that repeats the latest request among them; they stay in the file and in every client. A step leaves about a third of the budget: the smallest of 75% of the window without the reply, 300,000 tokens, and 90% of the size at which the provider starts to charge more. Models with a window under 64,000 tokens are sent old tool output blanked instead. Session files are never deleted for their age, unless you set `OCEAN_SESSION_TTL_DAYS` to a number of days. If two files have the same session id, Ocean uses the newest. It renames the other to `<id>.json.kept-<ms>`, in the same folder, unless all its messages are in the newest too.
+
+So the `sessions` folder only grows, and pictures take most of the room; `du -sh` shows how much. To free some, set `OCEAN_SESSION_TTL_DAYS`, or stop the daemon and delete the files of single chats. A `.kept-` file stays until you delete it.
+
+The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit. The chat keeps them all.
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
@@ -745,8 +749,10 @@ plugins and browsers.
 A second signal while the daemon waits for its turns ends it at once with code 75,
 and so does a stage 2 that takes too long all the same. The daemon first kills the
 shell commands that its turns wait for, so that none of them goes on beside a
-second try. What a command had left running in the background stays, and so does the
-program of a hook that has not ended yet.
+second try. Every other program goes on until it ends by itself: what a command had
+left running in the background, the program of a hook, the program of a turn on a
+native command-line agent, and `git` and `ssh` of the offshore and device tools. A
+private browser goes on until the next start ends it.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
@@ -1351,6 +1357,11 @@ Removing it does not take back an approval that was used, text that it added to 
 turn somebody else started, or its messages in rooms: agents that already answer
 those go on. So do helpers that one of its turns started, and programs that a turn
 left running in the background.
+
+What a turn started in the browser goes on too: a running download, the folder
+chosen for downloads, and a network capture. In the shared browser a capture keeps
+what every tab loads, for every chat to read, until that Chrome or Ocean ends. Close
+that Chrome to stop it.
 
 A request that is still on its way in then gets `401` with
 `"error": "device_not_connected"`. When the door closes or Ocean stops, it gets

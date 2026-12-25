@@ -11,6 +11,7 @@ import threading
 import time
 import tomllib
 import unittest
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -213,7 +214,8 @@ class FakeDaemon:
                         self.reply(200, {"ok": True, "agent": owner.worker})
                     return
                 if self.path.startswith("/v1/sessions/"):
-                    session_id = self.path.rsplit("/", 1)[1]
+                    session_id, _, query = self.path.rsplit("/", 1)[1].partition("?")
+                    limit = int(urllib.parse.parse_qs(query)["limit"][0])
                     if owner.sessions_unreadable:
                         self.reply(500, {"ok": False, "error": "session could not be read"})
                         return
@@ -221,7 +223,7 @@ class FakeDaemon:
                         if session_id not in owner.sessions:
                             self.reply(404, {"ok": False, "error": "session not found"})
                             return
-                        transcript = list(owner.sessions[session_id])
+                        transcript = list(owner.sessions[session_id])[-limit:]
                         active = [
                             item["request_id"]
                             for item in owner.requests.values()
