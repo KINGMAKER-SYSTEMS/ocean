@@ -1,6 +1,6 @@
-//! Hides keys and tokens in text before it is shown or logged.
+//! Hides keys and tokens in text before it is shown, logged or saved.
 //!
-//! Ported from Freefall's `freefall/redact.py`. A server's error can echo the
+//! Ported from Freefall's `freefall/redact.py` (MIT, see `NOTICE.md`). A server's error can echo the
 //! request back: the key in a `?key=` query, an `Authorization` header, or the
 //! raw key. [`redact`] replaces the values it is given and common token shapes
 //! with [`MARK`] and keeps the rest, so an error stays useful.
@@ -11,9 +11,7 @@
 
 use std::sync::LazyLock;
 
-use fancy_regex::{Captures, Regex};
-
-use crate::pycompat::pattern::{Flags, translate};
+use fancy_regex::{Captures, Regex, RegexBuilder};
 
 pub const MARK: &str = "[redacted]";
 
@@ -25,15 +23,13 @@ pub const MAX_SCAN: usize = 64 * 1024;
 
 /// Auth schemes besides Bearer and Basic. The token is the word after the
 /// scheme, not the scheme itself.
-const AUTH_SCHEMES: &str =
-    r"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)";
+const AUTH_SCHEMES: &str = r"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)";
 
 fn regex(pattern: &str, ignore_case: bool) -> Regex {
-    let flags = Flags {
-        ignore_case,
-        ..Flags::default()
-    };
-    Regex::new(&translate(pattern, flags)).unwrap_or_else(|e| panic!("pattern {pattern:?}: {e}"))
+    RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .unwrap_or_else(|e| panic!("pattern {pattern:?}: {e}"))
 }
 
 /// Each pattern, and what stands between a kept group 1 and [`MARK`]; `None`
@@ -43,7 +39,10 @@ static PATTERNS: LazyLock<Vec<(Regex, Option<&str>)>> = LazyLock::new(|| {
     let shape = |pattern: &str| (regex(pattern, false), None);
     vec![
         // Authorization: Bearer <token>, Basic <token>
-        (regex(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", true), Some(" ")),
+        (
+            regex(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", true),
+            Some(" "),
+        ),
         // Authorization: <known scheme> <token>
         any_case(&format!(
             r#"(authorization"?\s*[:=]\s*"?{AUTH_SCHEMES}\s+)[^\s"',;&}}]{{6,}}"#
@@ -61,7 +60,9 @@ static PATTERNS: LazyLock<Vec<(Regex, Option<&str>)>> = LazyLock::new(|| {
             r#"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)(?!Bearer\b|Basic\b|{AUTH_SCHEMES}\b)[^\s"',;&}}]{{6,}}"#
         )),
         // Signature=... in a message, and Azure connection-string secrets
-        any_case(r#"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}]{6,}"#),
+        any_case(
+            r#"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}]{6,}"#,
+        ),
         // OpenAI, OpenRouter and Anthropic keys
         shape(r"\bsk-[A-Za-z0-9_\-]{8,}"),
         // Slack tokens
@@ -116,14 +117,18 @@ fn sub(pattern: &Regex, text: &str, replace: impl Fn(&Captures<'_, str>) -> Stri
 }
 
 fn first_chars(text: &str, count: usize) -> &str {
-    text.char_indices().nth(count).map_or(text, |(end, _)| &text[..end])
+    text.char_indices()
+        .nth(count)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 /// `user:password@` in a URL. The password may hold `/` or `@`, so this hides
 /// from the first `://` to the last `@` of the word.
 fn hide_url_credentials(word: &str) -> String {
     match (word.find("://"), word.rfind('@')) {
-        (Some(start), Some(at)) if at >= start + 3 => format!("{}://{MARK}{}", &word[..start], &word[at..]),
+        (Some(start), Some(at)) if at >= start + 3 => {
+            format!("{}://{MARK}{}", &word[..start], &word[at..])
+        }
         _ => word.to_string(),
     }
 }
@@ -196,8 +201,8 @@ pub fn hide_long_tokens(text: &str) -> String {
         let before = &text[..whole.start()];
         let label_from = before.char_indices().rev().nth(39).map_or(0, |(at, _)| at);
         // An engine error here means "not an id", so the run can still be hidden.
-        let is_id =
-            SUPPORT_ID.is_match(run).unwrap_or(false) || ID_LABEL.is_match(&before[label_from..]).unwrap_or(false);
+        let is_id = SUPPORT_ID.is_match(run).unwrap_or(false)
+            || ID_LABEL.is_match(&before[label_from..]).unwrap_or(false);
         let masked = run.contains("****") && run.contains(|c: char| c.is_ascii_alphanumeric());
         let secret = masked
             || run.split(['-', '_', '*', '+', '/', '=']).any(looks_random)

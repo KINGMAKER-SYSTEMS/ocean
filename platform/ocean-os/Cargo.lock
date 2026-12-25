@@ -3821,6 +3821,7 @@ name = "ocean-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "fancy-regex 0.20.2",
  "serde",
  "serde_json",
  "similar",
@@ -3923,6 +3924,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-screen-capture-kit",
+ "ocean-core",
  "ocean-protocol",
  "ocean-runtime",
  "regex",

@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use fancy_regex::Regex;
+use ocean_core::redact::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -21,7 +22,6 @@ use crate::core::{Hands, Look};
 use crate::lines::commands::{Command, Elements, NAME_KEYS, Parsed, element_name, parse_line, quote};
 use crate::lines::elements::ElementTable;
 use crate::pycompat::text::is_printable;
-use crate::redact::redact;
 
 pub const MAX_STEPS: usize = 40;
 /// How often the screen is read again while a step's control is not there yet.

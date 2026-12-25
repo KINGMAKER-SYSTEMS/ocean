@@ -27,7 +27,8 @@ under the project license.
 ## Freefall
 
 `ocean-hands` copies the command-line grammar, its tests, and the Python text
-rules it depends on from the MIT-licensed Freefall project:
+rules it depends on from the MIT-licensed Freefall project, and
+`crates/ocean-core/src/redact.rs` is a port of one of its files:
 
 - Upstream: <https://github.com/walidboulanouar/freefall>
 - Revision: `67d3757`
