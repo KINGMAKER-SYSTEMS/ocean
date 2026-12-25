@@ -1071,6 +1071,15 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/mcp/servers", get(tool_servers::list))
+        .route("/v1/mcp/reload", post(tool_servers::reload))
+        .route("/v1/mcp/servers/{name}/test", post(tool_servers::test))
+        .route(
+            "/v1/mcp/servers/{name}/login",
+            get(tool_servers::login)
+                .post(tool_servers::begin_login)
+                .put(tool_servers::paste),
+        )
+        .route("/v1/mcp/servers/{name}/logout", post(tool_servers::logout))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route("/v1/devices", get(devices::routes::list))
         .route(
@@ -2306,6 +2315,12 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/memory",
         "GET /v1/lsp",
         "GET /v1/mcp/servers",
+        "POST /v1/mcp/reload",
+        "POST /v1/mcp/servers/{name}/test",
+        "POST /v1/mcp/servers/{name}/login",
+        "GET /v1/mcp/servers/{name}/login",
+        "PUT /v1/mcp/servers/{name}/login",
+        "POST /v1/mcp/servers/{name}/logout",
         "POST /v1/debug/{operation}",
         "GET /v1/devices",
         "GET /v1/devices/access",
@@ -2515,6 +2530,12 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/memory",
             "GET /v1/lsp",
             "GET /v1/mcp/servers",
+            "POST /v1/mcp/reload",
+            "POST /v1/mcp/servers/{name}/test",
+            "POST /v1/mcp/servers/{name}/login",
+            "GET /v1/mcp/servers/{name}/login",
+            "PUT /v1/mcp/servers/{name}/login",
+            "POST /v1/mcp/servers/{name}/logout",
             "POST /v1/debug/{operation}",
             "GET /v1/devices",
             "GET /v1/devices/access",
@@ -35445,17 +35466,18 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 193 = 158 (through local background Ollama preloading, #1026) plus
+        // 199 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
         // eight owner routes for connected devices, the four routes of
-        // session_inspect, the tool server list, GET /v1/host-sessions, the list of
-        // running turns with the route that takes an entry off it, the two message
-        // reads, the two message cancels and the two undo routes.
+        // session_inspect, the tool server list with the six routes that
+        // reload, test and sign in to tool servers, GET /v1/host-sessions, the
+        // list of running turns with the route that takes an entry off it, the
+        // two message reads, the two message cancels and the two undo routes.
         assert_eq!(
             banner.len(),
-            193,
+            199,
             "route baseline changed; review the manifest"
         );
 

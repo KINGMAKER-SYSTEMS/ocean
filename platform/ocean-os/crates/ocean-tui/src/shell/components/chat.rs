@@ -3576,6 +3576,7 @@ impl ChatComponent {
             "/diff" => Some(Action::Inspect(Topic::Changes)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
+            "/mcp" => Some(Action::Mcp(args.to_string())),
             "/image" => {
                 let path = if args.trim().is_empty() {
                     self.latest_image()
@@ -7926,6 +7927,15 @@ mod tests {
         assert!(
             matches!(chat.run_slash("/rename", "  New project title  "), Some(Action::SetSessionTitle(title)) if title == "New project title")
         );
+    }
+
+    #[test]
+    fn slash_mcp_hands_over_the_whole_line() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/mcp", "test notes"),
+            Some(Action::Mcp(line)) if line == "test notes"
+        ));
     }
 
     #[test]
