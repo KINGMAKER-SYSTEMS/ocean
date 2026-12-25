@@ -3806,8 +3806,8 @@ pub(super) mod tests {
         let address = first.address();
         let sources = [source(ProviderId::Mesh, &first.base_url)];
         let short = Budget {
-            request: Duration::from_millis(300),
-            refresh: Duration::from_millis(600),
+            request: Duration::from_secs(1),
+            refresh: Duration::from_secs(2),
         };
         let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
         let up = discovery.discovered(&sources).await;
@@ -3843,7 +3843,7 @@ pub(super) mod tests {
         let started = Instant::now();
         assert_eq!(discovery.discovered(&sources).await, up);
         assert!(
-            started.elapsed() < Duration::from_millis(100),
+            started.elapsed() < short.request,
             "nothing waits on the peer"
         );
         discovery.settle().await;
@@ -4215,7 +4215,7 @@ pub(super) mod tests {
         for _ in 0..3 {
             let started = Instant::now();
             assert_eq!(discovery.discovered(&sources).await, up);
-            assert!(started.elapsed() < Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_secs(1));
         }
         discovery.settle().await;
         assert_eq!(

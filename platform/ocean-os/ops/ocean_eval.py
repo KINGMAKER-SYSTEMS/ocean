@@ -638,7 +638,8 @@ def mutate(port, member, path, data):
 def wait_for_daemon(child, port, member):
     while child.poll() is None:
         try:
-            with daemon_connection(port, member) as connection:
+            # It listens before it answers. The case's deadline limits the wait.
+            with daemon_connection(port, member, timeout=None) as connection:
                 health = request(connection, "GET", "/health")
             if health.get("service") != "ocean-daemon":
                 raise EvalError("candidate did not identify as ocean-daemon")

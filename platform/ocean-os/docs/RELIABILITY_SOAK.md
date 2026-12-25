@@ -2,7 +2,7 @@
 
 The soak harness (`crates/ocean-daemon/tests/soak/mod.rs`, driven by
 `crates/ocean-daemon/tests/soak_faults.rs`) spawns the real `ocean-daemon`
-binary on an ephemeral loopback port with a disposable state directory, fronted
+binary on a free loopback port with a disposable state directory, fronted
 by a loopback Chat Completions stub behind a controllable loopback proxy. It
 makes no network or paid-provider calls and uses no real model. A seeded
 `Schedule` injects exactly one fault at a time; after each fault the harness
@@ -43,8 +43,8 @@ Resumed.
 
 Run from `platform/ocean-os`.
 
-Short mode (stub model, about two minutes with the defaults of 120 seconds and
-a fault every 30 seconds):
+Short mode (stub model, well under a minute): the default schedule has one fault
+of each kind and never waits between them.
 
 ```bash
 cargo test -p ocean-daemon --test soak_faults
@@ -57,8 +57,8 @@ killed or shut down while the turn is at the model, once and twice, with
 `on_restart` set to `resume` and to `stop`, and shut down while many turns are
 between two model rounds.
 
-Long mode (8 hours or more) runs the `#[ignore]`d `long_soak` test, which uses
-the same schedule and the same four faults as short mode:
+Long mode (8 hours or more) runs the `#[ignore]`d `long_soak` test: the same four
+faults, with the schedule's seconds in real time:
 
 ```bash
 OCEAN_SOAK_SECS=28800 OCEAN_SOAK_INTERVAL_SECS=600 \
@@ -70,9 +70,9 @@ it uses 28800.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `OCEAN_SOAK_SECS` | 120 | Schedule length in virtual seconds. |
+| `OCEAN_SOAK_SECS` | 150 | Schedule length in seconds, which only long mode waits out. |
 | `OCEAN_SOAK_INTERVAL_SECS` | 30 | One fault per interval. |
-| `OCEAN_SOAK_SEED` | 2199 | Seeds fault order; the same seed repeats the same plan. |
+| `OCEAN_SOAK_SEED` | 2199 | Seeds fault order; the same seed repeats the same plan. Every kind comes once before any comes again. |
 | `OCEAN_SOAK_REPORT_DIR` | test temp dir | Keeps the JSON report of every fault and outcome. |
 
 ## CI

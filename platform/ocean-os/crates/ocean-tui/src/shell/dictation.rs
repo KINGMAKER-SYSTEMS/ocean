@@ -281,6 +281,7 @@ struct CaptureSink {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)] // the stream's settings, one call
 fn build_stream<E>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,

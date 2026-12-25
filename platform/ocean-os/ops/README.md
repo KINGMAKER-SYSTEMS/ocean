@@ -71,9 +71,11 @@ for the daemon configuration boundary.
 ## Automatic patch releases
 
 `auto_release.py` evaluates the exact main commit and job results from its
-latest main-push `ci.yml` run. The decision requires all CI jobs to finish,
-including the scope job and both build jobs. CI's conditional build skips count
-as passing. Use the Auto release workflow's `dry_run` input to preview a tag.
+latest main-push `ci.yml` run. The run must be green, and `Build scope`,
+`Build Ocean` and `Build Surface` must have succeeded: a skipped one is not
+releasable. A new security advisory for a dependency also turns main red, and
+holds releases and daemon updates until the dependency is updated or `deny.toml`
+explains why it stays. Use the Auto release workflow's `dry_run` input to preview a tag.
 
 The [workflow handoff patch](patches/1009-auto-release.patch) adds the schedule
 and enables stable-tag dispatch in `release.yml`. The active Ocean immutable

@@ -1,6 +1,8 @@
 # Ocean OS — cargo-deny configuration (supply-chain audit gate).
 #
-# Runs in CI (`.github/workflows/ci.yml` → `deny` job) as `cargo deny check`:
+# Runs in the job `lint` of the repository-root `.github/workflows/ci.yml` as
+# `cargo deny check`. A pull request leaves the advisories to main: a new one
+# appears without any commit, and would stop every pull request at once.
 #   1. Licenses  — every crate in the tree must use an allowed license.
 #   2. Advisories — no known-vulnerable or unsound crates (RustSec DB).
 #   3. Sources   — only crates.io + the workspace are trusted.
@@ -15,8 +17,9 @@ no-default-features = false
 
 [advisories]
 version = 2
-# Vulnerabilities and unsound advisories are always errors in v2 — silence a
-# specific one by adding its RUSTSEC id here after review.
+# Vulnerabilities and unsound advisories are always errors in v2. Repair one with
+# `cargo update -p <crate>`. Add its id here only when no compatible version is
+# fixed, and say why Ocean is not exposed and what removes the entry.
 ignore = [
     # rsa 0.9.x — Marvin timing side-channel. No patched version exists upstream
     # (advisory: "No safe upgrade is available"). Reaches us only transitively
@@ -25,6 +28,31 @@ ignore = [
     # timing over the network. Re-check when RustCrypto/RSA#626 lands a
     # constant-time impl, then drop this ignore.
     "RUSTSEC-2023-0071",
+    # chrono is unmaintained, without a known defect. Every crate uses it, so
+    # leaving it for `jiff` or `time` is a project of its own.
+    "RUSTSEC-2026-0543",
+    # SQLite can show old process memory when a database lies beside a crafted
+    # `-wal` file. Ocean opens only its own databases and their copies, so only
+    # somebody who can already write those files can do it. Fixed in rusqlite
+    # 0.41, which needs Rust 1.89; drop this with the next raise of `rust-version`.
+    "RUSTSEC-2026-0459",
+    # crypto-bigint 0.5 (jsonwebtoken → p256, p384): timing of secret integers.
+    # Ocean verifies sign-in tokens with public keys and signs call tokens with
+    # HMAC, so it computes no secret there. Drop when jsonwebtoken moves to p256 0.14.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4 (jsonwebtoken → ed25519-dalek): wrong results of the
+    # AVX-512 code, which 4.1 compiles only with a nightly compiler. The
+    # toolchain is a pinned stable one. Drop with the same jsonwebtoken release.
+    "RUSTSEC-2026-0620",
+    # zip 0.6: the build script of webrtc-sys-build unpacks LiveKit's own release
+    # archive with it while Ocean is compiled. No program of Ocean contains it.
+    # Drop when LiveKit moves to zip 9.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
 ]
 # Yanked crates warn rather than fail (a yanked transitive dep shouldn't block a
 # hotfix); flip to "deny" once the tree is clean.

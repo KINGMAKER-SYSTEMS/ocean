@@ -77,6 +77,7 @@ pub async fn screencast_stream(
 /// Query string for `GET /v1/browser/screencast`. `session_id` is optional so
 /// the route contract matches the legacy-chromium backend.
 #[derive(Debug, Default, Deserialize)]
+#[allow(dead_code)] // the field exists for wire compatibility; the stub never reads it
 pub struct ScreencastQuery {
     #[serde(default)]
     pub session_id: Option<String>,

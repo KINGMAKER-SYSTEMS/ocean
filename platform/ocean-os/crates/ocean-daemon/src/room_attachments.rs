@@ -839,7 +839,9 @@ impl BlobDir {
             0,
         )?;
         let metadata = file.metadata()?;
-        if metadata.dev() != prior.st_dev as u64 || metadata.ino() != prior.st_ino {
+        #[allow(clippy::unnecessary_cast)] // macOS has an i32 here
+        let prior_dev = prior.st_dev as u64;
+        if metadata.dev() != prior_dev || metadata.ino() != prior.st_ino {
             return Err(std::io::Error::other("attachment entry changed"));
         }
         Ok(metadata)
@@ -992,9 +994,11 @@ impl BlobDir {
             0,
         )?;
         let metadata = file.metadata()?;
+        #[allow(clippy::unnecessary_cast)] // macOS has an i32 here
+        let prior_dev = prior.st_dev as u64;
         if !metadata.is_file()
             || metadata.len() != expected
-            || metadata.dev() != prior.st_dev as u64
+            || metadata.dev() != prior_dev
             || metadata.ino() != prior.st_ino
         {
             return Err(std::io::Error::other("attachment file changed"));

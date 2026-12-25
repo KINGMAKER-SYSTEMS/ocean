@@ -484,6 +484,11 @@ def validate_worker_result(text: str | None, truncated: bool) -> dict[str, Any]:
     return result
 
 
+def progress(status: str) -> int:
+    """How far a turn has come. It never goes back."""
+    return 2 if status in TERMINAL_STATES else 1 if status == "cancelling" else 0
+
+
 class JsonStore:
     def __init__(self, root: Path):
         self.root = root
@@ -626,6 +631,9 @@ class JsonStore:
             # A watchdog thread can settle one turn while `send` starts the next.
             # State read for the older turn must not overwrite the newer one.
             if expect_request is not None and run.get("request_id") != expect_request:
+                return json.loads(json.dumps(run))
+            # Nor may what one thread read before another recorded a cancellation or an end.
+            if expect_request is not None and progress(fields.get("status", run["status"])) < progress(run["status"]):
                 return json.loads(json.dumps(run))
             # Polling an unchanged run must not rewrite and fsync the whole file.
             if all(key in run and run[key] == value for key, value in fields.items()):
