@@ -192,7 +192,7 @@ finished, and a restart of Ocean does not change it. Meanwhile you can
 A turn with which [Ocean woke the chat](SESSION_MESSAGES.md#wakes) waits in the same way.
 Commands in the background and helpers go on in any case. After a cancel nothing wakes the
 chat for them: what they left comes with your next message. To stop them as well, use
-`/stop` once more.
+`/stop` once the terminal no longer shows the wait.
 
 A login without credit, a rejected login and a model outside the plan do not come back by
 themselves, so nothing waits for those.

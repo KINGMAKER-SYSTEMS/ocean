@@ -78,10 +78,14 @@ impl SessionMessages {
     }
 
     /// A person cancels what waits for a provider under this id. What it has sent goes on,
-    /// and the chat rests until somebody writes to it. False when nothing waits so.
+    /// and the chat rests until somebody writes to it. The same again changes nothing.
+    /// False when nothing waits so and nobody has cancelled that before.
     pub(crate) async fn stop_wait(self: &Arc<Self>, id: RequestId) -> anyhow::Result<bool> {
         let is_it = move |row: &SessionMessage| row.id == id || row.turn_id == id;
-        self.end_wait(is_it, SessionMessage::CANCELLED).await
+        Ok(self.end_wait(is_it, SessionMessage::CANCELLED).await?
+            || self
+                .with_store(move |store| store.rests_after_cancel(id))
+                .await?)
     }
 
     /// The session goes on without what waits in it.

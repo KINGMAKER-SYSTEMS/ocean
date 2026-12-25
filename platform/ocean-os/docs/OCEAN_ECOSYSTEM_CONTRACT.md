@@ -248,7 +248,7 @@ in the list. That includes its [jobs](SESSION_MESSAGES.md#jobs), whose `kind` is
 `job`. `POST /v1/requests/{id}/cancel` stops the turn and does the same for its
 session, but its jobs go on. For a message that [waits for a
 provider](SESSION_MESSAGES.md#waiting-for-a-provider) it ends only that wait, and what the
-message has sent goes on. A message stays `running` until its turn has stopped.
+message has sent goes on, also when the same cancel comes again. A message stays `running` until its turn has stopped.
 
 A turn of the terminal, Zed or the Surface clients can send [helpers](SESSION_MESSAGES.md#helpers).
 Its message is then `waiting`, without a result, until they have reported, and ends with

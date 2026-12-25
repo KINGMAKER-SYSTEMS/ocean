@@ -323,7 +323,7 @@ impl Outcome {
     }
 
     /// The same for a message that has had a turn: it waits for what that has sent.
-    fn after_a_turn(mut self) -> Self {
+    pub(crate) fn after_a_turn(mut self) -> Self {
         if let Self::Finished { of_turn, .. } = &mut self {
             *of_turn = true;
         }
@@ -1182,8 +1182,8 @@ impl SessionMessages {
     }
 
     /// Stop the message of this id while no turn of it runs. If it waits for a provider,
-    /// that is over and what it has sent goes on; any other one stops with all beneath
-    /// it. False when there is nothing to stop.
+    /// that is over and what it has sent goes on, also when the caller repeats this; any
+    /// other one stops with all beneath it. False when there is nothing to stop.
     async fn stop_resting(self: &Arc<Self>, id: RequestId) -> bool {
         match self.stop_wait(id).await {
             Ok(true) => true,

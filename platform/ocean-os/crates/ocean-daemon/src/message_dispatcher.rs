@@ -221,13 +221,19 @@ async fn start(
     let SavedRequest {
         request, device, ..
     } = saved;
+    let has_waited = claim.has_waited();
     let claim = Some(claim);
     match turn_continuation::admit(&state, request, permit, lease, claim, device).await {
         Ok(_) => true,
         Err(refusal) if [NOT_SAVED, LOOKUP_FAILED].contains(&refusal.as_str()) => false,
         Err(refusal) => {
             tracing::warn!(message_id = %id, refusal, "a message cannot start");
-            messages.end(id, Outcome::not_admitted(&refusal)).await;
+            let mut outcome = Outcome::not_admitted(&refusal);
+            if has_waited {
+                // It can have been settled already, and then it waits for what it has sent.
+                outcome = outcome.after_a_turn();
+            }
+            messages.end(id, outcome).await;
             messages.is_saved(id)
         }
     }

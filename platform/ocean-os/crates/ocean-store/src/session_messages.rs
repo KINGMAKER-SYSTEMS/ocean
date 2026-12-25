@@ -93,6 +93,8 @@ const COMPLETE: &str = "
         ON session_messages (parent_id) WHERE parent_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS session_messages_owed
         ON session_messages (from_session) WHERE reply = 'owed';
+    CREATE INDEX IF NOT EXISTS session_messages_told
+        ON session_messages (reply_turn) WHERE reply_turn IS NOT NULL;
     CREATE INDEX IF NOT EXISTS session_messages_sent
         ON session_messages (from_session, created_ms)
         WHERE from_session IS NOT NULL AND kind <> 'job';

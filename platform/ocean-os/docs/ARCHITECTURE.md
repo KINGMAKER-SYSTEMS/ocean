@@ -180,8 +180,11 @@ types in takes over a person's chat. A wake (`agentsworld-wake`,
 `ocean-daemon-restart` for a turn the daemon carries on after a restart, and
 `ocean-wake` for one it starts because a [job or a helper of the chat has
 ended](SESSION_MESSAGES.md#wakes)) runs as the chat it arrives in: name, client text and tools stay, and so does the cached
-start of the prompt. Structural edits are the exception: a Surface chat has them
-only in turns the person sent, because each needs that person's preview and click.
+start of the prompt. Two kinds of tools are the exception, because each call needs an
+answer that only the person can give: a Surface chat has structural edits only in turns the
+person sent, and a chat has the [owner's machines](DEVICE_ACTIONS.md) only in those. What a
+provider caches begins with the tools, so a wake in a chat that has one of the two reads
+the whole chat without the cache.
 `GET /health` reports the level of names a daemon knows as `clients`.
 
 What the agent is told is a short text of facts, `ocean-core/src/clients/*.md`:

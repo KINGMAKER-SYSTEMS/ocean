@@ -123,7 +123,7 @@ has the full contract of what is `built`.
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
 | `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
-| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs. While no turn of a message runs, it ends the wait for a provider, and what the message has sent goes on. A message that waits for no provider it stops like the next call | `built` |
+| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs. While no turn of a message runs, it ends the wait for a provider, and what the message has sent goes on. The same call again changes nothing. Any other message without a turn it stops like the next call | `built` |
 | `POST /v1/requests/{id}/start` | Lets a message go on now that waits for a provider, with another model if `model_id` names one | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
 | `POST /v1/messages/cancel` | Stops everything that one session has running or waiting, jobs too | `built` |
@@ -246,8 +246,9 @@ brings it when that turn has ended.
 
 The [jobs](#jobs) go on in every case, and the helpers in all but the last one. While a
 helper is at work, the message stays open for it. It ends when that is done, unless a wake
-with the results goes on with it. A second cancel, or Stop where the chat no longer waits,
-stops the helpers too.
+with the results goes on with it. The same cancel again changes nothing. What stops the
+helpers too is a stop of the chat: `/stop` where the chat no longer waits, or
+`POST /v1/messages/cancel`.
 
 Clients read what waits in `GET /v1/running`, for a chat that Ocean had woken with
 `wake: true`. `GET /v1/agent/events` has the event `ocean.turn_waiting` before the turn
@@ -256,9 +257,11 @@ ends and at every change, with `null` when the chat no longer waits.
 ### What a person types into the session of a helper
 
 What a person types into the waiting session of a helper is an ordinary turn. It does
-not finish the task, and it does not get the results that the task waits for. When a
-person stops a session, everything that it has running or waiting stops too, with all
-tasks beneath.
+not finish the task, and it does not get the results that the task waits for. The time of
+the task goes on meanwhile. So when that turn waits for a provider, it does not hold the
+task up: the first result for the task wakes the session, and that ends the wait as the
+next message would. When a person stops a session, everything that it has running or
+waiting stops too, with all tasks beneath.
 
 ## Wakes
 
@@ -555,19 +558,21 @@ before it left `running`.
 
 `session_messages` in `/health` says what a daemon knows: 4 and more the queue, 6 and more
 the wait for a provider, 7 and more wakes, helpers and questions. An older one opens the
-same files. It leaves alone what it does not know, and no helper gets more rights there
-than it had.
+same files; the first one is level 1. It leaves alone what it does not know, and no helper
+gets more rights there than it had, except on level 3, which goes on with a running task
+with every tool that the agent lists. Level 1 to 3 do not know the states `queued` and
+`waiting`, and refuse a request with the id of such a message.
 
 | What it finds | What it does | What the next Ocean of level 7 does |
 | --- | --- | --- |
-| A task of a helper | From level 4 on it starts or resumes it with the saved list of tools, but without a shell. An agent that lists `session_ask` or another tool that it does not know fails. Below that it leaves the task alone | Tells the sender how the task ended, if that still waits |
+| A task of a helper | From level 4 on it starts or resumes it with the saved list of tools, but without a shell. An agent that lists `session_ask` or another tool that it does not know fails. Below that it leaves the task alone, except as said above | Tells the sender how the task ended, if that still waits |
 | The interrupted turn of a helper in a session file | Nothing: that turn is marked like one that already goes on after a restart | Goes on with the task, or tells the sender that it was cut off |
 | A message that waits for its helpers | It stays `waiting` until its deadline or a cancel | Wakes its session once the results are there |
-| A chat that is owed results | Nobody is woken, and the results stay owed | Wakes the chat for them |
+| A chat that is owed results | Nobody is woken. One that knows [jobs](#jobs), as every one from level 5 on does, gives them to the chat with its next message, those of helpers in the words for a command. For any other one they stay owed | Wakes the chat for what is still owed |
 | The interrupted turn of a wake | It goes on with it as with any turn of that chat | Nothing more |
 | An open question | It closes it when a turn of that task ends | Tells the helper that nobody answered |
-| A message that waits for a provider | From level 6 on it goes on with it, after a wake as a program would. Below that it shows it as `waiting`, and ends it when its deadline passes, a day after its time | Ends the wait if the chat had a newer turn meanwhile |
-| The message of a job that still runs | It ends it | Opens it again, and wakes the chat once when the job has ended |
+| A message that waits for a provider | Level 6 goes on with it, after a wake as a program would. Levels 4 and 5 show it as `waiting`, and end it when its deadline passes, a day after its time. Below that it is left alone | Ends the wait if the chat had a newer turn meanwhile |
+| The message of a job that still runs | One that knows no jobs ends it. One that does watches the job to its end, which wakes nobody | Opens it again, and wakes the chat once when the job has ended. If the job has ended meanwhile, it wakes the chat for that, unless that was more than a day ago or somebody has stopped the chat since |
 
 If it has ended a message whose helpers were still at work, their results stay in their own
 sessions and reach nobody.

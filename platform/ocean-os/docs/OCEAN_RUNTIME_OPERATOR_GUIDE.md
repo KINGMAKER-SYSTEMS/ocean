@@ -1471,9 +1471,9 @@ write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a jo
 [Wakes](SESSION_MESSAGES.md#wakes) says when a chat goes on by itself.
 
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
-`/stop` kills all of them when no turn runs. In a chat that waits for its provider, the
-first `/stop` ends only that. Zed and the Surface clients cannot show or
-stop them yet: their Stop ends only the running turn, and the command goes on for up to
+`/stop` kills all of them when no turn runs. In a chat that waits for its provider,
+`/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
+Zed and the Surface clients cannot show or stop them yet: their Stop ends only the running turn, and the command goes on for up to
 six hours. Ask the agent there, or use the terminal or these routes:
 
 ```bash
@@ -1527,8 +1527,9 @@ The terminal and the web app show each helper at work in one line below the chat
 what it does and a way to stop it: a Stop in the web app, `/stop` with the four characters
 at the end of the line in the terminal. The chat can stop one too, with `session_cancel`.
 Stop ends the helpers with the turn, and `/stop` alone ends them when no turn
-runs. While the chat [waits for a provider](OPERATIONS.md#when-a-provider-stops), the first
-`/stop` ends that wait and the next one the helpers. `GET /v1/messages` lists their tasks: `parent_id` is the message of the chat, which
+runs. While the chat [waits for a provider](OPERATIONS.md#when-a-provider-stops), `/stop`
+ends only that wait. Once the terminal no longer shows it, `/stop` ends the helpers.
+`GET /v1/messages` lists their tasks: `parent_id` is the message of the chat, which
 is `waiting` meanwhile, and `session_id` the chat of the helper.
 [Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)
 the numbers.

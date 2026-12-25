@@ -201,7 +201,7 @@ impl Jobs {
     pub(crate) fn adopt(self: &Arc<Self>, runtime: &AgentRuntime) -> StoreResult<()> {
         let left = {
             let store = lock(&self.store);
-            store.reopen_jobs()?;
+            store.catch_up_jobs(Utc::now().timestamp_millis())?;
             store.running_jobs()?
         };
         let Some(place) = &self.place else {

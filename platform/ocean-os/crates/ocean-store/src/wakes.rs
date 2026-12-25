@@ -5,19 +5,21 @@
 //! before it begins, so a crash can neither lose a result nor try without an end.
 //!
 //! A chat that has a turn is not woken, and neither is one that waits for a provider
-//! ([`HAS_TURN`]): no try is used up, and the turn that goes on has the results.
+//! ([`has_turn`]): no try is used up, and the turn that goes on has the results.
 
 use ocean_core::{RequestId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    helpers::open_tasks_on,
+    helpers::{open_tasks_on, GOES_ON},
     session_messages::{get_on, parse_id},
     Result, SessionMessage, SessionMessageStore, StopMessages,
 };
 
 /// Results that come within this time of each other share one wake.
 pub const WAKE_GATHERS_MS: i64 = 3_000;
+/// How old a result may be when an Ocean that knows wakes follows one that woke nobody.
+pub(super) const WAKES_FOR_MS: i64 = 24 * 60 * 60 * 1000;
 /// When a wake is tried again whose turn got no answer from its model.
 pub const WAKE_AGAIN_AFTER_MINUTES: [i64; 3] = [1, 5, 15];
 
@@ -53,21 +55,31 @@ pub struct Wake {
     pub open: u32,
 }
 
-/// A message in the session `chat.id` that runs, that a restart is to resume or that waits
-/// for a provider.
-const HAS_TURN: &str = "SELECT 1 FROM session_messages AS busy
-     WHERE busy.finished_ms IS NULL AND busy.to_session = chat.id
-       AND (busy.state = 'running'
-            OR (busy.state = 'waiting' AND busy.not_before_ms IS NOT NULL))";
+/// Whether the session `chat.id` has a message that runs, that a restart is to resume or
+/// that waits for a provider. The last is no reason to hold up a task: only the turns on
+/// that get its results, and its time goes on. The wake takes the place of the wait.
+fn has_turn() -> String {
+    format!(
+        "EXISTS (
+             SELECT 1 FROM session_messages AS busy
+             WHERE busy.finished_ms IS NULL AND busy.to_session = chat.id
+               AND (busy.state = 'running'
+                    OR (busy.state = 'waiting' AND busy.not_before_ms IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM session_messages
+                                        WHERE to_session = chat.id AND {GOES_ON})))
+         )"
+    )
+}
 
-/// The chats that are owed a wake, each with the time for it. One that [`HAS_TURN`] gets
+/// The chats that are owed a wake, each with the time for it. One that [`has_turn`] gets
 /// its results in that turn, and is looked at again when that has ended.
 pub(super) fn due_on(conn: &Connection) -> Result<Vec<(SessionId, i64)>> {
     let mut statement = conn.prepare(&format!(
         "SELECT id, due_ms FROM (
              SELECT from_session AS id, min(reply_after_ms) AS due_ms FROM session_messages
              WHERE reply = 'owed' AND reply_after_ms IS NOT NULL GROUP BY from_session
-         ) AS chat WHERE NOT EXISTS ({HAS_TURN}) ORDER BY due_ms"
+         ) AS chat WHERE NOT {} ORDER BY due_ms",
+        has_turn()
     ))?;
     let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
     rows.map(|row| {
@@ -163,13 +175,13 @@ impl SessionMessageStore {
     /// Count a try to wake a chat, and plan the next one in case that nobody answers
     /// this one. A message that waits gets the turn at once, so nothing else can end it
     /// before that has begun: see [`Self::put_back`]. `None` when the chat is owed no
-    /// wake any more, or [has a turn](HAS_TURN) that gets the results.
+    /// wake any more, or [has a turn](has_turn) that gets the results.
     pub fn begin_wake(&self, session: SessionId, turn: WakeTurn, now: i64) -> Result<Option<Wake>> {
         const PLANNED: &str = "from_session = ?1 AND reply = 'owed' AND reply_after_ms IS NOT NULL";
         let sender = session;
         let session = session.to_string();
         let tx = self.write()?;
-        let has_turn = format!("SELECT EXISTS ({HAS_TURN}) FROM (SELECT ?1 AS id) AS chat");
+        let has_turn = format!("SELECT {} FROM (SELECT ?1 AS id) AS chat", has_turn());
         if tx.query_row(&has_turn, [&session], |row| row.get(0))? {
             return Ok(None);
         }
@@ -478,6 +490,34 @@ mod tests {
         assert_eq!(due(&store, i64::MAX), (0, None));
         assert_eq!(store.stopped_at(CHAT).unwrap(), Some(8_000));
         assert_eq!(store.job_news(CHAT).unwrap().ended.len(), 1);
+    }
+
+    /// Its first round read the result and called a tool, and the second one met the limit.
+    /// Ocean stops while a later turn goes on with it.
+    #[test]
+    fn a_wake_that_had_read_its_results_is_followed_by_another_one_after_a_wait() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        job(&store, 1);
+        end(&store, 1, 0);
+        assert!(begin(&store, 3_000).is_some());
+        store.told_about_jobs(id(80), &[id(1)], &[], 3_000).unwrap();
+        store.answered(CHAT, id(80)).unwrap();
+        for (last, next) in [(80, 81), (81, 82)] {
+            let waits = SessionMessage {
+                state: SessionMessageState::Waiting,
+                not_before_ms: Some(4_000),
+                turn_id: id(last),
+                ..SessionMessage::new(id(80), Some(CHAT), 3_000)
+            };
+            assert!(store.wait_for_provider(&waits).unwrap());
+            assert!(store.go_on(id(80), id(next), false, None, 5_000).unwrap());
+            assert_eq!(reply(&store, 1), "seen");
+        }
+        store.wake_again(CHAT, id(82), 6_000).unwrap();
+        store
+            .finish(id(80), SessionMessageState::Interrupted, None, None, 6_000)
+            .unwrap();
+        assert_eq!(begin(&store, 6_000), Some((vec![1], true, 0)));
     }
 
     #[test]

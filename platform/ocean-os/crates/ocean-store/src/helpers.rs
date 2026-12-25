@@ -179,6 +179,14 @@ fn count(conn: &Connection, which: &str, value: String) -> Result<u32> {
     Ok(conn.query_row(&sql, [value], |row| row.get(0))?)
 }
 
+/// The tasks with settings of their own whose sessions can go on with them, because
+/// something that they waited for has come.
+pub(super) const GOES_ON: &str = "finished_ms IS NULL AND state = 'waiting'
+     AND not_before_ms IS NULL AND settings IS NOT NULL AND EXISTS (
+         SELECT 1 FROM session_messages AS beneath
+         WHERE beneath.parent_id = session_messages.id AND beneath.reply = 'owed'
+     )";
+
 /// The tasks that this session has sent and that have not ended.
 const OPEN_OF_SENDER: &str = "from_session IS NOT NULL AND kind <> 'job' AND kind = 'task'
      AND from_session = ?1 AND finished_ms IS NULL";
@@ -267,16 +275,11 @@ impl SessionMessageStore {
         Ok(tasks.into_iter().next())
     }
 
-    /// The task with settings of its own that this session can go on with, because
-    /// something that it waited for has come.
+    /// The task that this session [can go on with](GOES_ON).
     pub fn waiting_task(&self, session: SessionId) -> Result<Option<SessionMessage>> {
         let tasks = select(
             &self.conn,
-            "finished_ms IS NULL AND to_session = ?1 AND state = 'waiting'
-             AND settings IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM session_messages AS beneath
-                 WHERE beneath.parent_id = session_messages.id AND beneath.reply = 'owed'
-             ) LIMIT 1",
+            &format!("to_session = ?1 AND {GOES_ON} LIMIT 1"),
             [session.to_string()],
         )?;
         Ok(tasks.into_iter().next())
@@ -685,10 +688,10 @@ mod tests {
         assert_eq!(state(&store, 1), Cancelled);
     }
 
-    /// A person has written into the session of a helper, and cancels what waits there for
-    /// a provider. That is no stop of the helper.
+    /// A person has written into the session of a helper, and that turn waits for its
+    /// provider. The time of the task goes on, so the task does too.
     #[test]
-    fn a_task_goes_on_when_a_wait_in_its_session_is_cancelled() {
+    fn what_a_person_typed_does_not_hold_a_task_up_while_it_waits() {
         let store = sent(1);
         let beneath = task(3, &row(&store, 2));
         store.send(&beneath, None, &LIMITS).unwrap();
@@ -700,13 +703,31 @@ mod tests {
             not_before_ms: Some(900_000),
             ..SessionMessage::new(id(9), Some(helper), 7)
         };
-        assert!(store.wait_for_provider(&typed).unwrap());
-        end(&store, 3, 8);
-        assert!(store.due(100_000).unwrap().wakes.is_empty());
-        let cancelled = SessionMessage::CANCELLED;
-        store.end_wait(id(9), cancelled, 100_000).unwrap();
-        assert_eq!(store.due(100_000).unwrap().wakes, [helper]);
-        assert_eq!([state(&store, 2), state(&store, 9)], [Waiting, Cancelled]);
+        for (number, reason) in [
+            (9, SessionMessage::CANCELLED),
+            (10, SessionMessage::REPLACED),
+        ] {
+            let typed = SessionMessage {
+                id: id(number),
+                turn_id: id(number),
+                origin: id(number),
+                ..typed.clone()
+            };
+            assert!(store.wait_for_provider(&typed).unwrap());
+            assert!(store.due(100_000).unwrap().wakes.is_empty());
+            if reason == SessionMessage::REPLACED {
+                end(&store, 3, 8);
+                assert_eq!(store.due(100_000).unwrap().wakes, [helper]);
+                let wake = wake_as(&store, CHAT + 2, 50, Some(2), 100_000).unwrap();
+                assert_eq!(wake.message, Some(id(2)));
+            }
+            // The person gives it up, or the turn that begins takes its place.
+            store.end_wait(id(number), reason, 100_000).unwrap();
+            assert_eq!(state(&store, number), Cancelled);
+        }
+        assert_eq!(state(&store, 2), Running);
+        // No other wake begins beside that one.
+        assert_eq!(wake_as(&store, CHAT + 2, 51, Some(2), i64::MAX), None);
     }
 
     /// Its first turn ended well, but the newest one did not.

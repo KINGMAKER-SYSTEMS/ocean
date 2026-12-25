@@ -494,8 +494,8 @@ target.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
   gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs. While no turn
-  of that id runs, `stop_resting` ends the wait of the message for a provider, and else
-  stops the message with all beneath it. Removing a
+  of that id runs, `stop_resting` ends the wait of the message for a provider, changes
+  nothing if a cancel has ended that before, and else stops the message with all beneath it. Removing a
   connected device stops only the message that its running turn works on, and the jobs
   that its turns started. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
@@ -637,6 +637,8 @@ target.
   - `may_wake` is the only place that decides against a wake. Then `let_rest` leaves the
     results to the next turn. A refused admission leaves the planned tries alone. The
     table names no chat whose turn runs or waits for a provider, so that no try is lost.
+    But what a person typed into the session of a helper holds no task up while it waits:
+    the wake of the task takes its place.
   - A wake of a person's chat waits for a provider like the person's turns, on a row that
     is marked `woken`. The turn that goes on is the same wake: it is neither counted nor
     announced again (`TurnProvenance::goes_on`). One of a helper never waits.

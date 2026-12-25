@@ -38,6 +38,8 @@ struct Script {
     reports: usize,
     /// GLM leaves the chat without an answer.
     silent: bool,
+    /// GLM calls a tool when the chat is woken.
+    works: bool,
     /// The messages of each request of the chat.
     asked: Vec<String>,
     /// The same of those for its title and to its advisor.
@@ -91,7 +93,7 @@ async fn glm(State(script): State<Shared>, Json(request): Json<Value>) -> Respon
     }
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap()["content"].to_string();
-    let (spent_until, silent) = {
+    let (spent_until, silent, works) = {
         let mut script = script.lock().unwrap();
         script.asked.push(request["messages"].to_string());
         if script
@@ -101,7 +103,7 @@ async fn glm(State(script): State<Shared>, Json(request): Json<Value>) -> Respon
             script.spent_after = None;
             script.spent_until = Utc::now().timestamp() + HOUR;
         }
-        (script.spent_until, script.silent)
+        (script.spent_until, script.silent, script.works)
     };
     if silent {
         return std::future::pending().await;
@@ -122,6 +124,8 @@ async fn glm(State(script): State<Shared>, Json(request): Json<Value>) -> Respon
     } else if last.contains("RUN-IT") {
         let command = "while [ ! -e go ]; do sleep 0.05; done; echo built";
         calls(&[("bash", json!({"command": command, "background": true}))])
+    } else if works && last.contains(MARKER) {
+        calls(&[("read", json!({"path": "go"}))])
     } else {
         says("done")
     })
@@ -438,8 +442,8 @@ async fn a_wake_waits_for_its_provider_and_is_still_the_same_wake_after_that() {
     assert_eq!((used.len(), used[1].0), (2, "tui"), "{usage}");
 }
 
-/// The second helper is still at work then. A cancel is about the turn that waits, and
-/// only a second one is about what the chat has sent.
+/// The second helper is still at work then. A cancel is about the turn that waits, also
+/// when it comes twice, and a stop of the chat is about what the chat has sent.
 #[tokio::test]
 async fn a_cancel_ends_the_wait_and_leaves_the_helpers_alone() {
     let fixture = Fixture::new().await;
@@ -467,13 +471,16 @@ async fn a_cancel_ends_the_wait_and_leaves_the_helpers_alone() {
         (2, ended.map(str::to_owned).to_vec())
     );
 
-    // Another chat, whose person cancels twice.
+    // Another chat, whose person presses the key twice.
     fixture.script(|script| *script = Script::default());
-    let (_, message) = fixture.woken(2).await;
-    for _ in 0..2 {
-        let answer = fixture.cancel(&message).await;
-        assert_eq!(answer["ok"], true, "{answer}");
-    }
+    let (chat, message) = fixture.woken(2).await;
+    let first = fixture.cancel(&message).await;
+    assert_eq!(first["state"], "cancelled");
+    assert_eq!(fixture.cancel(&message).await, first);
+    let answer = fixture.daemon().get("/v1/running").await.unwrap();
+    assert_eq!(answer["helpers"].as_array().unwrap().len(), 1, "{answer}");
+    let stop = json!({ "session_id": chat });
+    fixture.post("/v1/messages/cancel", stop).await;
     assert_eq!(fixture.message(&message, "cancelled").await, "cancelled");
     fixture.once("/v1/running", NO_HELPER).await;
 }
@@ -497,17 +504,33 @@ async fn another_message_takes_the_place_of_a_wake_that_waits() {
 /// Only a command has ended, so the wake goes on with no message and gets one to wait.
 #[tokio::test]
 async fn a_wake_without_a_message_waits_as_well_and_a_crash_wakes_the_chat_again() {
+    a_crash_after_the_wait(0).await;
+}
+
+/// The model has read the result then, and nobody has gone on with it.
+#[tokio::test]
+async fn a_crash_wakes_the_chat_again_also_when_the_wake_had_done_something() {
+    a_crash_after_the_wait(1).await;
+}
+
+/// The wake meets the limit after so many `rounds`, and Ocean dies in the turn that goes
+/// on with it.
+async fn a_crash_after_the_wait(rounds: usize) {
     let mut fixture = Fixture::new().await;
     let (chat, turn) = fixture.say(None, "RUN-IT", GLM).await;
     fixture.ended(&chat, &turn).await;
-    fixture.spend(true);
+    let asked = fixture.asked().len();
+    fixture.script(|script| {
+        script.works = rounds > 0;
+        script.spent_after = Some(asked + rounds);
+    });
     std::fs::write(Path::new(&fixture.root).join("project/go"), "").unwrap();
     let shown = fixture.waits().await;
     assert_eq!(shown["wake"], true, "{shown}");
     let message = shown["waiting"]["message"].as_str().unwrap();
     assert_eq!(fixture.message(message, "waiting").await, "provider_limit");
+    assert_eq!(fixture.asked().len(), asked + rounds + 1);
 
-    // The daemon dies in the turn that goes on.
     fixture.spend(false);
     fixture.script(|script| script.silent = true);
     let asked = fixture.asked().len();
@@ -516,7 +539,7 @@ async fn a_wake_without_a_message_waits_as_well_and_a_crash_wakes_the_chat_again
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     fixture.daemon = None;
-    fixture.script(|script| script.silent = false);
+    fixture.script(|script| (script.silent, script.works) = (false, false));
     fixture.restart().await;
     let ended = fixture.message(message, "interrupted").await;
     assert_eq!(ended, "daemon_restarted");

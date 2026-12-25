@@ -1072,6 +1072,42 @@ async fn a_message_whose_chat_went_on_without_it_does_not_run() {
     assert_eq!(fixture.turns_started(), 0);
 }
 
+/// Admission has given the message its turn, and then the session file could not have it.
+#[tokio::test]
+async fn a_message_that_cannot_go_on_leaves_what_it_has_sent_alone() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = Uuid::new_v4();
+    let session = fixture.waiting(id, in_ms(-1000), None).await;
+    let beneath = NewTask {
+        not_before_ms: in_ms(3_600_000),
+        ..fixture.task_of(id, Uuid::new_v4()).await
+    };
+    let beneath = fixture.enqueue(beneath).await;
+    let buckets = std::fs::read_dir(fixture.dir.path().join("sessions")).unwrap();
+    for bucket in buckets.map(|bucket| bucket.unwrap().path()) {
+        if bucket.is_dir() {
+            std::fs::create_dir(bucket.join(format!(".{session}.json.tmp"))).unwrap();
+        }
+    }
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    let waits = (
+        SessionMessageState::Waiting,
+        Some(TURN_ADMISSION_FAILED.into()),
+    );
+    assert_eq!(fixture.state_of(id).await, waits);
+    assert_eq!(fixture.row(id).await.unwrap().not_before_ms, None);
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(beneath).await, queued);
+
+    // When that has ended too, the message ends as it was refused.
+    fixture.cancel(beneath).await;
+    let row = fixture.over(id).await;
+    let failed = (SessionMessageState::Failed, TURN_ADMISSION_FAILED);
+    assert_eq!(ended_as(&row), failed);
+}
+
 #[tokio::test]
 async fn a_wait_ends_with_its_device_and_a_day_after_its_time() {
     let mut fixture = Fixture::new().await;

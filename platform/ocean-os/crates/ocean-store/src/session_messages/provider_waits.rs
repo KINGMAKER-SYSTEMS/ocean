@@ -123,11 +123,11 @@ impl SessionMessageStore {
         now: i64,
     ) -> Result<bool> {
         let tx = self.write()?;
-        // What its last turn was told and no model has read is this one's to answer.
+        // What its last turn was told is this one's to answer, and if Ocean cuts this one
+        // off, all of it is owed again, also what a model has read.
         tx.execute(
             "UPDATE session_messages SET reply_turn = ?2
-             WHERE reply = 'owed'
-               AND reply_turn = (SELECT turn_id FROM session_messages WHERE id = ?1)",
+             WHERE reply_turn = (SELECT turn_id FROM session_messages WHERE id = ?1)",
             params![id.to_string(), turn_id.to_string()],
         )?;
         let went_on = tx.execute(
@@ -183,6 +183,18 @@ impl SessionMessageStore {
         }
         tx.commit()?;
         Ok(stopped)
+    }
+
+    /// Whether a person has cancelled the wait of this message, by its id or that of its
+    /// last turn, and it is still open for what it has sent.
+    pub fn rests_after_cancel(&self, id: RequestId) -> Result<bool> {
+        let sql = "SELECT EXISTS (
+            SELECT 1 FROM session_messages INDEXED BY session_messages_unfinished
+            WHERE finished_ms IS NULL AND state = 'waiting' AND reason = ?2
+              AND ?1 IN (id, turn_id)
+        )";
+        let values = params![id.to_string(), SessionMessage::CANCELLED];
+        Ok(self.conn.query_row(sql, values, |row| row.get(0))?)
     }
 }
 
