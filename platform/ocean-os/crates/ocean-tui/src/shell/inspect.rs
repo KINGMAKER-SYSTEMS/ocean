@@ -1,14 +1,20 @@
-//! The panel of `/context`, `/diff`, `/jobs`, `/rules`, `/lsp` and `/mcp`: what the
-//! daemon knows about the session, its folder or the tool servers, to read and
-//! scroll through.
+//! The panel of `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/memory`,
+//! `/rules`, `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the
+//! use of the models, the tool servers or itself, to read and scroll through.
+
+pub mod spend;
 
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ocean_core::{ContextBreakdown, DiffFile, FileChange, RulesFile, SessionDiff};
+use ocean_core::{
+    extensions::ListedExtension, ContextBreakdown, DiffFile, FileChange, FolderRules, RulesFile,
+    SavedNote, SessionDiff, UntrustedSkills,
+};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -30,6 +36,10 @@ use super::{
     theme::{self, g},
 };
 
+mod extensions;
+mod memory;
+pub use memory::NoteKey;
+
 const NOT_MEASURED: &str = "Not measured yet. Ocean measures the window at each answer, except \
                             from models that run in their own command line program.";
 const WHEEL_ROWS: usize = 3;
@@ -37,8 +47,11 @@ const WHEEL_ROWS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Topic {
     Context,
+    Extensions,
     Changes,
+    Spend,
     Jobs,
+    Memory,
     Rules,
     LanguageServers,
     ToolServers,
@@ -48,8 +61,11 @@ impl Topic {
     fn title(self) -> &'static str {
         match self {
             Self::Context => "CONTEXT",
+            Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
+            Self::Spend => "SPEND",
             Self::Jobs => "JOBS",
+            Self::Memory => "MEMORY",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
             Self::ToolServers => "TOOL SERVERS",
@@ -58,7 +74,9 @@ impl Topic {
 
     fn widest(self) -> u16 {
         match self {
-            Self::Changes | Self::Jobs | Self::ToolServers => 120,
+            Self::Changes | Self::Jobs | Self::Memory | Self::ToolServers => 120,
+            // The digest in a command stays on one line.
+            Self::Extensions => 130,
             _ => 76,
         }
     }
@@ -67,9 +85,12 @@ impl Topic {
 #[derive(Debug)]
 pub enum Answer {
     Context(Option<ContextBreakdown>),
+    Extensions(Vec<ListedExtension>),
     Changes(Changes),
+    Spend(Box<spend::Spend>),
     Jobs(Vec<Job>),
-    Rules(Vec<RulesFile>),
+    Memory(Vec<SavedNote>),
+    Rules(FolderRules),
     LanguageServers(Vec<LspServer>),
     /// What `ocean mcp` says.
     ToolServers(String),
@@ -102,6 +123,9 @@ pub struct Panel {
     page: Page,
     /// The row at the top.
     scroll: usize,
+    /// The extension or note that is shown whole.
+    selected: usize,
+    search: memory::Search,
     area: Rect,
 }
 
@@ -114,22 +138,50 @@ impl Panel {
             answer: None,
             page: Page::default(),
             scroll: 0,
+            selected: 0,
+            search: memory::Search::default(),
             area: Rect::default(),
         }
+    }
+
+    pub fn is(&self, topic: Topic) -> bool {
+        self.topic == topic
     }
 
     pub fn answered(&mut self, request: u64, answer: &Result<Arc<Answer>, String>) {
         if request == self.request {
             self.answer = Some(answer.clone());
             self.page = Page::default();
+            self.search.waits = false;
+            self.selected = self.selected.min(self.entries().saturating_sub(1));
         }
+    }
+
+    /// The project that `key` says yes to. The panel waits for a new answer then.
+    pub fn trusted_by(&mut self, key: &KeyEvent) -> Option<UntrustedSkills> {
+        let Some(Ok(answer)) = &self.answer else {
+            return None;
+        };
+        let Answer::Rules(rules) = &**answer else {
+            return None;
+        };
+        let skills = rules.untrusted_skills.clone();
+        let skills = skills.filter(|_| key.code == KeyCode::Char('y'))?;
+        self.answer = None;
+        self.page = Page::default();
+        Some(skills)
     }
 
     /// Handles a key, and returns whether it closes the panel.
     pub fn key(&mut self, key: KeyEvent) -> bool {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            return true;
+        }
+        if self.select(key.code) {
+            return false;
+        }
         let files = || self.page.files.iter().map(|(row, _)| *row);
         let row = match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return true,
             KeyCode::Up | KeyCode::Char('k') => self.scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll + 1,
             KeyCode::PageUp => self.scroll.saturating_sub(self.visible()),
@@ -149,10 +201,17 @@ impl Panel {
     /// Handles the mouse, and returns whether it closes the panel.
     pub fn mouse(&mut self, mouse: MouseEvent) -> bool {
         match mouse.kind {
+            MouseEventKind::ScrollUp if self.select(KeyCode::Up) => {}
+            MouseEventKind::ScrollDown if self.select(KeyCode::Down) => {}
             MouseEventKind::ScrollUp => self.scroll_to(self.scroll.saturating_sub(WHEEL_ROWS)),
             MouseEventKind::ScrollDown => self.scroll_to(self.scroll + WHEEL_ROWS),
             MouseEventKind::Down(MouseButton::Left) => {
-                return !self.area.contains((mouse.column, mouse.row).into());
+                if !self.area.contains((mouse.column, mouse.row).into()) {
+                    return true;
+                }
+                if let Some(row) = mouse.row.checked_sub(self.area.y + 1) {
+                    self.select_at(self.scroll + usize::from(row));
+                }
             }
             _ => {}
         }
@@ -180,21 +239,29 @@ impl Panel {
             self.page = self.lay_out(columns);
         }
         let rows = self.page.rows.len();
-        let height = u16::try_from(rows + 2)
-            .unwrap_or(u16::MAX)
-            .min(full.height.saturating_sub(4));
+        let height = match self.topic {
+            // It stays where it is while somebody types.
+            Topic::Memory => 30,
+            _ => u16::try_from(rows + 2).unwrap_or(u16::MAX),
+        };
+        let height = height.min(full.height.saturating_sub(4));
         self.area = Rect::new(
             full.x + (full.width - width) / 2,
             full.y + (full.height - height) / 2,
             width,
             height,
         );
-        self.scroll_to(self.scroll);
+        self.scroll_to(self.row_of_selection());
 
         let mut title = format!(" {} ", self.topic.title());
         let files = self.page.files.iter();
         if let Some((_, file)) = files.rev().find(|(row, _)| *row <= self.scroll) {
             title += &format!("{} {} ", g("·", "-"), sanitize_line(file));
+        }
+        let mut keys = Span::raw("");
+        if self.topic == Topic::Memory {
+            title += &self.searched(columns.saturating_sub(title.len()));
+            keys = colored(self.keys(), theme::COMMENT);
         }
         let mut block = Block::default()
             .borders(Borders::ALL)
@@ -207,11 +274,13 @@ impl Panel {
                     .add_modifier(Modifier::BOLD),
             ));
         let end = rows.min(self.scroll + self.visible());
-        if end < rows || self.scroll > 0 {
-            let position = format!(" {}-{end} of {rows} ", self.scroll + 1);
+        let position = format!(" {}-{end} of {rows} ", self.scroll + 1);
+        let fits = keys.width() + position.len() <= columns;
+        if fits && (end < rows || self.scroll > 0) {
             let position = Span::styled(position, Style::default().fg(theme::COMMENT));
             block = block.title_bottom(Line::from(position).right_aligned());
         }
+        block = block.title_bottom(keys);
         let inner = block.inner(self.area);
         frame.render_widget(Clear, self.area);
         frame.render_widget(block, self.area);
@@ -234,9 +303,12 @@ impl Panel {
             Some(Ok(answer)) => match &**answer {
                 Answer::Context(Some(context)) => page.context(context),
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
+                Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Spend(spend) => page.spend(spend),
                 Answer::Jobs(jobs) => page.jobs(jobs),
-                Answer::Rules(files) => page.rules(files, &self.home),
+                Answer::Memory(notes) => page.list_notes(notes, self.selected, &self.search),
+                Answer::Rules(rules) => page.rules(rules, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
                 Answer::ToolServers(said) => {
                     said.lines().for_each(|line| page.say(line, theme::FG));
@@ -254,6 +326,8 @@ struct Page {
     rows: Vec<Line<'static>>,
     /// The changed files whose patch is shown, each with the row it starts at.
     files: Vec<(usize, String)>,
+    /// The rows of each extension or note.
+    entries: Vec<Range<usize>>,
 }
 
 impl Page {
@@ -517,11 +591,29 @@ impl Page {
         }
     }
 
-    fn rules(&mut self, files: &[RulesFile], home: &Path) {
-        if files.is_empty() {
+    fn rules(&mut self, rules: &FolderRules, home: &Path) {
+        if rules.files.is_empty() {
             self.say("No instruction files apply to this folder.", theme::COMMENT);
-            return;
+        } else {
+            self.rules_files(&rules.files, home);
         }
+        if let Some(skills) = &rules.untrusted_skills {
+            self.blank();
+            let ask = format!("Trust this project's {}? y", count(skills.count, "skill"));
+            self.say(&ask, theme::YELLOW);
+            let names = skills.sources.iter().map(|source| match source.as_str() {
+                "codex" => "Codex",
+                "claude" => "Claude",
+                "opencode" => "OpenCode",
+                other => other,
+            });
+            let names = names.collect::<Vec<_>>().join(" and ");
+            let more = format!("Then its instructions and commands for {names} count too.");
+            self.say(&more, theme::COMMENT);
+        }
+    }
+
+    fn rules_files(&mut self, files: &[RulesFile], home: &Path) {
         let loaded = files.iter().map(|file| file.loaded_bytes).sum();
         let about = format!(
             "{}, {} loaded at every turn{}",

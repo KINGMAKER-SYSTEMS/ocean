@@ -28,19 +28,27 @@
 //!   ([`SessionMessages::enqueue`]). `message_dispatcher.rs` starts it.
 //! - A message whose turn has ended waits while something that it sent is open
 //!   (`helpers.rs`). `wakes.rs` goes on with it.
+//! - A message whose turn no provider can serve now waits, and goes on when one can
+//!   (`provider_wait.rs`). Both can hold for one message, and then this comes first.
 //! - A stop reaches everything beneath a message. It is saved for all of them at
 //!   once, and that ends those without a turn. The dispatcher tells the turns of
-//!   the others. A deadline that has passed is such a stop.
+//!   the others. A deadline that has passed is such a stop. The end of a wait for a
+//!   provider is none: what the message has sent goes on.
 //!
-//! A turn without `message_id` has no row, but stopping it stops what else its
-//! session has running or waiting. The design that this is a part of is in
+//! A turn without `message_id` has no row unless it has to wait, but stopping it stops
+//! what else its session has running or waiting. The design that this is a part of is in
 //! `docs/SESSION_MESSAGES.md`.
+
+mod provider_waits;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     mem,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+    },
     time::Duration,
 };
 
@@ -82,7 +90,10 @@ use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
     helpers,
     jobs::{Jobs, Place},
-    pending_permissions_snapshot, questions,
+    pending_permissions_snapshot,
+    people::Proven,
+    provider_wait::{self, Shown, Wait},
+    questions,
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
 };
@@ -90,8 +101,9 @@ use super::{
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
 /// this daemon honours `message_id` (1), serves `/v1/messages` (2), honours
 /// `on_restart` and `create_if_missing` (3), cancels messages with all beneath
-/// them (4) and lets a message ask its sender (5).
-pub(crate) const VERSION: u32 = 5;
+/// them (4), resumes what a person wrote ([`goes_on`], 5), lets the turn of a person
+/// wait for a provider (6) and lets a message ask its sender (7).
+pub(crate) const VERSION: u32 = 7;
 
 /// The id could not be saved, so nothing ran.
 pub(crate) const NOT_SAVED: &str = "message_not_saved";
@@ -116,7 +128,7 @@ const CANCELLED: &str = SessionMessage::CANCELLED;
 /// The turn was cancelled, but nobody asked for it.
 const BY_OCEAN: &str = "by_ocean";
 /// A restart cut the turn off, and it does not run again.
-const DAEMON_RESTARTED: &str = "daemon_restarted";
+const DAEMON_RESTARTED: &str = SessionMessage::DAEMON_RESTARTED;
 /// Nothing tells how far the turn got, so it does not run again.
 pub(crate) const UNKNOWN_OUTCOME: &str = "unknown_outcome";
 /// Admission refused a queued message in words that have no code.
@@ -142,6 +154,7 @@ pub(crate) struct TurnSubmission {
     pub(crate) request: AgentTurnRequest,
     /// The connected device that sent it; none on this computer's own port.
     pub(crate) device: Option<DeviceCaller>,
+    pub(crate) proven: Proven,
     body_hash: String,
 }
 
@@ -154,6 +167,7 @@ impl TurnSubmission {
         Self {
             request,
             device: None,
+            proven: Proven::default(),
             body_hash,
         }
     }
@@ -167,15 +181,16 @@ impl From<AgentTurnRequest> for TurnSubmission {
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
+impl FromRequest<AppState> for TurnSubmission {
     type Rejection = JsonRejection;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Self::Rejection> {
         // Keep the chunks as the ordinary extractor reads them, so its checks,
         // their order and its size limit all stay its own.
         let chunks = Arc::new(Mutex::new(Vec::<Bytes>::new()));
         let seen = Arc::clone(&chunks);
         let (mut parts, body) = request.into_parts();
+        let proven = Proven::of(&parts, state);
         let device = parts.extensions.remove::<DeviceCaller>();
         let body = Body::from_stream(body.into_data_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
@@ -189,6 +204,7 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
             submission.request.client_type = Some(DEVICE_CLIENT.to_string());
         }
         submission.device = device;
+        submission.proven = proven;
         Ok(submission)
     }
 }
@@ -238,8 +254,9 @@ pub(crate) enum Outcome {
         /// Its turn ended so. The message itself waits if something beneath it is open.
         of_turn: bool,
     },
-    /// The wake that went on with it came to nothing, so it waits again.
-    PutBack,
+    /// The wake that went on with it came to nothing, so it waits again. Ocean `cut_off`
+    /// one that had begun.
+    PutBack { cut_off: bool },
     /// Admission refused before the turn existed: the row goes away.
     Refused,
 }
@@ -288,6 +305,31 @@ impl Outcome {
         }
     }
 
+    /// The same, with the time at which a provider may answer again.
+    fn free_again(mut self, at_ms: Option<i64>) -> Self {
+        if let (
+            Self::Finished {
+                result: Some(result),
+                ..
+            },
+            Some(at_ms),
+        ) = (&mut self, at_ms)
+        {
+            let mut told: Value = serde_json::from_str(result).unwrap_or_default();
+            told["free_again_ms"] = json!(at_ms);
+            *result = told.to_string();
+        }
+        self
+    }
+
+    /// The same for a message that has had a turn: it waits for what that has sent.
+    fn after_a_turn(mut self) -> Self {
+        if let Self::Finished { of_turn, .. } = &mut self {
+            *of_turn = true;
+        }
+        self
+    }
+
     /// Admission will never start this message. Its refusals begin with a code,
     /// or are a sentence.
     pub(crate) fn not_admitted(refusal: &str) -> Self {
@@ -314,7 +356,7 @@ pub(crate) struct SavedRequest {
     /// The [`config_dir`] of the daemon that got the request. A daemon started on
     /// a copy of the database has another one and must not run the turn, which
     /// may still be running where the copy came from.
-    config_dir: String,
+    pub(crate) config_dir: String,
     /// The connected device that sent it. The turn is the device's work, also
     /// after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,11 +367,21 @@ pub(crate) struct SavedRequest {
     /// The session that works on it is a helper of the one that sent it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) helper: bool,
+    /// What the task is, in its own first words. The sender may no longer have in its
+    /// history that it sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) about: Option<String>,
+    /// The chat that sent it stays on its owner's own computers, and so does this work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
+    /// Set while it waits for a provider and in the turn after that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wait: Option<Wait>,
     pub(crate) request: AgentTurnRequest,
 }
 
 impl SavedRequest {
-    /// What the later turns of a program's message run with.
+    /// The request of a turn that no other session sent.
     pub(crate) fn new(
         request: AgentTurnRequest,
         device: Option<String>,
@@ -340,8 +392,20 @@ impl SavedRequest {
             device,
             tools: None,
             helper: false,
+            about: None,
+            local_only: false,
+            wait: None,
             request,
         }
+    }
+
+    /// What the turns after its first one run with. They have texts of their own, and
+    /// what this one waited for is no business of theirs.
+    pub(crate) fn for_later_turns(&self) -> Self {
+        let mut later = self.clone();
+        later.request.prompt.clear();
+        later.wait = None;
+        later
     }
 
     /// Whether this daemon got the request.
@@ -394,6 +458,7 @@ pub(crate) struct NewTask {
     /// See [`SavedRequest`].
     pub(crate) device: Option<String>,
     pub(crate) tools: Option<Vec<String>>,
+    pub(crate) about: Option<String>,
     pub(crate) request: AgentTurnRequest,
 }
 
@@ -406,8 +471,15 @@ pub(crate) struct Sender {
     pub(crate) own: Option<SessionMessage>,
 }
 
+/// [`AgentRuntime::stays_local`] of a session whose file can be long.
+pub(crate) async fn stays_local(runtime: &AgentRuntime, session: SessionId) -> bool {
+    let runtime = runtime.clone();
+    let stays = tokio::task::spawn_blocking(move || runtime.stays_local(session));
+    stays.await.unwrap_or(true)
+}
+
 /// The folder with this daemon's sessions, whatever alias it was given.
-fn config_dir(runtime: &AgentRuntime) -> String {
+pub(crate) fn config_dir(runtime: &AgentRuntime) -> String {
     let dir = runtime.config_dir();
     let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
     real.to_string_lossy().into_owned()
@@ -542,12 +614,19 @@ pub(crate) struct SessionMessages {
     interrupted_sessions: Mutex<HashSet<SessionId>>,
     /// Messages that have been asked to stop and whose turns do not know yet.
     stopping: Mutex<Vec<AgentTurnId>>,
+    /// What clients were told last about the chats that wait for a provider.
+    pub(crate) told: Mutex<HashMap<SessionId, Shown>>,
+    /// What waited when the last daemon ended, until the dispatcher has looked at it:
+    /// the hooks hear of what ran out of time meanwhile.
+    pub(crate) waited_before: Mutex<Vec<(SessionId, Shown)>>,
     /// Wakes the held requests when a turn has started or ended or its permissions
     /// change, and when a job has ended.
     changed: Arc<Notify>,
     /// Wakes the dispatcher when a message was queued or stopped or has ended, or a
     /// chat is owed a result.
     news: Arc<Notify>,
+    /// Calls of the old routes, which start work without a message.
+    legacy_calls: AtomicU64,
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
     /// The commands that go on in the background. Each is a message too.
@@ -576,8 +655,11 @@ impl SessionMessages {
             unsaved: Mutex::default(),
             interrupted_sessions: Mutex::default(),
             stopping: Mutex::default(),
+            told: Mutex::default(),
+            waited_before: Mutex::default(),
             changed,
             news,
+            legacy_calls: AtomicU64::new(0),
             #[cfg(test)]
             looks: Default::default(),
             jobs,
@@ -630,6 +712,10 @@ impl SessionMessages {
                 tracing::warn!(message_id = %turn_id, %error, "could not clear the continuation of a message");
             }
         }
+        let waits = messages.provider_waits().await;
+        let waits = waits.context("reading what waits for a provider")?;
+        let chat = |row: &SessionMessage| Some((row.to_session?, provider_wait::shown(row)?));
+        *lock(&messages.waited_before) = waits.iter().filter_map(chat).collect();
         // What ran out of time meanwhile does not go on.
         let due = messages.due().await;
         due.context("reading the deadlines of session messages")?;
@@ -655,6 +741,15 @@ impl SessionMessages {
     /// Outcomes still waiting to be saved, for `/health`.
     pub(crate) fn writes_pending(&self) -> usize {
         lock(&self.unsaved).len()
+    }
+
+    pub(crate) fn count_legacy_call(&self) {
+        self.legacy_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Calls of `POST /v1/prompt` and `POST /v1/requests` so far, for `/health`.
+    pub(crate) fn legacy_calls(&self) -> u64 {
+        self.legacy_calls.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn with_store<T: Send + 'static>(
@@ -683,8 +778,9 @@ impl SessionMessages {
                     };
                     messages.pass_on(&beneath);
                 }
-                Outcome::PutBack => {
-                    let beneath = store.put_back(id.0, Utc::now().timestamp_millis())?;
+                Outcome::PutBack { cut_off } => {
+                    let cut_off = cut_off.then_some(DAEMON_RESTARTED);
+                    let beneath = store.put_back(id.0, cut_off, Utc::now().timestamp_millis())?;
                     messages.pass_on(&beneath);
                 }
                 Outcome::Refused => store.delete(id.0)?,
@@ -709,20 +805,20 @@ impl SessionMessages {
         };
         let body_hash = body_hash(&serde_json::to_vec(&request).expect("turn request serializes"));
         let client_type = request.client_type.clone();
+        let sender = task.sender.as_ref();
         let body = SavedRequest {
-            config_dir: config_dir(runtime),
-            device: task.device,
             tools: task.tools,
-            helper: task.sender.is_some(),
-            request,
+            helper: sender.is_some(),
+            about: task.about,
+            // What a chat gives to another one is a part of it, and stays where it stays.
+            local_only: match sender.map(|sender| sender.session_id) {
+                Some(session) => stays_local(runtime, session).await,
+                None => false,
+            },
+            ..SavedRequest::new(request, task.device, runtime)
         };
         // The turns after the first one have a text of their own.
-        let settings = task.sender.is_some().then(|| {
-            let mut settings = body.clone();
-            settings.request.prompt.clear();
-            settings.json()
-        });
-        let sender = task.sender.as_ref();
+        let settings = sender.is_some().then(|| body.for_later_turns().json());
         let row = SessionMessage {
             body_hash,
             from_label: client_type.unwrap_or_else(|| UNKNOWN_CLIENT.into()),
@@ -944,7 +1040,7 @@ impl SessionMessages {
                 if let Err(error) = self.wake_again(session, turn).await {
                     tracing::warn!(message_id = %id, %error, "results may come with the next turn");
                 }
-                self.end(id, Outcome::PutBack).await;
+                self.end(id, Outcome::PutBack { cut_off: true }).await;
                 None
             }
             Err(outcome) => {
@@ -984,28 +1080,29 @@ impl SessionMessages {
         let admission = self.admission(id).await;
         let request = self.owed(id, runtime).await?;
         let claim = MessageClaim {
-            messages: Arc::clone(self),
-            id,
             turn_id: AgentTurnId::new_v4(),
-            start: Start::Resumed,
-            tools: request.tools.clone(),
             unattended: request.request.on_restart.is_some(),
-            helper: request.helper,
-            _admission: admission,
+            ..self.claim_with(id, Start::Resumed, Some(&request), admission)
         };
         Some((request, claim))
     }
 
-    /// The request of a queued message, with the right to admit its turn. The
-    /// caller holds the lease of its session. `None` when it no longer waits.
-    pub(crate) async fn claim_queued(
+    /// The request of a queued message or of one that waits for a provider, with the
+    /// right to admit its next turn. The caller holds the lease of its session. `None`
+    /// when it no longer waits.
+    pub(crate) async fn claim_due(
         self: &Arc<Self>,
         id: AgentTurnId,
-        runtime: &AgentRuntime,
+        runtime: &Arc<AgentRuntime>,
     ) -> anyhow::Result<Option<(SavedRequest, MessageClaim)>> {
         let admission = self.admission(id).await;
         let row = self.lookup(id).await?;
-        let Some(row) = row.filter(|row| row.state == SessionMessageState::Queued) else {
+        let is_due = |row: &SessionMessage| match row.state {
+            SessionMessageState::Queued => true,
+            SessionMessageState::Waiting => row.not_before_ms.is_some(),
+            _ => false,
+        };
+        let Some(row) = row.filter(is_due) else {
             return Ok(None);
         };
         let saved = SavedRequest::read(row.body.as_deref());
@@ -1014,19 +1111,45 @@ impl SessionMessages {
             self.end(id, Outcome::interrupted(UNKNOWN_OUTCOME)).await;
             return Ok(None);
         };
+        if row.state == SessionMessageState::Waiting {
+            let claim = self.claim_wait(&row, &saved, runtime, admission).await;
+            return Ok(match claim {
+                Ok(claim) => Some((saved, claim)),
+                Err(outcome) => {
+                    self.end(id, outcome).await;
+                    None
+                }
+            });
+        }
+        let resume = saved.request.on_restart == Some(OnRestart::Resume);
         let claim = MessageClaim {
+            unattended: true,
+            ..self.claim_with(id, Start::Queued { resume }, Some(&saved), admission)
+        };
+        Ok(Some((saved, claim)))
+    }
+
+    /// The right to admit a turn that somebody follows, under the id of its message and
+    /// with what was `saved` about it.
+    fn claim_with(
+        self: &Arc<Self>,
+        id: AgentTurnId,
+        start: Start,
+        saved: Option<&SavedRequest>,
+        admission: OwnedMutexGuard<()>,
+    ) -> MessageClaim {
+        MessageClaim {
             messages: Arc::clone(self),
             id,
             turn_id: id,
-            start: Start::Queued {
-                resume: saved.request.on_restart == Some(OnRestart::Resume),
-            },
-            tools: saved.tools.clone(),
-            unattended: true,
-            helper: saved.helper,
+            start,
+            tools: saved.and_then(|saved| saved.tools.clone()),
+            local_only: saved.is_some_and(|saved| saved.local_only),
+            wait: saved.and_then(|saved| saved.wait.clone()),
+            unattended: false,
+            helper: saved.is_some_and(|saved| saved.helper),
             _admission: admission,
-        };
-        Ok(Some((saved, claim)))
+        }
     }
 
     /// The right to go on with a message in this turn, for which a wake has begun
@@ -1038,15 +1161,11 @@ impl SessionMessages {
         turn_id: AgentTurnId,
         task: Option<&SavedRequest>,
     ) -> MessageClaim {
+        let admission = self.admission(id).await;
         MessageClaim {
-            messages: Arc::clone(self),
-            id,
             turn_id,
-            start: Start::Woken,
-            tools: task.and_then(|task| task.tools.clone()),
             unattended: task.is_some(),
-            helper: task.is_some_and(|task| task.helper),
-            _admission: self.admission(id).await,
+            ..self.claim_with(id, Start::Woken, task, admission)
         }
     }
 
@@ -1062,12 +1181,29 @@ impl SessionMessages {
         running
     }
 
+    /// Stop the message of this id while no turn of it runs. If it waits for a provider,
+    /// that is over and what it has sent goes on; any other one stops with all beneath
+    /// it. False when there is nothing to stop.
+    async fn stop_resting(self: &Arc<Self>, id: RequestId) -> bool {
+        match self.stop_wait(id).await {
+            Ok(true) => true,
+            Ok(false) => {
+                let stopped = self.stop(StopMessages::Message(id)).await;
+                stopped.is_ok_and(|stopped| !stopped.is_empty())
+            }
+            Err(error) => {
+                tracing::warn!(request_id = %id, %error, "could not look up what waits");
+                false
+            }
+        }
+    }
+
     /// Save that a caller cancels this turn, so that no restart resumes it, and
     /// with it all that its session has running or waiting. Waits while the turn
     /// is being admitted. A resumed turn goes by its own id and by that of its
     /// message. One without a message has its session in the request list.
-    /// Returns the turn to stop. `None` when none runs: the message was queued, or was
-    /// waiting to go on, and has now ended.
+    /// Returns the turn to stop. `None` when none runs: the message was queued, waited
+    /// to go on or for a provider, and no longer does.
     pub(crate) async fn stop_turn(
         self: &Arc<Self>,
         turn_id: RequestId,
@@ -1081,9 +1217,10 @@ impl SessionMessages {
         let Some(id) = message else {
             let Some(session_id) = session_id else {
                 // No turn of this id runs. It can be that of a message.
-                let stopped = self.stop(StopMessages::Message(turn_id)).await;
-                let is_stopped = stopped.is_ok_and(|stopped| !stopped.is_empty());
-                return (!is_stopped).then_some(turn_id);
+                return match self.stop_resting(turn_id).await {
+                    true => None,
+                    false => Some(turn_id),
+                };
             };
             // The turn has no row, so it need not wait for the table.
             let messages = Arc::clone(self);
@@ -1214,19 +1351,13 @@ impl SessionMessages {
             None if requests.read().await.contains_key(&id.0) => {
                 Claim::refused(StatusCode::CONFLICT, id, session_id, CONFLICT)
             }
-            None => Claim::New(MessageClaim {
-                messages: Arc::clone(self),
-                id,
-                turn_id: id,
-                start: Start::New(NewMessage {
+            None => {
+                let start = Start::New(NewMessage {
                     body_hash: submission.body_hash.clone(),
                     resumable: resumable(&submission.request),
-                }),
-                tools: None,
-                unattended: false,
-                helper: false,
-                _admission: admission,
-            }),
+                });
+                Claim::New(self.claim_with(id, start, None, admission))
+            }
         }
     }
 }
@@ -1256,6 +1387,10 @@ impl Claim {
         let response = AgentTurnResponse {
             status: match row.state {
                 SessionMessageState::Queued => AgentTurnStatus::Queued,
+                // Its turn has ended, and the one that goes on has another id.
+                SessionMessageState::Waiting if row.not_before_ms.is_some() => {
+                    AgentTurnStatus::Failed
+                }
                 SessionMessageState::Running | SessionMessageState::Waiting => {
                     AgentTurnStatus::Running
                 }
@@ -1317,6 +1452,8 @@ pub(crate) struct MessageClaim {
     start: Start,
     /// See [`SavedRequest`].
     tools: Option<Vec<String>>,
+    local_only: bool,
+    wait: Option<Wait>,
     unattended: bool,
     helper: bool,
     _admission: OwnedMutexGuard<()>,
@@ -1330,6 +1467,9 @@ enum Start {
     Queued { resume: bool },
     /// One more, after a restart.
     Resumed,
+    /// One more, when a provider may answer again. It goes on `after` this row of
+    /// the session, and a restart may `resume` it.
+    GoesOn { after: Option<usize>, resume: bool },
     /// One more, for the results of what an earlier one sent. Its row has it already.
     Woken,
 }
@@ -1360,9 +1500,20 @@ impl MessageClaim {
         self.id
     }
 
-    /// Whether this is the first turn of a queued message.
-    pub(crate) fn is_queued(&self) -> bool {
-        matches!(self.start, Start::Queued { .. })
+    /// Whether Ocean starts this turn because its time has come, and not because a
+    /// restart cut another one off.
+    pub(crate) fn is_due(&self) -> bool {
+        matches!(self.start, Start::Queued { .. } | Start::GoesOn { .. })
+    }
+
+    /// Whether it goes on with the turn before it, which no provider could serve.
+    pub(crate) fn has_waited(&self) -> bool {
+        matches!(self.start, Start::GoesOn { .. })
+    }
+
+    /// Whether the chat that sent it stays on its owner's own computers.
+    pub(crate) fn local_only(&self) -> bool {
+        self.local_only
     }
 
     /// Whether the turn is a wake that goes on with the message.
@@ -1397,21 +1548,19 @@ impl MessageClaim {
             refusal: match self.start {
                 Start::New(_) => Outcome::Refused,
                 Start::Queued { .. } => Outcome::not_admitted(TURN_ADMISSION_FAILED),
+                Start::GoesOn { .. } => Outcome::not_admitted(TURN_ADMISSION_FAILED).after_a_turn(),
                 Start::Resumed => Outcome::interrupted(DAEMON_RESTARTED),
-                Start::Woken => Outcome::PutBack,
+                Start::Woken => Outcome::PutBack { cut_off: false },
             },
             // There is no row to settle yet.
             settled: true,
+            free_again_ms: None,
         };
         lock(&self.messages.unfinished).insert(self.id, Some(turn_id));
         let saved = match &self.start {
             Start::New(new) => {
-                let body = new.resumable.as_deref().map(|request| SavedRequest {
-                    config_dir: config_dir(runtime),
-                    device,
-                    tools: None,
-                    helper: false,
-                    request: AgentTurnRequest {
+                let body = new.resumable.as_deref().map(|request| {
+                    let request = AgentTurnRequest {
                         session_id: admitted.session_id.map(AgentSessionId),
                         create_if_missing: admitted.create_if_missing,
                         prompt: admitted.prompt.clone(),
@@ -1419,7 +1568,8 @@ impl MessageClaim {
                         cwd: admitted.cwd.clone(),
                         client_type: admitted.client_type.clone(),
                         ..request.clone()
-                    },
+                    };
+                    SavedRequest::new(request, device, runtime)
                 });
                 let client_type = admitted.client_type.as_deref();
                 let row = SessionMessage {
@@ -1445,6 +1595,14 @@ impl MessageClaim {
             Start::Woken => {
                 let is_woken = move |store: &SessionMessageStore| store.is_woken(id, turn_id);
                 self.messages.with_store(is_woken).await
+            }
+            Start::GoesOn { resume, .. } => {
+                let resume = *resume;
+                let deadline_ms = self.wait.as_ref().and_then(Wait::deadline_ms);
+                let go_on = move |store: &SessionMessageStore| {
+                    store.go_on(id, turn_id, resume, deadline_ms, now)
+                };
+                self.messages.with_store(go_on).await
             }
         };
         self.messages.changed.notify_waiters();
@@ -1473,6 +1631,8 @@ pub(crate) struct RunningMessage {
     /// What becomes of the row when admission refuses the turn after all.
     refusal: Outcome,
     settled: bool,
+    /// When a provider may answer again, if a limit is all that stopped the turn.
+    pub(crate) free_again_ms: Option<i64>,
 }
 
 impl RunningMessage {
@@ -1499,6 +1659,7 @@ impl RunningMessage {
             id,
             refusal: Outcome::interrupted(DAEMON_RESTARTED),
             settled: false,
+            free_again_ms: None,
         }))
     }
 
@@ -1516,13 +1677,7 @@ impl RunningMessage {
         runtime: &AgentRuntime,
     ) -> SessionMessage {
         let now = Utc::now().timestamp_millis();
-        let body = request.map(|request| SavedRequest {
-            config_dir: config_dir(runtime),
-            device,
-            tools: None,
-            helper: false,
-            request,
-        });
+        let body = request.map(|request| SavedRequest::new(request, device, runtime));
         SessionMessage {
             from_label: client.to_owned(),
             state: SessionMessageState::Running,
@@ -1533,7 +1688,11 @@ impl RunningMessage {
     }
 
     pub(crate) async fn finish(&mut self, result: &PromptResponse) {
-        let mut outcome = Outcome::of(result);
+        if self.settled {
+            // The message waits for a provider.
+            return;
+        }
+        let mut outcome = Outcome::of(result).free_again(self.free_again_ms);
         if !result.ok && result.stop_reason == CANCELLED {
             let stop = self.messages.saved_stop(self.id).await;
             if stop.is_none() && self.messages.shutdown.is_cancelled() {
@@ -1607,6 +1766,7 @@ fn listed(row: &SessionMessage) -> Value {
         "finished_ms": row.finished_ms,
         "parent_id": row.parent_id,
         "deadline_ms": row.deadline_ms,
+        "not_before_ms": row.not_before_ms,
         "cancel_ms": row.cancel_ms,
     })
 }
@@ -1625,6 +1785,7 @@ fn rev(
         .collect();
     parts.sort();
     parts.push(format!("{} {}", row.state.as_str(), row.turn_id));
+    parts.extend(row.not_before_ms.map(|at| at.to_string()));
     let mut rev = format!("{:x}", Sha256::digest(parts.join("\n")));
     rev.truncate(16);
     rev
@@ -1756,7 +1917,7 @@ pub(crate) async fn cancel_session(
     Ok(Json(json!({ "ok": true, "messages": stopped })))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1770,19 +1931,19 @@ mod tests {
         cors::BrowserOrigins,
         drain_request_tasks_then_cancel, health,
         host_guard::AllowedHosts,
-        message_dispatcher::DISPATCH_RESERVED_SLOTS,
         register_running_request,
         tests::{
             canonical_test_workspace, fill_lifecycle_bookkeeping, isolated_room_fixture_state,
             process_env_guard_async, write_agent_fixture, TestEnvRestore,
         },
         turn_continuation::{take_up, CONTINUATION_MARKER, TURN_CONTINUED_EXTENSION},
-        turn_limiter::TurnLimiter,
+        turn_limiter::{self, TurnLimiter},
+        yolo_settings::YoloEnvHere,
         ORPHANED_TURN_ERROR,
     };
     use axum::{response::IntoResponse, routing::post, Router};
     use ocean_agent_sdk::AgentTurnEvent;
-    use ocean_core::{PermissionMode, RequestState};
+    use ocean_core::{PermissionMode, RequestState, SessionToolContext, NOBODY_CAN_APPROVE};
     use std::{future::Future, task::Poll};
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
@@ -1801,6 +1962,7 @@ mod tests {
     struct Fixture {
         state: AppState,
         dir: tempfile::TempDir,
+        approvals_on: Option<YoloEnvHere>,
         _env: TestEnvRestore,
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
@@ -1819,6 +1981,7 @@ mod tests {
             Self {
                 state,
                 dir,
+                approvals_on: None,
                 _env: env,
                 _guard: guard,
             }
@@ -1828,7 +1991,7 @@ mod tests {
         /// they are, as in a crash. Returns what the next one has to continue.
         async fn restart(&mut self) -> Owed {
             self.state = isolated_room_fixture_state(&self.dir);
-            std::env::set_var("OCEAN_YOLO", "0");
+            self.turn_approvals_on();
             let runtime = &self.state.runtime;
             runtime.interrupt_unfinished_turns();
             let path = self.dir.path().join("m.db");
@@ -1839,10 +2002,16 @@ mod tests {
             owed
         }
 
+        /// Other tests switch approvals off in the environment at any time.
+        fn turn_approvals_on(&mut self) {
+            self.approvals_on
+                .get_or_insert_with(|| YoloEnvHere::set("0"));
+        }
+
         /// From now on a turn asks to write a file, and waits for the answer.
         fn need_permission(&mut self) {
             std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
-            std::env::set_var("OCEAN_YOLO", "0");
+            self.turn_approvals_on();
             let runtime = AgentRuntime::with_config_dir(self.dir.path().to_path_buf());
             self.state.runtime = Arc::new(runtime.unwrap());
         }
@@ -2014,6 +2183,8 @@ mod tests {
                 result.ok = matches!(reason, "completed" | "max_turns");
                 let recorded = runtime.record_turn_completed_with_lease(&lease, &result);
                 recorded.unwrap();
+                // No hook hears of what only a test prepares.
+                runtime.goes_on_later(&lease);
             }
             session
         }
@@ -2228,7 +2399,7 @@ mod tests {
             SessionMessageState::Done
         );
         let limiter = fixture.state.turn_limiter.clone();
-        let slot = limiter.acquire_owned().await.unwrap();
+        let slot = limiter.acquire_for(true).await.unwrap();
 
         let (status, repeat) = fixture.post(&fixture.body(id)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2346,7 +2517,8 @@ mod tests {
         let app = Router::new()
             .route("/plain", post(plain))
             .route("/submission", post(submission))
-            .layer(axum::extract::DefaultBodyLimit::max(200));
+            .layer(axum::extract::DefaultBodyLimit::max(200))
+            .with_state(Fixture::new().await.state);
         let good = json!({"prompt": "a", "cwd": "/", "message_id": Uuid::nil()}).to_string();
         let large = json!({"prompt": "a".repeat(300), "cwd": "/"}).to_string();
         let json_type = Some("application/json");
@@ -2498,7 +2670,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 5);
+        assert_eq!(health().await["session_messages"], 7);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages
@@ -2531,6 +2703,29 @@ mod tests {
         assert_eq!(fixture.ended_row(id).await.state, SessionMessageState::Done);
         wait_for(async || (messages.writes_pending() == 0).then_some(())).await;
         assert_eq!(fixture.message(id).await, unsaved);
+    }
+
+    /// The old routes go once nobody calls them any more.
+    #[tokio::test]
+    async fn health_counts_the_calls_that_start_work_without_a_message() {
+        let fixture = Fixture::new().await;
+        let calls = async || {
+            let (_, health) = get_from(fixture.state.clone(), "/health".into()).await;
+            health["legacy_prompt_calls_total"].clone()
+        };
+        let mut body = fixture.body(Uuid::new_v4());
+        fixture.post(&body).await;
+        get_from(fixture.state.clone(), "/v1/requests".into()).await;
+        assert_eq!(calls().await, 0);
+        body.as_object_mut().unwrap().remove("message_id");
+        for (path, counted) in [("/v1/prompt", 1), ("/v1/requests", 2)] {
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()));
+            let (status, answer) = send(fixture.state.clone(), request.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(calls().await, counted, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -3779,8 +3974,9 @@ mod tests {
             assert_eq!(row.attempt, 2);
             let session = row.to_session.unwrap();
             let detail = fixture.state.runtime.session_detail(session).unwrap();
-            let messages = json!(detail.messages).to_string();
-            assert!(messages.contains("nobody can give it"), "{messages}");
+            let steps = detail.tool_context;
+            let denied = |step: &SessionToolContext| step.text.contains(NOBODY_CAN_APPROVE);
+            assert!(steps.iter().any(denied), "{steps:?}");
         }
     }
 
@@ -3866,8 +4062,8 @@ mod tests {
             ("A message is kept", format!("{ROW_DAYS} days")),
             ("Queued messages for one session", MAX_QUEUED.to_string()),
             (
-                "Turn slots kept free for people",
-                DISPATCH_RESERVED_SLOTS.to_string(),
+                "Turn slots that only people get, of 24",
+                turn_limiter::FOR_PEOPLE.to_string(),
             ),
             ("Depth of a chain", helpers::LIMITS.depth.to_string()),
             ("Open tasks of one sender", helpers::LIMITS.open.to_string()),

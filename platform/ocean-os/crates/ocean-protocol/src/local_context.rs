@@ -1,7 +1,7 @@
 //! Read what a local server serves: the context of the model and whether it
 //! takes images. [`crate::model_list`] asks for a turn.
 
-use crate::{providers::openai, Model};
+use crate::{providers::openai, Error, Model};
 use ocean_providers::{token_count, ListedModel};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::Value;
@@ -20,6 +20,28 @@ pub enum WindowLookup {
     /// As [`Self::Ask`], and load the model where Ollama knows the window only
     /// then. That can take minutes.
     Load,
+}
+
+/// Whether a server refused a request because its context has no room for it. Each
+/// one says that in its own words, and few name a code.
+pub fn out_of_room(error: &Error) -> bool {
+    let Error::ProviderError {
+        status: 400 | 413 | 500,
+        body,
+    } = error.root()
+    else {
+        return false;
+    };
+    let body = body.to_lowercase();
+    [
+        "context_length_exceeded",
+        "exceed_context_size_error",
+        "context length",
+        "context size",
+        "context window",
+    ]
+    .iter()
+    .any(|words| body.contains(words))
 }
 
 /// Ask a local backend what it serves.
@@ -311,6 +333,37 @@ pub fn canonical_ollama_name(wire_id: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_full_context_is_read_from_what_servers_say() {
+        let refused = |status, body: &str| {
+            out_of_room(&Error::ProviderError {
+                status,
+                body: body.into(),
+            })
+        };
+        for (status, body) in [
+            // llama.cpp, vLLM, Ollama.
+            (
+                400,
+                r#"{"error":{"code":400,"message":"request (9012 tokens) exceeds the available context size (8192 tokens)","type":"exceed_context_size_error"}}"#,
+            ),
+            (
+                400,
+                r#"{"object":"error","message":"This model's maximum context length is 8192 tokens."}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"the input length exceeds the context length"}}"#,
+            ),
+            (400, r#"{"error":{"code":"context_length_exceeded"}}"#),
+        ] {
+            assert!(refused(status, body), "{body}");
+        }
+        assert!(!refused(400, r#"{"error":{"message":"invalid tool"}}"#));
+        assert!(!refused(429, r#"{"error":{"message":"context length"}}"#));
+        assert!(!out_of_room(&Error::Cancelled));
+    }
 
     #[test]
     fn llama_cpp_props_builds_get_with_model_and_no_autoload() {

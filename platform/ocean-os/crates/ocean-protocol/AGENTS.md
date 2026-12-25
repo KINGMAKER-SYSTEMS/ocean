@@ -13,7 +13,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 ## Local Contracts
 
 - `providers/hub.rs` owns the credential-free hub relay wire DTOs and the
-  `ocean-hub` client. The client sends the operator key only as bearer auth,
+  `ocean-hub` client. The client sends its hub key only as bearer auth,
   keeps the destination separate from the upstream API and base URL,
   parses bounded NDJSON events without following redirects, and treats EOF
   before `Done`/`Error` as a dropped stream. When the provider behind the hub
@@ -21,7 +21,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   read, and how many requests it sent if it gave up repeating them.
   `failure::classify` and the client read that body, so a refusal means the same
   on both sides. The provider's text and status never cross. A refusal inside a
-  reply is the same `HubRefusal`, in the `error_message` of the `error` event.
+  reply is the same `HubRefusal`, in the `error_message` of the `error` event. One
+  with a `message` is the hub's own. `api` and `base_url` in the request are for hubs
+  that do not yet resolve the model themselves.
   `max_attempts` in the request can lower the hub's own number of attempts. Verify with
   `cargo test -p ocean-protocol hub`.
 
@@ -89,6 +91,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   content is never recorded: it says nothing about the account, and its body can
   quote the prompt. `observe` is public for a reply that does not come from
   `stream_simple`.
+
+- `meter.rs` hands one `ocean_core::usage::ModelRequest` to the sink of
+  `StreamOptions::meter` for each call of `stream_simple`: at the end of the reply,
+  at a failure, or when the caller drops it, also before the answer. The request
+  retry of `retry.rs` counts as tries of the same row. Usage that nobody reported
+  is `None`, never zero, and only the closing figure counts. A row holds no text of
+  a request and no key: a code or request id of the provider is kept only when it
+  is one short word without the key. A sink must not wait. Verify with
+  `cargo test --locked -p ocean-protocol --test meter`.
+- `limits.rs` puts the limit headers of an answer into its row, as names and numbers
+  only, and says what they mean when somebody asks. A window needs its share and its
+  reset from the same answer; anything missing or odd is no reading. The names of the
+  headers have their source at the top of the file. Verify with
+  `cargo test --locked -p ocean-protocol --lib limits`.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
@@ -242,8 +258,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Ollama reads MiMo V2 tool arguments only as `<parameter=...>` tags and drops
   the JSON form without an error, so `build_body` names the format in the system
   message for `ollama` and `mesh` models named `mimo-v2*` when tools are sent.
+- `stream_simple` is the one exit of every model request, and `src/local_only.rs`
+  refuses there what `StreamOptions::local_only` keeps on the owner's computers. Send
+  no request with the words of a chat around it. No client here follows a redirect
+  (`http.rs`), which could take those words or a login elsewhere.
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
-- `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). `OCEAN_LOCAL_GATE_WAIT_SECS` bounds a wait: past it the turn errors with `LOCAL_UNAVAILABLE` (a cancelled wait stays `Cancelled`) so provider fallback to `OCEAN_LOCAL_FALLBACK` can act. A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
+- `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). `OCEAN_LOCAL_GATE_WAIT_SECS` bounds a wait, also at a mesh peer (default 300, `0` for no limit): past it the turn errors with `LOCAL_UNAVAILABLE` (a cancelled wait stays `Cancelled`) so provider fallback to `OCEAN_LOCAL_FALLBACK` can act. A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
 - An idle Ollama model is loaded before `backend_serving` reads its window:
   Ollama picks the window only then, and the request that follows would wait for
   the same load. Without it the first answer after a pause was fitted to the
@@ -383,7 +403,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   what `message_start` said. Every Anthropic usage count tolerates `null`; a
   `message_delta` frame that fails to parse loses the turn's `stop_reason`. A
   Responses round reports usage on `response.completed` and on a length-capped
-  `response.incomplete` alike. Gemini output includes thinking tokens, so
+  `response.incomplete` alike. Gemini output includes thinking tokens, and
+  Antigravity's, which counts them beside its output, gets them added, so
   `Usage.reasoning` is a subset of `output` on every provider.
 - `Usage.total_tokens` is the provider-authoritative token footprint; never
   reconstruct it by adding cache breakdowns. Anthropic `input` excludes its
@@ -435,6 +456,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   no wait, and `x-should-retry: false` ends the loop as `retry::NEVER`. Verify
   with `cargo test --locked -p ocean-protocol --lib retry` and
   `cargo test --locked -p ocean-protocol --test sse_errors`.
+- `login_line.rs` is the line at a login and model that was rate limited a moment ago.
+  Each attempt of the request loop waits there, people's (`Asker::for_person`) first,
+  for at most 60 seconds. One request goes when the limit ends, each one that gets
+  through lets two more go, and the line ends as soon as everybody in it may go. A line
+  that could outlive its limit would slow a busy login down for good. `stream_simple`
+  names the login, so a request without a key stands in no line, nor does one with
+  `StreamOptions::skips_line`, whose caller has another way to go. The last refusal of
+  a request counts for the programs behind it and never for a person. Its tests run on
+  paused time; keep them so. Verify with `cargo test --locked -p ocean-protocol --lib login_line`.
 - Retries are operator-visible, not log-only. `with_retry_observed` notifies an
   optional `StreamOptions::retry_observer` before each wait; providers
   must pass `options.retry_observer` through so a reconnect can reach a surface

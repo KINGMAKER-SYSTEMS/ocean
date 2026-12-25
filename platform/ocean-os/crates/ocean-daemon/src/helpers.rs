@@ -15,6 +15,11 @@
 //! - A helper runs as a folder agent, with no tool that its sender lacks and none that
 //!   [`ocean_runtime::reading`] does not allow. The list is saved with the task and holds
 //!   for every later turn of the session.
+//! - The helper of a chat that stays on its owner's own computers stays there too, whatever
+//!   its agent says ([`SendingTurn::may_leave`]). A helper or an agent with that mark works
+//!   only for such a chat, because its report becomes a part of the chat.
+//! - A helper is a program: a turn of it that no provider can serve does not wait
+//!   (`provider_wait.rs`). It fails, and its sender hears that.
 //! - A message is never consent. Text of another session comes in a labelled block.
 //!
 //! What a helper asks meanwhile is in `questions.rs`.
@@ -23,7 +28,10 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use ocean_agent::agentdir::{discover, resolve};
+use ocean_agent::{
+    agentdir::{discover, resolve},
+    AgentRuntime,
+};
 use ocean_agent_sdk::{AgentSessionId, AgentTurnId, AgentTurnRequest, OnRestart};
 use ocean_core::{
     clients::{self, Client},
@@ -48,7 +56,9 @@ use super::{
     jobs::{fair_limit, milliseconds, shortened, TurnJobs, NEWS_BYTES},
     persistent_rooms::ResolvedAgent,
     questions::{self, AskTool},
-    session_messages::{goes_on, NewTask, RunningMessage, SavedRequest, Sender, MAX_QUEUED},
+    session_messages::{
+        goes_on, NewTask, RunningMessage, SavedRequest, Sender, MAX_QUEUED, UNKNOWN_OUTCOME,
+    },
     turn_agent::resolve_turn_agent,
     AppState,
 };
@@ -94,6 +104,10 @@ pub(crate) struct Slot {
 impl Slot {
     pub(crate) fn id(&self) -> Option<AgentTurnId> {
         self.message.as_ref().map(RunningMessage::id)
+    }
+
+    pub(crate) fn message(&mut self) -> Option<&mut RunningMessage> {
+        self.message.as_mut()
     }
 }
 
@@ -295,6 +309,7 @@ impl SendingTurn {
             ..Default::default()
         };
         let deadline = Utc::now() + Duration::from_secs(secs);
+        let about = text::start(text.lines().next().unwrap_or_default(), TITLE_BYTES);
         let (session, tools) = (to.session, to.tools);
         let had = tools.join(", ");
         self.save(NewTask {
@@ -305,6 +320,7 @@ impl SendingTurn {
             not_before_ms: None,
             device: self.device.clone(),
             tools: Some(tools),
+            about: Some(about.to_string()),
             request,
         })
         .await?;
@@ -374,6 +390,8 @@ impl SendingTurn {
                 return Err(format!("the model {model} of {name:?} is not ready"));
             }
         }
+        let its = earlier.as_ref().and_then(|task| task.to_session);
+        self.may_leave(&name, model, agent.local_only, its)?;
         let cwd = cwd.or_else(|| before.map(|task| task.request.cwd));
         Ok(Receiver {
             session: match &earlier {
@@ -386,6 +404,36 @@ impl SendingTurn {
             cwd: folder(&self.cwd, cwd.as_deref())?,
             model: own_model.is_none().then(|| self.model.clone()),
         })
+    }
+
+    /// Whether what this session gives to a helper, and what that reports, may go where
+    /// they would. The error says why not. `stays` if the agent `name` has the mark that
+    /// keeps its work on the person's own computers; `its` is the session that has worked
+    /// for this one before.
+    fn may_leave(
+        &self,
+        name: &str,
+        model: &str,
+        stays: bool,
+        its: Option<SessionId>,
+    ) -> Result<(), String> {
+        let runtime = &self.state.runtime;
+        if runtime.stays_local(self.session) {
+            return match runtime.runs_elsewhere(model) {
+                true => Err(format!(
+                    "this chat stays on the person's own computers, and so does what it gives to \
+                     others, but the model {model} of {name:?} runs elsewhere"
+                )),
+                false => Ok(()),
+            };
+        }
+        match stays || its.is_some_and(|session| runtime.stays_local(session)) {
+            true => Err(format!(
+                "the helper {name:?} stays on the person's own computers, and this chat does not, \
+                 so its report must not come here"
+            )),
+            false => Ok(()),
+        }
     }
 
     /// The tools of an agent that a helper may have, and that this turn and every earlier
@@ -455,6 +503,9 @@ impl SendingTurn {
             Ok((own, tasks.collect::<Result<Vec<_>, RoomStoreError>>()?))
         });
         let (own, sent) = read.await.map_err(unreadable)?;
+        let asked = sent.iter().filter(|(question, _)| question.is_some());
+        let asked = asked.filter_map(|(_, task)| task.to_session).collect();
+        let silent = silent(&self.state.runtime, session, asked).await;
         let mut lines = Vec::new();
         if let Some(sender) = own.and_then(|own| own.from_session) {
             lines.push(format!("Your task came from session {sender}."));
@@ -476,7 +527,11 @@ impl SendingTurn {
             ));
             if let Some(question) = question {
                 lines.push(format!("  It asks, as question {}:", question.id));
-                let text = shortened(&said(question), limit);
+                let helper = task.to_session.unwrap_or_default();
+                let text = match silent.contains(&helper) {
+                    true => withheld(helper),
+                    false => shortened(&said(question), limit),
+                };
                 lines.push(block("kind=\"question\"", &text));
             }
         }
@@ -609,10 +664,11 @@ pub(crate) fn note(news: &TaskNews) -> String {
         }
         let session = task.to_session.unwrap_or_default();
         let attributes = format!(
-            "id=\"{}\" kind=\"result\" from=\"{}\" session=\"{session}\" state=\"{}\"",
+            "id=\"{}\" kind=\"result\" from=\"{}\" session=\"{session}\" state=\"{}\"{}",
             task.id,
             agent_of(task),
             task.state.as_str(),
+            about(task),
         );
         let result = result_of(task);
         note.push_str(&block(&attributes, &shortened(&result, limit)));
@@ -636,6 +692,46 @@ pub(crate) fn note(news: &TaskNews) -> String {
         note.push_str(&format!("Still open: {}", news.open));
     }
     note
+}
+
+/// The helpers of `chat` among these whose words it must not have: they stay on the
+/// person's own computers, and the person has let the chat leave those meanwhile.
+pub(crate) async fn silent(
+    runtime: &AgentRuntime,
+    chat: SessionId,
+    helpers: Vec<SessionId>,
+) -> Vec<SessionId> {
+    if helpers.is_empty() {
+        return helpers;
+    }
+    let (runtime, all) = (runtime.clone(), helpers.clone());
+    let silent = spawn_blocking(move || match runtime.stays_local(chat) {
+        true => Vec::new(),
+        false => {
+            let stays = |helper: &SessionId| runtime.stays_local(*helper);
+            helpers.into_iter().filter(stays).collect()
+        }
+    });
+    silent.await.unwrap_or(all)
+}
+
+/// What the chat reads instead of the words of a helper that is [`silent`].
+pub(crate) fn withheld(helper: SessionId) -> String {
+    format!(
+        "What it says stays on the person's own computers, and this chat no longer does. The \
+         person can read it in session {helper}."
+    )
+}
+
+/// The attribute that says which task it was, for a chat that no longer has in its history
+/// that it sent it.
+pub(crate) fn about(task: &SessionMessage) -> String {
+    let settings = SavedRequest::read(task.settings.as_deref());
+    let about = settings.and_then(|settings| settings.about);
+    about.map_or_else(String::new, |about| {
+        let about = about.replace('"', "'").replace('<', "&lt;");
+        format!(" task=\"{about}\"")
+    })
 }
 
 /// The text of a question or an answer.
@@ -672,7 +768,7 @@ pub(crate) fn why(reason: &str) -> &str {
         SessionMessage::CANCELLED => "somebody stopped it",
         SessionMessage::DEADLINE => "its time ran out",
         SessionMessage::WAKE_FAILED => "it could not go on with the results of its own helpers",
-        "daemon_restarted" | "unknown_outcome" => "Ocean was restarted while it ran",
+        SessionMessage::DAEMON_RESTARTED | UNKNOWN_OUTCOME => "Ocean was restarted while it ran",
         other => other,
     }
 }

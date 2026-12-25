@@ -3,7 +3,7 @@ use crate::{
     request_control::{register_running_request, update_request_finished},
     tests::isolated_room_fixture_state,
 };
-use ocean_core::{PermissionId, PromptRequest};
+use ocean_core::{PermissionId, PromptRequest, RequestState};
 use std::time::{Instant, SystemTime};
 use tempfile::TempDir;
 
@@ -220,7 +220,10 @@ async fn a_chat_that_goes_on_is_at_work_and_no_longer_failed() {
 async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
     let config = tempfile::tempdir().unwrap();
     let state = isolated_room_fixture_state(&config);
-    let asked = question(RequestId::new_v4());
+    let asked = PermissionStatus {
+        room: Some("studio".into()),
+        ..question(RequestId::new_v4())
+    };
     let login = SpentLogin {
         provider: "claude-code".into(),
         account: "work".into(),
@@ -228,6 +231,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         until_ms: 61_000,
     };
     let facts = Facts {
+        waiting: Vec::new(),
         requests: Vec::new(),
         permissions: vec![asked.clone()],
         tasks: Vec::new(),
@@ -243,7 +247,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
                 "id": format!("question::{}:{}", asked.request_id, asked.permission_id),
                 "kind": "question", "chat": null, "title": "", "folder": null,
                 "since_ms": asked.created_at.timestamp_millis(),
-                "text": "It asks to use `bash`."
+                "text": "It asks to use `bash`.", "tool": "bash", "room": "studio"
             },
             {
                 "id": "plan_empty:claude-code:work:1000", "kind": "plan_empty", "chat": null,
@@ -330,6 +334,7 @@ async fn a_turn_that_ocean_started_says_so() {
         tasks: Vec::new(),
         sessions: SessionOverview::default(),
         logins: Vec::new(),
+        waiting: Vec::new(),
         now_ms: 0,
     };
     let answer = json!({ "needs_you": facts.joined(&state.runtime).needs_you });
@@ -338,6 +343,64 @@ async fn a_turn_that_ocean_started_says_so() {
         texts(&answer),
         [own, "Ocean woke this chat. It asks to use `bash`."]
     );
+}
+
+/// Both are said in one entry. A helper of the chat is at work meanwhile, and nobody has
+/// to care for it, however long it is silent.
+#[tokio::test]
+async fn a_woken_chat_that_waits_is_one_entry_and_a_helper_needs_nobody() {
+    let config = tempfile::tempdir().unwrap();
+    let chat = Chat::ended("failed");
+    chat.save(&config);
+    let state = isolated_room_fixture_state(&config);
+    let message = RequestId::new_v4();
+    let route = json!({ "provider": "glm", "model": "glm-5.4", "until": 60 });
+    let body = json!({
+        "config_dir": "", "request": { "prompt": "", "cwd": "/w" },
+        "wait": {
+            "routes": [route], "since_ms": 1, "began_ms": 1, "at_least_ms": 0, "refusals": 0,
+            "restarted": false,
+        },
+    });
+    let row = SessionMessage {
+        state: SessionMessageState::Waiting,
+        not_before_ms: Some(60_000),
+        body: Some(body.to_string()),
+        turn_id: chat.turn,
+        woken: true,
+        ..SessionMessage::new(message, Some(chat.id), 1)
+    };
+    let messages = &state.session_messages;
+    messages
+        .with_store(move |store| store.wait_for_provider(&row))
+        .await
+        .unwrap();
+    let answer = listed(&state).await;
+    assert_eq!(answer["needs_you"], json!([]), "it did not fail");
+    let [entry] = &answer["running"].as_array().unwrap()[..] else {
+        panic!("{answer}")
+    };
+    assert_eq!(entry["chat"], json!(chat.id));
+    assert_eq!(
+        (&entry["wake"], &entry["state"]),
+        (&json!(true), &json!("waiting"))
+    );
+    assert_eq!(entry["waiting"]["message"], json!(message));
+
+    let silent = TurnSigns {
+        last_heard_ms: 1,
+        tool: None,
+        question: None,
+        silent: true,
+    };
+    let of_nobody = || Turn {
+        chat: None,
+        id: chat.turn,
+        title: String::new(),
+        folder: None,
+    };
+    assert!(silence(of_nobody(), &silent, false).is_some());
+    assert!(silence(of_nobody(), &silent, true).is_none());
 }
 
 /// Without a session that is known yet, the task itself has a name.

@@ -414,9 +414,10 @@ impl Parser {
                 if result["usage"].is_object() {
                     let n = |key: &str| result["usage"][key].as_u64().unwrap_or_default();
                     self.usage.input = n("input_tokens");
-                    self.usage.output = n("output_tokens");
                     self.usage.cache_read = n("cache_read_tokens");
                     self.usage.reasoning = n("thinking_tokens");
+                    // Counted beside the output, unlike everywhere else.
+                    self.usage.output = n("output_tokens") + self.usage.reasoning;
                     self.usage.total_tokens = n("total_tokens");
                 }
                 let response = result["response"].as_str().unwrap_or_default();
@@ -1234,7 +1235,7 @@ exit 17
                 usage.reasoning,
                 usage.total_tokens
             ),
-            (1200, 40, 800, 12, 1252)
+            (1200, 52, 800, 12, 1252)
         );
 
         fs::write(

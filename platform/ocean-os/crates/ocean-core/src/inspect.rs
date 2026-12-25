@@ -81,6 +81,64 @@ pub struct RulesFile {
     pub problem: Option<String>,
 }
 
+/// `GET /v1/agent/rules`: what a turn in a folder loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderRules {
+    pub files: Vec<RulesFile>,
+    /// Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_skills: Option<UntrustedSkills>,
+}
+
+/// Skills that a project has and that Ocean leaves out until the owner trusts
+/// the project. `root` and `sources` are the body of
+/// `POST /v1/agent/rules/trust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntrustedSkills {
+    pub root: String,
+    pub count: u64,
+    /// `codex`, `claude`, `opencode`: whose files in the project count then.
+    pub sources: Vec<String>,
+}
+
+/// A saved note, for its owner to read (`GET /v1/memory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedNote {
+    pub id: String,
+    /// `POST /v1/memory/{id}/forget` names it, so that nobody forgets a text that
+    /// they have not seen.
+    pub revision: u64,
+    /// `fact`, `preference`, `relationship`, `event`, `skill`.
+    pub kind: String,
+    pub text: String,
+    /// In Unix seconds.
+    pub updated_at: i64,
+    /// The name of the project it belongs to. None for one of the owner's own, which
+    /// count in every project.
+    pub project: Option<String>,
+    /// It comes from a chat that stays on its owner's own computers, and only such chats
+    /// are told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+}
+
+/// What `POST /v1/memory` did, and the note that is there now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAnswer {
+    pub result: NoteResult,
+    pub memory: SavedNote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteResult {
+    Saved,
+    /// This note says the same already.
+    Known,
+    /// Nothing is saved, because this note says nearly the same.
+    Similar,
+}
+
 /// What a session changed in its folder (`GET /v1/sessions/{id}/diff`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDiff {

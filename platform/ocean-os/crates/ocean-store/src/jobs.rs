@@ -238,9 +238,22 @@ impl SessionMessageStore {
         Ok(stop)
     }
 
-    /// Save how a job in the background ended, and that its chat is owed the result. The
-    /// row can have ended already: an older Ocean on this file takes it for a turn that
-    /// was interrupted. A chat that knows of the job is woken for it.
+    /// An older Ocean on this file takes the message of a running job for a turn that was
+    /// cut off, and ends it with any stop of the message above. Open those again. The end
+    /// of the job is still to come, so its chat hears of it, and is woken for it, once.
+    pub fn reopen_jobs(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session_messages
+             SET state = 'running', reason = NULL, finished_ms = NULL, cancel_ms = NULL
+             WHERE finished_ms IS NOT NULL
+               AND id IN (SELECT id FROM jobs WHERE state = 'running')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Save how a job in the background ended, and that its chat is owed the result. A
+    /// chat that knows of the job is woken for it.
     pub fn finish_job(&self, job: RequestId, end: &JobEnd, now: i64) -> Result<()> {
         let id = job.to_string();
         let tx = self.write()?;
@@ -323,12 +336,21 @@ impl SessionMessageStore {
     pub fn old_jobs(&self, before_ms: i64) -> Result<Vec<Job>> {
         self.select_jobs("WHERE finished_ms < ?1", [before_ms])
     }
+
+    /// Those of [`old_jobs`](Self::old_jobs) whose results their chats have read.
+    pub fn read_jobs(&self, before_ms: i64) -> Result<Vec<Job>> {
+        self.select_jobs(
+            "WHERE finished_ms < ?1
+             AND id NOT IN (SELECT id FROM session_messages WHERE reply = 'owed')",
+            [before_ms],
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StopMessages;
+    use crate::{StopMessages, WakeTurn};
 
     const CHAT: SessionId = SessionId::from_u128(9);
     const TURN: RequestId = RequestId::from_u128(7);
@@ -404,6 +426,8 @@ mod tests {
         assert_eq!(store.jobs(Some(CHAT), 10).unwrap(), [saved]);
         let news = store.job_news(CHAT).unwrap();
         assert_eq!(ended(&news), [1]);
+        assert_eq!(store.old_jobs(3_000).unwrap().len(), 1);
+        assert_eq!(store.read_jobs(3_000).unwrap(), []);
         assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
         assert_eq!(
             store.job_news(SessionId::from_u128(8)).unwrap(),
@@ -423,6 +447,8 @@ mod tests {
 
         assert_eq!(store.old_jobs(2_000).unwrap(), []);
         assert_eq!(store.old_jobs(2_001).unwrap().len(), 1);
+        assert_eq!(store.read_jobs(2_000).unwrap(), []);
+        assert_eq!(store.read_jobs(2_001).unwrap().len(), 1);
         store.delete_job(job.id).unwrap();
         assert!(
             create(&store, 2, None).number > job.number,
@@ -430,22 +456,66 @@ mod tests {
         );
     }
 
-    /// An update was taken back while a job ran, and came again.
+    /// An update was taken back while a job ran, and came again. The chat is woken for the
+    /// job all the same, and only once.
     #[test]
-    fn a_job_that_an_older_ocean_took_for_a_turn_is_owed_all_the_same() {
+    fn a_job_that_an_older_ocean_took_for_a_turn_is_open_again() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let jobs = [1, 2].map(|id| create(&store, id, None));
+        for job in &jobs {
+            store.detach_job(job.id).unwrap();
+            store.told_about_jobs(TURN, &[], &[job.id], 1_100).unwrap();
+        }
+        let [job, stopped] = jobs;
+        store
+            .finish_job(stopped.id, &end(JobState::Stopped), 1_200)
+            .unwrap();
+        store
+            .told_about_jobs(TURN, &[stopped.id], &[], 1_200)
+            .unwrap();
+        store.answered(CHAT, TURN).unwrap();
+        let ended = store.get(stopped.id).unwrap();
+
+        let cut_off = SessionMessageState::Interrupted;
+        store.finish(job.id, cut_off, None, None, 1_500).unwrap();
+        store.reopen_jobs().unwrap();
+        assert_eq!(store.get(stopped.id).unwrap(), ended);
+        assert_eq!(store.running().unwrap(), [], "it is no turn");
+        assert!(store.due(i64::MAX).unwrap().wakes.is_empty());
+        store
+            .finish_job(job.id, &end(JobState::Ended), 3_000)
+            .unwrap();
+        let news = store.job_news(CHAT).unwrap();
+        assert_eq!(self::ended(&news), [1]);
+        assert_eq!(news.ended[0].state, SessionMessageState::Done);
+        assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
+
+        let wake = WakeTurn {
+            id: RequestId::from_u128(8),
+            task: None,
+            hears_jobs: true,
+        };
+        assert!(store.begin_wake(CHAT, wake, 6_000).unwrap().is_some());
+        store
+            .told_about_jobs(wake.id, &[job.id], &[], 6_000)
+            .unwrap();
+        store.answered(CHAT, wake.id).unwrap();
+        // The next start finds nothing to open again.
+        store.reopen_jobs().unwrap();
+        assert_eq!(store.due(i64::MAX).unwrap(), Default::default());
+    }
+
+    /// Whoever stops the chat then finds the job.
+    #[test]
+    fn a_job_that_is_open_again_can_be_stopped() {
         let store = SessionMessageStore::open_in_memory().unwrap();
         let job = create(&store, 1, None);
         store.detach_job(job.id).unwrap();
         let cut_off = SessionMessageState::Interrupted;
         store.finish(job.id, cut_off, None, None, 1_500).unwrap();
-        assert_eq!(store.job_news(CHAT).unwrap().ended, []);
-        store
-            .finish_job(job.id, &end(JobState::Ended), 3_000)
-            .unwrap();
-        let news = store.job_news(CHAT).unwrap();
-        assert_eq!(ended(&news), [1]);
-        assert_eq!(news.ended[0].state, SessionMessageState::Done);
-        assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
+        store.reopen_jobs().unwrap();
+        let which = StopMessages::SessionWithJobs(CHAT);
+        assert_eq!(store.stop(which, 1_700).unwrap().len(), 1);
     }
 
     #[test]

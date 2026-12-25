@@ -15,9 +15,10 @@
 use std::time::Duration;
 
 use futures::StreamExt;
+use ocean_core::usage::Asker;
 use ocean_protocol::{
-    stream_simple, AssistantMessageEvent, AuthMethod, Content, Context, Message, Model,
-    StreamOptions, ThinkingLevel,
+    stream_simple, AssistantMessageEvent, AuthMethod, Content, Context, Message, Meter, MeterSink,
+    Model, StreamOptions, ThinkingLevel,
 };
 use ocean_providers::{ProviderConfig, ProviderEnv};
 
@@ -41,6 +42,9 @@ pub struct ModelHandle {
     auth: AuthMethod,
     api_key: Option<String>,
     base_url: String,
+    /// The council belongs to a chat that stays on its owner's own computers.
+    local_only: bool,
+    meter: Option<Meter>,
 }
 
 impl ModelHandle {
@@ -67,18 +71,35 @@ impl ModelHandle {
     /// This reuses `ocean_providers::resolve_provider_config` exactly as the
     /// daemon does, just with `OCEAN_MODEL` pinned to the requested alias, so a
     /// council can mix models per-agent without touching the daemon's globally
-    /// selected model.
-    pub fn resolve(alias: &str) -> anyhow::Result<Self> {
+    /// selected model. Each request leaves a row for `asker` with `sink`.
+    pub fn resolve(alias: &str, sink: Option<MeterSink>, asker: &Asker) -> anyhow::Result<Self> {
+        let config = ocean_providers::resolve_provider_config(&Self::env(alias))
+            .map_err(|e| anyhow::anyhow!("resolve model '{alias}': {e}"))?;
+        let login = config.login();
+        let mut handle = Self::from_provider_config(alias, config);
+        handle.meter = sink.map(|sink| Meter {
+            sink,
+            asker: asker.clone(),
+            login,
+        });
+        Ok(handle)
+    }
+
+    /// Whether requests to this model would leave the owner's own computers.
+    pub fn runs_elsewhere(alias: &str) -> bool {
+        ocean_providers::resolve_model_selection(&Self::env(alias))
+            .is_ok_and(|selection| !ocean_providers::selection_stays_local(&selection))
+    }
+
+    /// The environment with the model selection pinned to the requested alias. We
+    /// intentionally drop any inherited OCEAN_MODEL/OCEAN_PROVIDER so the alias
+    /// decides routing.
+    fn env(alias: &str) -> ProviderEnv {
         let mut env = ProviderEnv::from_process();
-        // Pin the model selection to the requested alias. We intentionally drop
-        // any inherited OCEAN_MODEL/OCEAN_PROVIDER so the alias decides routing.
         env.vars
             .insert("OCEAN_MODEL".to_string(), alias.to_string());
         env.vars.remove("OCEAN_PROVIDER");
-
-        let config = ocean_providers::resolve_provider_config(&env)
-            .map_err(|e| anyhow::anyhow!("resolve model '{alias}': {e}"))?;
-        Ok(Self::from_provider_config(alias, config))
+        env
     }
 
     /// Build a handle from an already-resolved provider config.
@@ -94,7 +115,14 @@ impl ModelHandle {
                 .filter(|_| config.hub.is_none())
                 .map(|c| c.secret.expose().to_string()),
             base_url: config.selection.base_url,
+            local_only: false,
+            meter: None,
         }
+    }
+
+    pub fn with_local_only(mut self, local_only: bool) -> Self {
+        self.local_only = local_only;
+        self
     }
 
     fn options(&self) -> StreamOptions {
@@ -114,6 +142,8 @@ impl ModelHandle {
             api_key: self.api_key.clone(),
             auth: self.auth,
             base_url: Some(self.base_url.clone()),
+            local_only: self.local_only,
+            meter: self.meter.clone(),
             ..Default::default()
         }
     }
@@ -224,6 +254,23 @@ mod tests {
         config(ProviderId::DeepSeek, "deepseek-v4-flash", key)
     }
 
+    #[tokio::test]
+    async fn a_council_of_a_local_chat_asks_no_hosted_model() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = deepseek(Some("sk-x"));
+        config.selection.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seat = ModelHandle::from_provider_config("seat", config);
+        let asked = async {
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_ok()
+        };
+        let seat = seat.with_local_only(true);
+        let (answer, asked) = tokio::join!(seat.ask("", "secret"), asked);
+        assert_eq!(answer, None);
+        assert!(!asked);
+    }
+
     #[test]
     fn model_id_is_the_underlying_model_not_the_alias() {
         let handle = ModelHandle::from_provider_config("my-local-alias", deepseek(Some("sk-x")));
@@ -315,5 +362,28 @@ mod tests {
             ModelHandle::from_provider_config("seat-1", deepseek(Some("sk-x"))).has_credential()
         );
         assert!(!ModelHandle::from_provider_config("seat-2", deepseek(None)).has_credential());
+    }
+
+    /// Nothing listens there: the request fails, and is one of the council.
+    #[tokio::test]
+    async fn a_worker_leaves_a_row_for_its_council() {
+        let mut config = deepseek(Some("sk-x"));
+        config.selection.base_url = "http://127.0.0.1:9".into();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = rows.clone();
+        let meter = Meter {
+            sink: MeterSink::new(move |row| kept.lock().unwrap().push(row)),
+            asker: Asker::new(ocean_core::usage::Purpose::Council),
+            login: config.login(),
+        };
+        let seat = ModelHandle {
+            meter: Some(meter.clone()),
+            ..ModelHandle::from_provider_config("seat", config)
+        };
+        assert_eq!(seat.ask("system", "user").await, None);
+        let rows = rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].asker, meter.asker);
+        assert_eq!(rows[0].login, meter.login);
     }
 }

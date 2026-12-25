@@ -358,11 +358,7 @@ fn AgentStage(
 }
 
 /// Ask at once and then as often as `every` says, or not at all while it is None.
-pub(crate) fn keep_asking(
-    daemon: &Daemon,
-    ask: fn(&Daemon),
-    every: impl Fn() -> Option<Duration> + 'static,
-) {
+fn keep_asking(daemon: &Daemon, ask: fn(&Daemon), every: impl Fn() -> Option<Duration> + 'static) {
     let daemon = StoredValue::new(daemon.clone());
     let interval = StoredValue::new(None::<IntervalHandle>);
     let stop = move || {

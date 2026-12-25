@@ -55,13 +55,19 @@ pub(crate) const MOST_IN_A_ROW: u32 = 20;
 /// How many results are named to people.
 const NAMED: usize = 3;
 
-/// Whether a turn that is being admitted is a wake. A name alone does not make one.
+/// Whether a request that Ocean has saved itself is that of a wake.
+pub(crate) fn names_one(client_type: Option<&str>) -> bool {
+    client_type == Some(CLIENT)
+}
+
+/// Whether a turn that is being admitted is a wake, or goes on with one after a wait for
+/// its provider. A name alone does not make one.
 pub(crate) fn is_wake(
     ocean_starts_it: bool,
     client_type: Option<&str>,
     message: Option<&MessageClaim>,
 ) -> bool {
-    message.is_some_and(MessageClaim::is_wake) || ocean_starts_it && client_type == Some(CLIENT)
+    message.is_some_and(MessageClaim::is_wake) || ocean_starts_it && names_one(client_type)
 }
 
 /// Wake the chat that this lease is for, unless it is to rest. False when the table
@@ -93,7 +99,8 @@ pub(crate) async fn wake(
         Err(refusal) => {
             tracing::warn!(%session, refusal, "a chat could not be woken");
             if let Some(message) = message {
-                state.session_messages.end(message, Outcome::PutBack).await;
+                let refused = Outcome::PutBack { cut_off: false };
+                state.session_messages.end(message, refused).await;
             }
         }
     }
@@ -121,7 +128,16 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
     let runtime = state.runtime.clone();
     let looked = spawn_blocking(move || {
         let chat = match runtime.resting_chat(&lease) {
-            Ok(Some(chat)) => may_wake(&chat, stopped).map(|hears_jobs| (chat, hears_jobs)),
+            Ok(Some(mut chat)) => {
+                // The last turn can have failed because its model could not serve it. The
+                // chat's own one is still there.
+                let serves = |model: &String| {
+                    runtime.model_is_routable(model)
+                        && !(chat.local_only && runtime.runs_elsewhere(model))
+                };
+                chat.turn.model = chat.turn.model.take().filter(serves);
+                may_wake(&chat, stopped).map(|hears_jobs| (chat, hears_jobs))
+            }
             Ok(None) => Err("there is no chat"),
             Err(error) => {
                 tracing::warn!(%error, "a chat that is owed a result is unreadable");
@@ -297,24 +313,22 @@ fn message(wake: &Wake, is_last: bool) -> String {
     text
 }
 
-/// Show everybody that the turn which has just been announced is a wake.
+/// Show everybody that the turn which has just been announced is a wake, and `why` the
+/// chat was woken. A turn that goes on with a wake has said that before.
 pub(crate) async fn announce(
     state: &AppState,
     session_id: AgentSessionId,
     turn_id: AgentTurnId,
-    prompt: &str,
+    why: Option<&str>,
 ) {
     if let Some(request) = state.requests.write().await.get_mut(&turn_id.0) {
         request.status.wake = true;
         request.status.message = Some("woken by Ocean".into());
     }
+    let Some(why) = why else { return };
     state.agent_events.emit(AgentTurnEvent::Extension {
         extension: wake::EVENT.into(),
-        payload: json!({
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "why": wake::why(prompt),
-        }),
+        payload: json!({ "session_id": session_id, "turn_id": turn_id, "why": why }),
         scope: Some(session_id),
     });
 }
@@ -348,6 +362,18 @@ impl SessionMessages {
         let now = Utc::now().timestamp_millis();
         self.with_store(move |store| store.begin_wake(session, turn, now))
             .await
+    }
+
+    /// The person has taken back what the last turn did, so nothing goes on with it by
+    /// itself. The helpers that it sent only read, and their results come with the next
+    /// turn.
+    pub(crate) async fn rest(self: &Arc<Self>, session: SessionId) {
+        self.replace_wait(session).await;
+        let now = Utc::now().timestamp_millis();
+        let rests = self.with_store(move |store| store.rest(session, now));
+        if let Err(error) = rests.await {
+            tracing::warn!(%session, %error, "a chat may go on by itself after an undo");
+        }
     }
 
     /// See [`ocean_store::SessionMessageStore::let_rest`].

@@ -545,7 +545,7 @@ async fn a_change_has_to_come_from_the_daemons_own_machine() {
     // The daemon may be told to answer to the name of such a front. That lets
     // other machines read through it, and change nothing under that name.
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 4780));
-    let hosts = AllowedHosts::new(bind, &[], vec!["ocean.example".to_owned()]);
+    let hosts = AllowedHosts::new(&[bind], &[], vec!["ocean.example".to_owned()]);
     let front = crate::app_router(Default::default(), hosts, true);
     let front = front.with_state(daemon.state.clone());
     let read = Request::get("/v1/extensions").header(header::HOST, "ocean.example");
@@ -1341,7 +1341,12 @@ async fn an_enable_after_an_unfinished_disable_starts_a_new_activation() {
     assert!(first.alive());
 
     fs::rename(&away, &staged).unwrap();
-    assert_committed(daemon.send(enable(ID, 4)).await, 200, 5, REAPED);
+    let enabled = daemon.send(enable(ID, 4)).await;
+    // The supervisor also retries the failed pass by itself. If its pass comes
+    // first, it stops the old service and leaves the enable nothing to reap.
+    let retried_first = enabled.1["mutation"]["reap"] == "not_required";
+    let progress = if retried_first { DONE } else { REAPED };
+    assert_committed(enabled, 200, 5, progress);
     assert!(!first.alive());
     assert_ne!(daemon.service(ID).await.epoch, first.epoch);
     daemon.stop().await;

@@ -10,6 +10,8 @@
 //! everything beneath. The daemon decides what a repeat means, what a request and
 //! a result hold and when a turn starts; this store keeps the rows.
 
+pub(super) mod provider_waits;
+
 use std::path::Path;
 
 use ocean_core::{RequestId, SessionId};
@@ -148,13 +150,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     tx.commit()?;
     // If this fails, nothing of it stays, the store opens all the same, and the
     // next one that opens it tries again.
-    let _ = stop_what_was_left_open(conn);
+    let _ = catch_up(conn);
     Ok(())
 }
 
-/// An older Ocean ends a message without looking at what is beneath it. Jobs go on
-/// beneath a turn that was cut off.
-fn stop_what_was_left_open(conn: &mut Connection) -> Result<()> {
+/// An older Ocean ends a message without looking at those around it. Stop what it left
+/// open beneath one that was stopped or cut off; jobs go on there. And tell the senders
+/// that still wait how their tasks ended meanwhile.
+fn catch_up(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let left_open = "?1 AND kind <> 'job' AND parent_id IN (
         SELECT id FROM session_messages
@@ -162,6 +165,8 @@ fn stop_what_was_left_open(conn: &mut Connection) -> Result<()> {
     )";
     let now = chrono::Utc::now().timestamp_millis();
     stop_on(&tx, left_open, WITHOUT_JOBS, true, now)?;
+    questions::forget_closed_on(&tx)?;
+    helpers::owe_all_on(&tx, now)?;
     tx.commit()?;
     Ok(())
 }
@@ -272,6 +277,8 @@ impl SessionMessage {
     pub const CANCELLED: &str = "cancelled";
     /// The reason of a message whose time ran out.
     pub const DEADLINE: &str = "deadline";
+    /// Ocean stopped during the turn, and no other one went on with it.
+    pub const DAEMON_RESTARTED: &str = "daemon_restarted";
     /// The reason of a task whose session could not be woken for what it waited for.
     pub const WAKE_FAILED: &str = "wake_failed";
     /// The kind of a message that is work for a session.
@@ -643,13 +650,16 @@ impl SessionMessageStore {
         if due.next_ms.is_some_and(|deadline| deadline <= now) {
             let tx = self.write()?;
             let overdue = format!("{has_deadline} AND deadline_ms <= ?1");
-            due.stopped = stop_on(&tx, &overdue, ALL, now, now)?;
+            due.stopped = provider_waits::end_overdue_on(&tx, &overdue, now)?;
+            due.stopped.extend(stop_on(&tx, &overdue, ALL, now, now)?);
             tx.commit()?;
             due.next_ms = deadline()?;
         }
-        let waits = "SELECT EXISTS (SELECT 1 FROM session_messages
-             WHERE finished_ms IS NULL AND state = 'waiting')";
-        if self.conn.query_row(waits, [], |row| row.get(0))? {
+        let waits = format!(
+            "SELECT EXISTS (SELECT 1 FROM session_messages WHERE {})",
+            helpers::WAITS_BENEATH
+        );
+        if self.conn.query_row(&waits, [], |row| row.get(0))? {
             let tx = self.write()?;
             due.ended = helpers::end_waiting_on(&tx, now)?;
             tx.commit()?;
@@ -775,18 +785,7 @@ impl SessionMessageStore {
         use SessionMessageState::{Done, Failed};
         let tx = self.write()?;
         let may_wait = matches!(state, Done | Failed) && reason != Some(SessionMessage::DEADLINE);
-        let waits = may_wait
-            && helpers::is_open_on(&tx, id)?
-            && tx.execute(
-                &format!(
-                    "UPDATE session_messages
-                     SET state = 'waiting', result = ?3, body = NULL,
-                         reason = CASE WHEN ?2 IS NULL AND {} THEN 'question' ELSE ?2 END
-                     WHERE id = ?1 AND state = 'running' AND cancel_ms IS NULL",
-                    questions::PAUSED
-                ),
-                params![id.to_string(), reason, result],
-            )? == 1;
+        let waits = may_wait && helpers::wait_on(&tx, id, reason, result)?;
         let stopped = if waits {
             Vec::new()
         } else {
@@ -803,7 +802,8 @@ impl SessionMessageStore {
     /// Set the final state and the result of an open row in one update, and forget
     /// its request. The first outcome stays: a row that already ended is left
     /// alone. What is open beneath it stops, except for jobs, and is returned as by
-    /// [`Self::stop`].
+    /// [`Self::stop`]. But one that waited for a provider and cannot go on now waits for
+    /// what is open beneath it first.
     pub fn finish(
         &self,
         id: RequestId,
@@ -813,7 +813,11 @@ impl SessionMessageStore {
         finished_ms: i64,
     ) -> Result<Vec<SessionMessage>> {
         let tx = self.write()?;
-        let stopped = end_on(&tx, id, state, reason, result, finished_ms)?;
+        let waited = get_on(&tx, id)?.is_some_and(|row| row.waits_for_provider());
+        let stopped = match waited && helpers::wait_on(&tx, id, reason, result)? {
+            true => Vec::new(),
+            false => end_on(&tx, id, state, reason, result, finished_ms)?,
+        };
         tx.commit()?;
         Ok(stopped)
     }
@@ -852,7 +856,7 @@ mod tests {
     use super::*;
     use crate::SqliteRoomStore;
 
-    fn message(id: u128, state: SessionMessageState) -> SessionMessage {
+    pub(super) fn message(id: u128, state: SessionMessageState) -> SessionMessage {
         let session = SessionId::from_u128(9);
         SessionMessage {
             body_hash: "hash".into(),
@@ -864,7 +868,7 @@ mod tests {
     }
 
     /// A queued message for one of the sessions, sent at this time.
-    fn queued(id: u128, session: u128, created_ms: i64) -> SessionMessage {
+    pub(super) fn queued(id: u128, session: u128, created_ms: i64) -> SessionMessage {
         let (id, session) = (RequestId::from_u128(id), SessionId::from_u128(session));
         SessionMessage {
             body: Some("{}".into()),
@@ -872,11 +876,11 @@ mod tests {
         }
     }
 
-    fn enqueue(store: &SessionMessageStore, row: &SessionMessage) {
+    pub(super) fn enqueue(store: &SessionMessageStore, row: &SessionMessage) {
         assert_eq!(store.enqueue(row, 16).unwrap(), Enqueued::Saved);
     }
 
-    fn row(store: &SessionMessageStore, id: u128) -> SessionMessage {
+    pub(super) fn row(store: &SessionMessageStore, id: u128) -> SessionMessage {
         store.get(RequestId::from_u128(id)).unwrap().unwrap()
     }
 

@@ -3,12 +3,53 @@
 
 use std::collections::HashMap;
 
+use chrono::DateTime;
+use gloo_net::http::Request;
 use leptos::prelude::*;
+use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::daemon::{Daemon, PermissionSnapshot, SessionSummary};
+use crate::device::in_time;
+use crate::helpers::Helper;
 use crate::rooms::{Room, Rooms};
 use crate::sessions::fmt_relative_time;
+
+/// A form or a choice that waits for a person, from `GET /v1/running`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenForm {
+    id: String,
+    kind: String,
+    chat: Option<String>,
+    title: String,
+    since_ms: i64,
+    /// Only a question of `GET /v1/permissions` has one.
+    #[serde(default)]
+    tool: Option<String>,
+}
+
+/// What `GET /v1/running` says beside the turns that run.
+#[derive(Deserialize)]
+pub(crate) struct RunningList {
+    #[serde(rename = "needs_you")]
+    pub(crate) forms: Vec<OpenForm>,
+    /// Of all chats. An older Ocean names none.
+    #[serde(default)]
+    pub(crate) helpers: Vec<Helper>,
+}
+
+/// None if Ocean did not say.
+pub(crate) async fn running_list(base: &str) -> Option<RunningList> {
+    let answer = in_time(Request::get(&format!("{base}/v1/running"))).await?;
+    listed(&answer.text().await.ok()?)
+}
+
+fn listed(answer: &str) -> Option<RunningList> {
+    let mut list: RunningList = serde_json::from_str(answer).ok()?;
+    let is_form = |entry: &OpenForm| entry.kind == "question" && entry.tool.is_none();
+    list.forms.retain(is_form);
+    Some(list)
+}
 
 /// Where a question was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +60,7 @@ pub enum AskedIn {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WaitingRow {
-    permission_id: String,
+    id: String,
     /// None if nothing here can show the question.
     asked_in: Option<AskedIn>,
     title: String,
@@ -42,6 +83,7 @@ fn unlisted(waiting: &[PermissionSnapshot], sessions: &[SessionSummary]) -> Vec<
 /// not among the `sessions`.
 fn waiting_rows(
     waiting: &[PermissionSnapshot],
+    forms: &[OpenForm],
     sessions: &[SessionSummary],
     titles: &HashMap<String, String>,
     rooms: &[Room],
@@ -55,9 +97,7 @@ fn waiting_rows(
                 let title = title.map(|title| title.trim().to_string());
                 AskedIn::Chat {
                     id: id.clone(),
-                    title: title
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or_else(|| "Untitled chat".into()),
+                    title: title_or_none(title.unwrap_or_default()),
                 }
             });
             let room = one.room.clone().map(|key| AskedIn::Room { key });
@@ -71,7 +111,7 @@ fn waiting_rows(
                 None => "Unknown chat".into(),
             };
             WaitingRow {
-                permission_id: one.permission_id.clone(),
+                id: one.permission_id.clone(),
                 asked_in,
                 title,
                 tool: one.tool.clone(),
@@ -80,8 +120,33 @@ fn waiting_rows(
             }
         })
         .collect();
+    rows.extend(forms.iter().map(|form| {
+        let title = title_or_none(form.title.clone());
+        let asked_in = form.chat.clone().map(|id| AskedIn::Chat {
+            id,
+            title: title.clone(),
+        });
+        WaitingRow {
+            id: form.id.clone(),
+            asked_in,
+            title,
+            tool: String::new(),
+            detail: "It asked something and waits for your answer.".into(),
+            since: DateTime::from_timestamp_millis(form.since_ms)
+                .unwrap_or_default()
+                .to_rfc3339(),
+        }
+    }));
     rows.sort_by(|one, other| one.since.cmp(&other.since));
     rows
+}
+
+fn title_or_none(title: String) -> String {
+    if title.is_empty() {
+        "Untitled chat".into()
+    } else {
+        title
+    }
 }
 
 /// A tap leads to the question itself. A row has no Allow, because it does not
@@ -90,6 +155,7 @@ fn waiting_rows(
 pub fn WaitingForYou(daemon: Daemon, rooms: Rooms, on_open: Callback<AskedIn>) -> impl IntoView {
     let device = daemon.device;
     let (waiting, sessions) = (daemon.permission_list, daemon.session_list);
+    let forms = daemon.open_forms;
     let titles = RwSignal::new(HashMap::new());
     let rows = Memo::new(move |_| {
         if !device.is_on() {
@@ -98,9 +164,9 @@ pub fn WaitingForYou(daemon: Daemon, rooms: Rooms, on_open: Callback<AskedIn>) -
         let titles = titles.get();
         waiting.with(|waiting| {
             sessions.with(|sessions| {
-                rooms
-                    .list
-                    .with(|rooms| waiting_rows(waiting, sessions, &titles, rooms))
+                rooms.list.with(|rooms| {
+                    forms.with(|forms| waiting_rows(waiting, forms, sessions, &titles, rooms))
+                })
             })
         })
     });
@@ -199,14 +265,14 @@ mod tests {
         ];
         assert_eq!(unlisted(&waiting, &sessions), ["s9"]);
         let mut titles = HashMap::new();
-        let rows = waiting_rows(&waiting, &sessions, &titles, &rooms);
+        let rows = waiting_rows(&waiting, &[], &sessions, &titles, &rooms);
         let shown: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
         assert_eq!(shown, ["Fix the build", "#studio", "Untitled chat"]);
         assert_eq!(rows[0].detail, "command: cargo test");
         assert_eq!(rows[1].asked_in, Some(AskedIn::Room { key: "k1".into() }));
 
         titles.insert("s9".to_string(), "Nightly report".to_string());
-        let rows = waiting_rows(&waiting, &sessions, &titles, &rooms);
+        let rows = waiting_rows(&waiting, &[], &sessions, &titles, &rooms);
         assert_eq!(rows[2].title, "Nightly report");
 
         // The next snapshot has one answered and one new.
@@ -214,8 +280,44 @@ mod tests {
             question("p4", "s1", None, "2026-12-24T10:04:00Z"),
             question("p2", "a1", Some("k1"), "2026-12-24T10:02:00Z"),
         ];
-        let rows = waiting_rows(&waiting, &sessions, &titles, &rooms);
-        let ids: Vec<_> = rows.iter().map(|row| row.permission_id.as_str()).collect();
+        let rows = waiting_rows(&waiting, &[], &sessions, &titles, &rooms);
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["p2", "p4"]);
+    }
+
+    #[test]
+    fn a_form_that_waits_stands_among_the_questions() {
+        let entry = |id: &str, kind: &str, more: serde_json::Value| {
+            let mut entry = json!({
+                "id": id, "kind": kind, "chat": "s1", "title": "Plan the trip", "folder": null,
+                "since_ms": 1_798_106_520_000_i64, "text": "",
+            });
+            for (name, value) in more.as_object().unwrap() {
+                entry[name] = value.clone();
+            }
+            entry
+        };
+        // An older Ocean, which names no helpers.
+        let answer = json!({ "ok": true, "running": [], "needs_you": [
+            entry("form", "question", json!({})),
+            entry("permission", "question", json!({ "tool": "bash" })),
+            entry("failed", "failed", json!({})),
+            entry("plan", "plan_empty", json!({ "chat": null, "until_ms": 1 })),
+        ] });
+        let RunningList { forms, helpers } = listed(&answer.to_string()).unwrap();
+        assert!(helpers.is_empty() && listed("<html>").is_none());
+        // Asked at 10:02.
+        let waiting = [
+            question("p1", "s1", None, "2026-12-24T10:01:00Z"),
+            question("p3", "s1", None, "2026-12-24T10:03:00Z"),
+        ];
+        let rows = waiting_rows(&waiting, &forms, &[], &HashMap::new(), &[]);
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["p1", "form", "p3"]);
+        let chat = AskedIn::Chat {
+            id: "s1".into(),
+            title: "Plan the trip".into(),
+        };
+        assert_eq!(rows[1].asked_in, Some(chat));
     }
 }

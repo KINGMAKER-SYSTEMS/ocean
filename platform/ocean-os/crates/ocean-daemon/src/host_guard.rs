@@ -20,7 +20,7 @@
 //!
 //! - `localhost` and every loopback IP literal (`127.0.0.0/8`, `[::1]`), which
 //!   covers the default bind and the `[::1]` companion listener;
-//! - the IP literal of the actual `OCEAN_BIND` address; when that address is
+//! - the IP literal of every `OCEAN_BIND` address; when one of them is
 //!   unspecified (`0.0.0.0` / `[::]`), ANY IP literal, since the daemon then
 //!   answers on every interface and an IP literal cannot be rebound;
 //! - the host of every `OCEAN_ALLOWED_ORIGINS` entry (a tunnel hostname or
@@ -65,8 +65,8 @@ pub(crate) struct AllowedHosts {
     /// IP literals from `OCEAN_ALLOWED_HOSTS` (e.g. a tailnet IP that a
     /// `tailscale serve` or socat front forwards to a loopback bind).
     ips: Arc<[IpAddr]>,
-    /// The address the daemon is bound to.
-    bind: SocketAddr,
+    /// The addresses the daemon is bound to.
+    binds: Arc<[SocketAddr]>,
 }
 
 /// A parsed allowed-host entry: the lowercased host and whether it is an IP
@@ -110,7 +110,7 @@ pub(crate) fn allowed_host_entries(raw: &str) -> Vec<(String, ParsedHost)> {
 impl Default for AllowedHosts {
     /// Loopback only: the binary's default `127.0.0.1` bind with no extras.
     fn default() -> Self {
-        Self::new(SocketAddr::from(([127, 0, 0, 1], 4780)), &[], Vec::new())
+        Self::new(&[SocketAddr::from(([127, 0, 0, 1], 4780))], &[], Vec::new())
     }
 }
 
@@ -120,7 +120,7 @@ impl AllowedHosts {
     /// `extra_hosts` are `OCEAN_ALLOWED_HOSTS` entries (`host` or `host:port`).
     /// Entries that fail [`parse_allowed_host`] are skipped here only because
     /// `startup::validate_startup_config` has already refused to boot on them.
-    pub(crate) fn new(bind: SocketAddr, origins: &[String], extra_hosts: Vec<String>) -> Self {
+    pub(crate) fn new(binds: &[SocketAddr], origins: &[String], extra_hosts: Vec<String>) -> Self {
         let mut origin_hosts: Vec<String> = Vec::new();
         let mut origin_ips: Vec<IpAddr> = Vec::new();
         for origin in origins {
@@ -153,21 +153,21 @@ impl AllowedHosts {
             origin_hosts: origin_hosts.into(),
             origin_ips: origin_ips.into(),
             ips: ips.into(),
-            bind,
+            binds: binds.into(),
         }
     }
 
     /// Whether the daemon answers on every interface, so every IP literal is
     /// its own.
     pub(crate) fn any_ip(&self) -> bool {
-        self.bind.ip().is_unspecified()
+        self.binds.iter().any(|bind| bind.ip().is_unspecified())
     }
 
     /// The effective allowlist as one structured line, logged once at startup
     /// so an operator can see why a host is or is not answered.
     pub(crate) fn summary(&self) -> serde_json::Value {
         json!({
-            "bind": self.bind.to_string(),
+            "bind": &*self.binds,
             "loopback": ["localhost", "127.0.0.0/8", "::1"],
             "allowed_hosts": self.explicit.iter().cloned()
                 .chain(self.ips.iter().map(ToString::to_string))
@@ -196,7 +196,7 @@ impl AllowedHosts {
             };
             return ip.is_loopback()
                 || self.any_ip()
-                || ip == self.bind.ip()
+                || self.binds.iter().any(|bind| bind.ip() == ip)
                 || self.ips.contains(&ip)
                 || self.origin_ips.contains(&ip);
         }
@@ -373,17 +373,26 @@ mod tests {
 
     #[test]
     fn the_actual_bind_ip_passes_and_nothing_else_off_loopback() {
-        let hosts = AllowedHosts::new("100.64.0.7:4780".parse().unwrap(), &[], Vec::new());
-        assert!(hosts.allows("100.64.0.7:4780"));
+        let hosts = AllowedHosts::new(&["192.0.2.7:4780".parse().unwrap()], &[], Vec::new());
+        assert!(hosts.allows("192.0.2.7:4780"));
         assert!(hosts.allows("127.0.0.1:4780"), "loopback stays allowed");
-        assert!(!hosts.allows("100.64.0.8:4780"));
+        assert!(!hosts.allows("192.0.2.8:4780"));
         assert!(!hosts.allows("mini.tailnet.ts.net:4780"));
+    }
+
+    #[test]
+    fn every_bind_ip_passes() {
+        let binds = ["127.0.0.1:4780", "192.0.2.7:4780"].map(|bind| bind.parse().unwrap());
+        let hosts = AllowedHosts::new(&binds, &[], Vec::new());
+        assert!(hosts.allows("192.0.2.7:4780") && hosts.allows("127.0.0.1:4780"));
+        assert!(!hosts.allows("192.0.2.8:4780"));
+        assert!(!hosts.any_ip());
     }
 
     #[test]
     fn an_unspecified_bind_admits_any_ip_literal_but_no_dns_name() {
         for bind in ["0.0.0.0:4780", "[::]:4780"] {
-            let hosts = AllowedHosts::new(bind.parse().unwrap(), &[], Vec::new());
+            let hosts = AllowedHosts::new(&[bind.parse().unwrap()], &[], Vec::new());
             assert!(hosts.allows("100.119.217.76:4780"), "{bind}");
             assert!(hosts.allows("[fd7a:115c:a1e0::1]:4780"), "{bind}");
             assert!(!hosts.allows("evil.example:4780"), "{bind}");
@@ -399,7 +408,7 @@ mod tests {
             ("[::1]:7777", false),
             ("192.168.1.5:7777", false),
         ] {
-            let hosts = AllowedHosts::new(bind.parse().unwrap(), &[], Vec::new());
+            let hosts = AllowedHosts::new(&[bind.parse().unwrap()], &[], Vec::new());
             assert_eq!(hosts.any_ip(), expected, "{bind}");
             assert_eq!(hosts.summary()["any_ip"], json!(expected), "{bind} summary");
         }
@@ -408,7 +417,7 @@ mod tests {
     #[test]
     fn allowed_origin_hosts_and_explicit_hosts_pass() {
         let hosts = AllowedHosts::new(
-            "127.0.0.1:4780".parse().unwrap(),
+            &["127.0.0.1:4780".parse().unwrap()],
             &["https://Ocean.Tunnel.test".into()],
             vec![" Mini.Tailnet.ts.net:4780 ".into(), "studio".into()],
         );
@@ -423,7 +432,7 @@ mod tests {
     #[test]
     fn configured_origin_ips_match_exact_addresses_without_admitting_other_hosts() {
         let hosts = AllowedHosts::new(
-            "127.0.0.1:4780".parse().unwrap(),
+            &["127.0.0.1:4780".parse().unwrap()],
             &[
                 "https://100.64.0.7:8790".into(),
                 "https://[FD7A:115C:A1E0:0:0:0:0:7]:8790".into(),
@@ -500,7 +509,7 @@ mod tests {
     #[test]
     fn a_pasted_url_and_an_ip_entry_are_both_answered() {
         let hosts = AllowedHosts::new(
-            "127.0.0.1:4780".parse().unwrap(),
+            &["127.0.0.1:4780".parse().unwrap()],
             &[],
             vec!["http://mini.ts.net:4780/".into(), "100.64.0.7".into()],
         );
@@ -515,12 +524,12 @@ mod tests {
     #[test]
     fn the_startup_summary_names_every_source() {
         let hosts = AllowedHosts::new(
-            "0.0.0.0:4780".parse().unwrap(),
+            &["0.0.0.0:4780".parse().unwrap()],
             &["https://tunnel.test".into()],
             vec!["studio".into(), "100.64.0.7".into()],
         );
         let summary = hosts.summary();
-        assert_eq!(summary["bind"], json!("0.0.0.0:4780"));
+        assert_eq!(summary["bind"], json!(["0.0.0.0:4780"]));
         assert_eq!(summary["any_ip"], json!(true));
         assert_eq!(summary["allowed_hosts"], json!(["studio", "100.64.0.7"]));
         assert_eq!(summary["origin_hosts"], json!(["tunnel.test"]));
@@ -727,7 +736,8 @@ mod tests {
             let origins = crate::cors::parse_allowed_origins(
                 "https://100.64.0.7:8790, https://[fd7a:115c:a1e0:0:0:0:0:7]:8790/",
             );
-            let hosts = AllowedHosts::new("127.0.0.1:4780".parse().unwrap(), &origins, Vec::new());
+            let hosts =
+                AllowedHosts::new(&["127.0.0.1:4780".parse().unwrap()], &origins, Vec::new());
             let app =
                 crate::app_router(BrowserOrigins::new(origins), hosts, true).with_state(state);
             for (origin, host, foreign_host) in [

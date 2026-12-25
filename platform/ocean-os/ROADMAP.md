@@ -95,7 +95,8 @@ Ocean ports mechanisms into current owners rather than reproducing OMP package b
       the two and lists every accepted difference. Only `native` offers a file filter, context
       lines, a search that ignores case, and output by file or count.
 - [ ] Decide from evaluation runs whether `native` becomes the default, and whether `glob` moves
-      to the same walker.
+      to the same walker. The comparison, the replay of recorded searches and the speed test are
+      done; a trial with agents, which counts their shell searches, is not.
 - [ ] Authorize paths for all file tools at the point of use, with descriptor/handle-relative
       confinement for adversarial roots, intermediate renames, symlink/reparse swaps, and every
       supported OS. Walker `FollowLinks`/`same_file_system` and search leaf-open controls are not

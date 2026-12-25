@@ -14,7 +14,7 @@
 //! its `McpServers`; this crate never depends back on it.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -24,9 +24,12 @@ use serde_json::Value;
 use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
 use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
 use crate::progress::ToolProgress;
+use crate::source_outline;
 use crate::tool_files::StoredFiles;
+use crate::tools::bash::BashTool;
 use crate::tools::default_tools;
 use crate::tools::grep::{GrepTool, SearchEngine};
+use crate::tools::read::ReadTool;
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 /// Shared, reference-counted tool handle. The loop and registry pass these
@@ -253,6 +256,9 @@ pub struct SessionContext {
     /// The model's context window in tokens, when known. Tools with elastic
     /// output (browser page reads) size it to this.
     pub context_window: Option<u32>,
+    /// What this chat sends to a model stays on its owner's own computers. A tool that
+    /// asks models itself has to pass it on.
+    pub local_only: bool,
     /// Deferred consumer of committed code-tool writes (IDE01). When set, the
     /// built-in `write`, `edit` and `hashline_edit` report each committed file
     /// to it; `None` (the default) leaves their results unchanged.
@@ -260,6 +266,8 @@ pub struct SessionContext {
     /// Not `Debug`-printed: the sink is an opaque trait object, so the manual
     /// `Debug` impl below reports only whether one is bound.
     pub mutation_sink: Option<crate::types::SharedMutationSink>,
+    /// What `read` can open by an address besides artifacts, such as `skill://`.
+    pub resources: crate::tools::resource_uri::ResourceRegistry,
     /// Set when this chat can have jobs. `jobs` is offered then, and `bash` runs its
     /// commands as jobs if this turn may have some.
     pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
@@ -278,7 +286,9 @@ impl std::fmt::Debug for SessionContext {
                 &self.command_output_minimization,
             )
             .field("context_window", &self.context_window)
+            .field("local_only", &self.local_only)
             .field("mutation_sink", &self.mutation_sink.is_some())
+            .field("resources", &self.resources)
             .field("jobs", &self.jobs.is_some())
             .finish()
     }
@@ -310,7 +320,9 @@ impl Default for SessionContext {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
             jobs: None,
         }
     }
@@ -533,8 +545,8 @@ impl CapabilityProvider for BuiltinProvider {
                         ));
                     }
                     "bash" => {
-                        let mut bash = crate::tools::bash::BashTool::for_cwd(ctx.cwd.clone())
-                            .with_session(session_id.clone());
+                        let mut bash =
+                            BashTool::for_cwd(ctx.cwd.clone()).with_session(session_id.clone());
                         if ctx.artifacts {
                             bash = bash.with_artifacts(self.artifacts_for(session_id));
                         }
@@ -554,12 +566,12 @@ impl CapabilityProvider for BuiltinProvider {
                         // Hashline profile: `read` tags output + records snapshots
                         // into the session store. Otherwise the classic read.
                         let mut read = if ctx.hashline {
-                            crate::tools::read::ReadTool::for_cwd_with_snapshots(
+                            ReadTool::for_cwd_with_snapshots(
                                 ctx.cwd.clone(),
                                 self.snapshots_for(session_id),
                             )
                         } else {
-                            crate::tools::read::ReadTool::for_cwd(ctx.cwd.clone())
+                            ReadTool::for_cwd(ctx.cwd.clone())
                         };
                         // Artifact-spill profile: bind the session store so
                         // `read artifact://<id>` resolves spilled outputs. Same
@@ -579,7 +591,7 @@ impl CapabilityProvider for BuiltinProvider {
                                 None => read.with_artifacts(self.artifacts_for(session_id)),
                             };
                         }
-                        *tool = Arc::new(read);
+                        *tool = Arc::new(read.with_more_resources(&ctx.resources));
                     }
                     "write" => {
                         *tool = Arc::new(
@@ -764,6 +776,7 @@ impl CapabilityRegistry {
                         }
                         _ => SpillingTool::new(t, store.clone()),
                     };
+                    let spill = spill.with_outlines(&ctx.cwd);
                     Arc::new(spill) as SharedTool
                 })
                 .collect();
@@ -772,13 +785,17 @@ impl CapabilityRegistry {
     }
 }
 
-/// Whether `tool` is the runtime's own built-in `bash` with argv mode enabled.
-/// A downcast (not a name or provider-id check) so an MCP/plugin tool that
-/// happens to be called `bash` can never receive the minimization policy.
-fn is_builtin_argv_bash(tool: &SharedTool) -> bool {
+/// `tool` as the runtime's own built-in `T`. A downcast (not a name or
+/// provider-id check) so an MCP/plugin tool that happens to be called `bash` can
+/// never receive what is meant for the built-in one.
+fn builtin<T: 'static>(tool: &SharedTool) -> Option<&T> {
     let any: &dyn std::any::Any = tool.as_ref();
-    any.downcast_ref::<crate::tools::bash::BashTool>()
-        .is_some_and(crate::tools::bash::BashTool::argv_mode)
+    any.downcast_ref()
+}
+
+/// Whether `tool` is the built-in `bash` with argv mode enabled.
+fn is_builtin_argv_bash(tool: &SharedTool) -> bool {
+    builtin(tool).is_some_and(BashTool::argv_mode)
 }
 
 /// Byte threshold above which a single tool-result text block is spilled to an
@@ -820,6 +837,9 @@ pub struct SpillingTool {
     store: SharedArtifacts,
     /// Minimizer M2 policy: the per-turn pin budget. `None` = plain spill.
     minimization: Option<PinBudget>,
+    /// The turn's folder, for a tool that can print a source file. A print that
+    /// had to be cut then ends with the outline of the file.
+    outlines: Option<PathBuf>,
 }
 
 impl SpillingTool {
@@ -828,7 +848,15 @@ impl SpillingTool {
             inner,
             store,
             minimization: None,
+            outlines: None,
         }
+    }
+
+    fn with_outlines(mut self, cwd: &Path) -> Self {
+        let prints = builtin::<ReadTool>(&self.inner).is_some()
+            || builtin::<BashTool>(&self.inner).is_some();
+        self.outlines = prints.then(|| cwd.to_owned());
+        self
     }
 
     /// Crate-private: the registry attaches the policy only to the built-in
@@ -842,6 +870,7 @@ impl SpillingTool {
             inner,
             store,
             minimization: Some(budget),
+            outlines: None,
         }
     }
 
@@ -974,17 +1003,44 @@ impl AgentTool for SpillingTool {
         args: Value,
         progress: ToolProgress,
     ) -> Result<ToolExecutionResult, String> {
+        let cwd = self.outlines.as_deref();
+        let printed =
+            cwd.and_then(|cwd| source_outline::printed_file(self.inner.name(), &args, cwd));
+        let result = self.run_and_cut(tool_call_id, args, progress).await?;
+        let is_cut = |meta: &OutputMeta| !meta.complete;
+        let (Some(file), true) = (printed, result.result().output_meta().is_some_and(is_cut))
+        else {
+            return Ok(result);
+        };
+        let store = self.store.clone();
+        let outline =
+            tokio::task::spawn_blocking(move || source_outline::below_cut_print(&file, &store));
+        let mut result = result.into_result();
+        result.content.extend(outline.await.ok().flatten());
+        Ok(ToolExecutionResult::plain(result))
+    }
+}
+
+impl SpillingTool {
+    /// Execute the inner tool once and cut a result that is too long.
+    async fn run_and_cut(
+        &self,
+        tool_call_id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
         // A `read artifact://<id>` is the model deliberately pulling spilled
         // content back. Re-spilling that output would be circular — it would
         // mint a fresh artifact of an artifact and stop the model ever
         // retrieving the full thing. So this one call bypasses the decorator and
         // returns the (windowed) artifact bytes verbatim. The agent loop's
         // transcript cap is the backstop against an unbounded full read.
+        // `read` gives a skill in pages of the same size.
         let is_artifact_read = self.inner.name() == "read"
             && args
                 .get("path")
                 .and_then(|p| p.as_str())
-                .map(|p| p.starts_with("artifact://"))
+                .map(|p| p.starts_with("artifact://") || p.starts_with("skill://"))
                 .unwrap_or(false);
         // Minimizer M2 identity comes only from the already-authorized direct
         // argv or a strictly tokenized simple single-command string, derived
@@ -1129,7 +1185,9 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
             jobs: None,
         }
     }
@@ -1627,7 +1685,9 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
             jobs: None,
         };
         let got = provider.tools(&no_sess).await;
@@ -1692,7 +1752,9 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
             jobs: None,
         };
         let got = provider.tools(&no_sess).await;

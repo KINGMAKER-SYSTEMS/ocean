@@ -432,7 +432,7 @@ async fn a_chat_sends_two_helpers_and_is_woken_with_both_results() {
     let tasks = fixture.tasks().await;
     assert_eq!(tasks.len(), 2);
     let saved = fixture.saved(fixture.chat);
-    for task in &tasks {
+    for (task, text) in tasks.iter().zip(["count the files", "name them"]) {
         assert_eq!((task.state, task.reply.as_deref()), (Done, Some("seen")));
         assert_eq!(
             (task.parent_id, task.origin, task.depth),
@@ -443,7 +443,8 @@ async fn a_chat_sends_two_helpers_and_is_woken_with_both_results() {
         assert!((3_590_000..=3_600_000).contains(&left), "{left}");
         let session = task.to_session.unwrap();
         let block = format!(
-            "<session_message id=\"{}\" kind=\"result\" from=\"reader\" session=\"{session}\" state=\"done\">",
+            "<session_message id=\"{}\" kind=\"result\" from=\"reader\" session=\"{session}\" \
+             state=\"done\" task=\"{text}\">",
             task.id
         );
         assert_eq!(saved.matches(&block).count(), 1, "{saved}");

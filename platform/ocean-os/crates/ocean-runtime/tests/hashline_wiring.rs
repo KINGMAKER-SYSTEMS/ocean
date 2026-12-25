@@ -48,7 +48,9 @@ async fn hashline_read_then_edit_roundtrip() {
         structural_edits: false,
         command_output_minimization: false,
         context_window: None,
+        local_only: false,
         mutation_sink: None,
+        resources: Default::default(),
         jobs: None,
     };
 
@@ -124,7 +126,9 @@ async fn stale_tag_rejection_hint_reflects_store_recognition() {
         structural_edits: false,
         command_output_minimization: false,
         context_window: None,
+        local_only: false,
         mutation_sink: None,
+        resources: Default::default(),
         jobs: None,
     };
 
@@ -211,7 +215,9 @@ async fn repeated_noop_hashline_edit_trips_the_loop_guard() {
         structural_edits: false,
         command_output_minimization: false,
         context_window: None,
+        local_only: false,
         mutation_sink: None,
+        resources: Default::default(),
         jobs: None,
     };
 
@@ -292,7 +298,9 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
         structural_edits: false,
         command_output_minimization: false,
         context_window: None,
+        local_only: false,
         mutation_sink: None,
+        resources: Default::default(),
         jobs: None,
     };
 

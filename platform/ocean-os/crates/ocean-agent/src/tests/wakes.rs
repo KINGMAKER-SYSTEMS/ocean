@@ -3,7 +3,7 @@
 use super::*;
 use ocean_protocol::{AssistantMessageEvent, StopReason};
 
-struct SaysDone;
+pub(super) struct SaysDone;
 
 #[async_trait]
 impl ocean_protocol::Provider for SaysDone {
@@ -30,9 +30,11 @@ async fn only_a_word_from_somebody_starts_the_count_of_wakes_again() {
         printf '{\"decision\":\"block\",\"reason\":\"run the tests\"}\\n'\n";
     std::fs::write(&hook, blocks_once).unwrap();
     let config = provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false);
-    let mut runtime = runtime(dir.path().join("config"), config);
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&config_dir).unwrap();
+    let mut runtime = runtime(config_dir, config);
     runtime.set_test_turn_provider(Arc::new(SaysDone));
-    runtime.settings = stop_hook(&hook, &[]);
+    write_stop_hook(&runtime.config_dir, &hook, &[]);
     let id = SessionId::new_v4();
     let wakes_after = async |origin: Option<&str>, control: PromptControl| {
         let mut request = prompt_req("go on", Some(id));

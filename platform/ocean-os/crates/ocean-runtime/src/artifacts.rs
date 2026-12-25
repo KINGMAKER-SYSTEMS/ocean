@@ -112,6 +112,8 @@ pub struct ArtifactStore {
     pinned: HashSet<String>,
     /// Durable root backing this session, when the runtime was given one.
     durable: Option<DurableArtifacts>,
+    /// The hashes of the source files whose outline the session has.
+    outlined: HashSet<[u8; 32]>,
 }
 
 impl Default for ArtifactStore {
@@ -135,7 +137,14 @@ impl ArtifactStore {
             max_entries,
             pinned: HashSet::new(),
             durable: None,
+            outlined: HashSet::new(),
         }
+    }
+
+    /// Remember that the session gets the outline of a source file. Returns whether
+    /// it has none yet.
+    pub(crate) fn is_new_outline(&mut self, version: [u8; 32]) -> bool {
+        self.outlined.insert(version)
     }
 
     /// Use provider-wide artifact IDs so recreating an evicted session cannot
@@ -710,6 +719,19 @@ impl DurableArtifacts {
 /// Empty directories are removed non-recursively, so concurrent publications or
 /// unrecognized files prevent directory removal rather than being deleted.
 pub(crate) fn sweep_expired_artifacts(root: &Path, opening_session: &str) -> std::io::Result<()> {
+    sweep(root, Some(opening_session), DEFAULT_DURABLE_RETENTION_SECS)
+}
+
+/// The same for all sessions and what is older than `age`, when space is short.
+pub fn remove_artifacts_older_than(root: &Path, age: std::time::Duration) -> std::io::Result<()> {
+    sweep(
+        root,
+        None,
+        age.as_secs().min(DEFAULT_DURABLE_RETENTION_SECS),
+    )
+}
+
+fn sweep(root: &Path, opening_session: Option<&str>, retention: u64) -> std::io::Result<()> {
     let sessions = match std::fs::read_dir(root.join(DURABLE_ARTIFACTS_DIR)) {
         Ok(sessions) => sessions,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -725,12 +747,13 @@ pub(crate) fn sweep_expired_artifacts(root: &Path, opening_session: &str) -> std
             };
             // The session being opened performs its own bounded recovery cleanup,
             // retaining expiration markers for explicit `Expired` diagnostics.
-            if name == opening_session || !session.file_type()?.is_dir() {
+            if opening_session == Some(name.as_str()) || !session.file_type()?.is_dir() {
                 return Ok(());
             }
             let Some(durable) = DurableArtifacts::new(root, &name) else {
                 return Ok(());
             };
+            let durable = durable.with_retention(retention);
             for entry in std::fs::read_dir(durable.session_dir())? {
                 let entry = entry?;
                 if !entry.file_type()?.is_file() {
@@ -1096,7 +1119,25 @@ mod tests {
         std::os::unix::fs::symlink(&body, durable.session_dir().join("linked.artifact")).unwrap();
         let unknown = durable.session_dir().join("unrecognized");
         std::fs::write(&unknown, b"must also survive").unwrap();
+        let mut store = ArtifactStore::default().with_durable(state.path(), "recent");
+        let recent = store.put("fixture", "recent body");
+        let recent = DurableArtifacts::new(state.path(), "recent")
+            .unwrap()
+            .session_dir()
+            .join(artifact_id_file(&recent));
+        let minutes_ago = |minutes: u64| {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * minutes);
+            let file = std::fs::File::options().write(true).open(&recent).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        minutes_ago(90);
         sweep_expired_artifacts(state.path(), "new-session").unwrap();
+        assert!(recent.exists());
+        let hour = std::time::Duration::from_secs(3_600);
+        remove_artifacts_older_than(state.path(), 2 * hour).unwrap();
+        assert!(recent.exists());
+        remove_artifacts_older_than(state.path(), hour).unwrap();
+        assert!(!recent.exists());
         assert_eq!(std::fs::read(&body).unwrap(), b"must survive");
         assert!(unknown.exists());
         assert!(durable

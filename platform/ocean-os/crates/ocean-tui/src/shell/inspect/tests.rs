@@ -2,6 +2,7 @@ use super::*;
 use crossterm::event::KeyModifiers;
 use ocean_core::{CacheTokens, ContextParts, DiffBase, LineCounts};
 use ratatui::{backend::TestBackend, Terminal};
+use serde_json::{json, Value};
 
 const MINUTE_MS: i64 = 60_000;
 
@@ -9,6 +10,13 @@ fn panel(topic: Topic, answer: Answer) -> Panel {
     let mut panel = Panel::new(topic, 1, PathBuf::from("/home/ada"));
     panel.answered(1, &Ok(Arc::new(answer)));
     panel
+}
+
+fn rules(files: Vec<RulesFile>, untrusted_skills: Option<UntrustedSkills>) -> FolderRules {
+    FolderRules {
+        files,
+        untrusted_skills,
+    }
 }
 
 fn draw(panel: &mut Panel, width: u16, height: u16) -> Terminal<TestBackend> {
@@ -302,7 +310,7 @@ fn rules_come_in_order_with_sizes_and_problems() {
         ),
         file("/srv/private", 0, 0, Some("permission denied")),
     ];
-    let mut open = panel(Topic::Rules, Answer::Rules(files));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(files, None)));
     let rows = screen(&mut open, 100, 40);
     assert_eq!(
         rows[1..rows.len() - 1],
@@ -317,9 +325,35 @@ fn rules_come_in_order_with_sizes_and_problems() {
         ]
     );
 
-    let mut open = panel(Topic::Rules, Answer::Rules(Vec::new()));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(Vec::new(), None)));
     let shown = screen(&mut open, 100, 40).join("\n");
     assert!(shown.contains("No instruction files apply"), "{shown}");
+}
+
+#[test]
+fn rules_say_which_skills_wait_for_trust() {
+    let skills = UntrustedSkills {
+        root: "/home/ada/repo".into(),
+        count: 1,
+        sources: vec!["codex".into(), "opencode".into()],
+    };
+    let answer = Answer::Rules(rules(Vec::new(), Some(skills.clone())));
+    let mut open = panel(Topic::Rules, answer);
+    let rows = screen(&mut open, 100, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " No instruction files apply to this folder.",
+            "",
+            " Trust this project's 1 skill? y",
+            " Then its instructions and commands for Codex and OpenCode count too.",
+        ]
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(open.trusted_by(&key(KeyCode::Enter)), None);
+    assert_eq!(open.trusted_by(&key(KeyCode::Char('y'))), Some(skills));
+    assert_eq!(screen(&mut open, 100, 40)[1], " loading…");
+    assert_eq!(open.trusted_by(&key(KeyCode::Char('y'))), None);
 }
 
 #[test]
@@ -371,6 +405,196 @@ fn language_servers_show_whether_they_are_ready() {
     );
 }
 
+fn extension(id: &str, trusted: bool, on: bool, service: Option<(&str, &str)>) -> Value {
+    let runtime = service
+        .map(|(state, reason)| json!({"service_id": "main", "state": state, "reason": reason}));
+    json!({
+        "extension": {
+            "id": format!("example.{id}"), "name": id, "version": "1.2.0",
+            "digest": "sha256:ab", "installed": true, "artifact_verified": true,
+            "manifest_valid": true, "compatible": true, "trusted": trusted,
+            "global_enabled": on, "projects": [],
+            "resources": {"services": [{"id": "main"}]},
+        },
+        "runtime": Vec::from_iter(runtime),
+    })
+}
+
+fn extensions(rows: Vec<Value>) -> Panel {
+    let list = serde_json::from_value(Value::Array(rows)).unwrap();
+    panel(Topic::Extensions, Answer::Extensions(list))
+}
+
+#[test]
+fn the_selected_extension_says_why_and_what_comes_next() {
+    let mut open = extensions(vec![
+        extension("Notes", true, true, Some(("healthy", ""))),
+        extension(
+            "Mail",
+            true,
+            true,
+            Some(("circuit_open", "unexpected_exit")),
+        ),
+        extension("Site", false, false, None),
+    ]);
+    let rows = screen(&mut open, 140, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " ● Notes 1.2.0  healthy  everywhere",
+            "   Service main is running.",
+            "   Turn it off:",
+            "   ocean extension disable example.Notes",
+            " ● Mail 1.2.0  stopped after repeated failures  everywhere",
+            " ○ Site 1.2.0  not trusted  nowhere",
+            "",
+            " Extensions are changed in a terminal on the daemon's machine. Enter copies the command.",
+        ]
+    );
+    press(&mut open, KeyCode::Down);
+    let rows = screen(&mut open, 140, 40);
+    assert_eq!(
+        rows[2..7],
+        [
+            " ● Mail 1.2.0  stopped after repeated failures  everywhere",
+            "   Service main ended by itself. It failed too often, so the daemon no longer starts it.",
+            "   Start it again:",
+            "   ocean extension disable example.Mail && ocean extension enable example.Mail",
+            " ○ Site 1.2.0  not trusted  nowhere",
+        ]
+    );
+
+    press(&mut open, KeyCode::End);
+    press(&mut open, KeyCode::Down);
+    let trust = "ocean extension trust example.Site --digest sha256:ab";
+    assert_eq!(open.command().as_deref(), Some(trust));
+    let shown = screen(&mut open, 140, 40).join("\n");
+    assert!(shown.contains("Nobody has trusted this version yet."));
+    assert!(shown.contains(trust), "{shown}");
+    // The mouse selects too.
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: open.area.x + 5,
+        row: open.area.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!open.mouse(click));
+    assert!(open.command().unwrap().ends_with("enable example.Mail"));
+    press(&mut open, KeyCode::Char('k'));
+    press(&mut open, KeyCode::Char('k'));
+    assert!(open.command().unwrap().ends_with("disable example.Notes"));
+}
+
+#[test]
+fn a_long_list_follows_the_selection() {
+    let rows = (0..30).map(|n| extension(&format!("E{n:02}"), true, false, None));
+    let mut open = extensions(rows.collect());
+    screen(&mut open, 100, 16);
+    for _ in 0..12 {
+        press(&mut open, KeyCode::Down);
+    }
+    let rows = screen(&mut open, 100, 16);
+    assert_eq!(rows[10], "   ocean extension enable example.E12");
+    for _ in 0..8 {
+        press(&mut open, KeyCode::Up);
+    }
+    let rows = screen(&mut open, 100, 16);
+    assert!(rows[1].starts_with(" ○ E04"), "{rows:#?}");
+    press(&mut open, KeyCode::End);
+    let rows = screen(&mut open, 100, 16);
+    assert!(rows[10].starts_with(" Extensions are changed"), "{rows:#?}");
+}
+
+#[test]
+fn no_extensions_come_with_the_command_that_installs_one() {
+    let mut open = extensions(Vec::new());
+    let rows = screen(&mut open, 100, 40);
+    assert_eq!(rows[1], " No extensions installed");
+    assert_eq!(rows[2], " ocean extension install --path DIR");
+    assert_eq!(open.command(), None);
+}
+
+fn note(text: &str, project: Option<&str>) -> SavedNote {
+    SavedNote {
+        id: text.into(),
+        revision: 1,
+        kind: "fact".into(),
+        text: text.into(),
+        updated_at: chrono::Utc::now().timestamp() - 3 * 24 * 60 * 60,
+        project: project.map(str::to_owned),
+        local_only: false,
+    }
+}
+
+fn note_key(panel: &mut Panel, code: KeyCode) -> Option<NoteKey> {
+    panel.note_key(&KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+#[test]
+fn notes_are_searched_while_typing_and_the_chosen_one_is_shown_whole() {
+    let long = format!("Deploys take an hour. {}", "word ".repeat(40));
+    let notes = vec![
+        note("Phones are charged\n\nat night.", Some("ocean")),
+        note(&long, Some("a-project-with-a-long-name")),
+        SavedNote {
+            local_only: true,
+            ..note("Answers are short.", None)
+        },
+    ];
+    let mut open = panel(Topic::Memory, Answer::Memory(notes.clone()));
+    let rows = screen(&mut open, 100, 40);
+    assert!(rows[0].starts_with(" MEMORY search ▏ "), "{rows:#?}");
+    assert_eq!(
+        rows[1..4],
+        [
+            " Phones are charged",
+            " at night.",
+            " fact · only in ocean · 3d ago"
+        ]
+    );
+    assert!(rows[4].starts_with(" a-project-with-a-lon  Deploys take an hour. word"));
+    assert!(rows[4].ends_with('…'), "{rows:#?}");
+    assert_eq!(rows[5], " Answers are short.");
+    assert!(rows[29].starts_with(" ↑↓ choose · enter copy · esc close "));
+
+    // Every letter is for the search until a note is chosen, `q` and `x` too.
+    for letter in "qx".chars() {
+        let key = note_key(&mut open, KeyCode::Char(letter));
+        assert_eq!(key, Some(NoteKey::Search));
+    }
+    assert_eq!(
+        note_key(&mut open, KeyCode::Backspace),
+        Some(NoteKey::Search)
+    );
+    assert_eq!(open.wait_for(2), "q");
+    // Enter would copy a note of the list from before.
+    assert_eq!(note_key(&mut open, KeyCode::Enter), Some(NoteKey::Nothing));
+    open.answered(1, &Err("an old answer".into()));
+    let rows = screen(&mut open, 100, 40);
+    assert!(rows[0].starts_with(" MEMORY search q▏ "), "{rows:#?}");
+    assert_eq!(rows[1], " Phones are charged");
+    open.answered(2, &Ok(Arc::new(Answer::Memory(notes[1..].to_vec()))));
+    assert_eq!(note_key(&mut open, KeyCode::Enter), None);
+
+    assert_eq!(note_key(&mut open, KeyCode::Down), None);
+    press(&mut open, KeyCode::Down);
+    let rows = screen(&mut open, 100, 40);
+    let where_it_counts = "in every project, only for chats that stay on your own computers";
+    assert_eq!(rows[3], format!(" fact · {where_it_counts} · 3d ago"));
+    assert!(rows[29].starts_with(" x forget · enter copy · esc close "));
+    let asked = note_key(&mut open, KeyCode::Char('x'));
+    assert_eq!(asked, Some(NoteKey::Forget(notes[2].clone())));
+    // The list is one shorter afterwards.
+    open.answered(2, &Ok(Arc::new(Answer::Memory(notes[1..2].to_vec()))));
+    assert_eq!(open.note(), Some(&notes[1]));
+    note_key(&mut open, KeyCode::Char('z'));
+    assert_eq!(open.wait_for(3), "qz");
+    open.answered(3, &Ok(Arc::new(Answer::Memory(Vec::new()))));
+    let rows = screen(&mut open, 40, 12);
+    assert_eq!(rows[1], " No note has any of these words.");
+    assert!(rows[7].starts_with(" esc close "), "{rows:#?}");
+}
+
 #[test]
 fn a_failed_request_takes_the_place_of_the_loading_line() {
     let mut open = Panel::new(Topic::LanguageServers, 7, PathBuf::new());
@@ -384,7 +608,7 @@ fn a_failed_request_takes_the_place_of_the_loading_line() {
 
 #[test]
 fn it_closes_on_escape_and_on_a_click_beside_it() {
-    let mut open = panel(Topic::Rules, Answer::Rules(Vec::new()));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(Vec::new(), None)));
     draw(&mut open, 100, 40);
     for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')] {
         assert!(press(&mut open, code), "{code:?}");
@@ -400,4 +624,154 @@ fn it_closes_on_escape_and_on_a_click_beside_it() {
     };
     assert!(!click((50, 19)));
     assert!(click((0, 0)));
+}
+
+mod spend {
+    use super::*;
+    use crate::shell::inspect::spend::Spend;
+    use ocean_core::usage::Tokens;
+    use ocean_core::usage_answers::{
+        LimitWindow, LoginLimits, UsageBy, UsageGroup, UsageReport, UsageSums,
+    };
+
+    fn sums(requests: u64, tokens: Option<u64>, nano_usd: Option<i64>) -> UsageSums {
+        UsageSums {
+            requests,
+            tokens: tokens.map(|fresh| Tokens {
+                fresh,
+                ..Tokens::default()
+            }),
+            nano_usd,
+            ..UsageSums::default()
+        }
+    }
+
+    fn report(total: UsageSums, groups: Vec<UsageGroup>) -> UsageReport {
+        UsageReport {
+            by: UsageBy::Login,
+            since_ms: 0,
+            total,
+            groups,
+            left_out: 0,
+        }
+    }
+
+    fn group(provider: &str, login: Option<&str>, pays: &str, nano_usd: Option<i64>) -> UsageGroup {
+        UsageGroup {
+            provider: Some(provider.into()),
+            login: login.map(str::to_owned),
+            pays: Some(pays.into()),
+            sums: sums(1, None, nano_usd),
+            ..UsageGroup::default()
+        }
+    }
+
+    fn window(name: &str, used_percent: f64, resets_in: Option<i64>) -> LimitWindow {
+        let now = chrono::Utc::now().timestamp_millis();
+        LimitWindow {
+            name: name.into(),
+            used_percent,
+            resets_at_ms: resets_in.map(|minutes| now + minutes * MINUTE_MS + 30_000),
+            seconds: None,
+            read_at_ms: now - 5 * MINUTE_MS,
+        }
+    }
+
+    fn limits(provider: &str, login: Option<&str>, windows: Vec<LimitWindow>) -> LoginLimits {
+        LoginLimits {
+            provider: provider.into(),
+            login: login.map(str::to_owned),
+            windows,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn every_number_is_there_and_what_nobody_knows_is_not_zero() {
+        let week = UsageSums {
+            unknown_cost: 3,
+            ..sums(2_100, Some(123_456_789), Some(310_004_000_000))
+        };
+        let spend = Spend {
+            chat: Some(report(sums(2, None, None), vec![])),
+            today: report(sums(0, None, None), vec![]),
+            week: report(
+                week,
+                vec![
+                    group("claude-code", Some("main"), "plan", Some(310_000_000_000)),
+                    group("glm", Some("work"), "key", Some(4_000_000)),
+                    group("ollama", None, "local", None),
+                ],
+            ),
+            helpers: sums(12, Some(500_000), Some(1_200_000_000)),
+            limits: Some(Ok(vec![
+                limits(
+                    "claude-code",
+                    Some("main"),
+                    vec![
+                        window("5h", 42.4, Some(125)),
+                        window("7d", 91.0, Some(0)),
+                        window("7d_opus", 0.0, None),
+                    ],
+                ),
+                LoginLimits {
+                    problem: Some("`grok usage --json` failed; is it signed in?".into()),
+                    ..limits("grok", None, vec![])
+                },
+            ])),
+        };
+        let mut open = panel(Topic::Spend, Answer::Spend(spend.into()));
+        let rows = screen(&mut open, 100, 40);
+        for row in [
+            "                 cost   tokens  requests",
+            " This chat   no price  unknown         2",
+            " Today          $0.00        0         0",
+            " Seven days   $310.00   123.5m     2,100",
+            " · helpers      $1.20     500k        12",
+            "    $310.00  claude-code main, plan",
+            "     <$0.01  glm work, billed by token",
+            "   no price  ollama, your own machines",
+            " claude-code main",
+            "     42% used  5h, resets in 2h, said 5m ago",
+            "     91% used  7d, resets in a moment, said 5m ago",
+            "      0% used  7d_opus, said 5m ago",
+            " grok",
+            "   `grok usage --json` failed; is it signed in?",
+        ] {
+            assert!(rows.iter().any(|shown| shown == row), "{row}\n{rows:#?}");
+        }
+        let shown = rows
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains("3 requests left no known cost"), "{shown}");
+        // The sums stay whole in the smallest window.
+        let rows = screen(&mut open, 47, 40);
+        let row = " Seven days   $310.00   123.5m     2,100";
+        assert!(rows.iter().any(|shown| shown == row), "{rows:#?}");
+    }
+
+    #[test]
+    fn no_reading_is_said_as_such() {
+        let nothing = || report(UsageSums::default(), vec![]);
+        for (limits, expected) in [
+            (None, "asking…"),
+            (Some(Ok(vec![])), "No login has said yet."),
+            (Some(Err("no answer".into())), "no answer"),
+        ] {
+            let spend = Spend {
+                chat: None,
+                today: nothing(),
+                week: nothing(),
+                helpers: UsageSums::default(),
+                limits,
+            };
+            let mut open = panel(Topic::Spend, Answer::Spend(spend.into()));
+            let shown = screen(&mut open, 100, 40).join("\n");
+            assert!(shown.contains(expected), "{expected}\n{shown}");
+            assert!(!shown.contains("This chat"), "{shown}");
+            assert!(!shown.contains("helpers"), "{shown}");
+        }
+    }
 }

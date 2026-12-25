@@ -178,13 +178,13 @@ async fn go_on(job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
         }
     };
     job.goes_on().await?;
-    let line_break = if printed.is_empty() || printed.ends_with('\n') {
-        ""
-    } else {
-        "\n"
+    let gap = match printed.as_str() {
+        "" => "",
+        printed if printed.ends_with('\n') => "\n",
+        _ => "\n\n",
     };
     let mut result = AgentToolResult::text(format!(
-        "{printed}{line_break}\n[{note}; {log}; you get its result when it ends: between two \
+        "{printed}{gap}[{note}; {log}; you get its result when it ends: between two \
          steps, in a turn that starts by itself, or with the next message of this chat. So do not \
          wait with sleep: when nothing else is left to do, end your turn; `jobs` shows and stops \
          it]"

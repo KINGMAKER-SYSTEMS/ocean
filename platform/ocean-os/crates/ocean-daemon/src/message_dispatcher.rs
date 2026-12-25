@@ -1,12 +1,13 @@
 //! The one task that acts on saved messages (`session_messages.rs`).
 //!
+//! It lets a message go on that waited for a provider, when `provider_wait.rs` says so.
 //! It wakes each idle chat that is owed results (`wakes.rs`). It starts the oldest
-//! queued message of each session that has nothing else to do. Both go the way of any
-//! other turn ([`agent_turn_admission`]). It tells the turns
-//! of messages that were stopped, and it ends messages that are past their
-//! deadline.
+//! queued message of each session that has nothing else to do. All three go the way of
+//! any other turn ([`agent_turn_admission`]). It tells the turns of messages that were
+//! stopped, and it ends messages that are past their deadline.
 //!
-//! It never looks around on a timer. It sleeps until a message was queued, was
+//! It never looks around on a timer, unless a message waits for a provider: then it
+//! reads the clock every 30 seconds. It sleeps until a message was queued, was
 //! stopped or has ended, until the time of the nearest deadline, start or wake, and,
 //! while one of them waits for it, until a session or a turn slot is free.
 //!
@@ -22,20 +23,19 @@ use chrono::Utc;
 use ocean_agent::SessionOperationLease;
 use ocean_agent_sdk::AgentTurnId;
 use ocean_core::{RequestId, SessionId};
+use ocean_store::DueMessages;
 use tokio::{
     task::JoinSet,
     time::{sleep, sleep_until, Instant},
 };
 
 use super::{
+    provider_wait::{self, Due},
     session_messages::{Outcome, SavedRequest, FIRST_RETRY, LAST_RETRY, LOOKUP_FAILED, NOT_SAVED},
     tell_turn_to_stop, turn_continuation,
     turn_limiter::TurnPermit,
     wakes, AppState,
 };
-
-/// The turn slots that queued messages and wakes leave to people.
-pub(crate) const DISPATCH_RESERVED_SLOTS: usize = 4;
 
 /// What the turns that could not start wait for.
 #[derive(Default)]
@@ -97,11 +97,22 @@ async fn dispatch(state: AppState) {
         }
         let mut blocked = Blocked::default();
         let mut next_ms = None;
-        match messages.due().await {
-            Ok(due) => {
-                next_ms = due.next_ms;
+        let due = async {
+            // First, because it stops what is past its deadline.
+            let queued = messages.due().await?;
+            anyhow::Ok((queued, provider_wait::look(&state).await?))
+        };
+        match due.await {
+            Ok((
+                queued,
+                Due {
+                    ready,
+                    next_ms: next,
+                },
+            )) => {
+                next_ms = queued.next_ms.into_iter().chain(next).min();
                 if pause.is_over() {
-                    blocked = start_ready(&state, due.wakes, due.ready, &mut starts);
+                    blocked = start_ready(&state, ready, queued, &mut starts);
                 }
             }
             Err(error) => {
@@ -134,55 +145,63 @@ async fn until(ms: Option<i64>) {
 
 impl Blocked {
     /// A turn slot and the session, if both are free and the session is not to go on
-    /// with another turn first. The lease goes with the start, so nothing starts twice.
+    /// first with the turn that a restart cut off. The lease goes with the start, so
+    /// nothing starts twice. `for_person` can have a slot that programs leave to people.
     fn seat(
         &mut self,
         state: &AppState,
         session_id: SessionId,
+        for_person: bool,
     ) -> Option<(TurnPermit, SessionOperationLease)> {
-        if self.slot || state.session_messages.is_interrupted(session_id) {
+        if state.session_messages.is_interrupted(session_id) {
             return None;
         }
-        let permit = state
-            .turn_limiter
-            .try_acquire_leaving(DISPATCH_RESERVED_SLOTS);
-        let Some(permit) = permit else {
+        // Asked first. A slot that is given back wakes the dispatcher again at once, while
+        // something else waits for one.
+        if state.runtime.is_in_use(session_id) {
+            self.session = true;
+            return None;
+        }
+        let Ok(permit) = state.turn_limiter.try_acquire_for(for_person) else {
             self.slot = true;
             return None;
         };
-        match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some((permit, lease)),
-            Err(_) => {
-                self.session = true;
-                None
-            }
-        }
+        let lease = state.runtime.try_session_operation(session_id);
+        self.session |= lease.is_err();
+        Some((permit, lease.ok()?))
     }
 }
 
 /// Start what has a free session and a free slot, each on a task of its own, so
-/// that a slow start holds nothing up. A result goes before new work.
+/// that a slow start holds nothing up. A chat that `waited` comes first, with whether a
+/// person waits for it, because that person was told the time. A result goes before new
+/// work, and nobody sits in front of either, so both leave the slots of people alone.
 fn start_ready(
     state: &AppState,
-    owed: Vec<SessionId>,
-    ready: Vec<(RequestId, SessionId)>,
+    waited: Vec<((RequestId, SessionId), bool)>,
+    queued: DueMessages,
     starts: &mut JoinSet<bool>,
 ) -> Blocked {
     let mut blocked = Blocked::default();
-    for session_id in owed {
-        if let Some((permit, lease)) = blocked.seat(state, session_id) {
+    for ((id, session_id), for_person) in waited {
+        if let Some((permit, lease)) = blocked.seat(state, session_id, for_person) {
+            starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
+        }
+    }
+    for session_id in queued.wakes {
+        if let Some((permit, lease)) = blocked.seat(state, session_id, false) {
             starts.spawn(wakes::wake(state.clone(), permit, lease));
         }
     }
-    for (id, session_id) in ready {
-        if let Some((permit, lease)) = blocked.seat(state, session_id) {
+    for (id, session_id) in queued.ready {
+        if let Some((permit, lease)) = blocked.seat(state, session_id, false) {
             starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
         }
     }
     blocked
 }
 
-/// Start the turn of a queued message, or end the message if it can never start.
+/// Start the next turn of a message, or end the message if it can never start.
 /// False when the table could not be used, and it is to be tried again.
 async fn start(
     state: AppState,
@@ -191,11 +210,11 @@ async fn start(
     lease: SessionOperationLease,
 ) -> bool {
     let messages = &state.session_messages;
-    let (saved, claim) = match messages.claim_queued(id, &state.runtime).await {
+    let (saved, claim) = match messages.claim_due(id, &state.runtime).await {
         Ok(Some(claimed)) => claimed,
         Ok(None) => return messages.is_saved(id),
         Err(error) => {
-            tracing::warn!(message_id = %id, %error, "could not look up a queued message");
+            tracing::warn!(message_id = %id, %error, "could not look up a message that is due");
             return false;
         }
     };
@@ -207,7 +226,7 @@ async fn start(
         Ok(_) => true,
         Err(refusal) if [NOT_SAVED, LOOKUP_FAILED].contains(&refusal.as_str()) => false,
         Err(refusal) => {
-            tracing::warn!(message_id = %id, refusal, "a queued message cannot start");
+            tracing::warn!(message_id = %id, refusal, "a message cannot start");
             messages.end(id, Outcome::not_admitted(&refusal)).await;
             messages.is_saved(id)
         }

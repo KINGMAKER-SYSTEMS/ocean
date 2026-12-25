@@ -106,7 +106,7 @@ async fn a_helper_asks_and_goes_on_with_the_same_task() {
         fixture.is(turn, Waiting).await;
         fixture.is_free(fixture.chat).await;
         let block = format!(
-            "<session_message id=\"{}\" kind=\"question\" from=\"asker\" session=\"{}\">",
+            "<session_message id=\"{}\" kind=\"question\" from=\"asker\" session=\"{}\" task=\"work\">",
             question.id,
             before.to_session.unwrap()
         );

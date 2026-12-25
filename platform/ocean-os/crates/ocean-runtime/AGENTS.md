@@ -26,6 +26,17 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   rows. Verify with
   `cargo test --locked -p ocean-runtime --test agent_loop_e2e a_turn_that_goes_on`.
 - Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. The newest `[workspace: ...]` line stays in every request, too: when the message that holds it is dropped (a steered turn, a long request), the line alone goes to the front of the request copy, because the system prompt names no folder (`--test agent_loop_e2e workspace_line`). On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way. On every route the history trim, `fits_context_window` (the check of `/compact`) and `ContextHistory::hide_oldest` count a message with one rule, `estimate_for`, which has the same image cost, so one screenshot does not push out the history before it. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers are not calibrated and are sent such a batch whole.
+- `AgentConfig::tool_hooks` (`src/tool_hooks.rs`) hears of each call of a real tool twice.
+  `before` comes just ahead of the permission check, on the tool that runs and not on
+  `call_tool`, and sees what a person would be shown. It can refuse the call or have a
+  person asked through `check_explicit`, and never allow it. `after` comes once the end of
+  every tool of the segment is out and its writes are recorded, so a stop during it loses no
+  result; the undo record of the call is still open then. A new tool that runs commands or
+  changes files needs its name and its fields in `claude_code_inputs`, or a hook for `Bash`
+  or `Edit` misses it. The repeat guard counts neither the time that hooks take nor what
+  they say (`turn_notes::is_hook_context`). After a move to another provider it reads the
+  time of the earlier rounds from their rows, and that has the hooks in it. Verify with `cargo test --locked -p ocean-runtime --test tool_hooks`
+  and `cargo test --locked -p ocean-runtime --lib tool_hooks`.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit
   `AgentEvent::ProviderRetrying` with their respective scopes.
@@ -60,7 +71,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   after 500 ms and 1 second, unless a request loop has already given up on it. A
   connection that closes before any answer is a failed connection
   (`is_request()`), not a dropped stream.
-  When the turn has a finished round and `wait_helps`, three more attempts follow
+  When the turn has a finished round or goes on after a wait (`AgentConfig::goes_on`),
+  and `wait_helps`, three more attempts follow
   after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
   an earlier attempt of the round was cut off. Native routes do not wait this
   long. A longer stated wait takes the place of any of these. One round waits at
@@ -102,6 +114,22 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   a part, the marker stays as it was. Do not wrap these tools in `SpillingTool`:
   it shows whole lines only, and their results are often one line of JSON.
   Tests: `--lib agent_loop::tests::a_cut_result`.
+- A cut print of one source file of more than 400 lines (`read`, or a `bash` call
+  that only runs `cat`, `head`, `tail`, `nl` or `sed`) ends with the file's outline,
+  as a text of its own, once per chat and file version. `SpillingTool` adds it,
+  because it sees what `BashTool` cut and cuts the rest itself; do not add a second
+  place. `src/source_outline.rs` holds the limits, `tools/bash/printed.rs` finds the
+  file, and the session's `ArtifactStore` remembers which outlines it gave. Tests:
+  `--test source_outlines`, `--lib source_outline` and `--lib tools::bash::printed`.
+- `read` shows the text of a PDF or notebook and the entries of a zip file; the path
+  of a zip file plus `/` and a name reads one entry. `src/documents.rs` hands the open
+  file to a child, the daemon's program in the role `--read-document`
+  (`documents/reader.rs`), which has no environment, cannot open files or connections
+  or start programs, and ends at 512 MB or 10 seconds. Everything that takes such a
+  file apart (`documents/formats.rs`) runs there and nowhere else. A program that does
+  not call `documents::run_if_reader` at its start opens no PDF or zip files. The
+  shown text never becomes a hashline snapshot. Tests: `--lib documents` and
+  `cargo test --locked -p ocean-daemon --test documents`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
@@ -160,6 +188,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib step_warnings runtime_note`, `--test agent_loop_e2e warn notes_due
   last_round synthesis`, `--test steering runtime_note` and
   `--test trim_invariants`.
+- `src/round_listener.rs` asks `AgentConfig::listeners` for more advice before each
+  round after a tool result, except the last: all at once, two seconds each, and
+  their answers join the same runtime note. A listener is given what the model
+  still sees, earlier notes included, and should work out from that what it has
+  said, because a turn can go on in another process. Verify with
+  `cargo test --locked -p ocean-runtime --test round_listener`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
@@ -180,8 +214,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
   byte paging through `read artifact://<id>` recovers the exact original
-  traversal without rerunning it. Preview rows are bounded separately from
-  capture (grep recovery keeps unclipped rows). Only complete captures within
+  traversal without rerunning it. A pattern can match millions of lines, so
+  render no record that is neither shown nor captured; it is only counted.
+  Preview rows are bounded separately from capture (grep recovery keeps
+  unclipped rows). Only complete captures within
   the artifact quota receive a full-output link. Walk failures and exhausted
   sorting/capture quotas report incomplete output; grep's original ignored,
   binary and oversized-file exclusions still define its search scope.
@@ -302,8 +338,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `src/reading.rs` is the one place that says what a helper may do, which is to read:
   `TOOLS` has its tools, `only` holds a turn to them and to the shell commands that
   `tools/bash/readers.rs` accepts, and `RULE` tells the models. A tool that writes, sends
-  something out or changes a machine may join it only by a decision of the owner. Verify
-  with `cargo test --locked -p ocean-runtime --lib reading`.
+  something out or changes a machine may join it only by a decision of the owner. Every new
+  tool of Ocean needs one: it belongs into `TOOLS` or into the list of
+  `ocean-agent/src/tests/helper_tools.rs`, which fails until then. Verify
+  with `cargo test --locked -p ocean-runtime --lib reading` and
+  `cargo test --locked -p ocean-agent --lib helper_tools`.
 - `src/jobs.rs` and `src/jobs/` let a command outlive its call. `BashTool::with_jobs`
   gives a tool a `JobHost`, which only the daemon has; without one nothing changes,
   and `m2a_characterization.rs` and `m2b_command_minimization.rs` pin that. What people
@@ -406,6 +445,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
+  - `clean` and `shorten` never drop what the last day changed, and only one of them
+    works on a store at a time. Call `pack` once, after the last `shorten`.
+    What `shorten` returns must be what packing frees: count no index of Git in it.
   - Several daemons can share one store, and any of them can stop at any time.
     Replace an index only by a finished one, and end each open call. `recover`
     removes the locks that a killed Git left.
@@ -428,8 +470,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     concerns only the chats of its own project.
   - Tests use a temporary home with temporary projects, never a real one.
     Validate with `cargo test --locked -p ocean-runtime --lib undo`.
-- `src/private_files.rs` says which files and folders hold credentials, for the
-  daemon's file routes and for the undo record. The daemon passes its own folders to
+- `src/private_files.rs` says which folders hold credentials, and
+  `ocean_core::private_files` which files, for the daemon's file routes and for the
+  undo record. The daemon passes its own folders to
   both (`filesystem::own_folders`: config and state). Its tests are the daemon's
   `filesystem` tests.
 - On Unix, `BashTool` starts every command with `ocean_spawn::Group::start` in a fresh Unix session (`setsid`), without a controlling terminal, and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Find the tree by its session: a process keeps that when it makes a process group, as `timeout` and `set -m` do, and when its parent has ended. Look again until nothing is left: a process can start another one until it has ended, and macOS does not kill a group in one step. On macOS ask for the short process record only: the system refuses the long one for a set-user-id program such as `top`, which would then go on. Disarm the cleanup only after the leader is reaped, because its id is the session's; what it left in the background may then go on. Reap it once the pipes have closed or, for a background process that keeps them open, when the call returns, without an await in between: a halt stops either everything or nothing. Start commands only with `Group::start`, which also puts them on the list for `ocean_spawn::kill_running_commands`. A daemon that ends without dropping its turns calls that first. A runner is not on that list, on purpose: a job outlives a daemon that is forced to end. From then on no command starts and no call of the tool returns (`stay_if_the_process_ends` in `execute_reporting`, which the loop calls), because the turn would go on with its next step, so the process has to end. No lock that other commands need may be held while one starts: a start hangs in a folder on a disk that does not answer. Deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
@@ -618,14 +661,17 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
-  `real_folder` test replays a private list of searches; keep that list out of
-  the repository.
+  `real_folder` test replays a private list of searches and gives a cause for
+  every line that only one engine finds; keep that list out of the repository.
+  To measure speed, use a release build and repeat a search in the list: the
+  first run fills the file cache.
 
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
   token validation errors, per-kind path limits, and exact byte recovery for
-  valid UTF-8, invalid UTF-8, and empty resources.
+  valid UTF-8, invalid UTF-8, and empty resources. A turn brings further
+  resolvers in `SessionContext::resources`; `read` runs them on the blocking pool.
 
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte

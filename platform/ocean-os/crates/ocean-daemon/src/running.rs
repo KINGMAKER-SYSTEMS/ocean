@@ -1,4 +1,5 @@
-//! `GET /v1/running`: every turn that runs now, and what needs a person.
+//! `GET /v1/running`: every turn that runs now or waits for a provider, and what
+//! needs a person.
 //!
 //! It joins what the daemon already knows: the request registry and the open
 //! permissions, what was heard of each turn (`AgentRuntime::turn_signs`, which
@@ -24,8 +25,8 @@ use axum::{extract::State, Json};
 use chrono::{DateTime, Utc};
 use ocean_agent::{AgentRuntime, BadEnding, SessionOverview, TurnEnding, TurnSigns};
 use ocean_core::{
-    classify_session, PermissionStatus, RequestId, RequestState, RequestStatus, SessionId,
-    SessionKind, SessionSummary,
+    classify_session, PermissionStatus, RequestId, RequestStatus, SessionId, SessionKind,
+    SessionSummary,
 };
 use ocean_observatory::{AttentionItem, AttentionPriority};
 use ocean_store::{SessionMessage, SessionMessageState};
@@ -34,6 +35,7 @@ use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
 use crate::provider_auth::{spent_logins, SpentLogin};
+use crate::provider_wait::{self, Shown, WaitingChat};
 use crate::{
     helpers, pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError,
     AppState,
@@ -45,7 +47,7 @@ const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Before the text of an entry whose turn no person began.
 const WOKEN: &str = "Ocean woke this chat. ";
 
-/// A turn that runs now.
+/// A turn that runs now, or that waits until a provider can serve it.
 #[derive(Serialize)]
 struct Running {
     turn: RequestId,
@@ -56,13 +58,16 @@ struct Running {
     kind: SessionKind,
     model: Option<String>,
     folder: Option<String>,
-    state: RequestState,
+    state: Value,
     started_ms: Option<i64>,
     last_event_ms: Option<i64>,
     /// The tool at work.
     tool: Option<String>,
-    /// Ocean started it by itself, for something that the chat waited for.
+    /// Ocean started it by itself, for something that the chat waited for. It can wait
+    /// for a provider like any other turn.
     wake: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<Shown>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +109,12 @@ struct NeedsYou {
     chat: Option<SessionId>,
     #[serde(skip)]
     turn: Option<RequestId>,
+    /// The tool that waits for a permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    /// The key of the room whose agent asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room: Option<String>,
     title: String,
     folder: Option<String>,
     since_ms: i64,
@@ -202,6 +213,13 @@ pub(super) async fn attention(state: &AppState) -> Vec<AttentionItem> {
     needs_you.into_iter().filter_map(item).collect()
 }
 
+/// The ids of the questions that nobody has answered or seen.
+pub(super) async fn questions(state: &AppState) -> Result<HashSet<String>, ApiError> {
+    let needs_you = unseen(state).await?.needs_you.into_iter();
+    let questions = needs_you.filter(|entry| matches!(entry.kind, Kind::Question));
+    Ok(questions.map(|entry| entry.id).collect())
+}
+
 /// What nobody has seen yet, beside what runs.
 async fn unseen(state: &AppState) -> Result<Overview, ApiError> {
     let mut overview = overview(state).await?;
@@ -246,7 +264,12 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         .chain(tasks.iter().filter_map(|task| task.to_session))
         .collect();
     let runtime = state.runtime.clone();
-    let ids = ids.into_iter().collect::<Vec<_>>();
+    let waiting = provider_wait::waiting(state).await.map_err(|error| {
+        tracing::warn!(%error, "the waiting turns could not be read");
+        unavailable()
+    })?;
+    let waits = waiting.iter().map(|waits| waits.id);
+    let ids: Vec<_> = ids.into_iter().chain(waits).collect();
     let provider_logins = state.provider_logins.clone();
     let read = spawn_blocking(move || {
         let logins = spent_logins(&provider_logins.provider_env());
@@ -266,6 +289,7 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         tasks,
         sessions,
         logins,
+        waiting,
         now_ms: Utc::now().timestamp_millis(),
     };
     Ok(facts.joined(&state.runtime))
@@ -280,6 +304,7 @@ struct Facts {
     tasks: Vec<SessionMessage>,
     sessions: SessionOverview,
     logins: Vec<SpentLogin>,
+    waiting: Vec<WaitingChat>,
     now_ms: i64,
 }
 
@@ -300,20 +325,27 @@ impl Facts {
         let mut needs_you = Vec::new();
         for asked in self.permissions {
             let turn = about(asked.session_id, asked.request_id);
-            needs_you.push(turn.needs_you(
+            let question = turn.needs_you(
                 Kind::Question,
                 asked.permission_id.to_string(),
                 asked.created_at.timestamp_millis(),
                 format!("It asks to use `{}`.", asked.tool),
-            ));
+            );
+            needs_you.push(NeedsYou {
+                tool: Some(asked.tool),
+                room: asked.room,
+                ..question
+            });
         }
+        let of_helpers: HashSet<_> = self.tasks.iter().map(|task| task.turn_id).collect();
         let mut running = Vec::new();
         for request in &self.requests {
             let signs = runtime.turn_signs(request.request_id);
             if let Some(signs) = &signs {
                 let turn = || about(request.session_id, request.request_id);
+                let is_helper = of_helpers.contains(&request.request_id);
                 needs_you.extend(open_question(turn(), signs));
-                needs_you.extend(silence(turn(), signs));
+                needs_you.extend(silence(turn(), signs, is_helper));
             }
             let chat = request.session_id.and_then(|chat| chats.get(&chat));
             running.push(at_work(request, signs, chat));
@@ -323,6 +355,7 @@ impl Facts {
             .requests
             .iter()
             .map(|request| request.session_id)
+            .chain(self.waiting.iter().map(|waits| Some(waits.id)))
             .collect();
         let oldest_ms = self.now_ms - FORGET_AFTER.as_millis() as i64;
         let endings = self.sessions.bad_endings.into_iter();
@@ -340,6 +373,11 @@ impl Facts {
                 entry.text.insert_str(0, WOKEN);
             }
         }
+        let waits = self.waiting.into_iter();
+        running.extend(waits.map(|waits| {
+            let chat = chats.get(&waits.id);
+            at_rest(waits, chat)
+        }));
         needs_you.extend(self.logins.into_iter().map(empty_plan));
         needs_you.sort_by_key(|entry| Reverse(entry.since_ms));
         let helpers = self.tasks.iter().map(|task| {
@@ -375,6 +413,8 @@ impl Turn {
             kind,
             chat: self.chat,
             turn: Some(self.id),
+            tool: None,
+            room: None,
             title: self.title,
             folder: self.folder,
             since_ms,
@@ -390,8 +430,9 @@ fn open_question(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
     Some(turn.needs_you(Kind::Question, call, since_ms, text))
 }
 
-fn silence(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
-    let since_ms = signs.silent.then_some(signs.last_heard_ms)?;
+/// Nobody has to care for a helper: its time runs out, and its sender is told.
+fn silence(turn: Turn, signs: &TurnSigns, is_helper: bool) -> Option<NeedsYou> {
+    let since_ms = (signs.silent && !is_helper).then_some(signs.last_heard_ms)?;
     let text = match &signs.tool {
         Some(tool) => format!("`{tool}` is still at work, and nothing came from it since."),
         None => "Nothing came from it since, and no tool is at work.".into(),
@@ -433,11 +474,32 @@ fn empty_plan(login: SpentLogin) -> NeedsYou {
         kind,
         chat: None,
         turn: None,
+        tool: None,
+        room: None,
         title: provider,
         folder: None,
         since_ms,
         text: format!("The plan of the login `{account}` is used up."),
         until_ms: Some(until_ms),
+    }
+}
+
+fn at_rest(waits: WaitingChat, chat: Option<&SessionSummary>) -> Running {
+    let WaitingChat { id, shown, wake } = waits;
+    Running {
+        turn: shown.message,
+        chat: Some(id),
+        title: chat.map(|chat| chat.title.clone()).unwrap_or_default(),
+        client: chat.and_then(|chat| chat.client_type.clone()),
+        kind: chat.map_or(SessionKind::Chat, kind_of),
+        model: Some(shown.model.clone()),
+        folder: chat.and_then(folder).map(str::to_owned),
+        state: json!("waiting"),
+        started_ms: None,
+        last_event_ms: None,
+        tool: None,
+        wake,
+        waiting: Some(shown),
     }
 }
 
@@ -456,11 +518,12 @@ fn at_work(
         kind: chat.map_or(SessionKind::Headless, kind_of),
         model: chat.map(|chat| chat.model.clone()),
         folder: chat.and_then(folder).map(str::to_owned),
-        state: request.state,
+        state: json!(request.state),
         started_ms: started,
         last_event_ms: heard_ms.or(started),
         tool: signs.and_then(|signs| signs.tool),
         wake: request.wake,
+        waiting: None,
     }
 }
 

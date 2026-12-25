@@ -5,13 +5,17 @@
 //! is a task that has not ended, and a result for which its session is to be woken
 //! (`wakes.rs`). [`SessionMessageStore::due`] ends a message that waits for nothing any
 //! more. What the session asks about its task is open too, until it has the answer
-//! (`questions.rs`).
+//! (`questions.rs`). A message can wait for a provider besides, and then that comes first
+//! (`session_messages/provider_waits.rs`).
 
 use ocean_core::{RequestId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    session_messages::{end_on, enqueue_on, get_on, insert_on, read_row},
+    questions,
+    session_messages::{
+        end_on, enqueue_on, get_on, insert_on, provider_waits::OWN_DEADLINE, read_row,
+    },
     wakes::WAKE_GATHERS_MS,
     Enqueued, Result, SessionMessage, SessionMessageState, SessionMessageStore,
 };
@@ -52,6 +56,32 @@ pub(super) fn is_open_on(conn: &Connection, id: RequestId) -> Result<bool> {
     Ok(conn.query_row(OPEN_BENEATH, [id.to_string()], |row| row.get(0))?)
 }
 
+/// The turn of this message has ended, or no provider served its next one. If something
+/// beneath it is open, the message waits for that now, and ends like this afterwards.
+/// Returns whether it waits.
+pub(super) fn wait_on(
+    conn: &Connection,
+    id: RequestId,
+    reason: Option<&str>,
+    result: Option<&str>,
+) -> Result<bool> {
+    if !is_open_on(conn, id)? {
+        return Ok(false);
+    }
+    let waits = conn.execute(
+        &format!(
+            "UPDATE session_messages
+             SET state = 'waiting', result = ?3, body = NULL, not_before_ms = NULL,
+                 deadline_ms = {OWN_DEADLINE},
+                 reason = CASE WHEN ?2 IS NULL AND {} THEN 'question' ELSE ?2 END
+             WHERE id = ?1 AND state IN ('running', 'waiting') AND cancel_ms IS NULL",
+            questions::PAUSED
+        ),
+        params![id.to_string(), reason, result],
+    )?;
+    Ok(waits == 1)
+}
+
 /// Whether this is a task with settings of its own that waits for nothing any more and
 /// never read one of the results. A chat reads it with its next message.
 pub(super) fn has_unread_on(conn: &Connection, id: RequestId) -> Result<bool> {
@@ -64,29 +94,48 @@ pub(super) fn has_unread_on(conn: &Connection, id: RequestId) -> Result<bool> {
     Ok(conn.query_row(sql, [id.to_string()], |row| row.get(0))?)
 }
 
-/// The sender of a task that has ended is owed how it ended, and is woken for it. But
-/// not if the sender itself is over or has been told to stop.
+/// A task that has ended and whose sender has not been told. But not if the sender itself
+/// is over or has been told to stop.
+const UNTOLD: &str = "kind <> 'job' AND finished_ms IS NOT NULL AND reply IS NULL
+    AND from_session IS NOT NULL AND EXISTS (
+        SELECT 1 FROM session_messages AS sender
+        WHERE sender.id = session_messages.parent_id
+          AND sender.finished_ms IS NULL AND sender.cancel_ms IS NULL
+    )";
+
+/// The sender of a task that has ended is owed how it ended, and is woken for it, if it
+/// still [waits for that](UNTOLD).
 pub(super) fn owe_on(conn: &Connection, id: RequestId, now: i64) -> Result<()> {
     conn.execute(
-        "UPDATE session_messages SET reply = 'owed', reply_after_ms = ?2
-         WHERE id = ?1 AND kind <> 'job' AND finished_ms IS NOT NULL AND reply IS NULL
-           AND from_session IS NOT NULL AND EXISTS (
-               SELECT 1 FROM session_messages AS sender
-               WHERE sender.id = session_messages.parent_id
-                 AND sender.finished_ms IS NULL AND sender.cancel_ms IS NULL
-           )",
+        &format!(
+            "UPDATE session_messages SET reply = 'owed', reply_after_ms = ?2
+             WHERE id = ?1 AND {UNTOLD}"
+        ),
         params![id.to_string(), now + WAKE_GATHERS_MS],
     )?;
     Ok(())
 }
 
-/// End the messages that wait for nothing any more, as their last turn ended. A task
-/// that never read a result, although its session was woken for it, has failed.
-/// Returns whether there were any.
+/// The same for all tasks that an older Ocean has ended without a word.
+pub(super) fn owe_all_on(conn: &Connection, now: i64) -> Result<()> {
+    conn.execute(
+        &format!("UPDATE session_messages SET reply = 'owed', reply_after_ms = ?1 WHERE {UNTOLD}"),
+        [now + WAKE_GATHERS_MS],
+    )?;
+    Ok(())
+}
+
+/// The messages that wait for nothing but what is beneath them.
+pub(super) const WAITS_BENEATH: &str = "finished_ms IS NULL AND state = 'waiting'
+     AND not_before_ms IS NULL AND kind <> 'question'";
+
+/// End the messages that wait for nothing any more, as their last turn ended or as the
+/// wait for its provider did. A task that never read a result, although its session was
+/// woken for it, has failed. Returns whether there were any.
 pub(super) fn end_waiting_on(conn: &Connection, now: i64) -> Result<bool> {
     let waiting = select(
         conn,
-        "finished_ms IS NULL AND state = 'waiting' AND kind <> 'question' ORDER BY created_ms, rowid",
+        &format!("{WAITS_BENEATH} ORDER BY created_ms, rowid"),
         [],
     )?;
     let mut any = false;
@@ -100,6 +149,10 @@ pub(super) fn end_waiting_on(conn: &Connection, now: i64) -> Result<bool> {
             false => row.reason.as_deref(),
         };
         let state = match reason {
+            Some(SessionMessage::CANCELLED | SessionMessage::REPLACED) => {
+                SessionMessageState::Cancelled
+            }
+            Some(SessionMessage::DAEMON_RESTARTED) => SessionMessageState::Interrupted,
             Some(_) => SessionMessageState::Failed,
             None => SessionMessageState::Done,
         };
@@ -259,9 +312,15 @@ impl SessionMessageStore {
     }
 
     /// The wake that went on with this message is gone without an end, so the message
-    /// waits again. If it was asked to stop meanwhile, it ends. Returns what stops with
-    /// it, as [`Self::finish`] does.
-    pub fn put_back(&self, id: RequestId, now: i64) -> Result<Vec<SessionMessage>> {
+    /// waits again. If Ocean `cut_off` a turn that had begun, the message ends for that
+    /// reason unless another one goes on with it. If it was asked to stop meanwhile, it
+    /// ends. Returns what stops with it, as [`Self::finish`] does.
+    pub fn put_back(
+        &self,
+        id: RequestId,
+        cut_off: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<SessionMessage>> {
         let tx = self.write()?;
         let row = get_on(&tx, id)?;
         let Some(row) = row.filter(|row| row.woken && row.state == SessionMessageState::Running)
@@ -272,8 +331,9 @@ impl SessionMessageStore {
             Some((state, reason)) => end_on(&tx, id, state, Some(reason), None, now)?,
             None => {
                 tx.execute(
-                    "UPDATE session_messages SET state = 'waiting' WHERE id = ?1",
-                    [id.to_string()],
+                    "UPDATE session_messages SET state = 'waiting', reason = coalesce(?2, reason)
+                     WHERE id = ?1",
+                    params![id.to_string(), cut_off],
                 )?;
                 Vec::new()
             }
@@ -287,7 +347,7 @@ impl SessionMessageStore {
 mod tests {
     use super::*;
     use crate::{StopMessages, WakeTurn, WAKE_AGAIN_AFTER_MINUTES};
-    use SessionMessageState::{Cancelled, Done, Failed, Queued, Running, Waiting};
+    use SessionMessageState::{Cancelled, Done, Failed, Interrupted, Queued, Running, Waiting};
 
     const LIMITS: TaskLimits = TaskLimits {
         queued: 16,
@@ -434,6 +494,144 @@ mod tests {
         assert_eq!(store.task_news(id(CHAT), None).unwrap().ended.len(), 1);
     }
 
+    /// Task 2 is at work, and the turn of message 1 met the limit of its provider, which
+    /// ends at 9 s. The message came with the deadline of its own.
+    fn waits_for_both(own_deadline: Option<i64>) -> SessionMessageStore {
+        let store = sent(1);
+        let request = serde_json::json!({ "wait": { "deadline_ms": own_deadline } });
+        let waits = SessionMessage {
+            reason: Some(SessionMessage::PROVIDER_LIMIT.into()),
+            body: Some(request.to_string()),
+            not_before_ms: Some(9_000),
+            deadline_ms: Some(60_000),
+            ..chat(1)
+        };
+        assert!(store.wait_for_provider(&waits).unwrap());
+        store
+    }
+
+    /// No try to wake it is used up meanwhile, and the turn that goes on has the result.
+    #[test]
+    fn a_message_that_waits_for_its_provider_as_well_goes_on_for_that_first() {
+        let store = waits_for_both(None);
+        end(&store, 2, 2_000);
+        let due = store.due(8_000).unwrap();
+        assert_eq!((due.wakes, due.ended), (vec![], false));
+        assert_eq!(wake_as(&store, CHAT, 50, None, 8_000), None);
+        assert_eq!(state(&store, 1), Waiting);
+
+        assert!(store.go_on(id(1), id(51), false, None, 9_000).unwrap());
+        assert!(store.due(9_000).unwrap().wakes.is_empty());
+        assert_eq!(reads(&store, CHAT, 1, 51), [2]);
+        end(&store, 1, 9_500);
+        assert_eq!(state(&store, 1), Done);
+        assert!(store.due(i64::MAX).unwrap().wakes.is_empty());
+    }
+
+    /// That it does not go on by itself is no word about its helpers.
+    #[test]
+    fn a_message_without_its_provider_still_waits_for_its_helpers() {
+        let give_up = |store: &SessionMessageStore, reason: &str| match reason {
+            "agent_unavailable" => store.finish(id(1), Failed, Some(reason), Some("{}"), 3_000),
+            reason => store.end_wait(id(1), reason, 3_000),
+        };
+        for (reason, ending, woken) in [
+            (SessionMessage::CANCELLED, Cancelled, false),
+            (SessionMessage::REPLACED, Cancelled, true),
+            ("agent_unavailable", Failed, true),
+        ] {
+            let store = waits_for_both(Some(50_000));
+            assert_eq!(give_up(&store, reason).unwrap(), [], "{reason}");
+            let waits = row(&store, 1);
+            assert_eq!((waits.state, waits.body), (Waiting, None), "{reason}");
+            assert_eq!(
+                (waits.not_before_ms, waits.deadline_ms),
+                (None, Some(50_000))
+            );
+            assert_eq!(row(&store, 2).cancel_ms, None);
+            let stopped = (reason == SessionMessage::CANCELLED).then_some(3_000);
+            assert_eq!(store.stopped_at(id(CHAT)).unwrap(), stopped);
+
+            // Whether the chat is woken now is up to the daemon, which asks who stopped it.
+            end(&store, 2, 4_000);
+            assert_eq!(store.due(7_000).unwrap().wakes, [id(CHAT)]);
+            if woken {
+                assert_eq!(reads(&store, CHAT, 9, 60), [2]);
+            } else {
+                store.let_rest(id(CHAT)).unwrap();
+            }
+            assert!(store.due(7_000).unwrap().ended);
+            let ended = row(&store, 1);
+            assert_eq!(
+                (ended.state, ended.reason.as_deref()),
+                (ending, Some(reason))
+            );
+        }
+        // What it has sent has ended already, and no turn has read it. A chat that was
+        // given up is not woken for that.
+        let store = waits_for_both(None);
+        end(&store, 2, 2_000);
+        give_up(&store, SessionMessage::CANCELLED).unwrap();
+        assert_eq!(state(&store, 1), Cancelled);
+        assert!(store.due(i64::MAX).unwrap().wakes.is_empty());
+        assert_eq!(store.task_news(id(CHAT), None).unwrap().ended.len(), 1);
+    }
+
+    /// Somebody who stops the chat or the message means all of it, and so does its time.
+    #[test]
+    fn a_stop_and_a_deadline_reach_the_helpers_of_a_message_that_waits_for_both() {
+        for which in [
+            StopMessages::Message(id(1)),
+            StopMessages::Session(id(CHAT)),
+            StopMessages::SessionOf(id(1)),
+            StopMessages::SessionWithJobs(id(CHAT)),
+        ] {
+            let store = waits_for_both(None);
+            assert_eq!(store.stop(which, 3_000).unwrap().len(), 2, "{which:?}");
+            assert_eq!(state(&store, 1), Cancelled);
+            assert_eq!(row(&store, 2).cancel_ms, Some(3_000));
+        }
+        let store = waits_for_both(None);
+        end(&store, 2, 2_000);
+        assert_eq!(store.due(60_000).unwrap().stopped.len(), 1);
+        assert_eq!(row(&store, 1).reason.as_deref(), Some("deadline"));
+        let wakes = store.due(i64::MAX).unwrap().wakes;
+        assert!(wakes.is_empty(), "nobody goes on with it");
+    }
+
+    /// It ended the task and did not know that a chat waits for that.
+    #[test]
+    fn a_chat_hears_of_a_helper_that_ended_under_an_older_ocean() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        for number in [2, 3] {
+            let own = (number == 2).then(|| chat(1));
+            let task = task(number, &chat(1));
+            assert_eq!(
+                store.send(&task, own.as_ref(), &LIMITS).unwrap(),
+                Enqueued::Saved
+            );
+            assert!(store.start(id(number), true, 5).unwrap());
+        }
+        end(&store, 1, 6);
+        let older = "UPDATE session_messages
+             SET state = 'interrupted', reason = 'daemon_restarted', finished_ms = 7 WHERE id = ?1";
+        store.conn.execute(older, [id(2).to_string()]).unwrap();
+        drop(store);
+
+        let store = SessionMessageStore::open(&path).unwrap();
+        let news = store.task_news(id(CHAT), None).unwrap();
+        assert_eq!((news.ended.len(), news.open), (1, 1));
+        assert_eq!(news.ended[0].id, id(2));
+        assert_eq!(state(&store, 1), Waiting);
+        // Once.
+        reads(&store, CHAT, 1, 50);
+        drop(store);
+        let store = SessionMessageStore::open(&path).unwrap();
+        assert_eq!(store.task_news(id(CHAT), None).unwrap().ended, []);
+    }
+
     #[test]
     fn a_task_whose_session_cannot_be_woken_fails_and_its_sender_hears_of_it() {
         let store = sent(1);
@@ -473,18 +671,60 @@ mod tests {
         end(&store, 1, 1);
         end(&store, 2, 1);
         assert!(wake_as(&store, CHAT, 50, None, 5_000).is_some());
-        assert_eq!(store.put_back(id(1), 6_000).unwrap(), []);
+        assert_eq!(store.put_back(id(1), None, 6_000).unwrap(), []);
         assert_eq!(state(&store, 1), Waiting);
         // It is no wake now, so there is nothing to put back.
-        store.put_back(id(1), 6_000).unwrap();
+        store.put_back(id(1), None, 6_000).unwrap();
         assert!(!store.due(6_000).unwrap().ended);
 
         // Somebody stopped it meanwhile.
         assert!(wake_as(&store, CHAT, 51, None, 100_000).is_some());
         store.stop(StopMessages::Message(id(1)), 100_001).unwrap();
         assert!(!store.is_woken(id(1), id(51)).unwrap());
-        store.put_back(id(1), 100_002).unwrap();
+        store.put_back(id(1), None, 100_002).unwrap();
         assert_eq!(state(&store, 1), Cancelled);
+    }
+
+    /// A person has written into the session of a helper, and cancels what waits there for
+    /// a provider. That is no stop of the helper.
+    #[test]
+    fn a_task_goes_on_when_a_wait_in_its_session_is_cancelled() {
+        let store = sent(1);
+        let beneath = task(3, &row(&store, 2));
+        store.send(&beneath, None, &LIMITS).unwrap();
+        assert!(store.start(id(3), true, 5).unwrap());
+        end(&store, 2, 6);
+        let helper = id(CHAT + 2);
+        let typed = SessionMessage {
+            state: Waiting,
+            not_before_ms: Some(900_000),
+            ..SessionMessage::new(id(9), Some(helper), 7)
+        };
+        assert!(store.wait_for_provider(&typed).unwrap());
+        end(&store, 3, 8);
+        assert!(store.due(100_000).unwrap().wakes.is_empty());
+        let cancelled = SessionMessage::CANCELLED;
+        store.end_wait(id(9), cancelled, 100_000).unwrap();
+        assert_eq!(store.due(100_000).unwrap().wakes, [helper]);
+        assert_eq!([state(&store, 2), state(&store, 9)], [Waiting, Cancelled]);
+    }
+
+    /// Its first turn ended well, but the newest one did not.
+    #[test]
+    fn a_message_whose_wake_was_cut_off_ends_for_that_reason() {
+        let store = sent(1);
+        end(&store, 1, 1);
+        end(&store, 2, 1);
+        assert!(wake_as(&store, CHAT, 50, None, 5_000).is_some());
+        let restarted = SessionMessage::DAEMON_RESTARTED;
+        store.put_back(id(1), Some(restarted), 6_000).unwrap();
+        assert!(!store.due(6_000).unwrap().ended);
+        // The next message of the person has the result, so nobody is woken for it.
+        assert_eq!(reads(&store, CHAT, 9, 60), [2]);
+        assert!(store.due(7_000).unwrap().ended);
+        let ended = row(&store, 1);
+        let reason = ended.reason.as_deref();
+        assert_eq!((ended.state, reason), (Interrupted, Some(restarted)));
     }
 
     /// Whoever stops a task that another session waits for has not stopped that one.

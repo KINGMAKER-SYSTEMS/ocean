@@ -39,21 +39,28 @@ use crate::agent_events_reset::{
 };
 use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
+use crate::chat_model::ChatModel;
 use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::turn_waiting::TurnWaiting;
+use crate::waiting::{running_list, OpenForm};
 use crate::wake;
 
+pub(crate) mod kept;
 mod session_list;
 mod session_pages;
 mod unsent;
+mod update;
 
 pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
-pub(crate) use unsent::{tab_storage, Stand, UnsentHere};
-use unsent::{uuid, Outbox, Reply, Unsent};
+use unsent::{new_id, Outbox, Reply, Unsent};
+pub(crate) use unsent::{tab_storage, UnsentHere};
+use update::AppUpdate;
+pub use update::UpdateNotice;
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -281,7 +288,7 @@ async fn fetch_proxy_config() -> Option<ProxyConfig> {
     let response = Request::get("/api/config").send().await.ok()?;
     if response.status() == 401 {
         let refusal: Value = response.json().await.ok()?;
-        if leave_if_not_connected(&refusal) {
+        if leave_if_not_connected(&refusal).await {
             // Nothing here can go on without it.
             std::future::pending::<()>().await;
         }
@@ -819,6 +826,8 @@ pub enum AgentEvent {
         total_tokens: Option<u64>,
         #[serde(default)]
         tokens_per_second: Option<f64>,
+        #[serde(default)]
+        stop_reason: Option<String>,
     },
     /// The agent wants to mount or update an interactive component.
     ComponentRender {
@@ -865,8 +874,8 @@ pub enum AgentEvent {
     /// raw payload and an optional session `scope` (OCEAN-56). A scoped event
     /// (`scope: Some`) belongs to a session and is filtered like any
     /// session-bearing event; an unscoped one (`scope: None`) is council-wide
-    /// and only reaches the `?all=1` firehose. Only [`wake::EVENT`] is shown;
-    /// the others are logged and ignored.
+    /// and only reaches the `?all=1` firehose. `turn_waiting.rs` reads one of
+    /// them and the reducer two others; it logs and ignores the rest.
     Extension {
         extension: String,
         #[serde(default)]
@@ -946,6 +955,14 @@ pub enum AgentEvent {
         #[serde(default)]
         elapsed_s: u64,
     },
+    /// One of the owner's hooks stopped something in this turn or failed. `message`
+    /// is a whole line, shown as it is where it happened.
+    HookRan {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        message: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1002,6 +1019,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "account_switched",
     "provider_retrying",
     "provider_waiting",
+    "hook_ran",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -1075,7 +1093,8 @@ impl AgentEvent {
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
-            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -1565,6 +1584,9 @@ pub struct ToolResult {
 struct RequestCancelResponse {
     #[serde(default)]
     ok: bool,
+    /// What the request does now.
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     message: String,
 }
@@ -2453,6 +2475,8 @@ pub struct Daemon {
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
     /// What chats have given to helpers, of all chats (`helpers.rs`).
     pub helpers: RwSignal<Vec<crate::helpers::Helper>>,
+    /// The forms and choices that wait, on a connected device.
+    pub open_forms: RwSignal<Vec<OpenForm>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
     /// authoritative (last poll settled); `Some(reason)` when the poll failed and
     /// the last-known list may be stale (already-resolved gates could still show).
@@ -2504,6 +2528,10 @@ pub struct Daemon {
     /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
     /// in `app.rs` turns it into at most one spoken notice per turn.
     pub provider_wait: RwSignal<Option<(String, u64)>>,
+    /// What the open chat waits for while no provider can serve it.
+    pub turn_waiting: RwSignal<TurnWaiting>,
+    /// What the daemon is still to hear about the model of the open chat.
+    pub chat_model: RwSignal<ChatModel>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -2589,6 +2617,7 @@ pub struct Daemon {
     queue_busy_retries: RwSignal<u32>,
     /// Messages that wait for Ocean's answer.
     outbox: Outbox,
+    app_update: AppUpdate,
     /// A busy-retry timer is pending: the drain waits for it instead of
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
@@ -3024,6 +3053,7 @@ impl Daemon {
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
             helpers: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3045,6 +3075,8 @@ impl Daemon {
             active_turn_id: RwSignal::new(None),
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
+            turn_waiting: RwSignal::default(),
+            chat_model: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3063,6 +3095,7 @@ impl Daemon {
             queued_prompt_seq: RwSignal::new(0),
             queue_busy_retries: RwSignal::new(0),
             outbox: Outbox::new(),
+            app_update: AppUpdate::new(),
             queue_retry_pending: RwSignal::new(false),
             canvas_patches: RwSignal::new(Vec::new()),
             pinned_widgets: RwSignal::new(Vec::new()),
@@ -3128,6 +3161,7 @@ impl Daemon {
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
             helpers: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3147,6 +3181,8 @@ impl Daemon {
             active_turn_id: RwSignal::new(None),
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
+            turn_waiting: RwSignal::default(),
+            chat_model: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3161,6 +3197,7 @@ impl Daemon {
             queued_prompt_seq: RwSignal::new(0),
             queue_busy_retries: RwSignal::new(0),
             outbox: Outbox::new(),
+            app_update: AppUpdate::new(),
             queue_retry_pending: RwSignal::new(false),
             canvas_patches: RwSignal::new(Vec::new()),
             pinned_widgets: RwSignal::new(Vec::new()),
@@ -3500,6 +3537,7 @@ impl Daemon {
                 // Mark that we have opened the stream at least once for this
                 // generation. From here on, any loop re-entry is a reconnect and
                 // triggers the re-hydrate/stuck-streaming recovery at the top.
+                let is_back = connected_once;
                 connected_once = true;
 
                 // EventSource delivers events by `event:` name. The daemon
@@ -3553,6 +3591,10 @@ impl Daemon {
                 ));
                 daemon.outbox.new_connection();
                 daemon.connection_is_back();
+                if is_back {
+                    // The Ocean that answers now may be another one.
+                    daemon.look_for_update();
+                }
                 set_stream_source(
                     &planner_stream_sources,
                     &active_session_id,
@@ -3666,6 +3708,8 @@ impl Daemon {
                             .provider_wait
                             .set(Some((turn_id.clone(), *elapsed_s)));
                     }
+                    let evt = daemon.hear_turn_waiting(evt);
+                    daemon.hear_chat_model(&evt);
                     if let AgentEvent::TurnStarted { turn_id, .. } = &evt {
                         daemon.hears_of(std::slice::from_ref(turn_id), true);
                     }
@@ -3675,26 +3719,28 @@ impl Daemon {
                         }
                     }
 
-                    apply_event(
-                        &evt,
-                        turns,
-                        daemon.older_turns,
-                        session_id,
-                        streaming,
-                        status,
-                        status_detail,
-                        last_turn_tokens,
-                        session_tokens,
-                        model,
-                        active_turn_id,
-                        browser_active,
-                        browser_last_action,
-                        canvas_patches,
-                        pinned_widgets,
-                        activity_revision,
-                        session_title,
-                        cwd,
-                    );
+                    daemon.show_above_unsent(|| {
+                        apply_event(
+                            &evt,
+                            turns,
+                            daemon.older_turns,
+                            session_id,
+                            streaming,
+                            status,
+                            status_detail,
+                            last_turn_tokens,
+                            session_tokens,
+                            model,
+                            active_turn_id,
+                            browser_active,
+                            browser_last_action,
+                            canvas_patches,
+                            pinned_widgets,
+                            activity_revision,
+                            session_title,
+                            cwd,
+                        );
+                    });
                 }
 
                 clear_stream_marker(agent_stream_ready, &active_session_id, generation);
@@ -4351,10 +4397,11 @@ impl Daemon {
     }
 
     /// Send the oldest queued prompt if the session is free. A no-op while a
-    /// turn streams, the last message has no answer yet, a busy-retry timer is
-    /// pending, or the queue is empty.
+    /// turn streams or waits for a provider, the last message has no answer yet, a
+    /// busy-retry timer is pending, or the queue is empty.
     fn drain_queued_prompt(&self) {
         if self.streaming.get_untracked()
+            || self.turn_waiting.with_untracked(TurnWaiting::is_on)
             || self.queue_retry_pending.get_untracked()
             || self.unsent_untracked().is_some()
         {
@@ -4390,10 +4437,11 @@ impl Daemon {
     /// shell calls this once at mount; it does nothing until something is
     /// queued.
     pub fn install_queue_drain(&self) {
-        let streaming = self.streaming;
+        let (streaming, waiting) = (self.streaming, self.turn_waiting);
         let daemon = self.clone();
         Effect::new(move |_| {
-            if !streaming.get() && daemon.unsent_here().is_none() {
+            let idle = !streaming.get() && !waiting.with(TurnWaiting::is_on);
+            if idle && daemon.unsent_here().is_none() {
                 daemon.drain_queued_prompt();
             }
         });
@@ -4590,9 +4638,15 @@ impl Daemon {
         let decision_token = mint_decision_token();
         self.active_decision_token.set(Some(decision_token.clone()));
         let Some(session_id) = session_id else {
-            let id = uuid(&mint_decision_token()).unwrap_or_default();
-            let message = Unsent::first(id, &prompt, client_type, pending_images, echo, is_retry);
-            let (id, _) = self.outbox.begin(message);
+            let id = new_id();
+            self.outbox.begin(Unsent::first(
+                id.clone(),
+                &prompt,
+                client_type,
+                pending_images,
+                echo,
+                is_retry,
+            ));
             let daemon = self.clone();
             spawn_local(async move {
                 let title_hint = session_title_hint(&prompt);
@@ -4705,8 +4759,7 @@ impl Daemon {
                 })
                 .structural_edit_previews = true;
         }
-        // A new message has a new id, even with the words of an older one.
-        let message_id = uuid(&mint_decision_token()).unwrap_or_default();
+        let message_id = new_id();
         let body = AgentTurnRequest {
             message_id: Some(&message_id),
             prompt: &prompt,
@@ -4859,11 +4912,26 @@ impl Daemon {
                 #[serde(default)]
                 requests: Vec<RequestSnapshot>,
             }
-            let (requests_response, permission_result) = futures_util::join!(
+            // Forms are listed on a connected device, helpers below the chat that sent them.
+            let on_device = daemon.device.now().is_some();
+            let wants_list = on_device || daemon.session_id.with_untracked(Option::is_some);
+            let (requests_response, permission_result, list) = futures_util::join!(
                 in_time(Request::get(&format!("{base}/v1/requests"))),
                 waiting_permissions(&base),
+                async {
+                    match wants_list {
+                        true => running_list(&base).await,
+                        false => None,
+                    }
+                },
             );
             attention_fetching.set(false);
+            if let Some(list) = list {
+                if on_device {
+                    daemon.open_forms.set(list.forms);
+                }
+                daemon.helpers.set(list.helpers);
+            }
             if permission_result.is_err() {
                 daemon.device.look_for_computer();
             }
@@ -5115,14 +5183,19 @@ impl Daemon {
         }
     }
 
-    /// Set the per-turn model override (OCEAN-79). Unlike [`set_model`] (a
-    /// global `POST /v1/model` swap), this only sets the next turn's `model_id`
-    /// and never mutates the daemon's global model. Pass `None` to clear and use
+    /// Set the model of the composer (OCEAN-79). Unlike [`set_model`] (a global
+    /// `POST /v1/model` swap), it goes along with each message as `model_id` and
+    /// never mutates the daemon's global model. `chat_model.rs` tells the daemon
+    /// when the open chat itself needs the choice. Pass `None` to clear and use
     /// the daemon default. Persisted so the choice survives reload.
     pub fn set_model_override(&self, id: Option<String>) {
         self.model_override.set(id.clone());
+        self.chat_model.set(ChatModel::chosen());
         match id {
-            Some(id) => persist_model_override(&id),
+            Some(id) => {
+                persist_model_override(&id);
+                self.go_on(Some(&id));
+            }
             None => clear_persisted_model_override(),
         }
     }
@@ -5176,6 +5249,12 @@ impl Daemon {
                 }
             }
         });
+    }
+
+    /// Whether [`Self::halt`] has something to stop in the open chat: a turn, or a
+    /// message on its way, which can be there although the turn before has ended.
+    pub(crate) fn can_stop(&self) -> bool {
+        self.streaming.get() || self.unsent_here().is_some_and(|unsent| unsent.sending)
     }
 
     /// Halt the focused in-flight turn, if any. The composer and Island share
@@ -5321,7 +5400,7 @@ impl Daemon {
         }
     }
 
-    fn select_session_state(&self, id: &str, title: String) {
+    pub(crate) fn select_session_state(&self, id: &str, title: String) {
         self.clear_transcript();
         self.turns
             .update(|turns| turns.extend(self.outbox.display(id).map(Turn::user)));
@@ -5333,6 +5412,8 @@ impl Daemon {
         self.pinned_widgets.set(Vec::new());
         self.pending_images.set(Vec::new());
         self.clear_queued_prompts();
+        self.leave_turn_waiting();
+        self.chat_model.set(ChatModel::default());
         // TASK-69: clear permission cards/tombstones and advance the epoch so an
         // in-flight publisher for the session we're leaving is superseded (shared
         // with new-session + strict-resume via one helper — codex HOLD on af82ee8).
@@ -5370,6 +5451,7 @@ impl Daemon {
     /// Stop state. Session switching never enters a client-side detail
     /// quarantine or requires a manual refresh.
     async fn recover_session_projection(&self, id: &str, generation: u64) -> Result<(), String> {
+        self.fetch_turn_waiting(id);
         self.recover_session_projection_with(
             id,
             generation,
@@ -5723,6 +5805,8 @@ impl Daemon {
         self.pinned_widgets.set(Vec::new());
         self.pending_images.set(Vec::new());
         self.clear_queued_prompts();
+        self.leave_turn_waiting();
+        self.chat_model.set(ChatModel::default());
         // TASK-69: clear permission cards/tombstones and advance the epoch so an
         // in-flight publisher for the session we're leaving is superseded (shared
         // with new-session + strict-resume via one helper — codex HOLD on af82ee8).
@@ -7519,6 +7603,13 @@ fn apply_event(
                 }
             });
         }
+        AgentEvent::Extension {
+            extension, payload, ..
+        } if extension == "ocean.local_only" => {
+            if let Some(text) = payload["text"].as_str() {
+                status.set(text.to_owned());
+            }
+        }
         AgentEvent::Extension { extension, .. } => {
             // Extension frames carry no transcript state, so there is nothing
             // to reduce into turns — log and move on. Longhouse (council)
@@ -7570,6 +7661,14 @@ fn apply_event(
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
             }
+        }
+        AgentEvent::HookRan {
+            turn_id, message, ..
+        } => {
+            turns.update(|t| {
+                let turn = ensure_assistant_turn(t, turn_id);
+                turn.blocks.push(Block::Notice(message.clone()));
+            });
         }
         AgentEvent::ProviderWaiting { turn_id, .. } => {
             // Same live-turn gate as `ProviderRetrying`: a stale frame from an
@@ -8280,6 +8379,15 @@ pub(crate) fn concise_error(err: &str) -> String {
     }
 }
 
+/// The message that began a turn. Not every one is from a person.
+fn begun_with(message: String) -> Turn {
+    match (wake::why(&message), wake::task(&message)) {
+        (Some(why), _) => Turn::wake(why),
+        (_, Some(task)) => Turn::task(task),
+        (None, None) => Turn::user(message),
+    }
+}
+
 /// Rebuild what a stretch of persisted messages shows: its turns, and the
 /// components pinned at its end. Of the `components` drawn before it, the pinned
 /// ones are still there; the others stand in the older turns that drew them.
@@ -8342,10 +8450,7 @@ fn turns_from_session_transcript(
             continue;
         }
         match entry.role.as_str() {
-            "user" => turns.push(match wake::why(&entry.text) {
-                Some(why) => Turn::wake(why),
-                None => Turn::user(entry.text),
-            }),
+            "user" => turns.push(begun_with(entry.text)),
             "assistant" => {
                 let mut turn = Turn::assistant(format!("snapshot-{}", turns.len()));
                 if entry.is_error.unwrap_or(false) {
@@ -8392,6 +8497,17 @@ fn turns_from_session_transcript(
                 });
                 turns.push(turn);
             }
+            // A line that the chat says about itself, as it was live.
+            "notice" => match turns.last_mut() {
+                Some(turn) if turn.role == Role::Assistant => {
+                    turn.blocks.push(Block::Notice(entry.text));
+                }
+                _ => {
+                    let mut turn = Turn::assistant(format!("snapshot-notice-{}", turns.len()));
+                    turn.blocks.push(Block::Notice(entry.text));
+                    turns.push(turn);
+                }
+            },
             _ => {}
         }
     }
@@ -8925,11 +9041,15 @@ fn clear_persisted_model_override() {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const SESSION_STORAGE_KEY: &str = "ocean.session_id";
 
+/// The chat that this tab showed, or in a new tab the last one of this browser.
+/// Another tab may have another chat open.
 fn load_persisted_session() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
-        local_storage()
-            .and_then(|s| s.get_item(SESSION_STORAGE_KEY).ok().flatten())
+        let saved = |s: web_sys::Storage| s.get_item(SESSION_STORAGE_KEY).ok().flatten();
+        tab_storage()
+            .and_then(saved)
+            .or_else(|| local_storage().and_then(saved))
             .filter(|s| !s.is_empty())
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -8941,8 +9061,8 @@ fn load_persisted_session() -> Option<String> {
 fn persist_session(_id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
-        if let Some(s) = local_storage() {
-            let _ = s.set_item(SESSION_STORAGE_KEY, _id);
+        for storage in [local_storage(), tab_storage()].into_iter().flatten() {
+            let _ = storage.set_item(SESSION_STORAGE_KEY, _id);
         }
     }
 }
@@ -8952,6 +9072,10 @@ fn clear_persisted_session() {
     {
         if let Some(s) = local_storage() {
             let _ = s.remove_item(SESSION_STORAGE_KEY);
+        }
+        // This tab shows a new chat, whatever another one opens.
+        if let Some(s) = tab_storage() {
+            let _ = s.set_item(SESSION_STORAGE_KEY, "");
         }
     }
 }
@@ -9073,7 +9197,7 @@ fn query_without_session(search: &str) -> String {
 }
 
 /// The session the page URL asks for (`?session=<id>`), if any.
-fn requested_session() -> Option<String> {
+pub(crate) fn requested_session() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         web_sys::window()
@@ -9544,13 +9668,24 @@ mod tests {
 
     /// Nobody typed what starts such a turn, neither now nor in the saved chat.
     #[test]
+    fn a_helper_shows_the_task_that_it_got() {
+        let text = "<session_message id=\"1\" kind=\"task\" session=\"2\">\ncount the files\n\
+                    </session_message>\nThis is a task from another session of Ocean.";
+        let saved = json!([{ "role": "user", "text": text }]);
+        let saved: Vec<SessionTranscriptEntry> = serde_json::from_value(saved).unwrap();
+        let (turns, _) = turns_from_session_transcript(saved, &[], &[]);
+        assert_eq!(turns[0].role, Role::Ocean);
+        assert_eq!(turns[0].text(), "Task from another chat: count the files");
+    }
+
+    #[test]
     fn a_wake_never_looks_like_something_the_person_wrote() {
         let shown = |turns: &[Turn]| {
             let rows = turns.iter().map(|turn| (turn.role, turn.text()));
             rows.collect::<Vec<_>>()
         };
         let expected = [
-            (Role::Ocean, "Job 3 has ended.".to_owned()),
+            (Role::Ocean, "Ocean goes on: Job 3 has ended.".to_owned()),
             (Role::Assistant, "It is built.".to_owned()),
         ];
         let saved: Vec<SessionTranscriptEntry> = serde_json::from_value(json!([
@@ -9579,6 +9714,58 @@ mod tests {
         apply_test_event(&daemon, wake());
         apply_test_event(&daemon, wake());
         assert_eq!(daemon.turns.with_untracked(|turns| shown(turns)), expected);
+    }
+
+    /// The network was away when the person wrote, and Ocean has woken the chat meanwhile.
+    #[test]
+    fn a_wake_is_no_answer_to_a_message_that_ocean_does_not_have() {
+        let daemon = wrapper_daemon();
+        daemon.session_id.set(Some("s1".into()));
+        let body =
+            json!({ "prompt": "how far?", "client_type": "surface-web", "decision_token": "" });
+        let message = Unsent::new(
+            "m1".into(),
+            "s1".into(),
+            body.to_string(),
+            "how far?".into(),
+            false,
+        );
+        daemon.outbox.begin(message);
+        daemon.turns.set(vec![Turn::user("how far?")]);
+        let unsent = daemon.unsent_untracked();
+        assert!(unsent.as_ref().is_some_and(|unsent| unsent.sending));
+
+        let wake = json!({ "turn_id": "t1", "why": "Job 3 has ended." });
+        let started = json!({ "type": "turn_started", "session_id": "s1", "turn_id": "t1" });
+        let said = json!({
+            "type": "assistant_text_delta", "session_id": "s1", "turn_id": "t1", "delta": "Built.",
+        });
+        let finished = json!({
+            "type": "turn_finished", "session_id": "s1", "turn_id": "t1", "status": "completed",
+        });
+        let woken = json!({
+            "type": "extension", "extension": wake::EVENT, "scope": "s1", "payload": wake,
+        });
+        for event in [started, woken, said, finished] {
+            let event: AgentEvent = serde_json::from_value(event).unwrap();
+            if let AgentEvent::TurnStarted { turn_id, .. } = &event {
+                daemon.hears_of(std::slice::from_ref(turn_id), true);
+            }
+            daemon.show_above_unsent(|| apply_test_event(&daemon, event));
+        }
+        let rows = daemon.turns.with_untracked(|turns| {
+            let rows = turns.iter().map(|turn| (turn.role, turn.text()));
+            rows.collect::<Vec<_>>()
+        });
+        assert_eq!(
+            rows,
+            [
+                (Role::Ocean, "Ocean goes on: Job 3 has ended.".to_owned()),
+                (Role::Assistant, "Built.".to_owned()),
+                (Role::User, "how far?".to_owned()),
+            ]
+        );
+        assert_eq!(daemon.unsent_untracked(), unsent, "it is still on its way");
     }
 
     #[test]
@@ -9690,6 +9877,7 @@ mod tests {
                 cache_write_tokens: Some(512),
                 total_tokens: Some(862),
                 tokens_per_second: Some(500.0),
+                stop_reason: None,
             },
         );
         assert_eq!(
@@ -9718,6 +9906,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: Some(1_530),
                 tokens_per_second: Some(300.0),
+                stop_reason: None,
             },
         );
 
@@ -9747,6 +9936,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: Some(40.0),
+                stop_reason: None,
             },
         );
         assert_eq!(
@@ -9860,6 +10050,7 @@ mod tests {
             cache_write_tokens: None,
             total_tokens: None,
             tokens_per_second: None,
+            stop_reason: None,
         }
     }
 
@@ -10060,6 +10251,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
     }
@@ -10350,6 +10542,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
     }
@@ -13728,7 +13921,7 @@ mod tests {
             "prompt": "and now?", "client_type": "surface-web", "decision_token": "secret",
         });
         let daemon = wrapper_daemon();
-        daemon.outbox.put(Unsent::new(
+        daemon.outbox.begin(Unsent::new(
             id.into(),
             "s1".into(),
             body.to_string(),
@@ -13774,7 +13967,7 @@ mod tests {
         daemon.streaming.set(true);
         let (body, words) = (body.to_string(), "and now?".to_string());
         let message = Unsent::new(id.into(), "s1".into(), body, words, false);
-        daemon.outbox.put(message);
+        daemon.outbox.begin(message);
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
@@ -13789,7 +13982,7 @@ mod tests {
                         "event_id_prefix": "p", "message_id": id,
                     });
                     let answer = serde_json::from_value(answer).unwrap();
-                    daemon.answered(id, Reply::Ocean(answer));
+                    daemon.answered(&daemon, id, Reply::Ocean(answer));
                 } else {
                     detail.transcript.push(user_entry("and now?"));
                     detail.active_requests = vec![id.into()];
@@ -13831,7 +14024,8 @@ mod tests {
         daemon.streaming.set(true);
         // A retry waits for a timer, which only a browser has.
         daemon.queue_retry_pending.set(true);
-        let (id, _) = daemon.outbox.begin(first_message());
+        daemon.outbox.begin(first_message());
+        let id = daemon.unsent_untracked().unwrap().id;
         (daemon, id)
     }
 
@@ -13841,7 +14035,7 @@ mod tests {
         daemon.halt();
         assert!(!daemon.streaming.get_untracked());
         let unsent = daemon.unsent_untracked().expect("not sent, and it says so");
-        assert_eq!((&unsent.id, unsent.stand), (&id, Stand::Stopped));
+        assert_eq!((&unsent.id, unsent.sending), (&id, false));
         // The request for the chat fails, or it comes back with one.
         daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
         assert_eq!(daemon.take_first(&id), None);
@@ -15096,6 +15290,37 @@ mod tests {
         assert_eq!(preview.chars().count(), 60);
     }
 
+    /// Such as a hook that stopped something, or a move to another model.
+    #[test]
+    fn a_line_that_the_chat_says_about_itself_is_there_again() {
+        let said = |role: &str, text: &str| SessionTranscriptEntry {
+            role: role.into(),
+            text: text.into(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: None,
+        };
+        let entries = vec![
+            said("user", "go"),
+            said("notice", "moved"),
+            said("assistant", "Done."),
+            said("notice", "Hook `a` stopped Write"),
+        ];
+        let (turns, _) = turns_from_session_transcript(entries, &[], &[]);
+        let shown: Vec<_> = turns.iter().map(|turn| &turn.blocks[..]).collect();
+        assert!(
+            matches!(
+                shown[..],
+                [
+                    [Block::Text(_)],
+                    [Block::Notice(moved)],
+                    [Block::Text(_), Block::Notice(stopped)]
+                ] if moved == "moved" && stopped == "Hook `a` stopped Write"
+            ),
+            "{turns:?}"
+        );
+    }
+
     // -- session persistence (should_restore_session pure helper) --
 
     /// The TUI's `/web` and `/beam` build `<surface>/?session=<id>`. Nothing
@@ -15578,6 +15803,42 @@ mod tests {
         serde_json::from_str(&json.to_string()).expect("daemon frame parses")
     }
 
+    #[test]
+    fn a_hook_that_stopped_something_gets_a_line_where_it_happened() {
+        let daemon = Daemon::dummy();
+        daemon.session_id.set(Some("s1".into()));
+        let delta = |text: &str| {
+            notice_frame(serde_json::json!({
+                "type": "assistant_text_delta", "session_id": "s1", "turn_id": "t1", "delta": text
+            }))
+        };
+        apply_test_event(&daemon, delta("Before."));
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "hook_ran", "session_id": "s1", "turn_id": "t1", "hook": "block-rm",
+                "event": "PreToolUse", "result": "blocked",
+                "message": "Hook `block-rm` stopped Bash"
+            })),
+        );
+        apply_test_event(&daemon, delta("After."));
+
+        let turns = daemon.turns.get_untracked();
+        let [turn] = &turns[..] else {
+            panic!("one turn: {turns:?}");
+        };
+        assert!(
+            matches!(
+                &turn.blocks[..],
+                [Block::Text(before), Block::Notice(line), Block::Text(after)]
+                    if before == "Before."
+                        && line == "Hook `block-rm` stopped Bash"
+                        && after == "After."
+            ),
+            "{turn:?}"
+        );
+    }
+
     fn reroute_frame(turn: &str) -> AgentEvent {
         notice_frame(serde_json::json!({
             "type": "model_rerouted",
@@ -15720,6 +15981,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
 
@@ -16425,6 +16687,10 @@ mod tests {
             "retry pending"
         );
         daemon.queue_retry_pending.set(false);
+        daemon.turn_waiting.set(TurnWaiting::for_test());
+        daemon.drain_queued_prompt();
+        assert_eq!(daemon.queued_prompts.get_untracked().len(), 1, "waiting");
+        daemon.turn_waiting.set(TurnWaiting::default());
         daemon.outbox.begin(first_message());
         daemon.drain_queued_prompt();
         assert_eq!(

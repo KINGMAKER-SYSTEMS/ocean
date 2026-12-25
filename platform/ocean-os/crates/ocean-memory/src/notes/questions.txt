@@ -1,0 +1,20 @@
+which port does the whisper server listen on | Dictation goes to a local Whisper server; it listens on 8178.
+how do I restart the daemon safely | Restarting: check that no turn is running, then unload the launch agent and load it again. Never kill the daemon by name.
+where are chat sessions stored | A session is one JSON file below the config folder, in a folder named after the workspace.
+what is the health endpoint | Health is GET /health. The path with v1 in front answers 404.
+who approves a production release | Production releases need the approval of two maintainers, one of them from the platform team.
+why did the nightly backup fail in march | The nightly backups failed in March because the external disk was full.
+does the customer want invoices as pdf | The customer in Oslo gets invoices as PDF, everybody else as a link.
+how long do we keep recordings | Recordings are deleted after 30 days; the law asks for it.
+which model writes chat titles | Titles of chats come from the smallest model of the provider that has just answered.
+how are database migrations named | Name a migration by its number and a verb: 017_add_folders.sql.
+what colour is the primary button | Buttons: primary is teal, destructive is red, everything else has no fill.
+can I use emoji in the interface | The interface has no emoji and no sparkle icons.
+where does the staging database run | Staging runs on the small server in the office; its database is a copy from Sunday night.
+what does the flaky login test need | The login test is flaky without a fixed clock. Give it one before you run it again.
+how do I get a build on a phone | Phones get a build over the cable: connect one, accept the prompt, then run the install script.
+why is pnpm pinned | pnpm stays on version 9, since 10 no longer runs the scripts that we need after an install.
+when is the weekly planning meeting | Planning is on Tuesday at ten; decisions go into the notes of the meeting.
+what limit does the upload have | Uploads over 25 megabytes are refused by the proxy, not by the app.
+which branch do hotfixes start from | A hotfix starts from the latest tag and is merged into main afterwards.
+how do we write dates in reports | Reports write dates as day, month, year, with the month as a word.

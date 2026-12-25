@@ -629,6 +629,57 @@ async fn a_wake_runs_on_the_model_of_the_turn_before() {
     assert_eq!(*fixture.model.ran_on.lock().unwrap(), [GPT]);
 }
 
+/// The last turn failed because nobody has its model. The chat's own one is still there.
+#[tokio::test]
+async fn a_wake_does_not_ask_for_a_model_that_is_not_there() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    let request = json!({
+        "prompt": "go on", "cwd": canonical_test_workspace(fixture.dir.path()),
+        "session_id": fixture.chat, "client_type": "tui", "model_id": "nobody/has-this",
+    });
+    let request: AgentTurnRequest = serde_json::from_value(request).unwrap();
+    let (_, answer) = agent_turn(State(fixture.state.clone()), request.into()).await;
+    assert_eq!(answer.0.status, AgentTurnStatus::Running, "{answer:?}");
+    fixture.is_free().await;
+    let detail = fixture.state.runtime.session_detail(fixture.chat).unwrap();
+    assert_eq!(detail.last_turn_status.as_deref(), Some("failed"));
+    let named = detail.durable_turn.unwrap().model;
+    assert_eq!(named.as_deref(), Some("nobody/has-this"));
+    assert_eq!(fixture.asked(), 1);
+    fixture.wake().await;
+    fixture.rests().await;
+    assert_eq!(fixture.asked(), 2);
+}
+
+/// Taking back what the last turn changed leaves its helpers and jobs at work, but the
+/// chat does nothing by itself. The next message brings what they left, with its name.
+#[tokio::test]
+async fn a_chat_rests_after_an_undo() {
+    let fixture = Fixture::new().await;
+    fixture.say(json!({})).await;
+    let (before, after) = (fixture.job().await, fixture.job().await);
+    fixture.dispatcher.abort();
+    fixture.end(before).await;
+    fixture.state.session_messages.rest(fixture.chat).await;
+    tokio::spawn(message_dispatcher::run(fixture.state.clone()));
+    fixture.end(after).await;
+    fixture.rests().await;
+    assert_eq!(fixture.asked(), 1);
+    assert_eq!(fixture.row(after).await.cancel_ms, None);
+
+    fixture.say(json!({})).await;
+    let saved = fixture.saved();
+    assert_eq!(
+        saved.matches("`make`, ended: exit 0.").count(),
+        2,
+        "{saved}"
+    );
+    assert!(!saved.contains(wake::MARKER), "{saved}");
+    // Somebody has written again.
+    fixture.wake().await;
+}
+
 /// It has the tools of the agent, and no others. When that is gone, or has no jobs, the
 /// chat waits for the person.
 #[tokio::test]

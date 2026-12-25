@@ -167,9 +167,9 @@ fn the_excerpt_holds_what_was_typed_and_the_last_answer() {
 }
 
 #[test]
-fn a_reply_becomes_a_short_plain_title() {
+fn a_written_title_becomes_short_and_plain() {
     for (reply, title) in [
-        ("\n\n  Fix login bug\nmore", "Fix login bug"),
+        ("\n  Fix login\n bug", "Fix login bug"),
         ("\"Quoted title.\"", "Quoted title"),
         ("**Next steps:**", "Next steps"),
         ("# Why?!", "Why"),

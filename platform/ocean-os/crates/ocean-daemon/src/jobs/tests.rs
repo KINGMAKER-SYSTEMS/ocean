@@ -48,18 +48,6 @@ struct Fixture {
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
-fn new_turn(session: SessionId, message: Option<RequestId>) -> NewTurn {
-    NewTurn {
-        session,
-        turn: RequestId::new_v4(),
-        message,
-        device: None,
-        inbox: Arc::default(),
-        hears_jobs: true,
-        runs_commands: true,
-    }
-}
-
 impl Fixture {
     async fn new() -> Self {
         let guard = process_env_guard_async().await;
@@ -102,9 +90,22 @@ impl Fixture {
         &self.state.session_messages.jobs
     }
 
+    fn new_turn(&self, chat: SessionId, message: Option<RequestId>) -> NewTurn {
+        NewTurn {
+            session: chat,
+            turn: RequestId::new_v4(),
+            message,
+            device: None,
+            inbox: Arc::default(),
+            hears_jobs: true,
+            runs_commands: true,
+            runtime: Arc::clone(&self.state.runtime),
+        }
+    }
+
     /// A turn of `chat`, which works on `message` if on any.
     fn turn(&self, chat: SessionId, message: Option<RequestId>) -> Arc<dyn JobHost> {
-        self.jobs().of_turn(new_turn(chat, message))
+        self.jobs().of_turn(self.new_turn(chat, message))
     }
 
     fn bash(&self, turn: &Arc<dyn JobHost>) -> BashTool {
@@ -273,6 +274,10 @@ async fn the_result_of_a_job_reaches_its_chat_once() {
     assert!(text.contains("ended: exit 3"), "{text}");
     assert_eq!(text.matches("</session_message>").count(), 1, "{text}");
     assert!(text.contains("no instruction from the person"), "{text}");
+    let [line] = &ocean_agent_sdk::notices::results(text)[..] else {
+        panic!("one line about one job: {text}");
+    };
+    assert!(line.starts_with(&format!("Job {number}, `echo")), "{line}");
     // Handed out once in this turn, and again in the next one until it is saved.
     assert_eq!(turn.news().await.map(drop), None);
     assert_eq!(fixture.told().await.as_deref(), Some(text));
@@ -297,6 +302,11 @@ async fn a_chat_knows_that_a_job_runs_once_its_session_file_says_so() {
     let note = fixture.told().await.unwrap();
     assert!(note.contains("\n- job 2: `sleep 60`"), "{note}");
     assert!(!note.contains("job 1:"), "{note}");
+    let lines = ocean_agent_sdk::notices::results(&note);
+    assert!(
+        matches!(&lines[..], [line] if line.starts_with("Ocean was restarted. Job 2: `sleep 60`")),
+        "{lines:?}"
+    );
 }
 
 /// A client without jobs, such as the phone app, hears of those of its chat.
@@ -308,7 +318,7 @@ async fn a_turn_without_jobs_of_its_own_gets_the_results_of_others() {
     fixture.ended(number).await;
     let guest = NewTurn {
         runs_commands: false,
-        ..new_turn(fixture.chat, None)
+        ..fixture.new_turn(fixture.chat, None)
     };
     let guest = fixture.jobs().of_turn(guest);
     assert!(!guest.runs_commands() && turn.runs_commands());
@@ -381,6 +391,52 @@ async fn a_shutdown_leaves_the_command_to_the_next_daemon() {
     assert!(note.contains("ended: exit 0"), "{note}");
     assert!(note.contains("\ndone\n"), "{note}");
     assert_eq!(fixture.told().await, None);
+}
+
+#[tokio::test]
+async fn the_command_of_a_job_gives_way_as_its_turn_does() {
+    let fixture = Fixture::new().await;
+    let turn = fixture.turn(fixture.chat, None);
+    let priority = async |file: &str| {
+        let command = format!("ps -o nice= -p $$ > {file}");
+        let number = fixture.start(&turn, &command).await;
+        fixture.ended(number).await;
+        fixture.line(file).await.trim().parse::<i32>().unwrap()
+    };
+    let normal = priority("normal").await;
+    let lower = ocean_spawn::giving_way(true, priority("lower")).await;
+    assert_eq!(lower, normal + 10);
+}
+
+/// Somebody went back to an older Ocean while a job ran, and then came forward again.
+#[tokio::test]
+async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {
+    for (ended, goes_on) in [("finished_ms = 2,", true), ("", false)] {
+        let mut fixture = Fixture::new().await;
+        let turn = fixture.turn(fixture.chat, Some(RequestId::new_v4()));
+        let number = fixture.start(&turn, "echo $$ > pid; exec sleep 60").await;
+        let pid = fixture.line("pid").await;
+        fixture.state.shutdown.cancel();
+        let messages = rusqlite::Connection::open(fixture.dir.path().join("messages.db"));
+        let changed = messages.unwrap().execute(
+            &format!("UPDATE session_messages SET {ended} cancel_ms = 1 WHERE kind = 'job'"),
+            [],
+        );
+        assert_eq!(changed.unwrap(), 1);
+
+        fixture.restart().await;
+        if goes_on {
+            sleep(Duration::from_millis(300)).await;
+            assert!(is_alive(&pid));
+            // It can be stopped like any other.
+            let dispatcher = tokio::spawn(message_dispatcher::run(fixture.state.clone()));
+            let chat = json!({"session_id": fixture.chat});
+            fixture.request("POST", "/v1/messages/cancel", chat).await;
+            wait_until_gone(&pid).await;
+            dispatcher.abort();
+        }
+        assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
+    }
 }
 
 #[tokio::test]
@@ -692,8 +748,16 @@ async fn old_output_is_deleted_and_so_are_folders_without_a_job() {
     let root = fixture.dir.path().join("jobs");
     let stray = root.join("77-deadbeef");
     std::fs::create_dir(&stray).unwrap();
+    // As after `ocean restore` with a copy from before its command started.
+    let without_job = Folder::at(root.join("78-deadbeef"));
+    without_job.create().unwrap();
+    let mut sleep = std::process::Command::new("sleep");
+    sleep.arg("60");
+    let mut runner = without_job
+        .start(&fixture.runner, &sleep, Duration::from_secs(60))
+        .unwrap();
     fixture.jobs().clean_up().await;
-    assert_eq!(fixture.folders(), 3, "nothing is a week old");
+    assert_eq!(fixture.folders(), 4, "nothing is a week old");
 
     let week = Duration::from_secs(8 * 24 * 60 * 60);
     let before = job.finished_ms.unwrap() - week.as_millis() as i64;
@@ -708,8 +772,18 @@ async fn old_output_is_deleted_and_so_are_folders_without_a_job() {
         let folder = std::fs::File::open(entry.unwrap().path()).unwrap();
         folder.set_modified(SystemTime::now() - week).unwrap();
     }
+    fixture.jobs().clean_up_read(Duration::ZERO).await;
+    assert_eq!(fixture.folders(), 4, "nobody has read any of it");
     fixture.jobs().clean_up().await;
-    assert_eq!((fixture.folders(), fixture.job(old).await), (1, None));
+    assert_eq!((fixture.folders(), fixture.job(old).await), (2, None));
+    assert!(without_job.is_running());
+    without_job.stop().unwrap();
+    runner.wait().unwrap();
+    assert!(!without_job.is_running());
+    let folder = std::fs::File::open(without_job.path()).unwrap();
+    folder.set_modified(SystemTime::now() - week).unwrap();
+    fixture.jobs().clean_up().await;
+    assert_eq!(fixture.folders(), 1);
     assert_eq!(fixture.job(running).await.unwrap().state, JobState::Running);
     // The chat has not been told, and still is.
     assert!(fixture.told().await.unwrap().contains("\nold\n"));

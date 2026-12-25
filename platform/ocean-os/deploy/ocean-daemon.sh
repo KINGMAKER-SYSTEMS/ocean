@@ -46,7 +46,8 @@ fi
 # Production env. Mirrors the prior hand-launch exactly; override via the plist's
 # EnvironmentVariables block or by exporting before launch.
 #   OCEAN_YOLO=1            -> operator default: tools run without per-call gating.
-#   OCEAN_BIND (optional)   -> defaults to 127.0.0.1:4780 inside the binary.
+#   OCEAN_BIND (optional)   -> one address or several, separated by commas;
+#                               defaults to 127.0.0.1:4780 inside the binary.
 #   OCEAN_ASSISTANTS_DIR    -> optional; defaults to ~/.config/ocean-rs/assistants.
 #   OCEAN_PROMPT_CAPTURE_DIR -> optional owner-only local JSON request captures;
 #                               includes private prompt/transcript/tool content.
@@ -61,8 +62,9 @@ fi
 #                               `recovering`.
 #   ~/.config/ocean-rs/mesh.env -> optional KEY=VALUE file with only
 #                               OCEAN_MESH_PEERS, OCEAN_LOGIN_HUB_URL and
-#                               OCEAN_LOGIN_HUB_KEY (remote models/login hub;
-#                               see ops/README.md). Same rules as
+#                               OCEAN_LOGIN_HUB_KEY (remote models/login hub),
+#                               and on the hub itself OCEAN_BIND and
+#                               OCEAN_ALLOWED_HOSTS; see ops/README.md. Same rules as
 #                               federation.env, and OCEAN_LOGIN_HUB_KEY also
 #                               needs owner-only (no group/other read). It survives a reinstall, which
 #                               re-renders the plist and drops any value added there.
@@ -112,7 +114,7 @@ load_env_file() {
   done < "$file"
 }
 load_env_file "${HOME:-}/.config/ocean-rs/federation.env" 'OCEAN_FEDERATION_[A-Z0-9_]+' 'OCEAN_FEDERATION_*'
-load_env_file "${HOME:-}/.config/ocean-rs/mesh.env" 'OCEAN_MESH_PEERS|OCEAN_LOGIN_HUB_URL|OCEAN_LOGIN_HUB_KEY' 'OCEAN_MESH_PEERS or OCEAN_LOGIN_HUB_URL or OCEAN_LOGIN_HUB_KEY' 'OCEAN_LOGIN_HUB_KEY'
+load_env_file "${HOME:-}/.config/ocean-rs/mesh.env" 'OCEAN_MESH_PEERS|OCEAN_LOGIN_HUB_URL|OCEAN_LOGIN_HUB_KEY|OCEAN_BIND|OCEAN_ALLOWED_HOSTS' 'OCEAN_MESH_PEERS, OCEAN_LOGIN_HUB_URL, OCEAN_LOGIN_HUB_KEY, OCEAN_BIND or OCEAN_ALLOWED_HOSTS' 'OCEAN_LOGIN_HUB_KEY'
 FEDERATION_STATE=off
 if [[ -n "${OCEAN_FEDERATION_URL:-}" ]]; then FEDERATION_STATE=on; fi
 

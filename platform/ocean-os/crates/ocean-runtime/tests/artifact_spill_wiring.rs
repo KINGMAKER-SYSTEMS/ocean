@@ -86,7 +86,9 @@ fn spill_ctx(session: &str) -> SessionContext {
         structural_edits: false,
         command_output_minimization: false,
         context_window: None,
+        local_only: false,
         mutation_sink: None,
+        resources: Default::default(),
         jobs: None,
     }
 }
@@ -500,7 +502,9 @@ async fn profile_off_is_byte_identical_and_no_artifact_scheme() {
         structural_edits: false,
         command_output_minimization: false,
         context_window: None,
+        local_only: false,
         mutation_sink: None,
+        resources: Default::default(),
         jobs: None,
     };
 

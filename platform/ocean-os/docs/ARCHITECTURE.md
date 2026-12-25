@@ -28,6 +28,7 @@ TUI / CLI / ACP / Ocean Surface
         +-- ocean-store -------------- durable local rooms
         +-- ocean-memory ------------- local typed memory
         +-- ocean-longhouse ---------- council/quorum/title coordination
+        +-- ocean-skills ------------- skill and workflow lists, choice for a prompt
         `-- ocean-browser/ocean-call - legacy browser (default-off feature) and optional call capabilities
 ```
 
@@ -39,10 +40,10 @@ agent runtime. Clients do not call providers or execute tools themselves.
 | State or decision | Owner | Notes |
 | --- | --- | --- |
 | HTTP routes, middleware, live request registry, event buses, metrics, runtime composition | `ocean-daemon` | Long-running service and only first-party HTTP/SSE authority; cohesive private leaves are being extracted under the active daemon mission |
-| The owner's connected devices and what each may do | `ocean-daemon` | `devices/devices.json` in the state folder; one-time codes and waiting requests only in memory. A turn keeps the id of the device that sent it, and ends with it |
+| The owner's connected devices and what each may do, and the machines that joined | `ocean-daemon` | `devices/devices.json` in the state folder, `devices/alert-key.pk8`, which signs the devices' alerts, and `devices/keys/<id>`, Ocean's private key for each machine; one-time codes and waiting requests only in memory. A turn keeps the id of the device that sent it, and ends with it |
 | Whether connected devices can come in | `ocean-daemon` | `device-door.json` in the config directory; a second listener on `127.0.0.1:4783`, closed until the owner opens it |
 | Product sessions, transcript/history persistence, workspace rebinding | `ocean-agent` | Shared by every client; no client-local session authority |
-| Messages and tasks between sessions | `ocean-daemon`, saved by `ocean-store` | So far turns that a program sends with a `message_id`; [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) marks what is built and what is planned |
+| Messages and tasks between sessions | `ocean-daemon`, saved by `ocean-store` | So far turns that programs, the terminal and the web app send with a `message_id`, and commands that go on in the background; [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) marks what is built and what is planned |
 | Provider rounds, tool execution, permission waits, cancellation | `ocean-runtime` | Receives capabilities assembled by `ocean-agent` |
 | What each tool call changed in a project, and taking it back | `ocean-runtime` | Private Git repositories in the daemon's state folder; see [Undo record](OPERATIONS.md#undo-record) |
 | Approval answers, and what "always allow" covers in a run | `ocean-daemon` | In memory, with the run; from the screen that started it or a connected device |
@@ -51,8 +52,11 @@ agent runtime. Clients do not call providers or execute tools themselves.
 | Provider request/stream encoding | `ocean-protocol` | Anthropic, OpenAI/Codex-compatible, and Gemini paths |
 | Model aliases, credentials, routing, readiness | `ocean-providers` | Separate from provider wire encoding |
 | Durable local rooms/rosters/transcripts | `ocean-store` | SQLite-backed daemon state |
+| What each request to a model used and cost | `ocean-daemon`, saved by `ocean-store` | Measured where every request leaves, `ocean_protocol::stream_simple`; `usage.db`, see [What requests use](OPERATIONS.md#what-requests-use) |
+| Who goes first when turn slots, a limited login or the processor are short | `ocean-daemon` decides whether a person waits; `ocean-protocol` and `ocean-spawn` act on it | In memory; see [People first](OPERATIONS.md#people-first) |
 | Agent/operator memory rows | `ocean-memory` | Shared Bedrock knowledge remains external |
 | Quorum, councils, titles, escrow, recall/revocation | `ocean-longhouse` | Daemon still owns execution and permissions |
+| Which skills there are, and which a prompt names | `ocean-skills` | Read from folders into memory, not saved; `ocean-agent` decides which folders count for a turn |
 | Product rendering and interaction | clients | TUI or sibling `ocean-surface`; no runtime authority |
 
 ## Product turn flow
@@ -67,28 +71,26 @@ First-party surfaces create or select a session before steering it:
 5. runtime emits text, tool, permission, component, and completion events
 6. daemon streams the session-scoped projection to attached clients
 7. ocean-agent persists the completed session/history
-8. configured `[[hooks.Stop]]` commands run; a `block` decision continues the
-   session with the hook's reason before the turn is released
+8. `Stop` hooks can send the model back to work before the turn is released
 ```
 
-Step 8 is the `ocean-hooks` seam. Each hook gets `{cwd, session_id,
-stop_hook_active}` on stdin; `{"decision":"block","reason":…}` runs the reason as
-the next user message, and continuation turns re-fire the hooks with
-`stop_hook_active: true` so a well-behaved hook self-limits. Continuations run
-under the same session lock, so they are part of the originating turn's
-transaction, and are capped independently of hook behavior. The posture is
-fail-open throughout: spawn errors, non-zero exits, bad JSON, and timeouts become
-warnings on stderr and never fail an already-completed turn. With no hooks
-configured the path costs nothing.
+The owner's hooks are told about most of these steps, and some can stop one. `ocean-hooks`
+says what a hook is and runs it. `ocean-agent` knows when something happens:
+`step_hooks.rs` has the hooks that a turn waits for, and `turn_hooks.rs` those that nobody
+waits for. The runtime loop calls them through its `ToolHooks` trait, next to the
+permission policy. A turn reads its hooks from `ocean.toml` once, when it starts. What a
+`Stop` hook adds runs under the same session lock and is a part of the same turn. Without
+hooks, none of this costs anything but the look at the file. `hook_log.rs` keeps the last
+runs for `GET /v1/hooks`. See [Hooks](HOOKS.md).
 
 `AgentTurnRequest` is defined in `ocean-agent-sdk`. Its current optional controls
 include project binding, named agent selection, model/role, thinking level,
 images, permission decision token, client context, and advisor control. Read the
 type rather than copying its full field list into client documentation.
 
-The lower-level `/v1/prompt`, `/v1/events`, request, permission, and legacy
-session routes remain compatibility/control surfaces. New product clients use
-the session-scoped agent API.
+The lower-level `/v1/events`, request, permission, and legacy session routes remain
+compatibility/control surfaces. `POST /v1/prompt` and `POST /v1/requests` are
+deprecated. New product clients use the session-scoped agent API.
 
 ## Session and workspace invariants
 
@@ -237,12 +239,12 @@ for that source on either outcome, bypassing cache freshness so `/v1/models`
 reflects the current running-model state. Different roots can load independently.
 
 Beside `GET/POST /v1/model`, `POST /v1/models/pull` starts a daemon-owned
-background Ollama download and `GET /v1/models/pull/{id}` reads its progress.
+background Ollama download and `GET /v1/models/pull/{id}` reads its progress. `DELETE` on that path stops it.
 Both routes share the model selection routes' middleware. The daemon holds one
 active job per endpoint and refreshes model discovery before publishing the job's
 final state. Finished jobs stay in memory for one hour.
 
-The canonical `app_router` currently registers 203 explicit method/path pairs, 61 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
+The canonical `app_router` currently registers 216 explicit method/path pairs, 64 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
 
 ## Clients
 

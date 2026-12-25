@@ -10,12 +10,14 @@ members = [
   "crates/ocean-agent-sdk",
   "crates/ocean-ast",
   "crates/ocean-board",
+  "crates/ocean-code",
   "crates/ocean-minimizer",
   "crates/ocean-walker",
   "crates/ocean-search",
   "crates/ocean-spawn",
   "crates/ocean-providers",
   "crates/ocean-longhouse",
+  "crates/ocean-skills",
   "crates/ocean-heartbeat",
   "crates/ocean-daemon",
   "crates/ocean-dap",
@@ -36,7 +38,8 @@ members = [
   "xtask",
 ]
 # ocean-ast, ocean-minimizer, ocean-search and, through it, ocean-walker are
-# built through ocean-runtime and have opt-in direct test suites. ocean-hands is
+# built through ocean-runtime and have opt-in direct test suites, as has
+# ocean-code, which ocean-agent builds for its replay program. ocean-hands is
 # a standalone, unwired library; xtask is a dev-only task runner (the cargo-xtask
 # pattern). They compile under workspace commands, but bare `cargo build` /
 # `cargo test` skips them via default-members.
@@ -55,6 +58,7 @@ default-members = [
   "crates/ocean-agent-sdk",
   "crates/ocean-providers",
   "crates/ocean-longhouse",
+  "crates/ocean-skills",
   "crates/ocean-heartbeat",
   "crates/ocean-daemon",
   "crates/ocean-dap",
@@ -127,6 +131,7 @@ ocean-call = { path = "crates/ocean-call" }
 chromiumoxide = { version = "0.9" }
 base64 = "0.22"
 ocean-longhouse = { path = "crates/ocean-longhouse" }
+ocean-skills = { path = "crates/ocean-skills" }
 ocean-store = { path = "crates/ocean-store" }
 # Bundled SQLite (no system libsqlite3 dependency). Sync, no async-runtime
 # coupling — matches the daemon's std::sync::Mutex room registry style.
@@ -145,7 +150,7 @@ tree-sitter = "=0.26.9"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"
 sha2 = "0.10"
-getrandom = "0.3"
+getrandom = { version = "0.3", features = ["std"] }
 ocean-oauth = { path = "crates/ocean-oauth" }
 fs2 = "0.4"
 parking_lot = "0.12"

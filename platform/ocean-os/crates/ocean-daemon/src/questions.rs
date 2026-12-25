@@ -35,11 +35,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    helpers::{agent_of, block, checked, refusal, said, unreadable, why, SendingTurn, LIMITS},
+    helpers::{
+        about, agent_of, block, checked, refusal, said, unreadable, why, SendingTurn, LIMITS,
+    },
     jobs::shortened,
     session_messages::{
-        lookup_failed, read_error, saved, ReadError, SavedRequest, SessionMessages, NOT_FOUND,
-        NOT_SAVED,
+        lookup_failed, read_error, saved, stays_local, ReadError, SavedRequest, SessionMessages,
+        NOT_FOUND, NOT_SAVED,
     },
     AppState,
 };
@@ -105,9 +107,16 @@ impl SendingTurn {
             let task = store.get(id)?.and_then(|question| question.parent_id);
             Ok(task.map(|task| store.get(task)).transpose()?.flatten())
         });
-        let task = task.await.map_err(unreadable)?;
-        if task.and_then(|task| task.from_session) != Some(self.session) {
-            return Err(unknown());
+        let is_own = |task: &SessionMessage| task.from_session == Some(self.session);
+        let task = task.await.map_err(unreadable)?.filter(is_own);
+        let helper = task.ok_or_else(unknown)?.to_session.unwrap_or_default();
+        let runtime = &self.state.runtime;
+        if stays_local(runtime, self.session).await && !stays_local(runtime, helper).await {
+            return Err(
+                "this chat stays on the person's own computers and that helper does not, so an \
+                 answer would leave them. Stop it with `session_cancel` and send its task again"
+                    .into(),
+            );
         }
         let answered = messages.answer(id, text).await.map_err(|error| {
             tracing::warn!(%error, "an answer could not be saved");
@@ -200,9 +209,10 @@ pub(crate) async fn answer(
 pub(crate) fn question_note(asked: &SessionMessage, limit: usize) -> String {
     let (id, session) = (asked.about.unwrap_or_default(), asked.to_session);
     let attributes = format!(
-        "id=\"{id}\" kind=\"question\" from=\"{}\" session=\"{}\"",
+        "id=\"{id}\" kind=\"question\" from=\"{}\" session=\"{}\"{}",
         agent_of(asked),
         session.unwrap_or_default(),
+        about(asked),
     );
     let text = said(asked);
     let missing = match text.len() > limit {

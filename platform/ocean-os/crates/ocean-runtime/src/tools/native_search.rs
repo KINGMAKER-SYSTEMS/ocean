@@ -11,7 +11,7 @@ use std::path::{Component, Path};
 use ocean_search::{
     visit_path_matches, ContentMatch, IgnoreRules, Interruption, LineRule, OutputMode, PathEvent,
     PathOptions, PatternMode, SearchError, SearchLimits, SearchOptions, SearchSummary,
-    SkipCounters, TextLine,
+    SkipCounters, TextLine, Wanted,
 };
 use serde_json::{json, Value};
 
@@ -142,24 +142,37 @@ pub(super) fn search(
 ) -> Result<(ResultWindow, Value), String> {
     let root = shown_path(&request.root, cwd);
     let root_is_file = request.root.is_file();
+    let mut wanted = Wanted::AsRequested;
     let found = visit_path_matches(request, &|| check().map_err(Interruption), |event| {
         let (PathEvent::Match { file, .. } | PathEvent::FileDone { file, .. }) = event;
-        let path = if root_is_file {
-            Cow::Borrowed(root)
-        } else {
-            Cow::Owned(root.join(&file.native_relative))
+        let path = || {
+            if root_is_file {
+                Cow::Borrowed(root)
+            } else {
+                Cow::Owned(root.join(&file.native_relative))
+            }
         };
         match event {
-            PathEvent::Match { matched, .. } => push_match(&mut window, &path, &matched),
-            PathEvent::FileDone { matches, .. } => {
-                let row = match request.search.output_mode {
-                    OutputMode::Content => return,
-                    OutputMode::FilesWithMatches => format!("{}\n", path.display()),
-                    OutputMode::Count => format!("{}:{matches}\n", path.display()),
-                };
-                window.push(&row, || &row);
-            }
+            PathEvent::Match { matched, .. } => push_match(&mut window, path, &matched),
+            PathEvent::FileDone { matches, .. } => match request.search.output_mode {
+                OutputMode::Content => {
+                    if wanted == Wanted::Counts {
+                        window.count(matches);
+                    } else if window.only_counts() {
+                        wanted = Wanted::Counts;
+                    }
+                }
+                OutputMode::FilesWithMatches => {
+                    let row = || format!("{}\n", path().display());
+                    window.push(row, row);
+                }
+                OutputMode::Count => {
+                    let row = || format!("{}:{matches}\n", path().display());
+                    window.push(row, row);
+                }
+            },
         }
+        wanted
     });
     let summary = match found {
         Ok(found) => found.summary,
@@ -235,9 +248,14 @@ fn shown_path<'a>(path: &'a Path, cwd: Option<&Path>) -> &'a Path {
 
 /// Record a match with its context, whole for recovery. The page gets clipped
 /// lines, and of a record that is still too large only those nearest the match.
-fn push_match(window: &mut ResultWindow, path: &Path, matched: &ContentMatch) {
-    let path = path.display();
+fn push_match<'a>(
+    window: &mut ResultWindow,
+    path: impl Fn() -> Cow<'a, Path>,
+    matched: &ContentMatch,
+) {
     let record = |before: &[TextLine], after: &[TextLine], text: fn(&str) -> Cow<'_, str>| {
+        let path = path();
+        let path = path.display();
         let mut record = String::new();
         let mut row = |mark: char, line: &TextLine| {
             let (number, text) = (line.line_number, text(&line.text));
@@ -249,7 +267,12 @@ fn push_match(window: &mut ResultWindow, path: &Path, matched: &ContentMatch) {
         record
     };
     let (mut before, mut after) = (&matched.context_before[..], &matched.context_after[..]);
-    window.push(&record(before, after, |text| text.into()), || {
+    let whole = || {
+        record(&matched.context_before, &matched.context_after, |text| {
+            text.into()
+        })
+    };
+    window.push(whole, || {
         let mut preview = record(before, after, clip_line);
         while preview.len() > MAX_RECORD_BYTES && !(before.is_empty() && after.is_empty()) {
             if before.len() >= after.len() {
@@ -484,6 +507,26 @@ mod tests {
         assert!(vanished > 0);
     }
 
+    /// Counting a match takes one check of the search, and delivering it a second.
+    #[test]
+    fn matches_that_are_neither_shown_nor_saved_are_not_delivered() {
+        const MATCHES: usize = 900;
+        let dir = folder(&[("a", "needle\n"), ("b", &"needle\n".repeat(MATCHES))]);
+        let mut window = ResultWindow::new(1, 1, false);
+        let mut options = request(&json!({}), dir.path(), "needle", false, &mut window).unwrap();
+        options.search.limits.path_window = 1;
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            checks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let (window, _) = search(&options, Some(dir.path()), window, check).unwrap();
+        let result = window.finish("grep", None, "", "");
+        assert_eq!(result.details["records"]["total"], MATCHES + 1);
+        let checks = checks.into_inner();
+        assert!(checks < 2 * MATCHES, "{checks}");
+    }
+
     /// The records for one file: every match with the lines around it, but each
     /// line only once, with the first match that is near enough.
     fn records(lines: &[&str], context: usize) -> Vec<String> {
@@ -610,7 +653,7 @@ mod tests {
     fn skipped_files_are_counted_in_one_line() {
         let dir = folder(&[("a.txt", "needle\n")]);
         assert_eq!(text(&dir, json!({})), "a.txt:1:needle\n");
-        fs::write(dir.path().join("binary"), "needle\0").unwrap();
+        fs::write(dir.path().join("binary"), b"needle\0\xff").unwrap();
         for large in ["large", "larger"] {
             let file = fs::File::create(dir.path().join(large)).unwrap();
             file.set_len(MAX_FILE_BYTES + 1).unwrap();

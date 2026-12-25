@@ -11,10 +11,12 @@ use leptos::prelude::*;
 
 mod accounts;
 mod agent_events_reset;
+mod alerts;
 mod app;
 mod approvals;
 mod call;
 mod canvas;
+mod chat_model;
 mod coding_plans;
 mod components;
 mod computers;
@@ -22,6 +24,10 @@ mod council;
 mod daemon;
 mod deck;
 mod device;
+/// The daemon's own words for an extension's state, so every screen says the same.
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/extensions.rs"]
+mod extensions;
+mod extensions_panel;
 mod helpers;
 mod host;
 mod icons;
@@ -57,6 +63,7 @@ mod speech;
 mod team_connection;
 mod transcript;
 mod tts;
+mod turn_waiting;
 mod voice;
 mod wait_notice;
 mod waiting;

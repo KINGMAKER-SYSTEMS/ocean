@@ -171,6 +171,34 @@ async fn a_slow_hook_delays_no_turn() {
 }
 
 #[tokio::test]
+async fn a_hook_that_nobody_waits_for_is_noted_as_well() {
+    let fixture = Fixture::new();
+    fixture.settings(
+        "[[hooks.TurnEnd]]\nname = 'broken'\ncommand = '/bin/sh'\n\
+         args = ['-c', 'echo canary; exit 2']\n",
+    );
+    let runtime = fixture.runtime();
+    let (lease, id) = admitted(&runtime).await;
+    let result = response(&lease, id, true, "stop");
+    runtime
+        .record_turn_completed_with_lease(&lease, &result)
+        .unwrap();
+    let session_id = lease.session_id();
+    drop(lease);
+    runtime.finish_turn_hooks().await;
+    let hooks = runtime.hooks().await;
+    let [noted] = &hooks.runs[..] else {
+        panic!("{hooks:?}");
+    };
+    assert_eq!(noted.run.result.as_str(), "failed");
+    assert_eq!(noted.run.subject.as_deref(), Some("completed"));
+    let failure = noted.run.failure.as_deref();
+    assert_eq!(failure, Some("it exited with status 2"));
+    assert_eq!(noted.session_id, session_id.to_string());
+    assert_eq!(noted.turn_id, id.to_string());
+}
+
+#[tokio::test]
 async fn the_hooks_are_those_of_the_file_as_it_is_now() {
     let fixture = Fixture::new();
     fixture.settings("");
@@ -263,8 +291,13 @@ async fn a_turn_that_needs_somebody_says_why() {
     };
     let long = 8 * silence;
 
+    let mut needed = runtime.somebody_needed();
+    let mut is_told = || std::mem::replace(&mut needed, runtime.somebody_needed()).has_changed();
+    assert!(!is_told().unwrap());
+
     // Somebody was asked, so the silence is explained.
     let asking = notices.ask_permission();
+    assert!(is_told().unwrap());
     let quiet = tokio::time::timeout(long, next_event(Some(&notices), &mut received));
     assert!(quiet.await.is_err());
     assert_eq!(kinds(fixture.wait(1).await), ["permission_prompt"]);
@@ -285,7 +318,9 @@ async fn a_turn_that_needs_somebody_says_why() {
             args: json!({"id": "form"}),
         })
         .unwrap();
+    assert!(is_told().unwrap(), "silent");
     assert!(next_event(Some(&notices), &mut received).await.is_some());
+    assert!(is_told().unwrap(), "a form");
     let told = fixture.wait(3).await;
     assert_eq!(told[2]["hook_event_name"], "Notification");
     assert_eq!(kinds(told)[2], "question");

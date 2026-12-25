@@ -22,6 +22,41 @@
   border-color: var(--warn);
 }
 
+.ocean-device-notice > span {
+  flex: 1;
+}
+
+.ocean-device-notice__do {
+  appearance: none;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font: 500 13px/1 var(--font);
+  cursor: pointer;
+}
+
+.ocean-device-notice__do:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.ocean-device-notice__do:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ocean-device-notice__do:disabled {
+  opacity: 0.5;
+}
+
+@media (pointer: coarse) {
+  .ocean-device-notice__do {
+    min-height: 44px;
+  }
+}
+
 /* In place of a message box on a device that may only read and approve. */
 .ocean-read-only {
   margin: 0;
@@ -581,9 +616,14 @@
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
-/* Ocean went on by itself: a quiet line where a message of the person would be. */
 .turn--ocean {
   margin: 0;
+}
+
+/* A line from Ocean itself: between the parts of a reply, and where a message of the
+   person would be when it went on by itself. */
+.turn--ocean,
+.block--notice {
   color: var(--fg-3);
   font-size: 13px;
   line-height: 1.4;
@@ -1267,4 +1307,50 @@
 .transcript__latest:hover {
   color: var(--fg);
   border-color: var(--border);
+}
+
+/* The chat waits until a provider can serve it, and goes on by itself. */
+.turn-waiting {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 18px 0;
+  padding: 6px 8px 6px 14px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.turn-waiting__text {
+  flex: 1 1 12ch;
+}
+
+.turn-waiting__button {
+  min-height: var(--ctl-h);
+  padding: 0 12px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--fg);
+  font: 500 13px/1 var(--font);
+  cursor: pointer;
+}
+
+.turn-waiting__button:hover {
+  background: var(--bg-hover);
+}
+
+.turn-waiting__button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (pointer: coarse) {
+  .turn-waiting__button {
+    min-height: 44px;
+  }
 }

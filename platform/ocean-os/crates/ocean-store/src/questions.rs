@@ -67,6 +67,17 @@ fn close_on(conn: &Connection, question: &SessionMessage, now: i64) -> Result<()
     Ok(())
 }
 
+/// Tell nobody any more of a question that an older Ocean has closed.
+pub(super) fn forget_closed_on(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM session_messages WHERE kind = 'asked' AND about IN (
+             SELECT id FROM session_messages WHERE kind = 'question' AND finished_ms IS NOT NULL
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
 fn open_question_on(conn: &Connection, task: RequestId) -> Result<Option<SessionMessage>> {
     let sql = "SELECT * FROM session_messages
          WHERE parent_id = ?1 AND kind = 'question' AND finished_ms IS NULL";

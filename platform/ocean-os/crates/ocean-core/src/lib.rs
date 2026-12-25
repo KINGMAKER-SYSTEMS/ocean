@@ -8,13 +8,19 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub mod clients;
+pub mod extensions;
 mod inspect;
 mod permission;
+mod permission_card;
+pub mod private_files;
 pub mod speech;
+pub mod usage;
+pub mod usage_answers;
 pub mod wake;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
+pub use permission_card::{always_allow, permission_card, CardLine, CardLineKind, PermissionCard};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
@@ -104,7 +110,7 @@ pub struct PromptImage {
     pub data: String,
 }
 
-/// Payload for `POST /v1/prompt`.
+/// Payload for the deprecated `POST /v1/prompt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptRequest {
     pub prompt: String,
@@ -182,6 +188,10 @@ pub struct Project {
     pub config: ProjectConfig,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Nobody registered it: it is the Git repository of some chats. Registering
+    /// its folder puts a project with an id of its own in its place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
 }
 
 /// Response for `GET /v1/projects`.
@@ -290,6 +300,8 @@ pub struct CompactResponse {
     /// saved. `0` on failure and on the "nothing to compact" no-op.
     #[serde(default)]
     pub elided_messages: u64,
+    /// Why it failed or did nothing. After a summary, a line about each hook that
+    /// failed.
     pub stderr: String,
     /// Authoritative visible transcript captured by the successful/no-op
     /// compaction while the per-session operation lease was still held.
@@ -346,6 +358,12 @@ pub struct SessionSyncResponse {
     pub snapshot: Option<SessionSyncSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<SessionEventFence>,
+    /// With `?limit=`: the session at the fence as clients show it, with its tool
+    /// calls, bounded as `GET /v1/sessions/{id}?limit=` bounds it. With
+    /// `?running=true` an answer that the session has an active operation has it
+    /// too, and the fence: what the turn finished so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Box<SessionDetail>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -597,6 +615,10 @@ pub struct ImageMeta {
     pub mime_type: String,
 }
 
+/// The `role` of an entry that is one line of Ocean itself, such as a switch to
+/// another login. Only a bounded read has them. They are no messages.
+pub const NOTICE_ROLE: &str = "notice";
+
 /// One display-ready transcript entry derived from a persisted session message.
 ///
 /// A `user` entry with neither `text` nor `images` is a note the runtime gave
@@ -622,7 +644,16 @@ pub struct SessionTranscriptEntry {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
+    /// For a tool result of a bounded read: which call of
+    /// [`SessionDetail::tool_context`] it answers. An id does not say it, because
+    /// some models number their calls anew in every round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<usize>,
 }
+
+/// Stands in the `text` of every call that needed an approval and was denied
+/// because Ocean had started the turn by itself, so that a reader can find it.
+pub const NOBODY_CAN_APPROVE: &str = "this needs approval, but nobody can give it";
 
 /// Tool-call or tool-result context derived from persisted transcript messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -656,7 +687,10 @@ pub struct DurableSessionTurn {
     /// recovery. `"continuation"` marks a turn the daemon itself submitted to
     /// continue an interrupted one, so an interrupted continuation is settled
     /// without scheduling another. `"wake"` marks one that the daemon started
-    /// for a result; after a restart it wakes the session again instead.
+    /// for a result; after a restart it wakes the session again instead. A turn
+    /// of a helper is marked `"continuation"` as well: its message decides
+    /// whether it goes on, and no Ocean, however old, may go on with it from
+    /// here, where nothing says that it only reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// Working directory the turn was resolved to at admission. Written with
@@ -703,6 +737,11 @@ fn is_zero(count: &u32) -> bool {
 }
 
 impl DurableSessionTurn {
+    /// Whether Ocean started it for something that the session waited for.
+    pub fn is_wake(&self) -> bool {
+        self.origin.as_deref() == Some(TURN_ORIGIN_WAKE)
+    }
+
     /// What a continuation of this turn quotes of its request, and whether that
     /// is all of it: the whole request until its user message is in the
     /// transcript, then only the start of its first line.
@@ -1107,6 +1146,12 @@ pub struct RoomArtifact {
     pub on_behalf_of: Option<String>,
     /// Monotonic per-artifact. A writer must present the version it read.
     pub version: u64,
+    /// Room agents that read the room find it in their prompt.
+    #[serde(default)]
+    pub pinned: bool,
+    /// The newest message that the room's summary covers; only a summary has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers_seq: Option<u64>,
 }
 
 /// A file attached to a room: the doc, the spec, the screenshot everybody in

@@ -65,6 +65,8 @@ pub enum Block {
         kind: String,
         props: Value,
     },
+    /// One line from Ocean itself, which the model did not write.
+    Notice(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,7 +89,15 @@ impl Turn {
     pub fn wake(why: &str) -> Self {
         Self {
             role: Role::Ocean,
-            ..Self::user(why)
+            ..Self::user(format!("Ocean goes on: {why}"))
+        }
+    }
+
+    /// What another chat gave this one to do.
+    pub fn task(task: &str) -> Self {
+        Self {
+            role: Role::Ocean,
+            ..Self::user(format!("Task from another chat: {task}"))
         }
     }
 

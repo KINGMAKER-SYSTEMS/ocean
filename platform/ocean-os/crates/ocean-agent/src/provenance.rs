@@ -6,6 +6,9 @@ use ocean_protocol::ThinkingLevel;
 #[derive(Debug, Clone, Default)]
 pub struct TurnProvenance {
     pub origin: Option<String>,
+    /// It goes on with the turn before it, which no provider could serve. So a wake that
+    /// waited is still the same one.
+    pub goes_on: bool,
     pub agent: Option<String>,
     pub agent_strict: bool,
     pub exact_model: Option<String>,

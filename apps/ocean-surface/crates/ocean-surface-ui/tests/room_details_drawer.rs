@@ -304,15 +304,15 @@ fn the_members_pill_counts_what_the_members_section_lists() {
 // ---- 3. Members mode: roster + default folder, the PATCH callers ---------
 
 #[test]
-fn the_drawer_members_mode_mounts_the_roster_then_the_default_folder_row() {
+fn the_drawer_members_mode_mounts_the_roster_the_notes_then_the_default_folder_row() {
     let workspace = squash(&production(WORKSPACE));
     let title_at = workspace
         .find("}else{\"Roomdetails\"}}")
         .expect("the drawer titles its Members mode \"Room details\"");
     assert!(workspace.contains("\"Closeroomdetails\""));
     let roster_at = workspace
-        .find("<divclass=\"rooms-workspace__right-section-title\">\"Members\"</div><MembersPanelrooms=rooms/><DefaultFolderSectionrooms=roomsprojects=projects/>")
-        .expect("Members section, roster, then the default-folder row");
+        .find("<divclass=\"rooms-workspace__right-section-title\">\"Members\"</div><MembersPanelrooms=rooms/><NotesSectionrooms=rooms/><DefaultFolderSectionrooms=roomsprojects=projects/>")
+        .expect("Members section, roster, notes, then the default-folder row");
     assert!(title_at < roster_at);
     // The folder row reads the same shared catalogue the create form reads.
     assert!(workspace

@@ -42,16 +42,17 @@ impl ocean_protocol::Provider for Provider {
             self.asked.lock().unwrap().push(asked);
             self.may_answer.acquire().await.unwrap().forget();
             let title = self.titles.lock().unwrap().pop_front();
-            title.ok_or(ocean_protocol::Error::InvalidResponse(
+            let title = title.ok_or(ocean_protocol::Error::InvalidResponse(
                 "private words".into(),
-            ))?
+            ))?;
+            serde_json::json!({ "title": title }).to_string()
         } else {
-            "the lighthouse is painted"
+            "the lighthouse is painted".into()
         };
         Ok(Box::pin(futures::stream::iter(vec![Ok(
             AssistantMessageEvent::Done {
                 reason: StopReason::Stop,
-                message: scripted_assistant(reply),
+                message: scripted_assistant(&reply),
             },
         )])))
     }
@@ -62,7 +63,8 @@ fn chat_runtime(folder: &Path, provider: &Arc<Provider>) -> AgentRuntime {
         folder.to_owned(),
         provider_config(ProviderId::Glm, "glm-5.4", true),
         Some(provider_env(&[("OCEAN_GLM_API_KEY", "fixture-key")])),
-    );
+    )
+    .with_meter(ocean_protocol::MeterSink::new(|_| ()));
     rt.state.write().unwrap().model.context_window = 200_000;
     rt.test_turn_provider = Some(TestCompactProvider(provider.clone()));
     rt
@@ -93,6 +95,36 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// Long enough for a call that must not come.
 async fn a_while() {
     tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// The one message that somebody wrote had its call.
+#[tokio::test]
+async fn the_answer_to_a_wake_costs_no_title() {
+    let folder = tempfile::tempdir().unwrap();
+    let provider = Provider::new(&[], 2);
+    let rt = chat_runtime(folder.path(), &provider);
+    let id = SessionId::new_v4();
+    turn(&rt, id, "can you please look at this", "tui").await;
+    until("the call that fails", || provider.calls() == 1).await;
+
+    let prompt = format!("{} Job 1 has ended.\n\nGo on.", ocean_core::wake::MARKER);
+    let mut request = prompt_req(&prompt, Some(id));
+    let turn_id = RequestId::new_v4();
+    request.request_id = Some(turn_id);
+    request.client_type = Some("ocean-wake".into());
+    let lease = rt.session_operation(id).await;
+    let provenance = TurnProvenance {
+        origin: Some(TURN_ORIGIN_WAKE.into()),
+        ..Default::default()
+    };
+    rt.record_provenanced_turn_started_with_lease(&lease, turn_id, &prompt, None, provenance)
+        .unwrap();
+    let control = PromptControl::yolo(true).as_wake(true);
+    let answer = rt.prompt_with_lease(request, control, &lease).await;
+    assert!(answer.ok, "{}", answer.stderr);
+    drop(lease);
+    a_while().await;
+    assert_eq!(provider.calls(), 1);
 }
 
 #[tokio::test]
@@ -135,7 +167,12 @@ async fn a_chat_gets_a_title_and_later_a_better_one() {
     assert!(text.contains("User: can you please look at this"), "{text}");
     assert!(text.contains("Assistant: the lighthouse is painted"));
     assert!(options.max_tokens.unwrap() <= 2_048);
+    assert!(options.answer_shape.is_some() && !options.local_only);
     assert_eq!(options.effective_retry_config().max_attempts, 1);
+    let asker = &options.meter.as_ref().unwrap().asker;
+    assert_eq!(asker.purpose, Purpose::Title);
+    assert_eq!(asker.session, Some(id.to_string()));
+    assert_eq!(asker.client.as_deref(), Some("tui"));
 }
 
 #[tokio::test]

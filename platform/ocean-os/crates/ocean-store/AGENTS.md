@@ -5,7 +5,8 @@
 SQLite-backed durability for persistent rooms: rosters, transcripts, room
 access projections, the outbox, normalized federation mentions, local execution
 bindings and replay decisions, attachments, profiles, resource grants and
-participant retirement. One database file (`rooms.db`), one owning crate.
+participant retirement. One database file (`rooms.db`), one owning crate. What
+requests to models used is in a second one, `usage.db`.
 Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ## Ownership
@@ -32,27 +33,55 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Exact retries are unchanged. The daemon must separately validate the URL and
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
+- `src/room_cards.rs` owns the partial index of messages that carry a board card
+  and `room_cards`, the only read a board needs. The condition of the index is the
+  first check of `ocean_board::decode`, in SQL, so SQLite keeps it for every writer,
+  an older Ocean included. The read names the index and fails without it. `(room_id,
+  seq)` is the primary key of `messages`: do not add a second index on it. Verify
+  with `cargo test --locked -p ocean-store --lib room_cards`.
+- `src/room_damage.rs` owns `step_past_damaged_event`: the System line for a confirmed
+  message that cannot be shown and the new cursor, both or neither. Verify with
+  `cargo test --locked -p ocean-store --lib room_damage`.
+- `src/room_context.rs` owns what a room agent reads besides the newest messages: the
+  end of a thread, and the summary with `covers_seq`, the newest message it covers.
+  `write_room_summary` moves the words and the number in one transaction. It adds
+  `pinned` and `covers_seq` to `room_artifacts` with ALTER; an older Ocean keeps
+  reading and writing the table. Verify with `cargo test --locked -p ocean-store
+  --lib room_context`.
+- `src/agent_definitions.rs` owns `agent_definitions` (the file names and hashes
+  behind an approved digest, kept while a binding names it), the list of rooms that
+  approved one agent folder, and the suspension of a room's agents when it closes.
+  Verify with `cargo test --locked -p ocean-store --lib agent_definitions`.
+- `src/room_message_ids.rs` owns ids that senders give their posts: `room_message_ids`
+  for local rooms, and `client_event_id` within one producer's stream for shared ones.
+  The same id with another text is `MessageIdTaken`. Verify with `cargo test --locked
+  -p ocean-store --lib room_message_ids`.
 - `src/jobs.rs` owns `jobs`: one row per shell command that a turn runs as a job. When
   the command goes on after its call, `detach_job` adds a row of kind `job` with the
   same id to `session_messages`, below the message of the turn, and `finish_job` ends
   both in one transaction and marks the result `owed`. Such a row has no `to_session`,
   so it never holds up a queued message, and `running`, `list` and the start of the
-  daemon leave it out. `StopMessages` says which stops reach jobs. A number is never
-  given out twice.
+  daemon leave it out. `StopMessages` says which stops reach jobs. An older Ocean ends
+  the row of a job that still runs; `reopen_jobs` takes that back when the daemon starts.
+  A number is never given out twice.
 - `src/wakes.rs` plans when Ocean wakes a chat for a result that it is owed
   (`reply_after_ms`), counts the tries, and keeps when somebody last stopped a chat
   (`stopped_chats`, written by `stop` in its transaction). A result stays `owed` until a
   model has answered, also while a wake carries it, because an older Ocean looks for
   `owed` only. `cut_off_wakes`, at the start of a daemon, brings forward those that had
-  begun without a turn. Rows of any kind can use it: whoever ends one calls `plan_on`. Verify with
+  begun without a turn. Rows of any kind can use it: whoever ends one calls `plan_on`. A chat
+  with a row that runs or waits for a provider (`HAS_TURN`) is not woken, and no try is
+  used up. Verify with
   `cargo test --locked -p ocean-store --lib wakes`.
 - `src/helpers.rs` has the rules for tasks between sessions. `send` saves a task beneath
   the message of its sender, with that message if it has none yet, or nothing at all when
   one of the `TaskLimits` is reached. A task that ends is `owed` to its sender (`owe_on`),
-  unless the sender is over or asked to stop. `end_turn` leaves a message `waiting` while
-  `is_open_on` says so, `begin_wake` gives it its next turn, `put_back` undoes that, and
-  `due` ends what waits for nothing any more. So a `waiting` row needs something open
-  beneath it, also in a test. Verify with `cargo test --locked -p ocean-store --lib helpers`.
+  unless the sender is over or asked to stop. When no turn of a message goes on (its turn
+  has ended, or its wait for a provider), `wait_on` leaves it `waiting` while `is_open_on`
+  says so, with the end that it has afterwards. `begin_wake` gives it its next turn,
+  `put_back` undoes that, and `due` ends what waits for nothing any more. So a `waiting`
+  row needs something open beneath it or a `not_before_ms`, also in a test. An older Ocean
+  ends a task without a word; `catch_up` tells its sender when the store is opened. Verify with `cargo test --locked -p ocean-store --lib helpers`.
 - `src/questions.rs` has the rules for what a task asks. The question is a `waiting` row
   beneath it whose result is the answer. For the session that gave the task there is a second
   row of the kind `asked`, which is owed to it like a result and is deleted when the question
@@ -66,7 +95,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   the right to run it: `start` keeps it only for a turn that may be resumed,
   `resume` uses it up, and `finish` clears it. `settings` has the same without the text, for
   the later turns of a helper's task and of one that has asked, and stays. `cancel_ms` says that the message was
-  asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
+  asked to stop, and `resume` leaves such a row alone. A `waiting` row with
+  `not_before_ms` waits for a provider, whatever is beneath it, and has the queries of its
+  own in `src/session_messages/provider_waits.rs`; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
   there, and the running ones are returned for the daemon to tell. Opening the
@@ -75,18 +106,28 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` and `end_turn` save the final state and the
-  result in one update, and the first final state of a row stays. `list` never
+  result in one update, and the first final state of a row stays, but for `reopen_jobs`. `list` never
   reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
+- `src/usage.rs` owns `usage.db`, a file of its own: `requests` has a row for each
+  request to a model and keeps it for 90 days, `days` has their sums per UTC day for
+  good. Both change in one transaction. NULL in a row means unknown; `days` counts
+  such rows in `unknown_tokens` and `unknown_cost`. `limits` has the last number of
+  each limit header per login label, and the first reading of another `login_key`
+  under that label removes those of the login before. `src/usage/read.rs` answers from a connection of its own
+  that cannot write. Verify with
+  `cargo test --locked -p ocean-store --lib usage`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
   Ocean then refuses to start; an added table or column does not need it.
   Opening the store never lowers the number.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page
-  limit. Missing preferences and legacy bodies default to unarchived.
+  limit. Missing preferences and legacy bodies default to unarchived. An older Ocean
+  refuses a body with a field that it does not know, so a new preference gets a table
+  of its own, as `room_local_only` has (`src/room_local_only.rs`).
 - `rooms`, `participants`, `messages` — durable rooms, rosters and transcripts.
   `messages.attachment_id` is nullable; migration preserves existing rows.
 - `room_agent_owners` records local attribution; `room_local_roles` separately
@@ -227,6 +268,9 @@ out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says
 before #2694 refuse the whole copy. So a new item waits until none of those is
 in use; `needs-you-seen.json` does.
 
+- `remove_before` makes room when the limit for disk space is reached. It never removes
+  the newest copy. It works on a full disk, also on APFS, where nothing can be renamed
+  then: there a copy loses its list first, so that nobody restores half of it.
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.
 - Chats are replaced by a rename, so size and time come from the open file.
@@ -244,6 +288,16 @@ in use; `needs-you-seen.json` does.
 - `snapshot/second_disk.rs` writes to a disk that may not protect its files. A new
   table with a credential must be added to `remove_keys` there.
 - Verify with `cargo test --locked -p ocean-store --lib snapshot`.
+
+### Disk space (`src/storage.rs`)
+
+`measure` walks everything that belongs to one Ocean and gives each byte to one
+`Part`, with what deletes it and whether the daemon's limit counts it. Whatever is in
+the config or state folder without a `Part` of its own is `Other`; give a new kind of
+data a `Part` when it can grow. It only reads: the daemon's `storage.rs` deletes, and
+only through the clean-up of each part. `ocean doctor` calls it without a daemon. A
+part that a person made is never `limited`. Verify with
+`cargo test --locked -p ocean-store --lib storage`.
 
 ### Load-bearing invariants
 

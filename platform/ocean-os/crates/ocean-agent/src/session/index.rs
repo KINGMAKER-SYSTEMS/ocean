@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{turn_hooks, HistorySearchHit};
 use anyhow::{anyhow, Context};
-use ocean_core::{RequestId, SessionId, SessionSummary, TURN_ORIGIN_WAKE};
-use ocean_hooks::turn::Outcome;
+use ocean_core::{RequestId, SessionId, SessionSummary};
+use ocean_hooks::payload::Outcome;
 use rusqlite::{
     ffi, params, types::Type, Connection, OptionalExtension as _, Row, Transaction,
     TransactionBehavior,
@@ -649,7 +649,7 @@ fn bad_ending(session: &Session) -> Option<BadEnding> {
         outcome,
         error: session.last_turn_error.clone(),
         ended_ms: turn.finished_ms?,
-        wake: turn.origin.as_deref() == Some(TURN_ORIGIN_WAKE),
+        wake: turn.is_wake(),
     })
 }
 

@@ -13,7 +13,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::{DeviceNotice, PermissionPrompts};
-use crate::daemon::Daemon;
+use crate::daemon::{kept, Daemon, UpdateNotice};
 use crate::model::{Block, Role, ToolStatus, Turn};
 
 fn can_submit(text: &str, streaming: bool, endpoint_ready: bool) -> bool {
@@ -25,6 +25,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
     daemon.bootstrap_then_connect();
 
     let input = RwSignal::new(String::new());
+    kept::follow_chat(input, daemon.session_id, || ());
     let status = daemon.status;
     let streaming = daemon.streaming;
     let turns = daemon.turns;
@@ -32,6 +33,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
     let device_notice = daemon.device_notice;
     let device = daemon.device;
     let daemon_model_control = daemon.clone();
+    let daemon_update = daemon.clone();
 
     // Browser float mode keeps Ocean's surface; native overlays retain alpha.
     Effect::new(move |_| {
@@ -70,6 +72,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
         <div class="ocean-float">
             <DeviceNotice notice=device_notice />
             <crate::device::LostNotice device=device />
+            <UpdateNotice daemon=daemon_update />
             <PermissionPrompts daemon=daemon_perms.get_value() />
 
             <div class="ocean-float__corridor" id="ocean-float-corridor">
@@ -98,7 +101,7 @@ pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
                         <crate::model_control::ModelControl daemon=daemon_model_control.clone() />
                     </div>
                     <Show
-                        when=move || streaming.get()
+                        when=move || daemon_halt.with_value(Daemon::can_stop)
                         fallback=move || view! {
                             <button type="submit" class="ocean-float__send" aria-label="Send"
                                 disabled=move || !can_submit(&input.get(), streaming.get(), endpoint_ready.get())>

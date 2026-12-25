@@ -105,6 +105,7 @@ impl Error {
             Self::StreamDropped(_) => FailureClass::Interrupted,
             Self::Http(_) => FailureClass::Unreachable,
             Self::Cancelled => FailureClass::Cancelled,
+            Self::LeavesOwnComputers { .. } => FailureClass::BadRequest,
             Self::Other(text) if text.starts_with(ANTIGRAVITY_QUOTA_SPENT) => {
                 FailureClass::QuotaSpent
             }
@@ -285,6 +286,29 @@ pub(crate) fn states_nothing(value: &Value) -> bool {
         Value::Array(values) => values.iter().all(states_nothing),
         Value::Object(fields) => fields.values().all(states_nothing),
     }
+}
+
+/// The provider's own code for a refusal, a word before a number. It can be any
+/// text that the provider sent.
+pub(crate) fn provider_code(error: &Error) -> Option<String> {
+    let Error::ProviderError { body, .. } = error.root() else {
+        return None;
+    };
+    let body: Value = serde_json::from_str(body).ok()?;
+    let error = &body["error"];
+    let names = [
+        &error["details"]["error_code"],
+        &error["code"],
+        &error["status"],
+        &error["type"],
+    ];
+    let word = names
+        .iter()
+        .filter_map(|name| name.as_str())
+        .find(|name| !name.is_empty());
+    word.map(str::to_owned)
+        .or_else(|| code(&error["code"]))
+        .or_else(|| code(&body["base_resp"]["status_code"]))
 }
 
 /// An error code sent as a string or as a number.

@@ -14,15 +14,18 @@ use crate::progress::ToolProgress;
 use crate::tools::bash;
 use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
 
-/// The tools that a helper can have: none that writes a file, sends something out or
-/// changes a machine. A request for a page on the web sends something out as well.
-/// The sessions that the last ones reach are helpers too, or the sender of the task.
+/// The tools that a helper can have: none that writes a file, sends something out,
+/// changes a machine or starts a program of its own. A request for a page on the web
+/// sends something out as well. `recall` looks into the saved notes; what saves or
+/// changes one would let a helper write what other chats go by. The sessions that the
+/// last ones reach are helpers too, or the sender of the task.
 pub const TOOLS: &[&str] = &[
     "read",
     "ls",
     "glob",
     "grep",
     "ast_grep",
+    "recall",
     SHELL,
     "session_send",
     "session_list",

@@ -2789,6 +2789,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocean-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "similar",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ocean-observatory"
 version = "0.1.0"
 dependencies = [
@@ -2814,8 +2826,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "fs2",
+ "getrandom 0.3.4",
  "libc",
+ "ocean-core",
  "ocean-observatory",
  "reqwest 0.12.28",
  "rustls",
@@ -3875,6 +3890,12 @@ name = "simd-adler32"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siphasher"

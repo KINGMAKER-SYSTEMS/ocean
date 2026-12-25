@@ -5,11 +5,16 @@
 //! `Message`/`Tool`/`AssistantMessageEvent` types so the agent loop is
 //! provider-agnostic.
 
+mod answer_shape;
 pub mod call_tool;
 pub mod error;
 pub mod failure;
 pub mod http;
+mod limits;
 pub mod local_context;
+mod local_only;
+mod login_line;
+mod meter;
 mod model_list;
 pub mod oauth;
 pub mod pictures;
@@ -22,9 +27,12 @@ pub mod stream;
 pub mod tool_args;
 pub mod types;
 
+pub use answer_shape::AnswerShape;
 pub use error::{Error, Result};
 pub use failure::{Failure, FailureClass};
-pub use local_context::WindowLookup;
+pub use limits::{limit_windows, window_seconds};
+pub use local_context::{out_of_room, WindowLookup};
+pub use meter::{Meter, MeterSink};
 pub use model_list::listed_model;
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
@@ -61,6 +69,7 @@ pub async fn stream_simple(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<AssistantMessageEventStream> {
+    local_only::check(model, options)?;
     if !context.dynamic_tool_declarations.is_empty()
         && !model.supports_dynamic_tools()
         && !model.supports_dynamic_tools_via_hub()
@@ -71,20 +80,24 @@ pub async fn stream_simple(
         )));
     }
     let context = &*pictures::within_limits(model, context);
-    let result = match model.api.as_str() {
-        "native-cli" => providers::native_cli::stream(model, context, options).await,
-        "anthropic-messages" => {
-            AnthropicProvider::new()
-                .stream(model, context, options)
-                .await
+    let request = async {
+        match model.api.as_str() {
+            "native-cli" => providers::native_cli::stream(model, context, options).await,
+            "anthropic-messages" => {
+                AnthropicProvider::new()
+                    .stream(model, context, options)
+                    .await
+            }
+            "openai-completions" => OpenAiProvider::new().stream(model, context, options).await,
+            "codex-responses" | "openai-responses" => {
+                CodexProvider::new().stream(model, context, options).await
+            }
+            "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
+            "ocean-hub" => HubProvider::new().stream(model, context, options).await,
+            other => Err(Error::UnsupportedProvider(other.into())),
         }
-        "openai-completions" => OpenAiProvider::new().stream(model, context, options).await,
-        "codex-responses" | "openai-responses" => {
-            CodexProvider::new().stream(model, context, options).await
-        }
-        "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
-        "ocean-hub" => HubProvider::new().stream(model, context, options).await,
-        other => Err(Error::UnsupportedProvider(other.into())),
     };
+    let request = login_line::stand_in(model, options, request);
+    let result = meter::measure(model, options, request).await;
     readiness::observe(model, options, result).await
 }

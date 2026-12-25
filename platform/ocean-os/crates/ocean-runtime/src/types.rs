@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::artifacts::SharedArtifacts;
 use crate::progress::ToolProgress;
+use crate::round_listener::RoundListener;
 use crate::tool_files::ToolFile;
 
 /// Process-wide monotonic id for committed file mutations. Every
@@ -586,6 +587,9 @@ pub struct AgentConfig {
     /// history ends with them. They count toward `max_turns` and
     /// [`AgentRun::model_rounds`](crate::AgentRun::model_rounds).
     pub rounds_done: u32,
+    /// The run goes on with a turn that has waited for its provider, so even its first
+    /// round is worth long waits.
+    pub goes_on: bool,
     /// Total wall-clock ceiling for one provider round attempt, including
     /// request setup and streaming. The idle timeout applies independently.
     pub turn_timeout_secs: Option<u32>,
@@ -624,6 +628,9 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// Asked after each round for what the model should know about the files it
+    /// used. What they say joins the round's runtime note.
+    pub listeners: Vec<Arc<dyn RoundListener>>,
     /// The commands of this session that outlive their calls. The loop hands their
     /// results to the model between two rounds.
     pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
@@ -637,6 +644,8 @@ pub struct AgentConfig {
     /// the files a tool returned beside it. Set it only when the run's `read`
     /// resolves `artifact://` against this store: the result links to it.
     pub artifacts: Option<SharedArtifacts>,
+    /// Hears of every tool call and can refuse one.
+    pub tool_hooks: Option<Arc<dyn crate::ToolHooks>>,
 }
 
 impl AgentConfig {
@@ -653,6 +662,7 @@ impl AgentConfig {
             stream_options: StreamOptions::default(),
             max_turns: Self::DEFAULT_MAX_TURNS,
             rounds_done: 0,
+            goes_on: false,
             turn_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
@@ -664,9 +674,11 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            listeners: Vec::new(),
             jobs: None,
             undo: None,
             artifacts: None,
+            tool_hooks: None,
         }
     }
 
@@ -895,6 +907,11 @@ pub enum AgentEvent {
         effective: String,
         reason: String,
     },
+    /// The chat stays on its owner's own computers from now on, or no longer.
+    LocalOnly {
+        session_id: Option<String>,
+        local_only: bool,
+    },
     /// One login for the provider hit its limit before the request produced
     /// anything, and the same request moved to the next login for that
     /// provider (same model). `from`/`to` are account labels, never
@@ -937,6 +954,15 @@ pub enum AgentEvent {
         /// Rough queue bucket (`"0"`, `"1"`, `"several"`); `None` when unknown
         /// or the queue folder is shared across users.
         ahead: Option<String>,
+    },
+    /// A hook that the turn waited for stopped something or failed. `message` says so
+    /// in one line, without what the hook runs or printed.
+    HookRan {
+        session_id: Option<String>,
+        hook: String,
+        event: String,
+        result: String,
+        message: String,
     },
     /// The agent wants the client to mount or update an interactive component.
     /// Clients maintain a component registry per session.
@@ -1002,9 +1028,11 @@ impl AgentEvent {
             | AgentEvent::ToolExecutionEnd { .. }
             | AgentEvent::PermissionDenied { .. }
             | AgentEvent::ModelRerouted { .. }
+            | AgentEvent::LocalOnly { .. }
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -1043,9 +1071,11 @@ impl AgentEvent {
             | AgentEvent::ToolExecutionEnd { session_id, .. }
             | AgentEvent::PermissionDenied { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
+            | AgentEvent::LocalOnly { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }
