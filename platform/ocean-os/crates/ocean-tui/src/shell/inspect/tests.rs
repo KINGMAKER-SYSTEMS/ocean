@@ -438,6 +438,9 @@ fn a_long_list_follows_the_selection() {
     }
     let rows = screen(&mut open, 100, 16);
     assert!(rows[1].starts_with(" ○ E04"), "{rows:#?}");
+    press(&mut open, KeyCode::End);
+    let rows = screen(&mut open, 100, 16);
+    assert!(rows[10].starts_with(" Extensions are changed"), "{rows:#?}");
 }
 
 #[test]

@@ -56,15 +56,19 @@ impl Panel {
         self.page = Page::default();
     }
 
-    /// The first row to show, so that all of the selected extension is seen.
+    /// The first row to show, so that all of the selected extension is seen, and
+    /// below the last one the remark too.
     pub(super) fn row_of_selection(&self) -> usize {
-        match self.page.extensions.get(self.selected) {
-            Some(rows) => self
-                .scroll
-                .max(rows.end.saturating_sub(self.visible()))
-                .min(rows.start),
-            None => self.scroll,
-        }
+        let extensions = &self.page.extensions;
+        let Some(rows) = extensions.get(self.selected) else {
+            return self.scroll;
+        };
+        let end = match extensions.get(self.selected + 1) {
+            Some(_) => rows.end,
+            None => self.page.rows.len(),
+        };
+        let first = end.saturating_sub(self.visible());
+        self.scroll.max(first).min(rows.start)
     }
 }
 

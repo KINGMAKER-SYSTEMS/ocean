@@ -6,7 +6,7 @@
 - agent: Claude Opus 5.6
 - type: feature-request
 - area: ocean-os ocean-core, ocean-tui and the extension list of ocean-daemon; ocean-surface proxy and web client; operator guide
-- validation: VALIDATION
+- validation: on Linux `cargo test --locked` for ocean-core, ocean-agent-sdk, ocean-tui and ocean-daemon, and for ocean-surface-ui and ocean-surface-proxy; Clippy for both workspaces and for the web client on wasm32; `cargo xtask docs-check`; the format checks; `cargo check` of the Windows registry reader. The web panel was looked at in a headless browser at desktop and phone size, against a made-up daemon answer: a list, no extensions, a registry that is being changed and a daemon without the list.
 
 Installed extensions could only be seen as JSON from `ocean extension list`. `/extensions` in the terminal app and *Extensions* in the menu of the web client now list them: name, version, where each is on, and one plain state. The selected one also says why, and names the exact command for the next step. The owner approved both screens, and the A3b amendment records it. Both only read: the daemon takes a change from a terminal on its own machine alone.
 
