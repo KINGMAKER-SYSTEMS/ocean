@@ -45,6 +45,8 @@ pub enum Purpose {
     Record,
     /// Ocean's own program that watches one command, also after Ocean has ended.
     Watcher,
+    /// Ocean's own program that takes one file apart, which can come from anybody.
+    Reader,
 }
 
 /// A command that will run `program`. Start it with [`Group::start`].

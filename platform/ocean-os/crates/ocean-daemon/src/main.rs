@@ -1134,6 +1134,9 @@ fn main() -> anyhow::Result<()> {
     // comes before the threads of the async runtime, because it runs for each command.
     #[cfg(unix)]
     ocean_runtime::jobs::runner::run_if_job(env::args_os().skip(1));
+    // And so is the one that takes a PDF or a zip file apart for `read`.
+    #[cfg(unix)]
+    ocean_runtime::documents::run_if_reader(env::args_os().skip(1));
 
     // `--version` prints the build revision and exits before any startup work
     // (no logging, config, stores or listener), so the updater can prove which

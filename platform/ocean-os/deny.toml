@@ -45,8 +45,8 @@ ignore = [
     # toolchain is a pinned stable one. Drop with the same jsonwebtoken release.
     "RUSTSEC-2026-0620",
     # zip 0.6: the build script of webrtc-sys-build unpacks LiveKit's own release
-    # archive with it while Ocean is compiled. No program of Ocean contains it.
-    # Drop when LiveKit moves to zip 9.
+    # archive with it while Ocean is compiled. No program of Ocean contains it:
+    # ocean-runtime uses zip 9. Drop when LiveKit does too.
     "RUSTSEC-2026-0367",
     "RUSTSEC-2026-0368",
     "RUSTSEC-2026-0369",

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use ocean_hashline::SnapshotStore;
 use serde_json::{json, Value};
 use tokio::fs;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::artifacts::SharedArtifacts;
 use crate::artifacts::MAX_DURABLE_ENTRY_BYTES;
@@ -384,18 +384,22 @@ impl AgentTool for ReadTool {
 
         let requested_start = offset.map(|o| o.saturating_sub(1)).unwrap_or(0);
         let requested_limit = limit.unwrap_or(DEFAULT_LINE_LIMIT);
-        // Scan the original opened handle to EOF. Memory remains bounded by the
-        // requested preview plus the artifact custody ceiling; unlike the old
-        // prefix read, line offsets can therefore advance through the file.
-        let read = read_capped(
-            &path,
-            requested_start,
-            requested_limit,
-            self.max_bytes,
-            self.artifacts.is_some() || self.snapshots.is_some(),
-        )
-        .await
-        .map_err(|e| format!("read {display_path}: {e}"))?;
+        let failed = |e| format!("read {display_path}: {e}");
+        let window = Window {
+            start: requested_start,
+            limit: requested_limit,
+            preview_bytes: self.max_bytes,
+            capture: self.artifacts.is_some() || self.snapshots.is_some(),
+        };
+        #[cfg(unix)]
+        let document = crate::documents::text_of(&path).await.map_err(failed)?;
+        #[cfg(not(unix))]
+        let document: Option<String> = None;
+        let read = match &document {
+            Some(text) => scan(text.as_bytes(), text.len() as u64, window).await,
+            None => read_capped(&path, window).await,
+        };
+        let read = read.map_err(failed)?;
         let start = requested_start.min(read.total_lines);
         let end = start + read.lines.len();
 
@@ -404,8 +408,9 @@ impl AgentTool for ReadTool {
         // snapshot so `hashline_edit` can validate/recover against exactly what
         // the model saw. Only a complete, unchanged, valid-UTF-8 capture can
         // become a snapshot: its hash and provenance then describe the exact
-        // source version and actual displayed lines.
-        if read.unchanged {
+        // source version and actual displayed lines. The text of a document is not
+        // what its file holds, so nothing can be edited by it.
+        if read.unchanged && document.is_none() {
             if let (Some(store), Some(capture)) = (&self.snapshots, read.capture.as_deref()) {
                 if let (Ok(text), Ok(mut store)) = (std::str::from_utf8(capture), store.lock()) {
                     let seen = (end > start).then_some((start + 1, end));
@@ -473,20 +478,48 @@ struct CappedRead {
     unchanged: bool,
 }
 
-/// Stream one opened file to EOF, retaining only a bounded line window and an
-/// optional exact capture. `preview_bytes` limits each displayed line without
-/// limiting how far the scanner can advance.
-async fn read_capped(
-    path: &std::path::Path,
+/// Which part of a text to show, and whether to keep a copy of all of it.
+#[derive(Clone, Copy)]
+struct Window {
+    /// The first line, from 0.
     start: usize,
     limit: usize,
     preview_bytes: u64,
-    capture_enabled: bool,
-) -> Result<CappedRead, String> {
+    capture: bool,
+}
+
+/// Scan the opened file to its end, and see whether it changed meanwhile.
+async fn read_capped(path: &std::path::Path, window: Window) -> Result<CappedRead, String> {
     let mut file = fs::File::open(path).await.map_err(|e| e.to_string())?;
     let before = file.metadata().await.map_err(|e| e.to_string())?;
-    let mut capture = capture_enabled
-        .then(|| Vec::with_capacity(before.len().min(MAX_DURABLE_ENTRY_BYTES as u64) as usize));
+    let mut read = scan(&mut file, before.len(), window).await?;
+    let after = file.metadata().await.map_err(|e| e.to_string())?;
+    let path_after = fs::metadata(path).await.ok();
+    read.unchanged = same_file_version(&before, &after)
+        && path_after
+            .as_ref()
+            .is_some_and(|meta| same_file_version(&before, meta));
+    Ok(read)
+}
+
+/// Stream about `size` bytes of text to EOF, retaining only a bounded line window
+/// and an optional exact capture. Memory remains bounded by the requested preview
+/// plus the artifact custody ceiling, so line offsets can advance through a file of
+/// any length. `preview_bytes` limits each displayed line without limiting how far
+/// the scanner can advance.
+async fn scan(
+    mut text: impl AsyncRead + Unpin,
+    size: u64,
+    window: Window,
+) -> Result<CappedRead, String> {
+    let Window {
+        start,
+        limit,
+        preview_bytes,
+        capture,
+    } = window;
+    let mut capture =
+        capture.then(|| Vec::with_capacity(size.min(MAX_DURABLE_ENTRY_BYTES as u64) as usize));
     let mut chunk = [0_u8; 64 * 1024];
     let mut line = Vec::new();
     let mut line_overflow = false;
@@ -499,7 +532,7 @@ async fn read_capped(
     let preview_cap = preview_bytes.min((MAX_LINE_CHARS * 4 + 1) as u64) as usize;
 
     loop {
-        let count = file.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        let count = text.read(&mut chunk).await.map_err(|e| e.to_string())?;
         if count == 0 {
             break;
         }
@@ -559,16 +592,11 @@ async fn read_capped(
         );
         total_lines = total_lines.saturating_add(1);
     }
-    let after = file.metadata().await.map_err(|e| e.to_string())?;
-    let path_after = fs::metadata(path).await.ok();
     Ok(CappedRead {
         lines,
         total_lines,
         capture,
-        unchanged: same_file_version(&before, &after)
-            && path_after
-                .as_ref()
-                .is_some_and(|meta| same_file_version(&before, meta)),
+        unchanged: true,
     })
 }
 

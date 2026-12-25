@@ -109,6 +109,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   place. `src/source_outline.rs` holds the limits, `tools/bash/printed.rs` finds the
   file, and the session's `ArtifactStore` remembers which outlines it gave. Tests:
   `--test source_outlines`, `--lib source_outline` and `--lib tools::bash::printed`.
+- `read` shows the text of a PDF or notebook and the entries of a zip file; the path
+  of a zip file plus `/` and a name reads one entry. `src/documents.rs` hands the open
+  file to a child, the daemon's program in the role `--read-document`
+  (`documents/reader.rs`), which has no environment, cannot open files or connections
+  or start programs, and ends at 512 MB or 10 seconds. Everything that takes such a
+  file apart (`documents/formats.rs`) runs there and nowhere else. A program that does
+  not call `documents::run_if_reader` at its start opens no PDF or zip files. The
+  shown text never becomes a hashline snapshot. Tests: `--lib documents` and
+  `cargo test --locked -p ocean-daemon --test documents`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.

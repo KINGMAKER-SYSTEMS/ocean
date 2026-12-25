@@ -14,6 +14,8 @@ pub mod artifacts;
 mod called_tools;
 pub mod capability;
 pub mod context_checkpoint;
+#[cfg(unix)]
+pub mod documents;
 pub mod error;
 pub mod fake_tool_provider;
 pub mod jobs;
