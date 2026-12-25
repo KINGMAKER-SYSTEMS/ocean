@@ -249,6 +249,57 @@ fn load(
     Ok((catalog, bodies, incomplete_source))
 }
 
+fn parse(text: &str) -> Result<(String, String)> {
+    let (description, body) = if let Some(rest) = text.strip_prefix("---\n") {
+        let (metadata, body) = rest
+            .split_once("\n---\n")
+            .context("unterminated frontmatter")?;
+        let mut description = None;
+        for line in metadata.lines() {
+            let value = line
+                .strip_prefix("description:")
+                .context("unsupported metadata; only description is allowed")?
+                .trim();
+            ensure!(
+                description.is_none() && !value.is_empty() && value.len() <= 256,
+                "invalid description"
+            );
+            // This is a literal one-line subset, not a YAML interpreter.
+            ensure!(
+                !value.starts_with(['|', '>', '&', '*', '{', '[', '!']),
+                "unsupported description syntax"
+            );
+            let literal = if value.starts_with(['\'', '"']) {
+                let quote = value.chars().next().unwrap();
+                value
+                    .strip_prefix(quote)
+                    .and_then(|v| v.strip_suffix(quote))
+                    .context("unclosed description quote")?
+            } else {
+                value
+            };
+            ensure!(!literal.is_empty(), "empty description");
+            description = Some(literal.to_owned());
+        }
+        (description.unwrap_or_default(), body)
+    } else {
+        ensure!(!text.starts_with("---"), "malformed frontmatter");
+        (String::new(), text)
+    };
+    ensure!(!body.trim().is_empty(), "empty template");
+    // Refuse foreign shell interpolation and includes rather than silently
+    // treating unsupported executable syntax as supported prompt semantics.
+    if body.contains("!`") || body.contains("$(") || body.contains('@') || body.contains("${") {
+        bail!("unsupported shell expansion or file include syntax");
+    }
+    let without_arguments = body.replace("$ARGUMENTS", "");
+    ensure!(
+        !without_arguments.contains('$'),
+        "only literal $ARGUMENTS substitution is supported"
+    );
+    Ok((description, body.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,55 +538,4 @@ mod tests {
         };
         assert!(expand_with_grants(&root, &grants, &intent).is_ok());
     }
-}
-
-fn parse(text: &str) -> Result<(String, String)> {
-    let (description, body) = if let Some(rest) = text.strip_prefix("---\n") {
-        let (metadata, body) = rest
-            .split_once("\n---\n")
-            .context("unterminated frontmatter")?;
-        let mut description = None;
-        for line in metadata.lines() {
-            let value = line
-                .strip_prefix("description:")
-                .context("unsupported metadata; only description is allowed")?
-                .trim();
-            ensure!(
-                description.is_none() && !value.is_empty() && value.len() <= 256,
-                "invalid description"
-            );
-            // This is a literal one-line subset, not a YAML interpreter.
-            ensure!(
-                !value.starts_with(['|', '>', '&', '*', '{', '[', '!']),
-                "unsupported description syntax"
-            );
-            let literal = if value.starts_with(['\'', '"']) {
-                let quote = value.chars().next().unwrap();
-                value
-                    .strip_prefix(quote)
-                    .and_then(|v| v.strip_suffix(quote))
-                    .context("unclosed description quote")?
-            } else {
-                value
-            };
-            ensure!(!literal.is_empty(), "empty description");
-            description = Some(literal.to_owned());
-        }
-        (description.unwrap_or_default(), body)
-    } else {
-        ensure!(!text.starts_with("---"), "malformed frontmatter");
-        (String::new(), text)
-    };
-    ensure!(!body.trim().is_empty(), "empty template");
-    // Refuse foreign shell interpolation and includes rather than silently
-    // treating unsupported executable syntax as supported prompt semantics.
-    if body.contains("!`") || body.contains("$(") || body.contains('@') || body.contains("${") {
-        bail!("unsupported shell expansion or file include syntax");
-    }
-    let without_arguments = body.replace("$ARGUMENTS", "");
-    ensure!(
-        !without_arguments.contains('$'),
-        "only literal $ARGUMENTS substitution is supported"
-    );
-    Ok((description, body.to_owned()))
 }

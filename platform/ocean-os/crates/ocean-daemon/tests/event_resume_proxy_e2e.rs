@@ -3,7 +3,7 @@
 //!
 //! No mocked daemon and no mocked proxy:
 //! - Starts the REAL `ocean-daemon` binary (`CARGO_BIN_EXE_ocean-daemon`) with
-//!   a disposable state directory on an ephemeral loopback port.
+//!   a disposable state directory on a free loopback port.
 //! - Mounts the REAL `ocean-surface-proxy` production router
 //!   (`ocean_surface_proxy::build_contract_test_app`) on a real loopback TCP
 //!   listener in front of that daemon.
@@ -20,8 +20,11 @@
 //! 3. Reconnecting with an unknown `Last-Event-ID` anchor yields the daemon's
 //!    `event: error` `reset_required: true` (`anchor_unavailable`) gap frame
 //!    verbatim ahead of the live tail.
-//! 4. The product feed stays session-scoped and never uses `?all=1` (checked
-//!    both over the wire through the proxy and against the Surface UI source).
+//! 4. A stream without `?session_id=` or `?all=1` receives no session frames.
+//!    That the web client always asks for one session is checked beside it, in
+//!    `ocean-surface-ui/tests/agent_feed_scope.rs`.
+
+mod loopback;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -454,63 +457,8 @@ async fn wait_for_turn_completed(client: &reqwest::Client, daemon_base: &str, tu
     .unwrap_or_else(|_| panic!("timed out waiting for turn {turn_id} to complete"));
 }
 
-/// Strip comments and the trailing `#[cfg(test)]` module from Rust source so
-/// product-code checks never trip on comments or test fixtures.
-fn production_code_only(source: &str) -> String {
-    let before_tests = source.split("\n#[cfg(test)]").next().unwrap_or(source);
-    before_tests
-        .lines()
-        .map(|line| {
-            // Strip `//` line comments while keeping string literals like `http://`.
-            if let Some(trimmed) = line.trim_start().strip_prefix("//") {
-                let _ = trimmed;
-                ""
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn assert_surface_product_feed_never_uses_all_firehose() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ui_src = manifest_dir.join("../../../../apps/ocean-surface/crates/ocean-surface-ui/src");
-    let daemon_rs = std::fs::read_to_string(ui_src.join("daemon.rs"))
-        .expect("read ocean-surface-ui/src/daemon.rs");
-    let prod_daemon_rs = production_code_only(&daemon_rs);
-    assert!(
-        prod_daemon_rs.contains("/v1/agent/events?session_id="),
-        "Surface product feed must scope /v1/agent/events with ?session_id="
-    );
-
-    let mut stack = vec![ui_src];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read ocean-surface-ui/src") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                let content = std::fs::read_to_string(&path).expect("read UI source file");
-                let prod = production_code_only(&content);
-                for line in prod.lines() {
-                    if line.contains("/v1/agent/events") {
-                        assert!(
-                            !line.contains("all=1") && !line.contains("all=true"),
-                            "Surface product feed must never use ?all=1 ({}): {line}",
-                            path.display()
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[tokio::test]
 async fn real_daemon_behind_real_surface_proxy_resumes_scoped_events_end_to_end() {
-    assert_surface_product_feed_never_uses_all_firehose();
-
     // 1. Start controllable loopback LLM provider so real turns stream
     // deterministic deltas without touching external networks or paid APIs.
     let release_a_tail = Arc::new(Notify::new());
@@ -530,13 +478,11 @@ async fn real_daemon_behind_real_surface_proxy_resumes_scoped_events_end_to_end(
     });
 
     // 2. Start the REAL `ocean-daemon` binary with a disposable state dir and
-    // ephemeral loopback port.
+    // free loopback port.
     let fixture = tempfile::tempdir().expect("daemon fixture tempdir");
     let root = fixture.path();
     std::fs::create_dir(root.join("config")).expect("create config dir");
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve daemon port");
-    let daemon_addr = reservation.local_addr().unwrap();
-    drop(reservation);
+    let daemon_addr = loopback::free_address();
 
     let member = format!("contract-{}", uuid::Uuid::new_v4());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-daemon"));

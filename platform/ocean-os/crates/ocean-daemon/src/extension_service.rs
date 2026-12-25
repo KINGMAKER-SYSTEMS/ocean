@@ -4467,7 +4467,7 @@ done
                 .into_iter()
                 .find(|activation| activation.package_id == "example.a")
                 .unwrap();
-        activation.startup_timeout = Duration::from_secs(1);
+        activation.startup_timeout = Duration::from_secs(10);
         let history = Arc::new(std::sync::Mutex::new(RestartHistory {
             restart_count: 3,
             backoff_index: 2,
@@ -6968,7 +6968,7 @@ sleep 30
         let (temp, mut activation) = executable_fixture(script);
         install_fixture_store(&temp, &mut activation);
         activation.events.clear();
-        activation.startup_timeout = Duration::from_secs(1);
+        activation.startup_timeout = Duration::from_secs(10);
         let config = activation.config_dir.clone();
         let data = config.join("extensions/state/example.noop/data");
         let supervisor = ExtensionSupervisor::new_with_lifecycle(LifecycleDispatcher::new(

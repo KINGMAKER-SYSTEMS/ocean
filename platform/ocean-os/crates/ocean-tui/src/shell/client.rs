@@ -537,7 +537,7 @@ impl DaemonClient {
                 if actions.send(Action::FlowHost(host)).is_err() {
                     return;
                 }
-                if tick % FACTORY_EVERY_HOST_POLLS == 0 {
+                if tick.is_multiple_of(FACTORY_EVERY_HOST_POLLS) {
                     let factory = fetch_json(&http, &format!("{factory_base}{FACTORY_LIVE_PATH}"))
                         .await
                         .and_then(|body| crate::shell::flow_panel::FactoryCounts::from_live(&body));

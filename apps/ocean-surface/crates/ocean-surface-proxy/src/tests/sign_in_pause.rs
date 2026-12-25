@@ -275,6 +275,8 @@ fn a_pause_logs_one_line_without_what_was_tried() {
         .with_writer(move || writer.clone())
         .with_ansi(false)
         .finish();
+    // Alone, it could miss a line that a test on another thread logs first.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let sign_in = SignIn::in_memory("test-session");
     tracing::subscriber::with_default(subscriber, || {
         for _ in 0..20 {

@@ -9,7 +9,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - `workflows/ci.yml` owns root PR, main-push and manual builds.
 - `workflows/release.yml` owns manually dispatched release-candidate validation
   and stable-tag validation/publishing. Routine pull requests use the two build
-  checks; manual validation never publishes. Package paths remain rooted under
+  checks of `ci.yml`; manual validation never publishes. Package paths remain rooted under
   `platform/ocean-os/`, and release secrets stay confined to the tag-publish job.
   Registry authentication, publication and latest-tag reconciliation target
   `@kingmaker-systems/ocean`, linked to this canonical repository.
@@ -54,14 +54,20 @@ Root GitHub Actions builds for the public Ocean monorepo.
   installed files, idle reinstall/uninstall, and retained fixture profile markers.
   All processes and profile markers are fixture-owned. This is installer-process
   evidence, not provider inference, interactive GUI or coworker acceptance.
-- `build-scope.py` selects changed components; `test-build-scope.py` checks scope decisions, including NUL-terminated Git output. Unknown or unavailable diffs build both.
-- `test-ci-contract.py` checks the automatic CI contract: the automatic
-  trigger allowlist across `workflows/*.yml`, the scope job plus the two named
-  build jobs, locked builds, the exact test commands each job runs, no
-  conditional steps, the 5/60/60-minute timeouts, read-only permissions and
-  same-ref cancellation. Its `AUTOMATIC_TRIGGERS` table is the single
-  authorization source for automatic triggers. No workflow runs this check;
-  run it when changing a workflow or this contract.
+- `build-scope.py` decides which jobs a change can affect: `ocean`, `surface` and
+  `installers`. What one component compiles or its tests read from the other's
+  folder counts for both: a quoted `../` path, from the file's folder or from
+  its package's, and the workspace manifest behind `workspace = true`.
+  `test-build-scope.py` checks it, and runs the real step of `ci.yml` on a small
+  repository.
+- `run-script-tests.py` lists every script test with its folder and command, by
+  the job that runs it, and fails when Git holds one that is not listed. Add a
+  new `test_*.py`, `test-*.sh` or `*.test.mjs` there.
+- `test-ci-contract.py` checks the automatic CI contract: the trigger allowlist
+  across `workflows/*.yml` (its `AUTOMATIC_TRIGGERS` table is the single
+  authorization source), that the tested packages are the workspace's `members`,
+  that a required check needs every job, and what ends green. The job `rules`
+  runs it with the other script tests.
 - `test-daemon-startup.py` checks actual candidate startup, revision, isolated
   member identity and state-file creation; Unix also checks private file modes.
   Its optional `--mcp` checks the bundled bridge over real stdio against that
@@ -79,31 +85,55 @@ Root GitHub Actions builds for the public Ocean monorepo.
 
 ## Local Contracts
 
-- Keep root CI simple: one inexpensive scope job plus the two
-  conditional build jobs `Build Ocean` and `Build Surface`, without separate
-  test, lint, dependency audit, MSRV, feature matrix or aggregate jobs. Each
-  build job runs its component's test suites after its build, reusing that
-  job's compiled dependencies. This replaces the build-only rule recorded on
-  issue #712; that issue's trigger allowlist still applies.
-- Build Ocean (Linux) runs `cargo test --locked -p ocean-tui`,
-  `cargo test --locked -p ocean-daemon`,
-  `cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers -p ocean-spawn`,
-  `cargo test --locked -p ocean-hands`
-  and, from `apps/ocean-surface`, `cargo test --locked -p ocean-surface-ui`.
-  Build Surface (macOS) runs
-  `cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy`.
+- Every pull request is tested, linted and checked against the repository's
+  rules, for every package it can affect. The owner's plan of 2026-12-22 asks for
+  this; it replaces the rule of two build jobs without separate test, lint or
+  audit jobs. The trigger allowlist of issue #712 still applies.
+- The jobs of `ci.yml` run side by side:
+
+  | Job | Runs on | Runs when | Does |
+  | --- | --- | --- | --- |
+  | `scope` | Linux | always | selects the jobs below |
+  | `rules` | Linux | always | rustfmt, `cargo xtask docs-check`, the script tests |
+  | `daemon` | Linux | Ocean | builds the five programs by name, tests ocean-daemon |
+  | `packages` | Linux | Ocean | tests every other package of the workspace |
+  | `mac-daemon` | macOS | Ocean | tests ocean-daemon, ocean-runtime, ocean-hands and both Swift integrations |
+  | `lint` | Linux | Ocean | Clippy with denied warnings, `cargo deny`, the feature `legacy-chromium` |
+  | `surface-linux` | Linux | either | tests the web client and the proxy, builds the Chrome and VSCode extensions |
+  | `surface` | macOS | Surface | web bundle, proxy and desktop app |
+  | `build-ocean`, `build-surface` | Linux | always | the required checks `Build Ocean` and `Build Surface` |
+
+- The two required checks do nothing but judge the other jobs. They are green
+  only when `rules` and every job they need succeeded; a job may be left out only
+  when `scope` succeeded and said the change cannot affect it. They always run,
+  because GitHub takes a skipped required check for a passed one.
+- `scope` runs the base commit's copy of `build-scope.py`, so a pull request
+  cannot excuse itself. On main the base is the last commit with a green run, so
+  what a red run left unproven is built again. Any error builds everything.
+- Each commit on main keeps its own run. Elsewhere a newer push cancels the run
+  before it.
+- Only main saves build caches. A pull request restores them.
+- `lint` fails on every Clippy warning. Repair the finding, or put a narrow
+  `#[allow]` with its reason on the item. `cargo deny` checks licenses, bans and
+  sources everywhere, and advisories on main and in manual runs: a new advisory
+  appears without any commit. A red main then says what to update;
+  `platform/ocean-os/deny.toml` holds the exceptions and why. Do it at once:
+  until main is green again there is no automatic release, no daemon updates
+  itself, and each push to main builds everything since the last green commit.
 - Surface's native tests read the daemon's source (event names, browser keys,
-  room fixtures), so both jobs run them: a daemon change checks them on Linux
-  without the macOS build, and a Surface change checks them in Build Surface.
-- No suite filters or skips a test. Fix a failing test; never skip it to make a
-  pull request pass.
+  room fixtures), so `surface-linux` runs for a change on either side.
+- No suite filters or skips a test, and a failure does not hide the next one
+  (`--no-fail-fast`). Fix a failing test; never skip it to make a
+  pull request pass. `platform/ocean-os/docs/ignored-tests.txt` names each
+  ignored one.
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.
-- Documentation-only changes skip both build jobs while preserving their required status names. Scope script/workflow or shared root build-input changes build both; embedded source Markdown counts as code.
+- Documentation-only changes run only `rules`, except a document that Rust code names (`docs/<name>.md"`, or a folder below `docs`): a test compares it with the code, so it counts as code. Changes to `.github/` or shared root build inputs run everything; embedded source Markdown counts as code.
+- The installer and updater tests take minutes, so they run on main and for changes under `platform/ocean-os/` in `ops/`, `deploy/` or `packaging/`.
 - Surface builds the real Trunk web bundle, proxy, Tauri executable and VSCode
   extension. The native shell consumes that generated bundle.
-- Use read-only workflow permissions, bounded jobs and same-ref cancellation.
+- Use read-only workflow permissions and bounded jobs.
 
 ## Work Guidance
 
@@ -114,9 +144,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
 
 - `actionlint .github/workflows/ci.yml`
 - `actionlint .github/workflows/release.yml`
-- `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-build-scope.py`
-- `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-release-workflow.py`
-- `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-ci-contract.py`
+- `python3 .github/run-script-tests.py rules`, or one of its commands alone
 - The release contract fixtures use local Node/npm and a loopback-only npm
   registry to exercise first publication without credentials or an existing tag.
 - Actual hosted builds establish build success. Syntax checking alone does not.

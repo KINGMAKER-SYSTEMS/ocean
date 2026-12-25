@@ -9,111 +9,260 @@ on:
 permissions:
   contents: read
 
+# Every commit on main keeps its own run, so a red one is never hidden by the
+# next push. Elsewhere a newer push replaces the run before it.
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   scope:
     name: Build scope
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       ocean: ${{ steps.scope.outputs.ocean }}
       surface: ${{ steps.scope.outputs.surface }}
+      installers: ${{ steps.scope.outputs.installers }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+      # A pull request is measured against its base, by the base's own copy of
+      # the script. Main is measured against its last commit with a green run,
+      # so whatever a red run left unproven is built again. Without a base, or
+      # after any error, everything is built.
       - id: scope
         name: Select changed components
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python3 .github/build-scope.py
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$EVENT_NAME" = push ]; then
+            runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs"
+            BASE_SHA="$(gh api "$runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha')" || BASE_SHA=
+          fi
+          script="$RUNNER_TEMP/build-scope.py"
+          if [ -z "$BASE_SHA" ] || ! git show "$BASE_SHA:.github/build-scope.py" > "$script" || ! python3 "$script"; then
+            printf '%s=true\n' ocean surface installers >> "$GITHUB_OUTPUT"
+          fi
 
-  ocean-os:
-    name: Build Ocean
+  rules:
+    name: Rules
     needs: scope
-    if: ${{ always() && (needs.scope.result != 'success' || needs.scope.outputs.ocean == 'true') }}
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: rustfmt
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Formatting
+        run: |
+          for package in platform/ocean-os apps/ocean-surface apps/ocean-surface/crates/ocean-tauri; do
+            (cd "$package" && cargo fmt --all --check)
+          done
+      - name: Documentation index
+        working-directory: platform/ocean-os
+        run: cargo xtask docs-check
+      # The installers' own tests take four minutes, so a pull request that
+      # touches none of them leaves them to main.
+      - name: Script tests
+        run: python3 .github/run-script-tests.py rules ${{ (github.event_name == 'push' || needs.scope.outputs.installers != 'false') && 'installers' || '' }}
+
+  daemon:
+    name: Daemon
+    needs: scope
+    if: &ocean ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.ocean != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    defaults:
+    defaults: &platform
       run:
         working-directory: platform/ocean-os
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
+      - &rust
+        uses: dtolnay/rust-toolchain@1.97.0
+      # Only main saves a cache. Each pull request's own copy filled the
+      # repository's limit and pushed main's out.
+      - &platform-cache
+        uses: Swatinem/rust-cache@v2
         with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.97.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            platform/ocean-os -> target
-            apps/ocean-surface -> target
-      - run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp
-      # A green build alone never proves a change: run the test suites in the
-      # same job, so they reuse its compiled dependencies.
-      - name: Test TUI
-        run: cargo test --locked -p ocean-tui
-      - name: Test daemon
-        run: cargo test --locked -p ocean-daemon
-      # One command for the five crates, so the dependencies they share compile
-      # for one feature set instead of once per crate.
-      - name: Test agent, runtime, protocol, providers and program starter
-        run: cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers -p ocean-spawn
-      # Its safety rules, and a limit on its own time per step.
-      - name: Test computer control
-        run: cargo test --locked -p ocean-hands
-      # Surface's native tests read the daemon's source (event names, browser
-      # keys, room fixtures), so a daemon change can break them. Running them
-      # here on Linux spares daemon pull requests the macOS build; Surface
-      # changes run them in Build Surface.
-      - name: Test Surface against the daemon
-        working-directory: apps/ocean-surface
-        run: cargo test --locked -p ocean-surface-ui
+          workspaces: platform/ocean-os -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # By name, because `--workspace` joins the features of all packages and
+      # can hide a program that does not build alone.
+      - name: Build the five programs
+        run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp
+      - name: Script tests on the built daemon
+        run: python3 ../../.github/run-script-tests.py daemon
+      - name: Test
+        run: cargo test --locked --no-fail-fast -p ocean-daemon
 
-  ocean-surface:
-    name: Build Surface
+  packages:
+    name: Packages
     needs: scope
-    if: ${{ always() && (needs.scope.result != 'success' || needs.scope.outputs.surface == 'true') }}
+    if: *ocean
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: *platform
+    steps:
+      - *checkout
+      - *rust
+      - *platform-cache
+      - name: Test
+        run: cargo test --locked --no-fail-fast --workspace --exclude ocean-daemon
+
+  mac-daemon:
+    name: Daemon on macOS
+    needs: scope
+    if: *ocean
     runs-on: macos-latest
     timeout-minutes: 60
-    defaults:
+    defaults: *platform
+    steps:
+      - *checkout
+      - *rust
+      - *platform-cache
+      - name: Test
+        run: cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands
+      - name: Test Ocean Buddy
+        run: swift test --package-path integrations/ocean-buddy
+      - name: Test Ocean iMessage
+        run: swift test --package-path integrations/ocean-imessage
+
+  lint:
+    name: Lint
+    needs: scope
+    if: *ocean
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: *platform
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy
+      - *platform-cache
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.19.0
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check the feature that no default build compiles
+        run: cargo check --locked -p ocean-daemon --features legacy-chromium
+      # A new advisory appears without any commit, and would stop every pull
+      # request at once. So main alone checks for them.
+      - name: Dependency policy
+        run: cargo deny check ${{ github.event_name == 'pull_request' && 'bans licenses sources' || '' }}
+
+  # Surface's native tests read the daemon's source (event names, browser keys,
+  # room fixtures), so a change on either side runs them.
+  surface-linux:
+    name: Web client, extensions and proxy
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.ocean != 'false' || needs.scope.outputs.surface != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: &surface-folder
       run:
         working-directory: apps/ocean-surface
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.97.0
+      - *checkout
+      - &rust-wasm
+        uses: dtolnay/rust-toolchain@1.97.0
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            apps/ocean-surface -> target
-            apps/ocean-surface/crates/ocean-tauri -> target
-      - uses: taiki-e/install-action@v2
+          workspaces: apps/ocean-surface -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - &trunk
+        uses: taiki-e/install-action@v2
         with:
           tool: trunk@0.21.14
-      - name: Build web bundle
-        run: env -u NO_COLOR trunk build --locked
-      - name: Build proxy
-        run: cargo build -p ocean-surface-proxy --locked
-      - name: Test Surface
-        run: cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy
-      - name: Build native shell with the web bundle
-        working-directory: apps/ocean-surface/crates/ocean-tauri
-        run: cargo build --locked
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/ocean-surface/vscode-extension/package-lock.json
+      - *node
+      - name: Test
+        run: cargo test --locked --no-fail-fast -p ocean-surface-ui -p ocean-surface-proxy
+      - name: Build Chrome extension
+        run: scripts/build-extension.sh
       - name: Build VSCode extension
         working-directory: apps/ocean-surface/vscode-extension
         run: |
           npm ci
           npm run package
+      - name: Script tests on the built extensions
+        run: python3 ../../.github/run-script-tests.py extensions
+
+  surface:
+    name: Desktop app on macOS
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.surface != 'false') }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults: *surface-folder
+    steps:
+      - *checkout
+      - *rust-wasm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/ocean-surface -> target
+            apps/ocean-surface/crates/ocean-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *trunk
+      - name: Build web bundle
+        run: trunk build --locked
+      - name: Build proxy
+        run: cargo build --locked -p ocean-surface-proxy
+      - name: Test proxy
+        run: cargo test --locked --no-fail-fast -p ocean-surface-proxy
+      - name: Build desktop app with the web bundle
+        working-directory: apps/ocean-surface/crates/ocean-tauri
+        run: cargo build --locked
+      - name: Test desktop app
+        working-directory: apps/ocean-surface/crates/ocean-tauri
+        run: cargo test --locked --no-fail-fast
+
+  # The two required checks. They always run, because GitHub takes a skipped
+  # required check for a passed one.
+  build-ocean:
+    name: Build Ocean
+    needs: [scope, rules, daemon, packages, mac-daemon, lint, surface-linux]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      COMPONENT: ocean
+      NEEDS: ${{ toJSON(needs) }}
+    steps: &verdict
+      - name: Every job succeeded, or the change cannot affect it
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '(.scope.result == "success" and .scope.outputs[env.COMPONENT] == "false") as $unaffected
+            | .rules.result == "success"
+            and (del(.scope) | all(.result == "success" or ($unaffected and .result == "skipped")))' <<< "$NEEDS"
+
+  build-surface:
+    name: Build Surface
+    needs: [scope, rules, surface-linux, surface]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      COMPONENT: surface
+      NEEDS: ${{ toJSON(needs) }}
+    steps: *verdict

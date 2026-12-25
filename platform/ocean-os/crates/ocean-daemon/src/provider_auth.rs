@@ -1231,31 +1231,12 @@ mod tests {
 
     #[test]
     fn callback_failures_log_only_fixed_classification() {
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let output = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || Capture(output.clone()))
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let text = crate::turn_log::logged_by(|| {
             log_login_failure(
                 OAuthProvider::Claude,
                 &anyhow::anyhow!("authorization failed: callback-secret\nforged-log-entry"),
             );
         });
-        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         assert!(text.contains("denied") && text.contains("claude"));
         assert!(
             !text.contains("callback-secret")

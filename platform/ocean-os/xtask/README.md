@@ -25,21 +25,20 @@ Validate repository documentation and workspace routing without loading opt-in h
 cargo xtask docs-check
 ```
 
-The check fails on missing active repo-local Markdown file targets (inline and reference-style), active links into `docs/.agentarchive/`, mismatch between Cargo workspace packages and the canonical `crates/AGENTS.md` index, missing root routing to that index, or undocumented non-default workspace members. Heading-fragment validity is not checked. Transient worktrees, the append-only event ledger, and historical archive folders are intentionally excluded.
+The check fails on missing active repo-local Markdown file targets (inline and reference-style), active links into `docs/.agentarchive/`, mismatch between Cargo workspace packages and the canonical `crates/AGENTS.md` index, missing root routing to that index, or undocumented non-default workspace members. It also fails when `docs/ignored-tests.txt` and the tests with an `ignore` attribute differ, when an entry has no reason, or when more than ten entries wait for a repair (their reason is an issue number). Heading-fragment validity is not checked. Transient worktrees, the append-only event ledger, and historical archive folders are intentionally excluded.
 
 ## `ci`
 
-Run the single executable manifest shared by local development and CI:
+Run the repository's checks on this machine, from one executable manifest:
 
 ```bash
 cargo xtask ci                         # docs, build, test, Clippy, format, cargo-deny
-cargo xtask ci --dry-run               # print the manifest + CI-only lanes
-cargo xtask ci --skip-deny             # main CI matrix; cargo-deny is separate
+cargo xtask ci --dry-run               # print the manifest
 cargo xtask ci --compatibility         # supported daemon features + release profile
 cargo +1.88.0 xtask ci --msrv          # default + supported features at the MSRV
 ```
 
-Each lane fails fast and owns exact Cargo commands in one dependency-free static manifest. GitHub Actions calls the repository and compatibility lanes on macOS and Ubuntu, and the MSRV lane on pinned Rust 1.88 under Ubuntu, rather than duplicating commands in YAML. `--skip-deny` applies only to the default repository lane.
+Each lane fails fast and owns exact Cargo commands in one dependency-free static manifest. The jobs of the root `.github/workflows/ci.yml` run the same documentation, Clippy, format and dependency checks, and split build and tests to run side by side; a test keeps the shared commands equal. The compatibility and MSRV lanes run only here.
 
 ## `clear-webrtc-cache`
 

@@ -9,46 +9,41 @@ struct Gate {
     label: &'static str,
     program: &'static str,
     args: &'static [&'static str],
-    deny: bool,
 }
 
 const REPOSITORY_GATES: &[Gate] = &[
     Gate {
         label: "workspace build",
         program: "cargo",
-        args: &["build", "--workspace"],
-        deny: false,
+        args: &["build", "--locked", "--workspace"],
     },
     Gate {
         label: "workspace tests",
         program: "cargo",
-        args: &["test", "--workspace"],
-        deny: false,
+        args: &["test", "--locked", "--workspace"],
     },
     Gate {
         label: "Clippy",
         program: "cargo",
         args: &[
             "clippy",
+            "--locked",
             "--workspace",
             "--all-targets",
             "--",
             "-D",
             "warnings",
         ],
-        deny: false,
     },
     Gate {
         label: "format",
         program: "cargo",
-        args: &["fmt", "--all", "--", "--check"],
-        deny: false,
+        args: &["fmt", "--all", "--check"],
     },
     Gate {
         label: "dependency policy",
         program: "cargo",
         args: &["deny", "check"],
-        deny: true,
     },
 ];
 
@@ -66,7 +61,6 @@ const COMPATIBILITY_GATES: &[Gate] = &[
             "-D",
             "warnings",
         ],
-        deny: false,
     },
     Gate {
         label: "daemon deepgram-stt feature Clippy",
@@ -81,7 +75,6 @@ const COMPATIBILITY_GATES: &[Gate] = &[
             "-D",
             "warnings",
         ],
-        deny: false,
     },
     Gate {
         label: "daemon legacy-chromium feature Clippy",
@@ -96,13 +89,11 @@ const COMPATIBILITY_GATES: &[Gate] = &[
             "-D",
             "warnings",
         ],
-        deny: false,
     },
     Gate {
         label: "release-profile workspace all-target check",
         program: "cargo",
         args: &["check", "--workspace", "--all-targets", "--release"],
-        deny: false,
     },
 ];
 
@@ -111,19 +102,16 @@ const MSRV_GATES: &[Gate] = &[
         label: "MSRV workspace all-target check",
         program: "cargo",
         args: &["check", "--workspace", "--all-targets"],
-        deny: false,
     },
     Gate {
         label: "MSRV daemon livekit-tap feature",
         program: "cargo",
         args: &["check", "-p", "ocean-daemon", "--features", "livekit-tap"],
-        deny: false,
     },
     Gate {
         label: "MSRV daemon deepgram-stt feature",
         program: "cargo",
         args: &["check", "-p", "ocean-daemon", "--features", "deepgram-stt"],
-        deny: false,
     },
     Gate {
         label: "MSRV daemon legacy-chromium feature",
@@ -135,7 +123,6 @@ const MSRV_GATES: &[Gate] = &[
             "--features",
             "legacy-chromium",
         ],
-        deny: false,
     },
 ];
 
@@ -150,7 +137,6 @@ enum Lane {
 struct Options {
     lane: Lane,
     dry_run: bool,
-    skip_deny: bool,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -163,12 +149,12 @@ pub fn run(args: &[String]) -> ExitCode {
     };
 
     if options.dry_run {
-        print_manifest(options);
+        print_manifest(options.lane);
         return ExitCode::SUCCESS;
     }
 
     match options.lane {
-        Lane::Repository => run_repository_lane(options.skip_deny),
+        Lane::Repository => run_repository_lane(),
         Lane::Compatibility => run_gate_lane("compatibility", COMPATIBILITY_GATES),
         Lane::Msrv => {
             if !is_expected_msrv() {
@@ -181,32 +167,24 @@ pub fn run(args: &[String]) -> ExitCode {
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut dry_run = false;
-    let mut skip_deny = false;
     let mut requested_lane = None;
 
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
-            "--skip-deny" => skip_deny = true,
             "--compatibility" => set_lane(&mut requested_lane, Lane::Compatibility)?,
             "--msrv" => set_lane(&mut requested_lane, Lane::Msrv)?,
             other => {
                 return Err(format!(
-                    "unknown argument `{other}` (expected --dry-run, --skip-deny, --compatibility, or --msrv)"
+                    "unknown argument `{other}` (expected --dry-run, --compatibility, or --msrv)"
                 ));
             }
         }
     }
 
-    let lane = requested_lane.unwrap_or(Lane::Repository);
-    if skip_deny && lane != Lane::Repository {
-        return Err("--skip-deny is valid only for the repository lane".into());
-    }
-
     Ok(Options {
-        lane,
+        lane: requested_lane.unwrap_or(Lane::Repository),
         dry_run,
-        skip_deny,
     })
 }
 
@@ -217,46 +195,29 @@ fn set_lane(requested_lane: &mut Option<Lane>, lane: Lane) -> Result<(), String>
     Ok(())
 }
 
-fn print_manifest(options: Options) {
-    match options.lane {
+fn print_manifest(lane: Lane) {
+    match lane {
         Lane::Repository => {
             println!("# documentation/index integrity");
             println!("cargo xtask docs-check");
-            print_gate_commands(REPOSITORY_GATES, options.skip_deny);
-            println!("# CI-only matrix/setup (reported, not run by the repository lane)");
-            println!("# - ubuntu-latest and macos-latest runners");
-            println!("# - macOS: brew install pkg-config");
-            println!("# - Ubuntu feature lanes: apt-get install libglib2.0-dev");
-            if options.skip_deny {
-                println!("# - cargo deny check runs in the separate Ubuntu cargo-deny job");
-            }
-            println!("# - stable compatibility lane on both runners:");
-            println!("#   cargo xtask ci --compatibility");
-            for gate in COMPATIBILITY_GATES {
-                println!("#   {} {}", gate.program, gate.args.join(" "));
-            }
-            println!("# - Rust {MINIMUM_RUST_MINOR} MSRV lane on Ubuntu:");
-            println!("#   cargo xtask ci --msrv");
-            for gate in MSRV_GATES {
-                println!("#   {} {}", gate.program, gate.args.join(" "));
-            }
+            print_gate_commands(REPOSITORY_GATES);
         }
-        Lane::Compatibility => print_gate_commands(COMPATIBILITY_GATES, false),
+        Lane::Compatibility => print_gate_commands(COMPATIBILITY_GATES),
         Lane::Msrv => {
             println!("# requires rustc {MINIMUM_RUST_MINOR}.x");
-            print_gate_commands(MSRV_GATES, false);
+            print_gate_commands(MSRV_GATES);
         }
     }
 }
 
-fn print_gate_commands(gates: &[Gate], skip_deny: bool) {
-    for gate in gates.iter().filter(|gate| !skip_deny || !gate.deny) {
+fn print_gate_commands(gates: &[Gate]) {
+    for gate in gates {
         println!("# {}", gate.label);
         println!("{} {}", gate.program, gate.args.join(" "));
     }
 }
 
-fn run_repository_lane(skip_deny: bool) -> ExitCode {
+fn run_repository_lane() -> ExitCode {
     let current_exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -272,19 +233,7 @@ fn run_repository_lane(skip_deny: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    for gate in REPOSITORY_GATES
-        .iter()
-        .filter(|gate| !skip_deny || !gate.deny)
-    {
-        if !run_command(gate.label, gate.program, gate.args) {
-            return ExitCode::FAILURE;
-        }
-    }
-    println!("\nci: local repository gate passed; GitHub Actions supplies the OS matrix");
-    if skip_deny {
-        println!("ci: cargo-deny omitted here and must run in the separate Ubuntu job");
-    }
-    ExitCode::SUCCESS
+    run_gate_lane("repository", REPOSITORY_GATES)
 }
 
 fn run_gate_lane(label: &str, gates: &[Gate]) -> ExitCode {
@@ -361,10 +310,10 @@ mod tests {
         assert_eq!(
             commands(REPOSITORY_GATES),
             [
-                "cargo build --workspace",
-                "cargo test --workspace",
-                "cargo clippy --workspace --all-targets -- -D warnings",
-                "cargo fmt --all -- --check",
+                "cargo build --locked --workspace",
+                "cargo test --locked --workspace",
+                "cargo clippy --locked --workspace --all-targets -- -D warnings",
+                "cargo fmt --all --check",
                 "cargo deny check",
             ]
         );
@@ -402,20 +351,16 @@ mod tests {
         assert!(parse_options(&args).is_err());
     }
 
+    /// Build and tests are split over several jobs; `.github/test-ci-contract.py` checks those.
     #[test]
-    fn skip_deny_is_repository_only() {
-        let args = vec!["--msrv".into(), "--skip-deny".into()];
-        assert!(parse_options(&args).is_err());
-    }
-
-    #[test]
-    fn workflow_consumes_each_manifest_lane() {
-        let workflow = include_str!("../../.github/workflows/ci.yml");
-        assert!(workflow.contains("cargo xtask ci --skip-deny"));
-        assert!(workflow.contains("cargo xtask ci --compatibility"));
-        assert!(workflow.contains("cargo xtask ci --msrv"));
-        assert!(workflow.contains("dtolnay/rust-toolchain@1.88.0"));
-        assert!(workflow.matches("libglib2.0-dev").count() >= 2);
+    fn pull_requests_run_the_same_checks() {
+        let workflow = include_str!("../../../../.github/workflows/ci.yml");
+        assert!(workflow.contains("cargo xtask docs-check"));
+        for gate in ["Clippy", "format", "dependency policy"] {
+            let gate = REPOSITORY_GATES.iter().find(|it| it.label == gate).unwrap();
+            let command = format!("{} {}", gate.program, gate.args.join(" "));
+            assert!(workflow.contains(&command), "{command}");
+        }
     }
 
     #[test]

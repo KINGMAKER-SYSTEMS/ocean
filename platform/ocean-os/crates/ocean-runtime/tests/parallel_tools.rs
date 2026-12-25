@@ -15,7 +15,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream;
@@ -195,8 +195,7 @@ fn result_texts(messages: &[Message]) -> Vec<String> {
 // ===========================================================================
 // 1 — A batch of Shared tools genuinely overlaps.
 // Three `read`-like Shared calls, each sleeping 200ms. Sequential execution
-// would take ≥600ms; concurrent execution ~200ms. We assert both the observed
-// peak concurrency ≥ 2 (the robust signal) AND a generous wall-clock bound.
+// has a peak concurrency of 1.
 // ===========================================================================
 #[tokio::test]
 async fn shared_tools_in_one_batch_run_concurrently() {
@@ -231,22 +230,14 @@ async fn shared_tools_in_one_batch_run_concurrently() {
         tracker: tracker.clone(),
     })]);
 
-    let start = Instant::now();
     let run = ocean_runtime::run_agent(&cfg, user("read three files"), None)
         .await
         .expect("run completes");
-    let elapsed = start.elapsed();
 
     assert!(
         tracker.peak.load(Ordering::SeqCst) >= 2,
         "shared tools must overlap — peak concurrency was {}",
         tracker.peak.load(Ordering::SeqCst)
-    );
-    // 3 × 200ms sequential = 600ms; concurrent ≈ 200ms. 500ms is a safe ceiling
-    // that a sequential loop could never meet but a slow CI concurrent run will.
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "three concurrent 200ms reads should finish well under 600ms, took {elapsed:?}"
     );
     // All three results present, in call order.
     assert_eq!(

@@ -91,7 +91,12 @@ fn open_gate(url: &str, concurrency: usize, gate_dir: &PathBuf) {
     std::env::set_var("OCEAN_LOCAL_GATE_DIR", gate_dir);
 }
 
-async fn one_request(cfg: &ProbeConfig, scenario: &str, request: usize) -> Row {
+async fn one_request(
+    cfg: &ProbeConfig,
+    provider: &OpenAiProvider,
+    scenario: &str,
+    request: usize,
+) -> Row {
     let model = Model::openai_compat(&cfg.provider, &cfg.model, &cfg.url, 32_768, 256);
     let options = StreamOptions {
         api_key: Some("local".into()),
@@ -115,10 +120,7 @@ async fn one_request(cfg: &ProbeConfig, scenario: &str, request: usize) -> Row {
     };
     let start = Instant::now();
     // `stream` returns once the response headers are in.
-    match OpenAiProvider::new()
-        .stream(&model, &context, &options)
-        .await
-    {
+    match provider.stream(&model, &context, &options).await {
         Err(e) => row.error = Some(e.to_string()),
         Ok(mut stream) => {
             row.headers_ms = Some(start.elapsed().as_millis());
@@ -155,13 +157,17 @@ async fn one_request(cfg: &ProbeConfig, scenario: &str, request: usize) -> Row {
 
 /// Cold request, warm request, then `concurrency` requests at once.
 async fn run_probe(cfg: &ProbeConfig) -> Report {
+    // One for all requests: the time to build it would count as waiting for the
+    // server, and would start the concurrent requests one after another.
+    let provider = &OpenAiProvider::new();
     let mut rows = vec![
-        one_request(cfg, "cold", 1).await,
-        one_request(cfg, "warm", 1).await,
+        one_request(cfg, provider, "cold", 1).await,
+        one_request(cfg, provider, "warm", 1).await,
     ];
-    let concurrent =
-        futures::future::join_all((1..=cfg.concurrency).map(|i| one_request(cfg, "concurrent", i)))
-            .await;
+    let concurrent = futures::future::join_all(
+        (1..=cfg.concurrency).map(|i| one_request(cfg, provider, "concurrent", i)),
+    )
+    .await;
 
     // A server that runs one request at a time makes the last one wait for an
     // earlier one to finish before its own first token.
@@ -390,9 +396,7 @@ async fn the_probe_measures_a_stub_server() {
         }
         for r in &report.rows {
             let sane = r.error.is_none()
-                // Headers come before the prefill wait. Compared with this row's own first token,
-                // not a fixed time: a busy machine can read the headers late.
-                && r.headers_ms < r.first_token_ms
+                && r.headers_ms <= r.first_token_ms
                 && r.headers_ms.is_some()
                 && r.first_token_ms.is_some_and(|f| f >= PREFILL.as_millis())
                 && r.total_ms >= r.first_token_ms.unwrap_or(u128::MAX)
@@ -401,6 +405,13 @@ async fn the_probe_measures_a_stub_server() {
             if !sane {
                 failures.push(format!("serial={serial}: insane row {r:?}"));
             }
+        }
+        // The stub sends its headers before the prefill wait. A busy machine can read them
+        // as late as the first token, but not every time.
+        let headers_first =
+            |r: &Row| r.headers_ms.map(|h| h + PREFILL.as_millis() / 2) < r.first_token_ms;
+        if !report.rows.iter().any(headers_first) {
+            failures.push(format!("serial={serial}: no headers before the token"));
         }
         if report.serialized != Some(serial) {
             failures.push(format!("serial={serial}: verdict {:?}", report.serialized));

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 # 1. Build the WASM app with Trunk, no content hashes so filenames are stable
 #    and the side panel HTML can reference them directly.
-trunk build --release --filehash false
+trunk build --release --locked --filehash false
 
 # 2. Assemble the extension bundle under extension/dist/.
 EXT=extension

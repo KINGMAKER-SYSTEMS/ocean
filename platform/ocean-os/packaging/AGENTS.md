@@ -9,9 +9,7 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 - `npm/` — the `@kingmaker-systems/ocean` npm wrapper package: prebuilt
   `ocean` (TUI) + `ocean-daemon` binaries for macOS arm64, published to
   GitHub Packages by the active monorepo workflow at
-  `../../.github/workflows/release.yml` on stable-tag push or dispatch. The nested
-  `.github/workflows/release.yml` remains for the original-repository
-  migration and is not discovered by the monorepo's GitHub Actions runner.
+  `../../.github/workflows/release.yml` on stable-tag push or dispatch.
 - `about.toml`, `about.hbs`, and `generate-license-inventory.sh` — pinned,
   fail-closed generation of the full-text dependency-license inventory shipped
   in both release formats.

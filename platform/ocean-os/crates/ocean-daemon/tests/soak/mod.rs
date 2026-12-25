@@ -1,7 +1,7 @@
 //! Soak harness core: fault injection with silent-stall detection (#2218,
 //! part of #2199 / roadmap R5).
 //!
-//! Spawns the REAL `ocean-daemon` binary on an ephemeral loopback port with a
+//! Spawns the REAL `ocean-daemon` binary on a free loopback port with a
 //! disposable state directory, fronted by a loopback Chat Completions stub (no
 //! network, no paid calls, no real models). A [`Schedule`] injects exactly one
 //! [`Fault`] at a time; after each fault the harness submits the next turn and
@@ -11,9 +11,12 @@
 //!
 //! The step loop counts virtual seconds, never reads the wall clock to decide
 //! when a fault fires, and is seeded, so the same code serves the short default
-//! (120s, one fault per 30s) and long runs set by `OCEAN_SOAK_SECS` /
-//! `OCEAN_SOAK_INTERVAL_SECS`.
+//! (every kind of fault once, no waiting) and long runs in real time, set by
+//! `OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS`.
 #![allow(dead_code)]
+
+#[path = "../loopback/mod.rs"]
+mod loopback;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -37,7 +40,8 @@ use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-pub const DEFAULT_SOAK_SECS: u64 = 120;
+/// Room for one fault of every kind.
+pub const DEFAULT_SOAK_SECS: u64 = 150;
 pub const DEFAULT_SOAK_INTERVAL_SECS: u64 = 30;
 /// How long after a fault the next progress event (or alert) may take.
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(20);
@@ -449,17 +453,6 @@ impl Fault for SleepWakeFault {
     }
 }
 
-/// Placeholder: injects nothing, so the session must simply keep going.
-pub struct NoopFault(pub FaultKind);
-
-#[async_trait::async_trait(?Send)]
-impl Fault for NoopFault {
-    fn kind(&self) -> FaultKind {
-        self.0
-    }
-    async fn inject(&self, _env: &FaultEnv<'_>) {}
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedFault {
     pub offset_secs: u64,
@@ -471,7 +464,6 @@ pub struct Schedule {
     pub seed: u64,
     pub duration_secs: u64,
     pub interval_secs: u64,
-    pub kinds: Vec<FaultKind>,
 }
 
 fn env_secs(name: &str, default: u64) -> u64 {
@@ -490,7 +482,6 @@ impl Schedule {
             seed,
             duration_secs,
             interval_secs,
-            kinds: FaultKind::ALL.to_vec(),
         }
     }
 
@@ -502,17 +493,22 @@ impl Schedule {
         )
     }
 
-    /// One fault per interval at distinct offsets, kinds drawn from the seed.
+    /// One fault per interval at distinct offsets. The seed sets the order, and
+    /// every kind comes once before any comes again.
     pub fn plan(&self) -> Vec<PlannedFault> {
         let step = self.interval_secs.max(1);
         let mut state = self.seed;
+        let mut kinds = Vec::new();
         let mut plan = Vec::new();
         let mut offset = step;
-        while offset < self.duration_secs && !self.kinds.is_empty() {
-            let pick = splitmix64(&mut state) as usize % self.kinds.len();
+        while offset < self.duration_secs {
+            if kinds.is_empty() {
+                kinds.extend(FaultKind::ALL);
+            }
+            let pick = splitmix64(&mut state) as usize % kinds.len();
             plan.push(PlannedFault {
                 offset_secs: offset,
-                kind: self.kinds[pick],
+                kind: kinds.swap_remove(pick),
             });
             offset += step;
         }
@@ -531,9 +527,9 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// How the step loop spends real time per virtual second.
 #[derive(Debug, Clone, Copy)]
 pub enum Pacing {
-    /// Sleep one real second per step (soak runs).
+    /// Sleep one real second per step (the long soak).
     Real,
-    /// No sleeping (fast fault tests).
+    /// No sleeping (every other test).
     Instant,
 }
 
@@ -950,9 +946,8 @@ pub struct DaemonControl {
 }
 
 impl DaemonControl {
-    /// Spawn and wait for identity. `None` when the daemon exited first (the
-    /// port reserved for it was taken by a parallel harness).
-    async fn start(spec: DaemonSpec, client: reqwest::Client) -> Option<Self> {
+    /// Spawn and wait for identity.
+    async fn start(spec: DaemonSpec, client: reqwest::Client) -> Self {
         let control = Self {
             base: format!("http://{}", spec.addr),
             process: Mutex::new(spec.spawn()),
@@ -960,7 +955,8 @@ impl DaemonControl {
             client,
             generation: AtomicUsize::new(0),
         };
-        control.wait_ready().await.then_some(control)
+        assert!(control.wait_ready().await, "real ocean-daemon exited");
+        control
     }
 
     pub fn pid(&self) -> u32 {
@@ -1190,26 +1186,13 @@ impl Harness {
             .no_proxy()
             .build()
             .expect("HTTP client");
-        let mut started = None;
-        for _attempt in 0..3 {
-            let reservation =
-                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve daemon port");
-            let addr = reservation.local_addr().unwrap();
-            drop(reservation);
-            let spec = DaemonSpec {
-                root: root.clone(),
-                addr,
-                member: format!("soak-{}", uuid::Uuid::new_v4()),
-                provider_url: provider_url.clone(),
-            };
-            // The port reserved above can be taken by a parallel harness before
-            // the daemon binds it: pick a new one and try again.
-            if let Some(daemon) = DaemonControl::start(spec, client.clone()).await {
-                started = Some(daemon);
-                break;
-            }
-        }
-        let daemon = started.expect("real ocean-daemon failed to start");
+        let spec = DaemonSpec {
+            root: root.clone(),
+            addr: loopback::free_address(),
+            member: format!("soak-{}", uuid::Uuid::new_v4()),
+            provider_url,
+        };
+        let daemon = DaemonControl::start(spec, client.clone()).await;
 
         Self {
             base: daemon.base.clone(),

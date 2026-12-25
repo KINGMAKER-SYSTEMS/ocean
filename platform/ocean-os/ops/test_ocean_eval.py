@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ocean_eval as runner
 
@@ -169,6 +171,24 @@ class EvaluationTest(unittest.TestCase):
                 runner.mutate(4780, "qa01-disposable", "/v1/agent/turns", {})
             self.assertEqual(request.call_count, 1)
             self.assertEqual(request.call_args.args[1:], ("GET", "/v1/identity"))
+
+    def test_a_daemon_that_listens_before_it_answers_is_waited_for(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def answer_late():
+                time.sleep(2.5)
+                with listener.accept()[0] as connection, connection.makefile("rwb") as stream:
+                    for _ in range(2):
+                        while stream.readline() != b"\r\n":
+                            pass
+                        body = b'{"member_id": "m", "service": "ocean-daemon", "rev": "r"}'
+                        stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+                        stream.flush()
+
+            server = threading.Thread(target=answer_late, daemon=True)
+            server.start()
+            child = Mock(poll=Mock(return_value=None))
+            self.assertEqual(runner.wait_for_daemon(child, listener.getsockname()[1], "m"), "r")
+            server.join()
 
     def test_daemon_process_environment_excludes_ambient_profile_and_credentials(self):
         with patch.dict(os.environ, {"OCEAN_CONFIG_DIR": "/live", "OPENAI_API_KEY": "live",
