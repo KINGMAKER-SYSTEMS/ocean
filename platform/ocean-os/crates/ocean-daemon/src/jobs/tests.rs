@@ -455,9 +455,16 @@ fn session_file(fixture: &Fixture) -> PathBuf {
 async fn a_job_whose_runner_was_killed_is_lost_once() {
     let mut fixture = Fixture::new().await;
     let turn = fixture.turn(fixture.chat, None);
-    let command = "echo begun; echo $PPID > runner; echo $$ > pid; sleep 5";
+    let command = "echo $PPID > runner; echo $$ > pid; echo begun; sleep 5";
     let number = fixture.start(&turn, command).await;
     let (runner, pid) = (fixture.line("runner").await, fixture.line("pid").await);
+    // What the runner has not saved by then is lost with it.
+    let id = fixture.job(number).await.unwrap().id;
+    let folder = fixture.jobs().place.as_ref().unwrap().folder(number, id);
+    wait_for("what the command printed", async || {
+        (folder.printed(Stream::Out) > 0).then_some(())
+    })
+    .await;
     // SAFETY: the runner is a child of this process, which has not reaped it.
     unsafe { libc::kill(runner.parse().unwrap(), libc::SIGKILL) };
     let job = fixture.ended(number).await;
