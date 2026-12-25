@@ -260,10 +260,12 @@ impl Front<'_> {
         self.say(format!("`{name}` is removed"));
         // First, so that no sign-in that still waits can save a login afterwards.
         self.tell_daemon(&[]).await;
-        let shared = |place: &String| others.iter().any(|e| address(e).as_ref() == Some(place));
+        let logins = Logins::in_dir(&self.config_dir);
+        let mut others = others.into_iter().filter_map(address);
+        let mut shared = |place: &String| others.any(|other| logins.are_one(place, &other));
         let place = entry.first().and_then(|entry| address(entry));
         if let Some(place) = place.filter(|place| !shared(place)) {
-            if Logins::in_dir(&self.config_dir).remove(&place).await? {
+            if logins.remove(&place).await? {
                 self.say("Its login is forgotten.");
             }
         }

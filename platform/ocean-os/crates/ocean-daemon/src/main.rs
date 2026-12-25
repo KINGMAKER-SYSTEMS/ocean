@@ -1861,6 +1861,8 @@ async fn main() -> anyhow::Result<()> {
         plugin_shutdown.finish_turn_hooks(),
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    // Last, because the connections to tool servers go on until now.
+    ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
     Ok(())
 }
@@ -18646,7 +18648,7 @@ mod tests {
             .expect("Antigravity CLI status");
         assert!(matches!(
             status,
-            "signed in" | "not signed in" | "CLI unavailable"
+            "signed in" | "not signed in" | "no answer" | "CLI unavailable"
         ));
         assert_eq!(antigravity["ready"], status == "signed in");
         let Json(selected) = model_set(
@@ -18662,10 +18664,10 @@ mod tests {
                 json!({"ok": true, "provider": "antigravity", "model": "auto"})
             ),
             _ => {
-                let message = if status == "not signed in" {
-                    "native antigravity CLI is not signed in"
-                } else {
-                    "native antigravity CLI executable is unavailable"
+                let message = match status {
+                    "not signed in" => "native antigravity CLI is not signed in",
+                    "no answer" => "native antigravity CLI did not say in time who is signed in",
+                    _ => "native antigravity CLI executable is unavailable",
                 };
                 assert_eq!(selected, json!({"ok": false, "error": message}));
                 assert_eq!(state.runtime.current_model(), (provider, model));

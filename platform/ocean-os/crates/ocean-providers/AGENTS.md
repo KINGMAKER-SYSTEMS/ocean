@@ -115,7 +115,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   (`STATUS_FRESH_FOR`): the catalog asks several times per `/v1/models`, and
   `grok models` can take seconds where it reaches xAI. Signing in or out
   through the CLI shows within that window. A probe that gives no answer in
-  time keeps the last status, because a busy machine says nothing about a login.
+  time keeps what the program said last, because a busy machine says nothing about
+  a login. Without an earlier answer the status is `NoAnswer`: the route is not
+  ready, but a turn that has no other route tries it.
   Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
   `grok-4.6` and `grok-4.5`; Cursor and Antigravity advertise their CLI-owned `auto` models.
   Bare `auto` selects Cursor. Use `antigravity/auto` for Antigravity.

@@ -3228,20 +3228,21 @@ impl AgentRuntime {
     /// reason.
     fn preflight_error_for(snapshot: &RuntimeState) -> Option<String> {
         let readiness = snapshot.provider_config.readiness();
-        if readiness.ok {
-            return None;
-        }
+        (!readiness.ok).then(|| Self::unready_detail(&readiness))
+    }
 
+    /// Why a route is not ready.
+    fn unready_detail(readiness: &ProviderReadiness) -> String {
         let detail = readiness
             .error
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "provider is not ready".to_string());
-        Some(format!(
+        format!(
             "provider readiness failed for provider {} model {}: {detail}",
             readiness.provider.as_str(),
             readiness.model
-        ))
+        )
     }
 
     fn initialize_admitted_route(
