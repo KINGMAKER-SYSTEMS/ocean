@@ -521,6 +521,7 @@ mod tests {
         ".pypirc",
         ".git-credentials",
         "auth.json",
+        "mcp-logins.json",
         "server.pem",
         "server.key",
         "cert.p12",

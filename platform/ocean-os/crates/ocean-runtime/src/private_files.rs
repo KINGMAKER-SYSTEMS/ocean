@@ -202,7 +202,8 @@ pub fn is_private_path(path: &Path) -> bool {
     let name = fold_case(name);
     match name.as_str() {
         ".env.example" | ".env.sample" | ".env.template" => false,
-        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json" => true,
+        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json"
+        | "mcp-logins.json" => true,
         _ => {
             name.starts_with(".env.")
                 || [".pem", ".key", ".p12", ".pfx"]

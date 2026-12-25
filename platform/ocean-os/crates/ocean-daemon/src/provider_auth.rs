@@ -13,6 +13,8 @@
 //! | `DELETE /v1/auth/providers/{provider}/login/{attempt_id}` | cancels a pending attempt |
 //! | `POST /v1/auth/providers/{provider}/logout` | clears credentials and reports remote revocation status |
 //!
+//! `?account=<label>` on login and logout names a backup login of the provider.
+//!
 //! Every route is operator-authenticated through the same fail-closed
 //! principal as room authority mutations ([`crate::room_operator`]): a Cookie
 //! header or foreign Origin is refused on shape, a missing key file is 503.
@@ -32,12 +34,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
 use ocean_oauth::{OAuthProvider, PublicationFence};
-use ocean_providers::{CredentialOrigin, ProviderEnv, ProviderId};
+use ocean_providers::{
+    CredentialOrigin, HealthStore, HealthTable, LoginKey, ProviderEnv, ProviderId, UnreadyReason,
+};
 use serde_json::{json, Value};
 
 use crate::room_agent_authority::ApiError;
@@ -193,6 +197,8 @@ fn failure_code(error: &anyhow::Error) -> &'static str {
         "state_mismatch"
     } else if text.contains("token exchange failed") || text.contains("accountId") {
         "exchange_failed"
+    } else if text.contains("already signed in") {
+        "same_account"
     } else if text.contains("auth file") || text.contains("auth dir") {
         "write_failed"
     } else {
@@ -232,6 +238,16 @@ fn provider_from_path(raw: &str) -> Result<OAuthProvider, ApiError> {
     OAuthProvider::from_label(raw).ok_or(ApiError::not_found("unknown_provider"))
 }
 
+/// `None` is the main login.
+fn check_account(account: Option<&str>) -> Result<(), ApiError> {
+    match account {
+        Some(label) if !ocean_oauth::valid_account_label(label) => {
+            Err(ApiError::bad_request("invalid_account"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn provider_id(provider: OAuthProvider) -> ProviderId {
     match provider {
         OAuthProvider::Claude => ProviderId::ClaudeCode,
@@ -264,25 +280,21 @@ const CREDENTIALED_PROVIDERS: [ProviderId; 13] = [
     ProviderId::OpenAiCompatible,
 ];
 
-fn account_statuses(
-    env: &ProviderEnv,
-    provider: &ProviderId,
-    cooling: &[ocean_agent::CoolingAccount],
-) -> Vec<Value> {
+fn account_statuses(env: &ProviderEnv, provider: &ProviderId, health: &HealthTable) -> Vec<Value> {
     ocean_providers::provider_accounts(env, provider)
         .into_iter()
         .map(|account| {
-            let (status, resets_in_secs) =
-                if ocean_agent::account_is_rejected(provider.as_str(), &account) {
+            let login = LoginKey::new(provider, &account.credential.secret);
+            let (status, resets_in_secs) = match health.login_refusal(&login) {
+                // It stays the provider's last word when the rest is over.
+                Some(refusal) if refusal.reason == UnreadyReason::Unauthenticated => {
                     ("rejected", None)
-                } else if let Some(row) = cooling
-                    .iter()
-                    .find(|row| row.provider == provider.as_str() && row.account == account.label)
-                {
-                    ("resting", Some(row.resets_in_secs))
-                } else {
-                    ("ready", None)
-                };
+                }
+                Some(refusal) if !health.left(refusal).is_zero() => {
+                    ("resting", Some(health.left(refusal).as_secs()))
+                }
+                _ => ("ready", None),
+            };
             json!({
                 "account": account.label,
                 "status": status,
@@ -295,15 +307,53 @@ fn account_statuses(
 /// Non-secret login pools keyed by the provider ids used in model routes.
 pub(crate) fn provider_account_statuses(
     env: &ProviderEnv,
-    cooling: &[ocean_agent::CoolingAccount],
 ) -> std::collections::BTreeMap<String, Vec<Value>> {
+    let health = HealthStore::for_env(env).table();
     CREDENTIALED_PROVIDERS
         .iter()
         .filter_map(|provider| {
-            let accounts = account_statuses(env, provider, cooling);
+            let accounts = account_statuses(env, provider, &health);
             (!accounts.is_empty()).then(|| (provider.as_str().to_owned(), accounts))
         })
         .collect()
+}
+
+/// A login whose plan or balance is used up, by its label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpentLogin {
+    pub(crate) provider: String,
+    pub(crate) account: String,
+    pub(crate) since_ms: i64,
+    pub(crate) until_ms: i64,
+}
+
+/// The logins that rest because their plan is used up. One that was only asked too
+/// often is not among them.
+pub(crate) fn spent_logins(env: &ProviderEnv) -> Vec<SpentLogin> {
+    let health = HealthStore::for_env(env).table();
+    let mut spent = Vec::new();
+    if !health.any_rests() {
+        return spent;
+    }
+    for provider in &CREDENTIALED_PROVIDERS {
+        for account in ocean_providers::provider_accounts(env, provider) {
+            let login = LoginKey::new(provider, &account.credential.secret);
+            let refusal = health.login_refusal(&login).filter(|refusal| {
+                let reason = refusal.reason;
+                matches!(
+                    reason,
+                    UnreadyReason::QuotaExhausted | UnreadyReason::NoBalance
+                ) && !health.left(refusal).is_zero()
+            });
+            spent.extend(refusal.map(|refusal| SpentLogin {
+                provider: provider.as_str().into(),
+                account: account.label,
+                since_ms: refusal.since * 1_000,
+                until_ms: refusal.ready_again_at * 1_000,
+            }));
+        }
+    }
+    spent
 }
 
 /// Stored OAuth facts and effective runtime credentials are independent. Use
@@ -339,8 +389,8 @@ fn provider_status(logins: &ProviderLogins, provider: OAuthProvider, now_ms: i64
     // when each resting one is expected back. Labels only, never tokens.
     let provider_key = provider_id(provider);
     let env = logins.provider_env();
-    let cooling = ocean_agent::cooling_accounts();
-    let accounts = account_statuses(&env, &provider_key, &cooling);
+    let health = HealthStore::for_env(&env).table();
+    let accounts = account_statuses(&env, &provider_key, &health);
     json!({
         "provider": provider.label(),
         "label": display_label(provider),
@@ -411,11 +461,7 @@ pub(crate) async fn start_inner(
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
     let provider = provider_from_path(raw_provider).map_err(ApiError::response)?;
-    if account.is_some_and(|label| {
-        !ocean_oauth::valid_account_label(label) || provider == OAuthProvider::ChatGptPlan
-    }) {
-        return Err(ApiError::bad_request("invalid_account").response());
-    }
+    check_account(account).map_err(ApiError::response)?;
     let _operation = logins.operation(provider).lock_owned().await;
 
     // A new login replaces a pending one: cancel it and wait for its task to
@@ -428,14 +474,8 @@ pub(crate) async fn start_inner(
     cancel_and_settle(logins, provider).await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let session = loop {
-        match ocean_oauth::begin(provider, logins.auth_file.clone()).await {
-            Ok(session) => match account {
-                Some(label) => match session.as_backup_account(label) {
-                    Ok(session) => break session,
-                    Err(_) => return Err(ApiError::bad_request("invalid_account").response()),
-                },
-                None => break session,
-            },
+        match ocean_oauth::begin(provider, account, logins.auth_file.clone()).await {
+            Ok(session) => break session,
             Err(_) if superseding && tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -560,15 +600,19 @@ pub(crate) async fn logout_inner(
     logins: &ProviderLogins,
     headers: &HeaderMap,
     raw_provider: &str,
+    account: Option<&str>,
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
     let provider = provider_from_path(raw_provider).map_err(ApiError::response)?;
+    check_account(account).map_err(ApiError::response)?;
+    let account = account.map(str::to_owned);
     let operation = logins.operation(provider).lock_owned().await;
     // Settle a racing login FIRST, so tokens it was about to write land before
     // the removal below rather than after it.
     cancel_and_settle(logins, provider).await;
     let auth_file = logins.auth_file.clone();
-    let outcome = spawn_logout_with_custody(operation, ocean_oauth::logout(provider, auth_file))
+    let logout = async move { ocean_oauth::logout(provider, account.as_deref(), auth_file).await };
+    let outcome = spawn_logout_with_custody(operation, logout)
         .await
         .map_err(|_| ApiError::internal("logout_failed").response())?
         .map_err(|_| {
@@ -612,11 +656,10 @@ pub(crate) async fn list(
     flatten(list_inner(&state.room_operator, &state.provider_logins, &headers).await)
 }
 
-/// Optional query on the login route.
+/// Optional query on the login and logout routes.
 #[derive(Debug, Default, serde::Deserialize)]
-pub(crate) struct LoginQuery {
-    /// Save the login as a backup account with this label instead of
-    /// replacing the main login.
+pub(crate) struct AccountQuery {
+    /// The label of a backup login. Without it the main login is meant.
     account: Option<String>,
 }
 
@@ -624,7 +667,7 @@ pub(crate) struct LoginQuery {
 pub(crate) async fn start(
     State(state): State<AppState>,
     Path(provider): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<LoginQuery>,
+    Query(query): Query<AccountQuery>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     flatten(
@@ -672,10 +715,11 @@ pub(crate) async fn cancel(
     )
 }
 
-/// `POST /v1/auth/providers/{provider}/logout`.
+/// `POST /v1/auth/providers/{provider}/logout[?account=<label>]`.
 pub(crate) async fn logout(
     State(state): State<AppState>,
     Path(provider): Path<String>,
+    Query(query): Query<AccountQuery>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     flatten(
@@ -684,6 +728,7 @@ pub(crate) async fn logout(
             &state.provider_logins,
             &headers,
             &provider,
+            query.account.as_deref(),
         )
         .await,
     )
@@ -767,7 +812,7 @@ mod tests {
             r#"{"openai-chatgpt":{"client_id":"dynamic_agent_client","refresh":"synthetic-refresh","subject":"synthetic-account","ext_agent_host_id":"urn:uuid:synthetic"},"openai-codex":{"access":"synthetic-codex"}}"#,
         ));
         let (status, response) =
-            body(logout_inner(&operator(), &logins, &authed(), "chatgpt").await);
+            body(logout_inner(&operator(), &logins, &authed(), "chatgpt", None).await);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["remote_revocation"], "unconfirmed");
         assert_eq!(response["removed"], true);
@@ -813,7 +858,7 @@ mod tests {
             crate::room_operator::OPERATOR_HEADER,
             HeaderValue::from_static("nope"),
         );
-        let (status, _) = body(logout_inner(&operator, &logins, &wrong, "claude").await);
+        let (status, _) = body(logout_inner(&operator, &logins, &wrong, "claude", None).await);
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         // A browser's ambient cookie is refused on shape, even with the key.
@@ -850,29 +895,61 @@ mod tests {
     }
 
     #[test]
-    fn account_statuses_reuse_failover_order_and_cooling_state() {
-        let (_dir, logins) = logins(Some(
+    fn account_statuses_keep_the_failover_order_and_show_what_rests() {
+        use ocean_providers::{RefusalObservation, SecretString};
+
+        let (dir, logins) = logins(Some(
             r#"{"openai-codex":{"type":"oauth","access":"main-secret","accountId":"acct-main"},
-                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"}}"#,
+                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"},
+                "openai-codex#3":{"type":"oauth","access":"dead-secret"},
+                "openai-codex#4":{"type":"oauth","access":"busy-secret"}}"#,
         ));
-        let cooling = [ocean_agent::CoolingAccount {
-            provider: "openai-codex".into(),
-            account: "main".into(),
-            resets_in_secs: 42,
-            since_ms: 0,
-            until_ms: 42_000,
-            plan_spent: true,
-        }];
+        let mut env = logins.provider_env();
+        let config_dir = dir.path().display().to_string();
+        env.vars.insert("OCEAN_CONFIG_DIR".into(), config_dir);
+        let now = now_ms() / 1_000;
+        for (token, reason, rest, seen_at) in [
+            ("main-secret", UnreadyReason::QuotaExhausted, 42, now),
+            // Its rest is long over, but nothing says that the login works again.
+            (
+                "dead-secret",
+                UnreadyReason::Unauthenticated,
+                60,
+                now - 9_000,
+            ),
+            ("busy-secret", UnreadyReason::RateLimited, 90, now),
+        ] {
+            let login = LoginKey::new(&ProviderId::OpenAiCodex, &SecretString::new(token).unwrap());
+            let seen = RefusalObservation {
+                reason,
+                ready_again_at: Some(seen_at + rest),
+            };
+            HealthStore::for_env(&env)
+                .refused(&login, None, seen, seen_at)
+                .unwrap();
+        }
 
-        let statuses = provider_account_statuses(&logins.provider_env(), &cooling);
-
+        let mut statuses = provider_account_statuses(&env);
+        let accounts = statuses.get_mut("openai-codex").unwrap();
+        accounts[3]["resets_in_secs"].take();
+        let resets_in = accounts[0]["resets_in_secs"].take();
+        assert!((30..=42).contains(&resets_in.as_u64().unwrap()));
         assert_eq!(
             json!(statuses["openai-codex"]),
             json!([
-                {"account":"main", "status":"resting", "resets_in_secs":42},
-                {"account":"2", "status":"ready", "resets_in_secs":null}
+                {"account":"main", "status":"resting", "resets_in_secs":null},
+                {"account":"2", "status":"ready", "resets_in_secs":null},
+                {"account":"3", "status":"rejected", "resets_in_secs":null},
+                {"account":"4", "status":"resting", "resets_in_secs":null}
             ])
         );
+        let spent = SpentLogin {
+            provider: "openai-codex".into(),
+            account: "main".into(),
+            since_ms: now * 1_000,
+            until_ms: (now + 42) * 1_000,
+        };
+        assert_eq!(spent_logins(&env), [spent], "one is used up, one only busy");
         let serialized = serde_json::to_string(&statuses).unwrap();
         for secret in ["main-secret", "backup-secret", "acct-main", "acct-two"] {
             assert!(!serialized.contains(secret));
@@ -882,9 +959,9 @@ mod tests {
     #[tokio::test]
     async fn signed_out_when_the_file_is_absent_and_logout_is_idempotent() {
         let (_dir, logins) = logins(Some(r#"{"claude-code":{"type":"oauth","access":"a"}}"#));
-        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(value["removed"], true);
-        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, value) = body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(value["removed"], false);
         let (_, value) = body(list_inner(&operator(), &logins, &authed()).await);
         assert_eq!(value["providers"][0]["status"], "signed_out");
@@ -894,7 +971,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_providers_and_attempts_are_404() {
         let (_dir, logins) = logins(None);
-        let (status, value) = body(logout_inner(&operator(), &logins, &authed(), "gemini").await);
+        let (status, value) =
+            body(logout_inner(&operator(), &logins, &authed(), "gemini", None).await);
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(value["error"], "unknown_provider");
         let (status, value) = body(poll_inner(
@@ -942,6 +1020,10 @@ mod tests {
                 anyhow::anyhow!("boom").context("failed to finalize auth file /Users/x/auth.json"),
                 "write_failed",
             ),
+            (
+                anyhow::anyhow!("this account is already signed in as `main`"),
+                "same_account",
+            ),
             (anyhow::anyhow!("something else"), "login_failed"),
         ];
         for (error, code) in cases {
@@ -954,7 +1036,7 @@ mod tests {
         let (_dir, logins) = logins(Some(r#"{"claude-code":{"type":"oauth","access":"a"}}"#));
         let (_, started) = body(start_inner(&operator(), &logins, &authed(), "claude", None).await);
         let attempt = started["attempt_id"].as_str().unwrap().to_string();
-        let (_, out) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, out) = body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(out["removed"], true);
         let (_, polled) = body(poll_inner(
             &operator(),
@@ -969,6 +1051,31 @@ mod tests {
             entry.get("claude").is_some_and(|a| a.task.is_none()),
             "the aborted task was taken and awaited, not left detached"
         );
+    }
+
+    #[tokio::test]
+    async fn a_label_names_one_backup_login() {
+        let (_dir, logins) = logins(Some(
+            r#"{"openai-chatgpt":{"type":"oauth","access":"a"},"openai-chatgpt#2":{"type":"oauth","access":"b"}}"#,
+        ));
+        let out = |account| {
+            let logins = logins.clone();
+            async move { body(logout_inner(&operator(), &logins, &authed(), "chatgpt", account).await) }
+        };
+        let (status, value) = out(Some("main")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        let (status, value) = out(Some("2")).await;
+        assert_eq!((status, &value["removed"]), (StatusCode::OK, &json!(true)));
+        let saved = std::fs::read(logins.auth_file.as_ref().unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved["openai-chatgpt"]["access"], "a");
+        assert!(saved.get("openai-chatgpt#2").is_none());
+
+        // The ChatGPT plan takes a backup login too.
+        let started = start_inner(&operator(), &logins, &authed(), "chatgpt", Some("2")).await;
+        let (status, value) = body(started);
+        assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+        cancel_and_settle(&logins, OAuthProvider::ChatGptPlan).await;
     }
 
     #[tokio::test]
@@ -1092,7 +1199,7 @@ mod tests {
             assert!(poll_once(cancel.as_mut()).await.is_pending());
         }
         assert!(logins.attempts().get("claude").unwrap().task.is_none());
-        let logout = logout_inner(&op, &logins, &headers, "claude");
+        let logout = logout_inner(&op, &logins, &headers, "claude", None);
         tokio::pin!(logout);
         assert!(poll_once(logout.as_mut()).await.is_pending());
         release.send(()).unwrap();
@@ -1148,7 +1255,7 @@ mod tests {
             .persist(|| -> anyhow::Result<()> { panic!("superseded writer") })
             .await
             .is_err());
-        body(logout_inner(&op, &logins, &headers, "claude").await);
+        body(logout_inner(&op, &logins, &headers, "claude", None).await);
     }
 
     #[tokio::test]
@@ -1169,7 +1276,7 @@ mod tests {
             "status must not block the executor on custody"
         );
         {
-            let logout = logout_inner(&op, &logins, &headers, "claude");
+            let logout = logout_inner(&op, &logins, &headers, "claude", None);
             tokio::pin!(logout);
             assert!(poll_once(logout.as_mut()).await.is_pending());
         }

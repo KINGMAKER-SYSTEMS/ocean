@@ -614,6 +614,7 @@ fn plain(message: &str) -> String {
     let expected = match expected {
         "a sequence" => "a list",
         "u64" | "usize" => "a whole number",
+        "a nonzero u16" => "a whole number from 1 to 65535",
         "a nonzero u32" => "a whole number above 0",
         table if table.starts_with("struct ") => "a table",
         expected => expected,

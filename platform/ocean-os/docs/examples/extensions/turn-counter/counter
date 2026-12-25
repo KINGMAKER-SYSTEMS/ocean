@@ -3,6 +3,8 @@
 #
 # Ocean and this service exchange one line of JSON at a time over standard input
 # and output, without spaces between its parts. Standard error is for diagnostics.
+# When the input ends, Ocean has ended, and the service has to end as well: nobody
+# else stops it after a crash.
 #
 # $HOME is the service's own data folder. The file "turns" there holds the count
 # and the place of the last event in it: the start of Ocean, the activation of

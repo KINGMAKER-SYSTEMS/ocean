@@ -71,7 +71,7 @@ pub enum LoginTarget {
     /// Codex / ChatGPT subscription OAuth.
     Codex(Option<String>),
     /// ChatGPT plan OAuth for the public Responses API.
-    ChatGptPlan,
+    ChatGptPlan(Option<String>),
 }
 
 /// Sibling surface targeted by `/web` or `/desk`. The handoff opens the
@@ -353,9 +353,10 @@ pub enum Action {
     /// `/web` / `/desk` — open the bound session's chat in a sibling surface.
     /// The app owns the session id and the OS handoff; chat emits the intent.
     OpenInSurface(SurfaceTarget),
-    /// `/beam` — hand the bound session to ANOTHER device: the app resolves
-    /// the session-addressed URL and copies it, then follows up with
-    /// [`Action::BeamReady`] so chat renders the scannable QR + link.
+    /// `/beam` — hand the bound session to ANOTHER device. With a published web
+    /// surface the app copies the session's URL there and follows up with
+    /// [`Action::BeamReady`] so chat renders the scannable QR + link. Without
+    /// one it opens `/connect`.
     BeamSession,
     /// Follow-up to [`Action::BeamSession`] carrying the resolved URL. Chat
     /// owns the QR rendering (pure half-block encoding) and transcript push.
@@ -435,6 +436,10 @@ pub enum Action {
     OpenMemory,
     /// `/rewind` — take back what a turn changed in the project.
     Rewind(super::app::rewind::RewindAction),
+    /// `/connect` — let a phone or laptop use Ocean.
+    Connect(super::app::connect::ConnectAction),
+    /// `/devices` — the connected phones and laptops.
+    Devices(super::app::devices::DevicesAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.
@@ -444,6 +449,9 @@ pub enum Action {
     /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
     /// ask the daemon what it shows.
     Inspect(inspect::Topic),
+    /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
+    /// it says.
+    Mcp(String),
     /// The daemon's answer for the panel opened as number `request`.
     InspectLoaded {
         request: u64,
