@@ -577,7 +577,9 @@ that stands in a chat or in an agent's own text is copied with it.
   change is the same file on disk in several copies and takes no more space, so
   never change anything inside a copy.
 - In a test with 770 MB of data, the first copy took 220 MB and all copies of two
-  weeks together 1.6 GB, almost half of that for `observatory.db`.
+  weeks together 1.6 GB, almost half of that for `observatory.db`. Chats were cut
+  to 200 messages then. A chat that changed is in each copy as a whole, so one of
+  100 MB that is in use every day needs several GB.
 
 ### Put a copy back
 
