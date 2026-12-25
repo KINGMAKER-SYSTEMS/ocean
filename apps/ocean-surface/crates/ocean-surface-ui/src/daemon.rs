@@ -51,8 +51,8 @@ mod unsent;
 pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
-pub(crate) use unsent::{tab_storage, Stand, UnsentHere};
-use unsent::{uuid, Outbox, Reply, Unsent};
+use unsent::{new_id, Outbox, Reply, Unsent};
+pub(crate) use unsent::{tab_storage, UnsentHere};
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -1568,6 +1568,9 @@ pub struct ToolResult {
 struct RequestCancelResponse {
     #[serde(default)]
     ok: bool,
+    /// What the request does now.
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     message: String,
 }
@@ -4589,9 +4592,15 @@ impl Daemon {
         let decision_token = mint_decision_token();
         self.active_decision_token.set(Some(decision_token.clone()));
         let Some(session_id) = session_id else {
-            let id = uuid(&mint_decision_token()).unwrap_or_default();
-            let message = Unsent::first(id, &prompt, client_type, pending_images, echo, is_retry);
-            let (id, _) = self.outbox.begin(message);
+            let id = new_id();
+            self.outbox.begin(Unsent::first(
+                id.clone(),
+                &prompt,
+                client_type,
+                pending_images,
+                echo,
+                is_retry,
+            ));
             let daemon = self.clone();
             spawn_local(async move {
                 let title_hint = session_title_hint(&prompt);
@@ -4704,8 +4713,7 @@ impl Daemon {
                 })
                 .structural_edit_previews = true;
         }
-        // A new message has a new id, even with the words of an older one.
-        let message_id = uuid(&mint_decision_token()).unwrap_or_default();
+        let message_id = new_id();
         let body = AgentTurnRequest {
             message_id: Some(&message_id),
             prompt: &prompt,
@@ -13667,7 +13675,7 @@ mod tests {
             "prompt": "and now?", "client_type": "surface-web", "decision_token": "secret",
         });
         let daemon = wrapper_daemon();
-        daemon.outbox.put(Unsent::new(
+        daemon.outbox.begin(Unsent::new(
             id.into(),
             "s1".into(),
             body.to_string(),
@@ -13713,7 +13721,7 @@ mod tests {
         daemon.streaming.set(true);
         let (body, words) = (body.to_string(), "and now?".to_string());
         let message = Unsent::new(id.into(), "s1".into(), body, words, false);
-        daemon.outbox.put(message);
+        daemon.outbox.begin(message);
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
@@ -13728,7 +13736,7 @@ mod tests {
                         "event_id_prefix": "p", "message_id": id,
                     });
                     let answer = serde_json::from_value(answer).unwrap();
-                    daemon.answered(id, Reply::Ocean(answer));
+                    daemon.answered(&daemon, id, Reply::Ocean(answer));
                 } else {
                     detail.transcript.push(user_entry("and now?"));
                     detail.active_requests = vec![id.into()];
@@ -13770,7 +13778,8 @@ mod tests {
         daemon.streaming.set(true);
         // A retry waits for a timer, which only a browser has.
         daemon.queue_retry_pending.set(true);
-        let (id, _) = daemon.outbox.begin(first_message());
+        daemon.outbox.begin(first_message());
+        let id = daemon.unsent_untracked().unwrap().id;
         (daemon, id)
     }
 
@@ -13780,7 +13789,7 @@ mod tests {
         daemon.halt();
         assert!(!daemon.streaming.get_untracked());
         let unsent = daemon.unsent_untracked().expect("not sent, and it says so");
-        assert_eq!((&unsent.id, unsent.stand), (&id, Stand::Stopped));
+        assert_eq!((&unsent.id, unsent.sending), (&id, false));
         // The request for the chat fails, or it comes back with one.
         daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
         assert_eq!(daemon.take_first(&id), None);
