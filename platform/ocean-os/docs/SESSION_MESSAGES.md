@@ -197,7 +197,8 @@ Still open: 1
 | --- | --- |
 | A turn that Ocean resumes or starts from the queue has nobody to ask, so whatever needs an approval is denied at once | `built` |
 | The same holds for a wake | `planned` |
-| A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device cancels it with everything beneath it, and a restart does not resume it | `built` |
+| A message that a connected device sent stays the work of that device, whoever repeats it. Removing the device while a turn of the message runs cancels it with everything beneath it. After that Ocean neither resumes the message nor starts it from the queue, where it ends as `failed` with `device_not_connected` | `built` |
+| Removing the device also cancels its `waiting` messages with everything beneath them | `planned` |
 | Work can be queued with a list of tools. It holds for the first turn and a resume, whatever the agent lists by then, and what the agent has lost since is lost. No call over HTTP can set it | `built` |
 | Tasks go down only, to a new helper or to one of the sender's own. Questions go up only. So two sessions can never wait for each other | `planned` |
 | Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |

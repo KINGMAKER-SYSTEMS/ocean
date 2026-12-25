@@ -309,6 +309,33 @@ Manual fleet acceptance: with the Claude and Google logins removed from
 `rt-server-2`, an agent job on `rt-server-2` completes one turn on Claude and
 one on Gemini through the mini's daemon.
 
+## Chat titles
+
+A chat is called by its first words until a small model has read them. After the
+first answer Ocean asks for a title of three to seven words, and once more when
+you have written about six messages. So a chat costs two small calls at most, also
+one that began before Ocean had titles.
+
+- Only chats that a person leads get one: never those of the factory, of helpers,
+  of programs or of rooms.
+- The words go to the provider that has just answered in this chat, to its
+  cheapest model that is ready, and to no other provider. A chat on a local model
+  asks that same model. When the provider is not ready, and in a chat on the Grok,
+  Cursor or Antigravity CLI, the first words stay.
+- A call that fails, or takes longer than 20 seconds, is not repeated. A refusal
+  does not change which providers and logins count as ready.
+- A title that you give is never replaced, nor is one that came with a turn (the
+  `title` of `POST /v1/agent/turns`).
+
+Every call writes one line `asked for a title` with the chat's id, the model and
+its tokens into the daemon log, never the title. To switch the calls off, write
+this into `<config_dir>/ocean.toml` and restart the daemon:
+
+```toml
+[titles]
+automatic = false
+```
+
 ## Permissions
 
 Mutating tools are gated unless the operator explicitly enables a trusted mode.
@@ -622,7 +649,8 @@ chat misses one, take it from `replaced-<time>`.
 Turns that programs sent with a `message_id` go back to their state in the copy as
 well. One that ran at that moment and was sent with `on_restart: "resume"` runs once
 more. One that was sent later is unknown, so a program that sends it again starts it
-anew.
+anew. Messages that Ocean had queued at that moment start once more too, even if
+they ran after the copy was made, unless their deadline has passed.
 
 Then start the daemon again:
 

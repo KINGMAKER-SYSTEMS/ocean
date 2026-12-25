@@ -10,8 +10,8 @@ INSTALLERS = tuple(f'platform/ocean-os/{folder}/' for folder in ('ops', 'deploy'
 LINK = re.compile(r'"(\.\./[^"]+)"')
 # A Mac is scarce, so it tests only what may differ there: these paths, and Rust code near a line for one system.
 MAC = tuple(f'platform/ocean-os/{path}' for path in (
-    'Cargo.', 'rust-toolchain', 'crates/ocean-hands/', 'crates/ocean-spawn/', 'integrations/ocean-buddy/',
-    'integrations/ocean-imessage/'))
+    'Cargo.', 'rust-toolchain', 'crates/ocean-hands/', 'crates/ocean-spawn/', 'crates/ocean-walker/',
+    'integrations/ocean-buddy/', 'integrations/ocean-imessage/'))
 MAC_CODE = re.compile(rb'target_os = "(macos|linux)"|target_vendor = "apple"')
 
 

@@ -400,6 +400,7 @@ fn after_restart(row: &SessionMessage, runtime: &AgentRuntime) -> Result<SavedRe
             let (quoted, whole) = turn.quoted_request();
             AgentTurnRequest {
                 prompt: continuation_prompt(&quoted, whole),
+                project_command: None,
                 images: None,
                 create_if_missing: false,
                 model_id: turn.exact_model.clone().or(request.model_id),

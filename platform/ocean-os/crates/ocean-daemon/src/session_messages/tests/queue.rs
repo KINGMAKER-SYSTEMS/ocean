@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use ocean_agent_sdk::ProjectCommandIntent;
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, StopReason,
 };
@@ -378,6 +379,42 @@ async fn a_saved_tool_list_holds_for_the_first_turn_and_after_a_restart() {
     let empty = fixture.enqueue(task(&fixture)).await;
     assert_eq!(fixture.over(empty).await.state, SessionMessageState::Failed);
     assert_eq!(lock(&model.offered).len(), 3);
+}
+
+#[tokio::test]
+async fn a_queued_command_that_was_cut_off_does_not_begin_again() {
+    let mut fixture = Fixture::new().await;
+    let root = canonical_test_workspace(fixture.dir.path());
+    let folder = std::path::Path::new(&root);
+    let commands = folder.join(".claude/commands");
+    std::fs::create_dir(folder.join(".git")).unwrap();
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("review.md"), "Review $ARGUMENTS.").unwrap();
+    let trusted = format!("[[project_compatibility]]\nroot = {root:?}\nsources = ['claude']\n");
+    std::fs::write(folder.join("ocean.toml"), trusted).unwrap();
+    let model = fixture.model(0);
+    let session = Uuid::new_v4();
+    let mut task = fixture.task(session, "/review the door");
+    task.request.on_restart = Some(OnRestart::Resume);
+    task.request.project_command = Some(ProjectCommandIntent {
+        root,
+        name: "/review".into(),
+        arguments: "the door".into(),
+    });
+    let id = fixture.enqueue(task).await;
+    fixture.dispatch();
+    wait_for(async || (!lock(&model.offered).is_empty()).then_some(())).await;
+
+    let owed = fixture.restart().await;
+    assert_eq!(owed.messages, [AgentTurnId(id)]);
+    fixture.model(ALL);
+    take_up(fixture.state.clone(), owed).await;
+    let row = fixture.over(id).await;
+    assert_eq!((row.state, row.attempt), (SessionMessageState::Done, 2));
+    let prompts = fixture.prompts(session);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[0], "Review the door.");
+    assert!(prompts[1].starts_with(CONTINUATION_MARKER), "{prompts:?}");
 }
 
 #[tokio::test]
