@@ -317,6 +317,48 @@ async fn a_clone_uses_the_notes_of_the_registered_copy() {
     }
 }
 
+/// For some folders an older Ocean took another project: the newest of several for one
+/// folder, and that of a folder above a worktree before that of its main checkout.
+#[tokio::test]
+async fn notes_that_an_older_ocean_saved_for_another_project_are_found() {
+    let mut fixture = Fixture::new();
+    for folder in ["twice", "dev"] {
+        std::fs::create_dir(fixture.path(folder)).unwrap();
+    }
+    fixture.repository("dev/app", None);
+    fixture.worktree("dev/app", "dev/linked");
+    fixture.chat("dev/linked", 1);
+    let newest = Project {
+        id: uuid::Uuid::new_v4(),
+        ..fixture.register("twice")
+    };
+    let newest = fixture.runtime.upsert_project(newest, 2).unwrap();
+    let above = fixture.register("dev");
+    fixture.register("dev/app");
+    open_store(&mut fixture.runtime);
+    let store = fixture.runtime.memory_factory.as_ref().unwrap();
+    for (project, text) in [(&newest, "A sour lemon."), (&above, "Lemons are yellow.")] {
+        let old = ocean_memory::SessionMemoryScope::for_project(project.id).into();
+        let (kind, chat) = (ocean_memory::MemoryKind::Fact, uuid::Uuid::nil().into());
+        let mut store = store.lock();
+        store.retain_note(&old, false, text, kind, chat, 0).unwrap();
+    }
+
+    // Only the first start hands them over.
+    for _ in 0..2 {
+        fixture.runtime = fixture.runtime.with_extensions(None).await;
+        for (folder, note) in [("twice", "sour"), ("dev/linked", "yellow")] {
+            let found = Agent::of(&fixture.runtime, &fixture.path(folder)).await;
+            let found = found.recall("lemon").await;
+            assert!(found.contains(note), "{folder}: {found}");
+            assert_eq!(found.lines().count(), 1, "{folder}: {found}");
+        }
+        let agent = Agent::of(&fixture.runtime, &fixture.path("dev")).await;
+        let text = json!({ "text": "Later a lemon fell." });
+        agent.call(0, text).await;
+    }
+}
+
 /// The owner reads names in the list and never the id of a project.
 #[tokio::test]
 async fn a_note_from_an_earlier_address_has_a_readable_project() {

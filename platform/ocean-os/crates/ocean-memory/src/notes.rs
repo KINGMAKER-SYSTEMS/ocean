@@ -148,7 +148,7 @@ impl SqliteMemoryStore {
                 |row| row.get(0),
             )?;
             if !is_home {
-                self.move_in(place, project, &[])?;
+                self.keep_reach(&[(NoteReach(Vec::new()), project, place)])?;
             }
             let mut earlier = self.conn.prepare(
                 "SELECT project, until_seq FROM memory_homes
@@ -168,16 +168,26 @@ impl SqliteMemoryStore {
         Ok(NoteReach(shelves))
     }
 
-    /// The chats that could use `before` have this project and place now, and keep what
-    /// they could use.
-    pub fn keep_reach(&mut self, before: &NoteReach, project: Uuid, place: &str) -> Result<()> {
-        self.move_in(place, project, &before.0)
+    /// Whether a chat has used the notes of a project since Ocean keeps its place.
+    pub fn knows_places(&self) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM memory_homes)";
+        Ok(self.conn.query_row(sql, [], |row| row.get(0))?)
     }
 
-    fn move_in(&mut self, place: &str, project: Uuid, before: &[Shelf]) -> Result<()> {
+    /// The chats that could use each of these have that project and place now, and keep
+    /// what they could use. All of them or none.
+    pub fn keep_reach(&mut self, moved: &[(NoteReach, Uuid, &str)]) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (before, project, place) in moved {
+            Self::move_in(&tx, place, *project, &before.0)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn move_in(tx: &Transaction<'_>, place: &str, project: Uuid, before: &[Shelf]) -> Result<()> {
         let left: Option<Uuid> = tx
             .query_row(
                 "SELECT project FROM memory_homes WHERE place = ?1 AND until_seq IS NULL",
@@ -210,7 +220,6 @@ impl SqliteMemoryStore {
              ON CONFLICT (place, project) DO UPDATE SET until_seq = NULL",
             params![place, project],
         )?;
-        tx.commit()?;
         Ok(())
     }
 

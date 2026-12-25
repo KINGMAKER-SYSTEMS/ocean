@@ -239,7 +239,8 @@ fn a_part_that_becomes_a_project_takes_older_notes_along_and_no_later_one() {
     save(&mut store, &whole, "The product ships on Monday.");
 
     for _ in 0..2 {
-        store.keep_reach(&whole, part, "copy part").unwrap();
+        let moved = (whole.clone(), part, "copy part");
+        store.keep_reach(&[moved]).unwrap();
     }
     let part = store.project_reach(part, Some("copy part")).unwrap();
     save(&mut store, &whole, "The product costs ten.");

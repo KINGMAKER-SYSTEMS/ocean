@@ -406,10 +406,8 @@ impl AgentRuntime {
         {
             return Ok(Vec::new());
         }
-        let mut folders = HashSet::from([root.clone()]);
-        for chat in self.list_sessions(None)? {
-            folders.extend(chat.cwd.or(chat.workspace_root));
-        }
+        let mut folders = self.folders_of_chats()?;
+        folders.insert(root.clone());
         let index = self.project_index()?;
         let root = self.git_projects.read(root).real;
         let folders = folders.into_iter().filter(|folder| {
@@ -424,6 +422,50 @@ impl AgentRuntime {
             .collect())
     }
 
+    fn folders_of_chats(&self) -> anyhow::Result<HashSet<String>> {
+        let chats = self.list_sessions(None)?.into_iter();
+        Ok(chats
+            .filter_map(|chat| chat.cwd.or(chat.workspace_root))
+            .collect())
+    }
+
+    /// An Ocean from before 2026-12-25 kept no places, and took another project for some
+    /// folders: of several for one folder the newest, and for a linked worktree that of
+    /// a folder above before that of its main checkout. The chats there keep the notes
+    /// that they could use. Only before anything else uses the store, and only once:
+    /// later this would hand them newer notes of a project that is not theirs.
+    pub(crate) fn keep_older_notes(&self) -> anyhow::Result<()> {
+        let Some(store) = &self.memory_factory else {
+            return Ok(());
+        };
+        let projects = self.list_projects()?;
+        if projects.is_empty() || store.lock().knows_places()? {
+            return Ok(());
+        }
+        let mut newest = HashMap::new();
+        for project in &projects {
+            if let Ok(root) = Path::new(&project.workspace_root).canonicalize() {
+                newest.entry(root).or_insert(project);
+            }
+        }
+        let mut folders = self.folders_of_chats()?;
+        folders.extend(projects.iter().map(|it| it.workspace_root.clone()));
+        let chats = folders.into_iter().filter_map(|folder| {
+            let place = self.git_projects.read(&folder);
+            let above = place.real.ancestors();
+            let main = place.checkout.iter().map(|it| it.holder.as_path());
+            let named = projects.iter().find(|it| it.workspace_root == folder);
+            let project =
+                named.or_else(|| above.chain(main).find_map(|it| newest.get(it).copied()))?;
+            let notes = NoteProject {
+                id: project.id,
+                place: None,
+            };
+            Some((folder, notes))
+        });
+        self.keep_notes(chats.collect())
+    }
+
     fn keep_notes(&self, chats: Vec<(String, NoteProject)>) -> anyhow::Result<()> {
         let index = self.project_index()?;
         let moved = chats.into_iter().filter_map(|(folder, before)| {
@@ -435,13 +477,14 @@ impl AgentRuntime {
             return Ok(());
         }
         let mut store = self.note_store()?.lock();
-        for (before, now) in moved {
-            let before = store.project_reach(before.id, before.place.as_deref())?;
+        let mut kept = Vec::new();
+        for (before, now) in &moved {
             if let Some(place) = &now.place {
-                store.keep_reach(&before, now.id, place)?;
+                let before = store.project_reach(before.id, before.place.as_deref())?;
+                kept.push((before, now.id, place.as_str()));
             }
         }
-        Ok(())
+        Ok(store.keep_reach(&kept)?)
     }
 
     /// One bounded page of projects: the registered ones, as

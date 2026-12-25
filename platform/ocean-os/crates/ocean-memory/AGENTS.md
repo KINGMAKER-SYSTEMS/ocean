@@ -48,7 +48,8 @@ partitions, and schema compatibility.
   places of the one that it came to. The caller names the place, and all chats with one
   name must have the same project at any time: otherwise two projects read each other's
   notes, each time a chat of the other one comes. `keep_reach` is for chats that get
-  another name for their place.
+  another name for their place. The store of an older Ocean has no row there
+  (`knows_places`), and `keep_older_notes` of ocean-agent makes the first ones.
 - `memory_text` is an FTS5 table that triggers on `memories` keep, so that an older
   Ocean, which writes to `memories` only, keeps it too. It holds the text of live notes
   and is made again when a trigger is missing. Never join it by `rowid`. It is set to

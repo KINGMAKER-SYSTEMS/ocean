@@ -940,6 +940,9 @@ impl AgentRuntime {
         self.capabilities = Arc::new(built.registry);
         self.browser = built.browser;
         self.memory_factory = built.memory_factory;
+        if let Err(error) = self.keep_older_notes() {
+            tracing::warn!(%error, "notes of an older Ocean may not be found");
+        }
         self.tool_servers = Some(built.tool_servers);
         self
     }
