@@ -111,6 +111,7 @@ async fn a_command_that_ends_in_its_call_gives_the_same_result_as_without_a_job(
         json!({"command": "pwd; echo careful >&2; exit 3"}),
         json!({"command": "read line; echo \"[$line]\""}),
         json!({"command": "false | cat"}),
+        json!({"command": "python3 -c 'import sys; sys.exit(-1)'"}),
         json!({"command": "seq 1 20000"}),
         json!({"command": "printf 'a\\0b'"}),
         json!({"command": "kill -9 $$"}),

@@ -192,7 +192,8 @@ impl Group {
                 let mut answer: libc::siginfo_t = std::mem::zeroed();
                 let asked = libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question);
                 (asked == 0 && ENDED.contains(&answer.si_code)).then(|| match answer.si_code {
-                    EXITED => answer.si_status(),
+                    // macOS gives more than the 8 bits that `waitpid` keeps.
+                    EXITED => answer.si_status() & 0xff,
                     _ => -1,
                 })
             };
