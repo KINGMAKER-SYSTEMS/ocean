@@ -495,13 +495,32 @@ outlines without a browser or canvas.
   asked once for each connection and before every repeat, because an older daemon may
   have taken over. That one gets a message once and without an id, and a lost answer is
   an error for the person.
-- An unanswered message is part of the chat: a loaded snapshot keeps its row, what is
-  sent next waits behind it, and Stop ends the repeats. "Remove" takes the row away at
-  once and keeps the id until Ocean has heard that it shall not run. After either, Ocean
-  is told to cancel what it may have started, at the end of the try and whenever the
-  connection is back, whatever chat is open; "Try again" takes a Stop back.
-  `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
-  by itself then. Over 1 MB it is saved without its pictures.
+- Each of these messages has one worker, `Daemon::work`, which does one thing at a time
+  and looks at the message again after everything it has waited for. Nothing else posts
+  the message or sends a cancel for it. The person and the page change the message and
+  call `start`: it wakes the worker, or gives the message one if it rests. So nothing
+  can overtake a try, and no message waits for another.
+- The person decides `wish`: `Send`, `Hold` (after a reload, or after a refusal while
+  another chat was open), `Stop` or `Remove`. `stop` says whether Ocean must still hear
+  of it: `Due`, or `Asked` from before a cancel goes out until its answer is here. "Try
+  again" takes back what is `Due`, never what is `Asked`: then the answer to the cancel
+  decides. Ocean never runs an id again that it has stopped (`spent`), so the same words
+  get a new id. `cancelled` as the answer to the first try since the person sent the
+  message is about an earlier stop; after a lost try it can be a stop on another screen,
+  so the message does not go again, and the app says so.
+- An unanswered message is part of the chat: a loaded snapshot keeps its row, and what
+  is sent next waits behind it. "Sending…" and Stop are there exactly while a worker runs
+  and the wish is `Send`; otherwise "Not sent yet." with "Try again" and "Remove".
+  "Remove" takes the row away at once and keeps the id until Ocean does not run it. If
+  Ocean has the message after all though nobody wants it, it is part of the chat, and
+  only the stop stays in the outbox.
+- `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
+  by itself then but a stop. Every change is saved before the request that it is about.
+  Over 1 MB the message is saved without its pictures. The version before must be able to
+  read it, so `wish` is saved as `stand` with the names of that version.
+- `daemon/unsent/tests.rs` runs the real worker against a model of Ocean, and a test
+  decides when each answer comes or whether it is lost. Add a new order of events there.
+  The random test prints the seed and all that has happened when it fails.
 - A request with a time limit goes through `within` in `device.rs`, which aborts it when
   the time is over. A forgotten request goes out once the network is back, after the
   person was told that it did not.

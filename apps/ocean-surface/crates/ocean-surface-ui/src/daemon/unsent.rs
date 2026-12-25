@@ -72,6 +72,7 @@ enum Stop {
     Asked,
 }
 
+/// How the message has gone out under its present id, if it has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Sent {
     No,

@@ -776,6 +776,20 @@ fn a_new_try_waits_for_the_slow_one() {
 }
 
 #[test]
+fn a_stop_that_was_taken_back_in_time_stops_nothing() {
+    let mut world = World::sending();
+    world.answer("health");
+    world.reach("post");
+    world.stop();
+    world.try_again();
+    world.lose("post");
+    // The try had begun before the last word, so it goes on as if nothing was said.
+    assert_eq!(world.waits_for(), ["health"]);
+    world.end();
+    assert_eq!(world.states(), ["running"]);
+}
+
+#[test]
 fn a_cancel_does_not_overtake_the_message() {
     for removed in [false, true] {
         let mut world = World::sending();
@@ -995,7 +1009,7 @@ impl Random {
 
 #[test]
 fn a_few_thousand_random_orders_end_well() {
-    for seed in 1..=3_000 {
+    for seed in 1..=4_000 {
         // A failure prints all that has happened.
         let mut case = Case(format!("seed {seed}:"));
         let mut random = Random(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
@@ -1004,59 +1018,73 @@ fn a_few_thousand_random_orders_end_well() {
         }
         let mut world = World::new();
         world.send("m0", &[]);
-        for _ in 0..random.below(60) {
+        for _ in 0..random.below(80) {
             something(&mut world, &mut random, &mut case.0);
         }
         world.end();
     }
 }
 
+/// Something that the person, the network or Ocean does.
 fn something(world: &mut World, random: &mut Random, log: &mut String) {
-    let running = |world: &World| {
-        let turns = world.ocean.turns.iter();
-        let running = turns.filter(|(_, turn)| turn.state == "running");
-        running.map(|(id, _)| id.clone()).collect::<Vec<_>>()
-    };
     let calls = world.waits_for();
-    let event = random.below(24);
-    let (open, unsent) = (world.open(), world.unsent());
+    let turns = world.ocean.turns.iter();
+    let running = turns.filter(|(_, turn)| turn.state == "running");
+    let running: Vec<_> = running.map(|(id, _)| id.clone()).collect();
+    let open = world.open();
+    let event = loop {
+        let event = random.below(20);
+        let can_be = match event {
+            0..=3 => world.unsent().is_some() || world.messages.len() < 4,
+            9 | 10 => !running.is_empty(),
+            12.. => !calls.is_empty(),
+            _ => true,
+        };
+        if can_be {
+            break event;
+        }
+    };
     log.push_str(&format!(
-        "\n{event} in {open} with {unsent:?} and {calls:?}"
+        "\n{event} in {open} with {:?} and {calls:?}",
+        world.unsent()
     ));
     match event {
-        0 if world.unsent().is_none() && world.messages.len() < 4 => {
-            let words = format!("m{}", world.messages.len());
-            world.send(&words, &[]);
+        0..=3 => match world.sends() {
+            None => world.send(&format!("m{}", world.messages.len()), &[]),
+            Some(true) => world.stop(),
+            Some(false) if event == 3 => world.remove(),
+            Some(false) => world.try_again(),
+        },
+        4 => world.go_to(if open == "s1" { "s2" } else { "s1" }),
+        5 => {
+            wire(&world.daemon).load(open, None);
+            world.run();
         }
-        1 | 2 => world.stop(),
-        3 | 4 => world.try_again(),
-        5 => world.remove(),
-        6 => world.go_to("s1"),
-        7 => world.go_to("s2"),
-        8 => {
+        6 => {
             for place in 0..calls.len() {
                 if random.below(2) == 0 {
                     world.reach_at(place);
                 }
             }
             world.reload();
-            wire(&world.daemon).load(world.open(), None);
-            world.run();
         }
-        9 => world.come_back(),
-        10 => {
+        7 => {
+            // As the stream does when it opens again.
+            wire(&world.daemon).load(open, None);
+            world.come_back();
+        }
+        8 => {
             let resumes = random.below(2) == 0;
             let knows_ids = random.below(6) != 0;
             world.restart(resumes, knows_ids);
         }
-        11 | 12 if !running(world).is_empty() => {
-            let running = running(world);
+        9 | 10 => {
             let id = &running[random.below(running.len())];
             match random.below(4) {
                 0 => world.stop_elsewhere(id),
                 1 => world.ocean.turns.get_mut(id).unwrap().state = "failed",
                 2 => world.ocean.turns.get_mut(id).unwrap().state = "completed",
-                _ if world.ocean.turns[id].chat == world.open() => {
+                _ if world.ocean.turns[id].chat == open => {
                     // The stream of the open chat.
                     world.daemon.hears_of(std::slice::from_ref(id), true);
                     world.run();
@@ -1064,22 +1092,20 @@ fn something(world: &mut World, random: &mut Random, log: &mut String) {
                 _ => {}
             }
         }
-        13 => {
-            let chat = world.open();
-            if !world.ocean.busy.remove(&chat) {
-                world.ocean.busy.insert(chat);
+        11 => {
+            if !world.ocean.busy.remove(&open) {
+                world.ocean.busy.insert(open);
             }
         }
-        14.. if !calls.is_empty() => {
+        _ => {
             let place = random.below(calls.len());
             log.push_str(&format!(", call {place}"));
             match event {
-                14 | 15 => world.reach_at(place),
-                16..=18 => world.hand_over(place, None),
+                12 | 13 => world.reach_at(place),
+                14..=16 => world.hand_over(place, None),
                 _ => world.answer_at(place),
             }
         }
-        _ => {}
     }
 }
 
