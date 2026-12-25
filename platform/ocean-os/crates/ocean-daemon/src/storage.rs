@@ -164,24 +164,16 @@ struct Keeper {
 
 impl Keeper {
     async fn look(&self) {
-        let Some(mut used) = self.measure().await else {
+        let Some(before) = self.measure().await else {
             return;
         };
         let Some(limit) = self.limit else { return };
+        let mut used = before;
         if used > limit {
-            // A bit more than needed, or the next look would have to start again.
-            let goal = limit - limit / 10;
-            let before = used;
-            for step in &STEPS {
-                if used <= goal {
-                    break;
-                }
-                self.make_room(step).await;
-                let Some(now) = self.measure().await else {
-                    return;
-                };
-                used = now;
-            }
+            let Some(now) = self.stay_below(limit, used).await else {
+                return;
+            };
+            used = now;
             tracing::info!(
                 before,
                 used,
@@ -190,6 +182,57 @@ impl Keeper {
             );
         }
         self.report.over_the_limit.store(used > limit, Relaxed);
+    }
+
+    /// Goes on only until the rest fits, and returns what it takes up. `None` when the
+    /// daemon stops.
+    async fn stay_below(&self, limit: u64, mut used: u64) -> Option<u64> {
+        // What packing the undo record can free. That is possible once in a look, so it
+        // comes last, and until then this counts as free.
+        let mut unused = 0;
+        let mut steps = STEPS.iter();
+        while used.saturating_sub(unused) > limit {
+            let Some(step) = steps.next() else { break };
+            self.make_room(step).await;
+            if let Some(now) = self.shorten_undo(step).await {
+                // For less than this, packing is not worth its work.
+                unused = if now > limit / 100 { now } else { 0 };
+            }
+            used = self.measure().await?;
+        }
+        let Some(undo) = self.undo.as_ref().filter(|_| unused > 0) else {
+            return Some(used);
+        };
+        let packed = undo.pack().await.map_err(Into::into);
+        let failed = packed.is_err();
+        warn("undo record", packed);
+        used = self.measure().await?;
+        if failed {
+            // It needs some room itself, so the other parts have to make it.
+            for step in steps {
+                if used <= limit {
+                    break;
+                }
+                self.make_room(step).await;
+                used = self.measure().await?;
+            }
+        }
+        Some(used)
+    }
+
+    /// Drops the names of old undo data, and returns how many bytes no longer have one.
+    /// `None` when `step` changes nothing about that.
+    async fn shorten_undo(&self, step: &Step) -> Option<u64> {
+        let age = match step {
+            // Only what is too old anyway.
+            Step::Build => Duration::MAX,
+            Step::OlderThan(age) => *age,
+        };
+        let undo = self.undo.as_ref().filter(|_| age >= DAY)?;
+        let unused = undo.shorten(age).await;
+        unused
+            .inspect_err(|error| tracing::warn!(%error, "the undo record could not be shortened"))
+            .ok()
     }
 
     /// The bytes that count towards the limit. `None` when the daemon stops.
@@ -218,6 +261,7 @@ impl Keeper {
             .ok()?
     }
 
+    /// In every part but the undo record.
     async fn make_room(&self, step: &Step) {
         let age = match step {
             Step::Build => {
@@ -249,10 +293,6 @@ impl Keeper {
         let copies =
             move || snapshot::remove_before(&places.copies, cutoff, &|| stop.is_cancelled());
         warn("copies", blocking(copies).await);
-        // The last, because Git needs some room to let go of anything.
-        if let Some(undo) = self.undo.as_ref().filter(|_| age >= DAY) {
-            warn("undo record", undo.keep_only(age).await.map_err(Into::into));
-        }
     }
 }
 

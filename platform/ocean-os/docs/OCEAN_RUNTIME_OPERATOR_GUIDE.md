@@ -364,10 +364,13 @@ is in effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
-  so a mistake cannot send work or text somewhere else.
+  so a mistake cannot send work or text somewhere else. Without a readable
+  `[storage]` there is no [limit](OPERATIONS.md#disk-space), and so there is none when
+  an unknown section may stand for it.
 - Two servers with one `name`, or two grants for one `root`, are both left out.
 - A file that is not TOML when the daemon starts: it uses the last good copy, but
-  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
+  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries, nor its
+  `[storage]`.
   Without a copy none of the settings are in effect. The daemon renews the copy at
   each start and each turn, in Ocean's state folder under `settings/`.
 - `on_failure = "block"` on a hook says that nothing may happen without it. While

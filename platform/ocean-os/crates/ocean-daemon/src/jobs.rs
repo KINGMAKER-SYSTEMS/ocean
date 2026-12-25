@@ -420,46 +420,64 @@ impl Jobs {
 
     /// Delete what jobs printed a week ago, and folders that no job has.
     pub(crate) async fn clean_up(self: &Arc<Self>) {
-        let week = Duration::from_secs(u64::from(LOG_DAYS) * 24 * 60 * 60);
-        self.delete_older(week, SessionMessageStore::old_jobs).await;
+        self.clean(|jobs, place| {
+            let week = Duration::from_secs(u64::from(LOG_DAYS) * 24 * 60 * 60);
+            jobs.delete_before(place, week, SessionMessageStore::old_jobs)?;
+            jobs.delete_strays(place, week)
+        })
+        .await;
     }
 
-    /// The same for what is older than `age`, but nothing that its chat has not read.
+    /// Delete what jobs printed longer ago than `age`, if their chats have read it.
     pub(crate) async fn clean_up_read(self: &Arc<Self>, age: Duration) {
-        self.delete_older(age, SessionMessageStore::read_jobs).await;
+        let read = SessionMessageStore::read_jobs;
+        self.clean(move |jobs, place| jobs.delete_before(place, age, read))
+            .await;
     }
 
-    async fn delete_older(
-        self: &Arc<Self>,
+    fn delete_before(
+        &self,
+        place: &Place,
         age: Duration,
         jobs_before: fn(&SessionMessageStore, i64) -> StoreResult<Vec<Job>>,
+    ) -> anyhow::Result<()> {
+        let before = (Utc::now() - age).timestamp_millis();
+        let old = jobs_before(&lock(&self.store), before)?;
+        for job in old {
+            self.delete(&job, &place.folder(job.number, job.id));
+        }
+        Ok(())
+    }
+
+    /// Delete the folders that no job has. After `ocean restore` the command of one
+    /// can still run.
+    fn delete_strays(&self, place: &Place, age: Duration) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(&place.root).into_iter().flatten() {
+            let entry = entry?;
+            let Some(number) = entry.file_name().to_str().and_then(number_of) else {
+                continue;
+            };
+            let job = lock(&self.store).job(number)?;
+            let is_its = |job: Job| place.folder(number, job.id).path() == entry.path();
+            let changed = entry.metadata()?.modified()?;
+            let is_old = SystemTime::now()
+                .duration_since(changed)
+                .is_ok_and(|since| since > age);
+            if is_old && !job.is_some_and(is_its) && !Folder::at(entry.path()).is_running() {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn clean(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self, &Place) -> anyhow::Result<()> + Send + 'static,
     ) {
         let jobs = Arc::clone(self);
-        let cleaned = spawn_blocking(move || -> anyhow::Result<()> {
-            let Some(place) = &jobs.place else {
-                return Ok(());
-            };
-            let before = (Utc::now() - age).timestamp_millis();
-            let old = jobs_before(&lock(&jobs.store), before)?;
-            for job in old {
-                jobs.delete(&job, &place.folder(job.number, job.id));
-            }
-            for entry in std::fs::read_dir(&place.root).into_iter().flatten() {
-                let entry = entry?;
-                let Some(number) = entry.file_name().to_str().and_then(number_of) else {
-                    continue;
-                };
-                let job = lock(&jobs.store).job(number)?;
-                let is_its = |job: Job| place.folder(number, job.id).path() == entry.path();
-                let changed = entry.metadata()?.modified()?;
-                let is_old = SystemTime::now()
-                    .duration_since(changed)
-                    .is_ok_and(|since| since > age);
-                if is_old && !job.is_some_and(is_its) {
-                    std::fs::remove_dir_all(entry.path())?;
-                }
-            }
-            Ok(())
+        let cleaned = spawn_blocking(move || {
+            let place = jobs.place.as_ref();
+            place.map_or(Ok(()), |place| work(&jobs, place))
         });
         match cleaned.await {
             Ok(Ok(())) => {}

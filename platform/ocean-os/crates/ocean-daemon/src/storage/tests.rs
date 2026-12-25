@@ -118,6 +118,54 @@ impl Ocean {
         Self { folder, keeper }
     }
 
+    fn undo_repository(&self) -> PathBuf {
+        self.keeper.places.state.join("undo/project.git")
+    }
+
+    /// Gives it an undo record with calls that wrote so many files of [`FILE`] bytes, so
+    /// long ago.
+    fn record_undo(&mut self, calls: &[(usize, Duration)]) {
+        let folder = self.keeper.places.state.join("undo");
+        self.keeper.undo = Some(UndoStore::open(&folder, self.folder.path(), &[]).unwrap());
+        let repository = self.undo_repository();
+        let git = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .args([&repository])
+                .args(arguments)
+                .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "Ocean")))
+                .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_EMAIL"), "ocean")))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        fs::create_dir_all(&repository).unwrap();
+        git(&["init", "-q", "--bare"]);
+        let file = self.folder.path().join("noise");
+        for (files, age) in calls {
+            git(&["read-tree", "--empty"]);
+            for number in 0..*files {
+                // Nothing that Git can make smaller.
+                let mut noise = vec![0; FILE as usize];
+                getrandom::fill(&mut noise).unwrap();
+                fs::write(&file, noise).unwrap();
+                let blob = git(&["hash-object", "-w", file.to_str().unwrap()]);
+                let entry = format!("100644,{blob},{number}");
+                git(&["update-index", "--add", "--cacheinfo", &entry]);
+            }
+            let commit = git(&["commit-tree", "-m", "{}", &git(&["write-tree"])]);
+            let began = (Utc::now() - *age).timestamp_millis();
+            git(&["update-ref", &format!("refs/undo/a/b/{began}"), &commit]);
+        }
+        fs::remove_file(file).unwrap();
+        for folder in fs::read_dir(repository.join("objects")).unwrap() {
+            for object in fs::read_dir(folder.unwrap().path()).unwrap() {
+                date_back(&object.unwrap().path(), HOUR * 2);
+            }
+        }
+    }
+
     fn target(&self) -> PathBuf {
         let build = self.folder.path().join(BUILD);
         build.join("src/platform/ocean-os/target")
@@ -211,18 +259,69 @@ async fn the_oldest_goes_first_and_only_until_there_is_room() {
         ocean.deleted().await,
         ["CACHEDIR.TAG", "build-of-the-updater"]
     );
-    // The copies of ten and five days ago, and what a job printed five days ago, but
-    // not what is two days old.
+    // The copy of ten days ago is enough.
     ocean.keeper.limit = Some(ocean.limited() - 1);
-    assert_eq!(
-        ocean.deleted().await,
-        ["copy-1.gz", "copy-2.gz", "job-read"]
-    );
+    assert_eq!(ocean.deleted().await, ["copy-1.gz"]);
+    // What is five days old, but not what is two days old.
+    ocean.keeper.limit = Some(ocean.limited() - FILE / 2);
+    assert_eq!(ocean.deleted().await, ["copy-2.gz", "job-read"]);
     assert!(!ocean.is_over());
     assert_eq!(ocean.deleted().await, [""; 0]);
     // A broken `[storage]` is no reason to delete anything.
     ocean.keeper.limit = None;
     assert_eq!(ocean.deleted().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn what_the_undo_record_can_free_saves_younger_data() {
+    let mut ocean = Ocean::new(temporary(), u64::MAX);
+    ocean.record_undo(&[(1, days(8)), (6, days(5)), (1, HOUR * 2)]);
+    ocean.keeper.look().await;
+    // The build, everything from more than three days ago, and no more.
+    let too_much = 4 + 2 + 1 + 7;
+    ocean.keeper.limit = Some(ocean.limited() - too_much * FILE + FILE / 2);
+    let deleted = ocean.deleted().await;
+    let of_others = |name: &&String| !name.starts_with("pack-") && name.contains(['.', '-']);
+    let deleted: Vec<_> = deleted.iter().filter(of_others).collect();
+    assert_eq!(
+        deleted,
+        [
+            "CACHEDIR.TAG",
+            "build-of-the-updater",
+            "copy-1.gz",
+            "copy-2.gz",
+            "job-read"
+        ]
+    );
+    let undo = ocean.keeper.undo.as_ref().unwrap();
+    let left = undo.size().await.unwrap();
+    assert!((FILE..2 * FILE).contains(&left), "{left}");
+    assert!(!ocean.is_over());
+}
+
+/// Git needs room to pack, and may have none.
+#[tokio::test]
+async fn an_undo_record_that_cannot_be_packed_leaves_it_to_the_others() {
+    let mut ocean = Ocean::new(temporary(), u64::MAX);
+    ocean.record_undo(&[(6, days(8)), (1, HOUR * 2)]);
+    ocean.keeper.look().await;
+    // The undo record, the build and the oldest copy would be enough, and all others
+    // together almost are.
+    ocean.keeper.limit = Some(ocean.limited() - 10 * FILE - FILE / 2);
+    let settings = ocean.undo_repository().join("config");
+    let good = fs::read(&settings).unwrap();
+    // Only packing reads this.
+    fs::write(
+        &settings,
+        [&good[..], b"[gc]\naggressiveWindow = none\n"].concat(),
+    )
+    .unwrap();
+    let deleted = ocean.deleted().await;
+    assert!(deleted.contains(&"copy-4.gz".to_owned()), "{deleted:?}");
+    assert!(ocean.is_over());
+    fs::write(&settings, good).unwrap();
+    ocean.keeper.look().await;
+    assert!(!ocean.is_over());
 }
 
 #[tokio::test]

@@ -208,6 +208,16 @@ impl Folder {
         Ok(())
     }
 
+    /// Whether the runner still lives.
+    pub fn is_running(&self) -> bool {
+        #[cfg(unix)]
+        if let Ok(alive) = File::open(self.0.join(ALIVE)) {
+            let free = lock(&alive, libc::LOCK_SH | libc::LOCK_NB);
+            return free.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+        }
+        false
+    }
+
     pub fn exit(&self) -> Option<End> {
         self.said(EXIT)
     }

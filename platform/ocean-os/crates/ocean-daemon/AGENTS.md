@@ -557,8 +557,9 @@ target.
   `GET /v1/status` (`status.rs`). When everything that `ocean_store::storage` calls
   `limited` needs more than `[storage] limit_gb`, it shortens the age for all of it,
   step by step. It deletes only through the clean-up of each part (`Jobs::clean_up_read`,
-  `UndoStore::keep_only`, `snapshot::remove_before`, ...), which knows what may never
-  go; a new part needs such a function. The build of the updater goes first, under the
+  `UndoStore::shorten`, `snapshot::remove_before`, ...), which knows what may never
+  go; a new part needs such a function. The undo record is packed once at the end of a
+  look, because Git frees nothing that an earlier pack has just written. The build of the updater goes first, under the
   updater's own lock and only with Cargo's `CACHEDIR.TAG`. Without a usable `[storage]`
   nothing is deleted. `status::problems` is the one list of codes, for `/health` too.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon storage` and

@@ -1341,20 +1341,18 @@ async fn old_calls_go_and_the_last_day_stays() {
     world.store.clean(u64::MAX).await.unwrap();
     assert_eq!(kept().await, ["week", "middle", "young"]);
     two_hours_pass();
-    world.store.keep_only(7 * DAY).await.unwrap();
-    assert_eq!(kept().await, ["middle", "young"]);
+    // Two steps right after each other, and one that asks for less than a day.
+    let before = world.store.size().await.unwrap();
+    world.store.shorten(7 * DAY).await.unwrap();
+    let unused = world.store.shorten(Duration::from_secs(60)).await.unwrap();
+    world.store.pack().await.unwrap();
+    assert_eq!(kept().await, ["young"]);
+    assert!((1..before).contains(&unused), "{unused} of {before}");
     two_hours_pass();
     let size = world.store.clean(0).await.unwrap();
     assert_eq!(kept().await, ["young"]);
     assert_eq!(size, world.store.size().await.unwrap());
     assert!(size > 0);
-    two_hours_pass();
-    world
-        .store
-        .keep_only(Duration::from_secs(60))
-        .await
-        .unwrap();
-    assert_eq!(kept().await, ["young"]);
 
     // The next copy goes on from the last one.
     assert_eq!(world.snapshot().await.tree, expected);

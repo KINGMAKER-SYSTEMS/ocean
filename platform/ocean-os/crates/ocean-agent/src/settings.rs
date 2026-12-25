@@ -161,6 +161,8 @@ impl Settings {
         settings.state_dir = state_dir.map(Path::to_owned);
         settings.config.project_compatibility.clear();
         settings.config.project_mcp.clear();
+        // The file may ask for a higher limit, and what is deleted does not come back.
+        settings.config.storage = None;
         for problem in &mut settings.problems {
             problem.line = None; // of the copy
         }
@@ -275,7 +277,7 @@ struct Reader<'d> {
 
 impl<'d> Reader<'d> {
     fn config(&mut self) -> DaemonConfig {
-        self.check_names(TOP_LEVEL, &SECTIONS);
+        let spelled = self.check_names(TOP_LEVEL, &SECTIONS);
         self.check_names("hooks", &HookEvent::ALL.map(HookEvent::as_str));
         self.check_names("mcp", &["server"]);
         self.check_names("delete_guard", &["protect", "keep_children"]);
@@ -348,7 +350,12 @@ impl<'d> Reader<'d> {
                 .table("github", |_: &GithubSection| Ok(()))
                 .unwrap_or_default(),
             titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
-            storage: self.table_or_default("storage", |_: &StorageSection| Ok(())),
+            // Another name may stand for the missing `[storage]`, with a higher limit.
+            storage: if spelled || self.find("storage").is_some() {
+                self.table_or_default("storage", |_: &StorageSection| Ok(()))
+            } else {
+                None
+            },
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -838,6 +845,16 @@ match = ["silent"]
         assert_eq!(limit(""), Some(10_000_000_000));
         assert_eq!(limit("[storage]\nlimit_gb = 40\n"), Some(40_000_000_000));
         assert_eq!(limit("[storage]\nlimit_gb = '40'\n"), None);
+        assert_eq!(limit("[storge]\nlimit_gb = 40\n"), None);
+        assert_eq!(
+            limit("[storge]\nlimit_gb = 1\n[storage]\nlimit_gb = 40\n"),
+            Some(40_000_000_000)
+        );
+        let folders = Folders::new();
+        assert!(folders.start().config.storage.is_some());
+        folders.start_with("[storage]\nlimit_gb = 5\n");
+        let broken = folders.start_with("[storage]\nlimit_gb = 40GB\n");
+        assert!(broken.config.storage.is_none());
         assert!(parsed("[titles]\nautomatc = false\n")
             .config
             .titles

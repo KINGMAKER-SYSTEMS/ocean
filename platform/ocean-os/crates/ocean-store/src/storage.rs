@@ -18,6 +18,9 @@ pub const LOW_DISK: u64 = 5 * GB;
 /// builds them.
 pub const PROGRAMS: &str = ".local/libexec/ocean-daemon";
 pub const BUILD: &str = ".local/share/ocean-daemon";
+/// Below the home folder: what the installers of the browser pool and of the Whisper
+/// server download and make.
+const INSTALLED: &str = ".local/share/ocean";
 /// How the private folders of browsers begin, in the folder for temporary files and
 /// beside the downloads. `ocean-browser` makes and removes them.
 const PRIVATE_BROWSER: &str = "ocean-chrome-";
@@ -33,6 +36,8 @@ pub enum Part {
     SharedBrowser,
     Restored,
     OtherOceans,
+    BrowserPool,
+    Speech,
     Other,
     Copies,
     Undo,
@@ -63,6 +68,16 @@ impl Part {
             Self::OtherOceans => (
                 "copies and jobs of other Oceans",
                 "those Oceans, or you once one is gone",
+                false,
+            ),
+            Self::BrowserPool => (
+                "the browser pool and its virtual machine",
+                "you, with `ops/install-browser-pool.sh --uninstall --purge`",
+                false,
+            ),
+            Self::Speech => (
+                "the models of the Whisper server",
+                "you, with `ops/install-whisper-server.sh --uninstall --purge`",
                 false,
             ),
             Self::Other => ("settings and everything else", "you", false),
@@ -270,6 +285,10 @@ fn parts(places: &Places, home: Option<&Path>) -> Vec<(Part, PathBuf)> {
         parts.push((Part::Programs, home.join(PROGRAMS)));
         parts.push((Part::Programs, home.join(".local/libexec/ocean-tui")));
         parts.push((Part::Build, home.join(BUILD)));
+        let installed = home.join(INSTALLED);
+        parts.push((Part::BrowserPool, installed.join("colima")));
+        parts.push((Part::BrowserPool, installed.join("browser-pool")));
+        parts.push((Part::Speech, installed.join("whisper")));
     }
     let restored = |name: &str| name.starts_with("replaced-") || name.starts_with("restored-");
     let browser = |name: &str| name.starts_with(PRIVATE_BROWSER);
@@ -354,6 +373,13 @@ mod tests {
             home,
             ".local/share/ocean-daemon/src/platform/ocean-os/target/x",
         );
+        for name in [
+            "colima/_lima/_disks/ocean-browsers/datadisk",
+            "browser-pool/seeds/a/Cookies",
+            "whisper/ggml-small.en.bin",
+        ] {
+            write(&home.join(INSTALLED), name);
+        }
         let first = write(&places.copies, "000001-x/sessions/a.json.gz");
         let second = places.copies.join("000002-x");
         fs::create_dir(&second).unwrap();
@@ -362,6 +388,7 @@ mod tests {
         let spaces = measure(&places, Some(home), &mut || true).unwrap();
         let expected = [
             (Part::Agents, 1),
+            (Part::BrowserPool, 2),
             (Part::Build, 1),
             (Part::Chats, 2),
             (Part::Copies, if cfg!(unix) { 1 } else { 2 }),
@@ -377,6 +404,7 @@ mod tests {
             (Part::Restored, 1),
             (Part::Rooms, 3),
             (Part::SharedBrowser, 1),
+            (Part::Speech, 1),
             (Part::ToolResults, 1),
             (Part::Undo, 1),
         ];
@@ -385,8 +413,11 @@ mod tests {
         let chats = spaces.iter().find(|space| space.part == Part::Chats);
         let sessions = config.join("sessions").canonicalize().unwrap();
         assert_eq!(chats.unwrap().place, sessions);
-        // What a person made is never part of the limit.
-        assert!(!chats.unwrap().limited);
+        // What a person made or installed is never part of the limit.
+        for part in [Part::Chats, Part::BrowserPool, Part::Speech] {
+            let space = spaces.iter().find(|space| space.part == part);
+            assert!(!space.unwrap().limited, "{part:?}");
+        }
         let unlimited = spaces.iter().filter(|space| !space.limited);
         let all: u64 = spaces.iter().map(|space| space.bytes).sum();
         let unlimited: u64 = unlimited.map(|space| space.bytes).sum();

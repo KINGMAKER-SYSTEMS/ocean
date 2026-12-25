@@ -872,7 +872,8 @@ These kinds are deleted by Ocean itself:
 Together they may take up 10 GB. When they need more, the daemon deletes the build of
 the updater, unless an update runs; the next one starts from the source. If that is
 not enough, everything older than 7 days goes, then 3 days, one day, 6 hours and one
-hour, until a tenth of the limit is free. Another limit, in GB, goes into
+hour, and it stops as soon as the rest fits. What was written to the undo record less
+than an hour ago gives its space back an hour later. Another limit, in GB, goes into
 `<config_dir>/ocean.toml` and counts from the next start:
 
 ```toml
@@ -884,14 +885,23 @@ The limit never deletes the newest copy, what the last day changed in the undo r
 a job that runs or whose result its chat has not read, or files that Ocean did not
 make. All other data, such as chats, notes, rooms with their files and agents, does not
 count and is never deleted for it. If that leaves too much, `problems` in `/health` has
-`storage-limit`. With a mistake in `[storage]` there is no limit.
+`storage-limit`. There is no limit, and nothing is deleted for it, with a mistake in
+`[storage]`, with a name of a section that Ocean does not know and no `[storage]`
+beside it, and while the file is not TOML.
+
+Several Oceans with one state folder share the undo record, the downloads, the logs and
+the updater's folders. Each counts them in full, so the smallest limit applies to them.
 
 Below 5 GB of free space `problems` has `disk-low`, and Ocean makes only one copy a day
 instead of one every 15 minutes. `ocean-daemon --copy-now` still makes one at once.
 
 What you can delete yourself: single chats, the `replaced-` and `restored-` folders of
-[`ocean restore`](#put-a-copy-back), and the copies of an Ocean that is gone. Only the
-updater's own folder is looked at, not one that `OCEAN_UPDATE_REPO` names.
+[`ocean restore`](#put-a-copy-back), and the copies of an Ocean that is gone. The
+browser pool with its virtual machine, which can take up 60 GB, and the models of the
+Whisper server go with `ops/install-browser-pool.sh --uninstall --purge` and
+`ops/install-whisper-server.sh --uninstall --purge`. Only their usual folders and the
+updater's own one are looked at, not those that `COLIMA_HOME` or `OCEAN_UPDATE_REPO`
+name.
 
 ## Undo record
 

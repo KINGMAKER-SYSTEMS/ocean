@@ -115,43 +115,63 @@ impl UndoStore {
         }
         let repositories = self.repositories()?;
         let mut keep = KEEP;
-        while drop_older(&repositories, keep).await > limit && keep > DAY {
+        while drop_older(&repositories, keep).await.needed > limit && keep > DAY {
             keep = (keep / 2).max(DAY);
         }
-        pack_all(&repositories).await;
+        pack_all(&repositories).await?;
         self.size().await
     }
 
-    /// Drops what is older than `keep`, but never what the last day changed.
-    pub async fn keep_only(&self, keep: Duration) -> Result<(), UndoError> {
+    /// Drops what is older than `keep`, or than 14 days, but never what the last day
+    /// changed. Returns how many bytes [`pack`](Self::pack) can free then, of which
+    /// it leaves those of the last hour.
+    pub async fn shorten(&self, keep: Duration) -> Result<u64, UndoError> {
         let _alone = self.cleaning.lock().await;
-        let repositories = self.repositories()?;
-        drop_older(&repositories, keep.clamp(DAY, KEEP)).await;
-        pack_all(&repositories).await;
-        Ok(())
+        let rest = drop_older(&self.repositories()?, keep.clamp(DAY, KEEP)).await;
+        Ok(rest.unused)
+    }
+
+    /// Frees what has no name any more. Only once after everything old is dropped:
+    /// packing writes all that is still needed, and Git frees nothing that was
+    /// written in the last hour.
+    pub async fn pack(&self) -> Result<(), UndoError> {
+        let _alone = self.cleaning.lock().await;
+        pack_all(&self.repositories()?).await
     }
 }
 
-/// Returns how many bytes the rest needs.
-async fn drop_older(repositories: &[Repository], keep: Duration) -> u64 {
-    let mut needed = 0;
+/// The bytes of the objects in the store.
+#[derive(Default)]
+struct Rest {
+    needed: u64,
+    unused: u64,
+}
+
+/// Counts nothing of a repository that cannot be read.
+async fn drop_older(repositories: &[Repository], keep: Duration) -> Rest {
+    let mut rest = Rest::default();
     for repository in repositories {
         match drop_before(repository, SystemTime::now() - keep).await {
-            Ok(bytes) => needed += bytes,
+            Ok(of_this) => {
+                rest.needed += of_this.needed;
+                rest.unused += of_this.unused;
+            }
             Err(why) => tracing::warn!(%why, "old undo data could not be dropped"),
         }
     }
-    needed
+    rest
 }
 
-/// Only after everything old is dropped, because Git frees nothing that was written
-/// lately, and packing writes everything that is still needed.
-async fn pack_all(repositories: &[Repository]) {
+/// Goes on after one that cannot be packed, and fails then.
+async fn pack_all(repositories: &[Repository]) -> Result<(), UndoError> {
+    let mut packed = Ok(());
     for repository in repositories {
         if let Err(why) = pack(repository).await {
             tracing::warn!(%why, "undo data could not be packed");
+            packed = Err(why);
         }
     }
+    packed
 }
 
 /// A Git that is killed leaves its locks behind. Then nothing can change that ref
@@ -175,9 +195,8 @@ fn remove_old_locks(folder: &Path) {
     }
 }
 
-/// Drops the names of everything from before `cutoff`. Returns how many bytes the
-/// rest needs.
-async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<u64, UndoError> {
+/// Drops the names of everything from before `cutoff`.
+async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<Rest, UndoError> {
     let since_1970 = cutoff.duration_since(SystemTime::UNIX_EPOCH);
     let oldest = since_1970.map_or(0, |time| time.as_millis() as u64);
     let calls = repository.git().args(["for-each-ref", "refs/undo"]);
@@ -212,7 +231,11 @@ async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<u64,
     update.input(updates).run().await?;
     let needed = repository.git().args(["rev-list", "--objects", "--all"]);
     let needed = needed.args(["--disk-usage"]).line().await?;
-    Ok(needed.parse().unwrap_or(0))
+    let objects = repository.path.join("objects");
+    let stored = tokio::task::spawn_blocking(move || size_of(&objects)).await??;
+    let needed = needed.parse().unwrap_or(stored);
+    let unused = stored.saturating_sub(needed);
+    Ok(Rest { needed, unused })
 }
 
 /// Packs a repository and frees what has no name any more.
