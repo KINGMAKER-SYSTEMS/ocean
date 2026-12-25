@@ -35327,7 +35327,7 @@ esac
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
-        // owner's device action, the seven owner routes for connected
+        // owner's device action, the eight owner routes for connected
         // devices, the four routes of session_inspect, the tool server list,
         // GET /v1/host-sessions, the list of running turns with the route that
         // takes an entry off it, the two message reads and the two undo routes.
