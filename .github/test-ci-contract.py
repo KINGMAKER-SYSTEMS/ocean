@@ -202,7 +202,9 @@ class BuildWorkflowContract(unittest.TestCase):
                       "run-script-tests.py rules ", "'installers'"],
             "daemon": ["cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp",
                        "run-script-tests.py daemon"],
-            "mac-daemon": ["cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands -p ocean-spawn",
+            "mac-daemon": ["cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands "
+                           "-p ocean-spawn -p ocean-walker\n",
+                           "cargo check --locked -p ocean-tui --all-targets",
                            "swift test --package-path integrations/ocean-buddy",
                            "swift test --package-path integrations/ocean-imessage"],
             "lint": ["cargo clippy --locked --workspace --all-targets -- -D warnings\n",
