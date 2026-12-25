@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use std::{io, path::Path};
 
+use ocean_providers::{HealthStore, ProviderEnv};
 use serde_json::Value;
 
 /// Refresh when a token expires within this margin — covers the whole turn so
@@ -92,27 +93,30 @@ fn state() -> &'static tokio::sync::Mutex<RefreshState> {
 
 const REFRESH_CALL_DEADLINE: Duration = Duration::from_secs(20);
 
-/// Refresh every expiring refreshable block in `auth_file`. Cheap no-op when
+/// Refresh every expiring refreshable block of `env`'s auth file. Cheap no-op when
 /// the file is absent or every block is fresh. Never returns an error — a
 /// refresh failure degrades to today's behavior (expired block → missing
 /// credential) with a warning and a cooldown.
-pub async fn ensure_fresh(auth_file: &Path) {
-    ensure_fresh_blocks(auth_file, None).await;
+pub async fn ensure_fresh(env: &ProviderEnv) {
+    ensure_fresh_blocks(env, None).await;
 }
 
 /// Refresh one provider block before callers that need fresh provider-specific
 /// metadata (for example the account model catalog) resolve its access token.
-pub async fn ensure_provider_fresh(auth_file: &Path, provider_block: &str) {
-    ensure_fresh_blocks(auth_file, Some(provider_block)).await;
+pub async fn ensure_provider_fresh(env: &ProviderEnv, provider_block: &str) {
+    ensure_fresh_blocks(env, Some(provider_block)).await;
 }
 
-async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
+async fn ensure_fresh_blocks(env: &ProviderEnv, provider_block: Option<&str>) {
+    let Some(auth_file) = &env.auth_file else {
+        return;
+    };
     let Ok(mut guard) = state().try_lock() else {
         tracing::debug!("OAuth refresh in flight; proceeding with on-disk credentials");
         return;
     };
 
-    let path = auth_file.to_path_buf();
+    let path = auth_file.clone();
     let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || std::fs::read_to_string(path)).await
     else {
         return;
@@ -207,10 +211,20 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
         return;
     }
     let attempted: Vec<String> = refreshed.iter().map(|item| item.block.clone()).collect();
-    let path = auth_file.to_path_buf();
+    let path = auth_file.clone();
+    let health = HealthStore::for_env(env);
     // File-lock contention must not park a Tokio worker. The refresh singleflight
     // remains held, but filesystem custody never crosses a network call/await.
-    match tokio::task::spawn_blocking(move || merge_refreshed(&path, &refreshed)).await {
+    let merged = tokio::task::spawn_blocking(move || {
+        let applied = merge_refreshed(&path, &refreshed)?;
+        for item in refreshed.iter().filter(|it| applied.contains(&it.block)) {
+            if let Some(old) = item.expected_block["access"].as_str() {
+                keep_health(&health, old, &item.access);
+            }
+        }
+        Ok::<_, MergeFailure>(applied)
+    });
+    match merged.await {
         Ok(Ok(applied)) => {
             for block in &attempted {
                 guard.cooldowns.remove(block);
@@ -239,9 +253,16 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
     }
 }
 
+/// A renewed token is still the same login, so its limits go on.
+fn keep_health(health: &HealthStore, old: &str, new: &str) {
+    if let Err(error) = health.renewed(old, new, unix_secs()) {
+        tracing::warn!(%error, "the limits of a renewed login are not known any more");
+    }
+}
+
 /// Renew the borrowed Claude CLI file login before resolving readiness or
 /// selecting a turn route. Wait for any in-flight renewal of the same login.
-pub async fn ensure_native_claude_fresh(env: ocean_providers::ProviderEnv) {
+pub async fn ensure_native_claude_fresh(env: ProviderEnv) {
     use futures::FutureExt;
     type Flight = futures::future::Shared<futures::future::BoxFuture<'static, Option<Instant>>>;
     static FLIGHTS: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Flight>>> =
@@ -279,7 +300,8 @@ pub async fn ensure_native_claude_fresh(env: ocean_providers::ProviderEnv) {
     let _ = done.await;
 }
 
-async fn renew_native_claude(env: ocean_providers::ProviderEnv, key: std::path::PathBuf) -> bool {
+async fn renew_native_claude(env: ProviderEnv, key: std::path::PathBuf) -> bool {
+    let health = HealthStore::for_env(&env);
     let endpoint = env
         .get("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL")
         .unwrap_or(BLOCKS[0].default_endpoint)
@@ -331,12 +353,17 @@ async fn renew_native_claude(env: ocean_providers::ProviderEnv, key: std::path::
         return false;
     };
     let published = tokio::task::spawn_blocking(move || {
-        login.publish(
+        let old = login.access_token().map(str::to_owned);
+        let published = login.publish(
             &fresh.access_token,
             fresh.refresh_token.as_deref(),
             expires_ms,
             fresh.scope.as_deref(),
-        )
+        )?;
+        if let Some(old) = old.filter(|_| published) {
+            keep_health(&health, &old, &fresh.access_token);
+        }
+        anyhow::Ok(published)
     })
     .await;
     let durability_unconfirmed = matches!(&published, Ok(Err(error)) if error
@@ -538,6 +565,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The auth file and the health file in one folder, as in production.
+    fn env_of(auth_file: &Path) -> ProviderEnv {
+        let config_dir = auth_file.parent().unwrap().display().to_string();
+        ProviderEnv {
+            vars: [("OCEAN_CONFIG_DIR".to_owned(), config_dir)].into(),
+            auth_file: Some(auth_file.to_path_buf()),
+            codex_auth_file: None,
+        }
+    }
+
     #[tokio::test]
     async fn in_flight_refresh_never_queues_other_turns() {
         let directory = tempfile::tempdir().unwrap();
@@ -545,7 +582,7 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
 
         let _held = state().lock().await;
-        tokio::time::timeout(Duration::from_millis(250), ensure_fresh(&path))
+        tokio::time::timeout(Duration::from_millis(250), ensure_fresh(&env_of(&path)))
             .await
             .expect("a busy refresh must not delay another turn");
     }
@@ -841,6 +878,20 @@ mod tests {
         )
         .unwrap();
 
+        let env = env_of(&path);
+        let health = HealthStore::for_env(&env);
+        let login = |token: &str| {
+            let token = ocean_providers::SecretString::new(token).unwrap();
+            ocean_providers::LoginKey::new(&ocean_providers::ProviderId::ClaudeCode, &token)
+        };
+        let weekly = ocean_providers::RefusalObservation {
+            reason: ocean_providers::UnreadyReason::QuotaExhausted,
+            ready_again_at: Some(unix_secs() + 500_000),
+        };
+        health
+            .refused(&login("stale"), None, weekly, unix_secs())
+            .unwrap();
+
         // This is the only refresh test setting the endpoint override. Restore
         // the inherited value even if an assertion or refresh task panics.
         struct RestoreEndpoint(Option<std::ffi::OsString>);
@@ -859,7 +910,7 @@ mod tests {
         );
         // Retry while a parallel refresh test holds the single-flight lock.
         for _ in 0..500 {
-            ensure_fresh(&path).await;
+            ensure_fresh(&env).await;
             let now: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             if now["claude-code"]["access"] == "minty" && now["claude-code#2"]["access"] == "minty"
@@ -878,6 +929,9 @@ mod tests {
         // main one runs out.
         assert!(round["claude-code#2"]["access"] == "minty");
         assert!(round["deepseek"]["api_key"] == "keep-me");
+        let table = health.table();
+        assert!(table.login_refusal(&login("minty")).is_some());
+        assert!(table.login_refusal(&login("stale")).is_none());
     }
 
     #[tokio::test]
@@ -929,7 +983,7 @@ mod tests {
         // A parallel refresh test can hold the single-flight lock, which makes
         // this pass skip; retry until the stand-in endpoint has answered.
         for _ in 0..500 {
-            ensure_provider_fresh(&path, "openai-chatgpt").await;
+            ensure_provider_fresh(&env_of(&path), "openai-chatgpt").await;
             if server.is_finished() {
                 break;
             }

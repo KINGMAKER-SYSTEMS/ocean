@@ -37,7 +37,9 @@ use axum::{
     Json,
 };
 use ocean_oauth::{OAuthProvider, PublicationFence};
-use ocean_providers::{CredentialOrigin, ProviderEnv, ProviderId};
+use ocean_providers::{
+    CredentialOrigin, HealthStore, HealthTable, LoginKey, ProviderEnv, ProviderId, UnreadyReason,
+};
 use serde_json::{json, Value};
 
 use crate::room_agent_authority::ApiError;
@@ -264,25 +266,21 @@ const CREDENTIALED_PROVIDERS: [ProviderId; 13] = [
     ProviderId::OpenAiCompatible,
 ];
 
-fn account_statuses(
-    env: &ProviderEnv,
-    provider: &ProviderId,
-    cooling: &[ocean_agent::CoolingAccount],
-) -> Vec<Value> {
+fn account_statuses(env: &ProviderEnv, provider: &ProviderId, health: &HealthTable) -> Vec<Value> {
     ocean_providers::provider_accounts(env, provider)
         .into_iter()
         .map(|account| {
-            let (status, resets_in_secs) =
-                if ocean_agent::account_is_rejected(provider.as_str(), &account) {
+            let login = LoginKey::new(provider, &account.credential.secret);
+            let (status, resets_in_secs) = match health.login_refusal(&login) {
+                // It stays the provider's last word when the rest is over.
+                Some(refusal) if refusal.reason == UnreadyReason::Unauthenticated => {
                     ("rejected", None)
-                } else if let Some(row) = cooling
-                    .iter()
-                    .find(|row| row.provider == provider.as_str() && row.account == account.label)
-                {
-                    ("resting", Some(row.resets_in_secs))
-                } else {
-                    ("ready", None)
-                };
+                }
+                Some(refusal) if !health.left(refusal).is_zero() => {
+                    ("resting", Some(health.left(refusal).as_secs()))
+                }
+                _ => ("ready", None),
+            };
             json!({
                 "account": account.label,
                 "status": status,
@@ -295,12 +293,12 @@ fn account_statuses(
 /// Non-secret login pools keyed by the provider ids used in model routes.
 pub(crate) fn provider_account_statuses(
     env: &ProviderEnv,
-    cooling: &[ocean_agent::CoolingAccount],
 ) -> std::collections::BTreeMap<String, Vec<Value>> {
+    let health = HealthStore::for_env(env).table();
     CREDENTIALED_PROVIDERS
         .iter()
         .filter_map(|provider| {
-            let accounts = account_statuses(env, provider, cooling);
+            let accounts = account_statuses(env, provider, &health);
             (!accounts.is_empty()).then(|| (provider.as_str().to_owned(), accounts))
         })
         .collect()
@@ -339,8 +337,8 @@ fn provider_status(logins: &ProviderLogins, provider: OAuthProvider, now_ms: i64
     // when each resting one is expected back. Labels only, never tokens.
     let provider_key = provider_id(provider);
     let env = logins.provider_env();
-    let cooling = ocean_agent::cooling_accounts();
-    let accounts = account_statuses(&env, &provider_key, &cooling);
+    let health = HealthStore::for_env(&env).table();
+    let accounts = account_statuses(&env, &provider_key, &health);
     json!({
         "provider": provider.label(),
         "label": display_label(provider),
@@ -850,24 +848,47 @@ mod tests {
     }
 
     #[test]
-    fn account_statuses_reuse_failover_order_and_cooling_state() {
-        let (_dir, logins) = logins(Some(
+    fn account_statuses_keep_the_failover_order_and_show_what_rests() {
+        use ocean_providers::{RefusalObservation, SecretString};
+
+        let (dir, logins) = logins(Some(
             r#"{"openai-codex":{"type":"oauth","access":"main-secret","accountId":"acct-main"},
-                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"}}"#,
+                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"},
+                "openai-codex#3":{"type":"oauth","access":"dead-secret"}}"#,
         ));
-        let cooling = [ocean_agent::CoolingAccount {
-            provider: "openai-codex".into(),
-            account: "main".into(),
-            resets_in_secs: 42,
-        }];
+        let mut env = logins.provider_env();
+        let config_dir = dir.path().display().to_string();
+        env.vars.insert("OCEAN_CONFIG_DIR".into(), config_dir);
+        let now = now_ms() / 1_000;
+        for (token, reason, rest, seen_at) in [
+            ("main-secret", UnreadyReason::QuotaExhausted, 42, now),
+            // Its rest is long over, but nothing says that the login works again.
+            (
+                "dead-secret",
+                UnreadyReason::Unauthenticated,
+                60,
+                now - 9_000,
+            ),
+        ] {
+            let login = LoginKey::new(&ProviderId::OpenAiCodex, &SecretString::new(token).unwrap());
+            let seen = RefusalObservation {
+                reason,
+                ready_again_at: Some(seen_at + rest),
+            };
+            HealthStore::for_env(&env)
+                .refused(&login, None, seen, seen_at)
+                .unwrap();
+        }
 
-        let statuses = provider_account_statuses(&logins.provider_env(), &cooling);
-
+        let mut statuses = provider_account_statuses(&env);
+        let resets_in = statuses.get_mut("openai-codex").unwrap()[0]["resets_in_secs"].take();
+        assert!((30..=42).contains(&resets_in.as_u64().unwrap()));
         assert_eq!(
             json!(statuses["openai-codex"]),
             json!([
-                {"account":"main", "status":"resting", "resets_in_secs":42},
-                {"account":"2", "status":"ready", "resets_in_secs":null}
+                {"account":"main", "status":"resting", "resets_in_secs":null},
+                {"account":"2", "status":"ready", "resets_in_secs":null},
+                {"account":"3", "status":"rejected", "resets_in_secs":null}
             ])
         );
         let serialized = serde_json::to_string(&statuses).unwrap();

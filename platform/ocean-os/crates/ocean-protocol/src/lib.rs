@@ -29,7 +29,7 @@ pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
     openai::OpenAiProvider, Provider,
 };
-pub use readiness::{ReadinessObservation, ReadinessObserver, ReadinessReason};
+pub use readiness::{observe, ReadinessObservation, ReadinessObserver, ReadinessReason};
 pub use stream::AssistantMessageEventStream;
 pub use types::{
     is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,

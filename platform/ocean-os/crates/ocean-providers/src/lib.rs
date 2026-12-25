@@ -5,6 +5,7 @@
 //! resolved config into legacy runtime structs at the edge.
 
 mod auth_file;
+mod health;
 mod login_hub;
 mod model_list;
 mod models;
@@ -14,7 +15,6 @@ mod operator_key;
 pub use login_hub::{
     parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
 };
-mod refusals;
 
 #[cfg(unix)]
 pub use operator_key::validate_operator_key_file;
@@ -33,9 +33,8 @@ pub use native_cli::{
     NativeCliStatus,
 };
 
-pub use refusals::{
-    account_key, RefusalAccount, RefusalObservation, RefusalProjection, RefusalStore,
-    UnreadyDetails, UnreadyReason, MAX_REFUSAL_TTL,
+pub use health::{
+    HealthStore, HealthTable, LoginKey, Refusal, RefusalObservation, UnreadyDetails, UnreadyReason,
 };
 
 use std::{
@@ -858,7 +857,9 @@ pub fn discovered_model_routes(
     discovered: &[DiscoveredLocalModels],
 ) -> Vec<ModelRoute> {
     let mut rows = configured_discovered_routes(env, discovered);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut [], &mut rows);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut [], &mut rows);
     rows
 }
 
@@ -911,7 +912,9 @@ pub fn discovered_ready_models(
     discovered: &[DiscoveredLocalModels],
 ) -> Vec<ReadyModel> {
     let mut rows = configured_discovered_models(env, discovered);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut rows, &mut []);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut rows, &mut []);
     rows
 }
 
@@ -1284,10 +1287,14 @@ impl ProviderConfig {
 
     /// Readiness for status displays. Turns use configuration-only readiness
     /// so explicit requests can re-prove availability.
-    pub fn readiness_with_refusals(&self, refusals: &RefusalProjection) -> ProviderReadiness {
+    pub fn readiness_with_health(
+        &self,
+        env: &ProviderEnv,
+        health: &HealthTable,
+    ) -> ProviderReadiness {
         let mut readiness = self.readiness();
         if readiness.ok {
-            if let Some(details) = refusals.for_config(self) {
+            if let Some(details) = health.for_config(env, self) {
                 readiness.ok = false;
                 readiness.unready = details;
             }
@@ -1784,7 +1791,7 @@ fn fallback_candidates_matching(
     ) {
         return Vec::new();
     }
-    let refusals = RefusalProjection::for_env(env);
+    let health = HealthStore::for_env(env).table();
     let mut out: Vec<ProviderConfig> = Vec::new();
     let order = fallback_order(env);
     let additional_local_logins = hub_unavailable
@@ -1819,7 +1826,7 @@ fn fallback_candidates_matching(
         {
             continue;
         }
-        if !config.readiness_with_refusals(&refusals).ok {
+        if !config.readiness_with_health(env, &health).ok {
             // Not ready (e.g. its own credential is missing) — not a usable
             // failover target right now. Skip silently; this is the common,
             // expected case for providers the operator hasn't configured.
@@ -2532,7 +2539,9 @@ pub struct ReadyModel {
 /// right now", which is what a model picker needs.
 pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
     let mut rows = configured_models(env);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut rows, &mut []);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut rows, &mut []);
     rows
 }
 
@@ -2741,7 +2750,9 @@ fn mesh_catalog_model(spec: &str) -> Option<KnownModel> {
 
 pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
     let mut rows = configured_routes(env);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut [], &mut rows);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut [], &mut rows);
     rows
 }
 
@@ -5779,25 +5790,19 @@ mod tests {
         baseline.iter().for_each(assert_ready);
         assert_eq!(fallback(&env), ["glm-5.4", "deepseek-flash"]);
 
-        let store = RefusalStore::in_config_dir(dir.path());
+        let store = HealthStore::in_config_dir(dir.path());
         let config = resolve_provider_config(&env).unwrap();
-        let account = account_key(
+        let login = LoginKey::new(
             &ProviderId::Glm,
-            config.credential.as_ref().map(|c| &c.secret),
+            &config.credential.as_ref().unwrap().secret,
         );
         let now = unix_epoch_secs();
         let write = |model, expiry| {
-            store
-                .record(
-                    &account,
-                    model,
-                    Some(RefusalObservation {
-                        reason: UnreadyReason::NoBalance,
-                        ready_again_at: Some(expiry),
-                    }),
-                    now,
-                )
-                .unwrap()
+            let seen = RefusalObservation {
+                reason: UnreadyReason::NoBalance,
+                ready_again_at: Some(expiry),
+            };
+            store.refused(&login, model, seen, now).unwrap()
         };
         write(None, now + 60);
         for row in catalog(&env) {
@@ -5806,7 +5811,7 @@ mod tests {
             assert_eq!(row["ready_again_at"], now + 60);
         }
         assert!(config.readiness().ok);
-        assert!(!config.readiness_with_refusals(&store.projection()).ok);
+        assert!(!config.readiness_with_health(&env, &store.table()).ok);
         assert_eq!(fallback(&env), ["deepseek-flash"]);
 
         env.vars
@@ -5814,7 +5819,7 @@ mod tests {
         assert_eq!(catalog(&env), baseline);
         env.vars.insert("OCEAN_GLM_API_KEY".into(), "first".into());
 
-        store.record(&account, None, None, now).unwrap();
+        store.succeeded(&login, "glm-5.3", now).unwrap();
         assert_eq!(catalog(&env), baseline);
         write(Some("glm-5.4"), now + 60);
         for row in catalog(&env) {

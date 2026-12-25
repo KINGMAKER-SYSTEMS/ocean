@@ -18,8 +18,8 @@ use ocean_protocol::{
     AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
 };
 use ocean_providers::{
-    account_key, resolve_provider_config, ProviderConfig, ProviderId, ProviderReadiness,
-    RefusalObservation, RefusalStore, SecretString, UnreadyReason,
+    resolve_provider_config, HealthStore, LoginKey, ProviderConfig, ProviderId, ProviderReadiness,
+    RefusalObservation, SecretString, UnreadyReason,
 };
 // Re-export the model catalogue (and the env snapshot readiness reads from) so
 // the daemon can serve a picker without taking a direct ocean-providers
@@ -47,7 +47,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod account_pool;
-pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
     DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
@@ -65,7 +64,7 @@ pub mod agentdir;
 mod context_record;
 mod durable;
 mod failover;
-use failover::{reroute_event_route, ProviderRefusalQuarantine};
+use failover::reroute_event_route;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -82,8 +81,8 @@ mod oauth_refresh;
 pub use oauth_refresh::ensure_native_claude_fresh;
 /// Refresh an expiring provider OAuth block before a provider-specific
 /// operation that does not run through the normal turn lifecycle.
-pub async fn ensure_oauth_provider_fresh(auth_file: &Path, provider_block: &str) {
-    oauth_refresh::ensure_provider_fresh(auth_file, provider_block).await;
+pub async fn ensure_oauth_provider_fresh(env: &ProviderEnv, provider_block: &str) {
+    oauth_refresh::ensure_provider_fresh(env, provider_block).await;
 }
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 mod project;
@@ -117,7 +116,7 @@ fn readiness_observer(
     config_dir: &Path,
     provider: ProviderId,
 ) -> ocean_protocol::ReadinessObserver {
-    let store = RefusalStore::in_config_dir(config_dir);
+    let store = HealthStore::in_config_dir(config_dir);
     ocean_protocol::ReadinessObserver::new(move |credential, model, observation| {
         let credential = SecretString::new(credential).ok_or_else(|| {
             std::io::Error::new(
@@ -125,39 +124,37 @@ fn readiness_observer(
                 "empty provider credential",
             )
         })?;
-        let account = account_key(&provider, Some(&credential));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let (scope, refusal) = match observation {
-            Some(observation) => {
-                let reason = match observation.reason {
-                    ocean_protocol::ReadinessReason::Unauthenticated => {
-                        UnreadyReason::Unauthenticated
-                    }
-                    ocean_protocol::ReadinessReason::NoBalance => UnreadyReason::NoBalance,
-                    ocean_protocol::ReadinessReason::NoSubscription => {
-                        UnreadyReason::NoSubscription
-                    }
-                    ocean_protocol::ReadinessReason::QuotaExhausted => {
-                        UnreadyReason::QuotaExhausted
-                    }
-                    ocean_protocol::ReadinessReason::RateLimited => UnreadyReason::RateLimited,
-                };
-                (
-                    observation.model_scoped.then_some(model),
-                    Some(RefusalObservation {
-                        reason,
-                        ready_again_at: observation.ready_again_at,
-                    }),
-                )
-            }
-            None => (Some(model), None),
+        let login = LoginKey::new(&provider, &credential);
+        let now = ocean_protocol::now_ms() / 1_000;
+        let Some(observation) = observation else {
+            return store
+                .succeeded(&login, model, now)
+                .map_err(std::io::Error::other);
         };
-        store
-            .record(&account, scope, refusal, now)
-            .map_err(std::io::Error::other)
+        let reason = match observation.reason {
+            ocean_protocol::ReadinessReason::Unauthenticated => UnreadyReason::Unauthenticated,
+            ocean_protocol::ReadinessReason::NoBalance => UnreadyReason::NoBalance,
+            ocean_protocol::ReadinessReason::NoSubscription => UnreadyReason::NoSubscription,
+            ocean_protocol::ReadinessReason::QuotaExhausted => UnreadyReason::QuotaExhausted,
+            ocean_protocol::ReadinessReason::RateLimited => UnreadyReason::RateLimited,
+        };
+        let seen = RefusalObservation {
+            reason,
+            ready_again_at: observation.ready_again_at,
+        };
+        let model = observation.model_scoped.then_some(model);
+        let refusal = store
+            .refused(&login, model, seen, now)
+            .map_err(std::io::Error::other)?;
+        tracing::warn!(
+            provider = provider.as_str(),
+            model,
+            reason = ?refusal.reason,
+            failures = refusal.failures,
+            rests_secs = refusal.ready_again_at - now,
+            "a provider refused a login, which rests now"
+        );
+        Ok(())
     })
 }
 
@@ -673,9 +670,6 @@ pub struct AgentRuntime {
     /// cost, zero behavior change.
     settings: Arc<Settings>,
     turn_hooks: TurnHooks,
-    /// Observed credential refusals affect fallback selection only, shared by
-    /// this runtime's clones but isolated from independently constructed runtimes.
-    provider_quarantine: Arc<ProviderRefusalQuarantine>,
     /// Test-only override for the per-turn environment snapshot used by provider
     /// failover (OCEAN-275). Production always reads the real process env via
     /// [`AgentRuntime::turn_env`]; tests inject a deterministic [`ProviderEnv`]
@@ -697,9 +691,6 @@ pub struct AgentRuntime {
     test_dispatch_status: HashMap<&'static str, u16>,
     #[cfg(test)]
     test_dispatch_attempts: Arc<std::sync::Mutex<Vec<&'static str>>>,
-    /// Deterministic refusal TTL boundary without sleeping or global clock state.
-    #[cfg(test)]
-    test_provider_now: Option<Instant>,
 }
 
 /// Debug-opaque wrapper so the `dyn Provider` test seam doesn't break
@@ -753,6 +744,10 @@ impl AgentRuntime {
     /// [`with_config_dir`](Self::with_config_dir), with settings the caller has
     /// already read.
     pub fn with_settings(config_dir: PathBuf, settings: Settings) -> anyhow::Result<Self> {
+        let health = HealthStore::in_config_dir(&config_dir);
+        if let Err(error) = health.adopt_refusals(ocean_protocol::now_ms() / 1_000) {
+            tracing::warn!(%error, "could not take over the provider refusals of an earlier Ocean");
+        }
         let state = build_state_from_env(&config_dir)?;
         let runtime = Self {
             config_dir: config_dir.clone(),
@@ -770,7 +765,6 @@ impl AgentRuntime {
             steering: SteeringRegistry::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
-            provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             #[cfg(test)]
             test_env: None,
             #[cfg(test)]
@@ -781,8 +775,6 @@ impl AgentRuntime {
             test_dispatch_status: HashMap::new(),
             #[cfg(test)]
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
-            #[cfg(test)]
-            test_provider_now: None,
         };
         runtime.migrate_legacy_sessions();
         // Bound on-disk session growth: prune session files past the TTL once
@@ -1136,17 +1128,12 @@ impl AgentRuntime {
     fn turn_env(&self) -> ProviderEnv {
         #[cfg(test)]
         if let Some(env) = &self.test_env {
-            return env.clone();
+            let mut env = env.clone();
+            let config_dir = self.config_dir.display().to_string();
+            env.vars.insert("OCEAN_CONFIG_DIR".into(), config_dir);
+            return env;
         }
         provider_env_for_config_dir(&self.config_dir)
-    }
-
-    fn provider_now(&self) -> Instant {
-        #[cfg(test)]
-        if let Some(now) = self.test_provider_now {
-            return now;
-        }
-        Instant::now()
     }
 
     pub fn backend_name(&self) -> String {
@@ -1154,14 +1141,17 @@ impl AgentRuntime {
     }
 
     pub fn provider_readiness(&self) -> ProviderReadiness {
-        let refusals = RefusalStore::in_config_dir(&self.config_dir).projection();
+        let env = self.turn_env();
         let snapshot = self.snapshot();
         let snapshot = if snapshot.provider_config.hub.is_some() {
-            self.refreshed_global_snapshot(&self.turn_env())
+            self.refreshed_global_snapshot(&env)
         } else {
             snapshot
         };
-        snapshot.provider_config.readiness_with_refusals(&refusals)
+        let health = HealthStore::in_config_dir(&self.config_dir).table();
+        snapshot
+            .provider_config
+            .readiness_with_health(&env, &health)
     }
 
     /// The ordered list of **ready fallback providers** for the current model
@@ -1173,7 +1163,7 @@ impl AgentRuntime {
     /// see at a glance whether failover has anywhere to go — an empty list while
     /// the primary is degraded is the "all providers degraded" condition. Carries
     /// no credentials, only provider/model identifiers.
-    /// Observed 401/403 refusals are filtered until expiry or successful service.
+    /// A provider whose logins all rest after a refusal is left out.
     pub fn fallback_providers(&self) -> Vec<String> {
         let env = self.turn_env();
         let primary = self.snapshot().provider_config;
@@ -1182,8 +1172,7 @@ impl AgentRuntime {
         } else {
             primary
         };
-        self.provider_quarantine
-            .fallback_candidates(&env, &primary, self.provider_now(), None)
+        ocean_providers::turn_fallback_candidates(&env, &primary, |_| true)
             .into_iter()
             .map(|cfg| {
                 format!(
@@ -1281,11 +1270,32 @@ impl AgentRuntime {
             .then(|| format!("{}/{}", selection.provider.as_str(), selection.model))
     }
 
+    /// The logins of a direct route, when there are several.
+    fn account_pool(
+        &self,
+        snapshot: &RuntimeState,
+        events: Option<mpsc::WeakUnboundedSender<AgentEvent>>,
+        session_id: Option<String>,
+    ) -> Option<account_pool::AccountPoolProvider> {
+        if snapshot.model.api == "native-cli" || snapshot.provider_config.hub.is_some() {
+            return None;
+        }
+        let provider = &snapshot.provider_config.selection.provider;
+        account_pool::AccountPoolProvider::for_turn(
+            provider,
+            &snapshot.model.id,
+            ocean_providers::provider_accounts(&self.turn_env(), provider),
+            HealthStore::in_config_dir(&self.config_dir),
+            events,
+            session_id,
+        )
+    }
+
     /// One-shot, single-completion call against an arbitrary model alias on a
     /// FRESH context — no session, no history, no tools, no agent loop. Resolves
     /// `model_spec` through the same provider-config machinery as a real turn
-    /// ([`resolve_state_for_model`]), makes ONE `stream_simple` call with the
-    /// given system + user text, and returns the collected assistant text plus
+    /// ([`resolve_state_for_model`]), makes ONE call with the login that can answer
+    /// and the given system + user text, and returns the collected assistant text plus
     /// the resolved model id (for attribution).
     ///
     /// This is the seam the daemon's advisor observer runs on: it deliberately
@@ -1300,6 +1310,7 @@ impl AgentRuntime {
         user_text: &str,
     ) -> anyhow::Result<(String, String)> {
         use futures::StreamExt as _;
+        use ocean_protocol::Provider as _;
 
         let state = self.resolve_state_for_model(model_spec)?;
         if state.provider_config.hub.is_some() {
@@ -1335,7 +1346,10 @@ impl AgentRuntime {
                 .insert("chatgpt-account-id".into(), account_id.clone());
         }
 
-        let mut stream = ocean_protocol::stream_simple(&state.model, &ctx, &options).await?;
+        let mut stream = match self.account_pool(&state, None, None) {
+            Some(pool) => pool.stream(&state.model, &ctx, &options).await?,
+            None => ocean_protocol::stream_simple(&state.model, &ctx, &options).await?,
+        };
         let mut text = String::new();
         while let Some(ev) = stream.next().await {
             match ev? {
@@ -1473,9 +1487,7 @@ impl AgentRuntime {
         // hard-fail the turn as "missing credential" until the user re-ran the
         // vendor CLI's login. Cheap no-op when everything is fresh;
         // single-flight + per-block cooldown inside; never errors the turn.
-        if let Some(auth_file) = self.turn_env().auth_file.clone() {
-            oauth_refresh::ensure_fresh(&auth_file).await;
-        }
+        oauth_refresh::ensure_fresh(&self.turn_env()).await;
 
         // Resolve the EFFECTIVE turn state before any readiness/dispatch check
         // (OCEAN-36 + Codex). When the turn pins a per-session `model_id`, the
@@ -1544,10 +1556,7 @@ impl AgentRuntime {
             || (!turn_snapshot.provider_config.readiness().ok
                 && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
                     control.permits_fallback(selection)
-                })
-                && !self
-                    .provider_quarantine
-                    .is_quarantined(&ProviderId::ClaudeCode, self.provider_now()))
+                }))
         {
             oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
             // Re-resolve this exact route, including request/agent overrides.
@@ -1567,17 +1576,11 @@ impl AgentRuntime {
         // passes straight through untouched.
         let requested_model = turn_snapshot.provider_config.selection.model.clone();
         let requested_provider = turn_snapshot.provider_config.selection.provider.clone();
-        let effective = match Self::resolve_turn_state_with_failover(
-            turn_snapshot,
-            &env,
-            &self.provider_quarantine,
-            self.provider_now(),
-            &control,
-            &cwd,
-        ) {
-            Ok(state) => state,
-            Err(error) => return provider_unavailable(error),
-        };
+        let effective =
+            match Self::resolve_turn_state_with_failover(turn_snapshot, &env, &control, &cwd) {
+                Ok(state) => state,
+                Err(error) => return provider_unavailable(error),
+            };
         if let Some(credential) = &effective.provider_config.credential {
             use ocean_providers::CredentialSource;
             let source = match &credential.source {
@@ -3640,18 +3643,28 @@ impl AgentRuntime {
             .test_dispatch_status
             .get(snapshot.provider_config.selection.provider.as_str())
         {
+            let provider = &snapshot.provider_config.selection.provider;
+            let options = ocean_protocol::StreamOptions {
+                api_key: snapshot.api_key.clone(),
+                readiness_provider: Some(provider.as_str().into()),
+                readiness_observer: Some(readiness_observer(&self.config_dir, provider.clone())),
+                ..Default::default()
+            };
+            let refused = Err(ocean_protocol::Error::ProviderError {
+                status,
+                body: "scripted provider failure".into(),
+            });
+            let Err(error) = ocean_protocol::observe(&snapshot.model, &options, refused).await
+            else {
+                unreachable!("a refusal stays one");
+            };
             return Err(TurnFailure {
                 stdout: String::new(),
                 stderr: String::new(),
                 streamed_output: false,
                 usage: TokenUsage::default(),
                 model_rounds: 0,
-                error: anyhow::Error::new(AgentError::Provider(
-                    ocean_protocol::Error::ProviderError {
-                        status,
-                        body: "scripted provider failure".into(),
-                    },
-                )),
+                error: anyhow::Error::new(AgentError::Provider(error)),
             }
             .into());
         }
@@ -4033,19 +4046,9 @@ impl AgentRuntime {
         // Several logins for this provider: wrap the route so a refused login
         // hands the same request to the next one. The pool holds only
         // a weak sender, so the event channel still closes with the loop.
-        if cfg.provider.is_none()
-            && snapshot.model.api != "native-cli"
-            && snapshot.provider_config.hub.is_none()
-        {
-            let provider = &snapshot.provider_config.selection.provider;
-            let accounts = ocean_providers::provider_accounts(&self.turn_env(), provider);
-            if let Some(pool) = account_pool::AccountPoolProvider::for_turn(
-                provider.as_str(),
-                accounts,
-                account_pool::shared_cooldowns(),
-                Some(tx.downgrade()),
-                Some(session_id.to_string()),
-            ) {
+        if cfg.provider.is_none() {
+            let session_id = Some(session_id.to_string());
+            if let Some(pool) = self.account_pool(snapshot, Some(tx.downgrade()), session_id) {
                 cfg = cfg.with_provider(std::sync::Arc::new(pool));
             }
         }
@@ -11908,13 +11911,11 @@ done
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             settings,
-            provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             test_env,
             test_compact_provider: None,
             test_turn_provider: None,
             test_dispatch_status: HashMap::new(),
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
-            test_provider_now: None,
         }
     }
 
@@ -13513,7 +13514,7 @@ done
         let runtime = runtime_with_env(dir.path().to_path_buf(), initial, Some(env.clone()));
         let server = async move {
             let mut logins = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(socket);
                 let mut length = 0;
@@ -13574,21 +13575,34 @@ done
             );
 
             let provider = ProviderId::OpenAiCodex;
-            let accounts = ocean_providers::provider_accounts(&env, &provider);
-            assert!(account_is_rejected(provider.as_str(), &accounts[0]));
-            assert!(!account_is_rejected(provider.as_str(), &accounts[1]));
+            let health = HealthStore::in_config_dir(dir.path()).table();
+            let last_word = ocean_providers::provider_accounts(&env, &provider)
+                .into_iter()
+                .map(|account| {
+                    let login = LoginKey::new(&provider, &account.credential.secret);
+                    health.login_refusal(&login).map(|refusal| refusal.reason)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(last_word, [Some(UnreadyReason::Unauthenticated), None]);
 
             let second = runtime
                 .prompt(prompt_req("second", None), PromptControl::yolo(false))
                 .await;
             assert!(second.ok);
+
+            // A title or the advisor knows the refusal too.
+            let (text, _) = runtime
+                .complete_once("openai-codex/gpt-6-astra", "", "third")
+                .await
+                .unwrap();
+            assert!(text.contains("backup served"));
         };
         let (logins, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(server, turns)
         })
         .await
         .unwrap();
-        assert_eq!(logins, [true, false, false]);
+        assert_eq!(logins, [true, false, false, false]);
     }
 
     #[tokio::test]
@@ -13631,6 +13645,7 @@ done
         });
         let mut env = provider_env(&[
             ("HOME", dir.path().to_str().unwrap()),
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
             ("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL", &endpoint),
             ("OCEAN_PROVIDER_FALLBACK", "gpt-6-astra,claude-sonnet-5-5"),
             ("OCEAN_MODEL", "claude-code/claude-sonnet-5-5"),
@@ -13644,6 +13659,17 @@ done
         let mut runtime = runtime_with_env(dir.path().to_path_buf(), initial, Some(env.clone()));
         let captured = Arc::new(CapturingCompactProvider::default());
         runtime.test_turn_provider = Some(TestCompactProvider(captured.clone()));
+        let health = HealthStore::in_config_dir(dir.path());
+        let login =
+            |token| LoginKey::new(&ProviderId::ClaudeCode, &SecretString::new(token).unwrap());
+        let now = ocean_protocol::now_ms() / 1_000;
+        let weekly = RefusalObservation {
+            reason: UnreadyReason::QuotaExhausted,
+            ready_again_at: Some(now + 500_000),
+        };
+        health
+            .refused(&login("expired"), None, weekly, now)
+            .unwrap();
         let waiter = tokio::spawn(oauth_refresh::ensure_native_claude_fresh(env.clone()));
         received.await.unwrap(); // Issuer consumed the rotating refresh token.
         waiter.abort();
@@ -13685,6 +13711,7 @@ done
             serde_json::from_slice(&std::fs::read(&cli_path).unwrap()).unwrap();
         assert_eq!(persisted["claudeAiOauth"]["refreshToken"], "rotated");
         assert_eq!(std::fs::read_to_string(auth).unwrap(), ocean_auth);
+        assert!(health.table().login_refusal(&login("renewed")).is_some());
         server.await.unwrap();
         // A subsequent pass uses the renewed login without another exchange.
         oauth_refresh::ensure_native_claude_fresh(env).await;
@@ -13735,13 +13762,12 @@ done
     }
 
     fn provider_refusal_runtime(name: &str, env: ProviderEnv) -> AgentRuntime {
-        let mut runtime = runtime_with_env(
+        let runtime = runtime_with_env(
             temp_config_dir(name),
             provider_config(ProviderId::Google, "gemini-2.0-flash", true),
             Some(env),
         );
         std::fs::create_dir_all(runtime.config_dir.join("workspace")).unwrap();
-        runtime.test_provider_now = Some(Instant::now());
         runtime
     }
 

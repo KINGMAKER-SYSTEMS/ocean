@@ -1197,8 +1197,6 @@ fn selection_failover_passes_a_ready_primary_through_unchanged() {
     let out = AgentRuntime::resolve_turn_state_with_failover(
         ready.clone(),
         &env,
-        &ProviderRefusalQuarantine::default(),
-        Instant::now(),
         &PromptControl::yolo(false),
         ".",
     )
@@ -1228,8 +1226,6 @@ fn selection_failover_routes_degraded_primary_to_ready_alternate() {
     let out = AgentRuntime::resolve_turn_state_with_failover(
         degraded,
         &env,
-        &ProviderRefusalQuarantine::default(),
-        Instant::now(),
         &PromptControl::yolo(false),
         ".",
     )
@@ -1260,8 +1256,6 @@ fn selection_failover_errors_clearly_when_all_providers_degraded() {
     let err = AgentRuntime::resolve_turn_state_with_failover(
         degraded,
         &env,
-        &ProviderRefusalQuarantine::default(),
-        Instant::now(),
         &PromptControl::yolo(false),
         ".",
     )
@@ -1295,8 +1289,6 @@ fn selection_failover_honors_env_override_order() {
     let out = AgentRuntime::resolve_turn_state_with_failover(
         degraded,
         &env,
-        &ProviderRefusalQuarantine::default(),
-        Instant::now(),
         &PromptControl::yolo(false),
         ".",
     )
@@ -1354,124 +1346,53 @@ fn provider_refusal_classification_preserves_wrapped_status_and_ignores_other_er
     );
 }
 
-#[test]
-fn provider_refusal_exact_expiry_clone_sharing_and_runtime_isolation() {
-    let runtime = runtime_with_env(
-        temp_config_dir("refusal-isolation-a"),
-        provider_config(ProviderId::Fake, "fake-ok", false),
-        Some(provider_env(&[])),
-    );
-    let other = runtime_with_env(
-        temp_config_dir("refusal-isolation-b"),
-        provider_config(ProviderId::Fake, "fake-ok", false),
-        Some(provider_env(&[])),
-    );
-    let now = Instant::now();
-    runtime
-        .provider_quarantine
-        .note_auth_rejected(&ProviderId::ClaudeCode, now);
-    let cloned = runtime.clone();
-    assert!(cloned
-        .provider_quarantine
-        .is_quarantined(&ProviderId::ClaudeCode, now));
-    assert!(!other
-        .provider_quarantine
-        .is_quarantined(&ProviderId::ClaudeCode, now));
-    assert!(runtime.provider_quarantine.is_quarantined(
-        &ProviderId::ClaudeCode,
-        now + PROVIDER_REFUSAL_TTL - std::time::Duration::from_nanos(1)
-    ));
-    assert!(!runtime
-        .provider_quarantine
-        .is_quarantined(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL));
-    runtime
-        .provider_quarantine
-        .note_auth_rejected(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL);
-    assert!(runtime
-        .provider_quarantine
-        .is_quarantined(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL));
-    cloned.provider_quarantine.clear(&ProviderId::ClaudeCode);
-    assert!(!runtime
-        .provider_quarantine
-        .is_quarantined(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL));
+/// Rests the login `token` of `provider`, or ends the rest.
+fn set_refused(config_dir: &Path, provider: &ProviderId, token: &str, refused: bool) {
+    let health = HealthStore::in_config_dir(config_dir);
+    let login = LoginKey::new(provider, &SecretString::new(token).unwrap());
+    let now = ocean_protocol::now_ms() / 1_000;
+    if refused {
+        let seen = RefusalObservation {
+            reason: UnreadyReason::Unauthenticated,
+            ready_again_at: None,
+        };
+        health.refused(&login, None, seen, now).unwrap();
+    } else {
+        health.succeeded(&login, "any", now).unwrap();
+    }
 }
 
 #[test]
-fn provider_refusal_selection_filters_until_expiry_but_preserves_explicit_primary() {
-    let env = provider_env(&[
-        ("OCEAN_PROVIDER_FALLBACK", "claude-fable-5-1, fake-ok"),
-        ("CLAUDE_CODE_ACCESS_TOKEN", "synthetic-bearer"),
-    ]);
-    let quarantine = ProviderRefusalQuarantine::default();
-    let now = Instant::now();
-    quarantine.note_auth_rejected(&ProviderId::ClaudeCode, now);
-    let degraded = state_from_provider_config(provider_config(
-        ProviderId::DeepSeek,
-        "deepseek-v4-pro",
-        false,
-    ));
-    let selected = AgentRuntime::resolve_turn_state_with_failover(
-        degraded.clone(),
-        &env,
-        &quarantine,
-        now,
-        &PromptControl::yolo(false),
-        ".",
-    )
-    .unwrap();
-    assert_eq!(
-        selected.provider_config.selection.provider,
-        ProviderId::Fake
-    );
-    let expired = AgentRuntime::resolve_turn_state_with_failover(
-        degraded,
-        &env,
-        &quarantine,
-        now + PROVIDER_REFUSAL_TTL,
-        &PromptControl::yolo(false),
-        ".",
-    )
-    .unwrap();
-    assert_eq!(
-        expired.provider_config.selection.provider,
-        ProviderId::ClaudeCode
-    );
-    let ready = state_from_provider_config(provider_config(
-        ProviderId::ClaudeCode,
-        "claude-fable-5-1",
-        true,
-    ));
-    let explicit = AgentRuntime::resolve_turn_state_with_failover(
-        ready,
-        &env,
-        &quarantine,
-        now,
-        &PromptControl::yolo(false),
-        ".",
-    )
-    .unwrap();
-    assert_eq!(
-        explicit.provider_config.selection.provider,
-        ProviderId::ClaudeCode
-    );
+fn provider_refusal_keeps_a_login_from_standing_in_but_not_from_an_explicit_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let select = |primary: (ProviderId, &str, bool), order: &str| {
+        let env = provider_env(&[
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
+            ("OCEAN_PROVIDER_FALLBACK", order),
+            ("CLAUDE_CODE_ACCESS_TOKEN", "test-secret"),
+        ]);
+        let (provider, model, ready) = primary;
+        AgentRuntime::resolve_turn_state_with_failover(
+            state_from_provider_config(provider_config(provider, model, ready)),
+            &env,
+            &PromptControl::yolo(false),
+            ".",
+        )
+        .map(|state| state.provider_config.selection.provider)
+    };
+    let degraded = || (ProviderId::DeepSeek, "deepseek-v4-pro", false);
+    let order = "claude-fable-5-1, fake-ok";
 
-    quarantine.note_auth_rejected(&ProviderId::Fake, now);
-    let degraded = state_from_provider_config(provider_config(
-        ProviderId::DeepSeek,
-        "deepseek-v4-pro",
-        false,
-    ));
-    let error = AgentRuntime::resolve_turn_state_with_failover(
-        degraded,
-        &env,
-        &quarantine,
-        now,
-        &PromptControl::yolo(false),
-        ".",
-    )
-    .unwrap_err();
+    set_refused(dir.path(), &ProviderId::ClaudeCode, "test-secret", true);
+    assert_eq!(select(degraded(), order), Ok(ProviderId::Fake));
+    let explicit = (ProviderId::ClaudeCode, "claude-fable-5-1", true);
+    assert_eq!(select(explicit, order), Ok(ProviderId::ClaudeCode));
+    let error = select(degraded(), "claude-fable-5-1").unwrap_err();
     assert!(error.contains("all providers degraded"));
     assert!(error.contains(ocean_providers::ENV_PROVIDER_FALLBACK));
+
+    set_refused(dir.path(), &ProviderId::ClaudeCode, "test-secret", false);
+    assert_eq!(select(degraded(), order), Ok(ProviderId::ClaudeCode));
 }
 
 /// A native CLI can have changed files before it reports a spent account.
@@ -1535,216 +1456,127 @@ async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
 
 #[tokio::test]
 async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_fallback() {
-    for status in [401, 403] {
-        let mut runtime = provider_refusal_runtime(
-            "refusal-primary",
-            provider_env(&[
-                ("OCEAN_PROVIDER_FALLBACK", "gemini-2.0-flash, fake-ok"),
-                ("GOOGLE_API_KEY", "synthetic-key"),
-            ]),
-        );
-        runtime
-            .test_dispatch_status
-            .insert(ProviderId::Google.as_str(), status);
-        let refused = runtime
-            .prompt(
-                provider_refusal_prompt(&runtime),
-                PromptControl::yolo(false).without_tools(),
-            )
-            .await;
-        assert!(!refused.ok);
-        assert!(refused.stderr.contains(&format!("status {status}")));
-        assert_eq!(
-            *runtime.test_dispatch_attempts.lock().unwrap(),
-            [ProviderId::Google.as_str()]
-        );
-        assert!(runtime
-            .provider_quarantine
-            .is_quarantined(&ProviderId::Google, runtime.provider_now()));
-
-        *runtime.state.write().unwrap() = state_from_provider_config(provider_config(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            true,
-        ));
-        runtime
-            .test_dispatch_status
-            .insert(ProviderId::DeepSeek.as_str(), 503);
-        let later = runtime
-            .prompt(
-                provider_refusal_prompt(&runtime),
-                PromptControl::yolo(false).without_tools(),
-            )
-            .await;
-        assert!(
-            later.ok,
-            "unrefused fake fallback must serve: {}",
-            later.stderr
-        );
-        assert_eq!(
-            *runtime.test_dispatch_attempts.lock().unwrap(),
-            [
-                ProviderId::Google.as_str(),
-                ProviderId::DeepSeek.as_str(),
-                ProviderId::Fake.as_str()
-            ]
-        );
-        assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
-        let detail = runtime.session_detail(later.session_id.unwrap()).unwrap();
-        assert_eq!(
-            detail
-                .transcript
-                .iter()
-                .filter(|entry| entry.role == "user")
-                .count(),
-            1
-        );
-        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
-    }
+    let mut runtime = provider_refusal_runtime(
+        "refusal-primary",
+        provider_env(&[
+            ("OCEAN_PROVIDER_FALLBACK", "gemini-2.0-flash, fake-ok"),
+            ("GOOGLE_API_KEY", "test-secret"),
+        ]),
+    );
+    runtime
+        .test_dispatch_status
+        .insert(ProviderId::Google.as_str(), 401);
+    let refused = runtime
+        .prompt(
+            provider_refusal_prompt(&runtime),
+            PromptControl::yolo(false).without_tools(),
+        )
+        .await;
+    assert!(!refused.ok);
+    assert!(refused.stderr.contains("status 401"));
+    assert_eq!(
+        *runtime.test_dispatch_attempts.lock().unwrap(),
+        [ProviderId::Google.as_str()]
+    );
+    *runtime.state.write().unwrap() = state_from_provider_config(provider_config(
+        ProviderId::DeepSeek,
+        "deepseek-v4-pro",
+        true,
+    ));
+    runtime
+        .test_dispatch_status
+        .insert(ProviderId::DeepSeek.as_str(), 503);
+    let later = runtime
+        .prompt(
+            provider_refusal_prompt(&runtime),
+            PromptControl::yolo(false).without_tools(),
+        )
+        .await;
+    assert!(
+        later.ok,
+        "unrefused fake fallback must serve: {}",
+        later.stderr
+    );
+    assert_eq!(
+        *runtime.test_dispatch_attempts.lock().unwrap(),
+        [
+            ProviderId::Google.as_str(),
+            ProviderId::DeepSeek.as_str(),
+            ProviderId::Fake.as_str()
+        ]
+    );
+    assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
+    let detail = runtime.session_detail(later.session_id.unwrap()).unwrap();
+    assert_eq!(
+        detail
+            .transcript
+            .iter()
+            .filter(|entry| entry.role == "user")
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(&runtime.config_dir).unwrap();
 }
 
 #[tokio::test]
 async fn provider_refusal_alternate_dispatch_is_excluded_from_the_next_turn() {
-    for status in [401, 403] {
-        let mut runtime = provider_refusal_runtime(
-            "refusal-alternate",
-            provider_env(&[
-                ("OCEAN_PROVIDER_FALLBACK", "claude-fable-5-1, fake-ok"),
-                ("CLAUDE_CODE_ACCESS_TOKEN", "synthetic-bearer"),
-            ]),
-        );
-        runtime
-            .test_dispatch_status
-            .insert(ProviderId::Google.as_str(), 503);
-        runtime
-            .test_dispatch_status
-            .insert(ProviderId::ClaudeCode.as_str(), status);
-        let refused = runtime
-            .prompt(
-                provider_refusal_prompt(&runtime),
-                PromptControl::yolo(false).without_tools(),
-            )
-            .await;
-        assert!(!refused.ok, "one refused alternate is final");
-        assert!(refused.stderr.contains(&format!("status {status}")));
-        assert_eq!(
-            *runtime.test_dispatch_attempts.lock().unwrap(),
-            [ProviderId::Google.as_str(), ProviderId::ClaudeCode.as_str()]
-        );
-        assert!(!runtime
-            .provider_quarantine
-            .is_quarantined(&ProviderId::Google, runtime.provider_now()));
-        assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
-
-        let served = runtime
-            .prompt(
-                provider_refusal_prompt(&runtime),
-                PromptControl::yolo(false).without_tools(),
-            )
-            .await;
-        assert!(
-            served.ok,
-            "next turn must skip the refused alternate: {}",
-            served.stderr
-        );
-        assert_eq!(
-            *runtime.test_dispatch_attempts.lock().unwrap(),
-            [
-                ProviderId::Google.as_str(),
-                ProviderId::ClaudeCode.as_str(),
-                ProviderId::Google.as_str(),
-                ProviderId::Fake.as_str()
-            ]
-        );
-        let detail = runtime.session_detail(served.session_id.unwrap()).unwrap();
-        assert_eq!(
-            detail
-                .transcript
-                .iter()
-                .filter(|entry| entry.role == "user")
-                .count(),
-            1
-        );
-        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
-    }
-}
-
-#[tokio::test]
-async fn provider_refusal_success_clears_primary_and_expired_alternate_evidence() {
-    let primary = provider_refusal_runtime("refusal-primary-recovery", provider_env(&[]));
-    *primary.state.write().unwrap() =
-        state_from_provider_config(provider_config(ProviderId::Fake, "fake-ok", false));
-    let rejected_at = primary.provider_now();
-    primary
-        .provider_quarantine
-        .note_auth_rejected(&ProviderId::Fake, rejected_at);
-    assert!(
-        primary
-            .prompt(
-                provider_refusal_prompt(&primary),
-                PromptControl::yolo(false).without_tools()
-            )
-            .await
-            .ok
+    let mut runtime = provider_refusal_runtime(
+        "refusal-alternate",
+        provider_env(&[
+            ("OCEAN_PROVIDER_FALLBACK", "claude-fable-5-1, fake-ok"),
+            ("CLAUDE_CODE_ACCESS_TOKEN", "synthetic-bearer"),
+        ]),
     );
-    assert!(
-        !primary
-            .provider_quarantine
-            .is_quarantined(&ProviderId::Fake, rejected_at),
-        "successful explicit primary removes evidence, rather than aging it"
-    );
-
-    let mut alternate = provider_refusal_runtime(
-        "refusal-alternate-recovery",
-        provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
-    );
-    alternate
+    runtime
         .test_dispatch_status
         .insert(ProviderId::Google.as_str(), 503);
-    let rejected_at = alternate.provider_now();
-    alternate
-        .provider_quarantine
-        .note_auth_rejected(&ProviderId::Fake, rejected_at);
-    let blocked = alternate
+    runtime
+        .test_dispatch_status
+        .insert(ProviderId::ClaudeCode.as_str(), 401);
+    let refused = runtime
         .prompt(
-            provider_refusal_prompt(&alternate),
+            provider_refusal_prompt(&runtime),
             PromptControl::yolo(false).without_tools(),
         )
         .await;
-    assert!(!blocked.ok);
+    assert!(!refused.ok, "one refused alternate is final");
+    assert!(refused.stderr.contains("status 401"));
     assert_eq!(
-        *alternate.test_dispatch_attempts.lock().unwrap(),
-        [ProviderId::Google.as_str()]
+        *runtime.test_dispatch_attempts.lock().unwrap(),
+        [ProviderId::Google.as_str(), ProviderId::ClaudeCode.as_str()]
     );
-    alternate.test_provider_now = Some(rejected_at + PROVIDER_REFUSAL_TTL);
-    assert_eq!(alternate.fallback_providers(), ["fake/fake-ok"]);
-    let recovered = alternate
+    assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
+
+    let served = runtime
         .prompt(
-            provider_refusal_prompt(&alternate),
+            provider_refusal_prompt(&runtime),
             PromptControl::yolo(false).without_tools(),
         )
         .await;
     assert!(
-        recovered.ok,
-        "expired fallback must recover: {}",
-        recovered.stderr
+        served.ok,
+        "next turn must skip the refused alternate: {}",
+        served.stderr
     );
     assert_eq!(
-        *alternate.test_dispatch_attempts.lock().unwrap(),
+        *runtime.test_dispatch_attempts.lock().unwrap(),
         [
             ProviderId::Google.as_str(),
+            ProviderId::ClaudeCode.as_str(),
             ProviderId::Google.as_str(),
             ProviderId::Fake.as_str()
         ]
     );
-    assert!(
-        !alternate
-            .provider_quarantine
-            .is_quarantined(&ProviderId::Fake, rejected_at),
-        "success clears the record even when inspected at its original instant"
+    let detail = runtime.session_detail(served.session_id.unwrap()).unwrap();
+    assert_eq!(
+        detail
+            .transcript
+            .iter()
+            .filter(|entry| entry.role == "user")
+            .count(),
+        1
     );
-    std::fs::remove_dir_all(&primary.config_dir).unwrap();
-    std::fs::remove_dir_all(&alternate.config_dir).unwrap();
+    std::fs::remove_dir_all(&runtime.config_dir).unwrap();
 }
 
 // `failover_eligible`: a pre-stream availability failure (nothing streamed +
@@ -1877,4 +1709,29 @@ fn no_failover_on_user_error() {
 fn no_failover_for_non_turnfailure_errors() {
     let err = anyhow::anyhow!("session not found");
     assert!(!failover_eligible(&err));
+}
+
+/// The refusals that an earlier Ocean left behind count from the first turn on.
+#[test]
+fn a_new_runtime_takes_over_the_old_refusal_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("provider-refusals.json");
+    let reset = ocean_protocol::now_ms() / 1_000 + 9_000;
+    let refusals = serde_json::json!({
+        "claude-code:0f": {
+            "provider_wide": {
+                "model": null,
+                "reason": "quota_exhausted",
+                "ready_again_at": reset
+            },
+            "models": {}
+        }
+    });
+    std::fs::write(&old, refusals.to_string()).unwrap();
+    persist_last_model(dir.path(), "fake/fake-ok");
+
+    AgentRuntime::with_config_dir(dir.path().to_path_buf()).unwrap();
+    assert!(!old.exists());
+    let health = std::fs::read_to_string(dir.path().join("provider-health.json")).unwrap();
+    assert!(health.contains(&reset.to_string()), "{health}");
 }

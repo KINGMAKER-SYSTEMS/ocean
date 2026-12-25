@@ -2,53 +2,6 @@
 
 use super::*;
 
-/// An observed refusal is evidence about fallback eligibility, never a probe.
-/// Explicit primary attempts can re-prove service before this bound expires.
-pub(crate) const PROVIDER_REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-
-#[derive(Debug, Default)]
-pub(crate) struct ProviderRefusalQuarantine {
-    // Closed provider identifiers bound the map; no credential contents.
-    rejected_at: std::sync::Mutex<HashMap<&'static str, Instant>>,
-}
-
-impl ProviderRefusalQuarantine {
-    pub(crate) fn note_auth_rejected(&self, provider: &ProviderId, now: Instant) {
-        self.lock().insert(provider.as_str(), now);
-    }
-
-    pub(crate) fn clear(&self, provider: &ProviderId) {
-        self.lock().remove(provider.as_str());
-    }
-
-    pub(crate) fn is_quarantined(&self, provider: &ProviderId, now: Instant) -> bool {
-        self.lock()
-            .get(provider.as_str())
-            .is_some_and(|at| now.saturating_duration_since(*at) < PROVIDER_REFUSAL_TTL)
-    }
-
-    pub(crate) fn fallback_candidates(
-        &self,
-        env: &ProviderEnv,
-        failed: &ProviderConfig,
-        now: Instant,
-        fallback: Option<&agentdir::ModelFallback>,
-    ) -> Vec<ProviderConfig> {
-        ocean_providers::turn_fallback_candidates(env, failed, |selection| {
-            fallback.is_none_or(|policy| policy.allows(selection))
-        })
-        .into_iter()
-        .filter(|config| !self.is_quarantined(&config.selection.provider, now))
-        .collect()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Instant>> {
-        self.rejected_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
 impl AgentRuntime {
     /// Selection-time provider failover (OCEAN-275).
     ///
@@ -67,13 +20,11 @@ impl AgentRuntime {
     /// `env` is the process-environment snapshot resolved once per turn; the
     /// fallback candidates are drawn from it so credentials line up with the
     /// primary's. Taking it as a parameter (rather than reading the process env
-    /// here) keeps the policy deterministic and unit-testable. Refusal memory
-    /// filters alternates only; an explicit ready primary may re-prove service.
+    /// here) keeps the policy deterministic and unit-testable. Remembered refusals
+    /// filter alternates only; an explicit ready primary may re-prove service.
     pub(crate) fn resolve_turn_state_with_failover(
         requested: RuntimeState,
         env: &ProviderEnv,
-        quarantine: &ProviderRefusalQuarantine,
-        now: Instant,
         control: &PromptControl,
         cwd: &str,
     ) -> Result<RuntimeState, String> {
@@ -87,12 +38,10 @@ impl AgentRuntime {
         // environment the primary used (so credentials line up).
         let primary = requested.provider_config.selection.provider.clone();
         let primary_model = requested.provider_config.selection.model.clone();
-        let candidates = quarantine.fallback_candidates(
-            env,
-            &requested.provider_config,
-            now,
-            control.fallback_policy(),
-        );
+        let candidates =
+            ocean_providers::turn_fallback_candidates(env, &requested.provider_config, |it| {
+                control.permits_fallback(it)
+            });
         match compatible_fallback(candidates, control, cwd) {
             Some(alt_state) => {
                 tracing::warn!(
@@ -180,13 +129,8 @@ impl AgentRuntime {
             .dispatch_turn(req.clone(), control.clone(), &state, false)
             .await
         {
-            Ok(turn) => {
-                self.provider_quarantine.clear(&attempted_provider);
-                (turn, state)
-            }
+            Ok(turn) => (turn, state),
             Err(e) => {
-                // Auth refusal is not availability, so record before that gate.
-                self.note_auth_rejection(&e, &attempted_provider);
                 if !failover_eligible(&e) {
                     // Mid-stream, user-error, or non-availability — final. Unwrap
                     // any TurnFailure wrapper so the caller sees the bare error.
@@ -210,19 +154,14 @@ impl AgentRuntime {
                     env,
                     &state.provider_config.selection,
                     |selection| control.permits_fallback(selection),
-                ) && !self
-                    .provider_quarantine
-                    .is_quarantined(&ProviderId::ClaudeCode, self.provider_now())
-                {
+                ) {
                     oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
                 }
                 // Pre-stream availability failure: try ONE ready alternate.
-                let candidates = self.provider_quarantine.fallback_candidates(
-                    env,
-                    &state.provider_config,
-                    self.provider_now(),
-                    control.fallback_policy(),
-                );
+                let candidates =
+                    ocean_providers::turn_fallback_candidates(env, &state.provider_config, |it| {
+                        control.permits_fallback(it)
+                    });
                 let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
                     let reason = reroute_reason_for(&e);
                     let error = take_turn_failure(e, failure);
@@ -311,7 +250,6 @@ impl AgentRuntime {
                 // final (success or failure) — no further fan-out.
                 // The primary already persisted the accepted user row. Reuse
                 // it rather than appending the same prompt a second time.
-                let alt_provider = alt_state.provider_config.selection.provider.clone();
                 // The primary never streamed, so it made no tool call whose
                 // activity a review would need; only the attempt that ran
                 // contributes to the advisor's view.
@@ -319,14 +257,8 @@ impl AgentRuntime {
                     .dispatch_turn(req.clone(), control.clone(), &alt_state, true)
                     .await
                 {
-                    Ok(turn) => {
-                        self.provider_quarantine.clear(&alt_provider);
-                        turn
-                    }
-                    Err(error) => {
-                        self.note_auth_rejection(&error, &alt_provider);
-                        return Err(take_turn_failure(error, failure));
-                    }
+                    Ok(turn) => turn,
+                    Err(error) => return Err(take_turn_failure(error, failure)),
                 };
                 (turn, alt_state)
             }
@@ -343,20 +275,6 @@ impl AgentRuntime {
         Ok(self
             .run_stop_hook_continuations(turn, &req, &control, &effective_state)
             .await)
-    }
-
-    fn note_auth_rejection(&self, error: &anyhow::Error, provider: &ProviderId) {
-        let Some(status) = auth_rejection_status(error) else {
-            return;
-        };
-        tracing::warn!(
-            provider = provider.as_str(),
-            status,
-            ttl_secs = PROVIDER_REFUSAL_TTL.as_secs(),
-            "provider refused credentials; temporarily suppressing fallback target"
-        );
-        self.provider_quarantine
-            .note_auth_rejected(provider, self.provider_now());
     }
 }
 

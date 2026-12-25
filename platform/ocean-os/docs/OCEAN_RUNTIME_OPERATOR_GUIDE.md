@@ -320,7 +320,7 @@ With a login hub the same rule applies, because the hub reports what the provide
 
 `crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper nor the round retry sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.
 
-A `429` that spends the account is remembered until its stated reset, or for 30 minutes when the provider stated none, so automatic fallback skips the provider meanwhile. An explicit request still goes out and clears the record when it succeeds.
+A refusal of the account is remembered in `provider-health.json`, also over a restart, so automatic fallback skips the provider meanwhile. It lasts until the stated reset. Without one it lasts a minute first and doubles up to 30 minutes with every further refusal. An explicit request still goes out and ends it when it succeeds. See [Model and provider selection](OPERATIONS.md#model-and-provider-selection).
 
 #### Per-attempt round timeout ceiling (`[provider_round_timeout_secs]`)
 

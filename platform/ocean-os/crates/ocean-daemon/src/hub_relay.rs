@@ -149,10 +149,8 @@ async fn hub_credential(
 ) -> Result<Option<ResolvedCredential>, Response> {
     let name = provider.as_str();
     let requires_credential = provider.requires_credential();
-    if let Some(auth_file) = env.auth_file.clone() {
-        for block in oauth_blocks(provider.clone()) {
-            ocean_agent::ensure_oauth_provider_fresh(&auth_file, block).await;
-        }
+    for block in oauth_blocks(provider.clone()) {
+        ocean_agent::ensure_oauth_provider_fresh(&env, block).await;
     }
     if provider == ProviderId::ClaudeCode {
         // A borrowed Claude Code CLI login renews here, on the hub, before the

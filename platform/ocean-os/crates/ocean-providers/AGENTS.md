@@ -12,16 +12,21 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/models.rs` owns the table of model names and facts, and
   `src/model_list.rs` the reading of a provider's own model list.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
-- `src/refusals.rs` owns credential-scoped storage in `provider-refusals.json`.
-  It fingerprints credentials with SHA-256 and uses auth-file custody for
-  atomic writes. Refusals expire at the supplied reset or after six hours,
-  whichever comes first; each publication prunes expired scopes and accounts.
-  Refusal-store tests cover concurrent writes, credential redaction, missing and
-  unreadable files, expiry pruning across reopening, and injected config-directory
-  selection without process environment mutation. Verify with
-  `cargo test -p ocean-providers refusals`.
-- `RefusalProjection` overlays remembered availability on configuration-ready
-  catalog rows and hosted fallbacks using the selected credential and wire id.
+- `src/health.rs` owns `provider-health.json`, the one memory of which login can
+  answer with which model now. Do not add a second one, in memory or on disk.
+  Per login and per model it holds the reason, the end of the rest, the refusals
+  in a row and the last success. A login is `provider:SHA-256 of its credential`;
+  tokens, account names and provider text never enter the file. A stated reset is
+  kept for up to eight days. An unstated rest starts at one minute and doubles to
+  30, a rate limit rests for a minute at least, and a refusal during a rest does
+  not count as another one. A success ends the rest, and is written once a minute
+  at most. `renewed` carries the limits over to the token that replaces an
+  expired one; a token that another program renews starts clean. A file that
+  cannot be parsed or has another version is replaced, one that cannot be read is
+  left alone. Verify with `cargo test --locked -p ocean-providers health`.
+- `HealthTable` is one reading of that file. It overlays configuration-ready
+  catalog rows, `/ready` and hosted fallbacks, by the wire id. A provider is
+  unready only when all its logins rest, since the account pool can use each.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.

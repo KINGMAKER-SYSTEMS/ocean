@@ -103,10 +103,20 @@ the daemon's model routes/TUI picker.
 `/ready`, `/v1/models`, and hosted fallback selection honor refusals observed
 on real turns for the current credential and affected account or model. This
 lookup makes no provider requests. Unready rows can report `unready_reason`
-and `ready_again_at` in Unix seconds. Refusals expire at the provider reset
-or after six hours, whichever comes first. A new credential has its own
-availability. Explicit turns still use configuration readiness, so a success
-can clear the account-wide refusal and any refusal for that model.
+and `ready_again_at` in Unix seconds. A provider with backup accounts is unready
+only while every account rests.
+
+A refusal rests the account, or only the model it was about, until the reset that
+the provider stated, for eight days at most. Without a stated reset the rest is
+one minute, and doubles with every further refusal up to 30 minutes. A success
+ends it. A new credential starts clean; a token that Ocean renews keeps the
+limits of the old one. Explicit turns still use configuration readiness, so they
+can end a rest early.
+
+All of this is in `provider-health.json` in the config directory, so it outlasts
+a restart. The file knows accounts only by a hash of their credential. Delete it
+to forget every rest; the next requests fill it again. Ocean takes over what an
+older `provider-refusals.json` still holds when it starts, and deletes that file.
 
 ### Local model first token
 
@@ -149,11 +159,10 @@ Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
 When the main login is refused for a rate limit, a spent plan or an empty
 balance (HTTP 429 or 402), the same request moves to the next login for that
 provider with the same model and context, at any round of a turn. The refused
-login rests until the reset the provider gave (30 minutes when it gave none, 60
-seconds for a plain rate limit), and every later request tries the main login
-first again, so work returns to it on its own. A login whose plan does not
-include the model is passed over the same way, but only for that model and that
-turn. Only when every login is refused does the turn fall through to
+login rests as described above, a plain rate limit for a minute at least, and
+every later request tries the main login first again once it is over, so work
+returns to it on its own. A login whose plan does not include the model rests for
+that model only. Only when every login is refused does the turn fall through to
 cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
 
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
@@ -247,7 +256,7 @@ Logins are tried as main, then labels in order (`2` before `10`, numbers before
 names). Each switch is a visible `account_switched` turn event naming the
 provider, the two account labels, the reason and when the refused login is
 expected back, and a daemon log line. `GET /v1/auth/providers` lists every
-login and whether it is ready or resting. Failover only uses the logins in this
+login and whether it is ready, resting or rejected. Failover only uses the logins in this
 daemon's own provider setup. `OCEAN_CODEX_BASE_URL` points the Codex route at
 another server, for a local stand-in when testing this.
 
