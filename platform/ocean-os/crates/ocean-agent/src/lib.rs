@@ -1970,17 +1970,7 @@ impl AgentRuntime {
                 }
             }
         }
-        // What the last hooks showed has no later message to stand before.
-        let lines = hooks.take_lines();
-        if !lines.is_empty() {
-            let kept = session::load(&self.config_dir, session_id).and_then(|mut session| {
-                lines.into_iter().for_each(|line| session.add_notice(line));
-                session::save(&self.config_dir, &session)
-            });
-            if let Err(error) = kept {
-                tracing::warn!(%session_id, %error, "a line about a hook was not saved");
-            }
-        }
+        self.keep_last_lines(session_id, hooks);
         (
             session_id,
             stdout,
