@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use axum::{body::Body, http::Request, Router};
 use http_body_util::BodyExt;
+use ocean_agent::dead_disk::DeadDisk;
 use ocean_core::SavedNote;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -145,6 +146,24 @@ async fn nothing_changes_without_the_owner_or_a_usable_note() {
         assert_eq!((status, &answer["error"]), (400, &json!(code)), "{answer}");
     }
     assert_eq!(find(&app, "").await, before);
+}
+
+/// The note would belong to the project there, and nobody can tell which one that is.
+#[tokio::test]
+async fn a_note_for_a_disk_that_does_not_answer_is_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = daemon(&folder, true).await;
+    let work = folder.path().join("silent-notes");
+    std::fs::create_dir(&work).unwrap();
+    let disk = DeadDisk::with("/silent-notes");
+    let note = json!({ "text": "Phones are charged at night.", "cwd": work });
+    for _ in 0..2 {
+        let (status, answer) = send(&app, &[OWNER], "POST /v1/memory", note.clone()).await;
+        let error = json!("folder_does_not_answer");
+        assert_eq!((status, &answer["error"]), (503, &error), "{answer}");
+    }
+    assert_eq!(disk.looks().0, 1, "nobody waits for it again");
+    assert!(find(&app, "").await.is_empty());
 }
 
 /// No list is not an empty one.

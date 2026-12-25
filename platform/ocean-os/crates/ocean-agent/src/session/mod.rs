@@ -689,8 +689,11 @@ pub fn workspace_slug(root: &Path) -> String {
 
 pub(crate) fn probe_git(cwd: &Path) -> (Option<String>, Option<String>) {
     let branch = git_output(cwd, &["--abbrev-ref", "HEAD"]).filter(|s| s != "HEAD");
-    let commit = git_output(cwd, &["--short", "HEAD"]);
-    (branch, commit)
+    (branch, probe_commit(cwd))
+}
+
+pub(crate) fn probe_commit(cwd: &Path) -> Option<String> {
+    git_output(cwd, &["--short", "HEAD"])
 }
 
 pub fn sessions_dir(config_dir: &Path) -> PathBuf {

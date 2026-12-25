@@ -34,7 +34,7 @@ const INDEX_FILE: &str = "session-index.db";
 
 /// Raise this when a column changes, or a rule that fills one: display titles,
 /// user-message counting, transcript text, the restart flags, bad endings.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 /// `sessions` holds one copy per session, ranked as the resume loader ranks
 /// them. A file that holds no session keeps a row without a summary, so it is
@@ -679,6 +679,7 @@ pub(super) fn decoded<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> rusq
 mod tests {
     use super::super::{read_observer, save};
     use super::*;
+    use ocean_agent_sdk::turn_notes;
     use ocean_core::CONTINUATION_MARKER;
     use ocean_protocol::{Content, Message, ToolResultMessage};
     use serde_json::json;
@@ -975,6 +976,8 @@ mod tests {
         let folder = store.sessions().join("-w-a");
         std::fs::create_dir_all(&folder).unwrap();
         let text = |text: &str| json!([{"type": "text", "text": text}]);
+        let notes = turn_notes::hook_context(&["what a hook said".into()])
+            + &turn_notes::looked_up_code("1\tfn a() {}");
         let session = json!({
             "id": id, "created_ms": 1, "updated_ms": 2, "model": "m", "provider": "p",
             "workspace_root": "/w/a", "cwd": "/w/a/b", "git_branch": "main", "client_type": "tui",
@@ -983,9 +986,10 @@ mod tests {
                 "request_id": id, "started_ms": 1, "prompt": "Fix", "accepted_user_boundary": 1
             },
             "messages": [
-                {"role": "user", "timestamp": 3, "content": text(
-                    "[TUI] [workspace: cwd /w/a/b | root /w/a | branch main]\nFix  the\nparser"
-                )},
+                {"role": "user", "timestamp": 3, "content": text(&format!(
+                    "[TUI] {notes}[workspace: cwd /w/a/b | root /w/a | branch main]\n\
+                     Fix  the\nparser"
+                ))},
                 {"role": "user", "timestamp": 4, "content": text("<environment_context>x")},
                 {"role": "toolResult", "tool_call_id": "c", "tool_name": "bash", "timestamp": 5,
                  "is_error": false, "content": text("tool output")},
@@ -1030,7 +1034,7 @@ mod tests {
                 (4, "user".into(), 6, CONTINUATION_MARKER.into()),
             ]
         );
-        assert_eq!(VERSION, 4);
+        assert_eq!(VERSION, 5);
     }
 
     #[test]

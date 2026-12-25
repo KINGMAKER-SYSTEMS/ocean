@@ -8344,7 +8344,8 @@ pub(crate) fn concise_error(err: &str) -> String {
     // (1) Lift the provider message out of an embedded JSON object. The blob is
     //     wrapped in prose like `... (status 401): { "error": { ... } }`, so
     //     parse the substring from the first '{' to the last '}' and read
-    //     `error.message` (falling back to a top-level `message`).
+    //     `error.message` (falling back to a top-level `message`, and to the
+    //     daemon's own `error`, which is a sentence).
     let extracted: Option<String> = (|| {
         let start = err.find('{')?;
         let end = err.rfind('}')?;
@@ -8356,6 +8357,7 @@ pub(crate) fn concise_error(err: &str) -> String {
             .get("error")
             .and_then(|e| e.get("message"))
             .or_else(|| value.get("message"))
+            .or_else(|| value.get("error"))
             .and_then(|m| m.as_str())
             .map(str::to_string)
     })();

@@ -4,18 +4,19 @@
 //! out of date: another content has another id. What a worktree changed on disk is
 //! read for each [`Files`] and stays in memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ocean_ast::Lang;
 use ocean_core::private_files::is_private_path;
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
-use crate::git::git;
+use crate::git::{git, texts};
 
 /// Raise this when a column changes or `ocean_ast::definitions` finds something
 /// else. An index of another version is built again.
@@ -52,8 +53,13 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 /// How many days a file's content, and a whole index, stay without being used.
 const KEPT_DAYS: i64 = 30;
+const KEPT: Duration = Duration::from_secs(KEPT_DAYS as u64 * 24 * 60 * 60);
 /// How long to wait while another process saves.
 const BUSY_LIMIT: Duration = Duration::from_secs(5);
+
+/// Held while this process parses what is new. Many chats can start at once in the
+/// worktrees of one repository, and one of them does the work for all.
+static LEARNING: Mutex<()> = Mutex::new(());
 
 /// One definition, as the pack needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +168,8 @@ pub struct Index {
     db: Connection,
     /// The top folder of the worktree.
     pub(crate) root: PathBuf,
+    /// The folder below it that the index was opened for, such as `web/src/`.
+    below: String,
 }
 
 impl Index {
@@ -173,30 +181,41 @@ impl Index {
             "--path-format=absolute",
             "--git-common-dir",
             "--show-toplevel",
+            "--show-prefix",
         ];
         let answer = String::from_utf8(git(repository, &question, String::new())?)?;
-        let (shared, root) = answer
-            .trim_end()
-            .split_once('\n')
-            .context("no Git worktree")?;
+        let mut answers = answer.lines();
+        let (shared, root) = answers.next().zip(answers.next()).context("no worktree")?;
         let shared = Path::new(shared).canonicalize()?;
         let hash = Sha256::digest(shared.as_os_str().as_encoded_bytes());
         std::fs::create_dir_all(folder)?;
         let file = folder.join(format!("{hash:x}.db"));
-        remove_unused(folder, &file);
+        remove_unused(folder, KEPT, Some(&file));
         Ok(Self {
             db: open(&file)?,
             file,
             root: Path::new(root).canonicalize()?,
+            below: answers.next().unwrap_or_default().to_string(),
         })
     }
 
     /// The files of the worktree as they are now, with their definitions indexed.
     pub fn worktree(&mut self) -> Result<Files> {
-        let listed = self.git(&["ls-files", "-s", "-z"])?;
-        let changed = self.git(&["ls-files", "-m", "-z"])?;
-        let mut files = Files::new(None, records(&listed));
-        for path in texts(&changed) {
+        let root = &self.root;
+        let (listed, changed) = std::thread::scope(|scope| {
+            let listed = scope.spawn(|| git(root, &["ls-files", "-s", "-z"], String::new()));
+            // `diff-files` is faster, but also names files whose time alone is new: all
+            // files of a copied checkout, which would then be parsed for every chat.
+            let changed = git(root, &["ls-files", "-m", "-z"], String::new());
+            // One that needs a filter whose program is missing here ends the whole list.
+            let changed = changed.or_else(|_| {
+                let names = ["diff-files", "--name-only", "-z"];
+                git(root, &names, String::new())
+            });
+            (listed.join().expect("listing does not panic"), changed)
+        });
+        let mut files = Files::new(None, records(&listed?));
+        for path in texts(&changed?) {
             if !files.contains(path) {
                 continue;
             }
@@ -227,48 +246,49 @@ impl Index {
         self.learn(files.arrange()).map(Some)
     }
 
-    pub(crate) fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
+    /// `path` as somebody names it who works in the folder that the index was
+    /// opened for.
+    pub(crate) fn shown_path(&self, path: &str) -> String {
+        match path.strip_prefix(&self.below) {
+            Some(rest) => rest.to_string(),
+            None => "../".repeat(self.below.matches('/').count()) + path,
+        }
+    }
+
+    fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
         git(&self.root, args, String::new())
     }
 
     /// Indexes what is new in `files`. A damaged index is built again once.
     fn learn(&mut self, files: Files) -> Result<Files> {
         if let Err(error) = self.add_new(&files) {
-            if !error.downcast_ref().is_some_and(is_damaged) {
+            if !self.remove_damaged(&error) {
                 return Err(error);
             }
-            remove(&self.file);
             self.db = open(&self.file)?;
             self.add_new(&files)?;
         }
         Ok(files)
     }
 
+    /// Removes the index if `error` says that it is damaged, and returns whether it
+    /// did. The next one to open it builds it again.
+    pub(crate) fn remove_damaged(&self, error: &anyhow::Error) -> bool {
+        let is_damaged = error.downcast_ref().is_some_and(is_damaged);
+        if is_damaged {
+            remove(&self.file);
+        }
+        is_damaged
+    }
+
     fn add_new(&mut self, files: &Files) -> Result<()> {
         let today = today();
-        let mut unused = Vec::new();
-        let mut new = Vec::new();
-        {
-            let question = "SELECT id, used FROM blobs WHERE hash = ? AND language = ?";
-            let mut known = self.db.prepare_cached(question)?;
-            let holders = files.holders.iter();
-            let blobs =
-                holders.flat_map(|(hash, held)| held.iter().map(move |held| (hash, held.0)));
-            for (hash, lang) in blobs {
-                let row = known.query_row(params![hash, lang.name()], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-                });
-                match row.optional()? {
-                    Some((_, used)) if used >= today => {}
-                    Some((id, _)) => unused.push(id),
-                    None => new.push((hash.as_str(), lang)),
-                }
-            }
+        if self.missing(files, today)?.is_empty() {
+            return Ok(());
         }
-        if !unused.is_empty() {
-            self.mark_used(&unused, today)?;
-        }
-        new.sort_by_key(|(hash, _)| *hash);
+        let _one = LEARNING.lock().unwrap_or_else(PoisonError::into_inner);
+        // The one before may have added them.
+        let new = self.missing(files, today)?;
         let sizes = self.sizes(&new)?;
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -290,6 +310,43 @@ impl Index {
             }
         }
         self.index(&batch, today)
+    }
+
+    /// The contents in `files` that are not in the index. The others are marked as
+    /// used.
+    fn missing<'f>(&mut self, files: &'f Files, today: i64) -> Result<Vec<(&'f str, Lang)>> {
+        let mut known = HashSet::new();
+        let mut unused = Vec::new();
+        {
+            // A question for each content would take longer than a turn waits.
+            let question = "SELECT id, hash, language, used FROM blobs";
+            let mut statement = self.db.prepare_cached(question)?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let holders = files.holders.get_key_value(row.get_ref(1)?.as_str()?);
+                let Some((hash, held)) = holders else {
+                    continue;
+                };
+                let language = row.get_ref(2)?.as_str()?;
+                let Some((lang, _)) = held.iter().find(|(lang, _)| lang.name() == language) else {
+                    continue;
+                };
+                known.insert((hash.as_str(), *lang));
+                if row.get::<_, i64>(3)? < today {
+                    unused.push(row.get(0)?);
+                }
+            }
+        }
+        if !unused.is_empty() {
+            self.mark_used(&unused, today)?;
+        }
+        let holders = files.holders.iter();
+        let mut new: Vec<_> = holders
+            .flat_map(|(hash, held)| held.iter().map(move |(lang, _)| (hash.as_str(), *lang)))
+            .filter(|content| !known.contains(content))
+            .collect();
+        new.sort_by_key(|(hash, _)| *hash);
+        Ok(new)
     }
 
     fn mark_used(&mut self, ids: &[i64], today: i64) -> Result<()> {
@@ -515,16 +572,6 @@ fn records(output: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
     })
 }
 
-/// Texts that each end with NUL, without those that are not UTF-8.
-pub(crate) fn texts(output: &[u8]) -> impl Iterator<Item = &str> {
-    let parts = output.split(|byte| *byte == 0);
-    parts.filter_map(|part| {
-        std::str::from_utf8(part)
-            .ok()
-            .filter(|text| !text.is_empty())
-    })
-}
-
 /// Open the index file, readable by its owner only, and make it one of this
 /// version.
 fn open(file: &Path) -> Result<Connection> {
@@ -574,10 +621,9 @@ fn remove(file: &Path) {
     let _ = std::fs::remove_file(file.with_extension("db-journal"));
 }
 
-/// Remove the indexes in `folder` that nobody used for [`KEPT_DAYS`], but not
-/// `own`. An index in use is written to every day.
-fn remove_unused(folder: &Path, own: &Path) {
-    let limit = Duration::from_secs(KEPT_DAYS as u64 * 24 * 60 * 60);
+/// Remove the indexes in `folder` that nobody used for so long, but not `own`. An index
+/// in use is written to every day, and Ocean makes a new one when somebody needs it.
+pub fn remove_unused(folder: &Path, limit: Duration, own: Option<&Path>) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = path.file_stem().unwrap_or_default().as_encoded_bytes();
@@ -586,7 +632,7 @@ fn remove_unused(folder: &Path, own: &Path) {
             && path.extension().is_some_and(|extension| extension == "db");
         let modified = entry.metadata().and_then(|metadata| metadata.modified());
         let age = modified.ok().and_then(|time| time.elapsed().ok());
-        if is_index && path != own && age.is_some_and(|age| age > limit) {
+        if is_index && Some(&*path) != own && age.is_some_and(|age| age > limit) {
             remove(&path);
         }
     }

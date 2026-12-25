@@ -3649,6 +3649,7 @@ dependencies = [
  "ocean-code",
  "ocean-context",
  "ocean-core",
+ "ocean-hashline",
  "ocean-hooks",
  "ocean-longhouse",
  "ocean-lsp",
@@ -3792,6 +3793,7 @@ dependencies = [
  "anyhow",
  "ocean-ast",
  "ocean-core",
+ "ocean-hashline",
  "ocean-spawn",
  "rusqlite",
  "sha2",
@@ -3850,6 +3852,7 @@ dependencies = [
  "ocean-browser",
  "ocean-call",
  "ocean-cli",
+ "ocean-code",
  "ocean-core",
  "ocean-dap",
  "ocean-extension",
@@ -4233,6 +4236,7 @@ name = "ocean-spawn"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ocean-core",
  "tempfile",
  "tokio",
 ]

@@ -115,6 +115,19 @@ impl StepHooks {
         .any(|event| self.listen(event))
     }
 
+    /// Whether a hook of this chat is asked before the agent reads a file.
+    pub(crate) fn check_reads(&self) -> bool {
+        let call = ToolUse {
+            tool_name: claude_code_name("read").to_owned(),
+            tool_input: Value::Null,
+            tool_use_id: String::new(),
+            own_name: "read".to_owned(),
+        };
+        let read = Payload::new(News::PreToolUse { call }, self.about.clone());
+        let hooks = self.config.commands_for(HookEvent::PreToolUse);
+        hooks.iter().any(|hook| hook.wants(&read))
+    }
+
     pub(crate) fn listen_to_stop(&self) -> bool {
         self.listen(HookEvent::Stop)
     }

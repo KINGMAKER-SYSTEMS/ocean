@@ -78,6 +78,11 @@ transcripts by session id.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
   and `cargo test --locked -p ocean-daemon --test settings_problems`.
+- `src/walls.rs` puts the wall that the daemon hands over with `with_factory_wall`
+  around the commands of factory turns, each with the folder of the turn as its
+  project, and has `WallRecord`, which the daemon writes and `ocean doctor walls` reads.
+  `[walls]` offers only `off` and `record`: a wall may block once every start site has
+  one. Verify with `cargo test --locked -p ocean-agent walls`.
 - `src/undo.rs` decides which turns the runtime records for undo: all but factory
   turns, under the session id and the request id. The recorder is also the edit
   tools' `mutation_sink`. `undo_with_lease` takes turns back while no turn can run
@@ -377,6 +382,18 @@ transcripts by session id.
 - `src/session/saved_job.rs` reads a factory job from its session file for
   `src/bin/ocean-code-replay.rs`, which measures a starting pack of `ocean-code`
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
+- `src/starting_pack.rs` puts the code that a task names in front of the first message
+  of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
+  message: only a chat without messages gets one, a turn that goes on (`carried`) none,
+  and it never changes. The work runs in a thread of its own and goes on when the
+  message stops waiting, so a slow repository is ready for the next chat. A request that
+  a summary repeats is without it, and it does not count where a trim asks how long the
+  request is. The trial goes by the last digit of the chat's id, which
+  `docs/OPERATIONS.md` counts by, so keep the two together. A pack must not show code to
+  an agent that may not `read` it, nor in a chat where a `PreToolUse` hook runs for
+  `Read`: that hook would not see it. Verify with
+  `cargo test --locked -p ocean-agent --lib starting` and
+  `cargo test --locked -p ocean-daemon --test starting_code`.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,
@@ -511,11 +528,19 @@ transcripts by session id.
   `place` of `NoteProject` is the mark of the repository only for the project of the
   whole of it. `upsert_project` lets the chats below a newly registered folder keep the
   notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
-  before 2026-12-26 may have taken for the folder; it is found when a chat asks. Never read
-  the folders of chats or projects at the start: one on a disk that does not answer would
-  keep the daemon from its first answer. `notes_in` waits 3 seconds for them, off the
-  async threads. `delete_project` hands the older notes to the other project of the
-  folder. Extension scope and the folder of a voice
+  before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
+  can be on a disk that does not answer. So only `GitProjects::ask` asks about one, on a
+  thread of its own: what says nothing for 3 seconds is left out until it answers, and
+  those that wait behind it get more threads, so a dead disk takes nothing away from the
+  others. It still blocks for that long, so call it off the async threads, never at
+  the start of the daemon, and never while you hold the store of notes: all chats use that
+  one. What was not heard of is not gone. Whoever else wants to know
+  something about the folder of a chat or a project (whether it is there, its branch) asks
+  `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
+  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
+  `ProjectIndex` is made for the folders that somebody asks about and does not look again.
+  `delete_project` lets the chats of the folder keep all notes that they could use, when
+  another project is registered for the same folder. Extension scope and the folder of a voice
   conversation use registered projects only (`list_projects`, `owning_project_for_root`). Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
@@ -612,7 +637,8 @@ transcripts by session id.
   config PATCH), never the `model_id` of a turn, which a client may have left from
   another chat. `with_local_only` is the mark of an agent, a room or a sending chat,
   which no choice takes away. A room's own sessions follow nothing but that. A tool
-  that asks models itself reads `SessionContext::local_only`. Verify with
+  that asks models itself reads `SessionContext::local_only`. Whoever makes a
+  `NoteReach` for a turn tells it the mark with `for_local_chat`, for a Room too. Verify with
   `cargo test --locked -p ocean-agent --lib local_only`, `cargo test --locked -p
   ocean-protocol --lib local_only` and `cargo test --locked -p ocean-daemon --test
   local_only`.

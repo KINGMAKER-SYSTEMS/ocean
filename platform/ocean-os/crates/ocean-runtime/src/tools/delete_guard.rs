@@ -17,7 +17,7 @@
 //! installed, as in library tests, the bash tool behaves as if this module
 //! did not exist.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -50,6 +50,19 @@ pub fn run_if_guard() {}
 
 /// Set to `off` in the daemon's own environment to turn the guard off.
 pub const OFF_SWITCH: &str = "OCEAN_DELETE_GUARD";
+
+/// Names inside `<state>/ocean`.
+const GUARDS: &str = "delete-guard";
+const RECORD: &str = "delete-guard.jsonl";
+const CLAIMS: &str = "one";
+
+/// What a command that the guard protects has to reach in `state`, wherever it runs:
+/// the folder with the guard's programs, which it only reads, and what these write.
+pub fn needs(state: &Path) -> (PathBuf, [PathBuf; 2]) {
+    let guards = state.join(GUARDS);
+    let claims = guards.join(CLAIMS);
+    (guards, [claims, state.join(RECORD)])
+}
 
 static INSTALLED: OnceLock<Arc<DeleteGuard>> = OnceLock::new();
 

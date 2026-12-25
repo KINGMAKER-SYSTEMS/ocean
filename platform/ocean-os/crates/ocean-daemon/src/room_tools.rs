@@ -38,7 +38,7 @@ use ocean_core::{RoomKey, RoomParticipantKind};
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
 
-use crate::persistent_rooms::{append_authorized_room_agent_reply, publish_room_wake, with_rooms};
+use crate::persistent_rooms::append_authorized_room_agent_reply;
 use crate::room_agent_authority::{self, current_binding_on, RoomAgentAdmission};
 use crate::room_agent_runs::RunTracker;
 use crate::room_github_read;
@@ -114,11 +114,14 @@ pub(crate) fn granted_capabilities(binding: &RoomTurnBinding) -> Vec<String> {
     let room = binding.admission.room.clone();
     let agent = binding.admission.agent_member_id.clone();
     let generation = binding.admission.generation;
-    with_rooms(&binding.state, |store| {
-        let live = store.room_agent_binding(&room, &agent).ok()??;
-        (live.generation == generation).then(|| live.effective_capabilities())
-    })
-    .unwrap_or_default()
+    binding
+        .state
+        .rooms
+        .read(|store| {
+            let live = store.room_agent_binding(&room, &agent).ok()??;
+            (live.generation == generation).then(|| live.effective_capabilities())
+        })
+        .unwrap_or_default()
 }
 
 /// Everything a room tool is bound to.
@@ -484,18 +487,23 @@ fn resolve_room_post_target(binding: &RoomTurnBinding, room: &str) -> Result<Roo
         );
     }
     let agent = binding.admission.agent_member_id.clone();
-    with_rooms(&binding.state, |store| {
-        // An unknown or closed room answers the same way as a room the agent
-        // is not in: the model learns nothing about rooms it is not a member of.
-        store.room_access(&key).ok()?;
-        let member = store
-            .room_participants(&key)
-            .ok()?
-            .iter()
-            .any(|p| p.id == agent && p.kind == RoomParticipantKind::Agent);
-        member.then_some(key.clone())
-    })
-    .ok_or_else(|| "this agent is not a member of that room (or that room is not open)".to_string())
+    binding
+        .state
+        .rooms
+        .read(|store| {
+            // An unknown or closed room answers the same way as a room the agent
+            // is not in: the model learns nothing about rooms it is not a member of.
+            store.room_access(&key).ok()?;
+            let member = store
+                .room_participants(&key)
+                .ok()?
+                .iter()
+                .any(|p| p.id == agent && p.kind == RoomParticipantKind::Agent);
+            member.then_some(key.clone())
+        })
+        .ok_or_else(|| {
+            "this agent is not a member of that room (or that room is not open)".to_string()
+        })
 }
 
 #[async_trait]
@@ -582,7 +590,7 @@ impl AgentTool for RoomPostTool {
         // cancellation, or destination membership. Ask all of it again under
         // the one guard the append takes, so a turn that lost authority above
         // cannot publish into another room below.
-        let posted = with_rooms(&self.binding.state, |store| {
+        let posted = self.binding.state.rooms.write(|store| {
             let admission = &self.binding.admission;
             if admission.operation_cancel.is_cancelled() || self.binding.cancel.is_cancelled() {
                 return Err(RoomPostRefused::AuthorityChanged);
@@ -630,7 +638,11 @@ impl AgentTool for RoomPostTool {
         };
         match posted {
             Ok(message) => {
-                publish_room_wake(&self.binding.state, &destination, &message);
+                self.binding
+                    .state
+                    .rooms
+                    .wakes()
+                    .message(&destination, &message);
                 self.binding
                     .audit(ROOM_POST_CAPABILITY, "allowed", "posted");
                 Ok(AgentToolResult::text(format!(
@@ -667,7 +679,7 @@ enum RoomPostRefused {
 }
 
 /// The destination roster carries this agent as an Agent participant.
-fn is_agent_member_on(store: &ocean_store::SqliteRoomStore, room: &RoomKey, agent: &str) -> bool {
+fn is_agent_member_on(store: &ocean_store::RoomReader, room: &RoomKey, agent: &str) -> bool {
     store
         .room_participants(room)
         .map(|members| {
@@ -1269,36 +1281,38 @@ mod tests {
         std::env::set_var("OCEAN_AGENTS_DIR", &agents);
         let state = isolated_room_fixture_state(&tmp);
         let key = RoomKey::new("outbound");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Outbound", None, Utc::now())?;
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: "human".into(),
-                display_name: "Human".into(),
-            })?;
-            store.add_participant(
-                &key,
-                ocean_core::RoomParticipant {
-                    id: "human".into(),
-                    kind: RoomParticipantKind::Human,
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Outbound", None, Utc::now())?;
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "human".into(),
                     display_name: "Human".into(),
-                },
-                Utc::now(),
-            )?;
-            store.bootstrap_local_room_agent(
-                &key,
-                "human",
-                ocean_core::RoomParticipant {
-                    id: "doer".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Doer".into(),
-                },
-                "doer",
-                "fixture-operator",
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+                })?;
+                store.add_participant(
+                    &key,
+                    ocean_core::RoomParticipant {
+                        id: "human".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.bootstrap_local_room_agent(
+                    &key,
+                    "human",
+                    ocean_core::RoomParticipant {
+                        id: "doer".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Doer".into(),
+                    },
+                    "doer",
+                    "fixture-operator",
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         if let Some(id) = pin {
             put_pin_profile(&state, &key, id, "GH_TOKEN");
         }
@@ -1347,9 +1361,9 @@ mod tests {
             decision_id: uuid::Uuid::new_v4().to_string(),
             request_digest: uuid::Uuid::new_v4().to_string(),
         };
-        with_rooms(state, |store| {
-            store.put_room_profile(key, input, Utc::now()).unwrap()
-        });
+        state
+            .rooms
+            .write(|store| store.put_room_profile(key, input, Utc::now()).unwrap());
     }
 
     async fn grant_pin(state: &AppState, key: &RoomKey, grants: &[&str], reauthorize: bool) {
@@ -1420,7 +1434,9 @@ mod tests {
 
     /// The room's parsed admission audit lines, oldest first.
     fn admission_audits(state: &AppState, key: &RoomKey) -> Vec<Value> {
-        with_rooms(state, |store| store.transcript(key, None))
+        state
+            .rooms
+            .read(|store| store.transcript(key, None))
             .unwrap()
             .into_iter()
             .filter(|m| m.author_kind == RoomParticipantKind::System)
@@ -1756,30 +1772,36 @@ mod tests {
             (&board, vec!["doer", "human"]),
             (&strangers, vec!["someone-else"]),
         ] {
-            with_rooms(&fixture.state, |store| {
-                store.create(key.clone(), key.as_str(), None, Utc::now())?;
-                for id in &members {
-                    store.add_participant(
-                        key,
-                        ocean_core::RoomParticipant {
-                            id: (*id).into(),
-                            kind: if *id == "doer" {
-                                RoomParticipantKind::Agent
-                            } else {
-                                RoomParticipantKind::Human
+            fixture
+                .state
+                .rooms
+                .write(|store| {
+                    store.create(key.clone(), key.as_str(), None, Utc::now())?;
+                    for id in &members {
+                        store.add_participant(
+                            key,
+                            ocean_core::RoomParticipant {
+                                id: (*id).into(),
+                                kind: if *id == "doer" {
+                                    RoomParticipantKind::Agent
+                                } else {
+                                    RoomParticipantKind::Human
+                                },
+                                display_name: (*id).into(),
                             },
-                            display_name: (*id).into(),
-                        },
-                        Utc::now(),
-                    )?;
-                }
-                Ok::<_, ocean_store::RoomStoreError>(())
-            })
-            .unwrap();
+                            Utc::now(),
+                        )?;
+                    }
+                    Ok::<_, ocean_store::RoomStoreError>(())
+                })
+                .unwrap();
         }
 
-        let strangers_before =
-            with_rooms(&fixture.state, |store| store.transcript(&strangers, None)).unwrap();
+        let strangers_before = fixture
+            .state
+            .rooms
+            .read(|store| store.transcript(&strangers, None))
+            .unwrap();
         assert!(strangers_before
             .iter()
             .all(|m| m.kind != ocean_core::RoomMessageKind::Message));
@@ -1803,7 +1825,7 @@ mod tests {
             text.starts_with("posted to posting-board at seq "),
             "{text}"
         );
-        let posted = with_rooms(&fixture.state, |store| {
+        let posted = fixture.state.rooms.read(|store| {
             store
                 .transcript(&board, None)
                 .unwrap()
@@ -1854,12 +1876,19 @@ mod tests {
             ]
         );
         assert_eq!(
-            with_rooms(&fixture.state, |store| store.transcript(&strangers, None)).unwrap(),
+            fixture
+                .state
+                .rooms
+                .read(|store| store.transcript(&strangers, None))
+                .unwrap(),
             strangers_before,
             "refused posts must not change the non-member room transcript"
         );
-        let own_room =
-            with_rooms(&fixture.state, |store| store.transcript(&fixture.key, None)).unwrap();
+        let own_room = fixture
+            .state
+            .rooms
+            .read(|store| store.transcript(&fixture.key, None))
+            .unwrap();
         assert!(!own_room
             .iter()
             .any(|m| m.body == "hi" && m.author_id == "doer"));
@@ -2140,7 +2169,7 @@ mod tests {
             true,
         )
         .await;
-        let live_generation = with_rooms(&fixture.state, |store| {
+        let live_generation = fixture.state.rooms.read(|store| {
             store
                 .room_agent_binding(&fixture.key, "doer")
                 .unwrap()

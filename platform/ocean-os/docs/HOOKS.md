@@ -345,6 +345,10 @@ A rule about every change of a file needs more names than `Edit` and `Write`: `B
 change any file, so can the tools of your tool servers, and `lsp` can rename a symbol in
 many files at once (`action` is `rename` and `apply` is `true`).
 
+The [code that Ocean looks up](OPERATIONS.md#starting-code) for the first message of a chat
+comes without a tool, so no tool hook sees it. A chat in which a `PreToolUse` hook runs for
+`Read` therefore gets none.
+
 ## What the program can answer
 
 - **Exit code 0** and no output: nothing to say.

@@ -1,7 +1,8 @@
 //! A Git repository in which somebody chats is a project.
 
 use super::*;
-use std::fs;
+use crate::dead_disk::DeadDisk;
+use std::{fs, time::Duration};
 
 pub(super) struct Fixture {
     pub(super) temp: tempfile::TempDir,
@@ -269,7 +270,8 @@ fn a_registered_project_owns_its_worktrees_in_every_answer() {
     fixture.repository("main", Some("https://example.com/team/app"));
     fixture.worktree("main", "linked");
     let project = fixture.register("main");
-    let index = fixture.runtime.project_index().unwrap();
+    let folders = ["main", "linked"].map(|folder| fixture.path(folder));
+    let index = fixture.runtime.project_index(folders.to_vec()).unwrap();
     for folder in ["main", "linked"] {
         assert_eq!(fixture.of(folder).unwrap(), project);
         let path = fixture.path(folder);
@@ -287,7 +289,10 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     let fixture = Fixture::new();
     fixture.repository("app", None);
     let path = fixture.path("app");
-    let in_a_list = || fixture.runtime.project_index().unwrap().project_of(&path);
+    let in_a_list = || {
+        let index = fixture.runtime.project_index(vec![path.clone()]);
+        index.unwrap().project_of(&path)
+    };
     let project = in_a_list().unwrap();
     fixture.git(
         "app",
@@ -297,4 +302,77 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     let moved = fixture.of("app").unwrap();
     assert_ne!(moved.id, project.id);
     assert_eq!(in_a_list().unwrap(), moved);
+}
+
+/// Only the first to ask wait for a disk that does not answer, and nobody loses a project
+/// that is on another one, not even in the folder beside. The one that is there can be
+/// removed.
+#[tokio::test]
+async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
+    let mut fixture = super::saved_notes::with_store();
+    fixture.repository("app", Some("https://example.com/team/app"));
+    fixture.worktree("app", "linked");
+    for name in ["other", "dead", "dead-1", "dead-2", "dead-3", "fresh"] {
+        fixture.repository(name, None);
+    }
+    for folder in ["linked", "other", "dead-1", "dead-2", "dead-3"] {
+        fixture.chat(folder, 1);
+    }
+    let app = fixture.register("app");
+    let dead = fixture.register("dead");
+    // As after a start, when nobody has looked at anything.
+    fixture.runtime.git_projects = Default::default();
+    let runtime = &fixture.runtime;
+    assert_eq!(fixture.listed().len(), 6);
+
+    let disk = DeadDisk::with("/dead");
+    let looks = || disk.looks().0;
+    let linked = fixture.path("linked");
+    let owner = runtime.owning_project_for_root(&linked);
+    assert_eq!(owner, Some(app.clone()));
+    assert_eq!(looks(), 1, "only the registered one is of interest");
+    assert!(runtime.notes_in(&linked).await.is_some());
+    assert!(runtime.notes_in(&fixture.path("fresh")).await.is_some());
+    assert!(runtime.notes_in(&fixture.path("dead")).await.is_none());
+    fixture.belongs_to("app", &app);
+    assert_eq!(looks(), 1, "nobody waits for it again");
+
+    // Nobody knows that the others there are gone.
+    for _ in 0..2 {
+        assert_eq!(fixture.listed().len(), 6);
+        assert_eq!(looks(), 4);
+    }
+    let folder = fixture.path("dead");
+    let note = runtime.save_memory("Lemons.", Some(Path::new(&folder)));
+    assert!(note.unwrap_err().to_string().contains("does not answer"));
+    assert!(runtime.delete_project(dead.id).unwrap());
+    assert_eq!(runtime.list_projects().unwrap(), [app]);
+    assert_eq!(looks(), 4);
+
+    drop(disk);
+    let is_back = async || {
+        while runtime.notes_in(&folder).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let is_back = tokio::time::timeout(Duration::from_secs(60), is_back());
+    is_back.await.expect("the disk answers again");
+}
+
+/// Each folder of a slow disk answers before anybody would lose patience with it.
+#[test]
+fn many_folders_of_a_slow_disk_are_looked_at_side_by_side() {
+    let fixture = Fixture::new();
+    let names: Vec<_> = (0..40)
+        .map(|n| fixture.path(&format!("slow-{n}")))
+        .collect();
+    for name in &names {
+        fs::create_dir(name).unwrap();
+    }
+    let disk = DeadDisk::slow("/slow-", Duration::from_millis(50));
+    let found = fixture.runtime.folders(names.clone());
+    assert_eq!(found.len(), names.len());
+    let (looks, at_once) = disk.looks();
+    assert_eq!(looks, names.len());
+    assert!(at_once > 1, "one after the other");
 }

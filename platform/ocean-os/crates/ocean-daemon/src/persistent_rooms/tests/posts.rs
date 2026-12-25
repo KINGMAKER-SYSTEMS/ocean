@@ -9,21 +9,23 @@ const ID: &str = "0b7f4c9e-6f0a-4c38-9a53-0d1c2b3a4e5f";
 fn room(state: &AppState, shared: bool) -> RoomKey {
     let key = RoomKey::new("studio");
     let owner = daemon_owner(state).unwrap().participant_id;
-    with_rooms(state, |store| {
-        store.create(key.clone(), "Studio", None, Utc::now())?;
-        let member = RoomParticipant {
-            id: owner.clone(),
-            display_name: "Owner".into(),
-            kind: RoomParticipantKind::Human,
-        };
-        store.add_participant(&key, member, Utc::now())?;
-        if shared {
-            store.install_room_credential(&key, "bearer", &owner)?;
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
-        }
-        Ok::<_, ocean_store::RoomStoreError>(())
-    })
-    .unwrap();
+    state
+        .rooms
+        .write(|store| {
+            store.create(key.clone(), "Studio", None, Utc::now())?;
+            let member = RoomParticipant {
+                id: owner.clone(),
+                display_name: "Owner".into(),
+                kind: RoomParticipantKind::Human,
+            };
+            store.add_participant(&key, member, Utc::now())?;
+            if shared {
+                store.install_room_credential(&key, "bearer", &owner)?;
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
+            }
+            Ok::<_, ocean_store::RoomStoreError>(())
+        })
+        .unwrap();
     key
 }
 
@@ -83,7 +85,10 @@ async fn a_post_with_an_id_is_one_message_however_often_it_is_sent() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let messages = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+    let messages = state
+        .rooms
+        .read(|store| store.transcript(&key, None))
+        .unwrap();
     let texts = messages
         .iter()
         .filter(|message| message.kind == RoomMessageKind::Message)
@@ -121,7 +126,10 @@ async fn a_shared_room_queues_a_message_once_and_says_when_it_drops_the_thread()
     let (status, large) = ask(&state, "messages", json!({ "body": "\n".repeat(30_000) })).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(large["error"], "message_too_large");
-    let pending = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
+    let pending = state
+        .rooms
+        .read(|store| store.pending_outbox(&key))
+        .unwrap();
     assert_eq!(pending.len(), 2);
 }
 
@@ -131,7 +139,10 @@ async fn only_a_refused_message_can_be_discarded() {
     let tmp = tempfile::tempdir().unwrap();
     let state = fake_convene_state(&tmp);
     let key = room(&state, true);
-    let mut hints = state.room_access_wakes.test_subscribe();
+    let mut hints = state
+        .rooms
+        .wakes()
+        .watch_only(&key, |hint| *hint == RoomHint::Access);
     ask(
         &state,
         "messages",
@@ -144,12 +155,15 @@ async fn only_a_refused_message_can_be_discarded() {
     assert_eq!(status, StatusCode::CONFLICT, "it may have been sent");
     assert_eq!(refusal["code"], "outbox_item_not_failed");
 
-    with_rooms(&state, |store| store.fail_outbox_pending(&key, ID)).unwrap();
-    while hints.try_recv().is_ok() {}
+    state
+        .rooms
+        .write(|store| store.fail_outbox_pending(&key, ID))
+        .unwrap();
+    while hints.waiting().is_some() {}
     let (status, answer) = ask(&state, "outbox/discard", item.clone()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["access"]["outbox"], Value::Null);
-    assert_eq!(hints.try_recv().unwrap().room, key, "other windows hear it");
+    assert!(hints.waiting().is_some(), "other windows hear it");
 
     let (status, gone) = ask(&state, "outbox/discard", item).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

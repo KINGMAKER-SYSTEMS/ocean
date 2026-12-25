@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Starts the programs that Ocean runs, and stops them with everything they started"
 
 [dependencies]
+ocean-core.workspace = true
 tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -9,6 +9,7 @@ use ocean_memory::{ListedNote, MemoryId, MemoryKind, NoteSource, Retained, Sessi
 use uuid::Uuid;
 
 use crate::{
+    git_project::FolderError,
     memory_tools::MemoryToolsFactory,
     notes::{unix_secs, words, NoteChat},
     session::workspace_root,
@@ -28,19 +29,24 @@ impl AgentRuntime {
     }
 
     /// Save a note for the project of `folder`, or without one for all projects. The
-    /// error of a refused text is a `MemoryError`.
+    /// error of a refused text is a `MemoryError`, and that of a folder a [`FolderError`].
     pub fn save_memory(&self, text: &str, folder: Option<&Path>) -> anyhow::Result<NoteAnswer> {
-        let folder = folder.map(|folder| folder.to_string_lossy());
-        let project = match &folder {
-            Some(folder) => self.project_of_notes(folder)?,
+        let project = match folder {
+            Some(folder) => {
+                // The note of a mistyped folder would count everywhere.
+                anyhow::ensure!(folder.is_absolute(), FolderError::NotFound);
+                let folder = folder.to_string_lossy();
+                self.folder(&folder)?;
+                self.project_of_notes(&folder)?
+            }
             None => None,
         };
-        let root = folder.filter(|_| project.is_some());
-        let root = root.map(|folder| workspace_root(Path::new(&*folder)));
+        let root = folder.filter(|_| project.is_some()).map(workspace_root);
         let chat = NoteChat {
             session_id: Uuid::nil(),
             client: None,
             root: root.map(|root| root.to_string_lossy().into_owned()),
+            disk: self.git_projects.clone(),
         };
         let source = NoteSource {
             client: None,

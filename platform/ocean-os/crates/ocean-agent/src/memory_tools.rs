@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use ocean_memory::{
-    MemoryEdit, MemoryError, MemoryId, MemoryKind, NoteQuery, NoteReach, Retained,
+    FoundNote, MemoryEdit, MemoryError, MemoryId, MemoryKind, NoteQuery, NoteReach, Retained,
     RoomMemoryAdmission, SessionMemoryScope, SqliteMemoryStore,
 };
 use ocean_runtime::capability::SharedTool;
@@ -43,12 +43,18 @@ impl MemoryToolsFactory {
         })
     }
 
-    /// Wait for the store and hold it. Only for a thread that may wait.
+    /// Wait for the store and hold it. Only for a thread that may wait. Never ask about the
+    /// folder of a chat meanwhile: its disk may not answer, and all chats use this store.
     pub(crate) fn lock(&self) -> MutexGuard<'_, SqliteMemoryStore> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Use the store on a thread that may wait for it and for the disk.
+    #[cfg(test)]
+    pub(crate) fn is_free(&self) -> bool {
+        self.store.try_lock().is_ok()
+    }
+
+    /// Use the store as with [`Self::lock`], on a thread that may wait.
     pub(crate) async fn with_store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut SqliteMemoryStore) -> ocean_memory::Result<T> + Send + 'static,
@@ -75,7 +81,7 @@ impl MemoryToolsFactory {
         self.local(reach, chat).tools(&[MemoryVerb::Recall])
     }
 
-    fn local(&self, reach: NoteReach, chat: NoteChat) -> MemoryToolContext {
+    pub(crate) fn local(&self, reach: NoteReach, chat: NoteChat) -> MemoryToolContext {
         MemoryToolContext {
             store: self.store.clone(),
             reach,
@@ -143,10 +149,11 @@ impl AdmittedRoomMemory {
         self
     }
 
-    pub(crate) fn tools(&self, chat: NoteChat) -> Vec<SharedTool> {
+    /// `local_only` when this agent stays on its owner's own computers.
+    pub(crate) fn tools(&self, chat: NoteChat, local_only: bool) -> Vec<SharedTool> {
         MemoryToolContext {
             store: self.store.clone(),
-            reach: self.reach.clone(),
+            reach: self.reach.clone().for_local_chat(local_only),
             chat,
             is_room: true,
             authority: self.operation_authority.clone(),
@@ -159,7 +166,7 @@ pub(crate) fn is_memory_tool(name: &str) -> bool {
     matches!(name, "retain" | "recall" | "memory_edit")
 }
 
-struct MemoryToolContext {
+pub(crate) struct MemoryToolContext {
     store: SharedStore,
     reach: NoteReach,
     chat: NoteChat,
@@ -302,6 +309,16 @@ impl AgentTool for MemoryTool {
 }
 
 impl MemoryToolContext {
+    /// The notes that fit best. While the disk is asked for the files that they name, the
+    /// store is free: all chats use it, and the disk of this one may not answer.
+    pub(crate) fn find(&self, query: &NoteQuery<'_>, now: i64) -> Result<Vec<FoundNote>, String> {
+        let found = self.lock()?.find_notes(&self.reach, query);
+        let found = found.map_err(memory_error)?;
+        let gone = self.chat.gone(found.files());
+        let taken = self.lock()?.take_notes(found, &gone, now);
+        taken.map_err(memory_error)
+    }
+
     fn retain(&self, args: &Value) -> Result<AgentToolResult, String> {
         let text = args["text"].as_str().ok_or("missing 'text'")?;
         let kind = match args["kind"].as_str() {
@@ -348,11 +365,9 @@ impl MemoryToolContext {
             words: &words,
             limit,
             only_fitting: false,
-            root: self.chat.root.as_deref().map(std::path::Path::new),
         };
         let now = unix_secs();
-        let found = self.lock()?.find_notes(&self.reach, &query, now);
-        let found = found.map_err(memory_error)?;
+        let found = self.find(&query, now)?;
         if found.is_empty() {
             return Ok(AgentToolResult::text(match words.is_empty() {
                 true => "(no memories retained yet)",
@@ -437,7 +452,10 @@ fn memory_error(error: MemoryError) -> String {
         MemoryError::Credential => "memory_credential_refused".into(),
         MemoryError::Disabled => "memory_disabled".into(),
         MemoryError::BadInput(message) => message,
-        MemoryError::Db(_) | MemoryError::Encode(_) => "memory_storage_unavailable".into(),
+        MemoryError::Db(_) | MemoryError::Encode(_) => {
+            tracing::warn!(%error, "the saved notes cannot be used");
+            "memory_storage_unavailable".into()
+        }
     }
 }
 
@@ -451,6 +469,7 @@ mod tests {
             session_id: Uuid::new_v4(),
             client: None,
             root: None,
+            disk: Default::default(),
         }
     }
 
@@ -523,6 +542,28 @@ mod tests {
             .contains("no memories match"));
     }
 
+    /// Only one of the agents in a Room stays on its owner's own computers.
+    #[tokio::test]
+    async fn an_agent_on_a_hosted_model_hears_no_note_of_a_local_one_in_its_room() {
+        let factory = MemoryToolsFactory {
+            store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
+        };
+        let room = factory.admit_room(&TestAdmission("one".into())).unwrap();
+        let [local, hosted] = [true, false].map(|local_only| room.tools(chat(), local_only));
+        for (tools, text) in [(&local, "A secret lemon."), (&hosted, "A yellow lemon.")] {
+            tools[0]
+                .execute("a", json!({ "text": text }))
+                .await
+                .unwrap();
+        }
+        for (tools, count) in [(local, 2), (hosted, 1)] {
+            let found = tools[1].execute("b", json!({ "query": "lemon" })).await;
+            let found = found.unwrap().content[0].as_text().unwrap().to_owned();
+            assert_eq!(found.lines().count(), count, "{found}");
+            assert!(found.contains("yellow"), "{found}");
+        }
+    }
+
     #[tokio::test]
     async fn retain_rejects_dumps() {
         let factory = MemoryToolsFactory {
@@ -564,7 +605,7 @@ mod tests {
             .admit_room(&TestAdmission("unrelated-room".into()))
             .unwrap();
         let operator = factory.local_tools(own(), chat());
-        for other in [operator, room.tools(chat())] {
+        for other in [operator, room.tools(chat(), false)] {
             assert_eq!(
                 other[2].execute("edit", update.clone()).await.unwrap_err(),
                 "memory_not_found"
@@ -606,8 +647,8 @@ mod tests {
         let room_a = factory.admit_room(&TestAdmission("room-a".into())).unwrap();
         let room_b = factory.admit_room(&TestAdmission("room-b".into())).unwrap();
         let operator_tools = factory.local_tools(own(), chat());
-        let tools_a = room_a.tools(chat());
-        let tools_b = room_b.tools(chat());
+        let tools_a = room_a.tools(chat(), false);
+        let tools_b = room_b.tools(chat(), false);
 
         operator_tools
             .iter()
@@ -678,8 +719,8 @@ mod tests {
         let second = factory
             .admit_room(&TestAdmission("shared-room".into()))
             .unwrap();
-        let first_tools = first.tools(chat());
-        let second_tools = second.tools(chat());
+        let first_tools = first.tools(chat(), false);
+        let second_tools = second.tools(chat(), false);
 
         first_tools
             .iter()
@@ -730,7 +771,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools(chat());
+        let tools = admitted.tools(chat(), false);
         // A refusal must complete while the store is deliberately unavailable.
         // Always release before joining/asserting, so a regression fails boundedly.
         let store = factory.store.clone();
@@ -777,7 +818,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools(chat());
+        let tools = admitted.tools(chat(), false);
         tools[0]
             .execute("before", json!({"text":"room fact"}))
             .await
@@ -793,13 +834,14 @@ mod tests {
                 "room_memory_authority_changed"
             );
         }
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
+        // Two for `retain` and three for `recall`, which takes the store twice.
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 5 + tools.len());
         // The unguarded opaque partition-only handle can inspect the synthetic
         // fixture after refusal; no refused retain row was added.
         let check = factory
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap();
-        let recalled = check.tools(chat())[1]
+        let recalled = check.tools(chat(), false)[1]
             .execute("verify", json!({}))
             .await
             .unwrap();
@@ -817,7 +859,7 @@ mod tests {
             .unwrap()
             .contains("operator fact"));
         assert!(!recalled.content[0].as_text().unwrap().contains("room fact"));
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 5 + tools.len());
     }
 
     struct LockWaitAuthority {
@@ -857,7 +899,7 @@ mod tests {
                 .admit_room(&TestAdmission("lock-wait-room".into()))
                 .unwrap()
                 .with_operation_authority(authority.clone());
-            let tool = admitted.tools(chat()).remove(tool_index);
+            let tool = admitted.tools(chat(), false).remove(tool_index);
             let store = factory.store.clone();
             let held = store.lock().unwrap();
             let worker = std::thread::spawn(move || {
@@ -888,7 +930,7 @@ mod tests {
             let result = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(check.tools(chat())[1].execute("verify", json!({})))
+                .block_on(check.tools(chat(), false)[1].execute("verify", json!({})))
                 .unwrap();
             assert!(!result.content[0]
                 .as_text()

@@ -28,6 +28,17 @@ fn save_at(store: &mut SqliteMemoryStore, reach: &NoteReach, text: &str, at: i64
     }
 }
 
+/// What a chat gets whose files are all there.
+fn search(
+    store: &SqliteMemoryStore,
+    reach: &NoteReach,
+    query: &NoteQuery<'_>,
+    now: i64,
+) -> Vec<FoundNote> {
+    let found = store.find_notes(reach, query).unwrap();
+    store.take_notes(found, &HashSet::new(), now).unwrap()
+}
+
 /// The texts that a question finds, the best first.
 fn find(store: &mut SqliteMemoryStore, reach: &NoteReach, question: &str) -> Vec<String> {
     let query = NoteQuery {
@@ -35,8 +46,8 @@ fn find(store: &mut SqliteMemoryStore, reach: &NoteReach, question: &str) -> Vec
         limit: 25,
         ..NoteQuery::default()
     };
-    let found = store.find_notes(reach, &query, NOW).unwrap();
-    found.into_iter().map(|note| note.fact.text).collect()
+    let found = search(store, reach, &query, NOW).into_iter();
+    found.map(|note| note.fact.text).collect()
 }
 
 fn personal() -> NoteReach {
@@ -341,16 +352,15 @@ fn what_a_local_chat_saves_is_for_local_chats() {
 
 #[test]
 fn a_note_that_may_be_wrong_comes_last() {
-    let folder = tempfile::tempdir().unwrap();
-    std::fs::create_dir(folder.path().join("src")).unwrap();
-    std::fs::write(folder.path().join("src/parser.rs"), "").unwrap();
     let mut store = SqliteMemoryStore::open_in_memory().unwrap();
     let project = store.project_reach(Uuid::new_v4(), None).unwrap();
     let old = NOW - UNUSED - DAY;
     save_at(&mut store, &project, "The parser reads tokens twice.", old);
     save_at(&mut store, &project, "The parser is slow.", NOW - UNUSED);
     let source = NoteSource {
-        files: vec!["src/parser.rs".into(), "parser.md".into()],
+        files: ["src/parser.rs", "parser.md", "/etc/hosts", "src/../../x"]
+            .map(str::to_owned)
+            .to_vec(),
         client: Some("tui".into()),
         commit: Some("abc1234".into()),
         session: Uuid::nil(),
@@ -361,17 +371,20 @@ fn a_note_that_may_be_wrong_comes_last() {
     store
         .retain_note(&project, false, text, kind, source, NOW)
         .unwrap();
-    let mut find = |now| {
+    let find = |gone: &[&str], now| {
         let query = NoteQuery {
             words: &words("parser tokens twice"),
             limit: 25,
-            root: Some(folder.path()),
             ..NoteQuery::default()
         };
-        store.find_notes(&project, &query, now).unwrap()
+        let found = store.find_notes(&project, &query).unwrap();
+        // Nobody can tell where another one would be.
+        assert_eq!(found.files(), ["src/parser.rs"]);
+        let gone = gone.iter().map(|file| file.to_string()).collect();
+        store.take_notes(found, &gone, now).unwrap()
     };
 
-    let found = find(NOW);
+    let found = find(&[], NOW);
     let [named, slow, unused] = &found[..] else {
         panic!("{found:?}")
     };
@@ -383,8 +396,7 @@ fn a_note_that_may_be_wrong_comes_last() {
     assert_eq!(unused.doubt, Some(Doubt::Unused));
 
     // It was used, so it counts again. The file of the other one is gone.
-    std::fs::remove_file(folder.path().join("src/parser.rs")).unwrap();
-    let found = find(NOW + 1);
+    let found = find(&["src/parser.rs"], NOW + 1);
     assert_eq!(found[0].fact.text, "The parser reads tokens twice.");
     assert_eq!(found[2].fact.text, text);
     let gone = Doubt::FileGone("src/parser.rs".into());
@@ -394,7 +406,6 @@ fn a_note_that_may_be_wrong_comes_last() {
 /// The agents of a Room work in different folders.
 #[test]
 fn a_room_does_not_miss_the_files_of_one_agent() {
-    let folder = tempfile::tempdir().unwrap();
     let mut store = SqliteMemoryStore::open_in_memory().unwrap();
     let room = NoteReach::from(store.trusted_room_scope(&Room("one")).unwrap());
     let source = NoteSource {
@@ -407,11 +418,10 @@ fn a_room_does_not_miss_the_files_of_one_agent() {
         .unwrap();
     let query = NoteQuery {
         limit: 5,
-        root: Some(folder.path()),
         ..NoteQuery::default()
     };
-    let found = store.find_notes(&room, &query, NOW).unwrap();
-    assert_eq!((found.len(), &found[0].doubt), (1, &None));
+    let found = store.find_notes(&room, &query).unwrap();
+    assert_eq!((found.notes.len(), found.files().len()), (1, 0));
 }
 
 /// The version before knows the table of notes only.

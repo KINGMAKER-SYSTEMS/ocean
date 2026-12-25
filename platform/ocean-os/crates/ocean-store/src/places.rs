@@ -62,9 +62,19 @@ fn copies(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "copies", config)
 }
 
+/// What was learned of the code of repositories. All Oceans with this state folder share it.
+pub fn code_indexes(state: &Path) -> PathBuf {
+    state.join("code")
+}
+
 /// Where the commands of one Ocean leave their output.
 pub fn jobs(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "jobs", config)
+}
+
+/// What the walls of one Ocean recorded.
+pub fn walls(state: &Path, config: &Path) -> Result<PathBuf> {
+    of_one_ocean(state, "walls", config)
 }
 
 /// Several Oceans share the state folder, so what belongs to one of them is in a
@@ -101,7 +111,7 @@ pub(crate) fn assistants(config: &Path) -> PathBuf {
 }
 
 /// `$OCEAN_SKILLS_DIR`, else `skills` in the config folder.
-pub(crate) fn skills(config: &Path) -> PathBuf {
+pub fn skills(config: &Path) -> PathBuf {
     set("OCEAN_SKILLS_DIR").unwrap_or_else(|| config.join("skills"))
 }
 

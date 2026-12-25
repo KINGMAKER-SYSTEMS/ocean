@@ -47,14 +47,14 @@ use axum::{
 use chrono::{DateTime, Utc};
 use ocean_core::RoomKey;
 use ocean_store::{
-    GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceGrant, RoomStore,
-    RoomStoreError, SetResourceStatusInput,
+    GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceGrant, RoomStoreError,
+    SetResourceStatusInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::persistent_rooms::{persisted_room_workspace, publish_room_wake, with_rooms};
+use crate::persistent_rooms::persisted_room_workspace;
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
@@ -266,7 +266,7 @@ impl TurnCwd {
 /// `available`, authorizes the agent, and its root still canonicalizes to
 /// itself as a directory — the same liveness bar `Room.workspace_root` meets.
 pub(super) fn resolve_turn_cwd(
-    store: &mut ocean_store::SqliteRoomStore,
+    store: &ocean_store::RoomReader,
     room: &RoomKey,
     agent_member_id: &str,
 ) -> Result<TurnCwd, RoomStoreError> {
@@ -325,7 +325,9 @@ pub(super) async fn room_resources_list(
 ) -> (StatusCode, Json<Value>) {
     let result = (|| -> Result<Value, ApiError> {
         let room = room_key(&key)?;
-        let grants = with_rooms(&state, |store| store.room_resource_grants(&room))
+        let grants = state
+            .rooms
+            .read(|store| store.room_resource_grants(&room))
             .map_err(ApiError::from)?;
         Ok(json!({ "ok": true, "resources": resources_projection(&grants) }))
     })();
@@ -341,11 +343,11 @@ pub(super) async fn room_resource_get(
 ) -> (StatusCode, Json<Value>) {
     let result = (|| -> Result<Value, ApiError> {
         let room = room_key(&key)?;
-        let grant = with_rooms(&state, |store| {
-            store.room_resource_grant(&room, resource_id.trim())
-        })
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::not_found("resource_not_found"))?;
+        let grant = state
+            .rooms
+            .read(|store| store.room_resource_grant(&room, resource_id.trim()))
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("resource_not_found"))?;
         Ok(json!({ "ok": true, "resource": resource_projection(&grant, Utc::now()) }))
     })();
     match result {
@@ -417,7 +419,7 @@ pub(super) async fn room_resource_grant(
             authorized_agent_member_ids: &agents,
             expires_at: expires_text.as_deref(),
         })?;
-        let (grant, created, audit) = with_rooms(&state, |store| {
+        let (grant, created, audit) = state.rooms.write(|store| {
             // This lookup only selects fresh-request validation. The store's
             // transaction still decides exact, mismatched and cross-ledger replay.
             if store.room_decision_consumed(&room, &decision_id)?.is_none() {
@@ -445,7 +447,7 @@ pub(super) async fn room_resource_grant(
                 .map_err(ApiError::from)
         })?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         Ok((
             if created {
@@ -488,22 +490,24 @@ async fn set_status(
             resource_id: &resource_id,
             status: status.as_str(),
         })?;
-        let (grant, changed, audit) = with_rooms(&state, |store| {
-            store.set_room_resource_status(
-                &room,
-                &resource_id,
-                SetResourceStatusInput {
-                    status,
-                    actor: principal.id().to_string(),
-                    decision_id,
-                    request_digest: digest,
-                },
-                Utc::now(),
-            )
-        })
-        .map_err(ApiError::from)?;
+        let (grant, changed, audit) = state
+            .rooms
+            .write(|store| {
+                store.set_room_resource_status(
+                    &room,
+                    &resource_id,
+                    SetResourceStatusInput {
+                        status,
+                        actor: principal.id().to_string(),
+                        decision_id,
+                        request_digest: digest,
+                    },
+                    Utc::now(),
+                )
+            })
+            .map_err(ApiError::from)?;
         if let Some(audit) = audit.as_ref() {
-            publish_room_wake(&state, &room, audit);
+            state.rooms.wakes().message(&room, audit);
         }
         Ok(json!({
             "ok": true,
@@ -603,7 +607,7 @@ impl ocean_agent::RoomResourceAuthority for DurableRoomResourceAuthority {
             return Err(E::StaleGeneration);
         }
         let room = RoomKey::new(scope.room_key());
-        crate::persistent_rooms::with_rooms_handle(&self.authority.rooms, |store| {
+        self.authority.rooms.read(|store| {
             if self.authority.cancel.is_cancelled() {
                 return Err(E::StaleGeneration);
             }
@@ -652,7 +656,7 @@ impl ocean_agent::RoomResourceAuthority for DurableRoomResourceAuthority {
         fact: ocean_agent::RoomResourceAuditFact,
     ) {
         let room = RoomKey::new(scope.room_key());
-        let result = crate::persistent_rooms::with_rooms_handle(&self.authority.rooms, |store| {
+        let result = self.authority.rooms.write(|store| {
             store.append_room_resource_audit(
                 &room,
                 ocean_store::RoomResourceAuditInput {
@@ -679,7 +683,7 @@ impl ocean_agent::RoomResourceAuthority for DurableRoomResourceAuthority {
 /// Every grant that admits `agent` for at least `list`, as the catalog the
 /// tool description shows. Empty means the turn gets no resource tools.
 pub(super) fn admitted_resource_catalog(
-    store: &mut ocean_store::SqliteRoomStore,
+    store: &ocean_store::RoomReader,
     room: &RoomKey,
     agent_member_id: &str,
 ) -> Result<Vec<ocean_agent::RoomResourceCatalogEntry>, RoomStoreError> {
@@ -775,23 +779,25 @@ async fn preview(
         if agent.is_empty() {
             return Err(ApiError::bad_request("invalid_request"));
         }
-        let (binding, catalog) = with_rooms(&state, |store| {
-            let binding = store
-                .room_agent_binding(&room, &agent)?
-                .map(|binding| {
-                    crate::room_agent_authority::current_binding_on(
-                        store,
-                        &room,
-                        &agent,
-                        binding.generation,
-                    )
-                })
-                .transpose()?
-                .flatten();
-            let catalog = admitted_resource_catalog(store, &room, &agent)?;
-            Ok::<_, RoomStoreError>((binding, catalog))
-        })
-        .map_err(ApiError::from)?;
+        let (binding, catalog) = state
+            .rooms
+            .read(|store| {
+                let binding = store
+                    .room_agent_binding(&room, &agent)?
+                    .map(|binding| {
+                        crate::room_agent_authority::current_binding_on(
+                            store,
+                            &room,
+                            &agent,
+                            binding.generation,
+                        )
+                    })
+                    .transpose()?
+                    .flatten();
+                let catalog = admitted_resource_catalog(store, &room, &agent)?;
+                Ok::<_, RoomStoreError>((binding, catalog))
+            })
+            .map_err(ApiError::from)?;
         let binding = binding.ok_or_else(|| ApiError::conflict("agent_binding_required"))?;
         let generation = binding.generation;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -897,7 +903,9 @@ mod tests {
     use super::*;
 
     use ocean_core::{RoomParticipant, RoomParticipantKind};
-    use ocean_store::{ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope};
+    use ocean_store::{
+        ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore,
+    };
 
     fn operation_fixture() -> crate::room_agent_authority::RoomOperationAuthority {
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
@@ -953,7 +961,7 @@ mod tests {
             )
             .unwrap();
         crate::room_agent_authority::RoomOperationAuthority {
-            rooms: std::sync::Arc::new(std::sync::Mutex::new(store)),
+            rooms: crate::rooms::Rooms::new(store),
             room,
             member: "builder".into(),
             generation: binding.generation,
@@ -981,7 +989,7 @@ mod tests {
         ] {
             let mut operation = operation_fixture();
             state.rooms = operation.rooms.clone();
-            let resource = with_rooms(&state, |store| {
+            let resource = state.rooms.write(|store| {
                 store
                     .grant_room_resource(
                         &operation.room,
@@ -1034,38 +1042,44 @@ mod tests {
                 "scope" => operation.member = "different-member".into(),
                 "digest" => operation.digest = "different-definition".into(),
                 "owner" => {
-                    with_rooms(&state, |store| {
-                        store.remove_participant(&operation.room, "human", Utc::now())
-                    })
-                    .unwrap();
+                    state
+                        .rooms
+                        .write(|store| {
+                            store.remove_participant(&operation.room, "human", Utc::now())
+                        })
+                        .unwrap();
                 }
                 "access" => {
-                    with_rooms(&state, |store| {
-                        let mut access = store.room_access(&operation.room).unwrap();
-                        access.state = ocean_core::RoomAccessState::Revoked;
-                        store.replace_room_access(&operation.room, &access)
-                    })
-                    .unwrap();
+                    state
+                        .rooms
+                        .write(|store| {
+                            let mut access = store.room_access(&operation.room).unwrap();
+                            access.state = ocean_core::RoomAccessState::Revoked;
+                            store.replace_room_access(&operation.room, &access)
+                        })
+                        .unwrap();
                 }
                 "revoke" | "suspend" => {
-                    with_rooms(&state, |store| {
-                        store.set_room_resource_status(
-                            &operation.room,
-                            &resource.resource_id,
-                            SetResourceStatusInput {
-                                status: if refusal == "revoke" {
-                                    ResourceStatus::Revoked
-                                } else {
-                                    ResourceStatus::Suspended
+                    state
+                        .rooms
+                        .write(|store| {
+                            store.set_room_resource_status(
+                                &operation.room,
+                                &resource.resource_id,
+                                SetResourceStatusInput {
+                                    status: if refusal == "revoke" {
+                                        ResourceStatus::Revoked
+                                    } else {
+                                        ResourceStatus::Suspended
+                                    },
+                                    actor: "fixture-operator".into(),
+                                    decision_id: refusal.into(),
+                                    request_digest: refusal.into(),
                                 },
-                                actor: "fixture-operator".into(),
-                                decision_id: refusal.into(),
-                                request_digest: refusal.into(),
-                            },
-                            Utc::now(),
-                        )
-                    })
-                    .unwrap();
+                                Utc::now(),
+                            )
+                        })
+                        .unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -1097,29 +1111,31 @@ mod tests {
         let operation = operation_fixture();
         state.rooms = operation.rooms.clone();
         std::fs::write(tmp.path().join("fixture.txt"), "fixture-content").unwrap();
-        let resource = with_rooms(&state, |store| {
-            store.grant_room_resource(
-                &operation.room,
-                GrantRoomResourceInput {
-                    display_name: "source".into(),
-                    local_root: tmp
-                        .path()
-                        .canonicalize()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                    access_mode: ResourceAccessMode::Read,
-                    authorized_agent_member_ids: vec!["builder".into()],
-                    expires_at: None,
-                    granted_by: "fixture-operator".into(),
-                    decision_id: "preview-grant".into(),
-                    request_digest: "preview-grant".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap()
-        .0;
+        let resource = state
+            .rooms
+            .write(|store| {
+                store.grant_room_resource(
+                    &operation.room,
+                    GrantRoomResourceInput {
+                        display_name: "source".into(),
+                        local_root: tmp
+                            .path()
+                            .canonicalize()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                        access_mode: ResourceAccessMode::Read,
+                        authorized_agent_member_ids: vec!["builder".into()],
+                        expires_at: None,
+                        granted_by: "fixture-operator".into(),
+                        decision_id: "preview-grant".into(),
+                        request_digest: "preview-grant".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap()
+            .0;
         let app = crate::room_routes().with_state(state.clone());
         let path = format!(
             "/v1/rooms/persistent/{}/resources/{}/read",
@@ -1153,10 +1169,10 @@ mod tests {
             !operation.cancel.is_cancelled(),
             "preview must not cancel an agent's independent token"
         );
-        with_rooms(&state, |store| {
-            store.remove_participant(&operation.room, "human", Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.remove_participant(&operation.room, "human", Utc::now()))
+            .unwrap();
         let (status, reply) = route_request(app, axum::http::Method::POST, &path, body, true).await;
         assert_eq!(status, StatusCode::CONFLICT, "{reply}");
         assert_eq!(reply["error"], "agent_binding_required");
@@ -1206,10 +1222,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
         let room = RoomKey::new("resource-replay-route");
-        with_rooms(&state, |store| {
-            store.create(room.clone(), "Replay", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(room.clone(), "Replay", None, Utc::now()))
+            .unwrap();
         let app = crate::room_routes().with_state(state.clone());
         let path = format!("/v1/rooms/persistent/{room}/resources");
         let root = tmp.path().join("root");
@@ -1226,7 +1242,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{original}");
         std::fs::remove_dir(&root).unwrap();
-        let before = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let before = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         let (status, replay) = route_request(
             app.clone(),
             axum::http::Method::POST,
@@ -1250,7 +1269,7 @@ mod tests {
             route_request(app.clone(), axum::http::Method::POST, &path, fresh, true).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
         assert_eq!(rejected["error"], "local_root_not_found");
-        with_rooms(&state, |store| {
+        state.rooms.read(|store| {
             assert!(store
                 .room_decision_consumed(&room, &fresh_decision)
                 .unwrap()
@@ -1269,25 +1288,30 @@ mod tests {
             expires_at: None,
         })
         .unwrap();
-        with_rooms(&state, |store| {
-            store.put_room_profile(
-                &room,
-                PutRoomProfileInput {
-                    repos: vec![],
-                    tools: vec![],
-                    credential_slots: vec![],
-                    default_resource_id: None,
-                    agent_defaults: BTreeMap::new(),
-                    agent_mention_convening: false,
-                    updated_by: "fixture-operator".into(),
-                    decision_id: cross_decision.clone(),
-                    request_digest: digest,
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
-        let before = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.put_room_profile(
+                    &room,
+                    PutRoomProfileInput {
+                        repos: vec![],
+                        tools: vec![],
+                        credential_slots: vec![],
+                        default_resource_id: None,
+                        agent_defaults: BTreeMap::new(),
+                        agent_mention_convening: false,
+                        updated_by: "fixture-operator".into(),
+                        decision_id: cross_decision.clone(),
+                        request_digest: digest,
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        let before = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         let mut cross = body;
         cross["decision_id"] = json!(cross_decision);
         let (status, rejected) =
@@ -1295,7 +1319,10 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
         assert_eq!(rejected["error"], "decision_replay_mismatch");
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&room, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&room, None))
+                .unwrap(),
             before
         );
 
@@ -1321,25 +1348,30 @@ mod tests {
             expires_at: Some(&expires_text),
         })
         .unwrap();
-        let original = with_rooms(&state, |store| {
-            store.grant_room_resource(
-                &room,
-                GrantRoomResourceInput {
-                    display_name: "expired".into(),
-                    local_root: expired_root.clone(),
-                    access_mode: ResourceAccessMode::Read,
-                    authorized_agent_member_ids: vec![],
-                    expires_at: Some(expires),
-                    granted_by: "fixture-operator".into(),
-                    decision_id: decision.clone(),
-                    request_digest: digest,
-                },
-                expires - chrono::Duration::hours(1),
-            )
-        })
-        .unwrap()
-        .0;
-        let before = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let original = state
+            .rooms
+            .write(|store| {
+                store.grant_room_resource(
+                    &room,
+                    GrantRoomResourceInput {
+                        display_name: "expired".into(),
+                        local_root: expired_root.clone(),
+                        access_mode: ResourceAccessMode::Read,
+                        authorized_agent_member_ids: vec![],
+                        expires_at: Some(expires),
+                        granted_by: "fixture-operator".into(),
+                        decision_id: decision.clone(),
+                        request_digest: digest,
+                    },
+                    expires - chrono::Duration::hours(1),
+                )
+            })
+            .unwrap()
+            .0;
+        let before = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         let body = json!({"decision_id": decision, "display_name": "expired", "local_root": expired_root, "access_mode": "read", "expires_at": expires_text});
         let (status, replay) = route_request(
             app.clone(),
@@ -1359,7 +1391,10 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
         assert_eq!(rejected["error"], "invalid_expires_at");
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&room, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&room, None))
+                .unwrap(),
             before
         );
     }
@@ -1368,7 +1403,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn grant(
-        store: &mut ocean_store::SqliteRoomStore,
+        store: &mut ocean_store::RoomWriter,
         room: &RoomKey,
         root: &FsPath,
         decision: &str,
@@ -1446,7 +1481,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            matches!(resolve_turn_cwd(&mut store, &room, "helper").unwrap(), TurnCwd::ResourceGrant { resource_id, .. } if resource_id == agent_grant.resource_id)
+            matches!(resolve_turn_cwd(&store, &room, "helper").unwrap(), TurnCwd::ResourceGrant { resource_id, .. } if resource_id == agent_grant.resource_id)
         );
         store
             .set_room_resource_status(
@@ -1462,7 +1497,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            matches!(resolve_turn_cwd(&mut store, &room, "helper").unwrap(), TurnCwd::ResourceGrant { resource_id, .. } if resource_id == room_grant.resource_id)
+            matches!(resolve_turn_cwd(&store, &room, "helper").unwrap(), TurnCwd::ResourceGrant { resource_id, .. } if resource_id == room_grant.resource_id)
         );
         store
             .set_room_resource_status(
@@ -1478,18 +1513,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            resolve_turn_cwd(&mut store, &room, "helper").unwrap(),
+            resolve_turn_cwd(&store, &room, "helper").unwrap(),
             TurnCwd::RoomWorkspaceRoot {
                 cwd: workspace.clone()
             }
         );
         assert_eq!(
-            resolve_turn_cwd(&mut store, &room, "different-agent").unwrap(),
+            resolve_turn_cwd(&store, &room, "different-agent").unwrap(),
             TurnCwd::RoomWorkspaceRoot { cwd: workspace }
         );
         std::fs::remove_dir(tmp.path().join("workspace")).unwrap();
         assert_eq!(
-            resolve_turn_cwd(&mut store, &room, "helper").unwrap(),
+            resolve_turn_cwd(&store, &room, "helper").unwrap(),
             TurnCwd::Unbound
         );
     }
@@ -1524,20 +1559,20 @@ mod tests {
                 Utc::now(),
             )
             .unwrap();
-        let catalog = admitted_resource_catalog(&mut store, &room, "helper").unwrap();
+        let catalog = admitted_resource_catalog(&store, &room, "helper").unwrap();
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].access_mode, "read");
-        assert!(admitted_resource_catalog(&mut store, &room, "other-agent")
+        assert!(admitted_resource_catalog(&store, &room, "other-agent")
             .unwrap()
             .is_empty());
         assert!(matches!(
-            resolve_turn_cwd(&mut store, &room, "helper").unwrap(),
+            resolve_turn_cwd(&store, &room, "helper").unwrap(),
             TurnCwd::ResourceGrant { .. }
         ));
         std::fs::rename(&root, tmp.path().join("moved-root")).unwrap();
         symlink(&outside, &root).unwrap();
         assert_eq!(
-            resolve_turn_cwd(&mut store, &room, "helper").unwrap(),
+            resolve_turn_cwd(&store, &room, "helper").unwrap(),
             TurnCwd::Unbound
         );
     }

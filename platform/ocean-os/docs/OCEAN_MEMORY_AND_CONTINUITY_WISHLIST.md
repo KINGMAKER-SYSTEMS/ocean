@@ -126,7 +126,7 @@ If an Ocean extension spawns sub-agents (Flux, Pixel, Brick, etc.), they should 
 
 ## 7. Implementation Crate Layout
 
-> **Status:** `ocean-memory` is **[Not yet built — roadmap]** — no `crates/ocean-memory` exists in the workspace yet; the layout below is the planned design. The sibling `ocean-store` crate referenced here, by contrast, **is built** (`crates/ocean-store`): a SQLite-backed (`rusqlite`, bundled) durable store for daemon session/room persistence (`SqliteRoomStore`).
+> **Status:** `ocean-memory` is **[Not yet built — roadmap]** — no `crates/ocean-memory` exists in the workspace yet; the layout below is the planned design. The sibling `ocean-store` crate referenced here, by contrast, **is built** (`crates/ocean-store`): a SQLite-backed (`rusqlite`, bundled) durable store for daemon session/room persistence (`RoomReader`, `RoomWriter`).
 
 Memory will live in a dedicated **`crates/ocean-memory`** workspace crate — not in `ocean-core` (too heavy), not in `ocean-daemon` (blocks CLI/TUI from reading memory without the daemon), not in `ocean-store` (focused on daemon session/room persistence, not user-facing recall).
 

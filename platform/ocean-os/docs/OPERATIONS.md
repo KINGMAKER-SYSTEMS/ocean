@@ -91,6 +91,9 @@ The exit code is 0, 1 for a warning or 2 for a failure.
 | `databases` | Their versions, and whether they can be read |
 | `jobs` | launchd or systemd jobs with `ocean` in their name whose program is gone or that ended with an error |
 
+`ocean doctor walls` is about something else: what
+[walls around commands](#walls-around-commands) would have blocked.
+
 Run it with the same environment as the daemon. A login that only the daemon has,
 for example from its `mesh.env`, is not in the list.
 
@@ -206,8 +209,8 @@ over before they have done anything, but never take one.
 
 A chat that starts on a local model stays on your own computers, and the client says
 so: "This chat stays on your own computers." No request of it goes to a hosted model:
-not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
-gives to another chat. A turn, a role or an agent that names a hosted model for it fails
+not a turn, a stand-in, its title, its summary, a council, its advisor, a voice chat about
+it or work that it gives to another chat. A turn, a role or an agent that names a hosted model for it fails
 with that reason. The chat may leave again when you choose a hosted model for it, with
 `/model`, in the web app or in the editor, and the client says that too. The web app
 keeps its model when you open another chat, which is no choice for that chat. It then
@@ -227,8 +230,9 @@ An agent and a room can have the same mark:
   `[roles]`.
 
 Nobody can choose these away in a chat. The mark is about requests to models. Tools
-still do what you allow them to, such as a web search, and so does speech. A note that
-such a chat saves is told only to chats that stay on your own computers too.
+still do what you allow them to, such as a web search, and so do dictation and reading
+aloud. A note that such a chat or agent saves is told only to those that stay on your own
+computers too, also in a room.
 
 ### Backup accounts for one provider
 
@@ -522,6 +526,61 @@ that arrived last, also of those that Ocean does not use:
 ```bash
 sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT provider, login, name, value,
   datetime(at_ms / 1000, 'unixepoch') FROM limits"
+```
+
+## Starting code
+
+An agent begins with words and looks for the code itself. Ocean can do the first part
+of that. In front of the first message of a chat it then puts the code that the task
+names: functions whole, files as outlines, the tests that mention them and the files
+that usually change with them, about 5,000 tokens and never more than 10,000. This is
+off, because nobody has shown yet that it saves more than it costs. To change that,
+write this into `<config_dir>/ocean.toml` and restart the daemon:
+
+```toml
+[code]
+starting_pack = "trial"  # or "on" for every chat, or "off"
+```
+
+- Only files that Git tracks are looked at, and none that can hold a credential. A
+  task that names nothing known gets no code. Nor does an agent without `read`, a
+  turn of a room, a chat on the Grok, Cursor or Antigravity CLI, a model with a
+  window under 64,000 tokens, or a chat in which a [`PreToolUse` hook](HOOKS.md#events)
+  runs for `Read`: such a hook decides about each file, and it cannot see this code.
+- A message waits 0.3 seconds at most. The first chat in a repository has no code,
+  because Ocean then learns behind it what the repository defines. In a large one
+  the tests and the related files can be missing. The functions come after about 0.15
+  seconds in a repository with 50,000 source files, so a chat on a busy computer or in
+  a much larger repository can get no code at all. Git reads every file of a checkout
+  that was just copied, which takes too long in a large one: run `git status` there
+  once, and it saves that they are unchanged.
+- The code goes to the model and is saved with the chat. No client shows it, and it
+  is no part of a title or a search. Only an Ocean from before this setting shows it
+  as a part of the message. The daemon log has a line `the first message has the code`
+  or `no starting pack` for each chat that could get some.
+- What Ocean has learned is in `code/` in its state folder, one file for each
+  repository, for you only. It holds names, lines and signatures, no function bodies.
+  Delete it when you like. What nobody uses for 30 days goes by itself, and earlier when
+  Ocean needs [more space than it may](#disk-space).
+
+`trial` gives code to half of the factory's jobs: those whose chat id ends with 0, 2,
+4, 6, 8, a, c or e. The [usage rows](#what-requests-use) then compare the halves. Wait
+for about 200 jobs in each, and put the start of the trial in place of the date.
+`may_have_code` is the half, not the code: a job of it that names nothing known, or
+whose code was not found in time, had none. How many had some is the number of lines
+`the first message has the code` in the daemon log since then. If those are few, the
+halves differ less than the code does.
+
+```bash
+sqlite3 -readonly -header ~/.config/ocean-rs/usage.db "
+  SELECT may_have_code, count(*) AS jobs, avg(rounds) AS rounds, avg(usd) AS usd FROM (
+    SELECT substr(session, -1) IN ('0','2','4','6','8','a','c','e') AS may_have_code,
+      count(*) AS rounds, sum(nano_usd) / 1e9 AS usd
+    FROM requests
+    WHERE client = 'factory' AND purpose = 'turn' AND failure IS NULL
+      AND at_ms >= unixepoch('2027-01-01') * 1000
+    GROUP BY session)
+  GROUP BY may_have_code"
 ```
 
 ## People first
@@ -824,6 +883,67 @@ fail with `cannot execute binary file`.
   sandbox.
 - It does not replace [copies](#copies).
 
+### Walls around commands
+
+A wall limits what a command and everything it starts can do. The operating system
+holds it, so it counts for every program and not only for the five of the delete guard.
+Behind a wall, a program can write only to its project and that project's repository, to
+the folders for temporary files, and to the caches of build tools. It cannot ask the
+keychain, stop other programs, connect to a program that runs commands for others, or have
+macOS start one. What Git runs, its hooks and its settings, cannot be written.
+
+Nor can it read the folders that hold logins, such as `~/.ssh`, even one in the project.
+On macOS a private file elsewhere in your home folder, such as `.env` or `*.pem`, is
+closed too, by the same names as in the file preview. On Linux only files such as `.netrc`
+and `.npmrc` directly in the home folder are. **Private files of the project itself stay
+readable**, and so do those in temporary folders and in the caches: a wall neither stops
+nor counts it when a command reads the project's own `.env`.
+
+So far a wall only records. Nothing is blocked, and it is off until you ask for it in
+`ocean.toml` and restart the daemon:
+
+```toml
+[walls]
+factory = "record"
+```
+
+Then each command of AgentsWorld's factory starts behind a wall that lets everything
+happen and tells macOS to log what a blocking one would have stopped. The daemon reads
+that log and counts it by program and folder, in Ocean's state folder under `walls/`,
+where the numbers survive a restart. See them with:
+
+```bash
+ocean doctor walls
+# A wall would have blocked this. Walls were recorded for 6 days in all, first 7 days ago and last just now.
+#
+#      312  write    cargo             ~/.cargo/bin
+#        8  read     node              ~/projects/other
+#        2  start    bash              /usr/bin/sandbox-exec
+```
+
+The first line says how long the daemon really recorded. If that is much less than the
+time since the first look, it was stopped or could not read the log for the rest, and
+nobody knows what a wall would have blocked then. A daemon that is killed loses up to half
+a minute.
+
+The numbers say what would stop working if the wall blocked:
+
+- `write` and `read` name the folder of the file, at most three folders deep.
+- `start` is a program that has something done outside the wall, such as `open`, or one
+  that macOS starts in no wall: those with the rights of another user, such as `ps`, and
+  those with a sandbox of their own, such as Swift's builds and browsers. While it
+  records, a wall lets these run outside, and what they do is not counted.
+- `appleevent-send` fails even while a wall only records, because an app
+  does nothing for a program in a sandbox. `osascript` runs outside and still works.
+- `connect` names a port or a socket, `ask` a service of macOS, and `signal` stands for
+  one to a program outside.
+
+A recording wall adds about a hundredth of a second to the start of a command. It needs
+macOS, because Linux has no sandbox that only records, and an account that may
+administer the computer, because others cannot read its log; `ocean doctor walls` says so
+when nothing is recorded. Delete the file in `walls/` while the daemon is stopped to
+count from zero.
+
 ## Copies
 
 While the daemon runs, it copies Ocean's data every 15 minutes, so a mistake, a
@@ -851,8 +971,8 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), what requests used (`usage.db`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
-undo record, the output of jobs, the log and the reports of the watchdog stay where
-they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+undo record, the output of jobs, the log, the reports of the watchdog and what Ocean
+learned of your [code](#starting-code) stay where they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
 start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
@@ -1050,6 +1170,7 @@ These kinds are deleted by Ocean itself:
 | Downloads of private browsers | after 7 days |
 | Private browsers | when they close, or at the next start after a crash |
 | Long results of tools (`artifacts`) | after a day |
+| What Ocean learned of your [code](#starting-code) | after 30 days without use |
 | Programs of the updater, and their source (`~/.local/share/ocean-daemon`) | by the updater, all but the newest four programs |
 | Build of the updater (the `target` folders in that source) | when the limit is reached |
 | Logs | beyond 120 MB |
@@ -1078,8 +1199,9 @@ make. All other data, such as chats, notes, rooms with their files, agents and
 `[storage]`, with a name of a section that Ocean does not know and no `[storage]`
 beside it, and while the file is not TOML.
 
-Several Oceans with one state folder share the undo record, the downloads, the logs and
-the updater's folders. Each counts them in full, so the smallest limit applies to them.
+Several Oceans with one state folder share the undo record, the downloads, the logs, what
+they learned of your code and the updater's folders. Each counts them in full, so the
+smallest limit applies to them.
 
 Below 5 GB of free space `problems` has `disk-low`, and Ocean makes only one copy a day
 instead of one every 15 minutes. `ocean-daemon --copy-now` still makes one at once.
@@ -1277,13 +1399,15 @@ several are registered for the same folder, and that of a folder above a linked 
 before that of its main checkout. The chats in these folders still find what those projects
 had when a newer Ocean first opened the file, as long as the projects are registered.
 
-To know whose notes a chat uses, Ocean looks at the folders of all registered projects. If
-one of them is on a disk that does not answer, the turn goes on after 3 seconds without
-saved notes: it is told none, its agent can neither look for notes nor save or change any,
-and the lessons of a job are lost. After four such turns the next ones do not wait at all.
-This lasts until the disk answers or until you change the list of projects, so remove the
-one on that disk. The chats of a project that you register or remove meanwhile may not keep
-the notes that they could use.
+To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
+projects. One that says nothing for 3 seconds, because its disk does not answer, is left
+out until it does. Only the first to ask wait for it, projects on other disks lose
+nothing, and you can remove the one there. A turn that you start in such a folder has no
+saved notes, and it only goes on once the disk answers: stop it, or work in another folder.
+When the disk stops answering during a turn, its agent still finds notes, but none says
+that a file is gone, and a note or a lesson that is saved then does not remember its
+files. If you register or remove a project meanwhile, its chats may not keep the notes
+that they could use.
 
 An older Ocean opens the file, and what it saves or changes is found later, unless it is
 in one of these folders. It shows a chat only your own notes and those of registered

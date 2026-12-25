@@ -22,23 +22,22 @@ fn its_lessons() -> String {
 }
 
 impl SqliteMemoryStore {
-    /// Keep the lessons in the last message of a job for [`Self::settle_lessons`]. They
-    /// take the place of those that wait from an earlier message of its chat. A job
-    /// without a project keeps none, because they would count in every project.
+    /// Keep the lessons in the last message of a job, each with the files that it names,
+    /// for [`Self::settle_lessons`]. They take the place of those that wait from an earlier
+    /// message of its chat. A job without a project keeps none, because they would count in
+    /// every project.
     pub fn keep_lessons(
         &mut self,
         reach: &NoteReach,
-        message: &str,
+        lessons: Vec<(String, Vec<String>)>,
         source: &NoteSource,
-        files: impl Fn(&str) -> Vec<String>,
         now: i64,
     ) -> Result<()> {
         let project = |shelf: &&Shelf| matches!(shelf.scope, SessionMemoryScope::Project(_));
         let Some(shelf) = reach.shelves.first().filter(project) else {
             return Ok(());
         };
-        let mut lessons = lessons_in(message).peekable();
-        if lessons.peek().is_none() {
+        if lessons.is_empty() {
             return Ok(());
         }
         let tx = self
@@ -51,13 +50,13 @@ impl SqliteMemoryStore {
             ),
             params![source.session.to_string(), LOCAL_OWNER],
         )?;
-        for text in lessons {
+        for (text, files) in lessons {
             let source = NoteSource {
-                files: files(text),
+                files,
                 local_only: reach.local_only,
                 ..source.clone()
             };
-            let mut note = source.note(shelf.owner.clone(), text, MemoryKind::Fact, LESSON, now);
+            let mut note = source.note(shelf.owner.clone(), &text, MemoryKind::Fact, LESSON, now);
             insert(&tx, shelf.partition()?, &mut note, Some(now))?;
         }
         tx.commit()?;
@@ -190,7 +189,7 @@ impl SqliteMemoryStore {
 
 /// The lines of a message that begin with `lesson:`, without that, whether they are
 /// in a list, quoted or bold. One that no note may hold is left out.
-fn lessons_in(message: &str) -> impl Iterator<Item = &str> {
+pub fn lessons_in(message: &str) -> impl Iterator<Item = &str> {
     const MARK: &str = "lesson:";
     let lessons = message.lines().filter_map(|line| {
         let line = line.trim_start_matches(['-', '*', '>', ' ', '\t']);

@@ -27,6 +27,16 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ### Schema (private; consumers use APIs, never SQL)
 
+- `RoomReader` has every read of `rooms.db` and `RoomWriter` every change; the
+  writer lends its reader through `Deref`, and `SqliteRoomStore` is another name
+  for it. A method of `RoomReader` takes `&self`, writes nothing and never mints
+  what is missing. A change that looks at the rows first starts with
+  `begin_write`, which takes the write lock before that look. `RoomReader::open`
+  is a connection of its own that SQLite lets read only; two reads that must agree
+  need one `snapshot`, so no method of `RoomReader` begins a transaction itself.
+- SQLite is built with `LIBSQLITE3_FLAGS` from `.cargo/config.toml` at the root of the
+  repository, or connections wait for each other at every page. Cargo looks for that
+  file from the folder in which it starts, not from `--manifest-path`.
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
   credential, access history or pending redemption, and never replaces an origin.
@@ -61,17 +71,20 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   same id to `session_messages`, below the message of the turn, and `finish_job` ends
   both in one transaction and marks the result `owed`. Such a row has no `to_session`,
   so it never holds up a queued message, and `running`, `list` and the start of the
-  daemon leave it out. `StopMessages` says which stops reach jobs. An older Ocean ends
-  the row of a job that still runs; `reopen_jobs` takes that back when the daemon starts.
-  A number is never given out twice.
+  daemon leave it out. `StopMessages` says which stops reach jobs. When the daemon starts,
+  `catch_up_jobs` makes good what an older Ocean did: it opens the row of a job that still
+  runs, and plans the wake for one that has ended under an Ocean without wakes. `told` is 1
+  from the moment when the chat hears that the job goes on until its wake is planned, so
+  that this happens once. A number is never given out twice.
 - `src/wakes.rs` plans when Ocean wakes a chat for a result that it is owed
   (`reply_after_ms`), counts the tries, and keeps when somebody last stopped a chat
   (`stopped_chats`, written by `stop` in its transaction). A result stays `owed` until a
   model has answered, also while a wake carries it, because an older Ocean looks for
   `owed` only. `cut_off_wakes`, at the start of a daemon, brings forward those that had
   begun without a turn. Rows of any kind can use it: whoever ends one calls `plan_on`. A chat
-  with a row that runs or waits for a provider (`HAS_TURN`) is not woken, and no try is
-  used up. Verify with
+  with a row that runs or waits for a provider (`has_turn`) is not woken, and no try is
+  used up. But a wait for a provider holds up no task that can go on (`GOES_ON`), as when a
+  person has typed into the session of a helper: the wake takes its place. Verify with
   `cargo test --locked -p ocean-store --lib wakes`.
 - `src/helpers.rs` has the rules for tasks between sessions. `send` saves a task beneath
   the message of its sender, with that message if it has none yet, or nothing at all when
@@ -106,7 +119,7 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` and `end_turn` save the final state and the
-  result in one update, and the first final state of a row stays, but for `reopen_jobs`. `list` never
+  result in one update, and the first final state of a row stays, but for `catch_up_jobs`. `list` never
   reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with

@@ -336,7 +336,6 @@ mod tests {
     /// End-to-end through the real production router and a real room.
     mod through_the_router {
         use super::*;
-        use crate::persistent_rooms::with_rooms;
         use crate::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
         use axum::body::Body;
         use chrono::Utc;
@@ -349,19 +348,21 @@ mod tests {
 
         fn room_with_alice(state: &crate::AppState) -> RoomKey {
             let key = RoomKey::new("csrf-room");
-            with_rooms(state, |store| {
-                store.create(key.clone(), "CSRF", None, Utc::now())?;
-                store.add_participant(
-                    &key,
-                    RoomParticipant {
-                        id: "alice".into(),
-                        kind: RoomParticipantKind::Human,
-                        display_name: "Alice".into(),
-                    },
-                    Utc::now(),
-                )
-            })
-            .unwrap();
+            state
+                .rooms
+                .write(|store| {
+                    store.create(key.clone(), "CSRF", None, Utc::now())?;
+                    store.add_participant(
+                        &key,
+                        RoomParticipant {
+                            id: "alice".into(),
+                            kind: RoomParticipantKind::Human,
+                            display_name: "Alice".into(),
+                        },
+                        Utc::now(),
+                    )
+                })
+                .unwrap();
             key
         }
 
@@ -388,11 +389,11 @@ mod tests {
         }
 
         fn still_open(state: &crate::AppState, key: &RoomKey) -> bool {
-            with_rooms(state, |store| store.get(key)).unwrap().is_some()
+            state.rooms.read(|store| store.get(key)).unwrap().is_some()
         }
 
         fn assert_alice_left(state: &crate::AppState, key: &RoomKey) {
-            let after = with_rooms(state, |store| store.get(key)).unwrap().unwrap();
+            let after = state.rooms.read(|store| store.get(key)).unwrap().unwrap();
             assert!(after.room.participants.iter().all(|p| p.id != "alice"));
             assert_eq!(
                 after.transcript.last().unwrap().kind,
@@ -417,7 +418,9 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
             let key = room_with_alice(&state);
-            let rows_before = with_rooms(&state, |store| store.get(&key))
+            let rows_before = state
+                .rooms
+                .read(|store| store.get(&key))
                 .unwrap()
                 .unwrap()
                 .transcript
@@ -456,9 +459,7 @@ mod tests {
                 still_open(&state, &key),
                 "a refused leave must leave the room intact"
             );
-            let after = with_rooms(&state, |store| store.get(&key))
-                .unwrap()
-                .unwrap();
+            let after = state.rooms.read(|store| store.get(&key)).unwrap().unwrap();
             assert!(after.room.participants.iter().any(|p| p.id == "alice"));
             assert_eq!(
                 after.transcript.len(),
@@ -523,7 +524,9 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
             assert_eq!(json["code"], json!("foreign_origin_rejected"));
-            let roster = with_rooms(&state, |store| store.get(&key))
+            let roster = state
+                .rooms
+                .read(|store| store.get(&key))
                 .unwrap()
                 .unwrap()
                 .room

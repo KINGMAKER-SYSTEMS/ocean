@@ -158,15 +158,21 @@ fn resolve_cwd(project: Option<&str>) -> String {
 
 /// How long ago something was, in the largest unit that fits.
 fn ago(time: DateTime<Utc>) -> String {
-    let minutes = (Utc::now() - time).num_minutes();
+    match (Utc::now() - time).num_minutes() {
+        ..1 => "just now".to_owned(),
+        minutes => format!("{} ago", span(minutes)),
+    }
+}
+
+fn span(minutes: i64) -> String {
     let (number, unit) = match minutes {
-        ..1 => return "just now".to_owned(),
+        ..1 => return "less than a minute".to_owned(),
         1..120 => (minutes, "minute"),
         120..2880 => (minutes / 60, "hour"),
         _ => (minutes / 60 / 24, "day"),
     };
     let s = if number == 1 { "" } else { "s" };
-    format!("{number} {unit}{s} ago")
+    format!("{number} {unit}{s}")
 }
 
 fn urlencoding(s: &str) -> String {

@@ -3,7 +3,11 @@
 use super::git_projects::Fixture;
 use super::session_goal::{bytes, goal_runtime, Requests};
 use super::*;
-use crate::{memory_tools::MemoryToolsFactory, notes::NoteChat};
+use crate::{
+    dead_disk::DeadDisk,
+    memory_tools::MemoryToolsFactory,
+    notes::{tell, NoteChat},
+};
 use ocean_core::{NoteResult, SavedNote};
 use serde_json::json;
 use std::time::Duration;
@@ -19,6 +23,7 @@ impl Agent {
             session_id: SessionId::new_v4(),
             client: Some("tui".into()),
             root: Some(folder.into()),
+            disk: runtime.git_projects.clone(),
         };
         Self(store.local_tools(reach, chat))
     }
@@ -154,6 +159,97 @@ async fn the_owner_adds_and_forgets_notes() {
     assert!(matches!(old, Some(MemoryError::Conflict)), "{old:?}");
     runtime.forget_memory(id, revision).unwrap();
     assert_eq!(agent.recall("parser").await, "(no memories match)");
+}
+
+/// Does this while the disk with `part` in its path is dead. All chats use one store, so
+/// nobody may hold it while the disk is asked.
+async fn on_a_dead_disk<T>(
+    runtime: &AgentRuntime,
+    part: &'static str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let store = runtime.memory_factory.as_ref().unwrap();
+    let disk = DeadDisk::with(part);
+    let is_free = async {
+        while disk.looks().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        store.is_free()
+    };
+    let is_free = tokio::time::timeout(Duration::from_secs(60), is_free);
+    let (done, is_free) = tokio::join!(work, is_free);
+    assert!(is_free.expect("the disk is asked"), "{part}");
+    assert_eq!(disk.looks().0, 1, "{part}");
+    done
+}
+
+/// The disk dies while chats work in its folders. Of the files there nobody knows then.
+#[tokio::test]
+async fn nobody_holds_the_notes_while_a_disk_does_not_answer() {
+    let fixture = with_store();
+    let runtime = &fixture.runtime;
+    let text = "The parser is in src/parser.rs.";
+    let folders = ["recall", "tell", "retain", "lesson"].map(|name| {
+        let name = format!("dying-{name}");
+        fixture.repository(&name, None);
+        let folder = PathBuf::from(fixture.path(&name));
+        std::fs::create_dir(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/parser.rs"), "").unwrap();
+        folder
+    });
+    let mut chats = Vec::new();
+    for folder in &folders {
+        let name = folder.to_str().unwrap();
+        let reach = runtime.notes_in(name).await.unwrap();
+        chats.push((Agent::of(runtime, name).await, reach, name));
+    }
+    let [(recalls, ..), (told, reach, folder), (retains, ..), (job, its, copy)] = &chats[..] else {
+        unreachable!()
+    };
+    for (agent, folder) in [(recalls, &folders[0]), (told, &folders[1])] {
+        agent.retain(text).await;
+        std::fs::remove_file(folder.join("src/parser.rs")).unwrap();
+        assert!(agent.recall("parser").await.contains("rs is gone]"));
+    }
+
+    let found = on_a_dead_disk(runtime, "/dying-recall", recalls.recall("parser")).await;
+    assert!(found.contains(", today] The parser"), "{found}");
+
+    let store = runtime.memory_factory.as_ref().unwrap();
+    let chat = NoteChat {
+        session_id: SessionId::new_v4(),
+        client: Some("tui".into()),
+        root: Some(folder.to_string()),
+        disk: runtime.git_projects.clone(),
+    };
+    let first = tell(store, reach, &chat, "Where is the parser?");
+    let first = on_a_dead_disk(runtime, "/dying-tell", first).await.unwrap();
+    assert!(first.contains(", today] The parser"), "{first}");
+
+    on_a_dead_disk(runtime, "/dying-retain", retains.retain(text)).await;
+    std::fs::remove_file(folders[2].join("src/parser.rs")).unwrap();
+    let found = retains.recall("parser").await;
+    assert!(found.contains(", today] The parser"), "{found}");
+    assert!(!found.contains(", at "), "{found}");
+
+    let route = ("fake-ok".to_owned(), "fake".to_owned());
+    let mut session = session::Session::new_with_route(SessionId::new_v4(), route.0, route.1);
+    session.client_type = Some("factory".into());
+    session.workspace_root = Some(copy.to_string());
+    let said = format!("Done.\nlesson: {text}");
+    session
+        .messages
+        .push(Message::Assistant(scripted_assistant(&said)));
+    let keep = runtime.keep_lessons(&session, copy, Some(its.clone()));
+    on_a_dead_disk(runtime, "/dying-lesson", keep).await;
+    let settled = store.lock().settle_lessons(session.id, true, None, None, 1);
+    assert_eq!(settled.unwrap(), 1);
+    std::fs::remove_file(folders[3].join("src/parser.rs")).unwrap();
+    let found = job.recall("parser").await;
+    assert!(
+        found.contains("] The parser") && !found.contains("gone"),
+        "{found}"
+    );
 }
 
 /// Neither another `origin`, a move nor a registration takes a note away, and one
@@ -423,35 +519,6 @@ async fn a_folder_keeps_its_notes_while_it_has_a_project() {
     for folder in ["dev/twice", "dev"] {
         assert_eq!(found(folder).await, "(no memories match)", "{folder}");
     }
-}
-
-/// Some turns wait for a disk that does not answer, and the ones after them do not. The
-/// project there can be removed, and then everything is as before.
-#[test]
-fn nobody_waits_long_for_a_disk_that_does_not_answer() {
-    let fixture = with_store();
-    std::fs::create_dir(fixture.path("app")).unwrap();
-    let project = fixture.register("app");
-    let runtime = &fixture.runtime;
-    let look = || runtime.look_for_notes(fixture.path("app"));
-    let disk = Arc::new(std::sync::Mutex::new(()));
-    let does_not_answer = disk.lock().unwrap();
-    for _ in 0..4 {
-        assert!(look().is_ok());
-        let disk = disk.clone();
-        let wait = move |_: &AgentRuntime| {
-            drop(disk.lock());
-            Ok(())
-        };
-        assert!(runtime.look(Duration::from_millis(1), wait).is_err());
-    }
-    std::thread::sleep(Duration::from_secs(3));
-    let began = std::time::Instant::now();
-    assert!(look().is_err());
-    assert!(runtime.delete_project(project.id).unwrap());
-    assert_eq!(look().unwrap(), None);
-    assert!(began.elapsed() < Duration::from_secs(3));
-    drop(does_not_answer);
 }
 
 /// The owner reads names in the list and never the id of a project.

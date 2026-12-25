@@ -1,5 +1,6 @@
 //! Starts the programs that Ocean runs, and stops them together with everything
-//! they started. Has no Ocean dependencies, so that every crate can use it.
+//! they started. Of Ocean's crates it uses only ocean-core, so that the others can
+//! use it.
 
 use std::ffi::OsStr;
 use std::future::Future;
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::process::Child;
 #[cfg(unix)]
 use tokio::time::{sleep, timeout};
+
+pub mod walls;
 
 /// How long the pipe filters of a stopped command may take to print.
 #[cfg(unix)]
@@ -67,19 +70,24 @@ fn gives_way() -> bool {
     GIVES_WAY.try_with(|gives_way| *gives_way).unwrap_or(false)
 }
 
-/// `work` for another thread, where it gives way as this task does.
+/// `work` for another thread, where it gives way as this task does and has its wall.
 pub fn on_another_thread<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let gives_way = gives_way();
-    move || GIVES_WAY.sync_scope(gives_way, work)
+    let (gives_way, wall) = (gives_way(), walls::here());
+    move || GIVES_WAY.sync_scope(gives_way, || walls::within(wall, work))
 }
 
 /// A command that will run `program`. Start it with [`Group::start`].
 ///
 /// Every start names its purpose here, so that a limit on one kind of program needs
 /// no other place. Inside [`giving_way`], what a model starts gets a lower priority, also
-/// through the watcher of its command.
+/// through the watcher of its command. Inside [`walls::behind`] it starts behind that
+/// wall, and the watcher, which is Ocean's own, does not.
 pub fn command(program: impl AsRef<OsStr>, purpose: Purpose) -> Command {
-    let mut command = Command::new(program);
+    let program = program.as_ref();
+    let mut command = match purpose {
+        Purpose::Shell | Purpose::Program => walls::command(program),
+        _ => Command::new(program),
+    };
     let from_a_model = matches!(
         purpose,
         Purpose::Shell | Purpose::Program | Purpose::Watcher
@@ -345,20 +353,24 @@ fn kill_commands(mut leaders: Vec<i32>) {
 ///
 /// This must be SIGKILL, and a parent comes before its children: a shell that
 /// outlives its child, or that handles a signal, goes on with the next command.
-/// So does `awk` with `system`, so a filter that has a child is no filter.
+/// So does `awk` with `system`, so a filter that has a child is no filter. A wall
+/// would take the filters behind it along, so it lives as long as they may.
 #[cfg(unix)]
 fn kill_once(leader: i32, spared: Option<&mut Vec<i32>>) -> bool {
     let members = members(leader);
     let spared = spared.map(|spared| {
-        let filters = members.iter().filter(|member| member.filter);
+        let filters = members.iter().filter(|member| member.filter || member.wall);
         spared.extend(filters.map(|member| member.pid));
         spared.as_slice()
     });
     let spared = spared.unwrap_or_default();
-    let has_child = |pid| members.iter().any(|member| member.parent == pid);
+    let has_child = |member: &Process| {
+        let mut parents = members.iter().map(|member| member.parent);
+        !member.wall && parents.any(|parent| parent == member.pid)
+    };
     let mut targets: Vec<i32> = members
         .iter()
-        .filter(|member| !spared.contains(&member.pid) || has_child(member.pid))
+        .filter(|member| !spared.contains(&member.pid) || has_child(member))
         .map(|member| member.pid)
         .collect();
     if targets.len() == members.len() {
@@ -444,6 +456,8 @@ struct Process {
     /// pipe is none: at the start of a pipeline, `tail -f` or `grep -r` would not
     /// end by itself. One that has closed its input may still have to print.
     filter: bool,
+    /// Whether this only holds the wall around the command. It ends with that.
+    wall: bool,
 }
 
 /// The processes in the session of `leader` that the daemon may kill, parents
@@ -528,6 +542,7 @@ fn about(pid: i32) -> Option<Process> {
         pid,
         parent,
         filter: is_filter_name(name) && !reads_other(),
+        wall: name == "bwrap",
     })
 }
 
@@ -558,6 +573,8 @@ fn about(pid: i32) -> Option<Process> {
         pid,
         parent: process.pbsi_ppid as i32,
         filter: is_filter_name(&name) && !reads_other(),
+        // It takes no process here.
+        wall: false,
     })
 }
 
@@ -695,6 +712,7 @@ mod tests {
             pid,
             parent,
             filter: false,
+            wall: false,
         });
         let sorted = parents_first(list.into());
         let sorted: Vec<i32> = sorted.iter().map(|process| process.pid).collect();

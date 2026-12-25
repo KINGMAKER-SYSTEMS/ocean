@@ -13,6 +13,9 @@ use crate::jobs::{tests::this_program, Place};
 const FILE: u64 = 1_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
 
+/// The name of what Ocean learned of the code of one repository.
+const INDEX: &str = "0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d.db";
+
 /// An Ocean with something of every kind, most of it from ten days ago. The names of
 /// what must never go say why.
 struct Ocean {
@@ -59,6 +62,10 @@ impl Ocean {
             &file,
             HOUR * 2,
         );
+
+        let code = ocean_store::places::code_indexes(&state);
+        write(&code.join(INDEX), &file, days(5));
+        write(&code.join("not-an-index.db"), &file, days(10));
 
         for (number, age) in [
             (1, days(10)),
@@ -288,7 +295,7 @@ async fn the_oldest_goes_first_and_only_until_there_is_room() {
     assert_eq!(ocean.deleted().await, ["copy-1.gz"]);
     // What is five days old, but not what is two days old.
     ocean.keeper.limit = Some(ocean.limited() - FILE / 2);
-    assert_eq!(ocean.deleted().await, ["copy-2.gz", "job-read"]);
+    assert_eq!(ocean.deleted().await, [INDEX, "copy-2.gz", "job-read"]);
     assert!(!ocean.is_over());
     assert_eq!(ocean.deleted().await, [""; 0]);
     // A broken `[storage]` is no reason to delete anything.
@@ -302,7 +309,7 @@ async fn what_the_undo_record_can_free_saves_younger_data() {
     ocean.record_undo(&[(1, days(8)), (6, days(5)), (1, HOUR * 2)]);
     ocean.keeper.look().await;
     // The build, everything from more than three days ago, and no more.
-    let too_much = 4 + 2 + 1 + 7;
+    let too_much = 4 + 2 + 1 + 1 + 7;
     ocean.keeper.limit = Some(ocean.limited() - too_much * FILE + FILE / 2);
     let deleted = ocean.deleted().await;
     let of_others = |name: &&String| !name.starts_with("pack-") && name.contains(['.', '-']);
@@ -310,6 +317,7 @@ async fn what_the_undo_record_can_free_saves_younger_data() {
     assert_eq!(
         deleted,
         [
+            INDEX,
             "CACHEDIR.TAG",
             "build-of-the-updater",
             "copy-1.gz",
@@ -350,7 +358,7 @@ async fn an_undo_record_that_cannot_be_packed_leaves_it_to_the_others() {
     ocean.keeper.look().await;
     // The undo record, the build and the oldest copy would be enough, and all others
     // together almost are.
-    ocean.keeper.limit = Some(ocean.limited() - 10 * FILE - FILE / 2);
+    ocean.keeper.limit = Some(ocean.limited() - 11 * FILE - FILE / 2);
     let settings = ocean.undo_repository().join("config");
     let good = fs::read(&settings).unwrap();
     // Only packing reads this.
@@ -387,6 +395,7 @@ async fn nothing_that_is_protected_goes_however_low_the_limit() {
             "job-unread",
             "last-check",
             "memory.sqlite",
+            "not-an-index.db",
             "not-from-cargo",
             "not-of-ocean.txt",
             "ocean-daemon-0a1b",

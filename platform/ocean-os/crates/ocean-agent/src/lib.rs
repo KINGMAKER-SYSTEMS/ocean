@@ -52,10 +52,11 @@ mod account_pool;
 mod config;
 pub use config::{
     DaemonConfig, DeleteGuardSection, GithubSection, McpSection, OffshoreSection, SearchAdapter,
-    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
+    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, Walls, WebSearchConfig,
 };
 mod settings;
 mod shaped_answer;
+mod starting_pack;
 pub use settings::{Settings, SettingsProblem};
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -93,6 +94,7 @@ pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
 mod wakes;
+pub mod walls;
 mod web_search;
 use local_window::WatchedWindow;
 pub use memory_tools::{AdmittedRoomMemory, RoomMemoryAuthority, RoomMemoryAuthorityError};
@@ -105,6 +107,9 @@ mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
+#[cfg(any(test, feature = "test-observe"))]
+pub use git_project::dead_disk;
+pub use git_project::{Folder, FolderError};
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -702,7 +707,7 @@ pub struct AgentRuntime {
     config_dir: PathBuf,
     /// Answers for the whole session store without reading every file.
     session_index: Arc<session::SessionIndex>,
-    git_projects: Arc<git_project::GitProjects>,
+    git_projects: git_project::GitProjects,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -719,6 +724,10 @@ pub struct AgentRuntime {
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     /// Where turns record what they change (see [`Self::with_undo`]).
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
+    /// See [`Self::with_code_indexes`].
+    code_indexes: Option<starting_pack::Indexes>,
+    /// See [`Self::with_factory_wall`].
+    factory_wall: Option<Arc<ocean_spawn::walls::Wall>>,
     /// See [`Self::with_meter`].
     meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
@@ -823,7 +832,7 @@ impl AgentRuntime {
         let runtime = Self {
             config_dir: config_dir.clone(),
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
-            git_projects: Arc::default(),
+            git_projects: Default::default(),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
@@ -832,6 +841,8 @@ impl AgentRuntime {
             browser: None,
             memory_factory: None,
             undo: None,
+            code_indexes: None,
+            factory_wall: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2230,36 +2241,6 @@ impl AgentRuntime {
         project::find_by_workspace(&self.config_dir, workspace_root)
     }
 
-    /// Resolve the registered project that owns a session's workspace, following git
-    /// worktrees back to their main checkout. First tries an exact stored-root
-    /// match, then compares canonical roots (so macOS `/var` ↔ `/private/var`
-    /// aliases do not lose ownership), and finally resolves the git common-dir's
-    /// main worktree and canonically matches THAT. None on any git/lookup failure.
-    pub fn owning_project_for_root(&self, workspace_root: &str) -> Option<Project> {
-        let projects = self.list_projects().ok()?;
-        let exact_owner = |root: &str| projects.iter().find(|p| p.workspace_root == root).cloned();
-        if let Some(project) = exact_owner(workspace_root) {
-            return Some(project);
-        }
-        if projects.is_empty() {
-            return None;
-        }
-        let workspace_canonical = std::fs::canonicalize(workspace_root).ok()?;
-        let canonical_owner = |candidate: &Path| {
-            projects.iter().find_map(|project| {
-                let project_root = std::fs::canonicalize(&project.workspace_root).ok()?;
-                (project_root == candidate).then(|| project.clone())
-            })
-        };
-        if let Some(project) = canonical_owner(&workspace_canonical) {
-            return Some(project);
-        }
-
-        let checkout = git_project::Checkout::of(&workspace_canonical)?;
-        let mut homes = checkout.homes().into_iter();
-        homes.find_map(canonical_owner)
-    }
-
     /// Resolve the working directory for a turn given an optional `project_id`
     /// and the client-supplied `cwd`. This is the fix for the "everything
     /// reverts to the daemon's launch dir" bug: the daemon no longer falls back
@@ -3597,30 +3578,46 @@ impl AgentRuntime {
         // The session goal follows the flag: it changes between turns, so it
         // belongs in the new message, not in the cached system prompt. A replay
         // keeps the message, and the goal in it, that was already accepted. What
-        // an undo changed since the last turn comes next, once. Where the turn
-        // works comes last, on every turn: any older message can be hidden.
+        // an undo changed since the last turn comes next, once. The code that the
+        // task names is only in the first message. Where the turn works comes last,
+        // on every turn: any older message can be hidden.
+        let asked = display_title.as_deref().unwrap_or(&req.prompt);
+        // What Ocean says to wake a chat asks for nothing by itself.
+        let is_asked = carried.is_none() && !req.prompt.is_empty() && !control.is_wake;
         let notes = if carried.is_some() {
             String::new()
         } else {
+            let model = &snapshot.model;
+            let code = match is_asked {
+                true => {
+                    let code = self.starting_pack(&session, &control, model, &req.cwd, asked);
+                    code.await
+                }
+                false => String::new(),
+            };
             session.next_goal_block()
                 + &session.next_undone_block()
                 + &hook_context_of(&control)
+                + &code
                 + &session.workspace_line()
         };
-        let asked = display_title.as_deref().unwrap_or(&req.prompt);
-        let is_asked = carried.is_none() && !req.prompt.is_empty() && !control.is_wake;
         let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
             skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
         } else {
             None
         };
+        let note_chat = notes::NoteChat {
+            session_id,
+            client: req.client_type.clone(),
+            root: session.workspace_root.clone(),
+            disk: self.git_projects.clone(),
+        };
         let note_hint = match (&saved_notes, &self.memory_factory) {
             (Some(reach), Some(store))
                 if is_asked && session.messages.is_empty() && control.may_recall() =>
             {
-                let (root, client) = (session.workspace_root.clone(), req.client_type.as_deref());
-                notes::tell(store, reach, root, client, asked).await
+                notes::tell(store, reach, &note_chat, asked).await
             }
             _ => None,
         };
@@ -3866,11 +3863,6 @@ impl AgentRuntime {
                 tools.push(tool);
             }
         }
-        let note_chat = notes::NoteChat {
-            session_id,
-            client: req.client_type.clone(),
-            root: session.workspace_root.clone(),
-        };
         let has_notes = saved_notes.is_some();
         let is_job = undo::is_factory(&session, &req.cwd);
         if let (Some(store), PromptMemory::Operator) = (&self.memory_factory, &memory) {
@@ -3970,7 +3962,7 @@ impl AgentRuntime {
         );
         if let PromptMemory::Room(room) = &memory {
             if !tools_disabled {
-                tools.extend(room.tools(note_chat));
+                tools.extend(room.tools(note_chat, control.local_only));
             }
         }
         // Behind the others, so that they stay as they were.
@@ -4203,6 +4195,7 @@ impl AgentRuntime {
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
         let cfg_cloned = cfg.clone();
+        let wall = self.wall_of(&session, &req.cwd);
         // The agent loop runs on its own task, so the turn's span context does NOT
         // propagate automatically — a freshly spawned task starts with no parent
         // span. Re-attach the current `runtime.prompt` span (OCEAN-274) so the
@@ -4215,6 +4208,7 @@ impl AgentRuntime {
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
             async move {
                 let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                let turn = ocean_spawn::walls::behind(wall, turn);
                 ocean_spawn::giving_way(!for_person, turn).await
             }
             .instrument(tracing::Span::current()),
@@ -5547,11 +5541,23 @@ impl PromptControl {
 
     /// Whether this turn's agent can open what a hint names.
     fn wants_skill_hints(&self) -> bool {
+        self.skill_hints && self.has_read()
+    }
+
+    fn has_read(&self) -> bool {
         let named = [&self.tool_allowlist, &self.strict_tool_allowlist];
         let mut named = named.into_iter().flatten();
-        self.skill_hints
-            && !self.tools_disabled
-            && named.all(|names| names.iter().any(|name| name == "read"))
+        !self.tools_disabled && named.all(|names| names.iter().any(|name| name == "read"))
+    }
+
+    /// Whether this turn's agent may see the files of the project without a call. What
+    /// a Room may see is for its own tools to say, and a hook decides call by call.
+    fn may_read_the_project(&self) -> bool {
+        let hooks = self.hooks.as_ref();
+        self.has_read()
+            && !hooks.is_some_and(|hooks| hooks.check_reads())
+            && self.authorized_capabilities.is_none()
+            && !matches!(self.memory, PromptMemory::Room(_))
     }
 
     /// Whether this turn is about the operator's work and not a Room's.
@@ -6736,6 +6742,7 @@ mod tests {
     mod session_goal;
     mod session_inspect;
     mod skills;
+    mod starting_pack;
     mod steady_prompt;
     #[cfg(unix)]
     mod step_hooks;
@@ -6746,6 +6753,8 @@ mod tests {
     mod undo;
     #[cfg(unix)]
     mod wakes;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod walls;
     #[cfg(unix)]
     mod web_search;
 
@@ -12266,7 +12275,7 @@ done
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
-            git_projects: Arc::default(),
+            git_projects: Default::default(),
             turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -12275,6 +12284,8 @@ done
             browser: None,
             memory_factory: None,
             undo: None,
+            code_indexes: None,
+            factory_wall: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -14983,7 +14994,7 @@ done
             .upsert_project(mk(second_id, "second", shared_root, 200), 200)
             .unwrap();
 
-        let index = runtime.project_index().unwrap();
+        let index = runtime.project_index(vec![shared_root.into()]).unwrap();
         let indexed = index.project_of(shared_root).unwrap();
         assert_eq!(
             indexed.id, first_id,
@@ -15042,7 +15053,9 @@ done
             )
             .unwrap();
 
-        let index = runtime.project_index().unwrap();
+        let folders = ["", "/srv/claimed", "/srv/nobody-claims-this"];
+        let index = runtime.project_index(folders.map(str::to_owned).to_vec());
+        let index = index.unwrap();
         assert!(index.project_of("").is_none(), "an empty root owns nothing");
         assert_eq!(
             index.project_of("/srv/claimed").map(|p| p.id),
