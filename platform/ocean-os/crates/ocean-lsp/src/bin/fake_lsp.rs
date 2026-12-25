@@ -12,6 +12,13 @@
 //! - `textDocument/rename` → a WorkspaceEdit replacing chars 3..6 of line 0
 //! - `workspace/symbol` → one symbol, named after the query and the third argument.
 //!   In the mode `loading` there is none during the first second
+//! - `workspace/willRenameFiles` → `use old;` becomes `use new;` in every file of the
+//!   folder that it knows, as in the texts that it read at its start, unless a file is
+//!   open. In the mode `plain` it says that it cannot do this
+//! - `textDocument/codeAction` → for each `BUG` of a problem two repairs of the same
+//!   name, one with its edit and one that has to be resolved, and one that is a
+//!   command; for a whole file one that sorts its lines
+//! - `textDocument/formatting` → no spaces at the ends of lines
 //! - `shutdown` / `exit`
 //!
 //! Deliberately synchronous, std-only: no tokio, no deps beyond serde_json.
@@ -38,6 +45,7 @@ fn main() {
     note(std::process::id().to_string());
     let label = args.get(3).map(String::as_str).unwrap_or("fake");
     let mut texts: HashMap<String, String> = HashMap::new();
+    let mut root = String::new();
     let mut loaded_at = Instant::now();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -60,13 +68,19 @@ fn main() {
                     respond_err(&mut out, id.unwrap(), -32603, "initialize rejected");
                     continue;
                 }
-                respond(
-                    &mut out,
-                    id,
-                    json!({ "capabilities": { "textDocumentSync": 1, "hoverProvider": true,
-                        "definitionProvider": true, "referencesProvider": true,
-                        "renameProvider": true } }),
-                );
+                root = v["params"]["rootUri"].as_str().unwrap_or("").to_owned();
+                read_folder(&root, &mut texts);
+                let mut capabilities = json!({ "textDocumentSync": 1, "hoverProvider": true,
+                    "definitionProvider": true, "referencesProvider": true,
+                    "renameProvider": true });
+                if mode != "plain" {
+                    let renames = json!({ "filters": [{ "pattern": { "glob": "**/*.rs" } }] });
+                    capabilities["workspace"] = json!({ "fileOperations": {
+                        "willRename": renames, "didRename": renames } });
+                    capabilities["codeActionProvider"] = json!({ "resolveProvider": true });
+                    capabilities["documentFormattingProvider"] = json!(true);
+                }
+                respond(&mut out, id, json!({ "capabilities": capabilities }));
             }
             "initialized" => {
                 if mode == "loading" {
@@ -166,6 +180,86 @@ fn main() {
                     ]}}),
                 );
             }
+            "workspace/willRenameFiles" => {
+                let stem = |which: &str| {
+                    let uri = v["params"]["files"][0][which].as_str().unwrap_or("");
+                    let name = uri.rsplit('/').next().unwrap_or("");
+                    name.trim_end_matches(".rs").to_owned()
+                };
+                let (old, new) = (format!("use {};", stem("oldUri")), stem("newUri"));
+                let edits = texts.iter().filter_map(|(uri, text)| {
+                    let at = text.lines().position(|line| line == old)?;
+                    let edit = edit(at, 4, at, old.len() - 1, &new);
+                    Some((uri.clone(), json!([edit])))
+                });
+                let changes: serde_json::Map<String, Value> = edits.collect();
+                let answer = (!changes.is_empty()).then(|| json!({ "changes": changes }));
+                respond(&mut out, id, answer.unwrap_or(Value::Null));
+            }
+            "workspace/didRenameFiles" => {
+                let file = &v["params"]["files"][0];
+                let name = |which: &str| file[which].as_str().unwrap().replace(&root, "");
+                note(format!("didRename {} {}", name("oldUri"), name("newUri")));
+            }
+            "textDocument/codeAction" => {
+                let uri = v["params"]["textDocument"]["uri"].as_str().unwrap_or("");
+                let context = &v["params"]["context"];
+                let mut actions = Vec::new();
+                if context["only"][0] == "quickfix" {
+                    for problem in context["diagnostics"].as_array().into_iter().flatten() {
+                        // Only the server knows this field.
+                        assert_eq!(problem["code"], 7);
+                        let line = problem["range"]["start"]["line"].as_u64().unwrap() as usize;
+                        let fix = |text: String| json!({ "changes": { uri: [edit(line, 0, line, 3, &text)] } });
+                        let bugs = problem["message"].as_str().unwrap().matches("BUG");
+                        for (n, _) in bugs.enumerate() {
+                            let n = if n == 0 { String::new() } else { n.to_string() };
+                            actions.extend([
+                                json!({ "title": "Replace\nBUG", "edit": fix(format!("fixed{n}")) }),
+                                json!({ "title": "Replace\nBUG", "data": fix(format!("FIXED{n}")) }),
+                            ]);
+                        }
+                        actions.extend([
+                            json!({ "title": "Run a script", "command": {
+                                "title": "", "command": "fake.run", "arguments": [] } }),
+                            json!({ "title": "Not now", "disabled": { "reason": "" } }),
+                        ]);
+                    }
+                } else {
+                    let text = texts.get(uri).cloned().unwrap_or_default();
+                    let mut lines: Vec<&str> = text.lines().collect();
+                    lines.sort_unstable();
+                    let sorted = lines.join("\n") + "\n";
+                    let whole = edit(0, 0, lines.len(), 0, &sorted);
+                    actions.push(json!({ "title": "Sort the lines",
+                        "kind": "source.organizeImports.fake",
+                        "edit": { "changes": { uri: [whole] } } }));
+                    let nobody_asked = edit(0, 0, lines.len(), 0, "");
+                    actions.push(json!({ "title": "Remove everything", "kind": "quickfix",
+                        "edit": { "changes": { uri: [nobody_asked] } } }));
+                }
+                respond(&mut out, id, json!(actions));
+            }
+            "codeAction/resolve" => {
+                let mut action = v["params"].clone();
+                if !action["data"].is_null() {
+                    action["edit"] = action["data"].take();
+                }
+                respond(&mut out, id, action);
+            }
+            "workspace/executeCommand" => {
+                note("executeCommand".into());
+                respond(&mut out, id, Value::Null);
+            }
+            "textDocument/formatting" => {
+                let uri = v["params"]["textDocument"]["uri"].as_str().unwrap_or("");
+                let text = texts.get(uri).cloned().unwrap_or_default();
+                let edits = text.lines().enumerate().filter_map(|(at, line)| {
+                    let kept = line.trim_end().len();
+                    (kept < line.len()).then(|| edit(at, kept, at, line.len(), ""))
+                });
+                respond(&mut out, id, json!(edits.collect::<Vec<_>>()));
+            }
             "fixture/terminal" => {
                 #[cfg(unix)]
                 {
@@ -204,6 +298,25 @@ fn main() {
     }
 }
 
+/// Learn the files in the folder `root`, as a server does when it starts.
+fn read_folder(root: &str, texts: &mut HashMap<String, String>) {
+    let folder = root.strip_prefix("file://").unwrap_or(root);
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".rs") {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                texts.insert(format!("{root}/{name}"), text);
+            }
+        }
+    }
+}
+
+fn edit(line: usize, from: usize, end: usize, to: usize, text: &str) -> Value {
+    json!({ "range": { "start": { "line": line, "character": from },
+                       "end": { "line": end, "character": to } },
+            "newText": text })
+}
+
 fn read_frame<R: BufRead>(reader: &mut R) -> Option<String> {
     let mut content_length: Option<usize> = None;
     loop {
@@ -232,7 +345,7 @@ fn publish<W: Write>(out: &mut W, uri: &str, text: &str, words: &[&str]) {
     let errors = bad.map(|(at, line)| {
         json!({ "range": { "start": { "line": at, "character": 0 },
                            "end": { "line": at, "character": 3 } },
-                "severity": 1, "message": format!("found the string {line}") })
+                "severity": 1, "code": 7, "message": format!("found the string {line}") })
     });
     let errors: Vec<Value> = errors.collect();
     let params = json!({ "uri": uri, "diagnostics": errors });

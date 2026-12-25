@@ -1,7 +1,7 @@
 //! Which servers run, who asks for them and what the model hears of them, with the
 //! in-repo `fake_lsp` as every server.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,52 +14,15 @@ use ocean_protocol::{
 use ocean_runtime::capability::SpillingTool;
 use ocean_runtime::{run_agent, AgentConfig, AgentTool, PermissionDecision, PermissionPolicy};
 use serde_json::{json, Value};
-use tempfile::TempDir;
 
-const HOUR: Duration = Duration::from_secs(3600);
-/// What a server writes in the root of its project: its process id and some messages.
-const RECEIPT: &str = "server.log";
+mod common;
+use common::{call, project, receipt, server, tool, HOUR, ONE, RECEIPT};
 
-const fn server(
-    name: &'static str,
-    args: &'static [&'static str],
-    root_markers: &'static [&'static str],
-) -> ServerDef {
-    ServerDef {
-        name,
-        command: env!("CARGO_BIN_EXE_fake_lsp"),
-        args,
-        root_markers,
-        extensions: &["rs"],
-    }
-}
-
-static ONE: [ServerDef; 1] = [server("one", &["normal", RECEIPT], &["one.toml"])];
 static THREE: [ServerDef; 3] = [
     server("slow", &["loading", RECEIPT, "slow"], &["one.toml"]),
     server("quick", &["normal", RECEIPT, "quick"], &["one.toml"]),
     server("third", &["normal", RECEIPT, "third"], &["one.toml"]),
 ];
-
-fn project() -> (TempDir, PathBuf) {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    std::fs::write(root.join("one.toml"), "").unwrap();
-    std::fs::write(root.join("a.rs"), "fn foo() {}\n").unwrap();
-    (folder, root)
-}
-
-fn tool(servers: &Arc<Servers>, root: &Path) -> LspTool {
-    LspTool::among(servers.clone(), root.to_path_buf(), None)
-}
-
-/// A call as the loop makes it, with a yes to whatever it asks.
-async fn call(tool: &LspTool, args: Value) -> (Option<String>, Result<String, String>) {
-    let asked = tool.permission_for(&args);
-    let answer = tool.execute("id", args).await;
-    let text = |content: &Content| content.as_text().unwrap().to_owned();
-    (asked, answer.map(|answer| text(&answer.content[0])))
-}
 
 fn hover() -> Value {
     json!({ "action": "hover", "file": "a.rs", "line": 1, "symbol": "foo" })
@@ -81,11 +44,6 @@ async fn until(mut done: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await
         .expect("it never came to that");
-}
-
-fn receipt(root: &Path) -> Vec<String> {
-    let log = std::fs::read_to_string(root.join(RECEIPT)).unwrap_or_default();
-    log.lines().map(str::to_owned).collect()
 }
 
 /// The process ids of the servers that were started in the project.

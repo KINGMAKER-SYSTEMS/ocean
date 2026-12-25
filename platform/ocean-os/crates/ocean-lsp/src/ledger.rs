@@ -100,6 +100,7 @@ mod tests {
             line,
             severity,
             message: msg.into(),
+            raw: serde_json::Value::Null,
         }
     }
 

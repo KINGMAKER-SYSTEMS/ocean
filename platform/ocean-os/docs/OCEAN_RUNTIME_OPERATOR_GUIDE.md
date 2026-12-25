@@ -136,8 +136,12 @@ While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
 #### Language servers
 
 The tool `lsp` asks a language server such as rust-analyzer about the code. Starting one
-needs approval, because it can run build scripts of the project, and so does a rename
-that writes. Questions to a running server need none. All chats share the servers. Two
+needs approval, because it can run build scripts of the project, and so does everything
+that writes: a new name for a symbol, a new name for a file together with the imports that
+name it, and one of the numbered changes that a server offers, such as a repair, a missing
+import or formatting. Each is made in all its files or in none, only inside the project,
+and only while the files are as the agent saw them. Ocean never runs a command that a
+server offers. Questions to a running server need no approval. All chats share the servers. Two
 run at once, one that has nothing to do for ten minutes is closed, and one that ended by
 itself gets three more tries within ten minutes. While a server runs, an agent is told
 the errors that its changes brought.
@@ -1669,7 +1673,7 @@ for work that was started anywhere, room agents included: allow once, always all
 or deny, with `POST /v1/permissions/{id}/decision` and no `decision_token`. "Always
 allow" (`allow_session`) covers that tool until the run ends or the device is
 removed. The tool `lsp` asks for each kind of its calls: a yes to starting a language
-server is no yes to a rename. In `manual` mode, and for each launch of a native command-line agent, it
+server is no yes to a rename or to a repair. In `manual` mode, and for each launch of a native command-line agent, it
 counts once, on every screen. A [call that needs a person](#calls-that-need-a-person)
 has no "always". The other screens show which device answered.
 

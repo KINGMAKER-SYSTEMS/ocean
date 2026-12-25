@@ -1,12 +1,12 @@
 //! The `lsp` agent tool: one tool, action-dispatched (oh-my-pi's shape).
 //!
 //! Actions: `status`, `diagnostics`, `definition`, `references`, `hover`,
-//! `symbols`, `rename`, `reload`. Positions are addressed model-friendly — by
-//! `file` + `line` (1-based) + `symbol` substring on that line — never by
-//! character column, which models reliably get wrong.
+//! `symbols`, `rename`, `rename_file`, `fixes`, `apply`, `reload`. Positions are
+//! addressed model-friendly — by `file` + `line` (1-based) + `symbol` substring on
+//! that line — never by character column, which models reliably get wrong.
 //!
 //! Starting a server needs permission, because it can run build scripts of the
-//! project, and so does a rename that writes. Whether a server runs is known when
+//! project, and so does a call that writes. Whether a server runs is known when
 //! permission is asked for and can change before the call, so a call starts one only
 //! if its own question said so.
 
@@ -16,15 +16,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ocean_runtime::tools::save::{save_all, with_notes, Found};
 use ocean_runtime::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 use ocean_runtime::ToolProgress;
 use serde_json::{json, Value};
 
-use crate::client::{byte_col_from_utf16, path_from_uri, uri_for, utf16_col, LspClient, STOPPED};
+use crate::client::{path_from_uri, uri_for, utf16_col, LspClient, STOPPED};
 use crate::ledger::DiagnosticsLedger;
 use crate::running::{key, Key, Servers, AT_ONCE};
 use crate::servers::{server_for_file, ServerDef};
+
+mod fixes;
+mod rename;
+
+use fixes::Offers;
 
 /// How long a `diagnostics` action waits for the server to publish before
 /// answering with what is known.
@@ -49,6 +53,8 @@ pub struct LspTool {
     session_key: String,
     /// The servers that the calls whose permission was asked for last may start.
     may_start: Mutex<HashSet<Key>>,
+    /// What `apply` can choose from.
+    offers: Mutex<Offers>,
 }
 
 impl LspTool {
@@ -62,6 +68,7 @@ impl LspTool {
             cwd,
             session_key: session_id.unwrap_or_else(|| "adhoc".into()),
             may_start: Mutex::default(),
+            offers: Mutex::default(),
         }
     }
 
@@ -85,8 +92,9 @@ impl LspTool {
     fn needed_by(&self, action: &str, args: &Value) -> Vec<(&'static ServerDef, PathBuf)> {
         match action {
             "symbols" => self.servers_for_symbols().0,
-            "diagnostics" | "definition" | "references" | "hover" | "rename" => {
-                let server = self.resolve_file(args);
+            "diagnostics" | "definition" | "references" | "hover" | "rename" | "rename_file"
+            | "fixes" => {
+                let server = self.resolve_file(args, "file");
                 let server = server.and_then(|path| self.server_for(&path));
                 server.into_iter().collect()
             }
@@ -144,7 +152,7 @@ impl LspTool {
     /// Resolve `{file, line, symbol, occurrence}` args to (path, 0-based line,
     /// utf16 col at the symbol).
     async fn resolve_position(&self, args: &Value) -> Result<(PathBuf, u32, u32), String> {
-        let path = self.resolve_file(args)?;
+        let path = self.resolve_file(args, "file")?;
         // An error shows the line, so only a file of a server is read.
         self.server_for(&path)?;
         let line_no = args
@@ -190,11 +198,11 @@ impl LspTool {
         Ok((path, line_no as u32 - 1, col))
     }
 
-    fn resolve_file(&self, args: &Value) -> Result<PathBuf, String> {
+    fn resolve_file(&self, args: &Value, name: &str) -> Result<PathBuf, String> {
         let file = args
-            .get("file")
+            .get(name)
             .and_then(|v| v.as_str())
-            .ok_or("missing 'file'")?;
+            .ok_or_else(|| format!("missing '{name}'"))?;
         let p = Path::new(file);
         Ok(if p.is_absolute() {
             p.to_path_buf()
@@ -216,10 +224,15 @@ impl AgentTool for LspTool {
     }
     fn description(&self) -> &str {
         "Code intelligence via the project's language servers (rust-analyzer, typescript, pyright, gopls — auto-detected). \
-         action ∈ {status, diagnostics, definition, references, hover, symbols, rename, reload}. \
+         action ∈ {status, diagnostics, definition, references, hover, symbols, rename, rename_file, fixes, apply, reload}. \
          Positions are file + line (1-based) + symbol (a substring on that line). \
          diagnostics: pass file; only NEW problems since the last check are shown (all:true for everything). \
          rename: pass new_name; preview by default, apply:true to write. \
+         rename_file: pass file and new_file; moves the file and changes the imports that name it, all or nothing; \
+         preview by default, apply:true to write. \
+         fixes: numbered diffs that the server offers, nothing is written; pass file and line (and symbol) for repairs \
+         there, or file alone for its imports and formatting. \
+         apply: pass the number of one of those to write it. \
          symbols: pass query for a workspace symbol search."
     }
     fn requires_permission(&self) -> bool {
@@ -241,7 +254,8 @@ impl AgentTool for LspTool {
         }
         let start = (!starts.is_empty()).then(|| format!("start {}", starts.join(" and ")));
         let other = match action {
-            "rename" if applies(args) => Some("rename".to_owned()),
+            "rename" | "rename_file" if applies(args) => Some(action.to_owned()),
+            "apply" => Some("apply".to_owned()),
             // Other chats use the servers too.
             "reload" => Some("reload".to_owned()),
             _ => None,
@@ -253,14 +267,16 @@ impl AgentTool for LspTool {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "diagnostics", "definition", "references", "hover", "symbols", "rename", "reload"]},
+                "action": {"type": "string", "enum": ["status", "diagnostics", "definition", "references", "hover", "symbols", "rename", "rename_file", "fixes", "apply", "reload"]},
                 "file": {"type": "string", "description": "Path (absolute or cwd-relative)"},
                 "line": {"type": "integer", "description": "1-based line of the symbol"},
                 "symbol": {"type": "string", "description": "Substring of the target line naming the symbol"},
                 "occurrence": {"type": "integer", "description": "Nth occurrence of symbol on the line (default 1)"},
                 "query": {"type": "string", "description": "symbols: workspace symbol query"},
                 "new_name": {"type": "string", "description": "rename: the new identifier"},
-                "apply": {"type": "boolean", "description": "rename: write the edits (default false = preview)"},
+                "new_file": {"type": "string", "description": "rename_file: the new path"},
+                "apply": {"type": "boolean", "description": "rename, rename_file: write the edits (default false = preview)"},
+                "number": {"type": "integer", "description": "apply: which of the changes that fixes listed"},
                 "all": {"type": "boolean", "description": "diagnostics: include already-reported problems (default false)"}
             },
             "required": ["action"]
@@ -312,7 +328,7 @@ impl LspTool {
                 )))
             }
             "diagnostics" => {
-                let path = self.resolve_file(&args)?;
+                let path = self.resolve_file(&args, "file")?;
                 let (client, mut doubt) = self.ready_for(&path).await?;
                 let diags = client.wait_for_diagnostics(&path, DIAGNOSTICS_WAIT).await;
                 if client.fresh_report(&path).is_none() {
@@ -421,189 +437,13 @@ impl LspTool {
                 let rows = render_symbols(&Value::Array(found));
                 Ok(AgentToolResult::text(rows.trim_end().to_owned() + &notes))
             }
-            "rename" => {
-                let new_name = args
-                    .get("new_name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("missing 'new_name'")?;
-                let apply = applies(&args);
-                let (path, line, col) = self.resolve_position(&args).await?;
-                let (client, doubt) = self.ready_for(&path).await?;
-                if apply && !doubt.is_empty() {
-                    return Err(format!(
-                        "nothing was renamed, because some places could be missing{doubt}"
-                    ));
-                }
-                let edit = client
-                    .request(
-                        "textDocument/rename",
-                        json!({
-                            "textDocument": { "uri": uri_for(&path) },
-                            "position": { "line": line, "character": col },
-                            "newName": new_name
-                        }),
-                    )
-                    .await?;
-                if edit.is_null() {
-                    return Err(
-                        "server returned no rename edit (symbol not renameable here)".into(),
-                    );
-                }
-                let per_file = collect_workspace_edit(&edit)?;
-                if !apply {
-                    let mut out = format!("rename preview → {new_name}\n");
-                    for (file, edits) in &per_file {
-                        out.push_str(&format!("{}: {} edit(s)\n", file.display(), edits.len()));
-                    }
-                    out.push_str("(pass apply:true to write)");
-                    out.push_str(&doubt);
-                    return Ok(AgentToolResult::text(out));
-                }
-                let prepared = prepare_workspace_edit(&per_file).await?;
-                let notes = save_all(prepared, progress).await?;
-                let mut edit_counts: Vec<(&Path, usize)> = Vec::new();
-                for (path, edits) in &per_file {
-                    match edit_counts.iter_mut().find(|(file, _)| file == path) {
-                        Some((_, count)) => *count += edits.len(),
-                        None => edit_counts.push((path, edits.len())),
-                    }
-                }
-                let mut out = format!("renamed → {new_name}");
-                for (file, count) in edit_counts {
-                    // The server's view of the file is now stale; re-sync once
-                    // per committed target, including all repeated entries.
-                    let _ = client.saved(file).await;
-                    out.push_str(&format!("\n{}: {count} edit(s) applied", file.display()));
-                }
-                Ok(AgentToolResult::text(with_notes(out, &notes)))
-            }
+            "rename" => self.rename(&args, progress).await,
+            "rename_file" => self.rename_file(&args, progress).await,
+            "fixes" => self.fixes(&args).await,
+            "apply" => self.apply(&args, progress).await,
             other => Err(format!("unknown action: {other}")),
         }
     }
-}
-
-/// One text edit: (start_line, start_col_utf16, end_line, end_col_utf16, new_text).
-type Edit = (u32, u32, u32, u32, String);
-
-/// Flatten a WorkspaceEdit (`changes` or `documentChanges`) to per-file edits.
-fn collect_workspace_edit(edit: &Value) -> Result<Vec<(PathBuf, Vec<Edit>)>, String> {
-    let mut out: Vec<(PathBuf, Vec<Edit>)> = Vec::new();
-    let mut push = |uri: &str, arr: &[Value]| -> Result<(), String> {
-        let path = path_from_uri(uri).ok_or_else(|| format!("bad uri {uri}"))?;
-        let mut edits = Vec::new();
-        for e in arr {
-            let range = e.get("range").ok_or("edit missing range")?;
-            let get = |p: &Value, k: &str, k2: &str| -> Result<u32, String> {
-                p.get(k)
-                    .and_then(|x| x.get(k2))
-                    .and_then(|x| x.as_u64())
-                    .map(|x| x as u32)
-                    .ok_or_else(|| "bad range".to_string())
-            };
-            edits.push((
-                get(range, "start", "line")?,
-                get(range, "start", "character")?,
-                get(range, "end", "line")?,
-                get(range, "end", "character")?,
-                e.get("newText")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            ));
-        }
-        out.push((path, edits));
-        Ok(())
-    };
-    if let Some(changes) = edit.get("changes").and_then(|c| c.as_object()) {
-        for (uri, arr) in changes {
-            push(uri, arr.as_array().map(|a| a.as_slice()).unwrap_or(&[]))?;
-        }
-    }
-    if let Some(doc_changes) = edit.get("documentChanges").and_then(|c| c.as_array()) {
-        for dc in doc_changes {
-            // Only TextDocumentEdit is supported; file create/rename/delete ops
-            // are refused loudly rather than half-applied.
-            if dc.get("kind").is_some() {
-                return Err("rename requires file create/rename/delete operations, which are not supported yet".into());
-            }
-            let uri = dc
-                .get("textDocument")
-                .and_then(|t| t.get("uri"))
-                .and_then(|u| u.as_str())
-                .ok_or("documentChange missing uri")?;
-            push(
-                uri,
-                dc.get("edits")
-                    .and_then(|e| e.as_array())
-                    .map(|a| a.as_slice())
-                    .unwrap_or(&[]),
-            )?;
-        }
-    }
-    if out.is_empty() {
-        return Err("workspace edit contained no text edits".into());
-    }
-    Ok(out)
-}
-
-/// Read and validate every file before any workspace edit is written.
-async fn prepare_workspace_edit(
-    per_file: &[(PathBuf, Vec<Edit>)],
-) -> Result<Vec<(Found, String)>, String> {
-    let mut prepared: Vec<(Found, String)> = Vec::with_capacity(per_file.len());
-    for (path, edits) in per_file {
-        let failed = |e| format!("read {}: {e}", path.display());
-        let shown = path.display().to_string();
-        let found = Found::at(path, shown).await.map_err(failed)?;
-        let same = |(file, _): &&mut (Found, String)| file.path() == found.path();
-        if let Some((_, text)) = prepared.iter_mut().find(same) {
-            // Repeated entries use the preceding entry's resulting text and
-            // coordinates, just as sequential application did before staging.
-            *text = edited_text(path, text, edits)?;
-        } else {
-            let text = edited_text(path, found.text().map_err(failed)?, edits)?;
-            prepared.push((found, text));
-        }
-    }
-    Ok(prepared)
-}
-
-/// Compute one file's new text, applying edits last-first so earlier offsets
-/// stay valid. This function never writes to disk.
-fn edited_text(path: &Path, text: &str, edits: &[Edit]) -> Result<String, String> {
-    // Byte offset of each line start.
-    let mut line_starts = vec![0usize];
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(i + 1);
-        }
-    }
-    let offset = |line: u32, chr: u32| -> Result<usize, String> {
-        let ls = *line_starts
-            .get(line as usize)
-            .ok_or_else(|| format!("edit line {line} out of range in {}", path.display()))?;
-        let line_str = text[ls..].split('\n').next().unwrap_or("");
-        Ok(ls + byte_col_from_utf16(line_str, chr))
-    };
-    let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
-    for (sl, sc, el, ec, new_text) in edits {
-        if (sl, sc) > (el, ec) {
-            return Err(format!("reversed rename edit range in {}", path.display()));
-        }
-        spans.push((offset(*sl, *sc)?, offset(*el, *ec)?, new_text));
-    }
-    spans.sort_by_key(|s| std::cmp::Reverse(s.0));
-    // Overlapping edits would corrupt the file — refuse.
-    for w in spans.windows(2) {
-        if w[1].1 > w[0].0 {
-            return Err(format!("overlapping rename edits in {}", path.display()));
-        }
-    }
-    let mut out = text.to_string();
-    for (start, end, new_text) in spans {
-        out.replace_range(start..end, new_text);
-    }
-    Ok(out)
 }
 
 /// Render Location | Location[] | LocationLink[] as `path:line` rows.
@@ -735,7 +575,6 @@ fn render_symbols(result: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_runtime::round_listener::RoundListener;
 
     #[test]
     fn render_locations_handles_all_shapes() {
@@ -855,291 +694,6 @@ mod tests {
         assert_eq!(render_symbols(&Value::Array(many)), expected);
     }
 
-    #[test]
-    fn workspace_edit_shapes_are_collected() {
-        let changes = json!({ "changes": { "file:///w/a.rs": [
-            { "range": { "start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6} }, "newText": "bar" }
-        ]}});
-        let per_file = collect_workspace_edit(&changes).unwrap();
-        assert_eq!(per_file.len(), 1);
-        assert_eq!(per_file[0].1.len(), 1);
-
-        let doc_changes = json!({ "documentChanges": [{
-            "textDocument": { "uri": "file:///w/a.rs", "version": 2 },
-            "edits": [{ "range": { "start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3} }, "newText": "baz" }]
-        }]});
-        assert_eq!(collect_workspace_edit(&doc_changes).unwrap()[0].1.len(), 1);
-
-        // Resource ops are refused, not half-applied.
-        let with_rename_file = json!({ "documentChanges": [{ "kind": "rename", "oldUri": "file:///a", "newUri": "file:///b" }]});
-        assert!(collect_workspace_edit(&with_rename_file).is_err());
-    }
-
-    #[test]
-    fn edited_text_applies_non_overlapping_edits_on_different_lines() {
-        // Pure string computation: the path only ever appears in messages,
-        // so nothing on disk is read or written.
-        let path = Path::new("/w/a.rs");
-        let text = "fn foo() {}\nfoo();\n";
-        // Server order is first-line-first; application is last-first, so the
-        // earlier offsets stay valid without recomputing them.
-        let edits = [
-            (0, 3, 0, 6, "bar".to_string()),
-            (1, 0, 1, 3, "bar".to_string()),
-        ];
-        assert_eq!(
-            edited_text(path, text, &edits).unwrap(),
-            "fn bar() {}\nbar();\n"
-        );
-    }
-
-    #[test]
-    fn edited_text_applies_two_edits_on_one_line() {
-        let path = Path::new("/w/a.rs");
-        let text = "foo + foo\n";
-        // Both `foo`s are renamed in one pass; the later edit is applied
-        // first, leaving the earlier offset untouched.
-        let edits = [
-            (0, 0, 0, 3, "alpha".to_string()),
-            (0, 6, 0, 9, "beta".to_string()),
-        ];
-        assert_eq!(edited_text(path, text, &edits).unwrap(), "alpha + beta\n");
-    }
-
-    #[test]
-    fn edited_text_maps_utf16_columns_after_multibyte_chars() {
-        let path = Path::new("/w/a.rs");
-        // 'é' is 2 bytes / 1 UTF-16 unit and '😀' is 4 bytes / 2 UTF-16
-        // units, so `old` sits at UTF-16 columns 18..21 but byte columns
-        // 21..24: a byte-column bug would slice into `use`.
-        let text = "let é = \"😀\"; use old;\n";
-        let edits = [(0, 18, 0, 21, "new".to_string())];
-        assert_eq!(
-            edited_text(path, text, &edits).unwrap(),
-            "let é = \"😀\"; use new;\n"
-        );
-    }
-
-    #[test]
-    fn edited_text_rejects_out_of_range_line() {
-        let path = Path::new("/w/a.rs");
-        // Two content lines plus a trailing newline: line 2 is the empty
-        // final line, line 3 does not exist.
-        let text = "foo();\nbar();\n";
-        let edits = [(3, 0, 3, 3, "x".to_string())];
-        let err = edited_text(path, text, &edits).unwrap_err();
-        assert!(err.contains("out of range"), "{err}");
-        assert!(err.contains(&path.display().to_string()), "{err}");
-    }
-
-    #[test]
-    fn edited_text_rejects_reversed_range() {
-        let path = Path::new("/w/a.rs");
-        let text = "abcdef\n";
-        // Start after end on one line, and start line after end line.
-        for (sl, sc, el, ec) in [(0, 4, 0, 2), (1, 0, 0, 2)] {
-            let edits = [(sl, sc, el, ec, "X".to_string())];
-            let err = edited_text(path, text, &edits).unwrap_err();
-            assert!(err.contains("reversed"), "{err}");
-            assert!(err.contains(&path.display().to_string()), "{err}");
-        }
-    }
-
-    #[test]
-    fn edited_text_rejects_overlapping_edits() {
-        let path = Path::new("/w/a.rs");
-        let text = "abcdef\n";
-        let edits = [(0, 0, 0, 4, "X".to_string()), (0, 2, 0, 6, "Y".to_string())];
-        let err = edited_text(path, text, &edits).unwrap_err();
-        assert!(err.contains("overlapping"), "{err}");
-        assert!(err.contains(&path.display().to_string()), "{err}");
-    }
-
-    #[tokio::test]
-    async fn apply_edits_rewrites_disk_last_first() {
-        let dir = std::env::temp_dir().join(format!("ocean-lsp-apply-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Disk-backed fixtures also need filenames accepted by Windows.
-        let file = dir.join("café #100%20.rs");
-        std::fs::write(&file, "fn foo() {}\nfoo();\n").unwrap();
-        // Rename both `foo`s → `bar` through a server WorkspaceEdit URI.
-        let uri = uri_for(&file);
-        let changes = json!({ "changes": { uri: [
-            { "range": { "start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6} }, "newText": "bar" },
-            { "range": { "start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3} }, "newText": "bar" }
-        ]}});
-        let per_file = collect_workspace_edit(&changes).unwrap();
-        assert_eq!(per_file[0].0, file);
-        let prepared = prepare_workspace_edit(&per_file).await.unwrap();
-        save_all(prepared, &ToolProgress::default()).await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "fn bar() {}\nbar();\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn repeated_targets_apply_to_staged_text() {
-        let dir = std::env::temp_dir().join(format!("ocean-lsp-repeated-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("repeated.rs");
-        let other = dir.join("other.rs");
-        for (replacement, end_col, expected) in [("A", 2, "AbC"), ("Alpha", 6, "AlphabC")] {
-            std::fs::write(&file, "abc").unwrap();
-            std::fs::write(&other, "old").unwrap();
-            let uri = uri_for(&file);
-            let edit = json!({ "documentChanges": [
-                { "textDocument": { "uri": uri, "version": null }, "edits": [
-                    { "range": { "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1} }, "newText": replacement }
-                ]},
-                { "textDocument": { "uri": uri_for(&other), "version": null }, "edits": [
-                    { "range": { "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3} }, "newText": "new" }
-                ]},
-                { "textDocument": { "uri": uri, "version": null }, "edits": [
-                    { "range": { "start": {"line": 0, "character": end_col}, "end": {"line": 0, "character": end_col + 1} }, "newText": "C" }
-                ]}
-            ]});
-            let per_file = collect_workspace_edit(&edit).unwrap();
-            let prepared = prepare_workspace_edit(&per_file).await.unwrap();
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc");
-            assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
-            assert_eq!(prepared.len(), 2);
-            save_all(prepared, &ToolProgress::default()).await.unwrap();
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
-            assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn repeated_target_invalid_after_staging_leaves_all_files_untouched() {
-        let dir =
-            std::env::temp_dir().join(format!("ocean-lsp-repeated-invalid-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("repeated.rs");
-        let other = dir.join("other.rs");
-        std::fs::write(&file, "abc\nxyz").unwrap();
-        std::fs::write(&other, "old").unwrap();
-        // The first entry removes line 1. A later entry must validate against
-        // that staged text, rather than accepting line 1 from the original.
-        let err = prepare_workspace_edit(&[
-            (file.clone(), vec![(0, 0, 1, 3, "abc".into())]),
-            (other.clone(), vec![(0, 0, 0, 3, "new".into())]),
-            (file.clone(), vec![(1, 0, 1, 3, "XYZ".into())]),
-        ])
-        .await
-        .unwrap_err();
-        assert!(err.contains("out of range"), "{err}");
-        assert!(err.contains(&file.display().to_string()), "{err}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc\nxyz");
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn workspace_preflight_failure_leaves_all_files_untouched() {
-        let dir = std::env::temp_dir().join(format!("ocean-lsp-preflight-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("first.rs");
-        let second = dir.join("second.rs");
-        let missing = dir.join("missing.rs");
-        std::fs::write(&first, "foo();\n").unwrap();
-        std::fs::write(&second, "abcdef\n").unwrap();
-        let valid = vec![(0, 0, 0, 3, "longer_name".into())];
-        let cases = vec![
-            (
-                second.clone(),
-                vec![(0, 0, 0, 4, "X".into()), (0, 2, 0, 6, "Y".into())],
-                "overlapping",
-            ),
-            (
-                second.clone(),
-                vec![(2, 0, 2, 1, "X".into())],
-                "out of range",
-            ),
-            (second.clone(), vec![(0, 4, 0, 2, "X".into())], "reversed"),
-            (second.clone(), vec![(1, 0, 0, 2, "X".into())], "reversed"),
-            (missing.clone(), valid.clone(), "read"),
-        ];
-        for (path, edits, expected) in cases {
-            let err =
-                prepare_workspace_edit(&[(first.clone(), valid.clone()), (path.clone(), edits)])
-                    .await
-                    .unwrap_err();
-            assert!(err.contains(expected), "{err}");
-            assert!(err.contains(&path.display().to_string()), "{err}");
-            assert_eq!(std::fs::read_to_string(&first).unwrap(), "foo();\n");
-            assert_eq!(std::fs::read_to_string(&second).unwrap(), "abcdef\n");
-            assert!(!missing.exists());
-        }
-        // A valid multi-file edit is staged without writes, then committed.
-        let prepared = prepare_workspace_edit(&[
-            (first.clone(), valid),
-            (second.clone(), vec![(0, 0, 0, 6, "renamed".into())]),
-        ])
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "foo();\n");
-        assert_eq!(std::fs::read_to_string(&second).unwrap(), "abcdef\n");
-        save_all(prepared, &ToolProgress::default()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "longer_name();\n");
-        assert_eq!(std::fs::read_to_string(&second).unwrap(), "renamed\n");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A rename is made in all files or in none.
-    #[tokio::test]
-    async fn a_file_that_cannot_be_written_keeps_the_others_as_they_are() {
-        let dir =
-            std::env::temp_dir().join(format!("ocean-lsp-write-failure-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let files = ["first.rs", "second.rs", "third.rs"].map(|name| dir.join(name));
-        for path in &files {
-            std::fs::write(path, "foo").unwrap();
-        }
-        let edits = files
-            .clone()
-            .map(|path| (path, vec![(0, 0, 0, 3, "bar".into())]));
-        let prepared = prepare_workspace_edit(&edits).await.unwrap();
-        // This also fails when the tests run as root.
-        std::fs::remove_file(&files[2]).unwrap();
-        std::fs::create_dir(&files[2]).unwrap();
-        #[derive(Default)]
-        struct Written(Mutex<Vec<PathBuf>>);
-        impl RoundListener for Written {
-            fn wrote(&self, path: &Path) {
-                self.0.lock().unwrap().push(path.to_owned());
-            }
-        }
-        let written = Arc::new(Written::default());
-        let progress = ToolProgress::heard_by(vec![written.clone()]);
-        let error = save_all(prepared, &progress).await.unwrap_err().to_string();
-        assert!(error.contains(&files[2].display().to_string()), "{error}");
-        assert!(error.contains("nothing was written"), "{error}");
-        for path in &files[..2] {
-            assert_eq!(std::fs::read_to_string(path).unwrap(), "foo");
-        }
-        assert!(written.0.lock().unwrap().is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn overlapping_edits_are_refused() {
-        let dir = std::env::temp_dir().join(format!("ocean-lsp-overlap-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.rs");
-        std::fs::write(&file, "abcdef\n").unwrap();
-        let edits: Vec<Edit> = vec![(0, 0, 0, 4, "X".into()), (0, 2, 0, 6, "Y".into())];
-        let err = prepare_workspace_edit(&[(file.clone(), edits)])
-            .await
-            .unwrap_err();
-        assert!(err.contains("overlapping"), "{err}");
-        // File untouched on refusal.
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdef\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     fn tool_in(cwd: &Path) -> LspTool {
         LspTool::new(cwd.to_path_buf(), None)
     }
@@ -1149,7 +703,7 @@ mod tests {
         let cwd = std::env::temp_dir().join("ocean-lsp-cwd");
         let abs = std::env::temp_dir().join("elsewhere").join("a.rs");
         let got = tool_in(&cwd)
-            .resolve_file(&json!({ "file": abs.to_str().unwrap() }))
+            .resolve_file(&json!({ "file": abs.to_str().unwrap() }), "file")
             .unwrap();
         assert_eq!(got, abs);
     }
@@ -1158,7 +712,7 @@ mod tests {
     fn resolve_file_joins_relative_path_to_cwd() {
         let cwd = std::env::temp_dir().join("ocean-lsp-cwd");
         let got = tool_in(&cwd)
-            .resolve_file(&json!({ "file": "src/a.rs" }))
+            .resolve_file(&json!({ "file": "src/a.rs" }), "file")
             .unwrap();
         assert_eq!(got, cwd.join("src/a.rs"));
     }
@@ -1167,11 +721,11 @@ mod tests {
     fn resolve_file_errors_when_file_missing_or_not_a_string() {
         let tool = tool_in(&std::env::temp_dir());
         assert_eq!(
-            tool.resolve_file(&json!({})),
+            tool.resolve_file(&json!({}), "file"),
             Err("missing 'file'".to_string())
         );
         assert_eq!(
-            tool.resolve_file(&json!({ "file": 42 })),
+            tool.resolve_file(&json!({ "file": 42 }), "file"),
             Err("missing 'file'".to_string())
         );
     }

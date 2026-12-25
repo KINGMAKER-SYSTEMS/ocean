@@ -130,23 +130,36 @@ fn title(
 /// `asked` is what the tool `lsp` needs permission for in this call.
 fn lsp_title(asked: &str, args: &Value) -> Option<String> {
     let text = |name| args.get(name).and_then(Value::as_str);
-    let (servers, rename) = match asked.strip_suffix("rename") {
-        Some(rest) => (rest.strip_suffix(" and "), true),
-        None => (Some(asked), false),
-    };
+    let change = ["rename", "rename_file", "apply"]
+        .into_iter()
+        .find_map(|change| Some((asked.strip_suffix(change)?, change)));
+    let servers = change.map_or(Some(asked), |(rest, _)| rest.strip_suffix(" and "));
     let start = servers.and_then(|servers| servers.strip_prefix("start "));
     let start = start.map(|servers| {
         let servers = visible(servers);
         format!("Start {servers}, which may run build scripts of the project")
     });
-    let rename = rename.then(|| {
-        let (old, new) = (text("symbol")?, text("new_name")?);
-        let (old, new) = (visible(old), visible(new));
-        Some(format!("Rename {old} to {new} in every file that names it"))
+    let change = change.and_then(|(_, change)| match change {
+        "rename" => {
+            let (old, new) = (visible(text("symbol")?), visible(text("new_name")?));
+            Some(format!("Rename {old} to {new} in every file that names it"))
+        }
+        "rename_file" => {
+            let (old, new) = (visible(text("file")?), visible(text("new_file")?));
+            Some(format!(
+                "Move {old} to {new} and change the imports that name it"
+            ))
+        }
+        _ => {
+            let number = args.get("number")?.as_u64()?;
+            Some(format!(
+                "Write change {number} of the list that the language server offered"
+            ))
+        }
     });
-    match (start, rename.flatten()) {
-        (Some(start), Some(rename)) => Some(format!("{rename}. {start}")),
-        (start, rename) => start.or(rename),
+    match (start, change) {
+        (Some(start), Some(change)) => Some(format!("{change}. {start}")),
+        (start, change) => start.or(change),
     }
 }
 
@@ -307,7 +320,9 @@ mod tests {
 
     #[test]
     fn a_language_server_says_what_its_start_can_do() {
-        let args = json!({ "action": "rename", "symbol": "foo", "new_name": "bar" });
+        let args = json!({
+            "symbol": "foo", "new_name": "bar", "file": "a.rs", "new_file": "b.rs", "number": 2
+        });
         for (asked, shown) in [
             (
                 "lsp start gopls",
@@ -323,6 +338,21 @@ mod tests {
                     "Rename foo to bar in every file that names it. \
                      Start gopls, which may run build scripts of the project",
                 ),
+            ),
+            (
+                "lsp rename_file",
+                Some("Move a.rs to b.rs and change the imports that name it"),
+            ),
+            (
+                "lsp start gopls and rust-analyzer and rename_file",
+                Some(
+                    "Move a.rs to b.rs and change the imports that name it. \
+                     Start gopls and rust-analyzer, which may run build scripts of the project",
+                ),
+            ),
+            (
+                "lsp apply",
+                Some("Write change 2 of the list that the language server offered"),
             ),
             ("lsp reload", None),
             ("lsp", None),

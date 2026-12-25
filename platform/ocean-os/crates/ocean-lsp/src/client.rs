@@ -32,6 +32,8 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::framing::{read_frame, write_frame};
+use crate::servers::find_root;
+use crate::workspace_edit::Edited;
 
 /// Per-request deadline. A language server that never answers must not hang a
 /// turn — the request errors out and the tool surfaces it.
@@ -45,6 +47,8 @@ pub struct Diagnostic {
     /// "error" | "warning" | "information" | "hint"
     pub severity: &'static str,
     pub message: String,
+    /// As the server sent it, because it wants that back when it is asked for a repair.
+    pub raw: Value,
 }
 
 impl Diagnostic {
@@ -62,6 +66,7 @@ impl Diagnostic {
             line,
             severity,
             message,
+            raw: v.clone(),
         })
     }
 }
@@ -200,6 +205,11 @@ pub struct LspClient {
     pub root: PathBuf,
     /// The same folder with all links followed.
     pub(crate) real_root: PathBuf,
+    /// The repository around it, or the same folder where there is none. The server
+    /// changes nothing outside.
+    pub(crate) project: PathBuf,
+    /// What the server said that it can do.
+    capabilities: Value,
     outbound: mpsc::UnboundedSender<String>,
     lifecycle: Arc<Lifecycle>,
     next_id: AtomicU64,
@@ -310,10 +320,13 @@ impl LspClient {
         };
         lifecycle.register_task(reader_task.abort_handle());
 
+        let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut client = Self {
             server: server.to_string(),
             root: root.to_path_buf(),
-            real_root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            project: find_root(&real_root, &[".git"]).unwrap_or_else(|| real_root.clone()),
+            real_root,
+            capabilities: Value::Null,
             outbound: out_tx,
             lifecycle,
             next_id: AtomicU64::new(1),
@@ -327,10 +340,11 @@ impl LspClient {
             last_used: Mutex::new(Instant::now()),
         };
 
-        // Handshake. Minimal client capabilities: we consume publishDiagnostics
-        // and make read-only queries + rename; nothing exotic advertised.
+        // Handshake. We consume publishDiagnostics, ask questions, and apply edits by
+        // ourselves. So a server has to give us the edit of a repair and not a command
+        // that makes it.
         let root_uri = uri_for(root);
-        client
+        let answer = client
             .request(
                 "initialize",
                 json!({
@@ -340,10 +354,22 @@ impl LspClient {
                     "capabilities": {
                         "textDocument": {
                             "synchronization": { "didSave": true },
-                            "publishDiagnostics": { "relatedInformation": false },
+                            "publishDiagnostics": { "relatedInformation": false, "dataSupport": true },
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": { "valueSet": ["quickfix", "source"] }
+                                },
+                                "dataSupport": true,
+                                "disabledSupport": true,
+                                "resolveSupport": { "properties": ["edit"] }
+                            },
                             "hover": { "contentFormat": ["plaintext", "markdown"] }
                         },
-                        "workspace": { "workspaceFolders": true, "configuration": true },
+                        "workspace": {
+                            "workspaceFolders": true,
+                            "configuration": true,
+                            "fileOperations": { "willRename": true, "didRename": true }
+                        },
                         // Without window.workDoneProgress a server sends NO
                         // $/progress at all — quiescence tracking would never
                         // see indexing start. serverStatusNotification is
@@ -355,9 +381,17 @@ impl LspClient {
             )
             .await
             .map_err(|e| anyhow!("initialize failed: {e}"))?;
+        client.capabilities = answer["capabilities"].clone();
         client.notify("initialized", json!({}))?;
         client.started = Instant::now();
         Ok(client)
+    }
+
+    /// Whether the server said that it can do what stands in this place of its
+    /// capabilities.
+    pub(crate) fn offers(&self, what: &str) -> bool {
+        let offered = self.capabilities.pointer(what);
+        offered.is_some_and(|offered| !offered.is_null() && *offered != json!(false))
     }
 
     /// Best-effort protocol shutdown for reload, with a bounded kill fallback.
@@ -526,6 +560,47 @@ impl LspClient {
         Ok(())
     }
 
+    /// Whether the server already counted in these texts. It reads a file that it has not
+    /// open by itself, and perhaps too late, so it gets the ones that it did not have.
+    pub(crate) async fn knew(
+        &self,
+        files: impl Iterator<Item = &Edited>,
+    ) -> std::result::Result<bool, String> {
+        let mut knew = true;
+        for file in files {
+            let known = {
+                let docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
+                docs.get(&file.name).map(|document| document.text)
+            };
+            if known != Some(hash_of(file.before())) {
+                knew = false;
+                let opened = self.ensure_open(&file.name).await;
+                opened.map_err(|error| format!("{error:#}"))?;
+            }
+        }
+        Ok(knew)
+    }
+
+    /// Tell the server that the file `from` is called `to` now.
+    pub(crate) async fn renamed(&self, from: &Path, to: &Path) -> Result<()> {
+        self.close(from)?;
+        if self.offers("/workspace/fileOperations/didRename") {
+            self.notify("workspace/didRenameFiles", rename_params(from, to))?;
+        }
+        self.saved(to).await
+    }
+
+    fn close(&self, path: &Path) -> Result<()> {
+        let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
+        if docs.remove(path).is_some() {
+            self.notify(
+                "textDocument/didClose",
+                json!({ "textDocument": { "uri": uri_for(path) } }),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Tell the server what has changed on the disk in the files that it has open. It
     /// takes our word for those, so a rename could otherwise count its places in a
     /// text that a shell command has changed since.
@@ -541,15 +616,7 @@ impl LspClient {
                 Ok(text) if hash_of(&text) == known => {}
                 Ok(_) => self.ensure_open(&path).await?,
                 // It is gone, or no text any more.
-                Err(_) => {
-                    let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
-                    if docs.remove(&path).is_some() {
-                        self.notify(
-                            "textDocument/didClose",
-                            json!({ "textDocument": { "uri": uri_for(&path) } }),
-                        )?;
-                    }
-                }
+                Err(_) => self.close(&path)?,
             }
         }
         Ok(())
@@ -771,6 +838,10 @@ fn hash_of(text: &str) -> u64 {
     hasher.finish()
 }
 
+pub(crate) fn rename_params(from: &Path, to: &Path) -> Value {
+    json!({ "files": [{ "oldUri": uri_for(from), "newUri": uri_for(to) }] })
+}
+
 /// `file://` URI for an absolute filesystem path.
 pub fn uri_for(path: &Path) -> String {
     Url::from_file_path(path)
@@ -906,6 +977,8 @@ mod tests {
                 server: "diagnostics-fixture".into(),
                 root: root.to_path_buf(),
                 real_root: root.to_path_buf(),
+                project: PathBuf::new(),
+                capabilities: Value::Null,
                 outbound,
                 lifecycle: Arc::new(Lifecycle {
                     child: Mutex::new(None),

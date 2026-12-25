@@ -20,6 +20,7 @@ pub mod provider;
 pub mod running;
 pub mod servers;
 pub mod tool;
+mod workspace_edit;
 
 pub use client::LspClient;
 pub use ledger::DiagnosticsLedger;

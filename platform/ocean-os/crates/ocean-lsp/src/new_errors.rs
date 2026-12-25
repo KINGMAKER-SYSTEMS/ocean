@@ -190,7 +190,7 @@ fn errors(report: Vec<Diagnostic>) -> Vec<Diagnostic> {
 }
 
 /// The text of a project in one line, so that no part of it can pass for a line of Ocean.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let words = text.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     let line = words.join(" ");

@@ -4011,6 +4011,7 @@ dependencies = [
  "ocean-spawn",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "tokio",
  "tracing",

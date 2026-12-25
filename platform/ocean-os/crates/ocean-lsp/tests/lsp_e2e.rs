@@ -239,6 +239,67 @@ async fn real_rust_analyzer_smoke() {
     call("8", json!({ "action": "reload" })).await.unwrap();
 }
 
+/// The same for what the server changes: an import, the formatting and a file's name.
+#[tokio::test]
+#[ignore]
+async fn real_rust_analyzer_changes() {
+    use ocean_lsp::servers::binary_on_path;
+    use ocean_lsp::LspTool;
+    use ocean_runtime::types::AgentTool;
+
+    if !binary_on_path("rust-analyzer") {
+        eprintln!("rust-analyzer not on PATH; skipping");
+        return;
+    }
+    let root = scratch("ra-changes").canonicalize().unwrap();
+    let package = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    std::fs::write(root.join("Cargo.toml"), package).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    write("src/lib.rs", "mod old;\npub use old::one;\n");
+    write(
+        "src/old.rs",
+        "pub fn one()   -> HashMap<u8, u8> {\n    HashMap::new()\n}\n",
+    );
+    let tool = LspTool::new(root.clone(), Some("changes".into()));
+    let call = async |args: serde_json::Value| {
+        tool.permission_for(&args);
+        let answer = tool.execute("id", args).await.unwrap();
+        let text = answer.content[0].as_text().unwrap().to_owned();
+        eprintln!("{text}\n");
+        text
+    };
+    // The number of the change with this title.
+    let number = |list: &str, title: &str| -> u32 {
+        let mut lines = list.lines();
+        let line = lines.find(|line| line.ends_with(title));
+        let (number, _) = line.expect(title).split_once(". ").unwrap();
+        number.parse().unwrap()
+    };
+
+    let place = json!({
+        "action": "fixes", "file": "src/old.rs", "line": 1, "symbol": "HashMap"
+    });
+    let list = call(place).await;
+    let import = number(&list, "Import `std::collections::HashMap`");
+    call(json!({ "action": "apply", "number": import })).await;
+    assert!(read("src/old.rs").starts_with("use std::collections::HashMap;\n"));
+
+    let list = call(json!({ "action": "fixes", "file": "src/old.rs" })).await;
+    let format = number(&list, "Format the file");
+    call(json!({ "action": "apply", "number": format })).await;
+    assert!(read("src/old.rs").contains("pub fn one() -> HashMap"));
+
+    let args = json!({
+        "action": "rename_file", "file": "src/old.rs", "new_file": "src/new.rs", "apply": true
+    });
+    call(args).await;
+    assert_eq!(read("src/lib.rs"), "mod new;\npub use new::one;\n");
+    assert!(root.join("src/new.rs").exists() && !root.join("src/old.rs").exists());
+    call(json!({ "action": "reload" })).await;
+}
+
 // Process assertions use kill -0 without sending a signal. Keep these fixtures
 // Unix-only rather than depending on a platform-specific process library.
 #[cfg(unix)]
