@@ -3695,6 +3695,16 @@ impl RoomReader {
         self.room_is_open(key)
     }
 
+    /// The open rooms that have this participant.
+    pub fn open_rooms_of(&self, participant: &str) -> Result<Vec<RoomKey>> {
+        let mut statement = self.conn.prepare(
+            "SELECT rooms.id FROM rooms JOIN participants ON participants.room_id = rooms.id
+             WHERE participants.id = ?1 AND rooms.closed_at IS NULL",
+        )?;
+        let rooms = statement.query_map([participant], |row| row.get(0).map(RoomKey))?;
+        Ok(rooms.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Does the store hold a room under this key at all, open or soft-closed?
     pub fn room_exists_including_closed(&self, key: &RoomKey) -> Result<bool> {
         self.room_exists(key)
@@ -7238,7 +7248,7 @@ impl RoomReader {
             // Roster only, never the transcript: a page of `Room` cards used to
             // hydrate the oldest MAX_TRANSCRIPT_LIMIT rows per room and drop them
             // on the floor one line later (up to a million decoded rows on a
-            // full page), all under the daemon's single store lock.
+            // full page).
             if let Some(room) = self.load_room(&key, false)? {
                 rooms.push(room);
             }
@@ -8828,7 +8838,10 @@ impl RoomReader {
     /// triggering row) and its `thread_parent_seq` are added by `seq` even
     /// outside the newest-`limit` window, so the result has at most
     /// `limit + 2` rows. An unstorable `pin` adds nothing. The result is
-    /// deduplicated and ascending. Reads use the store's one connection.
+    /// deduplicated and ascending.
+    ///
+    /// Call it under a [`snapshot`](Self::snapshot): the window, the pin and its parent
+    /// are read one after the other and must be from the same moment.
     ///
     /// A closed or absent room is [`RoomStoreError::UnknownRoom`], matching
     /// [`RoomReader::transcript_page`].
@@ -8841,10 +8854,6 @@ impl RoomReader {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        // `&self` exposes no transaction handle here, so the three reads run
-        // back to back on one connection. Every caller reaches this through the
-        // daemon's room-store mutex, which no local writer holds concurrently
-        // for a partial write, so the rows describe one committed state.
         let conn = &self.conn;
         let mut rows = Self::conversational_rows_on(conn, key, "seq DESC", Some(limit))?;
         rows.reverse();
@@ -15434,7 +15443,7 @@ mod tests {
         assert_eq!(RoomWriter::open_in_memory().unwrap().path(), None);
     }
 
-    /// See `.cargo/config.toml`: with it, readers wait for each other at every page.
+    /// With it, readers wait for each other at every page.
     #[test]
     fn connections_do_not_share_the_lock_of_their_page_caches() {
         let store = RoomWriter::open_in_memory().unwrap();
@@ -15446,7 +15455,11 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(!shared);
+        assert!(
+            !shared,
+            "SQLite was built without LIBSQLITE3_FLAGS from .cargo/config.toml at the root \
+             of the repository: start cargo inside the repository"
+        );
     }
 
     #[test]

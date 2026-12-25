@@ -1451,7 +1451,7 @@ const ROOM_INBOX_MAX_LIMIT: usize = 100;
 /// Newest rows scanned per room when building the inbox.
 const ROOM_INBOX_SCAN_PER_ROOM: usize = 500;
 /// Open rooms scanned per inbox read, most recently active (`updated_at`)
-/// first. Bounds the work done under the store lock to
+/// first. Bounds the work of one read to
 /// `ROOM_INBOX_MAX_ROOMS * ROOM_INBOX_SCAN_PER_ROOM` rows; mentions in quieter
 /// rooms beyond the cap are not listed.
 const ROOM_INBOX_MAX_ROOMS: usize = 50;
@@ -1944,10 +1944,18 @@ pub(super) async fn me_put(
         );
     };
     let (member_id, default_name) = owner_seed(&state);
-    match state.rooms.write(|reg| {
-        reg.set_owner_display_name_as(member_id.as_deref(), &default_name, &req.display_name)
-    }) {
-        Ok(Some(owner)) => {
+    let renamed = state.rooms.write(|reg| {
+        let name = &req.display_name;
+        let owner = reg.set_owner_display_name_as(member_id.as_deref(), &default_name, name)?;
+        let Some(owner) = owner else { return Ok(None) };
+        let rooms = reg.open_rooms_of(&owner.participant_id)?;
+        Ok(Some((owner, rooms)))
+    });
+    match renamed {
+        Ok(Some((owner, rooms))) => {
+            for room in &rooms {
+                state.rooms.wakes().listing(room);
+            }
             // The local rename is committed and stands whatever Bedrock says.
             state
                 .room_federation
@@ -7708,6 +7716,35 @@ mod tests {
         server.abort();
     }
 
+    /// The room list shows who is in a room, so a new name of the owner changes its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rename_of_the_owner_is_announced_for_each_open_room_with_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        seed_owner(&state, "ada", "ada");
+        let keys = ["with", "closed", "without"].map(RoomKey::new);
+        for key in &keys {
+            create_plain_room(&state, key);
+        }
+        for key in &keys[..2] {
+            join_participant(&state, key, "ada", RoomParticipantKind::Human, "ada");
+        }
+        state.rooms.write(|store| store.close(&keys[1])).unwrap();
+        let mut changes = state.rooms.wakes().changes();
+
+        let (status, _) = me_put(
+            State(state.clone()),
+            operator_headers(),
+            Ok(Json(MeUpdateRequest {
+                display_name: "Ada".into(),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(20), changes.next());
+        assert_eq!(changed.await.expect("no room was named"), keys[..1]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p2_owner_rename_requires_the_room_operator_before_the_body() {
         let tmp = tempfile::tempdir().unwrap();
@@ -9858,7 +9895,10 @@ mod tests {
         let result = room_events(
             State(state.clone()),
             Path(open.as_str().to_string()),
-            Query(RoomEventsQuery { after_seq: Some(7) }),
+            Query(RoomEventsQuery {
+                after_seq: Some(7),
+                ..Default::default()
+            }),
             invalid,
         )
         .await;
@@ -9871,7 +9911,14 @@ mod tests {
         let mut numeric = HeaderMap::new();
         numeric.insert("last-event-id", "11".parse().unwrap());
         assert_eq!(
-            room_resume_seq(&numeric, &RoomEventsQuery { after_seq: Some(7) }).unwrap(),
+            room_resume_seq(
+                &numeric,
+                &RoomEventsQuery {
+                    after_seq: Some(7),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
             Some(11),
             "numeric Last-Event-ID must win over after_seq"
         );
