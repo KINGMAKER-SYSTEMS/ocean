@@ -21,12 +21,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    fmt_ts, parse_canonical_u64_text, parse_ts, MessageDraft, Result, RoomStoreError,
-    SqliteRoomStore,
+    fmt_ts, parse_canonical_u64_text, parse_ts, MessageDraft, Result, RoomReader, RoomStoreError,
+    RoomWriter,
 };
 
 /// One repository the room's work is about. `remote` is a URL, never a local
@@ -141,7 +141,7 @@ pub struct PutRoomProfileInput {
 }
 
 /// DDL for the two Phase 2b tables. Appended to the store's idempotent
-/// `CREATE TABLE IF NOT EXISTS` batch by [`SqliteRoomStore::open`].
+/// `CREATE TABLE IF NOT EXISTS` batch by [`RoomWriter::open`].
 pub(super) const ROOM_PROFILE_DDL: &str = r#"
     -- Rooms Phase 2b: one declarative profile per room. Every JSON column is
     -- a canonical serde encoding of the matching ocean-store type; nothing in
@@ -183,7 +183,7 @@ fn decode<T: for<'de> Deserialize<'de>>(raw: &str, what: &str) -> Result<T> {
         .map_err(|e| RoomStoreError::Encode(format!("bad {what} JSON in room_profiles: {e}")))
 }
 
-impl SqliteRoomStore {
+impl RoomReader {
     /// The room's profile, or `None` when the room has never had one written.
     /// Unknown room is an error, not `None`, so a caller cannot mistake
     /// "no such room" for "no profile yet".
@@ -284,7 +284,9 @@ impl SqliteRoomStore {
     ) -> Result<Option<String>> {
         super::room_resources::consumed_decision_on(&self.conn, key, decision_id)
     }
+}
 
+impl RoomWriter {
     /// Write the room's profile under one operator decision.
     ///
     /// Returns `(profile, changed, audit)`. `changed` is false and `audit` is
@@ -305,9 +307,7 @@ impl SqliteRoomStore {
                 "decision id, request digest, and updated_by are required".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1 AND closed_at IS NULL",
@@ -485,7 +485,7 @@ mod tests {
     use super::*;
     use crate::{
         ActivationPolicy, AuthorizeAgentInput, ContextPolicy, GrantRoomResourceInput, MemoryScope,
-        ResourceAccessMode, ResourceStatus, RoomStore, SetResourceStatusInput,
+        ResourceAccessMode, ResourceStatus, RoomStore, SetResourceStatusInput, SqliteRoomStore,
     };
     use std::{
         sync::atomic::{AtomicBool, Ordering},
@@ -1079,10 +1079,7 @@ mod tests {
         RELEASE_PROFILE_WRITER_BUSY_HANDLER.store(false, Ordering::Release);
         let mut writer_store = SqliteRoomStore::open(&path).unwrap();
         let mut revoker = SqliteRoomStore::open(&path).unwrap();
-        let revoke_tx = revoker
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
+        let revoke_tx = revoker.begin_write().unwrap();
         revoke_tx
             .execute(
                 "UPDATE room_resource_grants

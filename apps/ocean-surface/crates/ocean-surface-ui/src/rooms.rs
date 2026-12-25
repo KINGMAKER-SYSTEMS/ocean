@@ -31,6 +31,8 @@
 //! than threading rooms state through the `Daemon` handle — so it never touches
 //! the live agent loop / session SSE code.
 
+mod changes;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::future::Either;
@@ -836,6 +838,9 @@ pub struct Rooms {
     pub access: RwSignal<Option<RoomAccessProjection>>,
     /// Per-room durable unread summary from the daemon room list.
     pub read_summaries: RwSignal<HashMap<String, RoomReadSummary>>,
+    /// The last change of each room since the last list request was sent.
+    changes_since_load: StoredValue<HashMap<String, changes::RoomChange>>,
+    list_loads: StoredValue<changes::ListLoads>,
     /// Durable read cursor for the currently open room.
     pub open_read_cursor: RwSignal<Option<RoomReadCursorProjection>>,
     /// Where the reader left off in the open room, as `(room_key, read_seq)`,
@@ -1008,6 +1013,8 @@ impl Rooms {
             agents_loaded: RwSignal::new(false),
             access: RwSignal::new(None),
             read_summaries: RwSignal::new(HashMap::new()),
+            changes_since_load: StoredValue::new(HashMap::new()),
+            list_loads: StoredValue::new(changes::ListLoads::default()),
             open_read_cursor: RwSignal::new(None),
             unread_baseline: RwSignal::new(None),
             read_cursor_in_flight: RwSignal::new(None),
@@ -1512,6 +1519,9 @@ impl Rooms {
             self.rooms_loading.set(true);
             self.rooms_error.set(None);
         }
+        self.changes_since_load.set_value(HashMap::new());
+        self.list_loads
+            .update_value(|loads| loads.sent(changes::now()));
         let query = self
             .list_paging
             .with_untracked(|paging| paging.list_query());
@@ -1540,9 +1550,12 @@ impl Rooms {
                     });
                     me.list_paging
                         .update(|paging| paging.first_page(success.has_more, success.next_cursor));
+                    me.changes_after_load();
                     me.rooms_error.set(None);
                 }
                 Err(error) => {
+                    me.list_loads
+                        .update_value(|loads| loads.failed(changes::now()));
                     if matches!(mode, RoomsFetchMode::Interactive) {
                         me.status.set(error.clone());
                         me.rooms_error.set(Some(error));
@@ -1584,31 +1597,26 @@ impl Rooms {
                 return;
             }
             match result {
-                Ok(page) => {
-                    let held = me.list.get_untracked();
-                    let merged = me
-                        .list_paging
-                        .try_update(|paging| {
-                            paging.absorb(
-                                &held,
-                                &cursor,
-                                page.rooms,
-                                page.has_more,
-                                page.next_cursor,
-                            )
-                        })
-                        .flatten();
-                    if let Some(merged) = merged {
-                        me.read_summaries.update(|current| {
-                            *current =
-                                merge_room_read_summaries(current, &merged, &page.read_summaries);
-                        });
-                        me.list.set(merged);
-                    }
-                }
+                Ok(page) => me.add_rooms_page(&cursor, page),
                 Err(error) => me.status.set(error),
             }
         });
+    }
+
+    fn add_rooms_page(&self, cursor: &str, page: RoomsListSuccess) {
+        let held = self.list.get_untracked();
+        let merged = self
+            .list_paging
+            .try_update(|paging| {
+                paging.absorb(&held, cursor, page.rooms, page.has_more, page.next_cursor)
+            })
+            .flatten();
+        let Some(merged) = merged else { return };
+        self.read_summaries.update(|current| {
+            *current = merge_room_read_summaries(current, &merged, &page.read_summaries);
+        });
+        self.list.set(merged);
+        self.changes_after_load();
     }
 
     fn begin_owner_request(&self) -> (String, u64) {
@@ -2938,6 +2946,7 @@ impl Rooms {
         let base = self.base();
         let last_seq = RwSignal::new(last_transcript_seq(&self.transcript.get_untracked()));
         let tail_state = self.tail_state;
+        let list_stream = changes::ListStream::Room(generation_id);
 
         spawn_local(async move {
             let events_url = format!("{base}/v1/rooms/persistent/{}/events", encode(&key));
@@ -2957,7 +2966,7 @@ impl Rooms {
                     TailState::Replaying
                 });
 
-                let url = format!("{events_url}?after_seq={resume_seq}");
+                let url = format!("{events_url}?after_seq={resume_seq}&list=true");
                 let mut es = match EventSource::new(&url) {
                     Ok(es) => es,
                     Err(_) => {
@@ -2965,33 +2974,16 @@ impl Rooms {
                         continue;
                     }
                 };
-                let message_sub = match es.subscribe("room_message") {
-                    Ok(s) => s
-                        .map(|event| event.map(|msg| ("room_message", msg)))
-                        .boxed_local(),
-                    Err(_) => {
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
+                let subscribed: Result<Vec<_>, _> = ROOM_TAIL_EVENTS
+                    .into_iter()
+                    .chain(changes::LIST_EVENTS)
+                    .map(|name| es.subscribe(name))
+                    .collect();
+                let Ok(subscribed) = subscribed else {
+                    gloo_timers::future::TimeoutFuture::new(2_000).await;
+                    continue;
                 };
-                let access_sub = match es.subscribe("room_access") {
-                    Ok(s) => s
-                        .map(|event| event.map(|msg| ("room_access", msg)))
-                        .boxed_local(),
-                    Err(_) => {
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
-                };
-                let read_cursor_sub = match es.subscribe("room_read_cursor") {
-                    Ok(s) => s
-                        .map(|event| event.map(|msg| ("room_read_cursor", msg)))
-                        .boxed_local(),
-                    Err(_) => {
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
-                };
+                let mut stream = futures_util::stream::select_all(subscribed);
                 // Only write connection state if this room+generation is still current.
                 if me.room_is_current(generation_id, &key) {
                     tail_state.set(match es.state() {
@@ -3003,19 +2995,6 @@ impl Rooms {
                         gloo_net::eventsource::State::Closed => TailState::Reconnecting,
                     });
                 }
-                let run_sub = match es.subscribe("room_agent_run") {
-                    Ok(s) => s
-                        .map(|event| event.map(|msg| ("room_agent_run", msg)))
-                        .boxed_local(),
-                    Err(_) => {
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
-                };
-                let mut stream = futures_util::stream::select(
-                    futures_util::stream::select(message_sub, access_sub),
-                    futures_util::stream::select(read_cursor_sub, run_sub),
-                );
                 // Race stream.next() against a 2 s timeout so room close/switch
                 // can cancel a stalled connection (blame: gloo EventSource errors
                 // are suppressed during CONNECTING, so Reconnecting never fires
@@ -3038,6 +3017,9 @@ impl Rooms {
                             // the underlying readyState constants.
                             // Only write tail_state if this room+gen is still current.
                             if me.room_is_current(generation_id, &key) {
+                                if es.state() != gloo_net::eventsource::State::Open {
+                                    me.list_stream_lost(list_stream, changes::PAUSE_MS);
+                                }
                                 match es.state() {
                                     gloo_net::eventsource::State::Open => {
                                         tail_state.set(TailState::Live);
@@ -3057,10 +3039,16 @@ impl Rooms {
                         }
                     };
                     let Ok((name, msg)) = msg else { continue };
-                    let Some(data) = msg.1.data().as_string() else {
+                    let data = msg.data().as_string();
+                    if me.room_is_current(generation_id, &key)
+                        && me.list_event(list_stream, &name, data.clone())
+                    {
+                        continue;
+                    }
+                    let Some(data) = data else {
                         continue;
                     };
-                    let Some(frame) = decode_room_tail_frame(name, &data, &key) else {
+                    let Some(frame) = decode_room_tail_frame(&name, &data, &key) else {
                         continue;
                     };
                     let Some(frame) = accept_room_tail_frame(
@@ -3159,6 +3147,7 @@ impl Rooms {
                         }
                     }
                 }
+                me.list_stream_lost(list_stream, changes::PAUSE_MS);
                 resume_seq = last_seq.get_untracked();
                 reconnecting = true;
                 if !me.room_is_current(generation_id, &key) {
@@ -3712,6 +3701,14 @@ pub(crate) fn upsert_run(runs: &mut Vec<RoomAgentRun>, run: RoomAgentRun) {
     let excess = runs.len().saturating_sub(ROOM_RUNS_LIMIT);
     runs.drain(..excess);
 }
+
+/// The events about the room itself that its stream sends.
+const ROOM_TAIL_EVENTS: [&str; 4] = [
+    "room_message",
+    "room_access",
+    "room_read_cursor",
+    "room_agent_run",
+];
 
 fn decode_room_tail_frame(
     name: &str,
@@ -8761,6 +8758,32 @@ mod tests {
         );
         rooms.finish_bootstrap_latch(&current);
         assert!(rooms.add_agent_in_flight.get_untracked().is_none());
+    }
+
+    /// The next page can be older than a change that came while it was under way.
+    #[test]
+    fn a_room_that_was_closed_while_more_rooms_were_loaded_stays_away() {
+        let owner = Owner::new();
+        owner.set();
+        let rooms = consent_retirement_rooms();
+        rooms
+            .list_paging
+            .update(|paging| paging.first_page(true, Some("next".into())));
+        let closed = r#"{"key":"closed","last_seq":null,"read_seq":null,"room":null}"#;
+        rooms.list_event(changes::ListStream::Own, "room_change", Some(closed.into()));
+        let row = |key: &str| {
+            serde_json::from_value(serde_json::json!({ "id": key, "name": key })).unwrap()
+        };
+        let page = RoomsListSuccess {
+            rooms: vec![row("open"), row("closed")],
+            read_summaries: HashMap::new(),
+            has_more: false,
+            next_cursor: None,
+        };
+        rooms.add_rooms_page("next", page);
+        let listed = rooms.list.get_untracked();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "open");
     }
 
     #[test]

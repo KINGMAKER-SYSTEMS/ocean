@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ocean_core::RoomAgentSettings;
-use ocean_store::{AgentBindingStatus, RoomAgentBinding, RoomStoreError, SqliteRoomStore};
+use ocean_store::{AgentBindingStatus, RoomAgentBinding, RoomReader, RoomStoreError};
 use serde::Serialize;
 
 use super::{binding_owner_eligible, resolve_package, ApiError, ResolvedPackage};
@@ -37,7 +37,7 @@ pub(super) type Packages = BTreeMap<String, Result<ResolvedPackage, ApiError>>;
 
 impl BindingFacts {
     pub(super) fn read(
-        store: &mut SqliteRoomStore,
+        store: &RoomReader,
         binding: RoomAgentBinding,
         room_open: bool,
     ) -> Result<Self, RoomStoreError> {

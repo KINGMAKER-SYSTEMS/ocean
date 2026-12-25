@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use ocean_core::RoomKey;
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::{
     write_u64_text, AgentBindingStatus, Result, RoomAgentAuthorityAudit, RoomAgentBinding,
-    RoomStoreError, SqliteRoomStore,
+    RoomReader, RoomStoreError, RoomWriter,
 };
 
 pub(super) const AGENT_DEFINITIONS_DDL: &str = "
@@ -36,7 +36,7 @@ pub struct RoomOfAgent {
     pub binding: RoomAgentBinding,
 }
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Keep the files behind `digest`, and forget those that no approval names.
     pub fn remember_agent_definition(
         &mut self,
@@ -45,9 +45,7 @@ impl SqliteRoomStore {
     ) -> Result<()> {
         let files =
             serde_json::to_string(files).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let new = tx.execute(
             "INSERT OR IGNORE INTO agent_definitions (digest, files) VALUES (?1, ?2)",
             params![digest, files],
@@ -62,7 +60,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok(())
     }
+}
 
+impl RoomReader {
     /// The files behind `digest`. None for an approval from before they were kept.
     pub fn agent_definition_files(&self, digest: &str) -> Result<Option<BTreeMap<String, String>>> {
         self.conn
@@ -103,7 +103,9 @@ impl SqliteRoomStore {
         }
         Ok(out)
     }
+}
 
+impl RoomWriter {
     /// Suspend every active agent of a room that is being closed, each with its
     /// own line in the ledger. `actor` is who closes the room.
     pub(super) fn suspend_agents_on(
@@ -118,7 +120,7 @@ impl SqliteRoomStore {
                   WHERE b.room_id = ?1 AND b.status = 'active' ORDER BY b.agent_member_id"
             ))?
             .query_map(params![key.as_str()], |row| {
-                Self::binding_from_row(key, row)
+                RoomReader::binding_from_row(key, row)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for binding in active {
@@ -164,6 +166,7 @@ mod tests {
     use super::*;
     use crate::{
         ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomCloser, RoomStore,
+        SqliteRoomStore,
     };
 
     fn approve(store: &mut SqliteRoomStore, room: &str, agent: &str, digest: &str) -> RoomKey {

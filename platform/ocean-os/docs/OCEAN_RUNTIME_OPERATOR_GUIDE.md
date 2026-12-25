@@ -497,7 +497,7 @@ The pictures of one request may have 15 MB together, and 5 MB through a login hu
 
 Six SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
+- `rooms.db` — persistent room store (`RoomWriter`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember; see [Saved notes](OPERATIONS.md#saved-notes).
@@ -1212,9 +1212,10 @@ GET    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  per-room agent ove
 PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room agent overrides; empty body fields clear them
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
 GET    /v1/rooms/inbox                                    ?limit= mentions of and thread replies to the local owner across the 50 most recently active open rooms, newest first (limit 1..100, default 30)
+GET    /v1/rooms/changes                                  SSE: ready, then room_change {key, last_seq, read_seq, room} with the row of the room list, at most once a second per room; room is null once it left the list
 GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted, archived, local_only}; never federated
 PUT    /v1/rooms/persistent/{key}/prefs                   change per-room owner prefs ({"muted":bool,"archived":bool,"local_only":bool})
-GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; open non-call rooms only
+GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; ?list=true adds the events of /v1/rooms/changes; open non-call rooms only
 GET    /v1/rooms/persistent/{key}/read-cursor             fetch the daemon-owned read cursor projection for Local/Live rooms; closed/pending/revoked return typed unsupported
 PATCH  /v1/rooms/persistent/{key}/read-cursor             advance the daemon-owned read cursor { read_seq }; Local/Live only, monotonic, publishes room_read_cursor wake on success
 POST   /v1/rooms/persistent/{key}/outbox/retry            retry a locally-authored federated event awaiting Bedrock confirmation { client_event_id }; 202 on success, 403 revoked, 404 unknown room/item, 409 pending/local, 400 malformed body, 500 sanitized store error
@@ -1734,7 +1735,7 @@ Repair it, or move it away to start with an empty list.
 
 ### Health/readiness metrics — GET /metrics
 
-`GET /metrics` exposes the daemon's observability surface in Prometheus text exposition format (v0.0.4). Read-only — the scrape never touches the hot agent-turn path or takes a lock. Four metric families:
+`GET /metrics` exposes the daemon's observability surface in Prometheus text exposition format (v0.0.4). The scrape changes nothing and never touches the hot agent-turn path. Each metric has a `# HELP` line; these are the ones to know:
 
 | Metric | Type | Description |
 |---|---|---|
@@ -1742,6 +1743,10 @@ Repair it, or move it away to start with an empty list.
 | `ocean_turns_in_flight` | gauge | Turns currently executing |
 | `ocean_turn_duration_seconds` | histogram | Turn wall-clock latency (cumulative buckets + `_sum`/`_count`) |
 | `ocean_persist_failures_total` | counter | Dropped call-transcript writes (mirrors `GET /health` `persist_failures_total`); `0` is healthy |
+| `ocean_room_database_waiting_seconds{call="read"\|"write"}` | summary | Time that calls waited for the room database (`_sum`/`_count`) |
+| `ocean_room_database_running_seconds{call="read"\|"write"}` | summary | Time that calls used the room database (`_sum`/`_count`) |
+
+If rooms are slow, compare the two last ones: much waiting for `write` means that another change holds the database, much running means that the calls themselves are slow. A call over 100 ms also writes a line to the daemon log that names the code that made it.
 
 Content-Type is `text/plain; version=0.0.4; charset=utf-8`. Sample scrape:
 

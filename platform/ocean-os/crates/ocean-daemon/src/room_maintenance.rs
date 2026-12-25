@@ -47,7 +47,7 @@ use axum::{extract::State, http::HeaderMap, http::StatusCode, Json};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use crate::persistent_rooms::{with_rooms_handle, RoomStoreHandle};
+use crate::rooms::Rooms;
 use crate::AppState;
 
 /// Environment variable naming the transcript retention window, in days.
@@ -358,7 +358,7 @@ pub(super) struct SweepOutcome {
 /// decide whether this sweep removed anything.
 #[cfg(test)]
 pub(super) fn run_sweep(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     blob_root: &Path,
     config: &MaintenanceConfig,
     now: DateTime<Utc>,
@@ -391,7 +391,7 @@ fn awaited_custody() -> Option<crate::room_attachments::CleanupGuard> {
 /// `custody` is the orphan pass's per-candidate custody acquisition; see
 /// [`run_orphan_gc_at`].
 fn run_sweep_into(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     blob_root: &Path,
     config: &MaintenanceConfig,
     now: DateTime<Utc>,
@@ -428,6 +428,14 @@ fn run_sweep_into(
             outcome.error.get_or_insert(error);
         }
     }
+    // The log only grows while somebody always reads. Nobody waits for this: if
+    // somebody reads now, the next sweep tries again.
+    if let Err(error) = rooms.write(|store| store.empty_log()) {
+        tracing::warn!(%error, "the log of the room database could not be emptied");
+        outcome
+            .error
+            .get_or_insert_with(|| "could not empty the log of the room database".into());
+    }
     if outcome.error.is_some() {
         outcome.failure_stage.get_or_insert(outcome.stage);
     }
@@ -435,13 +443,16 @@ fn run_sweep_into(
 
 /// How many attached files the rooms name that are not on disk with their size.
 /// Reads no file: a download still checks the bytes.
-fn missing_attachments(rooms: &RoomStoreHandle, blob_root: &Path) -> Result<u64, String> {
+fn missing_attachments(rooms: &Rooms, blob_root: &Path) -> Result<u64, String> {
     let failed = |_| "could not list the attached files".to_string();
-    let keys =
-        with_rooms_handle(rooms, |store| store.room_keys_including_closed()).map_err(failed)?;
+    let keys = rooms
+        .read(|store| store.room_keys_including_closed())
+        .map_err(failed)?;
     let mut missing = 0;
     for key in keys {
-        let files = with_rooms_handle(rooms, |store| store.attachments(&key)).map_err(failed)?;
+        let files = rooms
+            .read(|store| store.attachments(&key))
+            .map_err(failed)?;
         if files.is_empty() {
             continue;
         }
@@ -465,7 +476,7 @@ fn missing_attachments(rooms: &RoomStoreHandle, blob_root: &Path) -> Result<u64,
 
 /// Cut every room closed longer than the window.
 fn run_retention(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     blob_root: &Path,
     config: &MaintenanceConfig,
     now: DateTime<Utc>,
@@ -478,7 +489,8 @@ fn run_retention(
         return Err("retention window does not fit a duration".to_string());
     };
     let cutoff = now - window;
-    let eligible = with_rooms_handle(rooms, |store| store.rooms_closed_before(cutoff))
+    let eligible = rooms
+        .read(|store| store.rooms_closed_before(cutoff))
         .map_err(|_| "retention could not list closed rooms".to_string())?;
 
     for key in eligible {
@@ -493,7 +505,7 @@ fn run_retention(
             root.open_child(dir_path.file_name().expect("hashed name"))
                 .ok()
         });
-        let cut = match with_rooms_handle(rooms, |store| store.cut_closed_room(&key)) {
+        let cut = match rooms.write(|store| store.cut_closed_room(&key)) {
             Ok(cut) => cut,
             Err(_) => {
                 // Deliberately not the store's message: it names the room, and
@@ -583,7 +595,7 @@ fn run_retention(
 /// positional closures.
 #[allow(clippy::too_many_arguments)]
 fn run_orphan_gc_at(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     blob_root: &Path,
     config: &MaintenanceConfig,
     outcome: &mut SweepOutcome,
@@ -672,7 +684,9 @@ fn run_orphan_gc_at(
             if !older_than_cutoff(&metadata, cutoff) {
                 continue;
             }
-            let removed = with_rooms_handle(rooms, |store| {
+            let removed = rooms.write(|store| {
+                // `write` although only a file goes: no row for it may appear between
+                // the look and the removal.
                 // Re-derive even unknown ownership for each destructive decision:
                 // a room may have been created since directory enumeration.
                 let key = store.room_keys_including_closed()?.into_iter().find(|key| {
@@ -730,7 +744,8 @@ fn run_orphan_gc_at(
         }
         // Removing only an empty captured directory cannot recursively consume a
         // newly published file. Unknown ownership is rechecked while store-locked.
-        let result = with_rooms_handle(rooms, |store| {
+        let result = rooms.write(|store| {
+            // `write` for the same reason: no room may be created meanwhile.
             let known = store.room_keys_including_closed()?.iter().any(|key| {
                 crate::room_attachments::room_dir(blob_root, key).file_name()
                     == Some(name.as_os_str())
@@ -984,7 +999,7 @@ async fn sweep_once_with(
 }
 
 async fn sweep_once(
-    rooms: RoomStoreHandle,
+    rooms: Rooms,
     blob_root: Arc<PathBuf>,
     config: MaintenanceConfig,
     handle: MaintenanceHandle,
@@ -1082,7 +1097,7 @@ fn settle_abandoned_sweep(handle: &MaintenanceHandle) {
 
 /// The first sweep is hours away, and a computer that lost files says so at once.
 async fn count_missing_attachments(
-    rooms: RoomStoreHandle,
+    rooms: Rooms,
     blob_root: Arc<PathBuf>,
     handle: &MaintenanceHandle,
 ) {
@@ -1170,10 +1185,9 @@ mod tests {
         let old = now - chrono::Duration::days(40);
         let key = RoomKey::new("private-fixture-room");
         seed_room(&rooms, &key, old);
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&key, RoomCloser::Member("alice"), old)
-        })
-        .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&key, RoomCloser::Member("alice"), old))
+            .unwrap();
         let config = MaintenanceConfig {
             retention_days: 30,
             ..MaintenanceConfig::default()
@@ -1211,14 +1225,15 @@ mod tests {
         assert!(report.in_progress_since.is_none());
         let wire = serde_json::to_string(&report).unwrap();
         assert!(!wire.contains("private"));
-        with_rooms_handle(&rooms, |store| {
-            assert!(store
-                .transcript_page_including_closed(&key, None, None)?
-                .messages
-                .is_empty());
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        rooms
+            .read(|store| {
+                assert!(store
+                    .transcript_page_including_closed(&key, None, None)?
+                    .messages
+                    .is_empty());
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let clean = sweep_once(rooms, Arc::new(root), config, handle).await;
         assert_eq!(clean.runs_total, 2);
         assert_eq!(clean.classification, MaintenanceClassification::Ok);
@@ -1447,6 +1462,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_empties_the_log_of_the_database_unless_somebody_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = Rooms::new(ocean_store::RoomWriter::open(dir.path().join("rooms.db")).unwrap());
+        let create = |key: &str| {
+            rooms
+                .write(|store| store.create(RoomKey::new(key), "Room", None, Utc::now()))
+                .unwrap();
+        };
+        let sweep = || {
+            let config = MaintenanceConfig::default();
+            let outcome = run_sweep(&rooms, &dir.path().join("files"), &config, Utc::now());
+            assert_eq!(outcome.error, None);
+            std::fs::metadata(dir.path().join("rooms.db-wal"))
+                .unwrap()
+                .len()
+        };
+        create("first");
+        let left = rooms.read(|store| {
+            assert!(store.is_open(&RoomKey::new("first")).unwrap());
+            create("second");
+            sweep()
+        });
+        assert!(left > 0, "a sweep does not wait for a reader");
+        assert_eq!(sweep(), 0);
+    }
+
+    #[test]
     fn cancelled_queued_worker_reports_fixed_unknown_and_allows_next_sweep() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1545,9 +1587,10 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let held_rooms = rooms.clone();
         let holder = std::thread::spawn(move || {
-            let _guard = held_rooms.lock().unwrap();
-            locked_tx.send(()).unwrap();
-            release_rx.blocking_recv().unwrap();
+            held_rooms.write(|_| {
+                locked_tx.send(()).unwrap();
+                release_rx.blocking_recv().unwrap();
+            });
         });
         locked_rx.await.unwrap();
         let request = tokio::spawn(sweep_once(
@@ -1583,41 +1626,42 @@ mod tests {
 
     /// A store handle plus the blob root that indexes into it, laid out the way
     /// the daemon lays them out: `<dir>/rooms.db` beside `<dir>/room-attachments`.
-    fn fixture(dir: &Path) -> (RoomStoreHandle, PathBuf) {
+    fn fixture(dir: &Path) -> (Rooms, PathBuf) {
         let store = SqliteRoomStore::open(dir.join("rooms.db")).expect("open store");
-        (Arc::new(Mutex::new(store)), dir.join("room-attachments"))
+        (Rooms::new(store), dir.join("room-attachments"))
     }
 
     /// Create an open room with one Human on the roster and one ordinary
     /// message in it.
-    fn seed_room(rooms: &RoomStoreHandle, key: &RoomKey, at: DateTime<Utc>) {
-        with_rooms_handle(rooms, |store| {
-            store.create(key.clone(), "Fixture", None, at)?;
-            store.add_participant(
-                key,
-                RoomParticipant {
-                    id: "alice".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Alice".into(),
-                },
-                at,
-            )?;
-            store.append_message(
-                key,
-                "alice",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "a durable line",
-                at,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .expect("seed room");
+    fn seed_room(rooms: &Rooms, key: &RoomKey, at: DateTime<Utc>) {
+        rooms
+            .write(|store| {
+                store.create(key.clone(), "Fixture", None, at)?;
+                store.add_participant(
+                    key,
+                    RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    },
+                    at,
+                )?;
+                store.append_message(
+                    key,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "a durable line",
+                    at,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .expect("seed room");
     }
 
     /// Index an attachment AND write its bytes, exactly as an upload does.
     fn seed_attachment(
-        rooms: &RoomStoreHandle,
+        rooms: &Rooms,
         blob_root: &Path,
         key: &RoomKey,
         id: &str,
@@ -1625,19 +1669,20 @@ mod tests {
         at: DateTime<Utc>,
     ) {
         crate::room_attachments::write_blob_for_test(blob_root, key, id, bytes);
-        with_rooms_handle(rooms, |store| {
-            store.add_attachment(
-                key,
-                id,
-                "notes.txt",
-                "text/plain",
-                bytes.len() as u64,
-                "0".repeat(64).as_str(),
-                "alice",
-                at,
-            )
-        })
-        .expect("index attachment");
+        rooms
+            .write(|store| {
+                store.add_attachment(
+                    key,
+                    id,
+                    "notes.txt",
+                    "text/plain",
+                    bytes.len() as u64,
+                    "0".repeat(64).as_str(),
+                    "alice",
+                    at,
+                )
+            })
+            .expect("index attachment");
     }
 
     /// Retention cuts a room closed longer than the window, and NOTHING else.
@@ -1682,12 +1727,13 @@ mod tests {
             b"keep me",
             long_ago,
         );
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&cut, RoomCloser::Member("alice"), long_ago)?;
-            store.close_with_marker(&keep, RoomCloser::Member("alice"), recently)?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.close_with_marker(&cut, RoomCloser::Member("alice"), long_ago)?;
+                store.close_with_marker(&keep, RoomCloser::Member("alice"), recently)?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let config = MaintenanceConfig {
             retention_days: 30,
@@ -1703,7 +1749,7 @@ mod tests {
         // The cut room: transcript gone, attachment row gone, bytes gone. Its
         // `rooms` row survives, which is what keeps `/snapshot` able to say
         // `closed: true` instead of 404ing as a room that never existed.
-        with_rooms_handle(&rooms, |store| {
+        rooms.read(|store| {
             let page = store
                 .transcript_page_including_closed(&cut, None, None)
                 .expect("the room row still exists");
@@ -1725,7 +1771,7 @@ mod tests {
         );
 
         // The room closed INSIDE the window keeps everything, bytes included.
-        with_rooms_handle(&rooms, |store| {
+        rooms.read(|store| {
             let page = store
                 .transcript_page_including_closed(&keep, None, None)
                 .unwrap();
@@ -1746,7 +1792,7 @@ mod tests {
         );
 
         // The OPEN room is untouched and still open, however old it is.
-        with_rooms_handle(&rooms, |store| {
+        rooms.read(|store| {
             let record = store
                 .get(&open)
                 .unwrap()
@@ -1766,19 +1812,20 @@ mod tests {
             .with_timezone(&Utc);
         let key = RoomKey::new("ancient");
         seed_room(&rooms, &key, now - chrono::Duration::days(4000));
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(
-                &key,
-                RoomCloser::Member("alice"),
-                now - chrono::Duration::days(4000),
-            )
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.close_with_marker(
+                    &key,
+                    RoomCloser::Member("alice"),
+                    now - chrono::Duration::days(4000),
+                )
+            })
+            .unwrap();
 
         let outcome = run_sweep(&rooms, &blob_root, &MaintenanceConfig::default(), now);
         assert_eq!(outcome.rooms_cut, 0);
         assert_eq!(outcome.messages_removed, 0);
-        with_rooms_handle(&rooms, |store| {
+        rooms.read(|store| {
             assert_eq!(
                 store
                     .transcript_page_including_closed(&key, None, None)
@@ -1804,7 +1851,7 @@ mod tests {
         let dir = crate::room_attachments::room_dir(&blob_root, &key);
         std::fs::remove_file(dir.join(&lost)).unwrap();
         std::fs::write(dir.join(&short), b"cut").unwrap();
-        with_rooms_handle(&rooms, |store| store.close(&key)).unwrap();
+        rooms.write(|store| store.close(&key)).unwrap();
 
         let config = MaintenanceConfig::default();
         let handle = new_handle(&config);
@@ -1813,7 +1860,7 @@ mod tests {
 
         let outcome = run_sweep(&rooms, &blob_root, &config, Utc::now());
         assert_eq!((outcome.attachments_missing, outcome.error), (2, None));
-        let rows = with_rooms_handle(&rooms, |store| store.attachments(&key)).unwrap();
+        let rows = rooms.read(|store| store.attachments(&key)).unwrap();
         assert_eq!(rows.len(), 3, "the rows still say what was lost");
     }
 
@@ -1892,10 +1939,9 @@ mod tests {
         let closed = RoomKey::new("frozen-room");
         seed_room(&rooms, &closed, now);
         seed_attachment(&rooms, &blob_root, &closed, &"f".repeat(32), b"frozen", now);
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&closed, RoomCloser::Member("alice"), now)
-        })
-        .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&closed, RoomCloser::Member("alice"), now))
+            .unwrap();
 
         // A directory under a hash of a key the store has never held.
         let stranger = crate::room_attachments::room_dir(&blob_root, &RoomKey::new("no-such-room"));
@@ -1941,19 +1987,20 @@ mod tests {
             awaited_custody,
             |_| {
                 seed_room(&rooms, &key, Utc::now());
-                with_rooms_handle(&rooms, |store| {
-                    store.add_attachment(
-                        &key,
-                        &id,
-                        "keep",
-                        "text/plain",
-                        4,
-                        "digest",
-                        "alice",
-                        Utc::now(),
-                    )
-                })
-                .unwrap();
+                rooms
+                    .write(|store| {
+                        store.add_attachment(
+                            &key,
+                            &id,
+                            "keep",
+                            "text/plain",
+                            4,
+                            "digest",
+                            "alice",
+                            Utc::now(),
+                        )
+                    })
+                    .unwrap();
             },
             |_| {},
         )
@@ -1998,19 +2045,20 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.bytes_reclaimed, 0);
         assert_eq!(std::fs::read(&file).unwrap(), b"old pending");
-        with_rooms_handle(&rooms, |store| {
-            store.add_attachment(
-                &key,
-                &id,
-                "pending",
-                "text/plain",
-                11,
-                "digest",
-                "alice",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.add_attachment(
+                    &key,
+                    &id,
+                    "pending",
+                    "text/plain",
+                    11,
+                    "digest",
+                    "alice",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         drop(publication);
         run_orphan_gc_at(
             &rooms,
@@ -2114,10 +2162,9 @@ mod tests {
         let outside = tmp.path().join("outside");
         std::fs::rename(&dir, &outside).unwrap();
         symlink(&outside, &dir).unwrap();
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&key, RoomCloser::Member("alice"), old)
-        })
-        .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&key, RoomCloser::Member("alice"), old))
+            .unwrap();
         let config = MaintenanceConfig {
             retention_days: 30,
             ..MaintenanceConfig::default()
@@ -2139,10 +2186,9 @@ mod tests {
             b"larger replacement",
         )
         .unwrap();
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&other, RoomCloser::Member("alice"), old)
-        })
-        .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&other, RoomCloser::Member("alice"), old))
+            .unwrap();
         let mut outcome = SweepOutcome::default();
         run_retention(&rooms, &root, &config, now, &mut outcome).unwrap();
         assert_eq!(outcome.bytes_reclaimed, b"larger replacement".len() as u64);
@@ -2283,23 +2329,23 @@ mod tests {
         let id = "a".repeat(32);
         let stuck = crate::room_attachments::room_dir(&blob_root, &key).join(&id);
         std::fs::create_dir_all(&stuck).unwrap();
-        with_rooms_handle(&rooms, |store| {
-            store.add_attachment(
-                &key,
-                &id,
-                "notes.txt",
-                "text/plain",
-                9,
-                "0".repeat(64).as_str(),
-                "alice",
-                long_ago,
-            )
-        })
-        .unwrap();
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago)
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.add_attachment(
+                    &key,
+                    &id,
+                    "notes.txt",
+                    "text/plain",
+                    9,
+                    "0".repeat(64).as_str(),
+                    "alice",
+                    long_ago,
+                )
+            })
+            .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago))
+            .unwrap();
 
         let config = MaintenanceConfig {
             retention_days: 30,
@@ -2349,23 +2395,23 @@ mod tests {
         let outside = tmp.path().join("must-survive.txt");
         std::fs::write(&outside, b"outside").unwrap();
         let malformed = outside.to_string_lossy().into_owned();
-        with_rooms_handle(&rooms, |store| {
-            store.add_attachment(
-                &key,
-                &malformed,
-                "notes.txt",
-                "text/plain",
-                7,
-                "0".repeat(64).as_str(),
-                "alice",
-                long_ago,
-            )
-        })
-        .unwrap();
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago)
-        })
-        .unwrap();
+        rooms
+            .write(|store| {
+                store.add_attachment(
+                    &key,
+                    &malformed,
+                    "notes.txt",
+                    "text/plain",
+                    7,
+                    "0".repeat(64).as_str(),
+                    "alice",
+                    long_ago,
+                )
+            })
+            .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago))
+            .unwrap();
 
         let config = MaintenanceConfig {
             retention_days: 30,
@@ -2404,10 +2450,9 @@ mod tests {
             b"12345678",
             long_ago,
         );
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago)
-        })
-        .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago))
+            .unwrap();
 
         let config = MaintenanceConfig {
             retention_days: 30,
@@ -2439,10 +2484,9 @@ mod tests {
         let long_ago = now - chrono::Duration::days(40);
         let key = RoomKey::new("archive");
         seed_room(&rooms, &key, long_ago);
-        with_rooms_handle(&rooms, |store| {
-            store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago)
-        })
-        .unwrap();
+        rooms
+            .write(|store| store.close_with_marker(&key, RoomCloser::Member("alice"), long_ago))
+            .unwrap();
 
         let config = MaintenanceConfig {
             retention_days: 30,

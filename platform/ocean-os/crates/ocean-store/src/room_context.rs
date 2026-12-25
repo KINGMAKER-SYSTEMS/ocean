@@ -7,11 +7,11 @@
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomArtifact, RoomArtifactKind, RoomKey, RoomMessage, RoomMessageKind};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 
 use super::{
-    encode_message_kind, marker_prose, ArtifactChange, RawMessageRow, Result, RoomStoreError,
-    SqliteRoomStore, MESSAGE_ROW_COLUMNS,
+    encode_message_kind, marker_prose, ArtifactChange, RawMessageRow, Result, RoomReader,
+    RoomStoreError, RoomWriter, MESSAGE_ROW_COLUMNS,
 };
 
 /// The one artifact that holds the summary of a room.
@@ -31,14 +31,12 @@ pub struct SummaryWrite<'a> {
     pub author: Option<&'a str>,
 }
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Adds what an older Ocean did not keep of an artifact. It reads and writes
     /// the rows as before.
     pub(super) fn add_artifact_columns(&mut self) -> Result<()> {
         // Serialize inspection and ALTER across concurrent store openers.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let columns = tx
             .prepare("PRAGMA table_info(room_artifacts)")?
             .query_map([], |row| row.get::<_, String>(1))?
@@ -56,7 +54,9 @@ impl SqliteRoomStore {
         tx.commit()?;
         Ok(())
     }
+}
 
+impl RoomReader {
     /// The first message of a thread and its newest `limit` replies, oldest first.
     pub fn thread_tail(
         &self,
@@ -157,7 +157,9 @@ impl SqliteRoomStore {
         )?;
         Ok(new >= after)
     }
+}
 
+impl RoomWriter {
     /// Saves the words and how far they reach, both or neither. No line in the room
     /// when only the reach moves.
     pub fn write_room_summary(
@@ -168,10 +170,8 @@ impl SqliteRoomStore {
     ) -> Result<(RoomArtifact, Option<RoomMessage>)> {
         let covers = i64::try_from(write.covers_seq)
             .map_err(|_| RoomStoreError::Encode("message number out of range".into()))?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let who = match write.author {
@@ -245,7 +245,10 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore};
+    use crate::{
+        ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore,
+        SqliteRoomStore,
+    };
     use ocean_core::{RoomArtifactState, RoomParticipant, RoomParticipantKind};
 
     fn room() -> (SqliteRoomStore, RoomKey) {

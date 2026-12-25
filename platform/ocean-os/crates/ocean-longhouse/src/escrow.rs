@@ -56,7 +56,7 @@
 //! # Storage backend — `rusqlite` (bundled), mirroring `ocean-store`
 //!
 //! The registry uses the same `rusqlite` (bundled) pattern as
-//! [`ocean_store::SqliteRoomStore`]: synchronous, `Mutex`-guardable, hermetic
+//! [`ocean_store::RoomWriter`]: synchronous, `Mutex`-guardable, hermetic
 //! (no system `libsqlite3`), with `IF NOT EXISTS` idempotent migrations and
 //! `IMMEDIATE` transactions on the check-then-act write paths. Time is epoch-ms
 //! `i64`, matching the longhouse's existing clock discipline
