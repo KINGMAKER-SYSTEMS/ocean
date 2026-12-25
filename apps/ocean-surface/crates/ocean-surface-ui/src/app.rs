@@ -2340,13 +2340,13 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // the wait passes the grace period and no text has arrived (see wait_notice).
     let wait_notice = RwSignal::new(crate::wait_notice::WaitNotice::default());
     Effect::new(move |_| {
-        let Some((turn_id, elapsed_s)) = daemon.provider_wait.get() else {
+        let Some((turn_id, phase, elapsed_s)) = daemon.provider_wait.get() else {
             return;
         };
         let has_text = crate::wait_notice::turn_has_text(&turns.get_untracked(), &turn_id);
         let (next, line) = wait_notice
             .get_untracked()
-            .on_wait(&turn_id, elapsed_s, has_text);
+            .on_wait(&turn_id, &phase, elapsed_s, has_text);
         wait_notice.set(next);
         if let Some(line) = line {
             crate::tts::say(spoken_reply.get_value(), line.to_string(), muted);

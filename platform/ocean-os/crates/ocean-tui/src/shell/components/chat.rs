@@ -5567,9 +5567,12 @@ impl Component for ChatComponent {
                         .as_deref()
                         .map(|bucket| format!(", ahead: {bucket}"))
                         .unwrap_or_default();
-                    self.waiting_status = Some(format!(
-                        "waiting for local model ({phase}, {elapsed_s}s{ahead})"
-                    ));
+                    self.waiting_status = Some(match phase.as_str() {
+                        "folder" => {
+                            format!("the disk with this folder does not answer ({elapsed_s}s)")
+                        }
+                        _ => format!("waiting for local model ({phase}, {elapsed_s}s{ahead})"),
+                    });
                 }
                 AgentTurnEvent::AssistantTextDelta { delta, .. } => {
                     // Progress: whatever we were retrying or queued for went through.
@@ -9752,6 +9755,12 @@ mod tests {
             chat.activity(),
             Some("waiting for local model (first_token, 4s)"),
             "an unknown queue omits the bucket rather than inventing one"
+        );
+
+        chat.update(&provider_waiting("folder", 19, None));
+        assert_eq!(
+            chat.activity(),
+            Some("the disk with this folder does not answer (19s)")
         );
     }
 

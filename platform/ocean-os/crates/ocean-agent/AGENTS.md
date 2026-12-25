@@ -535,7 +535,10 @@ transcripts by session id.
   one. What was not heard of is not gone. Whoever else wants to know
   something about the folder of a chat or a project (whether it is there, its branch) asks
   `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
-  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
+  come back from a dead disk. A turn reads much there on async threads, so `dispatch_turn`
+  first waits in `wait_for_folder` until the disk answers: do nothing with the folder
+  before that. Clients hear it as `ProviderWaiting` with the phase `folder`, and a turn
+  can be stopped while it waits. `dead_disk::DeadDisk` plays one in a test. A
   `ProjectIndex` is made for the folders that somebody asks about and does not look again.
   `delete_project` lets the chats of the folder keep all notes that they could use, when
   another project is registered for the same folder. Extension scope and the folder of a voice

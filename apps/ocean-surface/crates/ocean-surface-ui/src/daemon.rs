@@ -943,14 +943,16 @@ pub enum AgentEvent {
         #[serde(default)]
         reason: String,
     },
-    /// A local-route turn is waiting at the model gate. Transient status, not
-    /// transcript content: the reducer shows a short "Waiting for local model…"
-    /// line for the live turn and clears it on the next progress, and voice says
-    /// one line after a grace period (see `wait_notice`).
+    /// A turn is waiting for a local model, or for the disk with its folder (`phase:
+    /// "folder"`). Transient status, not transcript content: the reducer shows a short
+    /// line for the live turn (see `waiting_status`) and clears it on the next progress,
+    /// and voice says one line after a grace period (see `wait_notice`).
     ProviderWaiting {
         #[serde(default)]
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        phase: String,
         #[serde(default)]
         elapsed_s: u64,
     },
@@ -1036,6 +1038,7 @@ fn clear_transient_status(status: RwSignal<String>) {
     let stale = status.with_untracked(|s| {
         s.starts_with(RETRY_STATUS_PREFIX)
             || s.as_str() == WAITING_STATUS
+            || s.as_str() == FOLDER_STATUS
             || s.contains(REROUTE_STATUS_MARKER)
             || s.contains(ACCOUNT_STATUS_MARKER)
     });
@@ -1051,6 +1054,16 @@ const RETRY_STATUS_PREFIX: &str = "Retrying…";
 /// The status line shown while a local-route turn waits at the model gate.
 /// Matched exactly by [`clear_transient_status`].
 const WAITING_STATUS: &str = "Waiting for local model…";
+/// The same while a turn waits for its folder.
+const FOLDER_STATUS: &str = "The disk with this folder does not answer";
+
+/// The status line for a phase of `provider_waiting`.
+fn waiting_status(phase: &str) -> &'static str {
+    match phase {
+        crate::wait_notice::FOLDER_PHASE => FOLDER_STATUS,
+        _ => WAITING_STATUS,
+    }
+}
 
 /// The short status line shown while a provider call is retried, e.g.
 /// `Retrying… (connection failed, attempt 1 of 4)`. Shown, never spoken: a
@@ -2522,9 +2535,9 @@ pub struct Daemon {
     pub active_turn_id: RwSignal<Option<String>>,
     /// The last turn the person stopped, so its partial reply stays unspoken.
     pub halted_turn: RwSignal<Option<String>>,
-    /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
+    /// Latest `provider_waiting` report as (turn_id, phase, elapsed_s). The voice path
     /// in `app.rs` turns it into at most one spoken notice per turn.
-    pub provider_wait: RwSignal<Option<(String, u64)>>,
+    pub provider_wait: RwSignal<Option<(String, String, u64)>>,
     /// What the open chat waits for while no provider can serve it.
     pub turn_waiting: RwSignal<TurnWaiting>,
     /// What the daemon is still to hear about the model of the open chat.
@@ -3696,12 +3709,14 @@ impl Daemon {
                         continue;
                     }
                     if let AgentEvent::ProviderWaiting {
-                        turn_id, elapsed_s, ..
+                        turn_id,
+                        phase,
+                        elapsed_s,
+                        ..
                     } = &evt
                     {
-                        daemon
-                            .provider_wait
-                            .set(Some((turn_id.clone(), *elapsed_s)));
+                        let wait = (turn_id.clone(), phase.clone(), *elapsed_s);
+                        daemon.provider_wait.set(Some(wait));
                     }
                     let evt = daemon.hear_turn_waiting(evt);
                     daemon.hear_chat_model(&evt);
@@ -7637,11 +7652,11 @@ fn apply_event(
                 turn.blocks.push(Block::Notice(message.clone()));
             });
         }
-        AgentEvent::ProviderWaiting { turn_id, .. } => {
+        AgentEvent::ProviderWaiting { turn_id, phase, .. } => {
             // Same live-turn gate as `ProviderRetrying`: a stale frame from an
             // older turn must not overwrite the current status line.
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
-                status.set(WAITING_STATUS.into());
+                status.set(waiting_status(phase).into());
             }
         }
         AgentEvent::Other => {
@@ -10008,12 +10023,12 @@ mod tests {
     /// The daemon's `provider_waiting` frame (wire shape pinned by
     /// `ocean-agent-sdk`'s `captured_provider_waiting_frame_decodes`), with the
     /// ids swapped for this test's session and turn.
-    fn provider_waiting_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+    fn provider_waiting_frame(session_id: &str, turn_id: &str, phase: &str) -> AgentEvent {
         let raw = serde_json::json!({
             "type": "provider_waiting",
             "session_id": session_id,
             "turn_id": turn_id,
-            "phase": "gate",
+            "phase": phase,
             "elapsed_s": 30,
             "ahead": "several",
         });
@@ -10028,7 +10043,7 @@ mod tests {
         daemon.status.set("connected".into());
         let turns_before = daemon.turns.get_untracked().len();
 
-        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1", "gate"));
 
         assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
         // Non-blocking: no transcript block, the turn keeps running.
@@ -10044,18 +10059,20 @@ mod tests {
         daemon.streaming.set(true);
         daemon.status.set("connected".into());
 
-        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
-        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+        for (phase, shown) in [("gate", WAITING_STATUS), ("folder", FOLDER_STATUS)] {
+            apply_test_event(&daemon, provider_waiting_frame("s1", "t1", phase));
+            assert_eq!(daemon.status.get_untracked(), shown);
 
-        apply_test_event(
-            &daemon,
-            AgentEvent::AssistantTextDelta {
-                session_id: "s1".into(),
-                turn_id: "t1".into(),
-                delta: "hi".into(),
-            },
-        );
-        assert_eq!(daemon.status.get_untracked(), "connected");
+            apply_test_event(
+                &daemon,
+                AgentEvent::AssistantTextDelta {
+                    session_id: "s1".into(),
+                    turn_id: "t1".into(),
+                    delta: "hi".into(),
+                },
+            );
+            assert_eq!(daemon.status.get_untracked(), "connected");
+        }
     }
 
     #[test]
@@ -10064,7 +10081,7 @@ mod tests {
         daemon.active_turn_id.set(Some("t-live".into()));
         daemon.status.set("connected".into());
 
-        apply_test_event(&daemon, provider_waiting_frame("s1", "t-old"));
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t-old", "gate"));
 
         assert_eq!(daemon.status.get_untracked(), "connected");
     }

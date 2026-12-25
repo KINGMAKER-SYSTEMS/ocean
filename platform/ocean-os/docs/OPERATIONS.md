@@ -539,8 +539,8 @@ starting_pack = "trial"  # or "on" for every chat, or "off"
   turn of a room, a chat on the Grok, Cursor or Antigravity CLI, a model with a
   window under 64,000 tokens, or a chat in which a [`PreToolUse` hook](HOOKS.md#events)
   runs for `Read`: such a hook decides about each file, and it cannot see this code.
-- A message waits 0.3 seconds at most. The first chat in a repository has no code,
-  because Ocean then learns behind it what the repository defines. In a large one
+- A message waits 0.3 seconds at most. The first chat in a repository usually has no
+  code, because Ocean then learns behind it what the repository defines. In a large one
   the tests and the related files can be missing. The functions come after about 0.15
   seconds in a repository with 50,000 source files, so a chat on a busy computer or in
   a much larger repository can get no code at all. Git reads every file of a checkout
@@ -1394,8 +1394,8 @@ had when a newer Ocean first opened the file, as long as the projects are regist
 To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
 projects. One that says nothing for 3 seconds, because its disk does not answer, is left
 out until it does. Only the first to ask wait for it, projects on other disks lose
-nothing, and you can remove the one there. A turn that you start in such a folder has no
-saved notes, and it only goes on once the disk answers: stop it, or work in another folder.
+nothing, and you can remove the one there. A turn that you start in such a folder says
+that the disk does not answer and goes on when it does; you can stop it meanwhile.
 When the disk stops answering during a turn, its agent still finds notes, but none says
 that a file is gone, and a note or a lesson that is saved then does not remember its
 files. If you register or remove a project meanwhile, its chats may not keep the notes

@@ -2092,6 +2092,7 @@ impl AgentRuntime {
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
+        self.wait_for_folder(&req.cwd, &control).await?;
         if let Some(hooks) = &control.hooks {
             hooks.runs_on(&snapshot.model.id);
         }

@@ -790,9 +790,10 @@ pub enum AgentTurnEvent {
         /// minutes when finished rounds are at stake).
         scope: String,
     },
-    /// A local-route turn is waiting while its idle model is loaded (`phase:
-    /// "load"`), at the model gate (`"gate"`) or for its first token
-    /// (`"first_token"`). Sent when the wait starts and again on an interval.
+    /// A turn is waiting because the disk with its folder does not answer (`phase:
+    /// "folder"`), or on a local route while its idle model is loaded (`"load"`), at
+    /// the model gate (`"gate"`) or for its first token (`"first_token"`). Sent when
+    /// the wait starts and again on an interval.
     /// Transient status, never persisted; clear it on the next delta or
     /// `TurnFinished`.
     ProviderWaiting {
