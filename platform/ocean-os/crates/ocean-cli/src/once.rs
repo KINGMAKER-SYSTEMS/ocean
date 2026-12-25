@@ -315,3 +315,109 @@ pub async fn session(http: &Client, base: &str, id: SessionId) -> anyhow::Result
         .session
         .ok_or_else(|| anyhow::anyhow!("the answer has no session"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    const SOON: [Duration; 2] = [Duration::from_millis(1); 2];
+
+    /// A daemon of this level that has one answer for every turn, or none.
+    async fn daemon(level: u64, turn: Option<(u16, Value)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let (mut head, mut length) = (String::new(), 0);
+                while !head.ends_with("\r\n\r\n") {
+                    let start = head.len();
+                    stream.read_line(&mut head).await.unwrap();
+                    if let Some(value) = head[start..].strip_prefix("content-length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                let answer = if head.starts_with("GET /health ") {
+                    Some((200, json!({"session_messages": level})))
+                } else {
+                    turn.clone()
+                };
+                let Some((status, answer)) = answer else {
+                    continue;
+                };
+                let answer = answer.to_string();
+                let answer = format!(
+                    "HTTP/1.1 {status} \r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+                    answer.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        base
+    }
+
+    /// How a turn with an id goes there, and how often it is tried.
+    async fn send_to(base: &str) -> (Result<AgentTurnResponse, SendError>, usize) {
+        let request = AgentTurnRequest {
+            message_id: Some(AgentTurnId::new_v4()),
+            ..Default::default()
+        };
+        let mut tries = 1;
+        let count = |_, _| tries += 1;
+        let sent = send_with_pauses(&Client::new(), base, &request, count, &SOON).await;
+        (sent, tries)
+    }
+
+    fn turn(ok: bool, error: Option<&str>) -> Value {
+        let id = AgentTurnId::new_v4();
+        json!({
+            "ok": ok, "turn_id": id, "session_id": id, "status": "failed",
+            "event_id_prefix": "", "error": error,
+        })
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_of_ocean_ends_the_tries() {
+        let not_saved = turn(false, Some("message_not_saved"));
+        for (status, answer) in [
+            (409, turn(false, Some("busy"))),
+            (400, json!("somebody on the way")),
+            (503, not_saved),
+        ] {
+            let (sent, tries) = send_to(&daemon(4, Some((status, answer))).await).await;
+            assert!(matches!(sent, Err(SendError::Refused { .. })), "{status}");
+            assert_eq!(tries, 1, "{status}");
+        }
+        for answer in [
+            None,
+            Some((502, json!("somebody on the way"))),
+            Some((200, json!({"ok": true}))),
+            Some((503, turn(false, Some(LOOKUP_FAILED)))),
+        ] {
+            let (sent, tries) = send_to(&daemon(4, answer.clone()).await).await;
+            assert!(matches!(sent, Err(SendError::Unknown(_))), "{answer:?}");
+            assert_eq!(tries, 3, "{answer:?}");
+        }
+        // Ocean says 408 about a turn that has run.
+        let (sent, _) = send_to(&daemon(4, Some((408, turn(false, Some("timeout"))))).await).await;
+        assert!(sent.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_older_ocean_gets_one_try_unless_nothing_was_sent() {
+        for answer in [None, Some((503, turn(false, Some("anything"))))] {
+            let (sent, tries) = send_to(&daemon(2, answer).await).await;
+            assert!(matches!(sent, Err(SendError::Unknown(_))));
+            assert_eq!(tries, 1);
+        }
+        let (sent, tries) = send_to("http://127.0.0.1:1").await;
+        assert!(matches!(sent, Err(SendError::Unsent(_))));
+        assert_eq!(tries, 3);
+    }
+}

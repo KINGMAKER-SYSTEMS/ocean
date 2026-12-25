@@ -90,8 +90,8 @@ impl DaemonClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(1800))
             .build()?;
-        // Turn submission is infrequent, and an older daemon does not know a
-        // request that comes twice. Reusing an idle
+        // Turn submission is infrequent, and an older daemon runs a request that
+        // comes twice as two turns. Reusing an idle
         // HTTP/1 connection lets a server-side keep-alive close race the next
         // POST: the daemon can accept the turn while reqwest reports that the
         // acknowledgement connection closed. A fresh localhost connection per
@@ -1474,7 +1474,7 @@ fn refused_turn(status: reqwest::StatusCode, reason: Option<String>) -> TurnSubm
         }
         (StatusCode::TOO_MANY_REQUESTS, _) => "too many concurrent turns; try again shortly".into(),
         (StatusCode::CONFLICT, _) => "turn conflicted with current session state".into(),
-        (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, Some(reason)) => {
+        (_, Some(reason)) => {
             let reason = bounded_reason(reason);
             format!("{}{reason}", super::errfmt::DAEMON_REASON_PREFIX)
         }
