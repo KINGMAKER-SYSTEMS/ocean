@@ -52,6 +52,7 @@ use super::{
         chat::{sanitize_line, ChatComponent},
         editor::EditorComponent,
         file_tree::FileTreeComponent,
+        flow::FlowComponent,
         graph::GraphComponent,
         pty_pane::PtyComponent,
         session_rail::SessionRailComponent,
@@ -66,6 +67,7 @@ use super::{
     inspect::{self, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
+    running::{self, FlowPoll},
     status::{self, RecordingStatus, StatusData, Tone},
     theme::{self, g},
     tui,
@@ -216,13 +218,13 @@ fn visible_image_placements(
 }
 
 /// The right rail is a mutable work-surface slot. Files is an explicit operator
-/// destination; live projections may select Usage or Workflow only while the
+/// destination; live projections may select Usage or Flow only while the
 /// rail is hidden and auto-reveal remains permitted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RightRailMode {
     Files,
     Usage,
-    Workflow,
+    Flow,
 }
 
 /// Which visible pane has the keyboard.
@@ -639,6 +641,8 @@ pub struct App {
     editor: EditorComponent,
     graph: GraphComponent,
     workflow_graph: WorkflowGraphComponent,
+    flow: FlowComponent,
+    flow_poll: Arc<FlowPoll>,
     board: BoardComponent,
     /// Monotonic identity for the current board view. Re-opening a board (or
     /// switching rooms) invalidates queued hydrate/stream completions from the
@@ -1020,6 +1024,8 @@ impl App {
             editor: EditorComponent::new(root.clone()),
             graph: GraphComponent::new(root),
             workflow_graph: WorkflowGraphComponent::default(),
+            flow: FlowComponent::default(),
+            flow_poll: Arc::default(),
             board: BoardComponent::default(),
             board_generation: 0,
             board_stream_task: None,
@@ -1239,6 +1245,14 @@ impl App {
         let history = file.as_deref().map(crate::shell::sessions::load_transcript);
         self.chat.load_history(history.unwrap_or_default());
         self.bind_session_with(id, file.is_none());
+        self.client.refresh_permissions();
+        self.see_chat(id);
+    }
+
+    /// Somebody looked at this chat, so its failure needs nobody any more.
+    fn see_chat(&self, id: AgentSessionId) {
+        let (client, poll) = (self.client.clone(), self.flow_poll.clone());
+        tokio::spawn(async move { client.see_chat(id, &poll).await });
     }
 
     fn sync_resume(&mut self) {
@@ -1377,7 +1391,11 @@ impl App {
                 .spawn_global_event_stream(self.actions_tx.clone());
             self.client
                 .spawn_observatory_stream(self.actions_tx.clone());
-            self.client.spawn_flow_status_poll(self.actions_tx.clone());
+            running::spawn_poll(
+                self.client.clone(),
+                self.flow_poll.clone(),
+                self.actions_tx.clone(),
+            );
         }
 
         // Render-on-demand: draw INSTANTLY in response to input (buttery scroll/
@@ -1400,7 +1418,7 @@ impl App {
                     }
                 }
                 Event::Crossterm(evt) => {
-                    self.on_crossterm(evt);
+                    self.on_input(evt);
                     immediate = true; // paint this frame now — no timer wait
                 }
             }
@@ -1625,6 +1643,23 @@ impl App {
             // Terminal.app and terminals without enhanced-key reporting may
             // encode macOS Option+Space as a literal non-breaking space.
             || (key.code == KeyCode::Char('\u{a0}') && key.modifiers.is_empty()))
+    }
+
+    /// Whoever types or clicks has seen how the chat on screen ended. A terminal
+    /// that nobody touches leaves it to the other screens.
+    fn on_input(&mut self, evt: CrosstermEvent) {
+        let by_a_person = !matches!(evt, CrosstermEvent::Resize(..));
+        self.on_crossterm(evt);
+        if by_a_person {
+            self.flow.open_chat = self.chat_on_screen();
+            if let Some(chat) = self.flow.open_chat.filter(|_| self.flow.forget_open_chat()) {
+                self.see_chat(chat);
+            }
+        }
+    }
+
+    fn chat_on_screen(&self) -> Option<AgentSessionId> {
+        self.session_id.filter(|_| self.center == Center::Chat)
     }
 
     fn on_crossterm(&mut self, evt: CrosstermEvent) {
@@ -2032,7 +2067,7 @@ impl App {
                     Focus::Tree => match self.right_rail_mode {
                         RightRailMode::Files => self.tree.handle_mouse(m),
                         RightRailMode::Usage => self.usage.handle_mouse(m),
-                        RightRailMode::Workflow => self.workflow_graph.handle_mouse(m),
+                        RightRailMode::Flow => self.flow.handle_mouse(m),
                     },
                     Focus::Term => self.pty.handle_mouse(m),
                     Focus::Center => match self.center {
@@ -2147,13 +2182,7 @@ impl App {
                         return self.focus_to(Focus::Center);
                     }
                     KeyCode::Char('6') => {
-                        // Create if needed and ALWAYS unhide — focusing an
-                        // invisible dock strands the keyboard.
-                        if !self.pty.is_active() {
-                            self.pty.open(&PathBuf::from(&self.workspace_root), "");
-                        }
-                        self.show_term = true;
-                        return self.focus_to(Focus::Term);
+                        return self.show_terminal();
                     }
                     // ⌃⌥↑ / ⌃⌥↓ — stretch / shrink the terminal dock.
                     KeyCode::Up => return self.resize_term(2),
@@ -2216,7 +2245,7 @@ impl App {
             Focus::Tree => match self.right_rail_mode {
                 RightRailMode::Files => self.tree.handle_event(&evt),
                 RightRailMode::Usage => self.usage.handle_event(&evt),
-                RightRailMode::Workflow => self.workflow_graph.handle_event(&evt),
+                RightRailMode::Flow => self.flow.handle_event(&evt),
             },
             Focus::Term => self.pty.handle_event(&evt),
             Focus::Center => match self.center {
@@ -2293,6 +2322,10 @@ impl App {
             self.dispatch(a);
             dirty = true;
         }
+        if self.focus == Focus::Term && !self.pty.is_active() {
+            self.focus_to(Focus::Center); // the last shell ended
+        }
+        self.flow_poll.set_looked_at(self.flow_rail_visible());
         if let Some(a) = self.editor.tick() {
             self.dispatch(a);
             dirty = true;
@@ -2309,12 +2342,12 @@ impl App {
             if self.tree.rescan() {
                 dirty = true;
             }
-            // Elapsed labels count seconds, then minutes after an hour, and
-            // finished rows age out: check once a second whether the text
-            // would differ rather than repainting on a fixed cadence.
+            // Elapsed labels count seconds, then minutes after an hour: check once
+            // a second whether the text would differ rather than repainting on a
+            // fixed cadence.
             let now_ms = u64::try_from(wall.timestamp_millis()).unwrap_or_default();
             if self.chat.clock_moved(now_ms)
-                || (self.flow_rail_visible() && self.workflow_graph.clock_moved(wall))
+                || (self.flow_rail_visible() && self.flow.clock_moved(wall))
             {
                 dirty = true;
             }
@@ -2340,10 +2373,10 @@ impl App {
         }
     }
 
-    /// Whether the right rail is painting the compact FLOW list (live elapsed
-    /// labels, plus the host and factory cards).
+    /// Whether the right rail is painting the FLOW list (live elapsed labels,
+    /// plus the host and factory cards).
     fn flow_rail_visible(&self) -> bool {
-        self.show_tree && self.right_rail_mode == RightRailMode::Workflow
+        self.show_tree && self.right_rail_mode == RightRailMode::Flow
     }
 
     /// Whether dispatching `action` can change what is on screen. Background
@@ -2355,13 +2388,21 @@ impl App {
             Action::GitStatusLoaded { generation, status } => {
                 *generation == self.git_status_generation && *status != self.git_status
             }
-            // Host every 5 s, factory every 30 s; drawn only on the FLOW rail.
+            // Polled every 5 or 30 s; drawn only on the FLOW rail, which a new
+            // list can reveal.
+            Action::FlowRunning(answer) => self.flow.differs(answer),
+            Action::FlowPrograms(programs) => {
+                self.flow_rail_visible() && programs != self.flow.programs()
+            }
             Action::FlowHost(host) => {
-                self.flow_rail_visible() && host.as_deref() != self.workflow_graph.host.as_ref()
+                self.flow_rail_visible() && host.as_deref() != self.flow.host.as_ref()
             }
             Action::FlowFactory(factory) => {
-                self.flow_rail_visible() && *factory != self.workflow_graph.factory
+                self.flow_rail_visible() && *factory != self.flow.factory
             }
+            Action::ObservatorySnapshot(_)
+            | Action::ObservatoryEvent(_)
+            | Action::ObservatoryDisconnected => self.center == Center::WorkflowGraph,
             _ => true,
         }
     }
@@ -2403,6 +2444,28 @@ impl App {
         }
     }
 
+    /// Focus the terminal dock, with a shell in it. It is always unhidden,
+    /// because focusing an invisible pane strands the keyboard.
+    fn show_terminal(&mut self) {
+        if self.pty.is_active() {
+            self.show_term = true;
+            self.focus_to(Focus::Term);
+        } else {
+            self.open_terminal(&PathBuf::from(&self.workspace_root), "");
+        }
+    }
+
+    /// A new shell in `folder` that is given `line`, in front of an open one.
+    fn open_terminal(&mut self, folder: &Path, line: &str) {
+        match self.pty.open(folder, line) {
+            Ok(()) => {
+                self.show_term = true;
+                self.focus_to(Focus::Term);
+            }
+            Err(error) => self.set_notice(format!("the terminal did not start: {error}")),
+        }
+    }
+
     fn set_tree_visible_by_operator(&mut self, visible: bool) {
         self.show_tree = visible;
         self.tree_auto_reveal_suppressed = !visible;
@@ -2434,9 +2497,7 @@ impl App {
             }
             Btn::Term => {
                 if !self.pty.is_active() {
-                    self.pty.open(&PathBuf::from(&self.workspace_root), "");
-                    self.show_term = true;
-                    self.focus_to(Focus::Term);
+                    self.show_terminal();
                 } else {
                     self.show_term = !self.show_term;
                     if !self.show_term && self.focus == Focus::Term {
@@ -2755,53 +2816,57 @@ impl App {
                 }
             }
             Action::ObservatorySnapshot(snapshot) => {
-                let became_active = self
-                    .workflow_graph
-                    .graph
-                    .replace_snapshot((**snapshot).clone());
-                if became_active
-                    && !self.show_tree
-                    && self.center != Center::WorkflowGraph
-                    && !self.tree_auto_reveal_suppressed
-                {
-                    self.right_rail_mode = RightRailMode::Workflow;
-                    self.show_tree = true;
-                    self.apply_focus();
-                }
+                let graph = &mut self.workflow_graph.graph;
+                graph.replace_snapshot((**snapshot).clone());
             }
             Action::ObservatoryEvent(event) => {
-                match self.workflow_graph.graph.apply_event((**event).clone()) {
-                    crate::shell::workflow_graph::ApplyEvent::Applied { became_active } => {
-                        if became_active
-                            && !self.show_tree
-                            && self.center != Center::WorkflowGraph
-                            && !self.tree_auto_reveal_suppressed
-                        {
-                            self.right_rail_mode = RightRailMode::Workflow;
-                            self.show_tree = true;
-                            self.apply_focus();
-                        }
-                    }
-                    crate::shell::workflow_graph::ApplyEvent::NeedsSnapshot => {
-                        self.workflow_graph.graph.mark_disconnected();
-                    }
-                    crate::shell::workflow_graph::ApplyEvent::Ignored => {}
-                }
+                self.workflow_graph.graph.apply_event((**event).clone());
             }
             Action::ObservatoryDisconnected => {
                 self.workflow_graph.graph.mark_disconnected();
             }
-            Action::FlowHost(host) => {
-                self.workflow_graph.host = host.as_deref().cloned();
+            Action::FlowRunning(answer) => {
+                self.flow.open_chat = self.chat_on_screen();
+                let news = self.flow.set_running(answer.clone());
+                if news && !self.show_tree && !self.tree_auto_reveal_suppressed {
+                    self.right_rail_mode = RightRailMode::Flow;
+                    self.show_tree = true;
+                    self.apply_focus();
+                }
             }
-            Action::FlowFactory(factory) => {
-                self.workflow_graph.factory = *factory;
+            Action::FlowPrograms(programs) => self.flow.set_programs(programs.clone()),
+            Action::FlowHost(host) => self.flow.host = host.as_deref().cloned(),
+            Action::FlowFactory(factory) => self.flow.factory = *factory,
+            Action::OpenChat { id, folder } => {
+                if self.session_id == Some(*id) {
+                    self.see_chat(*id);
+                    self.center = Center::Chat;
+                    self.focus_to(Focus::Center);
+                } else {
+                    let folder = folder.clone();
+                    self.dispatch(Action::ResumeSession {
+                        id: *id,
+                        cwd: folder.unwrap_or_else(|| PathBuf::from(&self.workspace_root)),
+                    });
+                }
             }
-            Action::ExpandWorkflowGraph => {
-                // The expanded graph owns the center; restore Files in the
-                // right rail so the same component is never drawn twice with
-                // contradictory focus/affordance state.
-                self.right_rail_mode = RightRailMode::Files;
+            Action::ResumeProgram { folder, command } => {
+                if folder.is_dir() {
+                    self.open_terminal(folder, &format!("{command}\r"));
+                } else {
+                    self.set_notice(format!("the folder is gone: {}", folder.display()));
+                }
+            }
+            Action::SeeEntry(id) => {
+                let (client, poll) = (self.client.clone(), self.flow_poll.clone());
+                let (id, tx) = (id.clone(), self.actions_tx.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = client.see(&id, &poll).await {
+                        let _ = tx.send(Action::Error(error));
+                    }
+                });
+            }
+            Action::OpenWorkflowGraph => {
                 self.center = Center::WorkflowGraph;
                 self.focus_to(Focus::Center);
             }
@@ -3968,6 +4033,11 @@ impl App {
                     self.set_tree_visible_by_operator(true);
                     self.focus_to(Focus::Tree);
                 }
+                Nav::Flow => {
+                    self.right_rail_mode = RightRailMode::Flow;
+                    self.set_tree_visible_by_operator(true);
+                    self.focus_to(Focus::Tree);
+                }
                 Nav::Graph => {
                     // Mirror the ⌃⌥5 toggle: off returns to editor (if tabs) else chat.
                     self.center = if self.center == Center::Graph {
@@ -3981,15 +4051,7 @@ impl App {
                     };
                     self.focus_to(Focus::Center);
                 }
-                Nav::Terminal => {
-                    if !self.pty.is_active() {
-                        self.pty.open(&PathBuf::from(&self.workspace_root), "");
-                    }
-                    // ALWAYS unhide: `/terminal` after the dock was hidden in
-                    // settings must not focus an invisible pane.
-                    self.show_term = true;
-                    self.focus_to(Focus::Term);
-                }
+                Nav::Terminal => self.show_terminal(),
             },
             // `/board <room-key>` — open (or bare: re-enter) a room's board.
             Action::OpenBoard { room_key } => {
@@ -8033,10 +8095,9 @@ impl App {
         self.board.focused = center && self.center == Center::Board;
         self.usage.focused =
             self.focus == Focus::Tree && self.right_rail_mode == RightRailMode::Usage;
-        self.workflow_graph.focused = (self.focus == Focus::Tree
-            && self.right_rail_mode == RightRailMode::Workflow)
-            || (center && self.center == Center::WorkflowGraph);
-        self.workflow_graph.expanded = self.center == Center::WorkflowGraph;
+        self.flow.focused =
+            self.focus == Focus::Tree && self.right_rail_mode == RightRailMode::Flow;
+        self.workflow_graph.focused = center && self.center == Center::WorkflowGraph;
     }
 
     fn clear_compact_hold(&mut self) {
@@ -8595,7 +8656,7 @@ impl App {
             match self.right_rail_mode {
                 RightRailMode::Files => self.tree.draw(frame, r_tree),
                 RightRailMode::Usage => self.usage.draw(frame, r_tree),
-                RightRailMode::Workflow => self.workflow_graph.draw(frame, r_tree),
+                RightRailMode::Flow => self.flow.draw(frame, r_tree),
             }
             if r_tray.height > 0 {
                 splitter(frame, r_split_tray, false);
@@ -10311,186 +10372,6 @@ mod tests {
         );
     }
 
-    fn observatory_snapshot(
-        phase: ocean_observatory::ExecutionPhase,
-    ) -> ocean_observatory::ObservatorySnapshot {
-        use ocean_observatory::{Cursor, Producer, ProducerKind, SnapshotNode, TruthProvenance};
-        ocean_observatory::ObservatorySnapshot {
-            watermark_cursor: Cursor::new(1),
-            earliest_available_cursor: Cursor::new(1),
-            observatory_id: "observatory".into(),
-            daemon_instance_id: "boot".into(),
-            nodes: vec![SnapshotNode {
-                execution_id: "execution-1".into(),
-                root_execution_id: "execution-1".into(),
-                parent_execution_id: None,
-                session_id: String::new(),
-                turn_id: String::new(),
-                request_id: String::new(),
-                phase,
-                producer: Producer {
-                    kind: ProducerKind::Extension,
-                    id: "crew".into(),
-                },
-                truth: TruthProvenance::ExtensionAttested,
-                started_at: "now".into(),
-                last_activity_at: "now".into(),
-                labels: vec!["implement workflow".into()],
-                duration_millis: None,
-            }],
-            edges: Vec::new(),
-            attention: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn active_observatory_execution_reveals_hidden_workflow_rail_and_completion_stays() {
-        let mut app = offline_app();
-        assert!(!app.show_tree);
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-        assert!(
-            app.show_tree,
-            "active execution auto-reveals the right rail"
-        );
-        assert!(app.right_rail_mode == RightRailMode::Workflow);
-        let screen = render_app_to_string(&mut app, 100, 28);
-        assert!(screen.contains("FLOW"));
-
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Finished,
-        ))));
-        assert!(app.show_tree, "completion must remain inspectable");
-        assert!(app.right_rail_mode == RightRailMode::Workflow);
-        assert_eq!(app.workflow_graph.graph.active_count(), 0);
-
-        app.dispatch(Action::Navigate(Nav::Files));
-        assert!(app.right_rail_mode == RightRailMode::Files);
-        assert!(app.show_tree);
-    }
-
-    #[test]
-    fn active_observatory_execution_preserves_visible_files_selection() {
-        let mut app = offline_app();
-        app.dispatch(Action::Navigate(Nav::Files));
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-
-        assert!(app.show_tree);
-        assert!(app.right_rail_mode == RightRailMode::Files);
-        assert_eq!(app.workflow_graph.graph.active_count(), 1);
-    }
-
-    fn flow_host() -> crate::shell::flow_panel::HostStatus {
-        crate::shell::flow_panel::HostStatus {
-            available: true,
-            hostname: Some("daemon-box".into()),
-            cores: Some(4),
-            load1: Some(19.92),
-            mem_total_kb: Some(7_900_000),
-            mem_available_kb: Some(3_100_000),
-            swap_total_kb: Some(4_194_304),
-            swap_free_kb: Some(3_145_728),
-        }
-    }
-
-    #[test]
-    fn flow_rail_lists_executions_as_readable_rows_with_the_host_card() {
-        let mut app = offline_app();
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
-        app.dispatch(Action::FlowFactory(Some(
-            crate::shell::flow_panel::FactoryCounts {
-                working: 16,
-                ci_wait: 56,
-                queued: 44,
-                needs_you: 8,
-            },
-        )));
-        assert!(app.right_rail_mode == RightRailMode::Workflow);
-
-        let rendered = render_app_to_string(&mut app, 140, 40);
-        assert!(rendered.contains("AGENTS"), "{rendered}");
-        assert!(rendered.contains("● implement workflow"), "{rendered}");
-        assert!(rendered.contains("working"), "{rendered}");
-        assert!(rendered.contains("HOST daemon-box"), "{rendered}");
-        assert!(rendered.contains("load 19.9/4"), "{rendered}");
-        assert!(rendered.contains("mem 4.6/7.5G"), "{rendered}");
-        assert!(rendered.contains("FACTORY"), "{rendered}");
-        assert!(
-            rendered.contains("16w 56ci 44q 8you") || rendered.contains("16 work"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("enter graph"), "{rendered}");
-    }
-
-    #[test]
-    fn empty_flow_rail_shows_the_host_and_hides_an_unreachable_factory() {
-        let mut app = offline_app();
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-        app.dispatch(Action::ObservatorySnapshot(Box::new(
-            ocean_observatory::ObservatorySnapshot {
-                nodes: Vec::new(),
-                ..observatory_snapshot(ocean_observatory::ExecutionPhase::Finished)
-            },
-        )));
-        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
-        app.dispatch(Action::FlowFactory(None));
-        assert!(app.right_rail_mode == RightRailMode::Workflow);
-
-        let rendered = render_app_to_string(&mut app, 140, 40);
-        assert!(rendered.contains("none running"), "{rendered}");
-        assert!(rendered.contains("load 19.9/4"), "{rendered}");
-        assert!(!rendered.contains("waiting for execution"), "{rendered}");
-        assert!(!rendered.contains("FACTORY"), "{rendered}");
-    }
-
-    #[test]
-    fn explicit_right_rail_close_suppresses_workflow_auto_reveal() {
-        let mut app = offline_app();
-        app.set_tree_visible_by_operator(false);
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-        assert!(!app.show_tree);
-        assert!(app.right_rail_mode == RightRailMode::Files);
-        assert_eq!(app.workflow_graph.graph.active_count(), 1);
-    }
-
-    #[test]
-    fn workflow_rail_expands_into_center_without_changing_authority() {
-        let mut app = offline_app();
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-        app.dispatch(Action::ExpandWorkflowGraph);
-        assert!(app.center == Center::WorkflowGraph);
-        assert!(app.focus == Focus::Center);
-        assert!(
-            app.right_rail_mode == RightRailMode::Files,
-            "expanded workflow graph restores Files instead of drawing one component twice"
-        );
-        assert_eq!(app.workflow_graph.graph.nodes.len(), 1);
-
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Finished,
-        ))));
-        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
-            ocean_observatory::ExecutionPhase::Running,
-        ))));
-        assert!(app.center == Center::WorkflowGraph);
-        assert!(
-            app.right_rail_mode == RightRailMode::Files,
-            "later activation cannot duplicate the center graph in the rail"
-        );
-    }
-
     #[test]
     fn file_rail_splits_only_for_visible_tray_with_enough_height() {
         let area = Rect::new(70, 1, 30, 28);
@@ -11098,6 +10979,7 @@ mod tests {
         ));
     }
 
+    mod flow;
     mod goal;
     mod inspect;
     mod model_pull;
@@ -13523,7 +13405,7 @@ mod tests {
             if dirty {
                 frames += 1;
                 app.last_frame_at = now;
-                app.workflow_graph.mark_clock_painted(at);
+                app.flow.mark_clock_painted(at);
             }
         }
         frames
@@ -13608,67 +13490,6 @@ mod tests {
         std::fs::remove_dir_all(&app.workspace_root).unwrap();
     }
 
-    /// `observatory_snapshot` with its execution started (and last active) at
-    /// `started`, so the FLOW rail shows an elapsed label.
-    fn observatory_snapshot_started(
-        phase: ocean_observatory::ExecutionPhase,
-        started: chrono::DateTime<chrono::Utc>,
-    ) -> ocean_observatory::ObservatorySnapshot {
-        let mut snapshot = observatory_snapshot(phase);
-        snapshot.nodes[0].started_at = started.to_rfc3339();
-        snapshot.nodes[0].last_activity_at = started.to_rfc3339();
-        snapshot
-    }
-
-    #[tokio::test]
-    async fn flow_rail_repaints_only_when_its_elapsed_labels_change() {
-        use ocean_observatory::ExecutionPhase::{Finished, Running};
-        let (start, wall) = (Instant::now(), chrono::Utc::now());
-        let mut app = quiet_app(start);
-
-        // Under an hour the label counts seconds (`30m05`): once a second.
-        let started = wall - chrono::Duration::minutes(30);
-        app.dispatch(Action::ObservatorySnapshot(Box::new(
-            observatory_snapshot_started(Running, started),
-        )));
-        assert!(app.flow_rail_visible());
-        app.workflow_graph.mark_clock_painted(wall);
-        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
-        assert!((9..=10).contains(&frames), "{frames} frames in 10 s");
-
-        // Past an hour it counts minutes (`2h00`): a long run, or one stuck
-        // queued, must not repaint an unchanged label every second.
-        let (start, wall) = (
-            start + Duration::from_secs(10),
-            wall + chrono::Duration::seconds(10),
-        );
-        let started = wall - chrono::Duration::seconds(2 * 3600 + 15);
-        app.dispatch(Action::ObservatorySnapshot(Box::new(
-            observatory_snapshot_started(Running, started),
-        )));
-        app.workflow_graph.mark_clock_painted(wall);
-        app.last_frame_at = start;
-        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(60));
-        assert!(
-            (1..=3).contains(&frames),
-            "the `2h01` flip plus at most the half-minute age refresh: {frames} in 60 s"
-        );
-
-        // A finished execution shows a fixed duration: nothing to tick.
-        let (start, wall) = (
-            start + Duration::from_secs(60),
-            wall + chrono::Duration::seconds(60),
-        );
-        app.dispatch(Action::ObservatorySnapshot(Box::new(
-            observatory_snapshot_started(Finished, wall),
-        )));
-        app.workflow_graph.mark_clock_painted(wall);
-        app.last_frame_at = start;
-        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
-        assert_eq!(frames, 0);
-        std::fs::remove_dir_all(&app.workspace_root).unwrap();
-    }
-
     #[test]
     fn unchanged_background_polls_do_not_repaint() {
         let mut app = offline_app();
@@ -13695,13 +13516,15 @@ mod tests {
         );
 
         // Host and factory cards draw only on the FLOW rail.
-        let host = Action::FlowHost(Some(Box::new(flow_host())));
+        let sample: crate::shell::flow_panel::HostStatus =
+            serde_json::from_value(serde_json::json!({ "available": true, "load1": 1.0 })).unwrap();
+        let host = Action::FlowHost(Some(Box::new(sample)));
         assert!(!app.flow_rail_visible());
         assert!(!app.action_repaints(&host));
         app.show_tree = true;
-        app.right_rail_mode = RightRailMode::Workflow;
+        app.right_rail_mode = RightRailMode::Flow;
         assert!(app.action_repaints(&host));
-        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
+        app.dispatch(host.clone());
         assert!(!app.action_repaints(&host), "same sample, same card");
         let factory = Action::FlowFactory(Some(crate::shell::flow_panel::FactoryCounts {
             working: 1,

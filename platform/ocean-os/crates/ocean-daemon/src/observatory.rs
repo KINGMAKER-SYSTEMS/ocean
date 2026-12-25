@@ -15,19 +15,16 @@
 //! - `GET /v1/observatory/replay` — ascending bounded JSON pages with
 //!   `next_after`/`has_more`/`complete` and 410 on retention-crossed ranges.
 //!
-//! V1 projection limits (Task 6 wires real daemon facts): the store's
-//! `execution_nodes` rows carry session/turn/request ids since F2, but the
-//! snapshot does not read them yet, so those wire fields are still empty
-//! strings, and the attention shelf is empty
-//! (no waiting-phase derivation exists at the projection layer). The wire
-//! shape itself is the accepted `ocean_observatory::snapshot` contract.
+//! The snapshot takes its ids from the store, which has none for a request. Its
+//! attention shelf is what `GET /v1/running` says needs a person, as ids and
+//! fixed codes: no title or other text of a chat may get in here.
 //!
 //! No public token-creation route exists here by design (manifest §3.4).
 
 use std::{convert::Infallible, path::Path, sync::Arc, time::Duration};
 
 use axum::{
-    extract::Query,
+    extract::{Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response, Sse},
     Json,
@@ -37,13 +34,13 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
 use ocean_observatory::{
-    AttentionItem, Correlation, Cursor, EventEnvelope, EventKind, EventPayload,
-    ObservatorySnapshot, ObservatoryStore, Producer, ProducerKind, ReplayEvent, ReplayMeta,
-    ReplayPage, RetentionPolicy, SnapshotEdge, SnapshotNode, Topology, TruthProvenance, Visibility,
+    Correlation, Cursor, EventEnvelope, EventKind, EventPayload, ObservatorySnapshot,
+    ObservatoryStore, Producer, ProducerKind, ReplayEvent, ReplayMeta, ReplayPage, RetentionPolicy,
+    SnapshotEdge, SnapshotNode, Topology, TruthProvenance, Visibility,
 };
 
 use crate::bus::SSE_KEEPALIVE_INTERVAL;
-use crate::observatory_auth::ObservatoryAuth;
+use crate::{observatory_auth::ObservatoryAuth, running, AppState};
 
 /// SSE standard resume header (no named constant in http 1.x).
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
@@ -333,6 +330,7 @@ pub(crate) struct SnapshotQuery {
 
 pub(crate) async fn snapshot(
     ObservatoryAuth(_principal): ObservatoryAuth,
+    State(state): State<AppState>,
     axum::Extension(services): axum::Extension<ObservatoryServices>,
     Query(query): Query<SnapshotQuery>,
 ) -> Response {
@@ -418,11 +416,9 @@ pub(crate) async fn snapshot(
                 execution_id: node.execution_id.clone(),
                 root_execution_id: node.root_execution_id,
                 parent_execution_id: node.parent_execution_id,
-                // V1 projection carries no session/turn/request columns yet;
-                // Task 6 wires real daemon facts. Empty, never fabricated.
-                session_id: String::new(),
-                turn_id: String::new(),
-                request_id: String::new(),
+                session_id: node.session_id,
+                turn_id: node.turn_id,
+                request_id: node.request_id,
                 phase: phase_from_projection(&node.phase),
                 producer: daemon_producer(),
                 truth: ocean_observatory::TruthProvenance::HostObserved,
@@ -439,15 +435,12 @@ pub(crate) async fn snapshot(
                 edge_id: edge.edge_id,
                 parent_execution_id: edge.parent_execution_id,
                 child_execution_id: edge.child_execution_id,
-                // The V1 edge projection stores no root column; leave empty
-                // rather than guessing (Task 6 wires real facts).
-                root_execution_id: String::new(),
+                root_execution_id: edge.root_execution_id,
                 created_at: edge.created_at,
                 truth: ocean_observatory::TruthProvenance::HostObserved,
             })
             .collect(),
-        // No waiting-phase derivation exists at the V1 projection layer.
-        attention: Vec::<AttentionItem>::new(),
+        attention: running::attention(&state).await,
     };
     let headers = observatory_headers(projection.watermark_cursor, &services.daemon_instance_id);
     (StatusCode::OK, headers, Json(snapshot)).into_response()
@@ -1044,6 +1037,10 @@ mod tests {
     }
 
     fn app(store: Arc<ObservatoryStore>) -> Router {
+        app_with(store, crate::tests::permission_test_state())
+    }
+
+    fn app_with(store: Arc<ObservatoryStore>, state: AppState) -> Router {
         let auth = ObservatoryAuthState::for_test(test_secret(), DAEMON_ID);
         Router::new()
             .route("/v1/observatory/snapshot", get(snapshot))
@@ -1051,6 +1048,7 @@ mod tests {
             .route("/v1/observatory/replay", get(replay))
             .layer(axum::Extension(auth))
             .layer(axum::Extension(services(store)))
+            .with_state(state)
     }
 
     fn store_with(events: &[EventEnvelope]) -> Arc<ObservatoryStore> {
@@ -1378,6 +1376,42 @@ mod tests {
         assert_eq!(nodes[0]["execution_id"], json!("e-1"));
         assert_eq!(nodes[0]["phase"], json!("running"));
         assert_eq!(nodes[0]["producer"]["id"], json!("ocean-daemon"));
+        assert_eq!(nodes[0]["session_id"], json!("s-1"));
+        assert_eq!(nodes[0]["turn_id"], json!("t-1"));
+        assert_eq!(nodes[0]["request_id"], json!("r-1"));
+    }
+
+    /// `GET /v1/running` names the same chat by its title.
+    #[tokio::test]
+    async fn the_snapshot_never_carries_a_title() {
+        const TITLE: &str = "Paint the lighthouse stripes";
+        let config = tempfile::tempdir().expect("tempdir");
+        let id = uuid::Uuid::new_v4();
+        let folder = config.path().join("sessions/coast");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let chat = json!({
+            "id": id, "created_ms": 1, "updated_ms": 2, "model": "fake-ok", "provider": "fake",
+            "title": TITLE, "client_type": "tui", "cwd": "/w/lighthouse", "messages": [],
+            "last_turn_status": "failed", "last_turn_error": "lighthouse not found",
+            "durable_turn": {
+                "request_id": id, "started_ms": 1, "prompt": TITLE,
+                "finished_ms": chrono::Utc::now().timestamp_millis(),
+            },
+        });
+        std::fs::write(folder.join(format!("{id}.json")), chat.to_string()).expect("chat");
+        let state = crate::tests::isolated_room_fixture_state(&config);
+        let axum::Json(list) = running::running(State(state.clone())).await.expect("list");
+        assert_eq!(list["needs_you"][0]["title"], TITLE);
+
+        let response = app_with(store_with(&[]), state)
+            .oneshot(authed("/v1/observatory/snapshot"))
+            .await
+            .expect("response");
+        let body = body_string(response).await;
+        assert!(!body.contains("lighthouse"), "{body}");
+        let body: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(body["attention"][0]["execution_id"], json!(id));
+        assert_eq!(body["attention"][0]["reason"], json!("execution_error"));
     }
 
     #[tokio::test]

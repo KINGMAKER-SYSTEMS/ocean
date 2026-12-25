@@ -80,8 +80,8 @@ each change to Surface.
 Contract:
 
 - Every package of the Ocean workspace is tested on Linux. `ocean-daemon`,
-  `ocean-runtime`, `ocean-hands` and `ocean-spawn` are tested on a Mac too when a
-  change may differ there. Development profiles, locked dependencies, read-only
+  `ocean-runtime`, `ocean-hands`, `ocean-spawn` and `ocean-walker` are tested on a
+  Mac too when a change may differ there. Development profiles, locked dependencies, read-only
   permissions and bounded jobs.
 - Scope selection: changes under `platform/ocean-os/` run the Ocean jobs; under
   `apps/ocean-surface/` the Surface jobs; what one compiles from the other, both.

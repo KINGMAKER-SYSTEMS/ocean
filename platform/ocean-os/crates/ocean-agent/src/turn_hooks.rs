@@ -1,23 +1,29 @@
-//! Tells the `TurnEnd` and `Notification` hooks of `ocean.toml` about a turn.
-//! They run beside Ocean: no turn waits for one.
+//! Listens to running turns, and tells the `TurnEnd` and `Notification` hooks of
+//! `ocean.toml` about them. The hooks run beside Ocean: no turn waits for one.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
     },
     time::Duration,
 };
 
 use anyhow::Context as _;
-use ocean_core::{classify_session, SessionId};
+use ocean_core::{classify_session, RequestId, SessionId};
 use ocean_hooks::{
     turn::{tell, News, Outcome, TurnPayload, Waiting},
     HookEvent, HooksConfig, PAYLOAD_VERSION,
 };
 use ocean_runtime::AgentEvent;
-use tokio::{runtime::Handle, sync::mpsc::UnboundedReceiver, task::spawn_blocking, time::timeout};
+use tokio::{
+    runtime::Handle,
+    sync::mpsc::UnboundedReceiver,
+    task::spawn_blocking,
+    time::{timeout, Instant},
+};
 use tokio_util::task::TaskTracker;
 
 use crate::{
@@ -25,15 +31,31 @@ use crate::{
     AgentRuntime, Settings, SettingsProblem,
 };
 
-/// How long a turn may give no sign of life before somebody is told.
+/// What silent means, for the `Notification` hooks and for `GET /v1/running`: a
+/// turn gave no sign of life for this long, and it does not wait for a person.
+/// `OCEAN_STUCK_SECONDS` sets another time.
 const SILENCE: Duration = Duration::from_secs(10 * 60);
+/// While a tool is at work, silence takes this many times longer. A long build
+/// often prints nothing.
+const TOOL_PATIENCE: u32 = 3;
+/// The tool that waits until somebody answers a form or a choice.
+const QUESTION_TOOL: &str = "component_wait";
 /// How long the hooks that still run may hold up the end of the daemon.
 const LAST_HOOKS: Duration = Duration::from_secs(5);
 
 impl AgentRuntime {
-    /// What the `Notification` hooks hear about the next turn of a session.
-    pub fn turn_notices(&self, session_id: SessionId) -> TurnNotices {
-        self.turn_hooks.notices(session_id, SILENCE)
+    /// Listens to a turn, for the `Notification` hooks and [`Self::turn_signs`].
+    pub fn turn_notices(&self, turn: RequestId, session_id: SessionId) -> TurnNotices {
+        self.turn_hooks
+            .notices(turn, session_id, self.turn_hooks.silence)
+    }
+
+    /// What was last heard of a turn. `None` unless it runs.
+    pub fn turn_signs(&self, turn: RequestId) -> Option<TurnSigns> {
+        let noticed = lock(&self.turn_hooks.turns)
+            .get(&turn)
+            .and_then(Weak::upgrade)?;
+        Some(noticed.signs())
     }
 
     /// Let the hooks of the last turns finish before the daemon exits, which
@@ -52,6 +74,9 @@ pub(crate) struct TurnHooks {
     config_dir: PathBuf,
     in_effect: Arc<Mutex<InEffect>>,
     running: TaskTracker,
+    silence: Duration,
+    /// The turns that run now.
+    turns: Arc<Mutex<HashMap<RequestId, Weak<NoticedTurn>>>>,
 }
 
 /// The hooks of the last file that could be read, and what is wrong with them
@@ -71,6 +96,12 @@ impl TurnHooks {
                 problems: settings.hook_problems(),
             })),
             running: TaskTracker::new(),
+            silence: std::env::var("OCEAN_STUCK_SECONDS")
+                .ok()
+                .and_then(|seconds| seconds.trim().parse().ok())
+                .filter(|seconds| *seconds > 0)
+                .map_or(SILENCE, Duration::from_secs),
+            turns: Arc::default(),
         }
     }
 
@@ -78,10 +109,7 @@ impl TurnHooks {
     /// While it is not TOML, the last ones stay in effect. A new mistake is
     /// logged, because `/health` shows only those of the start.
     pub(crate) fn config(&self) -> HooksConfig {
-        let mut in_effect = self
-            .in_effect
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut in_effect = lock(&self.in_effect);
         let now = Settings::load(&self.config_dir);
         let problems = now.hook_problems();
         let broken = now.broken();
@@ -144,15 +172,32 @@ impl TurnHooks {
         })
     }
 
-    pub(crate) fn notices(&self, session_id: SessionId, silence: Duration) -> TurnNotices {
-        TurnNotices(Arc::new(NoticedTurn {
+    pub(crate) fn notices(
+        &self,
+        turn: RequestId,
+        session_id: SessionId,
+        silence: Duration,
+    ) -> TurnNotices {
+        let noticed = Arc::new(NoticedTurn {
             hooks: self.clone(),
+            turn,
             session_id,
             silence,
-            asking: AtomicUsize::new(0),
+            heard: Mutex::new(Heard {
+                at: Instant::now(),
+                at_ms: ocean_protocol::now_ms(),
+                asking: 0,
+                calls: Vec::new(),
+            }),
             silence_told: AtomicBool::new(false),
-        }))
+        });
+        lock(&self.turns).insert(turn, Arc::downgrade(&noticed));
+        TurnNotices(noticed)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) struct Ended {
@@ -168,7 +213,7 @@ impl Drop for Ended {
     }
 }
 
-fn outcome(session: &Session) -> Option<Outcome> {
+pub(crate) fn outcome(session: &Session) -> Option<Outcome> {
     let status = session.last_turn_status.as_deref()?;
     // A stopped turn is saved as a failed one.
     if status == "failed" && session.last_turn_error.as_deref() == Some("cancelled") {
@@ -205,19 +250,52 @@ fn payload(session: &Session, news: News, until_ms: i64) -> Option<TurnPayload> 
     })
 }
 
-/// Tells the `Notification` hooks when one turn needs a person. Clones are about
-/// the same turn.
+/// Hears one turn, and tells the `Notification` hooks when it needs a person.
+/// Clones are about the same turn.
 #[derive(Debug, Clone)]
 pub struct TurnNotices(Arc<NoticedTurn>);
 
 #[derive(Debug)]
 struct NoticedTurn {
     hooks: TurnHooks,
+    turn: RequestId,
     session_id: SessionId,
     silence: Duration,
-    /// How many tools wait for a person now.
-    asking: AtomicUsize,
+    heard: Mutex<Heard>,
     silence_told: AtomicBool,
+}
+
+/// What a turn is doing, as far as it was heard.
+#[derive(Debug)]
+struct Heard {
+    /// When the last sign of life came: any event of the turn, or an answer to
+    /// it.
+    at: Instant,
+    at_ms: i64,
+    /// How many tools wait for a permission now.
+    asking: usize,
+    /// The tools at work, the last one to start at the end.
+    calls: Vec<Call>,
+}
+
+#[derive(Debug)]
+struct Call {
+    id: String,
+    tool: String,
+    since_ms: i64,
+}
+
+/// What a running turn is doing, for a list of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSigns {
+    pub last_heard_ms: i64,
+    /// The tool at work. The last one to start, if there are several.
+    pub tool: Option<String>,
+    /// The id of the call that waits for the answer to a form or a choice, and
+    /// since when.
+    pub question: Option<(String, i64)>,
+    /// See [`SILENCE`].
+    pub silent: bool,
 }
 
 /// A question that is open until this is dropped.
@@ -226,7 +304,64 @@ pub struct Asking(TurnNotices);
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        self.0 .0.asking.fetch_sub(1, SeqCst);
+        let mut heard = lock(&self.0 .0.heard);
+        heard.asking -= 1;
+        heard.sign();
+    }
+}
+
+impl Drop for NoticedTurn {
+    fn drop(&mut self) {
+        let mut turns = lock(&self.hooks.turns);
+        // A caller may have used the id again for a turn that still runs.
+        if turns
+            .get(&self.turn)
+            .is_some_and(|turn| turn.strong_count() == 0)
+        {
+            turns.remove(&self.turn);
+        }
+    }
+}
+
+impl Heard {
+    fn sign(&mut self) {
+        self.at = Instant::now();
+        self.at_ms = ocean_protocol::now_ms();
+    }
+
+    fn question(&self) -> Option<&Call> {
+        self.calls.iter().find(|call| call.tool == QUESTION_TOOL)
+    }
+
+    fn waits_for_a_person(&self) -> bool {
+        self.asking > 0 || self.question().is_some()
+    }
+
+    /// The silence that counts at the moment.
+    fn limit(&self, silence: Duration) -> Duration {
+        if self.calls.is_empty() {
+            silence
+        } else {
+            silence * TOOL_PATIENCE
+        }
+    }
+
+    fn is_silent(&self, silence: Duration) -> bool {
+        !self.waits_for_a_person() && self.at.elapsed() >= self.limit(silence)
+    }
+}
+
+impl NoticedTurn {
+    fn signs(&self) -> TurnSigns {
+        let heard = lock(&self.heard);
+        TurnSigns {
+            last_heard_ms: heard.at_ms,
+            tool: heard.calls.last().map(|call| call.tool.clone()),
+            question: heard
+                .question()
+                .map(|call| (call.id.clone(), call.since_ms)),
+            silent: heard.is_silent(self.silence),
+        }
     }
 }
 
@@ -234,7 +369,7 @@ impl TurnNotices {
     /// A tool waits until somebody allows it. While it does, the turn's silence
     /// is no news.
     pub fn ask_permission(&self) -> Asking {
-        self.0.asking.fetch_add(1, SeqCst);
+        lock(&self.0.heard).asking += 1;
         self.tell(Waiting::PermissionPrompt);
         Asking(self.clone())
     }
@@ -251,16 +386,46 @@ impl TurnNotices {
     }
 
     fn heard(&self, event: &AgentEvent) {
-        if let AgentEvent::ToolExecutionStart { tool_name, .. } = event {
-            if tool_name == "component_wait" {
-                self.tell(Waiting::Question);
+        let mut heard = lock(&self.0.heard);
+        heard.sign();
+        match event {
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                ..
+            } => {
+                let since_ms = heard.at_ms;
+                heard.calls.push(Call {
+                    id: tool_call_id.clone(),
+                    tool: tool_name.clone(),
+                    since_ms,
+                });
+                drop(heard);
+                if tool_name == QUESTION_TOOL {
+                    self.tell(Waiting::Question);
+                }
             }
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                heard.calls.retain(|call| call.id != *tool_call_id);
+            }
+            _ => {}
         }
     }
 
-    fn silent(&self) {
-        let turn = &self.0;
-        if turn.asking.load(SeqCst) == 0 && !turn.silence_told.swap(true, SeqCst) {
+    /// How long to wait for an event before [`Self::notice_silence`].
+    fn patience(&self) -> Duration {
+        let heard = lock(&self.0.heard);
+        let limit = heard.limit(self.0.silence);
+        if heard.waits_for_a_person() || self.0.silence_told.load(SeqCst) {
+            limit
+        } else {
+            limit.saturating_sub(heard.at.elapsed())
+        }
+    }
+
+    fn notice_silence(&self) {
+        let silent = lock(&self.0.heard).is_silent(self.0.silence);
+        if silent && !self.0.silence_told.swap(true, SeqCst) {
             self.tell(Waiting::Silent);
         }
     }
@@ -275,12 +440,17 @@ pub(crate) async fn next_event(
         return events.recv().await;
     };
     loop {
-        match timeout(notices.0.silence, events.recv()).await {
-            Ok(event) => {
-                event.iter().for_each(|event| notices.heard(event));
-                return event;
+        match timeout(notices.patience(), events.recv()).await {
+            Ok(Some(event)) => {
+                notices.heard(&event);
+                return Some(event);
             }
-            Err(_) => notices.silent(),
+            Ok(None) => {
+                // This try of the turn is over, and its tools with it.
+                lock(&notices.0.heard).calls.clear();
+                return None;
+            }
+            Err(_) => notices.notice_silence(),
         }
     }
 }

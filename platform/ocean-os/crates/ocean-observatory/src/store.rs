@@ -70,6 +70,9 @@ pub struct ExecutionNode {
     pub execution_id: String,
     pub root_execution_id: String,
     pub parent_execution_id: Option<String>,
+    pub session_id: String,
+    pub turn_id: String,
+    pub request_id: String,
     pub phase: String,
     pub created_at: String,
 }
@@ -78,6 +81,7 @@ pub struct ExecutionEdge {
     pub edge_id: String,
     pub parent_execution_id: String,
     pub child_execution_id: String,
+    pub root_execution_id: String,
     pub created_at: String,
 }
 #[derive(Debug, Clone)]
@@ -403,7 +407,7 @@ impl ObservatoryStore {
         let mut s = db.prepare(
             "SELECT execution_id,root_execution_id,parent_execution_id,
                     CASE WHEN turn_id='' AND phase IN ('admitted','running') THEN 'finished' ELSE phase END,
-                    created_at
+                    created_at,session_id,turn_id,request_id
              FROM execution_nodes",
         )?;
         let nodes = s
@@ -414,11 +418,15 @@ impl ObservatoryStore {
                     parent_execution_id: r.get(2)?,
                     phase: r.get(3)?,
                     created_at: r.get(4)?,
+                    session_id: r.get(5)?,
+                    turn_id: r.get(6)?,
+                    request_id: r.get(7)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut e = db.prepare(
-            "SELECT edge_id,parent_execution_id,child_execution_id,created_at FROM execution_edges",
+            "SELECT edge_id,parent_execution_id,child_execution_id,created_at,root_execution_id
+             FROM execution_edges",
         )?;
         let edges = e
             .query_map([], |r| {
@@ -427,6 +435,7 @@ impl ObservatoryStore {
                     parent_execution_id: r.get(1)?,
                     child_execution_id: r.get(2)?,
                     created_at: r.get(3)?,
+                    root_execution_id: r.get(4)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
