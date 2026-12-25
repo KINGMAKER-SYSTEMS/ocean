@@ -468,6 +468,25 @@ mod tests {
         assert_eq!(stops(StopMessages::SessionWithJobs(CHAT)), [5, 1, 2]);
     }
 
+    /// Opening the table stops what an older Ocean left beneath an ended message.
+    #[test]
+    fn a_restart_leaves_the_jobs_of_a_turn_that_it_cut_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        let message = SessionMessage {
+            state: SessionMessageState::Interrupted,
+            finished_ms: Some(1_500),
+            ..SessionMessage::new(RequestId::from_u128(5), Some(CHAT), 1_000)
+        };
+        store.insert(&message).unwrap();
+        let job = create(&store, 1, Some(5));
+        store.detach_job(job.id).unwrap();
+        drop(store);
+        let store = SessionMessageStore::open(&path).unwrap();
+        assert_eq!(store.get(job.id).unwrap().unwrap().cancel_ms, None);
+    }
+
     #[test]
     fn a_job_of_a_message_that_is_to_stop_stops_at_once() {
         let store = SessionMessageStore::open_in_memory().unwrap();

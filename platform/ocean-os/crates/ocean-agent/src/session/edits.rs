@@ -105,7 +105,7 @@ fn settled(path: &Path) -> PathBuf {
 fn edits_in(rows: &[Message]) -> Vec<(String, String)> {
     let mut unanswered: HashMap<String, VecDeque<SessionToolContext>> = HashMap::new();
     let mut edits = Vec::new();
-    for row in rows.iter().flat_map(tool_context_entries) {
+    for row in with_targets(rows).iter().flat_map(tool_context_entries) {
         let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
         if row.kind == "call" {
             calls.push_back(row);

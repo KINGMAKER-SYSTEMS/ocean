@@ -711,6 +711,16 @@ impl CapabilityRegistry {
         names
     }
 
+    /// The store that `read artifact://` resolves against for this session: that
+    /// of the first provider that owns one. `None` when the turn has artifacts
+    /// off or no session.
+    pub fn artifacts_for(&self, ctx: &SessionContext) -> Option<SharedArtifacts> {
+        let session_id = ctx.session_id.as_deref().filter(|_| ctx.artifacts)?;
+        self.providers
+            .iter()
+            .find_map(|provider| provider.artifacts_store(session_id))
+    }
+
     /// Flatten all providers' tools for this session, deduped by name
     /// (first-wins). The result is guaranteed to have unique tool names — the
     /// invariant the agent loop's dispatch map relies on.
@@ -734,39 +744,29 @@ impl CapabilityRegistry {
         // W3 — output-meta + artifact spill. When the turn's artifact capability
         // is on, wrap EVERY merged tool (built-ins + MCP) in a `SpillingTool`
         // decorator that truncates oversized text output with a notice and spills
-        // the full output to the session store. The store comes from the first
-        // provider that owns one (the built-in provider) so it's exactly the
-        // store `read` resolves `artifact://` against. Off (or no session / no
-        // store) → the toolset is returned byte-for-byte unchanged.
-        if ctx.artifacts {
-            if let Some(session_id) = &ctx.session_id {
-                if let Some(store) = self
-                    .providers
-                    .iter()
-                    .find_map(|p| p.artifacts_store(session_id))
-                {
-                    // Minimizer M2 (default-off gate): one per-turn pin budget
-                    // shared by this turn's wrappers. Only the surviving
-                    // built-in argv-mode `BashTool` receives the policy.
-                    let budget = ctx.minimization_enabled().then(PinBudget::default);
-                    out = out
-                        .into_iter()
-                        .map(|t| {
-                            let spill = match &budget {
-                                Some(budget) if is_builtin_argv_bash(&t) => {
-                                    SpillingTool::with_command_minimization(
-                                        t,
-                                        store.clone(),
-                                        budget.clone(),
-                                    )
-                                }
-                                _ => SpillingTool::new(t, store.clone()),
-                            };
-                            Arc::new(spill) as SharedTool
-                        })
-                        .collect();
-                }
-            }
+        // the full output to the session store. Off (or no session / no store) →
+        // the toolset is returned byte-for-byte unchanged.
+        if let Some(store) = self.artifacts_for(ctx) {
+            // Minimizer M2 (default-off gate): one per-turn pin budget
+            // shared by this turn's wrappers. Only the surviving
+            // built-in argv-mode `BashTool` receives the policy.
+            let budget = ctx.minimization_enabled().then(PinBudget::default);
+            out = out
+                .into_iter()
+                .map(|t| {
+                    let spill = match &budget {
+                        Some(budget) if is_builtin_argv_bash(&t) => {
+                            SpillingTool::with_command_minimization(
+                                t,
+                                store.clone(),
+                                budget.clone(),
+                            )
+                        }
+                        _ => SpillingTool::new(t, store.clone()),
+                    };
+                    Arc::new(spill) as SharedTool
+                })
+                .collect();
         }
         out
     }

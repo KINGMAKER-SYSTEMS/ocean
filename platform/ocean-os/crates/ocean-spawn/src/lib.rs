@@ -502,30 +502,45 @@ mod tests {
             return;
         };
 
+        // Dropping the runtime would wait for the hanging start, so nothing may
+        // unwind here, and no fault may keep this process forever.
+        std::panic::set_hook(Box::new(|panic| {
+            eprintln!("{panic}");
+            std::process::exit(101);
+        }));
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(120));
+            panic!("the daemon of this test does not come to its end");
+        });
+
         let daemon = std::process::id() as i32;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
+        let hang = move || {
+            let mut command = tokio_command("touch");
+            command.arg(&ran);
+            // SAFETY: these calls are allowed between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    // It hangs for as long as there is a daemon.
+                    while libc::getppid() == daemon {
+                        libc::poll(std::ptr::null_mut(), 0, 5);
+                    }
+                    Ok(())
+                });
+            }
+            let _ = Group::start(&mut command);
+        };
         runtime.block_on(async {
-            tokio::spawn(async move {
-                let mut command = tokio_command("touch");
-                command.arg(ran);
-                // SAFETY: these calls are allowed between fork and exec.
-                unsafe {
-                    command.pre_exec(move || {
-                        // It hangs for as long as there is a daemon.
-                        while libc::getppid() == daemon {
-                            libc::poll(std::ptr::null_mut(), 0, 5);
-                        }
-                        Ok(())
-                    });
-                }
-                let _ = Group::start(&mut command);
-            });
+            // More than once, because a start can also fail: macOS sometimes ends a
+            // process between fork and exec.
             while running().starting == 0 {
-                sleep(Duration::from_millis(5)).await;
+                let hang = hang.clone();
+                tokio::spawn(async move { hang() });
+                sleep(Duration::from_millis(200)).await;
             }
             for _ in 0..8 {
                 let (mut child, mut group) = Group::start(&mut tokio_command("true")).unwrap();

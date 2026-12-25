@@ -38,6 +38,11 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   `ocean-agent`'s turn-scoped inbox registry. The inbox registration supplies
   the accepting turn ID. Follow the two owning devlogs for focused fixtures.
 - `ocean-agent-sdk::shared_session` (OMP MP01) is the shared-session authority contract: ordered `view`/`control` grants, a disclosure policy whose default is read-only, a closed three-command guest allowlist (`prompt`, `steer`, `cancel`), and `Authority::evaluate` as the single gate a host applies to every guest frame (protocol, share, participant, grant, policy, exact live turn). A `GuestFrame` names a share and never a session; no wire value exists for tool approval, model change or any other host-only mutation. It owns no transport, relay, admission or route; see `docs/specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`.
+- `ocean-agent-sdk::turn_notes` defines what Ocean writes into a turn's user
+  message before the prompt: the undone changes, the `[workspace: ...]` line and
+  how to drop both, together with the session goal, for a reader of saved messages.
+  ocean-agent writes them; ocean-agent, ocean-runtime and ocean-tui read past
+  them. Verify `cargo test --locked -p ocean-agent-sdk turn_notes`.
 - `ocean-agent-sdk::execution_kernel` (OMP EX01) owns the bounded private
   Python/JavaScript wire and per-cell callback gate. The runtime owns callback
   dispatch, permissions and the originating tool catalog. The execution

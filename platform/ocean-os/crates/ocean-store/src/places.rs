@@ -20,6 +20,9 @@ pub struct Places {
     /// files, extensions, the browser profile and which devices may come in are
     /// not in it, and neither is `session-index.db`: the daemon makes that again
     /// from the chats, and compares it with them each time it reads it.
+    ///
+    /// `needs-you-seen.json` is missing until every Ocean in use skips a name that
+    /// it does not know. Those from before #2694 refuse the whole copy.
     pub items: Vec<Source>,
 }
 
@@ -45,7 +48,6 @@ impl Places {
             in_config("permission_mode_pref", Kind::File),
             in_config("yolo_pref", Kind::File),
             in_config("last_model", Kind::File),
-            in_config("needs-you-seen.json", Kind::File),
         ];
         Ok(Self {
             config: config.to_owned(),

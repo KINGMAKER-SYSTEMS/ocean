@@ -124,6 +124,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     tx.execute_batch(COMPLETE)?;
     tx.execute_batch(super::jobs::DDL)?;
     tx.commit()?;
+    // An older Ocean ends a message without looking at what is beneath it. Jobs go on
+    // beneath a turn that was cut off. If this fails, nothing of it stays and the store opens all the same.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let left_open = "?1 AND kind <> 'job' AND parent_id IN (
+        SELECT id FROM session_messages
+        WHERE state IN ('cancelled', 'interrupted') OR (state = 'failed' AND reason = 'deadline')
+    )";
+    let now = chrono::Utc::now().timestamp_millis();
+    if stop_on(&tx, left_open, WITHOUT_JOBS, true, now).is_ok() {
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1140,6 +1151,53 @@ mod tests {
         assert_eq!((running.state, running.cancel_ms), (Running, Some(100)));
         assert_eq!(running.stopped(), Some((Failed, SessionMessage::DEADLINE)));
         assert_eq!(store.due(100).unwrap().stopped, []);
+    }
+
+    /// The version before knows nothing of what is beneath a message.
+    #[test]
+    fn opening_the_store_stops_what_an_older_ocean_left_beneath_an_ended_message() {
+        use SessionMessageState::{Cancelled, Queued, Running};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        let ends = [
+            ("interrupted", "unknown_outcome", Cancelled),
+            ("cancelled", "cancelled", Cancelled),
+            ("failed", "deadline", Cancelled),
+            ("failed", "error", Queued),
+            ("done", "completed", Queued),
+        ];
+        for (parent, (state, reason, _)) in (1..).zip(ends) {
+            store.insert(&queued(parent, parent, 10)).unwrap();
+            // The daemon decides about a running one when it starts.
+            let (child, grandchild, running) = (parent + 10, parent + 20, parent + 30);
+            for (id, above, state) in [
+                (child, parent, Queued),
+                (grandchild, child, Queued),
+                (running, child, Running),
+            ] {
+                let mut row = queued(id, id, 20);
+                (row.state, row.parent_id) = (state, Some(RequestId::from_u128(above)));
+                store.insert(&row).unwrap();
+            }
+            let parent = RequestId::from_u128(parent).to_string();
+            let end = "UPDATE session_messages SET state = ?2, reason = ?3, finished_ms = 30 WHERE id = ?1";
+            store
+                .conn
+                .execute(end, params![parent, state, reason])
+                .unwrap();
+        }
+        drop(store);
+
+        let store = SessionMessageStore::open(&path).unwrap();
+        for (parent, (ending, reason, expected)) in (1..).zip(ends) {
+            for id in [parent + 10, parent + 20] {
+                assert_eq!(state(&store, id).0, expected, "{ending}, {reason}");
+            }
+            let running = row(&store, parent + 30);
+            assert_eq!(running.state, Running, "{ending}, {reason}");
+            assert_eq!(running.cancel_ms.is_some(), expected == Cancelled);
+        }
     }
 
     #[test]
