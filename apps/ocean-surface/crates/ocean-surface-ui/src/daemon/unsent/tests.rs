@@ -1687,7 +1687,9 @@ fn a_message_on_its_way_can_be_stopped_whatever_the_turn_before_does() {
     world.send("and that", &[]);
     world.answer("cancel");
     world.lose("load");
+    world.lose("load");
     assert_eq!(world.sends(), Some(true));
+    assert!(!world.daemon.streaming.get_untracked());
     assert!(world.daemon.can_stop());
     world.stop();
     assert!(!world.daemon.can_stop());
