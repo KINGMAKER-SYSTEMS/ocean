@@ -66,6 +66,8 @@ _SESSION_NS = uuid.UUID("6f9b1e2a-0c3d-5a7b-8e4f-1a2b3c4d5e6f")
 DAEMON_TIMEOUT = float(os.environ.get("OCEAN_DAEMON_TIMEOUT", "900"))
 # The pauses before a request goes again, the same as in every other client.
 PAUSES = (1, 2, 4, 8)
+# The states of a message that has not ended.
+OPEN = ("queued", "running", "waiting")
 # How long the daemon may take for an answer that it does not hold back.
 ANSWER_LIMIT = 15
 # How long one request waits for news about a turn. The daemon's own limit is 55.
@@ -168,7 +170,7 @@ def run_turn(turn: dict[str, Any]) -> dict[str, Any]:
         held = min(HELD_SECONDS, int(left) + 1)
         status, message = request("GET", f"{path}?wait={held}&after={rev}", limit=held + ANSWER_LIMIT)
         if status == 200 and "state" in message:
-            if message["state"] not in ("queued", "running", "waiting"):
+            if message["state"] not in OPEN:
                 return ended(message)
             pauses = iter(PAUSES)
             if message.get("rev") != rev:
@@ -179,22 +181,28 @@ def run_turn(turn: dict[str, Any]) -> dict[str, Any]:
             return failed("unknown", message.get("error"))
         time.sleep(next(pauses, PAUSES[-1]))
     late = f"no answer after {DAEMON_TIMEOUT:.0f}s"
-    if stop_turn(turn):
-        return failed("timeout", f"{late}, so the turn was stopped")
-    return failed("timeout", f"{late}, and the daemon could not be told to stop the turn. It may "
-                  f"still run, or go on when the daemon is back, in session {turn['session_id']}. "
-                  "Look there before you send the command again")
+    stopped = stop_turn(turn)
+    if stopped is None:
+        return failed("timeout", f"{late}, and the daemon could not be told to stop the turn. It may "
+                      f"still run, or go on when the daemon is back, in session {turn['session_id']}. "
+                      "Look there before you send the command again")
+    if not stopped:
+        # It has just ended by itself.
+        status, message = request("GET", path)
+        if status == 200 and message.get("state") not in (None, *OPEN):
+            return ended(message)
+    return failed("timeout", f"{late}, so the turn was stopped")
 
 
-def stop_turn(turn: dict[str, Any]) -> bool:
-    """Stop the turn. Returns whether the daemon knows it."""
+def stop_turn(turn: dict[str, Any]) -> bool | None:
+    """Stop the turn. False if there was nothing to stop, None if the daemon does not answer."""
     for pause in (*PAUSES, None):
-        status, _ = request("POST", f"/v1/requests/{turn['message_id']}/cancel", {})
+        status, answer = request("POST", f"/v1/requests/{turn['message_id']}/cancel", {})
         if status == 200:
-            return True
+            return answer.get("ok") is not False
         if pause is not None:
             time.sleep(pause)
-    return False
+    return None
 
 
 def ended(message: dict[str, Any]) -> dict[str, Any]:

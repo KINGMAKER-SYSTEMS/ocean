@@ -27,6 +27,7 @@ class FakeOcean:
         self.refusal = None      # (status, error)
         self.end = {'state': 'done', 'result': {'text': 'the answer\n', 'truncated': False,
                                                 'usage': {'input': 7}, 'wall_ms': 12}}
+        self.ended = None        # how the turn ends right before it is told to stop
         self.transcript = []
         self.turns = {}          # message id -> request
         self.requests = []       # (method, path, body)
@@ -77,7 +78,8 @@ class FakeOcean:
         if kind == 'sessions':
             return 200, {'ok': True, 'session': {'transcript': self.transcript}}
         if kind == 'requests':
-            return 200, {'ok': True}
+            self.end = self.ended or self.end
+            return 200, {'ok': not self.ended}
         return 404, {'ok': False, 'error': 'message_not_found'}
 
     def posted(self):
@@ -218,6 +220,13 @@ class RunTests(unittest.TestCase):
         turn, = self.ocean.turns
         self.assertEqual([r[:2] for r in self.ocean.requests[-2:]],
                          [('POST', f'/v1/requests/{turn}/cancel')] * 2)
+
+    def test_a_turn_that_ends_just_before_it_is_stopped_gives_its_answer(self):
+        self.ocean.ended, self.ocean.end = self.ocean.end, {'state': 'running'}
+        with mock.patch.object(router, 'DAEMON_TIMEOUT', 0.2):
+            code, printed = self.run_command()
+        self.assertEqual((code, printed['ok']), (0, True))
+        self.assertIn('the answer', self.sent[0][2])
 
     def test_a_turn_that_cannot_be_stopped_may_still_run(self):
         self.ocean.end = {'state': 'running'}

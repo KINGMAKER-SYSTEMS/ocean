@@ -37,6 +37,7 @@ MAX_OUTPUT_CHARS = 200_000
 # A mesh message always gets the same turn id, so a seat runs it once however often it is handled.
 TURN_IDS = uuid.UUID("5d0f3c7e-9a41-5b8d-8f26-3e7c1b9a4d60")
 PAUSES = (1, 2, 4, 8)  # before a request goes again, the same as in every other client
+OPEN = ("queued", "running", "waiting")  # states of a message that has not ended
 ANSWER_LIMIT = 15      # seconds a seat may take for an answer that it does not hold back
 HELD_SECONDS = 50      # one request waits this long for news about a turn; Ocean's own limit is 55
 
@@ -245,14 +246,14 @@ def start_turn(seat, turn):
 
 
 def stop_turn(seat, turn_id):
-    """Stop a turn. Returns whether the seat knows it."""
+    """Stop a turn. False if there was nothing to stop, None if the seat does not answer."""
     for pause in (*PAUSES, None):
-        s, _ = ask_seat(seat, "POST", f"/v1/requests/{turn_id}/cancel", {})
+        s, answer = ask_seat(seat, "POST", f"/v1/requests/{turn_id}/cancel", {})
         if s == 200:
-            return True
+            return answer.get("ok") is not False
         if pause is not None:
             time.sleep(pause)
-    return False
+    return None
 
 
 def run_on_seat(seat, msg, mid, timeout, default_cwd):
@@ -278,7 +279,7 @@ def run_on_seat(seat, msg, mid, timeout, default_cwd):
         s, m = ask_seat(seat, "GET", f"/v1/messages/{turn['message_id']}?wait={held}&after={rev}",
                         limit=held + ANSWER_LIMIT)
         if s == 200 and "state" in m:
-            if m["state"] not in ("queued", "running", "waiting"):
+            if m["state"] not in OPEN:
                 return turn_result(seat, m)
             pauses = iter(PAUSES)
             if m.get("rev") != rev:
@@ -288,8 +289,14 @@ def run_on_seat(seat, msg, mid, timeout, default_cwd):
         elif s is not None and 400 <= s < 500:
             return {"status": "error", "error": f"the seat does not know the turn any more: {m.get('error')}"}
         time.sleep(next(pauses, PAUSES[-1]))
-    if not stop_turn(seat, turn["message_id"]):
+    stopped = stop_turn(seat, turn["message_id"])
+    if stopped is None:
         return None
+    if not stopped:
+        # It has just ended by itself.
+        s, m = ask_seat(seat, "GET", f"/v1/messages/{turn['message_id']}")
+        if s == 200 and m.get("state") not in (None, *OPEN):
+            return turn_result(seat, m)
     return {"status": "error", "session": turn["session_id"],
             "error": f"no answer after {timeout}s, so the turn was stopped"}
 
@@ -330,6 +337,7 @@ class Agent:
         self.busy = {}          # seat name -> message id being run
         self.owed = []          # claimed turns that go on once their seat answers
         self.handled = set()    # message ids this process has claimed or skipped
+        self.unsure = set()     # message ids whose claim got no answer
         self.lock = threading.Lock()
         self.last_beat = 0.0
 
@@ -403,6 +411,20 @@ class Agent:
                 self.owed.remove(owed)
                 self.start(*owed)
 
+    def claim(self, day, mid, claim):
+        """Claim a message. Returns whether it is ours. A write without an answer may have arrived, so the
+        next pass writes again, and looks whose claim is there."""
+        path = f"results/{day}/{mid}.json"
+        try:
+            ours = self.bedrock.put(path, claim, create_only=True)
+            if not ours and mid in self.unsure:
+                ours = (self.bedrock.get(path) or {}).get("agent") == self.started
+        except Exception:
+            self.unsure.add(mid)
+            raise
+        self.unsure.discard(mid)
+        return ours
+
     def occupy(self, seat_name, mid):
         """One turn per seat at a time. Returns whether the seat was free or has this turn already."""
         with self.lock:
@@ -419,7 +441,7 @@ class Agent:
             done = set(self.bedrock.list(f"results/{day}"))
             for name in sorted(names):
                 mid = name[:-5] if name.endswith(".json") else name
-                if mid in self.handled or name in done:
+                if mid in self.handled or (name in done and mid not in self.unsure):
                     continue
                 msg = self.bedrock.get(f"inbox/{self.device}/{day}/{name}")
                 if not msg:
@@ -442,10 +464,15 @@ class Agent:
                     continue
                 if not self.occupy(seat_name, mid):
                     continue  # picked up on a later poll
-                self.handled.add(mid)
-                if not self.bedrock.put(f"results/{day}/{mid}.json", claim, create_only=True):
-                    with self.lock:
-                        self.busy.pop(seat_name, None)
+                ours = False
+                try:
+                    ours = self.claim(day, mid, claim)
+                    self.handled.add(mid)
+                finally:
+                    if not ours:
+                        with self.lock:
+                            self.busy.pop(seat_name, None)
+                if not ours:
                     continue
                 self.log(f"{mid} claimed for {seat_name} from {msg.get('from')}")
                 self.start(day, mid, msg, claim, seat_name)

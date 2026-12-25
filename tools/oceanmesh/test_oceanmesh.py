@@ -98,6 +98,7 @@ class FakeOcean:
         self.refusal = None      # (status, error)
         self.end = {'state': 'done', 'result': {'text': 'the answer\n', 'truncated': False,
                                                 'usage': {'input': 7}, 'wall_ms': 12}}
+        self.ended = None        # how the turn ends right before it is told to stop
         self.transcript = []
         self.turns = {}          # message id -> request
         self.requests = []       # (method, path, body)
@@ -153,7 +154,8 @@ class FakeOcean:
         if kind == 'sessions':
             return 200, {'ok': True, 'session': {'transcript': self.transcript}}
         if kind == 'requests':
-            return 200, {'ok': True}
+            self.end = self.ended or self.end
+            return 200, {'ok': not self.ended}
         return 404, {'ok': False, 'error': 'message_not_found'}
 
     def posted(self):
@@ -226,9 +228,16 @@ class RunOnSeatTests(unittest.TestCase):
                          [("POST", f"/v1/requests/{turn}/cancel")] * 2)
 
 
+    def test_a_turn_that_ends_just_before_it_is_stopped_gives_its_answer(self):
+        self.ocean.ended, self.ocean.end = self.ocean.end, {"state": "running"}
+        result = self.handle(timeout=0.2)
+        self.assertEqual((result["status"], result["stdout"]), ("done", "the answer\n"))
+
+
 class FakeBedrock:
     def __init__(self):
         self.files = {}
+        self.broken = None  # "before" or "after": a claim gets no answer, before or after it is saved
 
     def list(self, path):
         return [name[len(path) + 1:] for name in self.files if name.startswith(path + "/")]
@@ -239,7 +248,11 @@ class FakeBedrock:
     def put(self, path, obj, create_only=False):
         if create_only and path in self.files:
             return False
-        self.files[path] = obj
+        broken, self.broken = self.broken if create_only else None, None if create_only else self.broken
+        if broken != "before":
+            self.files[path] = obj
+        if broken:
+            raise OSError("no answer")
         return True
 
 
@@ -283,6 +296,20 @@ class AgentTests(unittest.TestCase):
 
     def prompts(self):
         return [turn["prompt"] for turn in self.ocean.turns.values()]
+
+    def test_a_claim_without_an_answer_is_made_again(self):
+        for broken in ("before", "after"):
+            with self.subTest(broken=broken):
+                mid = self.send(f"030000-{broken}", broken)
+                agent = self.agent(broken, "a")
+                agent.handled.add(self.mid)
+                self.bedrock.broken = broken
+                with self.assertRaises(OSError):
+                    agent.poll()
+                self.assertEqual(agent.busy, {})
+                agent.poll()
+                self.wait(lambda: (self.result(mid) or {}).get("status") == "done")
+                self.assertEqual(self.prompts().count(broken), 1)
 
     def test_the_next_agent_gets_the_answer_of_a_turn_that_goes_on(self):
         end, self.ocean.end = self.ocean.end, {"state": "running"}
