@@ -1,0 +1,15 @@
+{
+  "fix": "#2514",
+  "fault": "An agent whose list of tools had a wrong name ran all the same, with every tool or without the missing one.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "files": {
+    "agents/reader/instructions.md": "You read.\n",
+    "agents/reader/agent.toml": "description = \"reads\"\ntools = [\"read\", \"raed\"]\n"
+  },
+  "steps": [
+    {"turn": {"agent": "reader"}},
+    {"event": {"type": "turn_finished", "status": "failed", "error": {"has": ["reader", "raed"]}}}
+  ],
+  "test": ["true"]
+}

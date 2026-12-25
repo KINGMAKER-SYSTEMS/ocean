@@ -1,0 +1,15 @@
+{
+  "fix": "#900",
+  "fault": "A spent daily quota of Gemini was asked again and again, although only the next day helps.",
+  "prompt": "Do the task.",
+  "model": "google/gemini-9",
+  "logins": ["google", "glm"],
+  "env": {"OCEAN_PROVIDER_FALLBACK": "glm/glm-5.4", "OCEAN_RETRY_BASE_BACKOFF_MS": "1"},
+  "steps": [
+    {"reply": {"status": 429, "body": {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [
+      {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}
+    ]}}}},
+    {"expect": {"provider": "glm"}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}
