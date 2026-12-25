@@ -1234,8 +1234,8 @@ fn a_program_that_gave_no_answer_is_tried_when_nothing_else_is_ready() {
 
     let grok = state_from_provider_config(provider_config(ProviderId::Grok, "grok-4.7", false));
     let mut readiness = grok.provider_config.readiness();
-    let choose = |readiness: &ProviderReadiness, vars: &[(&str, &str)]| {
-        let control = PromptControl::yolo(false);
+    let any = || PromptControl::yolo(false);
+    let choose = |readiness: &ProviderReadiness, control: PromptControl, vars: &[(&str, &str)]| {
         let env = provider_env(vars);
         AgentRuntime::stand_in_for(grok.clone(), readiness, &env, &control, None)
             .map(|state| state.provider_config.selection.provider)
@@ -1247,12 +1247,17 @@ fn a_program_that_gave_no_answer_is_tried_when_nothing_else_is_ready() {
     let provider = String::from("grok");
     readiness.ok = false;
     readiness.error = Some(ProviderConfigError::NativeCliNoAnswer { provider });
-    assert_eq!(choose(&readiness, &claude), Ok(ProviderId::ClaudeCode));
-    assert_eq!(choose(&readiness, &[]), Ok(ProviderId::Grok));
+    let claude_code = Ok(ProviderId::ClaudeCode);
+    assert_eq!(choose(&readiness, any(), &claude), claude_code);
+    assert_eq!(choose(&readiness, any(), &[]), Ok(ProviderId::Grok));
+    // Whoever asked for this model alone still gets it.
+    let mut exact = any();
+    exact.exact_model = true;
+    assert_eq!(choose(&readiness, exact, &claude), Ok(ProviderId::Grok));
 
     let provider = String::from("grok");
     readiness.error = Some(ProviderConfigError::NativeCliUnavailable { provider });
-    assert!(choose(&readiness, &[]).is_err());
+    assert!(choose(&readiness, any(), &[]).is_err());
 }
 
 // A degraded primary with NO ready alternate anywhere yields a clear

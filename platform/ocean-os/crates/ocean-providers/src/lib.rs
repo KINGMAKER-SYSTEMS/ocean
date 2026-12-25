@@ -6921,6 +6921,13 @@ mod native_readiness_tests {
             assert_eq!(status.unready, UnreadyReason::Unauthenticated.into());
             let unavailable = provider_readiness(&cfg, NativeCliStatus::Unavailable);
             assert_eq!(unavailable.unready, UnreadyReason::CliUnavailable.into());
+            let silent = provider_readiness(&cfg, NativeCliStatus::NoAnswer);
+            assert!(!silent.ok);
+            assert_eq!(silent.unready, UnreadyReason::CliUnavailable.into());
+            assert!(matches!(
+                silent.error,
+                Some(ProviderConfigError::NativeCliNoAnswer { .. })
+            ));
             let spent = provider_readiness(&cfg, NativeCliStatus::OutOfCredit);
             assert!(!spent.ok);
             assert!(spent
