@@ -1830,8 +1830,8 @@ impl App {
                 _ => {}
             }
         }
-        // The startup chooser is modal and owns input until the operator selects
-        // a destination. Resume is its nested modal.
+        // The startup chooser is modal until the operator selects a destination or
+        // begins to type. Resume is its nested modal.
         if self.resume_open {
             match evt {
                 CrosstermEvent::Key(k) => self.resume_key(k),
@@ -1852,6 +1852,10 @@ impl App {
             match evt {
                 // Whoever types or pastes here writes a message.
                 CrosstermEvent::Paste(_) => self.launch_open = false,
+                CrosstermEvent::Key(k) if quits(&k) => {
+                    self.should_quit = true;
+                    return;
+                }
                 CrosstermEvent::Key(k) if starts_a_message(&k) => self.launch_open = false,
                 CrosstermEvent::Key(k) => return self.launch_key(k),
                 CrosstermEvent::Mouse(m) => return self.launch_mouse(m),
@@ -2143,7 +2147,7 @@ impl App {
                     return;
                 }
             }
-            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+            if quits(&k) {
                 self.should_quit = true;
                 return;
             }
@@ -9092,6 +9096,10 @@ fn truncate_cells(raw: &str, max_width: usize) -> String {
     out
 }
 
+fn quits(key: &crossterm::event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q')
+}
+
 /// Whether this key on the start card is the beginning of a message. A space is not: it
 /// opens the chosen line.
 fn starts_a_message(key: &crossterm::event::KeyEvent) -> bool {
@@ -12241,6 +12249,13 @@ mod tests {
         chosen.on_crossterm(key_event(KeyCode::Char(' ')));
         assert!(chosen.resume_open, "a space opens the chosen line");
         assert_eq!(chosen.chat.composer_text(), "");
+
+        let mut left = launch_app();
+        left.on_crossterm(CrosstermEvent::Key(key_with_modifiers(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(left.should_quit);
     }
 
     #[test]
