@@ -1,7 +1,10 @@
 # @kingmaker-systems/ocean
 
 Prebuilt Ocean binaries (`ocean` TUI + `ocean-daemon`) for macOS arm64,
-published to GitHub Packages by the tag-triggered release workflow.
+published to GitHub Packages by the tag-triggered release workflow. The daemon has the
+web app for connected devices inside: type `/connect` in `ocean` to use it from a phone
+or another laptop
+([how](../../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md#connect-a-phone-or-laptop)).
 
 ## One-time setup (each teammate)
 

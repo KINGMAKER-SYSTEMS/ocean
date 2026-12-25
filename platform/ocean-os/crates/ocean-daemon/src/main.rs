@@ -1067,7 +1067,10 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route("/v1/devices", get(devices::routes::list))
-        .route("/v1/devices/access", post(devices::routes::access))
+        .route(
+            "/v1/devices/access",
+            get(devices::routes::look).post(devices::routes::access),
+        )
         .route(
             "/v1/devices/codes",
             post(devices::routes::make_code).delete(devices::routes::cancel_code),
@@ -2299,6 +2302,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/mcp/servers",
         "POST /v1/debug/{operation}",
         "GET /v1/devices",
+        "GET /v1/devices/access",
         "POST /v1/devices/access",
         "POST /v1/devices/codes",
         "DELETE /v1/devices/codes",
@@ -2507,6 +2511,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/mcp/servers",
             "POST /v1/debug/{operation}",
             "GET /v1/devices",
+            "GET /v1/devices/access",
             "POST /v1/devices/access",
             "POST /v1/devices/codes",
             "DELETE /v1/devices/codes",
@@ -2621,6 +2626,9 @@ struct HealthEnvelope {
     /// it names a section and a line, never what the file says.
     #[serde(default)]
     settings_problems: Vec<ocean_agent::SettingsProblem>,
+    /// Whether this Ocean has the web app for connected devices. Additive.
+    #[serde(default)]
+    web_app: bool,
 }
 
 /// The additive `tts` object of `GET /health`. `provider` is the first usable
@@ -2726,6 +2734,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
         problems: copies::problems(),
         settings_problems: state.runtime.settings_problems(),
+        web_app: state.door.has_app(),
     })
 }
 
@@ -35375,17 +35384,17 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 192 = 158 (through local background Ollama preloading, #1026) plus
+        // 193 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
-        // seven owner routes for connected devices, the four routes of
+        // eight owner routes for connected devices, the four routes of
         // session_inspect, the tool server list, GET /v1/host-sessions, the list of
         // running turns with the route that takes an entry off it, the two message
         // reads, the two message cancels and the two undo routes.
         assert_eq!(
             banner.len(),
-            192,
+            193,
             "route baseline changed; review the manifest"
         );
 
