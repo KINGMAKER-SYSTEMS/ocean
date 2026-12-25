@@ -21,8 +21,8 @@ use std::{
 use crate::{home_dir_with, ProviderId, ThinkingLevel};
 
 /// Tests wait longer: a loaded machine can take seconds to start a script.
-const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
-const STATUS_OUTPUT_LIMIT: u64 = 32 * 1024;
+pub(crate) const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
+pub(crate) const STATUS_OUTPUT_LIMIT: u64 = 32 * 1024;
 /// How long a probe's result stands. Some CLIs reach their service to answer
 /// (`grok models` takes seconds on a slow link), and the catalog asks once
 /// per provider several times per request. Signing in or out through the CLI
@@ -282,12 +282,12 @@ fn command_name(provider: &ProviderId) -> Option<&'static str> {
 }
 
 /// Why a program said nothing.
-enum Silence {
+pub(crate) enum Silence {
     CannotStart,
     TookTooLong,
 }
 
-fn bounded_cli_output(
+pub(crate) fn bounded_cli_output(
     executable: &Path,
     args: &[&str],
     deadline: Duration,
@@ -392,12 +392,12 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
     #[cfg(unix)]
-    fn script(path: &Path, body: &str) {
+    pub(crate) fn script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -406,7 +406,7 @@ mod tests {
     /// Serializes stub-CLI tests. A fork that runs while another test still
     /// holds a stub open for writing makes its exec fail with ETXTBSY, which
     /// the probe reads as Unavailable.
-    fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }

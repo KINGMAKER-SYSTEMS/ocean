@@ -132,6 +132,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   counts as finished for `end_turn` and as cut off for `max_tokens`. Any other
   reason fails the turn, also one Ocean does not know, which is what Grok's guide
   asks of callers.
+- A native CLI never gets an option that its installed help does not name
+  (`ocean_providers::native_cli_abilities`). `--effort` and `--stream-partial-output`
+  are left out; without any other the program does not start, since a missing
+  `--sandbox` must never mean a run without one. While the help is not read yet, the
+  options go out as they always did. A new option that Ocean can do without belongs
+  in the arguments only when the help is known and names it.
 - A native parser skips an event it does not know and logs its cleaned name once.
   A run that prints something else than events, ends without a result, or exits
   with an error Ocean cannot explain lists those names and what the CLI's

@@ -7,7 +7,9 @@
 //! command its approval check would ask about. Cursor and Antigravity remain
 //! unrestricted delegations.
 use crate::{types::*, AssistantMessageEventStream, Error, Result};
-use ocean_providers::split_antigravity_effort;
+use ocean_providers::{
+    native_cli_abilities, native_cli_version, split_antigravity_effort, NativeAbilities,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,6 +88,13 @@ fn turn_failure(text: &str, generic: &str) -> Error {
     )
 }
 
+/// The program of `provider`, and what Ocean knows about its version so far.
+fn installed(provider: &str) -> Result<(PathBuf, Option<NativeAbilities>)> {
+    let path = executable(provider)?;
+    let abilities = native_cli_abilities(&path);
+    Ok((path, abilities))
+}
+
 fn executable(provider: &str) -> Result<PathBuf> {
     let name = match provider {
         "grok" => "grok",
@@ -122,70 +131,81 @@ fn executable_file(path: &Path) -> bool {
     }
 }
 
+/// Options a run can do without: `--effort` then leaves the program its default.
+const DISPENSABLE: [&str; 2] = ["--effort", "--stream-partial-output"];
+
+/// The arguments of a run. An option that the help of the installed version does not
+/// name is never sent: a dispensable one is left out, and without another the program
+/// does not start, because the sandbox can depend on it. While Ocean does not know the
+/// version, it sends them all.
 fn args(
     provider: &str,
     model: &str,
     effort: Option<&str>,
     cwd: &Path,
     prompt: &str,
+    abilities: Option<&NativeAbilities>,
 ) -> Result<Vec<String>> {
     let cwd = cwd
         .to_str()
         .ok_or_else(|| Error::Other("native CLI requires UTF-8 cwd".into()))?;
-    let mut args: Vec<String> = match provider {
-        "grok" => [
-            "--output-format",
-            "streaming-json",
-            "--cwd",
-            cwd,
-            "--permission-mode",
-            GROK_PERMISSION_MODE,
-            "--sandbox",
-            GROK_SANDBOX,
-            "--no-memory",
-            "--no-subagents",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        "cursor" => [
-            "--output-format",
-            "stream-json",
-            "--stream-partial-output",
-            "--workspace",
-            cwd,
-            "--force",
-            "--trust",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        "antigravity" => [
-            "--add-dir",
-            cwd,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--disable-slash-commands",
-            "--dangerously-skip-permissions",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
+    let mut options: Vec<(&str, Option<&str>)> = match provider {
+        "grok" => vec![
+            ("--output-format", Some("streaming-json")),
+            ("--cwd", Some(cwd)),
+            ("--permission-mode", Some(GROK_PERMISSION_MODE)),
+            ("--sandbox", Some(GROK_SANDBOX)),
+            ("--no-memory", None),
+            ("--no-subagents", None),
+        ],
+        "cursor" => vec![
+            ("--output-format", Some("stream-json")),
+            ("--stream-partial-output", None),
+            ("--workspace", Some(cwd)),
+            ("--force", None),
+            ("--trust", None),
+        ],
+        "antigravity" => vec![
+            ("--add-dir", Some(cwd)),
+            ("--input-format", Some("stream-json")),
+            ("--output-format", Some("stream-json")),
+            ("--disable-slash-commands", None),
+            ("--dangerously-skip-permissions", None),
+        ],
         _ => return Err(Error::UnsupportedProvider(provider.into())),
     };
     if model != "auto" {
-        args.extend(["--model".into(), model.into()]);
+        options.push(("--model", Some(model)));
     }
-    if let Some(effort) = effort {
-        args.extend(["--effort".into(), effort.into()]);
+    if effort.is_some() {
+        options.push(("--effort", effort));
     }
     if provider == "grok" {
-        args.extend(["--prompt-file".into(), prompt.into()]);
+        options.push(("--prompt-file", Some(prompt)));
     } else if provider == "cursor" {
         // Cursor consumes piped stdin in print mode. Never expose history in argv.
-        args.push("-p".into());
+        options.push(("-p", None));
+    }
+    let mut args = vec![];
+    for (option, value) in options {
+        if let Some(installed) = abilities.filter(|abilities| !abilities.names(option)) {
+            let version = installed.version.as_deref().unwrap_or("unknown");
+            if !DISPENSABLE.contains(&option) {
+                return Err(Error::Other(format!(
+                    "the installed {provider} CLI has no {option}, which Ocean needs; \
+                     its version is {version}"
+                )));
+            }
+            tracing::warn!(
+                provider,
+                version,
+                option,
+                "native CLI runs without an option"
+            );
+            continue;
+        }
+        args.push(option.to_owned());
+        args.extend(value.map(str::to_owned));
     }
     Ok(args)
 }
@@ -197,14 +217,7 @@ async fn cli_version(cli: &Path) -> Option<String> {
     ask.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
     let answer = tokio::time::timeout(Duration::from_secs(2), ask.output());
     let answer = answer.await.ok()?.ok()?;
-    let version: String = String::from_utf8_lossy(&answer.stdout)
-        .lines()
-        .next()?
-        .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(80)
-        .collect();
-    (!version.trim().is_empty()).then_some(version)
+    native_cli_version(&answer.stdout)
 }
 
 /// The error text for a run that gave neither an answer nor a reason Ocean can
@@ -784,14 +797,14 @@ pub async fn stream(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<AssistantMessageEventStream> {
-    stream_with_executable(model, context, options, executable)
+    stream_with_executable(model, context, options, installed)
 }
 
 fn stream_with_executable(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
-    executable: impl FnOnce(&str) -> Result<PathBuf>,
+    installed: impl FnOnce(&str) -> Result<(PathBuf, Option<NativeAbilities>)>,
 ) -> Result<AssistantMessageEventStream> {
     if !cfg!(unix) {
         return Err(Error::UnsupportedProvider(
@@ -841,7 +854,7 @@ fn stream_with_executable(
     } else {
         prompt
     };
-    let cli = executable(&model.provider)?;
+    let (cli, abilities) = installed(&model.provider)?;
     let mut cmd = Command::new(&cli);
     if antigravity {
         for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "OCEAN_GOOGLE_API_KEY"] {
@@ -854,7 +867,14 @@ fn stream_with_executable(
         model.id.clone()
     };
     let effort = effort_option(model, options);
-    let args = args(&model.provider, &model_id, effort, cwd, prompt_path)?;
+    let args = args(
+        &model.provider,
+        &model_id,
+        effort,
+        cwd,
+        prompt_path,
+        abilities.as_ref(),
+    )?;
     cmd.args(args)
         .current_dir(cwd)
         .stdin(if antigravity || model.provider == "cursor" {
@@ -1062,7 +1082,8 @@ mod tests {
             ..Default::default()
         };
         let mut stream =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(cli)).unwrap();
+            stream_with_executable(&model, &Context::default(), &options, |_| Ok((cli, None)))
+                .unwrap();
         let mut snapshots = vec![];
         let mut failed = false;
         while let Some(event) = stream.next().await {
@@ -1093,6 +1114,7 @@ mod tests {
                 None,
                 Path::new("/tmp/project with spaces"),
                 "--help",
+                None,
             )
             .unwrap();
             if provider == "grok" {
@@ -1109,6 +1131,7 @@ mod tests {
                 Some("low"),
                 Path::new("/tmp"),
                 "hello",
+                None,
             )
             .unwrap();
             assert!(a.windows(2).any(|a| a == ["--model", "test-model"]));
@@ -1186,7 +1209,7 @@ exit 17
         let run = || {
             stream_with_executable(&model, &context, &options, |provider| {
                 assert_eq!(provider, "antigravity");
-                Ok(agy.clone())
+                Ok((agy.clone(), None))
             })
             .unwrap()
         };
@@ -1366,9 +1389,10 @@ exit 17
                 format!("#!/bin/sh\nif [ \"$1\" = --version ]; then {version}; exit; fi\n{run}\n");
             fs::write(&grok, script).unwrap();
             fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
-            let events =
-                stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                    .unwrap();
+            let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+                Ok((grok.clone(), None))
+            })
+            .unwrap();
             let error = events.try_collect::<Vec<_>>().await.unwrap_err();
             assert_eq!(error.to_string(), expected);
         }
@@ -1723,12 +1747,13 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             reasoning: Some(ThinkingLevel::High),
             ..Default::default()
         };
-        let events =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
+        let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok((grok.clone(), None))
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
         let Some(AssistantMessageEvent::Done { reason, message }) = events.last() else {
             panic!("{events:?}");
         };
@@ -1762,7 +1787,7 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
         };
         let events = stream_with_executable(&model, &Context::default(), &options, |provider| {
             assert_eq!(provider, "grok");
-            Ok(grok.clone())
+            Ok((grok.clone(), None))
         })
         .unwrap();
         let text = events
@@ -1798,9 +1823,10 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             native_cli_cwd: Some(cwd.clone()),
             ..Default::default()
         };
-        let events =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                .unwrap();
+        let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok((grok.clone(), None))
+        })
+        .unwrap();
         let text = events
             .try_collect::<Vec<_>>()
             .await
@@ -1834,9 +1860,10 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             native_cli_cwd: Some(cwd.clone()),
             ..Default::default()
         };
-        let events =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                .unwrap();
+        let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok((grok.clone(), None))
+        })
+        .unwrap();
         let text = tokio::time::timeout(Duration::from_secs(10), events.try_collect::<Vec<_>>())
             .await
             .expect("failure must not wait for descendant EOF")
@@ -1856,6 +1883,7 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             None,
             Path::new("/tmp"),
             "/tmp/ocean-native-x.txt",
+            None,
         )
         .unwrap();
         assert!(!a.contains(&"--include-partial-messages".into()));
@@ -1868,8 +1896,51 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
     }
 
     #[test]
+    fn an_option_that_the_installed_help_does_not_name_is_never_sent() {
+        let help = |text: &str| NativeAbilities::from_help(Some("7.1".into()), text).unwrap();
+        let grok = include_str!("../../../ocean-providers/tests/fixtures/grok_1.0.116_help.txt");
+        let agy = include_str!("../../../ocean-providers/tests/fixtures/agy_1.6.1_help.txt");
+        let run = |provider, abilities: Option<&NativeAbilities>| {
+            let cwd = Path::new("/tmp");
+            args(
+                provider,
+                "a-model",
+                Some("low"),
+                cwd,
+                "/tmp/p.txt",
+                abilities,
+            )
+        };
+        for (provider, text) in [("grok", grok), ("antigravity", agy)] {
+            let all = run(provider, None).unwrap();
+            assert_eq!(run(provider, Some(&help(text))).unwrap(), all, "{provider}");
+        }
+
+        let mut without_effort = run("grok", None).unwrap();
+        let effort = without_effort.iter().position(|a| a == "--effort").unwrap();
+        without_effort.drain(effort..effort + 2);
+        let old = help(&grok.replace("[aliases: --effort]", ""));
+        assert_eq!(run("grok", Some(&old)).unwrap(), without_effort);
+
+        let old = help(&grok.replace("      --sandbox <PROFILE>", ""));
+        let error = "the installed grok CLI has no --sandbox, which Ocean needs; \
+                     its version is 7.1";
+        assert_eq!(run("grok", Some(&old)).unwrap_err().to_string(), error);
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        let model = Model::openai_compat("grok", "auto", "", 100, 100);
+        let started = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok(("/never/started".into(), Some(old)))
+        });
+        assert_eq!(started.err().unwrap().to_string(), error);
+    }
+
+    #[test]
     fn grok_always_runs_in_its_kernel_sandbox() {
-        let a = args("grok", "auto", None, Path::new("/tmp"), "/tmp/p.txt").unwrap();
+        let a = args("grok", "auto", None, Path::new("/tmp"), "/tmp/p.txt", None).unwrap();
         assert!(!a.contains(&"--always-approve".into()));
         assert!(a.windows(2).any(|w| w == ["--sandbox", "enabled"]));
         assert!(a
@@ -2069,7 +2140,8 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
         for provider in ["grok", "cursor"] {
             let model = Model::openai_compat(provider, "auto", "", 100, 100);
             let events =
-                stream_with_executable(&model, &context, &options, |_| Ok(cli.clone())).unwrap();
+                stream_with_executable(&model, &context, &options, |_| Ok((cli.clone(), None)))
+                    .unwrap();
             let _ = events.collect::<Vec<_>>().await;
             let received = fs::read_to_string(cwd.join("prompt")).unwrap();
             assert!(received.len() <= 98_000, "{} bytes", received.len());

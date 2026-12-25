@@ -18380,6 +18380,12 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_list_preserves_picker_shape_and_readiness_fields() {
+        // The programs of this computer are not started.
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_list_preserves_picker_shape_and_readiness_fields",
+        ) {
+            return;
+        }
         let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let state = permission_test_state();
         let (provider, model) = state.runtime.current_model();
@@ -18402,13 +18408,14 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            11,
-            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, agent fallback and exact model"
+            12,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, native abilities, agent fallback and exact model"
         );
         assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
         assert_eq!(top["exact_model"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
+        assert_eq!(top["native_cli_abilities"], json!({}));
         let native = top["native_cli_status"]
             .as_object()
             .expect("native status metadata");
@@ -18527,6 +18534,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_lists_provider_logins_without_credentials() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_provider_logins_without_credentials",
+        ) {
+            return;
+        }
         let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let auth_file = dir.path().join("auth.json");
@@ -18917,6 +18929,77 @@ exit 1
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["native_cli_status"]["grok"], "out of credit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_catalog_says_what_an_installed_program_can_do_without_waiting_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_says_what_an_installed_program_can_do_without_waiting_for_it",
+        ) {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let grok = bin.path().join("grok");
+        // Its help waits for the first list, at most two seconds.
+        std::fs::write(
+            &grok,
+            r#"#!/bin/sh
+case "$*" in
+    models) echo grok-4.7 ;;
+    --version) echo 'grok 9.1' ;;
+    --help)
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [ -e "${0%/*}/listed" ] && break
+            /bin/sleep 0.1
+        done
+        echo '  -r, --resume <ID>  Go on' ;;
+    *) exit 9 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", bin.path());
+
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .with_state(permission_test_state());
+        let abilities = async || {
+            let request = persistent_room_http_request(
+                app.clone(),
+                axum::http::Method::GET,
+                "/v1/models",
+                None,
+                false,
+            );
+            let (status, _, body) = request.await;
+            assert_eq!(status, StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["native_cli_status"]["grok"], "signed in");
+            body["native_cli_abilities"].clone()
+        };
+        assert_eq!(abilities().await, json!({}));
+        std::fs::write(bin.path().join("listed"), "").unwrap();
+        let known = async {
+            loop {
+                let abilities = abilities().await;
+                if abilities != json!({}) {
+                    return abilities;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let known = tokio::time::timeout(limit, known).await;
+        assert_eq!(
+            known.expect("the help is read"),
+            json!({"grok": {
+                "version": "grok 9.1", "resume": true, "step_limit": false, "effort": false,
+                "tool_server": false, "many_messages": false, "asks_first": false,
+            }})
+        );
     }
 
     #[cfg(unix)]
@@ -19376,6 +19459,7 @@ esac
                 "current",
                 "exact_model",
                 "models",
+                "native_cli_abilities",
                 "native_cli_sandbox",
                 "native_cli_status",
                 "ok",

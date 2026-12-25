@@ -46,6 +46,14 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
+- `src/native_abilities.rs` reads what the installed version of such a CLI can do from its
+  `--version` and `--help`. A name counts only where the help lists it as an option, a
+  command or an alias. `native_cli_abilities` never waits: a thread asks the program, and
+  until it has answered the result is `None`. An answer belongs to the path and its
+  modification time, and is renewed after ten minutes, because the `agy` of Homebrew is a
+  wrapper that stays the same when the program behind it updates itself. The fixtures in
+  `tests/fixtures` are the real help of Grok 1.0.116 and `agy` 1.6.1; tests start stubs only.
+  Verify with `cargo test --locked -p ocean-providers native_abilities`.
 
 ## Local Contracts
 
