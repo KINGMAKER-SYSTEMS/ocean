@@ -43,13 +43,10 @@ impl AgentTool for BrowserCaptureNetworkTool {
         #[cfg(feature = "legacy-chromium")]
         {
             let cap = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-            self.ctx
-                .lazy
-                .get()
-                .await?
-                .start_netcap(cap)
-                .await
-                .map_err(|e| e.to_string())?;
+            let browser = self.ctx.lazy.get().await?;
+            let capture = browser.start_netcap(cap).await.map_err(|e| e.to_string())?;
+            let captures = &self.ctx.lazy.inner.captures;
+            captures.begun(self.ctx.chat.as_deref(), capture);
             Ok(active_result("network capture started in every tab"))
         }
         #[cfg(not(feature = "legacy-chromium"))]
