@@ -417,6 +417,9 @@ name = "tracker"                                  # ASCII letters, digits and "-
 url = "https://tools.example.com/mcp"             # or `command` and `args` for a program
 headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 # env = ["TRACKER_TOKEN"]                         # for a program: the variables it may see
+# client_id = "1234.5678"                         # instead of `headers`, for a sign-in in the browser:
+# callback_port = 3118                            #   http://localhost:3118/callback is registered with the id
+# scopes = ["search:read"]                        #   ask for these rights, not for those the server suggests
 # timeout_secs = 1800                             # one call; default 600
 # tools = ["get_*"]                               # offer only these
 # deny_tools = ["get_secret*"]                    # never offer these; wins over `tools`
@@ -424,6 +427,7 @@ headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 ```
 
 - Values of variables come from the daemon's environment, or else from `<config_dir>/tools.env`. A header may hold only `${NAME}`, with a word like `Bearer` before it; anything else is refused. A program gets a basic environment (`PATH`, `HOME`, language, temporary folder and the like) and the variables in its `env`, nothing more. If it relied on another variable of the daemon, name that one in `env`.
+- A server without `headers` that wants a login is `needs_sign_in`. A sign-in in the browser gives Ocean a login for exactly this address, with the sign-in server that the tool server names. Most sign-in servers take up Ocean by themselves; `client_id` and `callback_port` are for the others. The logins are in `<config_dir>/mcp-logins.json`, readable only by the daemon's user. A login goes only to its own server, over HTTPS (HTTP only on this machine) and never along a redirect. Ocean renews it when it expires. If the sign-in server refuses that, the login is removed and the server needs a sign-in again. An entry whose `url` changes needs its own.
 - An entry that cannot work (two with one name, `__` in a name, no address) is refused by itself. The others run. `settings_problems` in `/health` and in the list of servers says what is wrong and in which line, and a refused server with a usable name is listed as `down`.
 - Servers connect side by side in the background. A turn waits up to 10 seconds for one that is still starting. If its agent names a tool of that server, it waits until the first attempt has ended (30 seconds at most) and then runs without the tool. One that is down is tried again after 1 second, doubling to 5 minutes, and `tools.env` is read anew each time.
 - A server that is down keeps its tools, so running chats keep their cached prompt. A call then fails with the reason and the time of the next try. Ocean never repeats a call that may have run.

@@ -21,12 +21,14 @@
 //! - [`config`] — [`McpServerConfig`](config::McpServerConfig) for `[[mcp.server]]`
 //! - [`servers`] — [`McpServers`](servers::McpServers): the configured servers,
 //!   their connections and their state, as one capability provider
+//! - [`login`] — the sign-in to a server in the browser, and the saved logins
 //! - [`project`] — a server that a project brings along, for one turn
 
 mod backoff;
 pub mod client;
 pub mod config;
 pub mod jsonrpc;
+pub mod login;
 pub mod project;
 pub mod result;
 pub mod servers;
@@ -35,6 +37,7 @@ pub mod transport;
 
 pub use client::{McpClient, McpToolDef, PROTOCOL_VERSION};
 pub use config::{is_server_name, McpServerConfig, McpTransportKind};
+pub use login::{Logins, SignIn};
 pub use result::McpCallResult;
 pub use servers::{McpServers, ServerStatus};
 pub use transport::{HttpTransport, McpTransportError, StdioTransport, Transport};

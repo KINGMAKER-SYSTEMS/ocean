@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ocean_mcp::{McpServers, ServerStatus};
+use ocean_mcp::{Logins, McpServers, ServerStatus};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -36,11 +36,11 @@ impl ConfiguredServers {
     /// environment, or else from `tools.env`, read anew at each attempt.
     pub(crate) fn start(config_dir: &Path, settings: &Settings) -> Self {
         let env_dir = config_dir.to_owned();
-        let servers = McpServers::new(move |name| {
-            std::env::var(name)
-                .ok()
-                .or_else(|| crate::load_tools_env(&env_dir).remove(name))
-        });
+        let lookup = move |name: &str| {
+            let given = std::env::var(name).ok();
+            given.or_else(|| crate::load_tools_env(&env_dir).remove(name))
+        };
+        let servers = McpServers::new(lookup, Logins::in_dir(config_dir));
         let configured = Self {
             config_dir: config_dir.to_owned(),
             state_dir: settings.state_dir.clone(),

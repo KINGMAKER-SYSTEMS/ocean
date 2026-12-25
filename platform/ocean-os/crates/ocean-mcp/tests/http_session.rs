@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, post};
 use axum::{Json, Router};
 use futures_util::{stream, StreamExt};
-use ocean_mcp::{McpClient, McpServerConfig, McpServers, ServerStatus};
+use ocean_mcp::{Logins, McpClient, McpServerConfig, McpServers, ServerStatus};
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Barrier};
@@ -244,6 +244,10 @@ async fn on_post(
     }
 }
 
+fn no_logins() -> Logins {
+    Logins::in_dir("no-such-folder".as_ref())
+}
+
 fn config(address: &str) -> McpServerConfig {
     McpServerConfig {
         name: "fake".into(),
@@ -253,7 +257,7 @@ fn config(address: &str) -> McpServerConfig {
 }
 
 async fn tools(config: &McpServerConfig) -> (McpServers, HashMap<String, SharedTool>) {
-    let servers = McpServers::new(|_| None);
+    let servers = McpServers::new(|_| None, no_logins());
     servers.apply(vec![config.clone()], Default::default());
     let tools = tools_of(&servers).await;
     (servers, tools)
@@ -545,7 +549,7 @@ async fn servers_connect_side_by_side_and_stand_in_the_order_of_their_names() {
         config.name = name.into();
         configs.push(config);
     }
-    let servers = McpServers::new(|_| None);
+    let servers = McpServers::new(|_| None, no_logins());
     servers.apply(configs, Default::default());
     let expected = ["a", "b", "c"].map(|s| [format!("mcp__{s}__one"), format!("mcp__{s}__two")]);
     assert_eq!(names_of(&servers).await, expected.concat());
@@ -559,7 +563,7 @@ async fn a_slow_server_holds_up_a_turn_for_ten_seconds_and_nobody_else() {
     let mut slow = config(&serve(slow).await.1);
     slow.name = "slow".into();
     let (_fake, address) = serve(Fake::new("2025-06-18")).await;
-    let servers = McpServers::new(|_| None);
+    let servers = McpServers::new(|_| None, no_logins());
     servers.apply(vec![slow, config(&address)], Default::default());
 
     let asked = std::time::Instant::now();
@@ -618,10 +622,11 @@ async fn a_header_goes_with_every_request_and_a_refused_login_is_named() {
     config.headers.insert("Authorization".into(), login);
     let token = Arc::new(Mutex::new(None));
     let known = token.clone();
-    let servers = McpServers::new(move |name| {
+    let lookup = move |name: &str| {
         let token: Option<&str> = *known.lock().unwrap();
         token.filter(|_| name == "TOKEN").map(str::to_string)
-    });
+    };
+    let servers = McpServers::new(lookup, no_logins());
     servers.apply(vec![config], Default::default());
 
     let status = wait_for_state(&servers, "down").await;
@@ -666,7 +671,7 @@ async fn a_login_is_never_sent_along_a_redirect() {
         .with_state(fake.clone());
     let mut config = config(&(listen(app).await + "/mcp"));
     config.headers.insert("X-Key".into(), "${KEY}".into());
-    let servers = McpServers::new(|_| Some("value".into()));
+    let servers = McpServers::new(|_| Some("value".into()), no_logins());
     servers.apply(vec![config], Default::default());
     let reason = wait_for_state(&servers, "down").await.reason.unwrap();
     assert!(reason.contains("redirects to"), "{reason}");
@@ -696,7 +701,7 @@ async fn an_error_names_neither_the_address_nor_the_command() {
     let gone = format!("http://{}{PATH}", listener.local_addr().unwrap());
     drop(listener);
     let login = moved.replace("http://", "HTTP://user:PATHSECRET@");
-    let all = McpServers::new(|_| None);
+    let all = McpServers::new(|_| None, no_logins());
     all.apply(
         vec![
             named("login", Some(login)),

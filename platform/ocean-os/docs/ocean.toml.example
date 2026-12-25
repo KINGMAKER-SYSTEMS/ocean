@@ -38,6 +38,18 @@
 # tools = ["get_*", "list_*", "search_*"]
 # deny_tools = ["*_secret_*"]
 
+# A server with a `url` and no `headers` may want you to sign in with a browser.
+# GET /v1/mcp/servers then says `needs_sign_in`. The login is kept in
+# mcp-logins.json next to this file and renewed by itself. Some servers know Ocean
+# only by an id and an address that you register there. Leave the three settings
+# out for the others.
+# [[mcp.server]]
+# name = "chat"
+# url = "https://tools.example.com/mcp"
+# client_id = "1234.5678"
+# callback_port = 3118        # register http://localhost:3118/callback
+# scopes = ["search:read"]    # ask for less than the server suggests
+
 [[mcp.server]]
 name = "brave"
 command = "npx"

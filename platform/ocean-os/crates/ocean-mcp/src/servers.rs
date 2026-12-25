@@ -16,16 +16,17 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Duration, Instant};
 
 use crate::backoff::Backoff;
 use crate::client::{McpClient, McpToolDef, McpUnavailable};
 use crate::config::McpServerConfig;
+use crate::login::{Logins, SignIn};
 use crate::tool::{self, ToolSpec};
 use crate::transport::{
     http_failure_status, turned_away, HttpTransport, SessionEnded, StdioTransport, Transport,
@@ -47,6 +48,13 @@ const MAX_REASON: usize = 500;
 /// Finds the value of an environment variable for a server.
 type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Where the secrets of the servers are.
+#[derive(Clone)]
+struct Secrets {
+    lookup: Lookup,
+    logins: Logins,
+}
+
 /// What is known about one server now.
 pub(crate) struct State {
     pub(crate) status: Status,
@@ -60,7 +68,8 @@ pub(crate) enum Status {
     /// The first attempt to connect with these settings is under way.
     Starting,
     Ready(Arc<McpClient>),
-    /// The server wants a login and none is configured.
+    /// The server wants a login, the settings have none, and there is none from a
+    /// sign-in that still counts.
     NeedsSignIn,
     Down {
         error: anyhow::Error,
@@ -187,7 +196,7 @@ impl ServerStatus {
 /// All configured servers, sorted by name.
 pub struct McpServers {
     servers: Mutex<BTreeMap<String, Server>>,
-    lookup: Lookup,
+    secrets: Secrets,
 }
 
 impl std::fmt::Debug for McpServers {
@@ -199,11 +208,28 @@ impl std::fmt::Debug for McpServers {
 impl McpServers {
     /// No servers yet. `lookup` finds the values of the variables they name. It
     /// is asked again at every attempt to connect, so a corrected value counts.
-    pub fn new(lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+    pub fn new(
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        logins: Logins,
+    ) -> Self {
+        let lookup = Arc::new(lookup);
         Self {
             servers: Mutex::default(),
-            lookup: Arc::new(lookup),
+            secrets: Secrets { lookup, logins },
         }
+    }
+
+    /// Start to sign in to the server `name`, whether or not it has a login.
+    pub async fn sign_in(&self, name: &str) -> Result<SignIn> {
+        let (config, signed_in) = {
+            let servers = self.servers.lock().unwrap();
+            let server = servers.get(name).filter(|server| server.refused.is_none());
+            let server = server.context("there is no tool server of this name in use")?;
+            (server.config.clone(), server.signed_in.clone())
+        };
+        SignIn::begin(&config, &self.secrets.logins, signed_in)
+            .await
+            .with_context(|| format!("cannot sign in to the tool server `{name}`"))
     }
 
     /// Run exactly these servers from now on. `refused` are the names of entries
@@ -221,7 +247,7 @@ impl McpServers {
                 Some(server) if server.refused.is_none() && server.config == config => server,
                 old => {
                     let tools = old.and_then(|old| old.tools_under(&config));
-                    Server::start(config, tools, self.lookup.clone())
+                    Server::start(config, tools, self.secrets.clone())
                 }
             };
             servers.insert(name, server);
@@ -308,6 +334,8 @@ struct Server {
     config: McpServerConfig,
     /// Why the entry cannot be used.
     refused: Option<String>,
+    /// There is a new login: connect again.
+    signed_in: Arc<Notify>,
     state: watch::Receiver<State>,
 }
 
@@ -325,6 +353,7 @@ impl Server {
         Self {
             config: old.map(|old| old.config).unwrap_or_default(),
             refused: Some(why),
+            signed_in: Arc::default(),
             state,
         }
     }
@@ -341,37 +370,44 @@ impl Server {
         Some(Arc::new(limited.collect()))
     }
 
-    fn start(config: McpServerConfig, tools: Option<ToolList>, lookup: Lookup) -> Self {
+    fn start(config: McpServerConfig, tools: Option<ToolList>, secrets: Secrets) -> Self {
         let status = if config.enabled {
             Status::Starting
         } else {
             Status::Off
         };
         let (tell, state) = watch::channel(State { status, tools });
+        let signed_in = Arc::new(Notify::new());
         if config.enabled {
-            let config = config.clone();
+            let (config, signed_in) = (config.clone(), signed_in.clone());
             tokio::spawn(async move {
                 tokio::select! {
                     _ = tell.closed() => {}
-                    _ = keep_connected(&config, &lookup, &tell) => {}
+                    _ = keep_connected(&config, &secrets, &signed_in, &tell) => {}
                 }
             });
         }
         Self {
             config,
             refused: None,
+            signed_in,
             state,
         }
     }
 }
 
 /// Connect to a server, and again whenever the connection is lost, without end.
-async fn keep_connected(config: &McpServerConfig, lookup: &Lookup, state: &watch::Sender<State>) {
+async fn keep_connected(
+    config: &McpServerConfig,
+    secrets: &Secrets,
+    signed_in: &Notify,
+    state: &watch::Sender<State>,
+) {
     let server = &config.name;
     let mut backoff = Backoff::default();
     loop {
         let mut held = Duration::ZERO;
-        let error = match connect(config, lookup).await {
+        let error = match connect(config, secrets).await {
             Ok((client, tools)) => {
                 tracing::info!(%server, tools = tools.len(), "MCP server ready");
                 let since = Instant::now();
@@ -379,10 +415,15 @@ async fn keep_connected(config: &McpServerConfig, lookup: &Lookup, state: &watch
                     status: Status::Ready(client.clone()),
                     tools: Some(tools),
                 });
-                let Some(error) = watch_connection(config, client, state).await else {
-                    // The server is there, perhaps started anew, and calls are
+                let lost = tokio::select! {
+                    lost = watch_connection(config, client, state) => lost,
+                    // Perhaps as somebody else, for whom there are other tools.
+                    _ = signed_in.notified() => None,
+                };
+                let Some(error) = lost else {
+                    // The server is there, perhaps started anew, and calls may be
                     // waiting. Each of them brings us here twice at most.
-                    tracing::info!(%server, "MCP server forgot the session; opening a new one");
+                    tracing::info!(%server, "opening a new session with the MCP server");
                     backoff = Backoff::default();
                     continue;
                 };
@@ -399,7 +440,7 @@ async fn keep_connected(config: &McpServerConfig, lookup: &Lookup, state: &watch
             "MCP server is down"
         );
         let refused = http_failure_status(&error) == Some(401);
-        let status = if refused && config.headers.is_empty() {
+        let status = if refused && !config.has_login() {
             Status::NeedsSignIn
         } else {
             Status::Down {
@@ -412,11 +453,21 @@ async fn keep_connected(config: &McpServerConfig, lookup: &Lookup, state: &watch
             }
         };
         state.send_modify(|state| state.status = status);
-        sleep(pause).await;
+        tokio::select! {
+            _ = sleep(pause) => {}
+            _ = signed_in.notified() => {
+                backoff = Backoff::default();
+                state.send_modify(|state| state.status = Status::Starting);
+            }
+        }
     }
 }
 
-async fn connect(config: &McpServerConfig, lookup: &Lookup) -> Result<(Arc<McpClient>, ToolList)> {
+async fn connect(
+    config: &McpServerConfig,
+    secrets: &Secrets,
+) -> Result<(Arc<McpClient>, ToolList)> {
+    let lookup = &secrets.lookup;
     let (env, missing) = config.resolve_env(|name| lookup(name));
     if !missing.is_empty() {
         tracing::warn!(
@@ -429,7 +480,18 @@ async fn connect(config: &McpServerConfig, lookup: &Lookup) -> Result<(Arc<McpCl
         let transport: Box<dyn Transport + Send> = match config.address() {
             Some(address) => {
                 let headers = config.resolve_headers(|name| lookup(name))?;
-                Box::new(HttpTransport::open(address, headers, !config.web_search)?)
+                let login = if config.has_login() {
+                    None
+                } else {
+                    secrets.logins.find(address)?
+                };
+                let follow_redirects = !config.web_search;
+                Box::new(HttpTransport::open(
+                    address,
+                    headers,
+                    login,
+                    follow_redirects,
+                )?)
             }
             None => {
                 let command = config.command.as_deref().unwrap_or_default();
