@@ -100,7 +100,9 @@ whoever was told that a turn started finds its message again after a power cut.
 | `cancelled` | Stopped on request, or by Ocean itself with the reason `by_ocean` | `built` |
 | `interrupted` | A restart cut it off, and Ocean does not run it again | `built` |
 
-The last four are final, and the first of them that a message gets stays.
+The last four are final, and the first of them that a message gets stays. There is one
+exception: an older Ocean on the same data ends the message of a [job](#jobs) that still
+runs, and the next Ocean that knows jobs opens it again when it starts.
 
 ## Calls for programs
 
