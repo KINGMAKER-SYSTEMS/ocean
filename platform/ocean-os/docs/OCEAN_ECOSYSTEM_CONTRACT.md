@@ -203,6 +203,15 @@ not send the field therefore never gets a second turn that it did not start:
   be resumed. The reason is `cancelled`, or `by_ocean` when no caller had asked
   for it.
 
+A cancel also stops the work beneath a message: what its turns have sent to other
+sessions. `GET /health` reports `session_messages` of `4` or more when it does.
+`POST /v1/messages/{id}/cancel` stops one message and answers like
+`GET /v1/messages/{id}`. Repeated, or for a message that has ended, it changes
+nothing. `POST /v1/messages/cancel` with `{"session_id": "<id>"}` stops all that a
+session has running or waiting, and answers with the messages that it stopped, as
+in the list. `POST /v1/requests/{id}/cancel` stops the turn and does the same for
+its session. A message stays `running` until its turn has stopped.
+
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
 without the pictures, the `decision_token` and the `client_context`. Without
 `resume` it never stores the request.
@@ -224,7 +233,7 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
 200 { "ok": true,
       "id": "6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11",
       "rev": "c07e51b2a3f4d680",    # send it as `after` to wait for the next change
-      "state": "done",              # running, done, failed, cancelled or interrupted
+      "state": "done",              # queued, running, waiting, done, failed, cancelled or interrupted
       "reason": null,               # why, when the turn is not done
       "session_id": "<id>",
       "turn_id": "<id>",
@@ -233,6 +242,9 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
       "created_ms": 1797940800000,
       "started_ms": 1797940800000,
       "finished_ms": 1797940860412,
+      "parent_id": null,            # the message that its sender worked on
+      "deadline_ms": null,          # when it has to be finished
+      "cancel_ms": null,            # when it was asked to stop
       "question": null,             # always null for now
       "permissions": [],            # this turn's part of GET /v1/permissions
       "result": {                   # null while the turn runs
@@ -251,7 +263,9 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   asks for a permission, and when a permission is no longer pending. Always send
   the `rev` of the last answer, so that a caller who can do nothing about it is
   held again. A daemon that shuts down answers held requests at once.
-- Every state but `running` is final. A turn is `running` until its session is
+- Every state but `queued`, `running` and `waiting` is final. A turn that a program
+  sends is never `queued`: a busy session answers `409` and a full daemon `429`.
+  A turn is `running` until its session is
   free, so the session's next turn can be sent at once. The state is Ocean's own verdict: a turn
   that stopped at its round limit is `done` with `stop_reason` `max_turns`, and
   one that kept repeating the same step is `done` with `repeat`. What that means

@@ -1,0 +1,8 @@
+time:      [02:26] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/steady-prompt
+type:      [refactor]
+area:      [backend]
+
+The system prompt named the working folder, the workspace root, the branch and the commit near its front, and every instruction file by its absolute path. A provider caches a request from its first byte, so each commit made the next turn pay for the whole chat again, and two worktrees of one repository could never share a cached prompt. A test that compares the first request of two turns around a commit, and of a chat in another worktree, found those five lines and nothing else. They now travel in the user message, as one `[workspace: ...]` line after the session goal and the note about undone changes, on every turn. The system prompt says once how to read that line, and instruction files are named relative to the workspace root. `ocean_agent_sdk::turn_notes` defines the line and drops it, with the goal and the undone changes, for everybody who reads saved messages: the transcript, titles, search, handovers, the terminal's history and the search for tools without a query. The terminal had a rule of its own that dropped everything up to the first blank line, which would have eaten a first paragraph; it now keeps that rule for messages of earlier versions only. A chat that began with the old prompt changes to the new one once, on its next turn, as it did after every commit until now. Checked with the tests and Clippy of the SDK, runtime, agent, terminal and daemon crates.
+_________________________________________________________________________________

@@ -41,6 +41,7 @@ use super::{
 use crate::request_control::{cancel_permission_waiter, RequestControl};
 use crate::room_operator::{OperatorAuthError, OperatorPrincipal};
 use crate::room_profile::{github_pin, GithubPin};
+use crate::turn_limiter::TurnPermit;
 
 const DEFINITION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-definition-v1\0";
 // New local admission capture ceilings; accepted valid maps retain the original digest.
@@ -414,7 +415,7 @@ struct StatusDecisionDigestInput<'a> {
     target_status: &'a str,
 }
 
-fn capture_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+fn capture_permit(state: &AppState) -> Result<TurnPermit, ApiError> {
     state
         .turn_limiter
         .clone()
@@ -2264,7 +2265,7 @@ pub(super) async fn admit_room_agent(
     agent_member_id: &str,
     package_id: &str,
     trigger: AdmissionTrigger,
-) -> Result<(RoomAgentAdmission, tokio::sync::OwnedSemaphorePermit), ApiError> {
+) -> Result<(RoomAgentAdmission, TurnPermit), ApiError> {
     let admission_id = Uuid::new_v4().to_string();
     let turn_permit = match capture_permit(state) {
         Ok(permit) => permit,
