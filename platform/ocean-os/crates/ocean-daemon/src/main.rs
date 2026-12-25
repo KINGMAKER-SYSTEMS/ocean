@@ -1856,10 +1856,11 @@ async fn main() -> anyhow::Result<()> {
         );
         plugins
     };
-    let (plugins, (), ()) = tokio::join!(
+    let (plugins, (), (), ()) = tokio::join!(
         release,
         plugin_shutdown.finish_turn_hooks(),
-        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT),
+        ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
     plugins?;
     Ok(())
@@ -18644,11 +18645,10 @@ mod tests {
         let status = native["antigravity"]
             .as_str()
             .expect("Antigravity CLI status");
-        assert!(matches!(
-            status,
-            "signed in" | "not signed in" | "CLI unavailable"
-        ));
-        assert_eq!(antigravity["ready"], status == "signed in");
+        // A busy machine may get no answer in time, and a turn may try it then.
+        let can_be_tried = matches!(status, "signed in" | "no answer");
+        assert!(can_be_tried || matches!(status, "not signed in" | "CLI unavailable"));
+        assert_eq!(antigravity["ready"], can_be_tried);
         let Json(selected) = model_set(
             State(state.clone()),
             Json(ModelSetRequest {
@@ -18657,7 +18657,7 @@ mod tests {
         )
         .await;
         match status {
-            "signed in" => assert_eq!(
+            _ if can_be_tried => assert_eq!(
                 selected,
                 json!({"ok": true, "provider": "antigravity", "model": "auto"})
             ),

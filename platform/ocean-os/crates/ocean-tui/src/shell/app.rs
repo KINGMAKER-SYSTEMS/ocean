@@ -392,6 +392,7 @@ fn native_cli_status_label(status: ocean_providers::NativeCliStatus) -> String {
         S::Ready => "cli signed in",
         S::Unauthenticated => "cli not signed in",
         S::OutOfCredit => "cli out of credit",
+        S::NoAnswer => "cli gave no answer",
         S::Unavailable => "cli not installed",
     }
     .into()

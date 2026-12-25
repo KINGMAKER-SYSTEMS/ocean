@@ -133,7 +133,6 @@ impl AgentRuntime {
                 fallback_model = %to.model,
                 finished_rounds = failure.model_rounds,
                 reason,
-                error = %error,
                 "provider call failed before it showed anything; the next route answers this round"
             );
             // Announced on the event stream and recorded on the session: a swapped
