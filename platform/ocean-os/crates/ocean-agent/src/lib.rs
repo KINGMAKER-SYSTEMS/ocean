@@ -4367,6 +4367,10 @@ impl AgentRuntime {
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
         cfg.undo = undo;
+        // Without `read` the model could not follow a link into the store.
+        if cfg.tools.iter().any(|tool| tool.name() == "read") {
+            cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);
+        }
         cfg.checkpoint_tools = checkpoint_tools;
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
@@ -6935,6 +6939,7 @@ mod tests {
     mod client_names;
     mod compact_session;
     mod context_checkpoint;
+    mod cut_results;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;

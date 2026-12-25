@@ -85,6 +85,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   was pushed out again, the line says that it was not kept. `src/tool_files.rs`
   owns this and reduces the foreign file name to a label. Tests: `--lib
   tool_files` and `--test artifact_spill_wiring files_beside`.
+- `AgentConfig::artifacts` is the store for tools added after the registry
+  (project MCP, plugins, extra and Room tools), which no `SpillingTool` wraps.
+  The loop puts their files there, and the whole of any text over the 32 KiB
+  transcript cap; the marker then names `artifact://<id>` and the `byte_offset`
+  of the cut. Without a store, over its quota, or when the producer showed only
+  a part, the marker stays as it was. Do not wrap these tools in `SpillingTool`:
+  it shows whole lines only, and their results are often one line of JSON.
+  Tests: `--lib agent_loop::tests::a_cut_result`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
@@ -447,7 +455,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   do not reintroduce or blend the two designs.)
 - Runtime events must remain compatible with `ocean-core` event contracts and daemon SSE streaming.
 - `within_picture_side` (`pictures.rs`) scales a PNG or JPEG over 3,000 pixels a side down in its own format. The agent runs it once on each attached picture before it saves the message, so the picture stays visible to Claude in a chat with more than 20 (`ocean-protocol/src/pictures.rs`). A full-page `browser_screenshot` is at most 2,560 pixels tall for the same reason; desktop and phone boxes have small screens and keep their exact size, since taps are read off it.
-- `ToolExecutionEnd` intentionally sends full live content/details while only the transcript copy is capped (32 KiB text / 256 KiB image). The per-turn event sink remains unbounded; changes to this ownership seam require the finite queue/RSS characterization test and daemon replay review.
+- `ToolExecutionEnd` intentionally sends full live content/details while only the transcript copy is capped (32 KiB text / 256 KiB image); a cut text can be read on in the artifact store (`AgentConfig::artifacts`). The per-turn event sink remains unbounded; changes to this ownership seam require the finite queue/RSS characterization test and daemon replay review.
 - Keep provider concerns outside runtime unless mediated through the protocol/provider layers.
 - A tool-call batch runs through the concurrency scheduler (`agent_loop.rs`): consecutive `Concurrency::Shared` (read-only) tools run in one concurrent segment; a `Concurrency::Exclusive` tool (the default) is a full barrier. A new tool defaults to `Exclusive` — only override `concurrency()` to `Shared` when the tool is genuinely side-effect-free. Live `ToolExecutionEnd` + side-effect events must emit in completion order as each segment member finishes; persisted `ToolResult`s must remain in original batch order for provider pairing.
 - Blocking await boundaries in the agent loop (provider stream read, tool execution, retry backoff) must race the cancel token pre-yield via a biased `tokio::select!` on `cancelled(config)`. At a tool cancellation boundary, checkpoint the entire assistant tool-call batch with ordered real or conservative results, including not-yet-started barrier calls; completed side effects must never disappear into replayable history. However a cancel surfaces, the run ends as `AgentError::Cancelled`: `AgentError::from` tells the provider's own `Error::Cancelled` apart from a failure, so never wrap a provider error in `AgentError::Provider` directly, and a permission denied because of the cancel is one too. The daemon resumes or reports a turn by this.

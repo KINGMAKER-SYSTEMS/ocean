@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::unconstrained;
 use tracing::{instrument, Instrument};
 
+use crate::artifacts::SharedArtifacts;
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
@@ -1816,7 +1817,14 @@ pub async fn run_agent_with_history(
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
                     record_mutations(config, &outcome);
-                    finalize_outcome(&mut messages, &mut provider_overrides, id, name, outcome);
+                    finalize_outcome(
+                        &mut messages,
+                        &mut provider_overrides,
+                        config.artifacts.as_ref(),
+                        id,
+                        name,
+                        outcome,
+                    );
                     i += 1;
                     continue;
                 }
@@ -1885,6 +1893,7 @@ pub async fn run_agent_with_history(
                 let (events, sid) = (&events, &sid);
                 let run = run_one(
                     tool.clone(),
+                    config.artifacts.as_ref(),
                     id.clone(),
                     name.clone(),
                     args.clone(),
@@ -1980,7 +1989,14 @@ pub async fn run_agent_with_history(
                     unreachable!("segment holds only Run entries");
                 };
                 let outcome = outcome.expect("every segment member completed");
-                if finalize_outcome(&mut messages, &mut provider_overrides, id, name, outcome) {
+                if finalize_outcome(
+                    &mut messages,
+                    &mut provider_overrides,
+                    config.artifacts.as_ref(),
+                    id,
+                    name,
+                    outcome,
+                ) {
                     any_terminate = true;
                 }
             }
@@ -2022,6 +2038,7 @@ pub async fn run_agent_with_history(
                             let _ = finalize_outcome(
                                 &mut messages,
                                 &mut provider_overrides,
+                                config.artifacts.as_ref(),
                                 id,
                                 name,
                                 cancelled,
@@ -2285,6 +2302,7 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
 /// contents, prompts, or secrets).
 async fn run_one(
     tool: Option<Arc<dyn AgentTool>>,
+    artifacts: Option<&SharedArtifacts>,
     id: String,
     name: String,
     args: Value,
@@ -2332,8 +2350,8 @@ async fn run_one(
                         },
                         projection,
                     ) = execution.into_parts();
-                    // Only a turn without an artifact store still has files here.
-                    content.extend(StoredFiles::put(files, &name, None).notice());
+                    // `SpillingTool` has stored the files of the tools it wraps.
+                    content.extend(StoredFiles::put(files, &name, artifacts).notice());
                     Outcome {
                         content,
                         is_error: false,
@@ -2539,9 +2557,11 @@ async fn drain_mutations(
 /// run. The live `ToolExecutionEnd` was already emitted (completion order) by
 /// [`emit_outcome_events`]. A minimizer M2 projection is bound to the pushed
 /// message's ordinal for provider requests only; the pushed row stays raw.
+/// A text that is cut goes whole into `artifacts`, and its marker links there.
 fn finalize_outcome(
     messages: &mut Vec<Message>,
     overrides: &mut ProviderOverrides,
+    artifacts: Option<&SharedArtifacts>,
     id: &str,
     name: &str,
     outcome: Outcome,
@@ -2554,6 +2574,10 @@ fn finalize_outcome(
         projection,
         ..
     } = outcome;
+    // A producer that bounded its result has shown a part of it already, and its
+    // footer says how to get the rest; that part is not the full output.
+    let store = artifacts.filter(|_| output_meta.is_none());
+    let save = |text: String| store?.lock().ok()?.put_capture(name, text.into_bytes());
     let tr = ToolResultMessage {
         tool_call_id: id.to_string(),
         tool_name: name.to_string(),
@@ -2562,7 +2586,7 @@ fn finalize_outcome(
         // survives). The cap stays as the backstop for everything the runtime
         // did not bound — artifact reads, producers without metadata, and
         // spill-profile-off turns.
-        content: cap_tool_content(with_output_footer(content, output_meta.as_ref())),
+        content: cap_and_save(with_output_footer(content, output_meta.as_ref()), save),
         is_error,
         timestamp: ocean_protocol::now_ms(),
     };
@@ -2666,6 +2690,12 @@ pub(crate) const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
 /// `ToolExecutionEnd` event — only the copy retained in the model transcript is
 /// bounded.
 fn cap_tool_content(content: Vec<Content>) -> Vec<Content> {
+    cap_and_save(content, |_| None)
+}
+
+/// [`cap_tool_content`], with a text that is cut handed whole to `save`. When
+/// that returns an artifact id, the marker says where to read on.
+fn cap_and_save(content: Vec<Content>, save: impl Fn(String) -> Option<String>) -> Vec<Content> {
     let capped = content.into_iter().map(|c| match c {
         Content::Text { text } if text.len() > MAX_TOOL_RESULT_BYTES => {
             // Truncate at the last char boundary at or before the cap.
@@ -2674,11 +2704,17 @@ fn cap_tool_content(content: Vec<Content>) -> Vec<Content> {
                 end -= 1;
             }
             let elided = text.len() - end;
-            let mut truncated = text[..end].to_string();
-            truncated.push_str(&format!(
-                "\n\n[… {elided} bytes truncated to fit context; full output shown in UI …]"
-            ));
-            Content::Text { text: truncated }
+            let head = text[..end].to_string();
+            let marker = match save(text) {
+                Some(id) => format!(
+                    "{elided} bytes cut to fit; the full output is saved: \
+                     read artifact://{id} with byte_offset={end}"
+                ),
+                None => format!("{elided} bytes truncated to fit context; full output shown in UI"),
+            };
+            Content::Text {
+                text: format!("{head}\n\n[… {marker} …]"),
+            }
         }
         Content::Image { data, mime_type } if data.len() > MAX_TOOL_RESULT_IMAGE_BYTES => {
             // Drop the oversized payload from the transcript, leaving a clear
@@ -3849,6 +3885,7 @@ mod tests {
             std::time::Duration::from_secs(1),
             run_one(
                 Some(Arc::new(HungTool)),
+                None,
                 "call".into(),
                 "hung".into(),
                 Value::Null,
@@ -3864,7 +3901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_without_an_artifact_store_is_reported_not_dropped() {
+    async fn a_file_is_kept_in_the_runs_store_or_reported_as_not_kept() {
         struct FileTool;
 
         #[async_trait::async_trait]
@@ -3894,20 +3931,25 @@ mod tests {
             }
         }
 
-        let outcome = run_one(
-            Some(Arc::new(FileTool)),
-            "call".into(),
-            "export".into(),
-            Value::Null,
-            &tracing::Span::none(),
-            |_, _| {},
-        )
-        .await;
-        let text = outcome.content[0].as_text().unwrap();
-        assert!(
-            text.contains("report.pdf") && text.contains("not kept"),
-            "{text}"
-        );
+        let store = crate::artifacts::new_shared();
+        for (artifacts, end) in [
+            (None, "not kept, there is no room for it in this chat"),
+            (Some(&store), "read artifact://"),
+        ] {
+            let outcome = run_one(
+                Some(Arc::new(FileTool)),
+                artifacts,
+                "call".into(),
+                "export".into(),
+                Value::Null,
+                &tracing::Span::none(),
+                |_, _| {},
+            )
+            .await;
+            let text = outcome.content[0].as_text().unwrap();
+            assert!(text.contains("report.pdf") && text.contains(end), "{text}");
+        }
+        assert_eq!(store.lock().unwrap().list()[0].bytes, [1, 2, 3]);
     }
 
     #[test]
@@ -5159,6 +5201,80 @@ mod tests {
         assert_eq!(capped[0].as_text(), Some(small.as_str()));
     }
 
+    /// The transcript's copy of a result that is one text.
+    fn finalized(
+        text: &str,
+        output_meta: Option<OutputMeta>,
+        artifacts: Option<&SharedArtifacts>,
+    ) -> String {
+        let outcome = Outcome {
+            content: vec![Content::text(text)],
+            output_meta,
+            ..cancelled_tool_outcome("")
+        };
+        let (mut messages, mut overrides) = (Vec::new(), ProviderOverrides::default());
+        finalize_outcome(
+            &mut messages,
+            &mut overrides,
+            artifacts,
+            "call",
+            "export",
+            outcome,
+        );
+        let [Message::ToolResult(result)] = &messages[..] else {
+            panic!("one result, got {messages:?}");
+        };
+        result.content[0].as_text().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_cut_result_is_saved_whole_and_says_where_to_read_on() {
+        let one_line = "z".repeat(100_000);
+        // The three bytes of the sign begin one byte before the limit.
+        let across_the_cut = format!("{}€{one_line}", "z".repeat(MAX_TOOL_RESULT_BYTES - 1));
+        for (text, end) in [
+            (one_line, MAX_TOOL_RESULT_BYTES),
+            (across_the_cut, MAX_TOOL_RESULT_BYTES - 1),
+        ] {
+            let store = crate::artifacts::new_shared();
+            let shown = finalized(&text, None, Some(&store));
+            let store = store.lock().unwrap();
+            let [saved] = store.list()[..] else {
+                panic!("one artifact, got {}", store.len());
+            };
+            assert_eq!((&saved.tool[..], saved.text()), ("export", Some(&text[..])));
+            let marker = format!(
+                "\n\n[… {} bytes cut to fit; the full output is saved: \
+                 read artifact://{} with byte_offset={end} …]",
+                text.len() - end,
+                saved.id
+            );
+            assert_eq!(shown, format!("{}{marker}", &text[..end]));
+        }
+    }
+
+    #[test]
+    fn a_cut_result_that_is_not_saved_gets_no_link() {
+        let text = "z".repeat(100_000);
+        let capped = cap_tool_content(vec![Content::text(text.clone())]);
+        let today = capped[0].as_text().unwrap();
+        assert!(today
+            .ends_with("\n\n[… 67232 bytes truncated to fit context; full output shown in UI …]"));
+
+        assert_eq!(finalized(&text, None, None), today);
+        let too_small: SharedArtifacts = Arc::new(std::sync::Mutex::new(
+            crate::ArtifactStore::new(text.len() - 1, 8),
+        ));
+        assert_eq!(finalized(&text, None, Some(&too_small)), today);
+
+        // What the producer kept is not the full output.
+        let store = crate::artifacts::new_shared();
+        let partial = OutputMeta::capture_failed("fixture");
+        let shown = finalized(&text, Some(partial), Some(&store));
+        assert!(shown.ends_with("full output shown in UI …]"));
+        assert!(store.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn every_text_of_a_tool_result_has_a_line_of_its_own() {
         let image = |bytes| Content::Image {
@@ -5265,6 +5381,7 @@ mod tests {
             let terminate = finalize_outcome(
                 &mut messages,
                 &mut ProviderOverrides::default(),
+                None,
                 &call_id,
                 "stress_tool",
                 outcome,
