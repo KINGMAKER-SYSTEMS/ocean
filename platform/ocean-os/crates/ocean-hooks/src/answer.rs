@@ -130,9 +130,9 @@ pub(crate) fn read(
     }
 }
 
-/// Whether an interpreter says that it cannot open the script in `args`. Some shells,
-/// Python and Perl end with 2 then, which is no answer. A program that does run can
-/// name other files that are missing, so only this one line about an argument counts.
+/// Whether an interpreter says that it cannot open the script that `args` names. Some
+/// shells, Python and Perl end with 2 then, which is no answer. A program that does run
+/// can name other files that are missing, so only this one line about such a file counts.
 fn lost_its_script(hook: &HookCommand, stderr: &str) -> bool {
     let opened = ["cannot open ", "can't open ", "Can't open "]
         .iter()
@@ -142,8 +142,8 @@ fn lost_its_script(hook: &HookCommand, stderr: &str) -> bool {
     };
     let (file, _) = opened.split_once(": ").unwrap_or((opened, ""));
     let file = file.trim_end_matches(['\'', '"']);
-    let mut args = hook.args.iter().filter(|arg| !arg.is_empty());
-    args.any(|arg| file.ends_with(arg.as_str()))
+    let name = file.rsplit('/').next().unwrap_or_default();
+    !name.is_empty() && hook.args.iter().any(|arg| arg.contains(name))
 }
 
 impl Output {

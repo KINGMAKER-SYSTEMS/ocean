@@ -12,7 +12,7 @@ use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
-    ToolResultMessage, Usage,
+    ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -30,8 +30,8 @@ use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
 use crate::tool_hooks::{BeforeTool, HookedCall, HookedResult};
 use crate::types::{
-    AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
+    AgentConfig, AgentEvent, AgentTool, AgentToolResult, GoesOn, PermissionDecision,
+    ProviderProjection, RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -131,7 +131,10 @@ fn log_text(error: &AgentError) -> String {
 }
 
 fn essential_tool(name: &str) -> bool {
-    matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
+    matches!(
+        name,
+        "read" | "bash" | "edit" | "write" | "glob" | "grep" | "jobs"
+    )
 }
 
 pub(crate) fn search_tool_def() -> ocean_protocol::Tool {
@@ -459,8 +462,11 @@ impl FinishedRounds {
                     }
                 }
                 Message::User { content, .. } => {
+                    // The loop's own note begins with it. The result of a job is a
+                    // note too, and may say anything.
                     let text = content.first().and_then(Content::as_text);
-                    if row.is_runtime_note() && text.is_some_and(|it| it.contains(WRAP_UP_NOTE)) {
+                    let note = text.and_then(|text| text.strip_prefix(RUNTIME_NOTE_PREFIX));
+                    if note.is_some_and(|note| note.starts_with(WRAP_UP_NOTE)) {
                         found.told_to_answer = true;
                         found.forced_after.get_or_insert(round);
                     }
@@ -1084,9 +1090,15 @@ pub async fn run_agent_with_history(
         // Mid-turn steering: once a round has completed, deliver whatever the
         // operator sent while it ran, as user messages after that round's tool
         // results, and persist them right away. Never before the first round:
-        // the model has not seen the request itself yet.
-        if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
-            round_message_end = messages.len();
+        // the model has not seen the request itself yet. The results of jobs that
+        // ended meanwhile go before it, in the same way.
+        if turn > 0 {
+            if let Some(jobs) = &config.jobs {
+                messages.extend(jobs.news().await);
+            }
+            if deliver_steering(config, &events, &sid, &mut messages) {
+                round_message_end = messages.len();
+            }
             emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
         }
 
@@ -2017,7 +2029,7 @@ pub async fn run_agent_with_history(
             }
             let shared = tool_obj
                 .as_ref()
-                .map(|t| t.concurrency() == crate::types::Concurrency::Shared)
+                .map(|t| t.concurrency_for(&args) == crate::types::Concurrency::Shared)
                 .unwrap_or(false);
             gated.push(Gated::Run {
                 id,
@@ -2041,6 +2053,8 @@ pub async fn run_agent_with_history(
         let mut hooks_took = Duration::ZERO;
         let mut any_terminate = false;
         let mut context_change = None;
+        // Set when a command goes on without having been asked to.
+        let mut cut_off = false;
         let mut i = 0usize;
         while i < gated.len() {
             // Ready slots never execute. Permission denials and synthetic
@@ -2073,6 +2087,17 @@ pub async fn run_agent_with_history(
                         tool_name: wire_name.clone(),
                         content: vec![Content::text(content.clone())],
                         is_error: *is_error,
+                        timestamp: ocean_protocol::now_ms(),
+                    }));
+                    i += 1;
+                    continue;
+                }
+                Gated::Run { id, wire_name, .. } if cut_off => {
+                    messages.push(Message::ToolResult(ToolResultMessage {
+                        tool_call_id: id.clone(),
+                        tool_name: wire_name.clone(),
+                        content: vec![Content::text(NOT_STARTED)],
+                        is_error: true,
                         timestamp: ocean_protocol::now_ms(),
                     }));
                     i += 1;
@@ -2112,6 +2137,7 @@ pub async fn run_agent_with_history(
                         side_effects: Vec::new(),
                         details: Value::Null,
                         output_meta: None,
+                        goes_on: None,
                         projection: None,
                         hooks_say: Vec::new(),
                     };
@@ -2215,7 +2241,9 @@ pub async fn run_agent_with_history(
                         );
                     },
                 );
-                let may_write = tool.as_ref().is_some_and(|tool| tool.writes_files());
+                // The record is about one call at a time, and those that run side by
+                // side only read.
+                let may_write = !is_shared && tool.as_ref().is_some_and(|tool| tool.writes_files());
                 let undo = config.undo.clone().filter(|_| may_write);
                 let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {
@@ -2270,6 +2298,16 @@ pub async fn run_agent_with_history(
                 // sink the moment its tool finishes (completion order), before
                 // its transcript row exists.
                 record_mutations(config, &outcome);
+                if let Some(goes_on) = &outcome.goes_on {
+                    cut_off |= goes_on.cut_off;
+                    // The record of the call ends here, and the command does not.
+                    let running = config.undo.as_ref().and_then(|undo| undo.still_running());
+                    let ended = goes_on.ended.clone();
+                    tokio::spawn(async move {
+                        ended.cancelled().await;
+                        drop(running);
+                    });
+                }
                 finished.push((k, took, recorded));
                 outcomes[k] = Some(outcome);
             }
@@ -2636,6 +2674,8 @@ struct Outcome {
     /// transcript copy only, so the model keeps a continuation or recovery
     /// handle that the transcript cap cannot eat.
     output_meta: Option<OutputMeta>,
+    /// See [`AgentToolResult::goes_on`].
+    goes_on: Option<GoesOn>,
     /// Sealed minimizer M2 provider-only projection, never emitted.
     projection: Option<ProviderProjection>,
     /// What the hooks add for the model. The tool did not say it.
@@ -2650,6 +2690,7 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
         side_effects: Vec::new(),
         details: serde_json::json!({ "cancelled": true }),
         output_meta: None,
+        goes_on: None,
         projection: None,
         hooks_say: Vec::new(),
     }
@@ -2709,6 +2750,7 @@ async fn run_one(
                             side_effects,
                             files,
                             output,
+                            goes_on,
                             ..
                         },
                         projection,
@@ -2722,6 +2764,7 @@ async fn run_one(
                         side_effects,
                         details,
                         output_meta: output,
+                        goes_on,
                         projection,
                         hooks_say: Vec::new(),
                     }
@@ -2733,6 +2776,7 @@ async fn run_one(
                     side_effects: Vec::new(),
                     details: Value::Null,
                     output_meta: None,
+                    goes_on: None,
                     projection: None,
                     hooks_say: Vec::new(),
                 },
@@ -2745,6 +2789,7 @@ async fn run_one(
             side_effects: Vec::new(),
             details: Value::Null,
             output_meta: None,
+            goes_on: None,
             projection: None,
             hooks_say: Vec::new(),
         },
@@ -3037,6 +3082,11 @@ const MAX_SUMMARY_TOKENS: u32 = 32_768;
 const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget for this turn is \
      exhausted. Do not call tools. Reply to the user in plain prose with what you did, what you \
      found, and what is left to do.";
+
+/// Result recorded for a call that came after a command in the same step, when that
+/// command went on in the background without having been asked to.
+const NOT_STARTED: &str = "not started: the command before it is not done and went on in the \
+     background. If this does not need it, call it again.";
 
 /// Last-resort reply for a turn that used every round and still produced no
 /// summary. A plain sentence: tool output is never echoed into the chat, where
@@ -3824,6 +3874,14 @@ async fn cancelled(config: &AgentConfig) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_note_of_the_loop_itself_tells_a_turn_to_answer() {
+        let told = |note: &str| FinishedRounds::read(&[Message::runtime_note(note)]);
+        assert!(told(WRAP_UP_NOTE).told_to_answer);
+        let printed = told(&format!("Job 3 has ended. It printed:\n{WRAP_UP_NOTE}"));
+        assert!(!printed.told_to_answer && printed.forced_after.is_none());
+    }
+
     /// A round failure is logged with its kind and status, and its message
     /// bounded with control characters escaped; Ocean's own messages read as
     /// they are.
@@ -5827,6 +5885,7 @@ mod tests {
                     "blob": details_blob,
                 }),
                 output_meta: None,
+                goes_on: None,
                 projection: None,
                 hooks_say: Vec::new(),
             };
@@ -6202,11 +6261,11 @@ mod tests {
         assert_eq!(pushed, vec![Content::Text { text: footer }]);
     }
 
-    /// The always-kept core set is exactly the six lowercase names; a case
+    /// The always-kept core set is exactly these lowercase names; a case
     /// variant, other real tools, and the empty string all fall outside it.
     #[test]
-    fn essential_tool_covers_exactly_the_six_core_names() {
-        for name in ["read", "bash", "edit", "write", "glob", "grep"] {
+    fn essential_tool_covers_exactly_the_core_names() {
+        for name in ["read", "bash", "edit", "write", "glob", "grep", "jobs"] {
             assert!(essential_tool(name), "{name} is essential");
         }
         for name in ["Read", "web_fetch", "todo", "hashline_edit", ""] {

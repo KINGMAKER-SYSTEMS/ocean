@@ -173,6 +173,18 @@ pub struct AgentToolResult {
     /// wrapper exactly as before. Public only so other crates' struct literals
     /// may use `..Default::default()`; there is no public way to set it.
     pub bounded_by_producer: bool,
+    /// Set when the call is over and its command is not.
+    pub goes_on: Option<GoesOn>,
+}
+
+/// A command that goes on after its call.
+#[derive(Debug, Clone)]
+pub struct GoesOn {
+    /// Fires when nothing of the command is left.
+    pub ended: tokio_util::sync::CancellationToken,
+    /// The model did not ask for it, so what it asked for in the same step may
+    /// need the command to be done. The loop does not start that.
+    pub cut_off: bool,
 }
 
 impl AgentToolResult {
@@ -395,6 +407,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn concurrency(&self) -> Concurrency {
         Concurrency::Exclusive
     }
+    /// The same for one call, for a tool whose arguments decide it. A call that
+    /// answers [`Concurrency::Shared`] must not write files, and is not recorded
+    /// for undo.
+    fn concurrency_for(&self, _args: &Value) -> Concurrency {
+        self.concurrency()
+    }
     /// Whether a call may write files of the project itself. The undo record takes
     /// what changes there during such a call for its work, so a tool that only
     /// waits or keeps its data elsewhere says no.
@@ -472,6 +490,7 @@ pub enum SteerRefusal {
 #[derive(Debug, Default)]
 pub struct SteeringInbox {
     state: std::sync::Mutex<SteeringState>,
+    arrived: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -507,7 +526,21 @@ impl SteeringInbox {
             return Err(SteerRefusal::Full);
         }
         state.pending.push_back(message);
+        drop(state);
+        self.arrived.notify_waiters();
         Ok(())
+    }
+
+    /// Returns once a message waits for delivery. It leaves the message there.
+    pub async fn message_arrived(&self) {
+        loop {
+            // Listen before looking, so a message in between counts as well.
+            let arrived = self.arrived.notified();
+            if !self.lock().pending.is_empty() {
+                return;
+            }
+            arrived.await;
+        }
     }
 
     /// Take everything waiting, oldest first, leaving the inbox open.
@@ -591,6 +624,9 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// The commands of this session that outlive their calls. The loop hands their
+    /// results to the model between two rounds.
+    pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
     /// Records what each tool that may write files, and each launch of an outside
     /// program, changes in the project. The edit tools name their files
     /// only when it is also their [`SessionContext::mutation_sink`].
@@ -630,6 +666,7 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            jobs: None,
             undo: None,
             artifacts: None,
             tool_hooks: None,

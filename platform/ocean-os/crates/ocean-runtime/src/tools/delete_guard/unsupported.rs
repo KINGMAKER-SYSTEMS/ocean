@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::process::Command;
 
 use super::{GuardConfig, GuardState, GuardStatus};
+use crate::jobs::Folder;
 use crate::types::AgentToolResult;
 
 #[derive(Debug)]
@@ -38,6 +39,10 @@ impl DeleteGuard {
     }
 }
 
+pub(crate) fn refused_to(_job: &Folder) -> Vec<String> {
+    Vec::new()
+}
+
 /// Never created here.
 pub(in crate::tools) enum Launch {}
 
@@ -47,6 +52,10 @@ impl Launch {
     }
 
     pub(in crate::tools) fn started(&self, _group: Option<u32>) {
+        match *self {}
+    }
+
+    pub(in crate::tools) fn follow(&self, _job: &Folder) {
         match *self {}
     }
 

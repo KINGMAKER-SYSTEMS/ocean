@@ -17,6 +17,7 @@ chrono.workspace = true
 clap.workspace = true
 fs2.workspace = true
 ocean-agent.workspace = true
+ocean-agent-sdk.workspace = true
 ocean-core.workspace = true
 ocean-longhouse.workspace = true
 ocean-mcp.workspace = true

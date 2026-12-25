@@ -44,9 +44,13 @@ and [`run-tauri.sh`](../run-tauri.sh).
   `node scripts/social-cards.test.mjs` runs the page script from `index.html`
   against a small fake page and checks the elements of the agent's TikTok,
   Instagram and map cards.
+- [`sw-alerts.test.mjs`](sw-alerts.test.mjs) —
+  `node --test scripts/sw-alerts.test.mjs` runs `public/sw.js` with a fake network
+  and checks what an alert on a connected device says and where a tap on it leads.
 - [`sw-connect.test.mjs`](sw-connect.test.mjs) —
   `node --test scripts/sw-connect.test.mjs` runs `public/sw.js` with a fake network
-  and cache, and checks that a visit to Ocean's Connect page stores nothing.
+  and cache, and checks that a visit to Ocean's Connect page stores nothing and that
+  the look for a newer version is not answered from the store.
 - [`sw-wasm-magic.test.mjs`](sw-wasm-magic.test.mjs) —
   `node scripts/sw-wasm-magic.test.mjs` tests service-worker WASM integrity checks.
 - [`surface-scripts.test.mjs`](surface-scripts.test.mjs) —

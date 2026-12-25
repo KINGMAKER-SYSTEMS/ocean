@@ -206,12 +206,13 @@ fn refusal(status: u16, text: &str) -> String {
     words.map_or_else(|| format!("{status}: {text}"), String::from)
 }
 
-/// Whether an Ocean with this `/health` starts one message once. The proxy says
-/// null when it got no answer from Ocean, and then nobody knows.
+/// Whether an Ocean with this `/health` starts one message once, and goes on with it
+/// after a restart as it does without an id. The proxy says null when it got no
+/// answer from Ocean, and then nobody knows.
 fn starts_once(health: &Value) -> Option<bool> {
     match health.as_object()?.get("session_messages") {
         Some(Value::Null) => None,
-        level => Some(level.and_then(Value::as_u64) >= Some(1)),
+        level => Some(level.and_then(Value::as_u64) >= Some(5)),
     }
 }
 
@@ -316,6 +317,12 @@ impl Outbox {
             let message = all.iter().find(|message| message.stand != Stand::Removed)?;
             Some(message.session_id.clone())
         })
+    }
+
+    /// Whether there is a message that waits for its new chat. It is not saved yet.
+    pub(super) fn has_first(self) -> bool {
+        self.messages
+            .with(|all| all.iter().any(|message| message.session_id.is_empty()))
     }
 
     /// The message of a chat, as the transcript shows it.
@@ -812,9 +819,9 @@ fn of_chat<'a>(all: &'a [Unsent], chat: &str) -> Option<&'a Unsent> {
 }
 
 #[cfg(not(test))]
-use tab_storage as storage;
+pub(super) use tab_storage as storage;
 #[cfg(test)]
-use tests::storage;
+pub(super) use tests::storage;
 
 fn save(message: &Unsent) {
     let Some(storage) = storage().filter(|_| !message.session_id.is_empty()) else {
@@ -955,32 +962,32 @@ mod tests {
     }
 
     /// The storage of a tab, for a test without a browser.
-    pub(super) struct Tab;
+    pub(in crate::daemon) struct Tab;
 
-    pub(super) fn storage() -> Option<Tab> {
+    pub(in crate::daemon) fn storage() -> Option<Tab> {
         Some(Tab)
     }
 
     impl Tab {
-        pub(super) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
+        pub(in crate::daemon) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
             TAB.with_borrow_mut(|tab| tab.insert(key.into(), text.into()));
             Ok(())
         }
 
-        pub(super) fn remove_item(&self, key: &str) -> Result<(), ()> {
+        pub(in crate::daemon) fn remove_item(&self, key: &str) -> Result<(), ()> {
             TAB.with_borrow_mut(|tab| tab.remove(key));
             Ok(())
         }
 
-        pub(super) fn get_item(&self, key: &str) -> Result<Option<String>, ()> {
+        pub(in crate::daemon) fn get_item(&self, key: &str) -> Result<Option<String>, ()> {
             Ok(TAB.with_borrow(|tab| tab.get(key).cloned()))
         }
 
-        pub(super) fn length(&self) -> Result<u32, ()> {
+        pub(in crate::daemon) fn length(&self) -> Result<u32, ()> {
             Ok(TAB.with_borrow(BTreeMap::len) as u32)
         }
 
-        pub(super) fn key(&self, index: u32) -> Result<Option<String>, ()> {
+        pub(in crate::daemon) fn key(&self, index: u32) -> Result<Option<String>, ()> {
             Ok(TAB.with_borrow(|tab| tab.keys().nth(index as usize).cloned()))
         }
     }
@@ -1070,7 +1077,8 @@ mod tests {
         for (health, once) in [
             (json!({ "ok": true }), Some(false)),
             (json!({ "session_messages": 0 }), Some(false)),
-            (json!({ "session_messages": 1 }), Some(true)),
+            (json!({ "session_messages": 4 }), Some(false)),
+            (json!({ "session_messages": 5 }), Some(true)),
             // Nobody asked Ocean itself.
             (json!({ "session_messages": null }), None),
             (json!("Sign in"), None),

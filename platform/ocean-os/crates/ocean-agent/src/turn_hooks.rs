@@ -21,7 +21,7 @@ use ocean_hooks::{
 use ocean_runtime::AgentEvent;
 use tokio::{
     runtime::Handle,
-    sync::mpsc::UnboundedReceiver,
+    sync::{mpsc::UnboundedReceiver, watch},
     task::spawn_blocking,
     time::{timeout, Instant},
 };
@@ -58,6 +58,11 @@ impl AgentRuntime {
             .notices(turn, session_id, self.turn_hooks.silence)
     }
 
+    /// Changes whenever a `Notification` hook is told: a turn needs a person now.
+    pub fn somebody_needed(&self) -> watch::Receiver<()> {
+        self.turn_hooks.somebody_needed.subscribe()
+    }
+
     /// What was last heard of a turn. `None` unless it runs.
     pub fn turn_signs(&self, turn: RequestId) -> Option<TurnSigns> {
         let noticed = lock(&self.turn_hooks.turns)
@@ -92,6 +97,7 @@ pub(crate) struct TurnHooks {
     /// The chats that have ended, until a turn has started them again.
     over: Arc<Mutex<HashSet<String>>>,
     pub(crate) chat_idle: Duration,
+    somebody_needed: watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -128,6 +134,7 @@ impl TurnHooks {
             idle: Arc::default(),
             over: Arc::default(),
             chat_idle: CHAT_IDLE,
+            somebody_needed: watch::Sender::default(),
         }
     }
 
@@ -520,6 +527,7 @@ impl TurnNotices {
     }
 
     fn tell(&self, notification_type: Waiting) {
+        self.0.hooks.somebody_needed.send_replace(());
         let id = self.0.session_id;
         let now = ocean_protocol::now_ms();
         self.0.hooks.tell(HookEvent::Notification, move |dir| {

@@ -54,6 +54,7 @@ pub(super) async fn models_list(
                         ocean_providers::NativeCliStatus::Ready => "signed in",
                         ocean_providers::NativeCliStatus::Unauthenticated => "not signed in",
                         ocean_providers::NativeCliStatus::OutOfCredit => "out of credit",
+                        ocean_providers::NativeCliStatus::NoAnswer => "no answer",
                         ocean_providers::NativeCliStatus::Unavailable => "CLI unavailable",
                     }
                     .to_owned(),

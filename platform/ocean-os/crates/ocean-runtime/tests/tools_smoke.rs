@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use ocean_runtime::tools::{bash, edit, glob_tool, grep, ls, read, write};
 use ocean_runtime::types::AgentTool;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn scratch_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -633,6 +633,34 @@ async fn bash_runs_simple_command() {
     let text = res.content[0].as_text().unwrap();
     assert!(text.contains("hi-from-bash"));
     assert!(text.contains("[exit 0]"));
+}
+
+/// `argv` takes any program on the search path, and a path from the turn's folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_starts_any_program_without_a_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir();
+    let own = dir.join("own.sh");
+    std::fs::write(&own, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tool = bash::BashTool::for_cwd(dir.clone()).with_argv_mode();
+    let run = async |argv: Value| tool.execute("1", json!({ "argv": argv })).await;
+    for argv in [
+        json!(["sh", "own.sh", "$HOME *", ";"]),
+        json!(["./own.sh", "$HOME *", ";"]),
+        json!([own, "$HOME *", ";"]),
+    ] {
+        let text = run(argv).await.unwrap();
+        assert_eq!(text.content[0].as_text(), Some("$HOME *|;|\n[exit 0]"));
+    }
+    let error = run(json!(["no-such-program"])).await.unwrap_err();
+    assert!(
+        error.contains("not found in the login-shell PATH"),
+        "{error}"
+    );
+    let error = run(json!(["./no-such-program"])).await.unwrap_err();
+    assert!(error.starts_with("spawn: "), "{error}");
 }
 
 /// A timed-out bash command must not survive as an orphan process. The child

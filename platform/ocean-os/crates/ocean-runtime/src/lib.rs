@@ -16,6 +16,7 @@ pub mod capability;
 pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
+pub mod jobs;
 mod pictures;
 pub mod private_files;
 pub mod progress;
@@ -54,6 +55,6 @@ pub use tool_hooks::{
 };
 pub use types::{
     default_tool_timeout, tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult,
-    AllowAllPolicy, Concurrency, PermissionDecision, PermissionPolicy, SteerRefusal, SteeringInbox,
-    SteeringMessage,
+    AllowAllPolicy, Concurrency, GoesOn, PermissionDecision, PermissionPolicy, SteerRefusal,
+    SteeringInbox, SteeringMessage,
 };

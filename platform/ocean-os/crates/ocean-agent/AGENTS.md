@@ -67,6 +67,8 @@ transcripts by session id.
   It keeps when the turn was last heard, the tools at work and the open
   questions; `turn_signs` shows them for a turn that runs. `SILENCE` there is the
   one place that says what silent means, for the hooks and for `GET /v1/running`.
+  `somebody_needed` changes whenever a `Notification` hook is told, for the daemon's
+  alerts on connected devices.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
   [Hooks](../../docs/HOOKS.md).
@@ -528,6 +530,10 @@ transcripts by session id.
   cover the whole turn. The prompt, tools, pictures, window and hide step are
   built for the new route. A native CLI moves on only when it refused before any
   text, step or token use; one that went silent never does.
+- A turn starts only on a route that is ready, with one exception: a native CLI that
+  did not say in time who is signed in (`NativeCliNoAnswer`). A stand-in that is
+  ready comes first; without one the turn tries the CLI, also with `exact_model` and
+  with `fallback = "none"`, because it is the route that was asked for.
 - Each route is asked at most once, in the order of
   `ocean_providers::turn_fallback_candidates`: where this chat last finished a turn
   (`Session::finished_route`), the last good route of all chats, then the list.

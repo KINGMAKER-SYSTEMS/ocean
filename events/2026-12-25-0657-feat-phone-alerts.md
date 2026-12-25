@@ -1,0 +1,8 @@
+time:      [06:57] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/phone-alerts
+type:      [feature-request]
+area:      [backend]
+
+A connected phone can now get an alert on its locked screen when Ocean waits for an answer, because until today only open screens knew and work could stand still for hours. The person turns alerts on with a tap in the app, in a line at the top or under Alerts in the menu, and can send a test. A question counts once it has waited ten seconds: a permission, or a form or choice that waits. That is the question entry of GET /v1/running, and the moment to look comes from the same place as the Notification hooks, so there is no second idea of who waits. Chats that ended, failed or went silent alert nobody. The push itself is empty and goes only to the push services of the browser makers, signed with a key that Ocean makes on first use. The page that wakes up asks Ocean over Tailscale and names the chat and the tool, never what the call would do; without an answer it says only that Ocean needs one. At most one alert a minute goes out, an address that has ended is forgotten, and the address leaves the list with its device. The waiting list on a device now has open forms and choices too, so it holds everything that an alert counts. Checked with a fake push service on a paused clock, tests of the service worker under Node, and the built app in a headless browser with a fake Ocean. Only a real phone can show that Apple and Google deliver the alerts; the owner does that.
+_________________________________________________________________________________

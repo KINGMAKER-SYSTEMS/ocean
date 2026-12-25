@@ -33,7 +33,7 @@
 //!
 //! [room message]: https://docs.rs/ocean-core
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -300,13 +300,10 @@ pub struct Card {
     pub created: bool,
     // Per-field write clocks. Last-writer-wins is resolved per field rather
     // than per card, so the fold does not depend on the order events arrive.
-    #[serde(skip)]
+    // They travel with the card: a client that receives a board goes on folding.
     title_clock: Option<EventClock>,
-    #[serde(skip)]
     column_clock: Option<EventClock>,
-    #[serde(skip)]
     assignee_clock: Option<EventClock>,
-    #[serde(skip)]
     closed_clock: Option<EventClock>,
 }
 
@@ -320,6 +317,17 @@ pub struct Board {
     pub cards: BTreeMap<String, Card>,
     /// Count of tagged card events this build could not apply.
     pub unsupported_events: u64,
+}
+
+impl Default for Board {
+    /// The empty board: [`DEFAULT_COLUMNS`] and no cards.
+    fn default() -> Self {
+        Self {
+            columns: DEFAULT_COLUMNS.iter().map(|c| (*c).to_string()).collect(),
+            cards: BTreeMap::new(),
+            unsupported_events: 0,
+        }
+    }
 }
 
 impl Board {
@@ -340,31 +348,26 @@ impl Board {
         found.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         found
     }
-}
 
-/// Fold room messages into a board.
-///
-/// The result does not depend on the order events are supplied: every field
-/// resolves last-writer-wins against [`EventClock`], so replaying a prefix and
-/// then the remainder gives the same board as folding the whole transcript at
-/// once. That is what lets a seat apply a live tail without re-reading history,
-/// and lets federated events arrive interleaved with local ones.
-pub fn project<'a>(events: impl IntoIterator<Item = BoardEvent<'a>>) -> Board {
-    let mut cards: BTreeMap<String, Card> = BTreeMap::new();
-    let mut unsupported_events = 0u64;
-    let mut extra_columns: BTreeSet<String> = BTreeSet::new();
-
-    for event in events {
+    /// Fold one more room message into the board.
+    ///
+    /// The result does not depend on the order events are supplied: every field
+    /// resolves last-writer-wins against [`EventClock`], so replaying a prefix and
+    /// then the remainder gives the same board as folding the whole transcript at
+    /// once. That is what lets a seat apply a live tail without re-reading history,
+    /// and lets federated events arrive interleaved with local ones.
+    pub fn apply(&mut self, event: BoardEvent<'_>) {
         let envelope = match decode(event.body) {
             Decoded::Card(envelope) => envelope,
             Decoded::Unsupported => {
-                unsupported_events += 1;
-                continue;
+                self.unsupported_events += 1;
+                return;
             }
-            Decoded::NotCardEvent => continue,
+            Decoded::NotCardEvent => return,
         };
 
-        let card = cards
+        let card = self
+            .cards
             .entry(envelope.card_id.clone())
             .or_insert_with(|| Card {
                 id: envelope.card_id.clone(),
@@ -398,7 +401,7 @@ pub fn project<'a>(events: impl IntoIterator<Item = BoardEvent<'a>>) -> Board {
                 if wins(&mut card.title_clock, event.clock) {
                     card.title = title;
                 }
-                note_column(&column, &mut extra_columns);
+                note_column(&mut self.columns, &column);
                 if wins(&mut card.column_clock, event.clock) {
                     card.column = column;
                 }
@@ -409,7 +412,7 @@ pub fn project<'a>(events: impl IntoIterator<Item = BoardEvent<'a>>) -> Board {
                 }
             }
             CardOp::Move { column } => {
-                note_column(&column, &mut extra_columns);
+                note_column(&mut self.columns, &column);
                 if wins(&mut card.column_clock, event.clock) {
                     card.column = column;
                 }
@@ -437,32 +440,38 @@ pub fn project<'a>(events: impl IntoIterator<Item = BoardEvent<'a>>) -> Board {
                 };
                 // Idempotent: the same comment replayed twice is one comment.
                 if !card.comments.contains(&comment) {
-                    card.comments.push(comment);
+                    let at = card.comments.partition_point(|earlier| {
+                        (earlier.clock, &earlier.text) <= (comment.clock, &comment.text)
+                    });
+                    card.comments.insert(at, comment);
                 }
             }
         }
     }
-
-    for card in cards.values_mut() {
-        card.comments
-            .sort_by(|a, b| a.clock.cmp(&b.clock).then_with(|| a.text.cmp(&b.text)));
-    }
-
-    let mut columns: Vec<String> = DEFAULT_COLUMNS.iter().map(|c| (*c).to_string()).collect();
-    columns.extend(extra_columns);
-
-    Board {
-        columns,
-        cards,
-        unsupported_events,
-    }
 }
 
-/// Record a column that is not one of [`DEFAULT_COLUMNS`].
-fn note_column(column: &str, extra: &mut BTreeSet<String>) {
-    if !DEFAULT_COLUMNS.contains(&column) {
-        extra.insert(column.to_string());
+/// Fold room messages into a board, one [`Board::apply`] after the other.
+pub fn project<'a>(events: impl IntoIterator<Item = BoardEvent<'a>>) -> Board {
+    let mut board = Board::default();
+    for event in events {
+        board.apply(event);
     }
+    board
+}
+
+/// Record a column that is not one of [`DEFAULT_COLUMNS`], sorted among the
+/// others that follow them.
+fn note_column(columns: &mut Vec<String>, column: &str) {
+    if columns.iter().any(|known| known == column) {
+        return;
+    }
+    let at = columns
+        .iter()
+        .enumerate()
+        .skip(DEFAULT_COLUMNS.len())
+        .find(|(_, known)| known.as_str() > column)
+        .map_or(columns.len(), |(at, _)| at);
+    columns.insert(at, column.to_string());
 }
 
 /// Last-writer-wins on a single field. Strictly greater, so equal clocks keep
@@ -635,26 +644,17 @@ mod tests {
     }
 
     #[test]
-    fn note_column_ignores_every_default_column() {
-        for column in DEFAULT_COLUMNS {
-            let mut extra = BTreeSet::new();
-            note_column(column, &mut extra);
-            assert!(extra.is_empty());
-        }
-    }
-
-    #[test]
-    fn note_column_records_each_extra_column_once() {
-        let mut extra = BTreeSet::new();
-        note_column("blocked", &mut extra);
-        note_column("blocked", &mut extra);
-        assert_eq!(extra, BTreeSet::from(["blocked".to_string()]));
+    fn note_column_adds_each_new_name_once_and_sorted_after_the_defaults() {
+        let mut columns = Board::default().columns;
         // "done" is a default column, but the match is exact, so the differently
         // cased name is an extra column, not a default one.
-        note_column("Done", &mut extra);
+        for column in ["done", "blocked", "Done", "blocked", "backlog", "archive"] {
+            note_column(&mut columns, column);
+        }
+        assert_eq!(&columns[..DEFAULT_COLUMNS.len()], DEFAULT_COLUMNS);
         assert_eq!(
-            extra,
-            BTreeSet::from(["blocked".to_string(), "Done".to_string()])
+            columns[DEFAULT_COLUMNS.len()..],
+            ["Done", "archive", "blocked"]
         );
     }
 
@@ -776,9 +776,39 @@ mod tests {
         let whole = project(all.clone());
 
         // Same events, delivered as a hydrate plus a live tail.
-        let mut staged = all[..1].to_vec();
-        staged.extend_from_slice(&all[1..]);
-        assert_eq!(project(staged), whole);
+        let mut staged = project(all[..1].to_vec());
+        staged.apply(all[1]);
+        assert_eq!(staged, whole);
+    }
+
+    #[test]
+    fn a_board_that_was_sent_goes_on_from_where_it_was() {
+        let create = body(
+            "c1",
+            CardOp::Create {
+                title: "T".into(),
+                column: "backlog".into(),
+            },
+        );
+        let done = body(
+            "c1",
+            CardOp::Move {
+                column: "done".into(),
+            },
+        );
+        let late = body(
+            "c1",
+            CardOp::Move {
+                column: "doing".into(),
+            },
+        );
+        let sent = project(vec![ev(1, "ec", &create), ev(5, "ec", &done)]);
+        let mut received: Board =
+            serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+        received.apply(ev(3, "nia", &late));
+        assert_eq!(received, sent, "an older move does not undo a newer one");
+        received.apply(ev(6, "nia", &late));
+        assert_eq!(received.cards["c1"].column, "doing");
     }
 
     #[test]

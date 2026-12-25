@@ -5,6 +5,7 @@
 //! to show, and the owner types that number on the computer with a yes. From
 //! then on the device's own secret lets it in, until it ends or is removed.
 
+mod alerts;
 mod door;
 mod joining;
 mod list;
@@ -25,14 +26,16 @@ use std::{
 use chrono::{DateTime, Utc};
 use ocean_core::{bounded_prose, DeviceChangeKind, EventEnvelope, OceanEvent};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub(crate) use self::{door::Door, tailnet::Tailscale};
 use self::{
+    alerts::{Internet, Push},
     joining::{Answer, Joining, Knock, Request},
     list::{Device, List, MAX_NAME_CHARS},
 };
+pub(crate) use self::{door::Door, tailnet::Tailscale};
 use crate::{bus::EventBus, room_agent_authority::ApiError};
 
 /// The `client_type` of all that a device sends, whatever it says itself. So none
@@ -46,6 +49,9 @@ pub(crate) struct Devices {
     list: List,
     live: Mutex<Live>,
     events: EventBus,
+    push: Box<dyn Push>,
+    /// Wakes [`Self::removed_or_later`].
+    removed: Notify,
 }
 
 /// What a restart forgets.
@@ -54,6 +60,8 @@ struct Live {
     joining: Joining,
     /// One for each device that was here since the start.
     connections: HashMap<String, CancellationToken>,
+    /// When a device last asked for a test alert.
+    tests: HashMap<String, tokio::time::Instant>,
 }
 
 /// A connected device that makes a request.
@@ -111,6 +119,8 @@ impl Devices {
             list: List::new(state_dir),
             live: Mutex::default(),
             events,
+            push: Box::new(Internet),
+            removed: Notify::new(),
         }
     }
 
@@ -201,6 +211,15 @@ impl Devices {
         }
     }
 
+    /// Returns when a device was removed here, and otherwise when it is time to look in
+    /// the list again. For one caller.
+    pub(crate) async fn removed_or_later(&self) {
+        tokio::select! {
+            () = self.removed.notified() => {}
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+
     /// The chat that a code opens, for a device that is connected already.
     fn opens(&self, code: &str) -> Option<Uuid> {
         self.live().joining.opens(code, Instant::now())
@@ -254,6 +273,7 @@ impl Devices {
         if let Some(connection) = live.connections.remove(id) {
             connection.cancel();
         }
+        self.removed.notify_one();
         let device = removed?;
         self.announce(DeviceChangeKind::Removed, &device.name, &device.sign_in);
         Ok(())

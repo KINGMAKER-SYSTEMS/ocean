@@ -174,6 +174,8 @@ that it waits for ends at once.
 
 A turn that moves to another model tells nothing twice: `SessionStart` and
 `UserPromptSubmit` run once for a turn, and the tool hooks once for a call.
+A command that goes on in the background as a [job](SESSION_MESSAGES.md#jobs) is told when
+its call ends, and `tool_response` says that it goes on. Its end is told to no hook.
 `UserPromptSubmit` does not see what you send into a turn that already runs. Titles,
 summaries and the advisor call a model without any hook.
 
