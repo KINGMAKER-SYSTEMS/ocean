@@ -650,7 +650,9 @@ curl -fsS http://127.0.0.1:4780/health
 
 **`GET /ready` — readiness (a provider/model is wired up to execute turns).**
 
-- Calls `runtime.provider_readiness()` and serializes the result. **It also
+- Renews an expired login of the selected model first (see
+  [Operations](OPERATIONS.md#model-and-provider-selection)), then
+  calls `runtime.provider_readiness()` and serializes the result. **It also
   always returns HTTP 200** — readiness is carried in the JSON **body**, not the
   HTTP status code. There is no 500 on "not ready".
 - Body when ready:
