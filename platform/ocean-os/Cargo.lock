@@ -3502,9 +3502,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "clap",
  "fs2",
  "futures",
  "ocean-agent-sdk",
+ "ocean-code",
  "ocean-context",
  "ocean-core",
  "ocean-hooks",
@@ -3644,20 +3646,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocean-code"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ocean-ast",
+ "ocean-core",
+ "ocean-spawn",
+ "rusqlite",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ocean-context"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ocean-ast",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "toml 0.8.23",
- "tree-sitter",
- "tree-sitter-rust",
- "tree-sitter-typescript",
 ]
 
 [[package]]
@@ -4017,6 +4031,7 @@ dependencies = [
  "ocean-agent-sdk",
  "ocean-ast",
  "ocean-browser",
+ "ocean-core",
  "ocean-hashline",
  "ocean-minimizer",
  "ocean-protocol",
