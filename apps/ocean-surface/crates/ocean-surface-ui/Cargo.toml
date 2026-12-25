@@ -26,6 +26,9 @@ base64        = "0.22"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 web-sys = { version = "0.3", features = [
   "Window",
+  # A request that took too long must not go out later (device.rs).
+  "AbortController",
+  "AbortSignal",
   "Performance",
   "Location",
   "History",

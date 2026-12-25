@@ -39,7 +39,7 @@ use crate::agent_events_reset::{
 };
 use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
-use crate::device::{in_time, leave_if_not_connected, within, Device, DeviceMode, Feature};
+use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
@@ -52,7 +52,7 @@ pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
 pub(crate) use unsent::{tab_storage, Stand, UnsentHere};
-use unsent::{uuid, Outbox, Unsent};
+use unsent::{uuid, Outbox, Reply, Unsent};
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -1191,7 +1191,7 @@ pub(crate) async fn waiting_permissions(base: &str) -> Result<Vec<PermissionSnap
         error: Option<String>,
     }
     let url = format!("{}/v1/permissions", base.trim_end_matches('/'));
-    let response = in_time(Request::get(&url).send())
+    let response = in_time(Request::get(&url))
         .await
         .ok_or("permission snapshot failed: no answer")?;
     if !response.ok() {
@@ -2437,9 +2437,6 @@ pub struct Daemon {
     agent_event_source: EventSourceSlot,
     #[cfg(target_arch = "wasm32")]
     permission_event_source: EventSourceSlot,
-    /// Legacy guard retained for older daemon/proxy builds. New surfaces create
-    /// sessions explicitly before posting turns, so this should stay false.
-    awaiting_session_adoption: RwSignal<bool>,
     /// Current session title (set on SessionCreated or when switching).
     pub session_title: RwSignal<String>,
     /// Fetched session list from the daemon.
@@ -3020,7 +3017,6 @@ impl Daemon {
             agent_event_source: Arc::new(Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
             permission_event_source: Arc::new(Mutex::new(None)),
-            awaiting_session_adoption: RwSignal::new(false),
             session_title: RwSignal::new(String::new()),
             session_list: RwSignal::new(Vec::new()),
             session_list_state: RwSignal::new(SessionListState::Loading),
@@ -3124,7 +3120,6 @@ impl Daemon {
             agent_event_source: Arc::new(Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
             permission_event_source: Arc::new(Mutex::new(None)),
-            awaiting_session_adoption: RwSignal::new(false),
             session_title: RwSignal::new(String::new()),
             session_list: RwSignal::new(Vec::new()),
             session_list_state: RwSignal::new(SessionListState::Loading),
@@ -3380,7 +3375,6 @@ impl Daemon {
         let browser_active = self.browser_active;
         let browser_last_action = self.browser_last_action;
         let canvas_patches = self.canvas_patches;
-        let awaiting_session_adoption = self.awaiting_session_adoption;
         // Captured so the reconnect path can re-hydrate the transcript (and
         // restore title/cwd) after a stream gap — see the rehydrate call below.
         let session_title = self.session_title;
@@ -3696,7 +3690,6 @@ impl Daemon {
                         browser_last_action,
                         canvas_patches,
                         pinned_widgets,
-                        awaiting_session_adoption,
                         activity_revision,
                         session_title,
                         cwd,
@@ -4358,12 +4351,11 @@ impl Daemon {
 
     /// Send the oldest queued prompt if the session is free. A no-op while a
     /// turn streams, the last message has no answer yet, a busy-retry timer is
-    /// pending, a lazy session create is still being adopted, or the queue is empty.
+    /// pending, or the queue is empty.
     fn drain_queued_prompt(&self) {
         if self.streaming.get_untracked()
             || self.queue_retry_pending.get_untracked()
             || self.unsent_untracked().is_some()
-            || self.awaiting_session_adoption.get_untracked()
         {
             return;
         }
@@ -4446,7 +4438,6 @@ impl Daemon {
         // Arm the timer BEFORE releasing `streaming`, so the drain effect that
         // fires on the release sees the pending retry and waits for it.
         self.schedule_queue_retry();
-        self.awaiting_session_adoption.set(false);
         self.streaming.set(false);
         true
     }
@@ -4547,22 +4538,24 @@ impl Daemon {
     /// retry once as a fresh session — so a daemon restart is invisible to the
     /// user instead of dead-ending the turn.
     fn dispatch_prompt(&self, prompt: String, is_retry: bool, client_type: &'static str) {
+        self.dispatch(prompt, is_retry, client_type, false);
+    }
+
+    /// [`Self::dispatch_prompt`], also for the `first` message of a chat that this
+    /// app has just made.
+    fn dispatch(&self, prompt: String, is_retry: bool, client_type: &'static str, first: bool) {
         let session_id = self.session_id.get_untracked();
         // Bind this submit to the current session-intent generation. If we take
         // the lazy-create path below, the created session is adopted only while
         // this captured value is still current — a switch or a second New Session
         // in flight bumps it and retires this create (TASK-43, finding 1).
         let launch_intent = self.session_intent_generation.get_untracked();
-        self.awaiting_session_adoption.set(false);
         let project = self.project.get_untracked();
         // Always send the cwd the surface is displaying. Project sessions pin
         // this to the project's real workspace root in `begin_project_session`;
         // sending an empty cwd made the first turn fall back to the launch/dev
         // directory when the daemon could not resolve the project eagerly.
         let cwd = self.cwd.get_untracked();
-        let streaming = self.streaming;
-        let status = self.status;
-        let status_detail = self.status_detail;
         // Per-turn overrides (OCEAN-79). Captured untracked so the async block
         // sends whatever was selected at dispatch time. Both default to `None`,
         // which omits the field and leaves the daemon's global defaults in force.
@@ -4575,6 +4568,10 @@ impl Daemon {
         // time; an empty vec serializes as no `images` field. The message takes
         // them along, and a refused one gives them back.
         let pending_images = self.pending_images.get_untracked();
+        self.pending_images.set(Vec::new());
+        let echo = self
+            .turns
+            .with_untracked(|turns| echoed_user_text(turns).unwrap_or_else(|| prompt.clone()));
         // Canvas ledger snapshot for this turn. Read untracked at dispatch time
         // — the same shape as the other per-turn signals above — and folded
         // through the identical merge-gated `MultiCanvasLedger` path the render
@@ -4592,14 +4589,11 @@ impl Daemon {
         let decision_token = mint_decision_token();
         self.active_decision_token.set(Some(decision_token.clone()));
         let Some(session_id) = session_id else {
-            let url = self.url.get_untracked();
+            let id = uuid(&mint_decision_token()).unwrap_or_default();
+            let message = Unsent::first(id, &prompt, client_type, pending_images, echo, is_retry);
+            let (id, _) = self.outbox.begin(message);
             let daemon = self.clone();
             spawn_local(async move {
-                let fail = |prefix: &str, raw: &str| {
-                    let turn = format!("dispatch-error-{}", daemon.turns.with_untracked(Vec::len));
-                    surface_turn_failure(daemon.turns, status, status_detail, &turn, prefix, raw);
-                    streaming.set(false);
-                };
                 let title_hint = session_title_hint(&prompt);
                 let workspace_root = effective_session_create_cwd(&cwd, project.as_deref());
                 let body = AgentSessionCreateRequest {
@@ -4616,104 +4610,53 @@ impl Daemon {
                     // carries the per-turn `client_type` (leo-voice for voice).
                     client_type: Some(surface_client_type()),
                 };
-                let create_url = format!("{}/v1/agent/sessions", url.trim_end_matches('/'));
-                let created = async {
-                    let request = Request::post(&create_url)
-                        .header("content-type", "application/json")
-                        .json(&body)?;
-                    let answer = within(30_000, request.send()).await;
-                    let answer =
-                        answer.ok_or_else(|| gloo_net::Error::GlooError("no answer".into()))?;
-                    answer.json::<AgentSessionCreateResponse>().await
-                }
-                .await;
-
-                match created {
-                    Ok(r) if r.ok => {
-                        let Some(new_session_id) = r.session_id else {
-                            status.set("session create failed: missing session id".into());
-                            streaming.set(false);
-                            return;
-                        };
-                        // Phase 1 admission: the surface may have switched
-                        // sessions or started a second New Session while this
-                        // create POST was in flight. Adopt only when the
-                        // captured intent is still current AND the active
-                        // session is still empty. A rejected create may refresh
+                let body = serde_json::to_string(&body).expect("a request for a chat is JSON");
+                match daemon.post_new_chat(body).await {
+                    Reply::Ocean(AgentSessionCreateResponse {
+                        ok: true,
+                        session_id: Some(new_session_id),
+                        title,
+                        workspace_root,
+                        cwd,
+                        ..
+                    }) => {
+                        // The surface may have switched sessions or started a
+                        // second New Session while this create POST was in
+                        // flight. Adopt only when the captured intent is still
+                        // current, the active session is still empty AND nobody
+                        // pressed Stop. A rejected create may refresh
                         // the list so the new session is discoverable, but must
                         // not steal focus, dispatch this prompt, or clobber the
                         // status the newer intent now owns (TASK-43, finding 1).
-                        if admit_create_intent(
+                        let admission = admit_create_intent(
                             launch_intent,
                             daemon.session_intent_generation.get_untracked(),
-                            None,
                             daemon.session_id.get_untracked().as_deref(),
-                        ) == CreateAdmission::Reject
-                        {
+                        );
+                        let first = daemon.take_first(&id);
+                        let (CreateAdmission::Adopt, Some(first)) = (admission, first) else {
                             daemon.fetch_sessions();
                             return;
-                        }
+                        };
                         persist_session(&new_session_id);
                         daemon.session_id.set(Some(new_session_id.clone()));
-                        if let Some(title) = r.title.filter(|title| !title.trim().is_empty()) {
+                        if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
                             daemon.session_title.set(title);
                         }
-                        if let Some(root) = r.workspace_root.or(r.cwd) {
+                        if let Some(root) = workspace_root.or(cwd) {
                             if !root.is_empty() {
                                 daemon.cwd.set(root);
                             }
                         }
-                        status.set("session ready".into());
-                        // Connect BOTH live tails (agent + permission) for the
-                        // freshly-installed session, then withhold the first
-                        // turn until both EventSources are OPEN for this
-                        // session+generation. The endpoint is a live tail with
-                        // no replay, so dispatching before the surface is
-                        // listening would lose `turn_started` and early frames
-                        // (TASK-43, finding 5). `connect` bumps `sse_generation`
-                        // and opens the permission stream internally.
+                        daemon.status.set("session ready".into());
+                        // Both live tails (agent + permission) of the new
+                        // session; the message waits for them in the outbox.
                         daemon.connect();
                         daemon.fetch_sessions();
-                        let generation = daemon.sse_generation.get_untracked();
-                        if let Err(error) = daemon
-                            .await_streams_ready(&new_session_id, generation)
-                            .await
-                        {
-                            // The connection is bad. The message goes out until
-                            // Ocean answers, and a stream that opens late loads
-                            // the chat first.
-                            log::warn!("session stream not ready: {error}");
-                        }
-                        // Phase 2 admission: a switch or New Session may
-                        // have settled during the handshake. Dispatch the
-                        // first turn only while this create still owns the
-                        // cockpit (intent unchanged, focus still ours).
-                        if admit_create_intent(
-                            launch_intent,
-                            daemon.session_intent_generation.get_untracked(),
-                            Some(&new_session_id),
-                            daemon.session_id.get_untracked().as_deref(),
-                        ) == CreateAdmission::Adopt
-                        {
-                            daemon.dispatch_prompt(prompt, is_retry, client_type);
-                        }
+                        let (prompt, client_type, is_retry) = first;
+                        daemon.dispatch(prompt, is_retry, client_type, true);
                     }
-                    Ok(r) => {
-                        let raw = r.error.unwrap_or_else(|| "unknown error".into());
-                        fail("session create failed", &raw);
-                    }
-                    Err(err) => {
-                        if daemon.session_intent_generation.get_untracked() != launch_intent
-                            || daemon.requeue_send(
-                                &prompt,
-                                client_type,
-                                "Ocean does not answer — will send when it does",
-                            )
-                        {
-                            return;
-                        }
-                        fail("session post error", &err.to_string());
-                    }
+                    answer => daemon.no_new_chat(&id, answer),
                 }
             });
             return;
@@ -4811,11 +4754,37 @@ impl Daemon {
             canvas: canvas_context,
         };
         let body = serde_json::to_string(&body).expect("a turn request is JSON");
-        let echo = self
-            .turns
-            .with_untracked(|turns| echoed_user_text(turns).unwrap_or_else(|| prompt.clone()));
-        self.pending_images.set(Vec::new());
-        self.send_new(Unsent::new(message_id, session_id, body, echo, is_retry));
+        self.send_new(
+            Unsent::new(message_id, session_id, body, echo, is_retry),
+            first,
+        );
+    }
+
+    /// There is no chat for the first message with this id.
+    fn no_new_chat(&self, id: &str, answer: Reply<AgentSessionCreateResponse>) {
+        let Some((prompt, client_type, _)) = self.take_first(id) else {
+            return;
+        };
+        let error = match answer {
+            Reply::Ocean(answer) => answer.error.unwrap_or_else(|| "missing session id".into()),
+            Reply::Refused(error) => error,
+            Reply::Lost(error) => {
+                let why = "Ocean does not answer — will send when it does";
+                if self.requeue_send(&prompt, client_type, why) {
+                    return;
+                }
+                error
+            }
+        };
+        surface_turn_failure(
+            self.turns,
+            self.status,
+            self.status_detail,
+            &format!("dispatch-error-{}", self.turns.with_untracked(Vec::len)),
+            "session create failed",
+            &error,
+        );
+        self.streaming.set(false);
     }
 
     /// Claim the global session-list request ticket before starting a complete
@@ -4890,7 +4859,7 @@ impl Daemon {
                 requests: Vec<RequestSnapshot>,
             }
             let (requests_response, permission_result) = futures_util::join!(
-                in_time(Request::get(&format!("{base}/v1/requests")).send()),
+                in_time(Request::get(&format!("{base}/v1/requests"))),
                 waiting_permissions(&base),
             );
             attention_fetching.set(false);
@@ -5374,7 +5343,6 @@ impl Daemon {
         // fresh-session create so its late response cannot yank focus back
         // (TASK-43, finding 1).
         self.bump_session_intent();
-        self.awaiting_session_adoption.set(false);
         self.session_title.set(title);
         self.status.set("loading session…".into());
         self.status_detail.set(None);
@@ -5739,6 +5707,7 @@ impl Daemon {
     /// fresh-session create that captured an earlier generation is retired
     /// (TASK-43, finding 1).
     fn bump_session_intent(&self) {
+        self.outbox.forget_first();
         self.session_intent_generation
             .update(|generation| *generation = generation.wrapping_add(1));
     }
@@ -5765,7 +5734,6 @@ impl Daemon {
         // active session `None` — is retired and cannot adopt over this intent
         // (TASK-43, finding 1).
         self.bump_session_intent();
-        self.awaiting_session_adoption.set(false);
         self.session_title.set(String::new());
         self.status.set("new session".into());
         self.status_detail.set(None);
@@ -6486,18 +6454,17 @@ fn admit_turn_terminal(active_turn_id: Option<&str>, event_turn_id: &str) -> Ter
 // Session while the POST is in flight — a stale response must not yank the
 // cockpit, dispatch its prompt, or clobber status — and, because the event
 // endpoint is a live tail with no replay, the first turn must not be POSTed until
-// both live streams are actually being observed. Both are gated by binding the
-// create to the session-INTENT generation captured when the prompt was
-// submitted; a New Session or switch bumps that generation (see
+// both live streams are actually being observed (`Daemon::send_new`). The first is
+// gated by binding the create to the session-INTENT generation captured when the
+// prompt was submitted; a New Session or a switch bumps that generation (see
 // `bump_session_intent`), so even the New-Session case — which also leaves the
 // active session `None` — is caught by the generation alone.
 
-/// Whether a completed fresh-session create (or its post-readiness first-turn
-/// dispatch) may still act on the cockpit.
+/// Whether a completed fresh-session create may still act on the cockpit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateAdmission {
-    /// The captured intent is still current and focus matches the caller's
-    /// expectation — install the created session / dispatch its first turn.
+    /// The captured intent is still current and no session has the focus —
+    /// install the created session and dispatch its first turn.
     Adopt,
     /// A newer intent (a switch or a second New Session) superseded this create.
     /// The caller may refresh the session list, but must change no focus,
@@ -6508,21 +6475,15 @@ enum CreateAdmission {
 /// Pure admission for the fresh-session bootstrap (TASK-43, findings 1 + 5).
 ///
 /// `launch_generation` is the session-intent generation captured at submit;
-/// `current_generation` is the surface's intent generation now. `expected_session`
-/// is the focus the caller requires: `None` before the created id is installed
-/// (phase 1, immediately after the create POST returns), `Some(id)` after install
-/// and stream readiness (phase 2, immediately before the first turn POST).
-/// Adoption requires BOTH an unchanged generation AND a matching focus, so a
-/// second New Session (generation bumped, focus back to `None`) is rejected in
-/// phase 1 and a focus/intent move during the stream handshake is rejected in
-/// phase 2.
+/// `current_generation` is the surface's intent generation now. Adoption requires
+/// BOTH an unchanged generation AND no focused session, so a second New Session
+/// (generation bumped, focus back to `None`) is rejected too.
 fn admit_create_intent(
     launch_generation: u64,
     current_generation: u64,
-    expected_session: Option<&str>,
     current_session: Option<&str>,
 ) -> CreateAdmission {
-    if launch_generation == current_generation && current_session == expected_session {
+    if launch_generation == current_generation && current_session.is_none() {
         CreateAdmission::Adopt
     } else {
         CreateAdmission::Reject
@@ -7156,7 +7117,6 @@ fn apply_event(
     browser_last_action: RwSignal<Option<String>>,
     canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     pinned_widgets: RwSignal<Vec<PinnedWidget>>,
-    awaiting_session_adoption: RwSignal<bool>,
     // Captured at projection start; bumped by every admitted mutation of fields
     // that a session snapshot replaces, including live transcript and pinned content.
     activity_revision: RwSignal<u64>,
@@ -7213,7 +7173,6 @@ fn apply_event(
         AgentEvent::SessionCreated {
             title, cwd: dir, ..
         } => {
-            awaiting_session_adoption.set(false);
             // Reflect the daemon's authoritative session identity in the header.
             // Guard each field: a `session_created` frame can omit them (serde
             // default → empty), and clobbering a good local value (set when this
@@ -7239,7 +7198,6 @@ fn apply_event(
         AgentEvent::TurnStarted {
             turn_id, model: m, ..
         } => {
-            awaiting_session_adoption.set(false);
             // Track the in-flight turn so the halt button can cancel it, and
             // reflect the live model (covers a mid-session swap).
             active_turn_id.set(Some(turn_id.clone()));
@@ -7378,10 +7336,6 @@ fn apply_event(
             // Bump the activity revision so stale in-flight projections
             // (fetched while this turn was still live) are rejected at commit.
             activity_revision.update(|r| *r = r.wrapping_add(1));
-            // Adoption is session-scoped, not turn-scoped: the frame is already
-            // gated to the active session above, so any finish for it resolves a
-            // pending adoption regardless of which turn ended.
-            awaiting_session_adoption.set(false);
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
@@ -9647,7 +9601,6 @@ mod tests {
             daemon.browser_last_action,
             daemon.canvas_patches,
             daemon.pinned_widgets,
-            daemon.awaiting_session_adoption,
             daemon.activity_revision,
             daemon.session_title,
             daemon.cwd,
@@ -10358,7 +10311,7 @@ mod tests {
 
     // ── TASK-43: fresh-session bootstrap admission + two-stream handshake ──────
     //
-    // Seven regressions for the create path (verdict TASK A). The admission logic
+    // The admission logic
     // is a pure decider (`admit_create_intent`); the two-stream handshake gate is
     // `planner_streams_ready` over the readiness markers. Both are exercised off
     // the browser, mirroring the other daemon-client deciders.
@@ -10374,7 +10327,7 @@ mod tests {
     fn switch_during_create_rejects_late_response() {
         // launch captured intent 5; a switch to "session-b" advanced it to 6.
         assert_eq!(
-            admit_create_intent(5, 6, None, Some("session-b")),
+            admit_create_intent(5, 6, Some("session-b")),
             CreateAdmission::Reject
         );
     }
@@ -10384,16 +10337,10 @@ mod tests {
     // catch this — the `None` focus check would pass. Load-bearing case.
     #[test]
     fn new_session_during_create_rejects_on_generation_alone() {
-        assert_eq!(
-            admit_create_intent(5, 6, None, None),
-            CreateAdmission::Reject
-        );
+        assert_eq!(admit_create_intent(5, 6, None), CreateAdmission::Reject);
         // Sanity: with the generation unchanged, the same `None`/`None` focus is
         // admitted — proving it is the generation, not the focus, doing the work.
-        assert_eq!(
-            admit_create_intent(5, 5, None, None),
-            CreateAdmission::Adopt
-        );
+        assert_eq!(admit_create_intent(5, 5, None), CreateAdmission::Adopt);
     }
 
     // 3. Agent stream not ready blocks dispatch: permission tail is OPEN but the
@@ -10417,8 +10364,7 @@ mod tests {
         assert!(!planner_streams_ready("session-a", 7, Some(&agent), None));
     }
 
-    // 5. Both ready dispatches: both markers OPEN for the exact session+generation
-    // AND the create intent still owns the cockpit → the first turn is dispatched.
+    // 5. Both markers are OPEN for the exact session+generation.
     #[test]
     fn both_streams_ready_admits_first_turn() {
         let agent = open_marker("session-a", 7);
@@ -10429,61 +10375,10 @@ mod tests {
             Some(&agent),
             Some(&permission)
         ));
-        assert_eq!(
-            admit_create_intent(5, 5, Some("session-a"), Some("session-a")),
-            CreateAdmission::Adopt
-        );
-    }
-
-    // 6. Stale generation after readiness does not dispatch: the streams opened,
-    // but a newer intent (New Session / switch) settled before the first turn
-    // POST. Focus still points at the created session, yet the generation moved —
-    // phase-2 admission rejects, so no turn is sent.
-    #[test]
-    fn stale_generation_after_readiness_does_not_dispatch() {
-        let agent = open_marker("session-a", 7);
-        let permission = open_marker("session-a", 7);
-        assert!(planner_streams_ready(
-            "session-a",
-            7,
-            Some(&agent),
-            Some(&permission)
-        ));
-        assert_eq!(
-            admit_create_intent(5, 6, Some("session-a"), Some("session-a")),
-            CreateAdmission::Reject
-        );
-    }
-
-    // 7. Timeout leaves a visible failure and sends no turn: the streams never
-    // both opened (agent marker absent), so the handshake gate never admits a
-    // dispatch. While the created session is still focused, the failure IS
-    // surfaced (phase-2 admission Adopt gates the status write); if a newer intent
-    // took over, the failure is swallowed rather than clobbering its status.
-    #[test]
-    fn timeout_surfaces_failure_and_sends_no_turn() {
-        let permission = open_marker("session-a", 7);
-        // Handshake never completed → no dispatch path is ever taken.
-        assert!(!planner_streams_ready(
-            "session-a",
-            7,
-            None,
-            Some(&permission)
-        ));
-        // Still focused on the created session → surface the timeout failure.
-        assert_eq!(
-            admit_create_intent(5, 5, Some("session-a"), Some("session-a")),
-            CreateAdmission::Adopt
-        );
-        // A newer intent settled during the timeout → do not clobber its status.
-        assert_eq!(
-            admit_create_intent(5, 6, Some("session-a"), Some("session-a")),
-            CreateAdmission::Reject
-        );
     }
 
     // New Session and session switch must each advance the intent generation —
-    // the mechanism tests 1, 2, and 6 rely on. `new_session` leaves the active
+    // the mechanism tests 1 and 2 rely on. `new_session` leaves the active
     // session `None`; both bump the generation. `connect()` early-returns on a
     // `None` session, so `new_session` is safe to drive off the browser here.
     #[test]
@@ -13807,6 +13702,117 @@ mod tests {
         assert_eq!(authority[id].token, "secret");
     }
 
+    /// The way back from an outage loads the chat and sends the message at once.
+    #[test]
+    fn a_projection_from_before_a_message_does_not_hide_it() {
+        let id = "0194f6a3-9d6b-41d0-8236-b56c5f59b7e6";
+        let body = serde_json::json!({
+            "prompt": "and now?", "client_type": "surface-web", "decision_token": "secret",
+        });
+        let daemon = wrapper_daemon();
+        daemon.streaming.set(true);
+        let (body, words) = (body.to_string(), "and now?".to_string());
+        let message = Unsent::new(id.into(), "s1".into(), body, words, false);
+        daemon.outbox.put(message);
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let daemon = daemon.clone();
+            let first = reads.get() == 1;
+            async move {
+                let mut detail = wrapper_detail(vec![], vec![user_entry("hello")]);
+                if first {
+                    // Ocean reads the chat, and takes the message after that.
+                    let answer = serde_json::json!({
+                        "ok": true, "turn_id": id, "session_id": "s1", "status": "running",
+                        "event_id_prefix": "p", "message_id": id,
+                    });
+                    let answer = serde_json::from_value(answer).unwrap();
+                    daemon.answered(id, Reply::Ocean(answer));
+                } else {
+                    detail.transcript.push(user_entry("and now?"));
+                    detail.active_requests = vec![id.into()];
+                    detail.state = Some(SessionRunState::Running);
+                }
+                Ok((detail, SnapshotSettle::Fresh(Vec::new())))
+            }
+        };
+        let quiet = || std::future::ready(());
+        let committed = daemon.recover_session_projection_with("s1", 5, read, quiet);
+        committed.now_or_never().unwrap().unwrap();
+        assert_eq!(reads.get(), 2);
+        assert_eq!(daemon.turns.get_untracked().len(), 2);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some(id));
+        let authority = daemon.decision_authority.get_untracked();
+        assert_eq!(authority[id].token, "secret");
+    }
+
+    fn first_message() -> Unsent {
+        let picture = TurnImage {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        Unsent::first(
+            "0194f6a3-9d6b-41d0-8236-b56c5f59b7e6".into(),
+            "tidy up",
+            "surface-web",
+            vec![picture],
+            "tidy up".into(),
+            false,
+        )
+    }
+
+    /// The first message of a new chat, while Ocean is asked to make the chat.
+    fn asks_for_a_chat() -> (Daemon, String) {
+        let daemon = Daemon::dummy();
+        daemon.turns.set(vec![Turn::user("tidy up")]);
+        daemon.streaming.set(true);
+        // A retry waits for a timer, which only a browser has.
+        daemon.queue_retry_pending.set(true);
+        let (id, _) = daemon.outbox.begin(first_message());
+        (daemon, id)
+    }
+
+    #[test]
+    fn stop_ends_the_first_message_of_a_new_chat() {
+        let (daemon, id) = asks_for_a_chat();
+        daemon.halt();
+        assert!(!daemon.streaming.get_untracked());
+        let unsent = daemon.unsent_untracked().expect("not sent, and it says so");
+        assert_eq!((&unsent.id, unsent.stand), (&id, Stand::Stopped));
+        // The request for the chat fails, or it comes back with one.
+        daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
+        assert_eq!(daemon.take_first(&id), None);
+        assert!(daemon.queued_prompts.get_untracked().is_empty());
+        assert_eq!(daemon.turns.get_untracked().len(), 1);
+        assert_eq!(daemon.unsent_untracked(), Some(unsent));
+
+        // Whoever goes elsewhere leaves it behind.
+        daemon.select_session_state("s1", "Chat".into());
+        daemon.session_id.set(None);
+        assert_eq!(daemon.unsent_untracked(), None);
+    }
+
+    #[test]
+    fn a_first_message_goes_again_only_without_an_answer() {
+        let (daemon, id) = asks_for_a_chat();
+        daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
+        let queued = daemon.queued_prompts.get_untracked();
+        assert_eq!(queued.len(), 1);
+        assert_eq!((&*queued[0].prompt, queued[0].images.len()), ("tidy up", 1));
+
+        let (daemon, id) = asks_for_a_chat();
+        let refused = Reply::Refused("401: authentication required".into());
+        daemon.no_new_chat(&id, refused);
+        assert!(daemon.queued_prompts.get_untracked().is_empty());
+        assert!(!daemon.streaming.get_untracked());
+        assert_eq!(daemon.unsent_untracked(), None);
+        assert_eq!(daemon.pending_images.get_untracked().len(), 1);
+        let status = daemon.status.get_untracked();
+        assert!(status.ends_with("authentication required"), "{status}");
+    }
+
     /// A reconnect replaces the live window. The pages read back stay in front
     /// of it while it begins with the same message.
     #[test]
@@ -15631,7 +15637,6 @@ mod tests {
 
         assert_eq!(daemon.session_title.get_untracked(), "test session");
         assert_eq!(daemon.cwd.get_untracked(), "/work");
-        assert!(!daemon.awaiting_session_adoption.get_untracked());
     }
 
     #[test]
@@ -16359,7 +16364,7 @@ mod tests {
             "retry pending"
         );
         daemon.queue_retry_pending.set(false);
-        daemon.awaiting_session_adoption.set(true);
+        daemon.outbox.begin(first_message());
         daemon.drain_queued_prompt();
         assert_eq!(
             daemon.queued_prompts.get_untracked().len(),

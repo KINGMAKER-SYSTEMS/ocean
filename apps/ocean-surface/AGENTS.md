@@ -478,25 +478,31 @@ outlines without a browser or canvas.
   A daemon `409 session has an active operation` answer to a send re-queues
   that prompt at the head (taking back its echoed user row) and retries every
   1.5 s, up to 40 times, before the old error block appears. The same happens
-  when no answer comes to the request for a new session. Stop, New Session
-  and a session switch clear the queue; a queued follow-up never starts the
-  moment a turn is cancelled. The live-activity label for "turn accepted, no
-  block yet" reads "Thinking…".
+  when no answer comes to the request for a new session; a refusal of it (4xx, or
+  the daemon's own) is shown at once. Stop, New Session and a session switch clear
+  the queue; a queued follow-up never starts the moment a turn is cancelled. The
+  live-activity label for "turn accepted, no block yet" reads "Thinking…".
 
 - `daemon/unsent.rs` holds every typed or spoken message until Ocean answers it, at
-  most one for each chat. The message has a `message_id` and goes out again with the
-  same bytes: after 1, 2, 4 and 8 s, when the stream, the network or the person comes
-  back, and then on "Try again". Only Ocean ends that, with an answer to the request,
+  most one for each chat, and one that has no chat yet. The message has a `message_id`
+  and goes out again with the same bytes: after 1, 2, 4 and 8 s, when the stream, the
+  network or the person comes back, and then on "Try again". Only Ocean ends that, with an answer to the request,
   a `turn_started` or a session snapshot that names the turn. HTML, a 5xx of a proxy
   and silence are no answer. Never put new words under an old id.
 - Ocean must start one id once for this, which `/health` says with
-  `session_messages` (the proxy passes it on). It is asked once for each connection
-  and before every repeat, because an older daemon may have taken over. That one gets
-  a message once and without an id, and a lost answer is an error for the person.
+  `session_messages`. The proxy passes it on, with 0 for a daemon without the field
+  and null when no daemon answers; null means wait and ask again. It is
+  asked once for each connection and before every repeat, because an older daemon may
+  have taken over. That one gets a message once and without an id, and a lost answer is
+  an error for the person.
 - An unanswered message is part of the chat: a loaded snapshot keeps its row, what is
   sent next waits behind it, and Stop ends the repeats and cancels the turn if it had
-  started. `sessionStorage` keeps it over a reload, for this tab only, and nothing goes
-  out by itself then. Over 1 MB it is saved without its pictures.
+  started. "Remove" takes the row away at once and keeps the id until Ocean has heard
+  that it shall not run. `sessionStorage` keeps all this over a reload, for this tab
+  only, and nothing goes out by itself then. Over 1 MB it is saved without its pictures.
+- A request with a time limit goes through `within` in `device.rs`, which aborts it when
+  the time is over. A forgotten request goes out once the network is back, after the
+  person was told that it did not.
 
 ## Session Contract
 

@@ -8,7 +8,7 @@ use wasm_bindgen::{closure::Closure, JsCast as _};
 
 use crate::components::call_details;
 use crate::daemon::{concise_error, waiting_permissions, Daemon, PendingPermission};
-use crate::device::{in_time, Device};
+use crate::device::{within, Device, ANSWER_TIMEOUT_MS};
 use crate::permission::{permission_answer, ALWAYS_ALLOWED};
 use crate::rooms::{author_display_name, Rooms};
 
@@ -136,13 +136,9 @@ pub(crate) async fn send_answer(
     token: Option<&str>,
 ) -> Outcome {
     let base = base.trim_end_matches('/');
-    let request = Request::post(&format!("{base}/v1/permissions/{permission_id}/decision"))
-        .json(&decision_body(permission_id, answer, by_person, token));
-    let request = match request {
-        Ok(request) => request,
-        Err(error) => return Outcome::Failed(format!("permission encode error: {error}")),
-    };
-    let Some(reply) = in_time(request.send()).await else {
+    let request = Request::post(&format!("{base}/v1/permissions/{permission_id}/decision"));
+    let body = decision_body(permission_id, answer, by_person, token);
+    let Ok(reply) = within(ANSWER_TIMEOUT_MS, request, |request| request.json(&body)).await else {
         device.find_computer().await;
         let waiting = waiting_permissions(base).await;
         let ids = waiting.map(|list| list.into_iter().map(|one| one.permission_id).collect());

@@ -1,7 +1,7 @@
 //! The browser asks this proxy whether the daemon starts a repeated message once.
 use super::session_list::{daemon, Page};
 use super::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn health_passes_on_what_the_daemon_says_about_messages() {
@@ -23,13 +23,14 @@ async fn health_passes_on_what_the_daemon_says_about_messages() {
     assert_eq!(health().await["session_messages"], 3);
 
     // An older daemon, and one that does not answer. The proxy itself is well.
-    for answer in [
-        (StatusCode::OK, r#"{"ok":true}"#),
-        (StatusCode::BAD_GATEWAY, "down"),
+    for (status, answer, known) in [
+        (StatusCode::OK, r#"{"ok":true}"#, json!(0)),
+        (StatusCode::OK, "<html>", Value::Null),
+        (StatusCode::BAD_GATEWAY, r#"{"ok":false}"#, Value::Null),
     ] {
-        *page.lock().unwrap() = answer;
+        *page.lock().unwrap() = (status, answer);
         let health = health().await;
-        assert_eq!(health["session_messages"], Value::Null);
+        assert_eq!(health["session_messages"], known, "{status} {answer}");
         assert_eq!(health["ok"], true);
     }
 }

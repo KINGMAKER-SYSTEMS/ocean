@@ -5,16 +5,16 @@
 //! (`devices/door.rs` in the daemon). Everywhere else [`Device::mode`] is None and
 //! nothing in this file applies.
 
-use std::future::Future;
 use std::time::Duration;
 
 use futures_util::future::{select, Either};
-use gloo_net::http::{Request, Response};
+use gloo_net::http::{Request, RequestBuilder, Response};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::AbortController;
 
 use crate::daemon::{local_storage, percent_encode_query_component, tab_storage};
 
@@ -64,7 +64,7 @@ fn available_on_device(feature: Feature, send: bool) -> bool {
 }
 
 const MODE_KEY: &str = "ocean.device";
-const ANSWER_TIMEOUT_MS: u32 = 8_000;
+pub(crate) const ANSWER_TIMEOUT_MS: u32 = 8_000;
 const FIRST_PAUSE_MS: u32 = 2_000;
 const LONGEST_PAUSE_MS: u32 = 30_000;
 
@@ -270,28 +270,36 @@ fn standing(answer: Option<Value>) -> Standing {
 }
 
 async fn ask_standing() -> Standing {
-    let answer = in_time(Request::get("/v1/devices/self").send()).await;
+    let answer = in_time(Request::get("/v1/devices/self")).await;
     standing(match answer {
         Some(response) => response.json().await.ok(),
         None => None,
     })
 }
 
-/// A phone without its network can wait for minutes before a request fails.
-pub(crate) async fn in_time(
-    request: impl Future<Output = Result<Response, gloo_net::Error>>,
-) -> Option<Response> {
-    within(ANSWER_TIMEOUT_MS, request).await
+/// The answer to a request without a body, if it comes [`within`] a short time.
+pub(crate) async fn in_time(request: RequestBuilder) -> Option<Response> {
+    let answer = within(ANSWER_TIMEOUT_MS, request, RequestBuilder::build);
+    answer.await.ok()
 }
 
+/// A phone without its network can wait for minutes before a request fails. After
+/// the limit the browser drops the request, so that it does not go out once the
+/// network is back and nobody expects it any more.
 pub(crate) async fn within(
     limit_ms: u32,
-    request: impl Future<Output = Result<Response, gloo_net::Error>>,
-) -> Option<Response> {
+    request: RequestBuilder,
+    finish: impl FnOnce(RequestBuilder) -> Result<Request, gloo_net::Error>,
+) -> Result<Response, gloo_net::Error> {
+    let abort = AbortController::new().expect("every browser with WebAssembly has it");
+    let request = finish(request.abort_signal(Some(&abort.signal())))?;
     let timeout = TimeoutFuture::new(limit_ms);
-    match select(std::pin::pin!(request), timeout).await {
-        Either::Left((response, _)) => response.ok(),
-        Either::Right(_) => None,
+    match select(std::pin::pin!(request.send()), timeout).await {
+        Either::Left((response, _)) => response,
+        Either::Right(_) => {
+            abort.abort();
+            Err(gloo_net::Error::GlooError("no answer".into()))
+        }
     }
 }
 
@@ -331,7 +339,7 @@ fn go_to(page: &str) {
 
 /// Take this device off the list and forget what this page saved.
 async fn disconnect() -> Result<(), String> {
-    let answer = in_time(Request::delete("/v1/devices/self").send()).await;
+    let answer = in_time(Request::delete("/v1/devices/self")).await;
     let left = answer.is_some_and(|answer| answer.ok() || answer.status() == 401);
     if !left {
         return Err(
