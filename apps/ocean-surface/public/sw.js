@@ -348,6 +348,64 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+// Alerts. Ocean's push says only that a question waits. What it is comes from Ocean
+// itself, over the private network of the person.
+const ALERT_TAG = 'ocean-waiting'; // alerts.rs closes the alerts that have it
+const ASK_LIMIT_MS = 5000;
+
+// Everybody can read a locked screen, so an alert never says what a call would do.
+// Only one question leads to its chat. The page of a room is not that of a chat.
+function alertAbout(questions) {
+  if (questions.length === 0) return { title: 'Nothing waits for you now' };
+  if (questions.length > 1) return { title: `${questions.length} questions wait for you` };
+  const [{ chat, title, text, room }] = questions;
+  return {
+    title: 'Ocean needs an answer',
+    body: [room ? 'In a room' : title, text.replaceAll('`', '')].filter(Boolean).join('\n'),
+    data: room ? {} : { chat, title },
+  };
+}
+
+async function askWhatWaits() {
+  const response = await fetch('/v1/running', { cache: 'no-store' });
+  const { needs_you } = await response.json();
+  return alertAbout(needs_you.filter(({ kind }) => kind === 'question'));
+}
+
+// Every push shows something: Apple takes the permission back from an app that stays
+// silent. The next alert takes the place of the one before it.
+self.addEventListener('push', (event) => {
+  const unknown = { title: 'Ocean needs an answer', body: 'Open Ocean to see it.' };
+  const limit = new Promise((resolve) => setTimeout(resolve, ASK_LIMIT_MS, unknown));
+  const asked = askWhatWaits().catch(() => unknown);
+  event.waitUntil(
+    Promise.race([asked, limit]).then(({ title, body = '', data = {} }) =>
+      self.registration.showNotification(title, {
+        body,
+        data,
+        tag: ALERT_TAG,
+        renotify: true,
+        icon: '/icon-192.png',
+      })
+    )
+  );
+});
+
+// A tap leads to the chat that asks, or else to the list of all that waits.
+self.addEventListener('notificationclick', (event) => {
+  const { chat = null, title = '' } = event.notification.data;
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const app = pages.find((page) => new URL(page.url).pathname !== '/connect');
+      if (!app) return self.clients.openWindow(chat ? `/?session=${chat}` : '/?waiting=1');
+      app.postMessage({ type: 'OPEN_QUESTION', chat, title });
+      return app.focus();
+    })()
+  );
+});
+
 // Export the pure integrity helper for unit testing under node. Guarded so it's
 // a no-op in the service-worker runtime (no CommonJS `module` there).
 if (typeof module !== 'undefined' && module.exports) {

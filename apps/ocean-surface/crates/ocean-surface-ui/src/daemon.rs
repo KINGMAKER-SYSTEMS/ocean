@@ -43,6 +43,7 @@ use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::waiting::{open_forms, OpenForm};
 
 mod session_list;
 mod session_pages;
@@ -280,7 +281,7 @@ async fn fetch_proxy_config() -> Option<ProxyConfig> {
     let response = Request::get("/api/config").send().await.ok()?;
     if response.status() == 401 {
         let refusal: Value = response.json().await.ok()?;
-        if leave_if_not_connected(&refusal) {
+        if leave_if_not_connected(&refusal).await {
             // Nothing here can go on without it.
             std::future::pending::<()>().await;
         }
@@ -2454,6 +2455,8 @@ pub struct Daemon {
     /// after a successful snapshot decode.
     pub request_list: RwSignal<Vec<RequestSnapshot>>,
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
+    /// The forms and choices that wait, on a connected device.
+    pub open_forms: RwSignal<Vec<OpenForm>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
     /// authoritative (last poll settled); `Some(reason)` when the poll failed and
     /// the last-known list may be stale (already-resolved gates could still show).
@@ -3024,6 +3027,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3127,6 +3131,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -4857,11 +4862,18 @@ impl Daemon {
                 #[serde(default)]
                 requests: Vec<RequestSnapshot>,
             }
-            let (requests_response, permission_result) = futures_util::join!(
+            let (requests_response, permission_result, forms) = futures_util::join!(
                 in_time(Request::get(&format!("{base}/v1/requests"))),
                 waiting_permissions(&base),
+                async {
+                    daemon.device.now()?;
+                    open_forms(&base).await
+                },
             );
             attention_fetching.set(false);
+            if let Some(forms) = forms {
+                daemon.open_forms.set(forms);
+            }
             if permission_result.is_err() {
                 daemon.device.look_for_computer();
             }
