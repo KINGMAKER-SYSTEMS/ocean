@@ -186,8 +186,9 @@ reason, and the next one has its chance. A chat that a restart cut off first goe
 on with its own turn.
 
 What a person types into the waiting session of a helper is an ordinary turn. It does
-not finish the task, and it does not get the results that the task waits for. When a person stops a session, everything that it has
-running or waiting stops too, with all tasks beneath.
+not finish the task, and it does not get the results that the task waits for. When a
+person stops a session, everything that it has running or waiting stops too, with all
+tasks beneath.
 
 ## Wakes
 
@@ -253,7 +254,7 @@ one place that says so is [`reading.rs`](../crates/ocean-runtime/src/reading.rs)
 holds every turn of a helper to it.
 
 - The tools exist only while an agent is installed that can be a helper. Its `agent.toml`
-  needs a list of `tools` with at least one that reads, and no tools from programs of its
+  needs a list of `tools` with at least one that a helper may have, and no tools from programs of its
   own (`subprocess_capability`).
 - A helper gets the tools that its agent and its sender both have. The list is saved with
   the task. It holds for the first turn, a resume, every wake and every later task, and
