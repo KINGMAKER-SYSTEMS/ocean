@@ -10,6 +10,7 @@ pub mod error;
 pub mod failure;
 pub mod http;
 pub mod local_context;
+mod meter;
 mod model_list;
 pub mod oauth;
 pub mod pictures;
@@ -25,6 +26,7 @@ pub mod types;
 pub use error::{Error, Result};
 pub use failure::{Failure, FailureClass};
 pub use local_context::WindowLookup;
+pub use meter::{Meter, MeterSink};
 pub use model_list::listed_model;
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
@@ -71,20 +73,23 @@ pub async fn stream_simple(
         )));
     }
     let context = &*pictures::within_limits(model, context);
-    let result = match model.api.as_str() {
-        "native-cli" => providers::native_cli::stream(model, context, options).await,
-        "anthropic-messages" => {
-            AnthropicProvider::new()
-                .stream(model, context, options)
-                .await
+    let request = async {
+        match model.api.as_str() {
+            "native-cli" => providers::native_cli::stream(model, context, options).await,
+            "anthropic-messages" => {
+                AnthropicProvider::new()
+                    .stream(model, context, options)
+                    .await
+            }
+            "openai-completions" => OpenAiProvider::new().stream(model, context, options).await,
+            "codex-responses" | "openai-responses" => {
+                CodexProvider::new().stream(model, context, options).await
+            }
+            "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
+            "ocean-hub" => HubProvider::new().stream(model, context, options).await,
+            other => Err(Error::UnsupportedProvider(other.into())),
         }
-        "openai-completions" => OpenAiProvider::new().stream(model, context, options).await,
-        "codex-responses" | "openai-responses" => {
-            CodexProvider::new().stream(model, context, options).await
-        }
-        "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
-        "ocean-hub" => HubProvider::new().stream(model, context, options).await,
-        other => Err(Error::UnsupportedProvider(other.into())),
     };
+    let result = meter::measure(model, options, request).await;
     readiness::observe(model, options, result).await
 }

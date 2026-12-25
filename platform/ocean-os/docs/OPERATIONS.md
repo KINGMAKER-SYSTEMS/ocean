@@ -374,6 +374,40 @@ this into `<config_dir>/ocean.toml` and restart the daemon:
 automatic = false
 ```
 
+## What requests use
+
+`usage.db` in the config directory has a row for each request to a model: who asked
+(chat, turn, round, client and purpose), the route, the model and the login, the
+tokens, the time to the first word and to the end, the cost, and for a failure its
+kind, status, code and reset. It never holds the text of a request, a key or an
+account name; a login is there by a hash and by its label in Ocean.
+
+| Column | Meaning |
+|---|---|
+| `purpose` | `turn`, `title`, `summary`, `advisor`, `council` (a Longhouse worker) or `relay` (sent for another Ocean through this one's login) |
+| `pays` | `plan` for a subscription, `key` for an account that is billed by token, `local` for a model on your own machines |
+| `fresh`, `cached`, `written`, `output` | Tokens, each counted once. `reasoning` is a part of `output` |
+| `nano_usd` | Billionths of a US dollar at the provider's list price of the day `price_read_on`. For a plan that is what the same work costs without it |
+| `tries` | How often Ocean sent the request. A second login or another model is a row of its own |
+
+An empty field is not known, which is not zero: a cancelled reply does not say what
+it used, and a model whose provider publishes no price has no cost. Prices are in
+Ocean itself, and an old row keeps the price of its day. Two costs are estimates.
+DeepSeek's price at peak hours also counts on China's public holidays, and Grok's
+own CLI reports a whole run, so the higher price of a long prompt is left out.
+
+Rows stay for 90 days. The table `days` keeps their sums per day (UTC), model,
+login, client and purpose for good.
+
+No turn waits for this file. When it cannot be written, turns go on, `problems` in
+`/health` has `usage-not-saved`, and `usage_rows_lost` counts the rows that are
+missing. The daemon log has the reason. It is not in the [copies](#copies) yet.
+
+```bash
+sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT model, pays, sum(requests),
+  sum(nano_usd) / 1e9 AS dollars FROM days GROUP BY 1, 2 ORDER BY 4 DESC"
+```
+
 ## Permissions
 
 Mutating tools are gated unless the operator explicitly enables a trusted mode.
@@ -630,7 +664,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), and what Ocean makes again by itself, such as `session-index.db` |
+| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), what requests used (`usage.db`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
 undo record, the log and the reports of the watchdog stay where they are after a

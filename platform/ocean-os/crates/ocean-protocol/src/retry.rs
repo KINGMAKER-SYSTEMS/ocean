@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 use crate::failure::{self, FailureClass};
+use crate::meter;
 
 /// Default maximum number of attempts (initial try + retries). Matches the
 /// historical hard-coded value so unset env => unchanged behavior.
@@ -266,6 +267,9 @@ pub enum Attempt<T> {
 impl Attempt<reqwest::Response> {
     /// What sending one request came to, for every HTTP provider.
     pub(crate) async fn from_send(sent: reqwest::Result<reqwest::Response>) -> Self {
+        if let Ok(response) = &sent {
+            meter::answered(response.headers());
+        }
         let response = match sent {
             Ok(response) if response.status().is_success() => return Self::Ok(response),
             Ok(response) => response,
@@ -336,6 +340,7 @@ where
             return Err(Error::Cancelled);
         }
         attempt += 1;
+        meter::sending();
         let (error, retry_after) = match f(attempt).await {
             Attempt::Ok(v) => return Ok(v),
             Attempt::Fatal(e) => return Err(e),

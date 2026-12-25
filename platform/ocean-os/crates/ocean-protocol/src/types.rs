@@ -270,6 +270,9 @@ pub struct StreamOptions {
     pub readiness_provider: Option<String>,
     /// Optional persistence seam; standalone protocol users remain side-effect free.
     pub readiness_observer: Option<crate::ReadinessObserver>,
+    /// Who asks and where the row of this request goes. Without one nothing is
+    /// measured.
+    pub meter: Option<crate::Meter>,
     pub reasoning: Option<ThinkingLevel>,
     /// Stable identity for one agent session. Providers may use this for prompt
     /// cache routing and request correlation across multiple model rounds.

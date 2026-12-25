@@ -90,6 +90,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   quote the prompt. `observe` is public for a reply that does not come from
   `stream_simple`.
 
+- `meter.rs` hands one `ocean_core::usage::ModelRequest` to the sink of
+  `StreamOptions::meter` for each call of `stream_simple`: at the end of the reply,
+  at a failure, or when the caller drops it, also before the answer. The request
+  retry of `retry.rs` counts as tries of the same row. Usage that nobody reported
+  is `None`, never zero, and only the closing figure counts. A row holds no text of
+  a request and no key: a code or request id of the provider is kept only when it
+  is one short word without the key. A sink must not wait. Verify with
+  `cargo test --locked -p ocean-protocol --test meter`.
+
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
   mesh routes), Anthropic and Codex providers. It accepts only a JSON object, repairs only a

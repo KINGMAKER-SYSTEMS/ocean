@@ -106,6 +106,7 @@ mod room_resources;
 mod room_retirement;
 mod session_messages;
 pub mod snapshot;
+mod usage;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_mail_drafts::{
@@ -127,6 +128,7 @@ pub use room_retirement::{
 pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
 };
+pub use usage::{UsageDatabase, USAGE_SCHEMA_VERSION};
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///

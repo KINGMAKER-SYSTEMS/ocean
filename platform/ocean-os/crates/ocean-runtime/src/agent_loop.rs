@@ -1319,6 +1319,9 @@ pub async fn run_agent_with_history(
         if config.session_id.is_some() {
             options.session_id.clone_from(&config.session_id);
         }
+        if let Some(meter) = &mut options.meter {
+            meter.asker.round = Some(turn);
+        }
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
         }

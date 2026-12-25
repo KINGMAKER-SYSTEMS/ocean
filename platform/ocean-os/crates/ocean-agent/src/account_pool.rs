@@ -233,6 +233,10 @@ impl AccountPoolProvider {
         let mut options = base.clone();
         options.api_key = Some(account.secret.clone());
         options.auth = account.auth;
+        if let Some(meter) = &mut options.meter {
+            meter.login.key = Some(account.login.as_str().to_owned());
+            meter.login.label = Some(account.label.clone());
+        }
         options.headers.remove(CHATGPT_ACCOUNT_HEADER);
         if let Some(id) = &account.account_id {
             options

@@ -13,6 +13,7 @@ use axum::{
 };
 use chrono::Utc;
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
+use ocean_core::usage::{Asker, Purpose};
 use ocean_core::{
     evaluate_trigger_policy, PermissionMode, PromptRequest, PublicAgentDescriptor, RequestState,
     RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentSchedule, RoomAgentSettings,
@@ -2639,22 +2640,22 @@ pub(super) async fn room_summarize(
     let (provider, model) = state.runtime.current_model();
     let alias = room_summary::resolve_summary_alias(&state.roles, &provider, &model);
     let runtime = state.runtime.clone();
-    let outcome =
-        room_summary::summarize_room(
-            &state.rooms,
-            room_summary::SummarizeInput {
-                key: key.clone(),
-                requested_by: requested_by.to_string(),
-                limit: req.limit,
-                after_seq: req.after_seq,
-                alias,
-                timeout: room_summary::ROOM_SUMMARY_TIMEOUT,
-            },
-            move |alias, system, user| async move {
-                runtime.complete_once(&alias, &system, &user).await
-            },
-        )
-        .await;
+    let outcome = room_summary::summarize_room(
+        &state.rooms,
+        room_summary::SummarizeInput {
+            key: key.clone(),
+            requested_by: requested_by.to_string(),
+            limit: req.limit,
+            after_seq: req.after_seq,
+            alias,
+            timeout: room_summary::ROOM_SUMMARY_TIMEOUT,
+        },
+        move |alias, system, user| async move {
+            let asker = Asker::new(Purpose::Summary);
+            runtime.complete_once(&alias, &system, &user, asker).await
+        },
+    )
+    .await;
 
     // Post-commit only: the store adapter has returned, so the artifact and the
     // System transcript line it wrote in the same transaction are both durable
@@ -16238,6 +16239,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_retirement.rs"),
             include_str!("../../ocean-store/src/session_messages.rs"),
             include_str!("../../ocean-store/src/snapshot.rs"),
+            include_str!("../../ocean-store/src/usage.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

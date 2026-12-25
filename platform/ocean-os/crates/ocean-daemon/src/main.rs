@@ -258,6 +258,8 @@ mod turn_log;
 /// The store where turns record what they change, and the routes that take turns
 /// back.
 mod undo;
+/// A row in `usage.db` for each request to a model.
+mod usage;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -1309,11 +1311,13 @@ async fn main() -> anyhow::Result<()> {
     })
     .await;
     let undo_store = undo::open();
+    let usage = usage::Usage::start(&session_config_dir);
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::with_settings(session_config_dir, settings)?
+            .with_meter(usage.sink())
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await
             .with_undo(undo_store.clone()),
@@ -1861,6 +1865,7 @@ async fn main() -> anyhow::Result<()> {
         plugin_shutdown.finish_turn_hooks(),
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    usage.finish().await;
     plugins?;
     Ok(())
 }
@@ -2649,6 +2654,9 @@ struct HealthEnvelope {
     /// `delete_guard`.
     #[serde(default)]
     problems: Vec<String>,
+    /// Requests to a model whose row is not in `usage.db`; `0` when healthy.
+    #[serde(default)]
+    usage_rows_lost: u64,
     /// What of `ocean.toml` was not in effect when the daemon started. Additive;
     /// it names a section and a line, never what the file says.
     #[serde(default)]
@@ -2759,7 +2767,11 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         },
         tts: tts_health(&state.voice_tts).await,
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
-        problems: copies::problems(),
+        problems: copies::problems()
+            .into_iter()
+            .chain(usage::problem())
+            .collect(),
+        usage_rows_lost: usage::rows_lost(),
         settings_problems: state.runtime.settings_problems(),
         web_app: state.door.has_app(),
     })
@@ -8573,7 +8585,12 @@ pub(crate) async fn agent_turn_admission(
                                 assistant_response: assistant_text,
                             },
                             move |alias, system, user| async move {
-                                runtime.complete_once(&alias, &system, &user).await
+                                let asker = usage::about_turn(
+                                    ocean_core::usage::Purpose::Advisor,
+                                    session_id,
+                                    turn_id,
+                                );
+                                runtime.complete_once(&alias, &system, &user, asker).await
                             },
                         )
                         .await;

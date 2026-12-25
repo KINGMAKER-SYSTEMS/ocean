@@ -512,6 +512,15 @@ target.
   a daemon whose `/health` waits. Verify with
   `cargo test --locked -p ocean-daemon --test copies`, which restores a real
   daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
+- `usage.rs` saves a row for each request to a model in `usage.db`, through
+  `ocean_store::UsageDatabase`. One thread writes every 250 ms, and prices the rows.
+  Senders never wait: a full queue or a failed save loses rows and counts them in
+  `usage_rows_lost` of `/health`, and `problems` has `usage-not-saved` until a save
+  works. The file never stops the start of the daemon. Every caller of
+  `stream_simple` sets `StreamOptions::meter`, so a new one names its
+  `ocean_core::usage::Purpose`. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon usage` and
+  `--test usage_rows`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

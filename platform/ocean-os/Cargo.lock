@@ -3966,6 +3966,7 @@ dependencies = [
  "eventsource-stream",
  "futures",
  "libc",
+ "ocean-core",
  "ocean-providers",
  "reqwest 0.12.28",
  "serde",

@@ -5,7 +5,8 @@
 SQLite-backed durability for persistent rooms: rosters, transcripts, room
 access projections, the outbox, normalized federation mentions, local execution
 bindings and replay decisions, attachments, profiles, resource grants and
-participant retirement. One database file (`rooms.db`), one owning crate.
+participant retirement. One database file (`rooms.db`), one owning crate. What
+requests to models used is in a second one, `usage.db`.
 Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ## Ownership
@@ -51,6 +52,11 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
+- `src/usage.rs` owns `usage.db`, a file of its own: `requests` has a row for each
+  request to a model and keeps it for 90 days, `days` has their sums per UTC day for
+  good. Both change in one transaction. NULL in a row means unknown; `days` counts
+  such rows in `unknown_tokens` and `unknown_cost`. Verify with
+  `cargo test --locked -p ocean-store --lib usage`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that
   Ocean then refuses to start; an added table or column does not need it.
