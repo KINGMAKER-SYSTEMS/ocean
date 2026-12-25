@@ -31,6 +31,8 @@
 //! than threading rooms state through the `Daemon` handle — so it never touches
 //! the live agent loop / session SSE code.
 
+mod changes;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::future::Either;
@@ -836,6 +838,8 @@ pub struct Rooms {
     pub access: RwSignal<Option<RoomAccessProjection>>,
     /// Per-room durable unread summary from the daemon room list.
     pub read_summaries: RwSignal<HashMap<String, RoomReadSummary>>,
+    /// The last change of each room since the last list request was sent.
+    changes_since_load: StoredValue<HashMap<String, changes::RoomChange>>,
     /// Durable read cursor for the currently open room.
     pub open_read_cursor: RwSignal<Option<RoomReadCursorProjection>>,
     /// Where the reader left off in the open room, as `(room_key, read_seq)`,
@@ -1008,6 +1012,7 @@ impl Rooms {
             agents_loaded: RwSignal::new(false),
             access: RwSignal::new(None),
             read_summaries: RwSignal::new(HashMap::new()),
+            changes_since_load: StoredValue::new(HashMap::new()),
             open_read_cursor: RwSignal::new(None),
             unread_baseline: RwSignal::new(None),
             read_cursor_in_flight: RwSignal::new(None),
@@ -1512,6 +1517,7 @@ impl Rooms {
             self.rooms_loading.set(true);
             self.rooms_error.set(None);
         }
+        self.changes_since_load.set_value(HashMap::new());
         let query = self
             .list_paging
             .with_untracked(|paging| paging.list_query());
@@ -1540,6 +1546,7 @@ impl Rooms {
                     });
                     me.list_paging
                         .update(|paging| paging.first_page(success.has_more, success.next_cursor));
+                    me.changes_after_load();
                     me.rooms_error.set(None);
                 }
                 Err(error) => {

@@ -705,6 +705,7 @@ operator key; the page only asks the shell for them.
 | `POST` | `/v1/rooms/persistent/{key}/invites` | Mint an invite (`rooms.rs`) |
 | `POST` | `/v1/rooms/persistent/invites/redeem` | Redeem an invite (`rooms.rs`) |
 | `GET` | `/v1/rooms/inbox` | Mentions inbox (`room_attention.rs`) |
+| `GET` | `/v1/rooms/changes` | Rows of the room list that change, after it was loaded once (`rooms/changes.rs`) |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Room message search (`room_attention.rs`) |
 | `PUT` | `/v1/rooms/persistent/{key}/prefs` | Per-room mute (`room_attention.rs`) |
 | `GET` | `/v1/rooms/persistent/{key}/attachments` | List the room's context files (`rooms_workspace/attachments.rs`) |

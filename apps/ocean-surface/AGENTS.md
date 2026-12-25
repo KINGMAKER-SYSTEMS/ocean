@@ -1213,6 +1213,13 @@ ships today and are updated slice by slice.
   must account for both; a macOS-only package or local smoke test is not team
   readiness. Keep Rooms conversation-first, with quiet sentence-case headings,
   one secondary menu, and no raw filesystem setup instructions in the main flow.
+- The room list (`rooms/changes.rs`) is loaded once per connection of
+  `GET /v1/rooms/changes`, after `ready`, and then only follows the rows that arrive.
+  A change that comes while a list request is under way is applied again to its
+  answer. Without the route, as in an older Ocean, the list is loaded every eight
+  seconds instead. A hidden page gives the connection up, because a browser has few
+  of them for all its tabs. Verify with
+  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui rooms::changes`.
 - Attention (P6, `room_attention.rs`, `styles/rooms-attention.css`): the
   left-rail @ icon swaps the room list for the mentions inbox
   (`GET /v1/rooms/inbox`, also forwarded by the proxy; render the daemon's

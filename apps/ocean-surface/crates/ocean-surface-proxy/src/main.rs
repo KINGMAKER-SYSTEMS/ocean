@@ -696,7 +696,7 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // permission-gated tool call hung the turn forever (the card never
         // arrived) and Allow/Deny never reached the daemon. /v1/events streams
         // like /v1/agent/events; the decision route forwards body + the {id}.
-        .route("/v1/events", get(proxy_control_events))
+        .route("/v1/events", get(proxy_event_stream))
         .route("/v1/permissions", get(proxy_permissions_snapshot))
         .route(
             "/v1/permissions/{id}/decision",
@@ -797,6 +797,7 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // outside `/v1/rooms/persistent/{key}` so it never shadows a room
         // keyed `inbox`; same buffered forwarder.
         .route("/v1/rooms/inbox", get(proxy_rooms_persistent))
+        .route("/v1/rooms/changes", get(proxy_event_stream))
         // What changed in an agent folder. Read only: the native shell approves it.
         .route(
             "/v1/rooms/agents/{package_id}/renewal",
@@ -2563,17 +2564,14 @@ fn sse_no_buffer_headers() -> axum::http::HeaderMap {
     headers
 }
 
-/// Reverse-proxy the daemon's CONTROL stream `GET /v1/events` (OCEAN-135).
-/// This is the SSE channel that carries `permission_request` cards. Mirrors
-/// `proxy_events` exactly — streams the upstream body straight through and
-/// forwards the full query string (e.g. ?session_id=) — but for the
-/// control-plane path. Without it the web UI's control subscription 404'd and
-/// permission cards never reached the phone, hanging every gated turn.
-async fn proxy_control_events(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> impl IntoResponse {
-    let Some(url) = upstream_url(&state.daemon_url, "/v1/events", req.uri().query()) else {
+/// Reverse-proxy one of the daemon's event streams at the path of the request: the
+/// control stream `GET /v1/events` (OCEAN-135), whose permission cards every gated turn
+/// waits for, and `GET /v1/rooms/changes`, which keeps the room list right. Mirrors
+/// `proxy_events`: the upstream body goes straight through, and the whole query string
+/// (e.g. `?session_id=`) goes to the daemon.
+async fn proxy_event_stream(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let uri = req.uri();
+    let Some(url) = upstream_url(&state.daemon_url, uri.path(), uri.query()) else {
         return upstream_path_rewritten();
     };
     match state.http.get(url).send().await {
@@ -4755,7 +4753,7 @@ mod tests {
         let streaming_handlers = [
             "async fn proxy_rooms_persistent",
             "async fn proxy_browser_screencast",
-            "async fn proxy_control_events",
+            "async fn proxy_event_stream",
             "async fn proxy_events",
             "async fn proxy_observatory",
         ];
@@ -5006,7 +5004,7 @@ mod tests {
         );
     }
 
-    /// GET /v1/rooms/inbox reaches the rooms forwarder (502 at the closed
+    /// GET /v1/rooms/inbox and /v1/rooms/changes reach a forwarder (502 at the closed
     /// daemon port) instead of the ServeDir fallback's 404, and the inbox
     /// route does not swallow the LiveKit route of a call room id `inbox`.
     #[tokio::test]
@@ -5031,6 +5029,7 @@ mod tests {
 
         for (method, uri) in [
             ("GET", "/v1/rooms/inbox?limit=50"),
+            ("GET", "/v1/rooms/changes"),
             ("GET", "/v1/rooms/persistent/inbox"),
         ] {
             let resp = app
