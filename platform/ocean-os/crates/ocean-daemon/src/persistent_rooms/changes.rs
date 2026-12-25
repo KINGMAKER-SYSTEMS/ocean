@@ -79,16 +79,18 @@ impl RoomRow {
 pub(crate) async fn room_changes(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let changes = follow(&state.rooms).map(|change| {
+    let events = list_events(&state.rooms).map(Ok);
+    Sse::new(sse_until_shutdown(events, state.shutdown.clone()))
+        .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
+}
+
+pub(super) fn list_events(rooms: &Rooms) -> impl Stream<Item = Event> {
+    let changes = follow(rooms).map(|change| {
         Event::default()
             .event("room_change")
             .data(change.to_string())
     });
-    let events = tokio_stream::once(Event::default().event("ready").data("{}"))
-        .chain(changes)
-        .map(Ok);
-    Sse::new(sse_until_shutdown(events, state.shutdown.clone()))
-        .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
+    tokio_stream::once(Event::default().event("ready").data("{}")).chain(changes)
 }
 
 pub(super) fn follow(rooms: &Rooms) -> ReceiverStream<Value> {

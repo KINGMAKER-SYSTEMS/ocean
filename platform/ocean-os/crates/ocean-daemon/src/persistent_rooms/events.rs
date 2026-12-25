@@ -10,6 +10,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     Json,
 };
+use futures::future::Either;
 use ocean_core::{RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomKey, RoomMessage};
 use ocean_store::{RoomReader, RoomStoreError};
 use serde_json::json;
@@ -17,8 +18,8 @@ use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 
 use super::{
-    live_room_read_cursor_principal, local_room_read_cursor_principal, projected_room_message,
-    room_store_error_response, RoomReadCursorBody,
+    changes::list_events, live_room_read_cursor_principal, local_room_read_cursor_principal,
+    projected_room_message, room_store_error_response, RoomReadCursorBody,
 };
 use crate::{
     room_agent_runs::ROOM_RUNS_LIMIT,
@@ -37,6 +38,10 @@ pub(crate) struct RoomEventsQuery {
     /// Replay starts strictly after this room-scoped sequence number.
     #[serde(default)]
     pub(super) after_seq: Option<u64>,
+    /// Also what `GET /v1/rooms/changes` sends. A browser has six connections for all
+    /// its tabs, so a page that shows a room and the list takes one for both.
+    #[serde(default)]
+    pub(super) list: bool,
 }
 
 type RoomEventsError = (StatusCode, Json<serde_json::Value>);
@@ -71,7 +76,7 @@ pub(super) fn room_resume_seq(
 /// Durable replay after `after_seq` or `Last-Event-ID`, then the live tail:
 /// `room_message` with the number as `id`, and without an `id` `room_access`,
 /// `room_read_cursor` and `room_agent_run`, each when it differs from the last one that
-/// this stream sent. `room_access` comes first.
+/// this stream sent. `room_access` comes first of these.
 pub(crate) async fn room_events(
     State(state): State<AppState>,
     Path(raw_key): Path<String>,
@@ -104,9 +109,26 @@ pub(crate) async fn room_events(
                 format!("no open room with key '{room}'"),
             )
         })?
-        .map(|frame| Ok(frame.into_event()));
-    Ok(Sse::new(sse_until_shutdown(frames, state.shutdown.clone()))
+        .map(RoomFrame::into_event);
+    let events = if query.list {
+        Either::Left(until_one_ends(frames, list_events(&state.rooms)))
+    } else {
+        Either::Right(frames)
+    };
+    let events = events.map(Ok);
+    Ok(Sse::new(sse_until_shutdown(events, state.shutdown.clone()))
         .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL)))
+}
+
+/// Both at once. A client that lost one of them has to connect again.
+fn until_one_ends<T>(
+    one: impl Stream<Item = T>,
+    other: impl Stream<Item = T>,
+) -> impl Stream<Item = T> {
+    let end = || tokio_stream::once(None);
+    let one = one.map(Some).chain(end());
+    let other = other.map(Some).chain(end());
+    one.merge(other).map_while(|item| item)
 }
 
 /// `None` if no open room has this key.
@@ -332,5 +354,95 @@ impl Stale {
             Ok(RoomHint::Access | RoomHint::Cursor) => self.state = true,
             Err(MissedHints) => (self.messages, self.state) = (true, true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse as _;
+    use chrono::Utc;
+    use ocean_core::{RoomMessageKind, RoomParticipantKind};
+    use ocean_store::RoomStore as _;
+
+    use super::*;
+    use crate::tests::fake_convene_state;
+
+    /// What the stream of `room` sends until `wanted` is in it, while somebody writes in
+    /// `other`.
+    async fn events_until(
+        state: &AppState,
+        [room, other]: [&RoomKey; 2],
+        list: bool,
+        wanted: &str,
+    ) -> String {
+        let query = RoomEventsQuery {
+            list,
+            ..Default::default()
+        };
+        let events = room_events(
+            State(state.clone()),
+            Path(room.to_string()),
+            Query(query),
+            HeaderMap::new(),
+        );
+        let mut body = events.await.unwrap().into_response().into_body();
+        let message = state.rooms.write(|store| {
+            store.append_message(
+                other,
+                "human",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "hello",
+                Utc::now(),
+            )
+        });
+        state.rooms.wakes().message(other, &message.unwrap());
+        let mut seen = String::new();
+        let read = async {
+            while !seen.contains(wanted) {
+                let frame = http_body_util::BodyExt::frame(&mut body).await;
+                let bytes = frame.expect("the stream ended").unwrap().into_data();
+                seen.push_str(std::str::from_utf8(&bytes.unwrap()).unwrap());
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), read)
+            .await
+            .expect("the event did not come");
+        seen
+    }
+
+    /// One connection is enough for a page that shows a room and the list, and a client
+    /// that does not ask gets what it always got.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_brings_the_changes_of_the_list_when_it_is_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let rooms = [&RoomKey::new("floor"), &RoomKey::new("other")];
+        for key in rooms {
+            state
+                .rooms
+                .write(|store| store.create(key.clone(), "Room", None, Utc::now()))
+                .unwrap();
+        }
+
+        let both = events_until(&state, rooms, true, "\"key\":\"other\"").await;
+        assert!(both.contains("event: ready"), "{both}");
+        assert!(both.contains("event: room_change"), "{both}");
+        events_until(&state, rooms, true, "event: room_access").await;
+
+        let view = events_until(&state, rooms, false, "event: room_read_cursor").await;
+        assert!(!view.contains("event: ready"), "{view}");
+        assert!(!view.contains("event: room_change"), "{view}");
+    }
+
+    #[tokio::test]
+    async fn two_in_one_end_together() {
+        let ends = || tokio_stream::iter([1, 2]);
+        let mut events = until_one_ends(ends(), tokio_stream::pending());
+        assert_eq!(events.next().await, Some(1));
+        assert_eq!(events.next().await, Some(2));
+        assert_eq!(events.next().await, None);
+        let events = until_one_ends(tokio_stream::pending(), ends());
+        assert_eq!(events.collect::<Vec<_>>().await, [1, 2]);
     }
 }

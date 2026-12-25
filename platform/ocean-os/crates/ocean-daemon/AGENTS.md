@@ -1255,9 +1255,12 @@ target.
   card) or `cursor`; `listing` for what only the room list shows. A watcher gets the
   hints of its own room, first watches and then reads, and reads again when it missed
   some. Whoever works for all rooms follows `changes()`, which names each changed
-  room and cannot fall behind. Every change of a row of the room list needs a hint,
-  because `GET /v1/rooms/changes` (`persistent_rooms/changes.rs`) is all that the web
-  app hears after it loaded the list.
+  room and cannot fall behind, or `messages()`, which names only rooms with a new
+  message: the summaries follow it, because a shared room has a heartbeat and each
+  pass costs a request to a model. Every change of a row of the room list needs a hint,
+  because `GET /v1/rooms/changes` (`persistent_rooms/changes.rs`; the same events come
+  on a room's `/events?list=true`) is all that the web app hears after it loaded the
+  list.
 - `persistent_rooms.rs` owns durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition and call persistence/retries in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
 - The room audit writer scan includes every top-level ocean-store source,
   including `room_mail_drafts.rs` (which writes no transcript audit types).
