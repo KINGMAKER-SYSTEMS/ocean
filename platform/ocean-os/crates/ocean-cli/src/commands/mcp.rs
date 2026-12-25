@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
-    owner::{ask, Owner},
+    owner::{ask, is_here, Owner},
     resolve_cwd, urlencoding, Daemon,
 };
 
@@ -48,7 +48,8 @@ pub enum McpCommand {
     Test { name: String },
     /// Take a server and its login out.
     Remove { name: String },
-    /// Take over the servers of Claude Code, without their secrets.
+    /// Take over the servers of Claude Code. The values of variables and headers
+    /// are left out; arguments and addresses are copied as they are.
     Import {
         /// Its settings; `~/.claude.json` unless you name another file.
         file: Option<PathBuf>,
@@ -127,7 +128,7 @@ pub(crate) async fn run_typed(
     line: &str,
     say: &(dyn Fn(String) + Send + Sync),
 ) -> anyhow::Result<()> {
-    let words = shell_words::split(line)?;
+    let words = split(line, cfg!(windows))?;
     let command = match <Typed as clap::Parser>::try_parse_from(words) {
         Ok(typed) => typed.command.unwrap_or(McpCommand::List),
         Err(usage) => bail!("{usage}"),
@@ -140,6 +141,19 @@ pub(crate) async fn run_typed(
         say,
     };
     front.run(command).await
+}
+
+/// Split a line into words as a shell does. With `keep_backslashes` they stand for
+/// themselves, as in the paths of Windows.
+fn split(line: &str, keep_backslashes: bool) -> Result<Vec<String>, shell_words::ParseError> {
+    if !keep_backslashes {
+        return shell_words::split(line);
+    }
+    // No argument of a program can hold this one.
+    const STAND_IN: &str = "\0";
+    let words = shell_words::split(&line.replace('\\', STAND_IN))?;
+    let words = words.into_iter();
+    Ok(words.map(|word| word.replace(STAND_IN, "\\")).collect())
 }
 
 impl Front<'_> {
@@ -160,6 +174,7 @@ impl Front<'_> {
     }
 
     async fn add(&self, entry: Add) -> anyhow::Result<()> {
+        self.check_place()?;
         let config = entry.config()?;
         ensure!(
             !self.names().contains(&config.name),
@@ -176,6 +191,7 @@ impl Front<'_> {
     }
 
     async fn import(&self, file: Option<PathBuf>) -> anyhow::Result<()> {
+        self.check_place()?;
         let file = file.map_or_else(claude::default_file, Ok)?;
         let folder = PathBuf::from(resolve_cwd(self.daemon.project));
         let folder = folder.canonicalize().unwrap_or(folder);
@@ -204,6 +220,15 @@ impl Front<'_> {
             self.say(format!("Nothing to take over from {}", file.display()));
             return Ok(());
         }
+        let doubtful = added.iter().filter(|entry| claude::may_hold_a_key(entry));
+        let doubtful: Vec<_> = doubtful.map(|entry| format!("`{}`", entry.name)).collect();
+        if !doubtful.is_empty() {
+            self.say(format!(
+                "Arguments and addresses are copied as they are, and ocean.toml is no place for a \
+                 key. Check what it now has for {}.",
+                doubtful.join(", ")
+            ));
+        }
         self.ask_for_values(&added);
         let names: Vec<_> = added.iter().map(|entry| entry.name.as_str()).collect();
         self.tell_daemon(&names).await;
@@ -211,12 +236,15 @@ impl Front<'_> {
     }
 
     async fn remove(&self, name: &str) -> anyhow::Result<()> {
+        self.check_place()?;
         let mut servers = Settings::load(&self.config_dir).config.mcp.server;
         let index = servers.iter().position(|server| server.name == name);
         let entry = index.map(|index| servers.remove(index));
         let removed = settings_file::remove(&self.config_dir, LIST, name)?;
         ensure!(removed, "there is no tool server `{name}`");
         self.say(format!("`{name}` is removed"));
+        // First, so that no sign-in that still waits can save a login afterwards.
+        self.tell_daemon(&[]).await;
         let address = entry.as_ref().and_then(McpServerConfig::address);
         let shared = |address| servers.iter().any(|s| s.address() == Some(address));
         if let Some(address) = address.filter(|address| !shared(address)) {
@@ -224,7 +252,6 @@ impl Front<'_> {
                 self.say("Its login is forgotten.");
             }
         }
-        self.tell_daemon(&[]).await;
         Ok(())
     }
 
@@ -337,6 +364,15 @@ impl Front<'_> {
         Owner::of(self.daemon, &self.config_dir)
     }
 
+    /// The entries are those of this machine, which a daemon elsewhere never reads.
+    fn check_place(&self) -> anyhow::Result<()> {
+        ensure!(
+            is_here(self.daemon.base),
+            "this daemon runs on another machine and has its settings there; change them there"
+        );
+        Ok(())
+    }
+
     /// The names that entries of `ocean.toml` have, also those that cannot be used.
     fn names(&self) -> BTreeSet<String> {
         let mcp = Settings::load(&self.config_dir).config.mcp;
@@ -376,8 +412,8 @@ impl Front<'_> {
         match told.await {
             Ok(found) => self.show(&found, |name| names.contains(&name)),
             Err(why) => self.say(format!(
-                "The daemon takes this in at its next turn or start. It could not be told now: \
-                 {why:#}"
+                "A daemon with these settings takes this in at its next turn or start. It could \
+                 not be told now: {why:#}"
             )),
         }
     }
@@ -473,4 +509,24 @@ fn typed_lines() -> mpsc::UnboundedReceiver<String> {
         }
     });
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+
+    #[test]
+    fn a_windows_path_keeps_its_backslashes() {
+        let line = r#"add a -- C:\Tools\srv.exe "D:\My Files\x" 'E:\a b' "#;
+        let expected = [
+            "add",
+            "a",
+            "--",
+            r"C:\Tools\srv.exe",
+            r"D:\My Files\x",
+            r"E:\a b",
+        ];
+        assert_eq!(split(line, true).unwrap(), expected);
+        assert_eq!(split(r"a\ b", false).unwrap(), ["a b"]);
+    }
 }

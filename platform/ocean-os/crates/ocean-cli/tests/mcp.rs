@@ -193,6 +193,12 @@ fn without_a_daemon_the_entries_still_change() {
                  args = [\"-y\", \"notes-server\"]\nenv = [\"NOTES_KEY\"]\ntimeout_secs = 90\n";
     assert_eq!(home.settings(), entry);
 
+    // A daemon that has another owner's key does not read this file.
+    let refusal = json!({"ok": false, "error": "operator_credential_invalid"});
+    let (elsewhere, _) = daemon(vec![("POST /v1/mcp/reload", 403, refusal)]);
+    let said = elsewhere.says(&["add", "notes", "https://tools.example.com"]);
+    assert!(said.contains("uses another config folder"), "{said}");
+
     let again = home.refuses(&["add", "notes", "https://tools.example.com"]);
     assert!(again.contains("already"), "{again}");
     assert_eq!(home.settings(), entry);
@@ -200,6 +206,28 @@ fn without_a_daemon_the_entries_still_change() {
     home.says(&["remove", "notes"]);
     assert_eq!(home.settings(), "");
     home.refuses(&["remove", "notes"]);
+}
+
+#[test]
+fn the_entries_of_a_daemon_on_another_machine_are_not_changed_here() {
+    let mut home = Home::new();
+    home.says(&["add", "notes", "--", "server"]);
+    let before = home.settings();
+    fs::write(
+        home.path().join("theirs.json"),
+        "{\"mcpServers\": {\"a\": {\"command\": \"a\"}}}",
+    )
+    .unwrap();
+    home.url = "http://192.0.2.1:4780".into();
+    for args in [
+        &["add", "far", "https://tools.example.com"][..],
+        &["import", "theirs.json"],
+        &["remove", "notes"],
+    ] {
+        let why = home.refuses(args);
+        assert!(why.contains("another machine"), "{why}");
+    }
+    assert_eq!(home.settings(), before);
 }
 
 #[test]
@@ -242,6 +270,21 @@ fn a_removed_server_takes_its_login_along_unless_another_uses_it() {
     let said = home.says(&["remove", "two"]);
     assert!(said.contains("login is forgotten"), "{said}");
     assert_eq!(left(), json!({b: {}}));
+
+    // A sign-in may end well just before the daemon hears of the removal.
+    let mut home = home;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    home.url = format!("http://{}", listener.local_addr().unwrap());
+    fs::write(&logins, "{}").unwrap();
+    let file = logins.clone();
+    let daemon = thread::spawn(move || {
+        let _asked = listener.accept().unwrap();
+        fs::write(file, json!({b: {}}).to_string()).unwrap();
+    });
+    home.says(&["remove", "three"]);
+    daemon.join().unwrap();
+    let left: Value = serde_json::from_slice(&fs::read(&logins).unwrap()).unwrap();
+    assert_eq!(left, json!({}));
 }
 
 #[test]
@@ -261,6 +304,11 @@ fn servers_of_claude_code_are_taken_over_without_a_secret() {
                 "headers": {"X-Api-Key": "hunter2"},
             },
             "both": {"command": "for-all-folders"},
+            "chat": {
+                "type": "http", "url": "https://chat.example.com/s/hunter3/mcp",
+                "oauth": {"clientId": "12.34", "callbackPort": 3118},
+            },
+            "odd": {"command": "server", "args": null, "env": {"A": "hunter2"}},
             "taken": {"command": "other"},
             "old": {"type": "sse", "url": "https://old.example.com/sse"},
             "filled": {"command": "server", "args": ["--key", "${KEY}"]},
@@ -269,6 +317,7 @@ fn servers_of_claude_code_are_taken_over_without_a_secret() {
         "projects": {
             folder.to_str().unwrap(): {"mcpServers": {"both": {"command": "for-this-folder"}}},
             "/elsewhere": {"mcpServers": {"elsewhere": {"command": "server"}}},
+            "/odd": {"mcpServers": ["hunter2"]},
         },
     });
     let file = home.path().join("theirs.json");
@@ -283,25 +332,30 @@ fn servers_of_claude_code_are_taken_over_without_a_secret() {
         "`old` is left out: it uses SSE",
         "`filled` is left out: its command or address holds a ${VARIABLE}",
         "`ocean` is left out: it is Ocean itself",
+        "`odd` is left out: its entry cannot be read",
+        "Check what it now has for `chat`, `my-notes`.",
     ] {
         assert!(said.contains(line), "{line}\n{said}");
     }
     let settings = home.settings();
     assert!(!format!("{said}{settings}").contains("hunter2"));
+    assert!(!said.contains("hunter3"), "{said}");
     let entries = ocean_agent::Settings::load(home.path());
     assert_eq!(entries.problems, []);
     let entries = entries.config.mcp.server;
     let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["taken", "both", "my-notes", "tracker"]);
+    assert_eq!(names, ["taken", "both", "chat", "my-notes", "tracker"]);
     assert_eq!(entries[1].command.as_deref(), Some("for-this-folder"));
-    assert_eq!(entries[2].env, ["NOTES_KEY"]);
-    assert_eq!(entries[3].headers["X-Api-Key"], "${TRACKER_X_API_KEY}");
+    assert_eq!(entries[2].client_id.as_deref(), Some("12.34"));
+    assert_eq!(entries[2].callback_port.map(|port| port.get()), Some(3118));
+    assert_eq!(entries[3].env, ["NOTES_KEY"]);
+    assert_eq!(entries[4].headers["X-Api-Key"], "${TRACKER_X_API_KEY}");
 
     // A second time there is nothing left to do.
     home.says(&["import", "theirs.json"]);
     assert_eq!(home.settings(), settings);
 
-    fs::write(&file, "{\"mcpServers\": {\"a\": \"hunter2\"}}").unwrap();
+    fs::write(&file, "{\"mcpServers\": \"hunter2\"}").unwrap();
     let why = home.refuses(&["import", "theirs.json"]);
     assert!(why.contains("line 1") && !why.contains("hunter2"), "{why}");
 }

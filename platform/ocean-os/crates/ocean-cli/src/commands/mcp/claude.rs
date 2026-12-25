@@ -1,30 +1,40 @@
 //! The tool servers in the settings of Claude Code. The values of `env` and
-//! `headers` are skipped, never kept, because they are secrets.
+//! `headers` are secrets and are thrown away while the file is parsed.
 
 use std::{
     collections::BTreeMap,
     fs,
+    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use ocean_mcp::McpServerConfig;
+use reqwest::Url;
 use serde::{de::IgnoredAny, Deserialize};
 
-/// Only the names of these are read.
+/// Only the names of these are kept.
 type Names = BTreeMap<String, IgnoredAny>;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct File {
-    mcp_servers: BTreeMap<String, Server>,
-    projects: BTreeMap<String, Project>,
+    mcp_servers: BTreeMap<String, Lenient<Server>>,
+    projects: BTreeMap<String, Lenient<Project>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Project {
-    mcp_servers: BTreeMap<String, Server>,
+    mcp_servers: BTreeMap<String, Lenient<Server>>,
+}
+
+/// A part that may have another form without spoiling the rest of the file.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Lenient<T> {
+    Known(T),
+    Other(IgnoredAny),
 }
 
 #[derive(Default, Deserialize)]
@@ -37,6 +47,14 @@ struct Server {
     env: Names,
     url: Option<String>,
     headers: Names,
+    oauth: OAuth,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct OAuth {
+    client_id: Option<String>,
+    callback_port: Option<NonZeroU16>,
 }
 
 /// A server by its name there, and as an entry for Ocean or why it cannot be one.
@@ -59,16 +77,39 @@ pub(super) fn servers(file: &Path, folder: &Path) -> anyhow::Result<Vec<Found>> 
         let (line, file) = (error.line(), file.display());
         anyhow::anyhow!("{file}, line {line}: these are not settings of Claude Code")
     })?;
-    if let Some(project) = projects.remove(&*folder.to_string_lossy()) {
-        servers.extend(project.mcp_servers);
+    match projects.remove(&*folder.to_string_lossy()) {
+        Some(Lenient::Known(project)) => servers.extend(project.mcp_servers),
+        Some(Lenient::Other(_)) => {
+            bail!(
+                "{}: what it has for this folder cannot be read",
+                file.display()
+            )
+        }
+        None => {}
     }
     let servers = servers.into_iter();
     Ok(servers
         .map(|(name, server)| {
-            let entry = server.for_ocean(&name);
+            let entry = match server {
+                Lenient::Known(server) => server.for_ocean(&name),
+                Lenient::Other(_) => Err("its entry cannot be read"),
+            };
             (name, entry)
         })
         .collect())
+}
+
+/// Whether the parts of an entry that were copied leave room for a key.
+pub(super) fn may_hold_a_key(entry: &McpServerConfig) -> bool {
+    let url = entry.url.as_deref().and_then(|url| Url::parse(url).ok());
+    !entry.args.is_empty()
+        || url.is_some_and(|url| {
+            // Some have it in the path, as in `/s/KEY/mcp`.
+            url.query().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path().trim_matches('/').contains('/')
+        })
 }
 
 impl Server {
@@ -96,7 +137,15 @@ impl Server {
                 let variable = variable.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
                 (header, format!("${{{variable}}}"))
             };
+            // A server with headers has its login there.
+            let oauth = if self.headers.is_empty() {
+                self.oauth
+            } else {
+                OAuth::default()
+            };
             McpServerConfig {
+                client_id: oauth.client_id,
+                callback_port: oauth.callback_port,
                 headers: self.headers.into_keys().map(header).collect(),
                 url: self.url,
                 name,

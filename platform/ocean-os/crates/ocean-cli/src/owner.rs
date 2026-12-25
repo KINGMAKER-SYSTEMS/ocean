@@ -20,9 +20,8 @@ pub(crate) struct Owner {
 
 impl Owner {
     pub(crate) fn of(daemon: &Daemon<'_>, config_dir: &Path) -> anyhow::Result<Self> {
-        let here = Url::parse(daemon.base).is_ok_and(|url| is_here(&url));
         ensure!(
-            here,
+            is_here(daemon.base),
             "only the owner of a daemon on this machine can ask for that"
         );
         let file = config_dir.join(OPERATOR_KEY_FILE);
@@ -46,7 +45,11 @@ impl Owner {
     }
 }
 
-fn is_here(url: &Url) -> bool {
+/// Whether the address of a daemon is on this machine.
+pub(crate) fn is_here(base: &str) -> bool {
+    let Ok(url) = Url::parse(base) else {
+        return false;
+    };
     let host = url.host_str().unwrap_or_default();
     let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
     host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
@@ -91,7 +94,7 @@ mod tests {
             ("http://localhost.example.com", false),
             ("http://localhost@example.com", false),
         ] {
-            assert_eq!(is_here(&Url::parse(url).unwrap()), expected, "{url}");
+            assert_eq!(is_here(url), expected, "{url}");
         }
     }
 }
