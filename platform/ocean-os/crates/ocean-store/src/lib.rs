@@ -112,6 +112,7 @@ mod room_resources;
 mod room_retirement;
 mod session_messages;
 pub mod snapshot;
+pub mod storage;
 pub use agent_definitions::RoomOfAgent;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
 pub use jobs::{Job, JobEnd, JobNews, JobState};

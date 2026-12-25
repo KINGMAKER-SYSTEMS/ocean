@@ -28,8 +28,8 @@ use toml_edit::{
 use crate::{
     config::{
         BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, GithubSection, McpSection,
-        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, TitlesSection, VoiceSection,
-        VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
+        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, StorageSection, TitlesSection,
+        VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -37,7 +37,7 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 15] = [
+const SECTIONS: [&str; 16] = [
     "browser",
     "copies",
     "delete_guard",
@@ -50,6 +50,7 @@ const SECTIONS: [&str; 15] = [
     "provider_retry",
     "provider_round_timeout_secs",
     "roles",
+    "storage",
     "titles",
     "voice",
     "web_search",
@@ -347,6 +348,7 @@ impl<'d> Reader<'d> {
                 .table("github", |_: &GithubSection| Ok(()))
                 .unwrap_or_default(),
             titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
+            storage: self.table_or_default("storage", |_: &StorageSection| Ok(())),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -812,6 +814,7 @@ match = ["silent"]
             ("[copies]\nsecond_disc = '/backup'", "copies"),
             ("[github]\nuse_gh = 'yes'", "github"),
             ("[titles]\nautomatic = 'no'", "titles"),
+            ("[storage]\nlimit_gb = 0", "storage"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -830,6 +833,11 @@ match = ["silent"]
         assert!(!off.config.titles.unwrap().automatic);
         assert!(!off.config.github.use_gh);
         assert!(parsed("[github]\nuse_gh = true\n").config.github.use_gh);
+        // A limit that Ocean cannot read may have been meant to be higher.
+        let limit = |text| Some(parsed(text).config.storage?.limit_bytes());
+        assert_eq!(limit(""), Some(10_000_000_000));
+        assert_eq!(limit("[storage]\nlimit_gb = 40\n"), Some(40_000_000_000));
+        assert_eq!(limit("[storage]\nlimit_gb = '40'\n"), None);
         assert!(parsed("[titles]\nautomatc = false\n")
             .config
             .titles

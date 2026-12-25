@@ -140,3 +140,8 @@ timeout_secs = 15
 # disk, a separate one for each Ocean; see "Copies" in docs/OPERATIONS.md.
 # [copies]
 # second_disk = "/Volumes/Backup/ocean"
+
+# What Ocean deletes by itself, such as old copies, undo data and downloads, may take
+# up this many GB together; see "Disk space" in docs/OPERATIONS.md.
+# [storage]
+# limit_gb = 10

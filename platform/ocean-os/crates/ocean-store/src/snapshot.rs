@@ -98,6 +98,13 @@ impl Copies {
         (Utc::now() - last_check(&self.root)?.time).to_std().ok()
     }
 
+    /// How long ago the newest copy was made. `None` without one, or when the clock
+    /// was set back since.
+    pub fn since_newest(&self) -> Option<Duration> {
+        let newest = finished(&self.root).ok()?.into_iter().next()?;
+        (Utc::now() - newest.time).to_std().ok()
+    }
+
     /// Makes a copy if anything changed since the newest one, and removes the
     /// copies that are no longer kept. `all` includes the daily databases.
     /// `stop` ends the round early, without a copy.
@@ -162,6 +169,22 @@ impl Copies {
             problems: draft.problems,
         })
     }
+}
+
+/// Removes the copies from before `cutoff`, but never the newest one.
+pub fn remove_before(root: &Path, cutoff: DateTime<Utc>, stop: &dyn Fn() -> bool) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let _lock = lock(root, stop)?;
+    refuse_unfinished_restore(root)?;
+    let work = Work::new(root)?;
+    for copy in finished(root)?.iter().skip(1) {
+        if copy.time < cutoff && !stop() {
+            work.remove(&copy.path)?;
+        }
+    }
+    Ok(())
 }
 
 /// The last round, as `last-check` has it.
@@ -587,13 +610,14 @@ impl Work {
         }
     }
 
-    /// Moves a finished copy here first, so that half of one never looks whole.
+    /// Moves a finished copy here first, so that half of one never looks whole. The
+    /// rename needs no new folder, so it also works on a full disk.
     fn remove(&self, copy: &Path) -> Result<()> {
-        private_folder(&self.0)?;
-        let old = self.0.join("old");
-        fs::rename(copy, &old)
-            .and_then(|()| fs::remove_dir_all(&old))
-            .with_context(|| format!("removing {}", copy.display()))
+        match fs::remove_dir_all(&self.0) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => fs::rename(copy, &self.0).and_then(|()| fs::remove_dir_all(&self.0)),
+        }
+        .with_context(|| format!("removing {}", copy.display()))
     }
 }
 
