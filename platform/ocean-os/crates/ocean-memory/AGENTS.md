@@ -46,7 +46,7 @@ partitions, schema compatibility, and ingest adapters.
   to another project, it keeps the notes that it could use so far (`until_seq`), and
   no others: not later ones of the project that it left, and nothing for the other
   copies of the one that it came to. So a note is never lost to a chat that had it,
-  and never shown to one that could not have it.
+  and never shown to one that could not have it. What one project is, the caller says.
 - `memory_text` is an FTS5 table that triggers on `memories` keep, so that an older
   Ocean, which writes to `memories` only, keeps it too. It holds the text of live notes
   and is made again when a trigger is missing. Never join it by `rowid`. It is set to

@@ -3526,6 +3526,11 @@ impl AgentRuntime {
             && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
             && checkpoint_tools_allowed(&control);
 
+        let saved_notes = match control.uses_saved_notes() {
+            true => self.notes_in(&req.cwd).await,
+            false => None,
+        };
+
         // Per-turn surface flag (Fix 2): every user turn is prefixed with a
         // canonical `[FLAG]` so the agent always knows which surface this turn
         // arrived on — robust to session reuse across surfaces (the system
@@ -3536,10 +3541,6 @@ impl AgentRuntime {
         // keeps the message, and the goal in it, that was already accepted. What
         // an undo changed since the last turn comes next, once. Where the turn
         // works comes last, on every turn: any older message can be hidden.
-        let saved_notes = match control.uses_saved_notes() {
-            true => self.notes_in(&req.cwd).await,
-            false => None,
-        };
         let notes = if carried.is_some() {
             String::new()
         } else {

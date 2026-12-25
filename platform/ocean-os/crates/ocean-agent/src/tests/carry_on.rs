@@ -480,6 +480,37 @@ async fn a_smaller_window_gets_a_shorter_history() {
     assert_eq!(turn.session().messages.len(), 24 + 1 + 12 * 2 + 1 + 1);
 }
 
+/// The notes that a chat began with go along, as they were told.
+#[tokio::test]
+async fn saved_notes_move_with_the_turn() {
+    let replies = vec![
+        wrote("deepseek", "Working.", "a.txt"),
+        refused("deepseek", 429, SPENT),
+        said("glm", "Done."),
+    ];
+    let mut turn = Turn::new(replies);
+    let file = turn.home.path().join("memory.sqlite");
+    let store = memory_tools::MemoryToolsFactory::open(&file).unwrap();
+    let save = |store: &mut ocean_memory::SqliteMemoryStore| {
+        let own = ocean_memory::SessionMemoryScope::Operator.into();
+        let kind = ocean_memory::MemoryKind::Fact;
+        let source = uuid::Uuid::nil().into();
+        store.retain_note(&own, false, "The task is urgent.", kind, source, 1)
+    };
+    save(&mut store.lock()).unwrap();
+    turn.runtime.memory_factory = Some(store);
+    let (response, moves) = turn.run(PromptControl::yolo(true)).await;
+    assert!(response.ok, "{}", response.stderr);
+    assert_eq!(moves.len(), 1);
+
+    let seen = turn.script.seen.lock().unwrap();
+    let first = |context: &Context| serde_json::to_string(&context.messages[0]).unwrap();
+    assert!(first(&seen[0]).contains("] The task is urgent."));
+    for context in seen.iter() {
+        assert_eq!(first(context), first(&seen[0]));
+    }
+}
+
 /// An agent runs on its own model or says why it cannot.
 #[tokio::test]
 async fn an_agent_whose_model_is_missing_stops_with_that_reason() {

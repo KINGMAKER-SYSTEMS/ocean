@@ -684,7 +684,8 @@ transcripts by session id.
   project is in `../ocean-memory/AGENTS.md`). New ones go to the project, with
   `personal: true` or without a project to the operator's own, where all from before
   2026-12-25 are. The first message of a chat, and no other, tells up to five that
-  fit what was asked, 600 characters of each, only to an agent that may use `recall`.
+  fit what was asked, 600 characters of each, only when nothing keeps the agent from `recall`. A
+  command-line model, which has no tools of Ocean, is told them as well.
   They share the block of the skill hints (`notes::advice`), which begins with
   `turn_notes::ADVICE_START` and ends at its first empty line: so an older Ocean drops
   it from a transcript too, and nothing in a note may hold such a line. Never put a

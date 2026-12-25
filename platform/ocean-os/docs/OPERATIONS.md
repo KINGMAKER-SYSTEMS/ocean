@@ -990,6 +990,9 @@ you make by hand or restore from a backup after the change, nor a repository on
 Windows. If you remove the project of a folder that is no repository, its chats lose
 the notes of that project too. `/memory` still has them all.
 
+A repository without an address is known by its folder, for notes as for projects. So
+another one without an address in the same folder has the same notes.
+
 An older Ocean opens the file, and what it saves or changes is found later. It shows a
 chat only your own notes and those of registered projects.
 
