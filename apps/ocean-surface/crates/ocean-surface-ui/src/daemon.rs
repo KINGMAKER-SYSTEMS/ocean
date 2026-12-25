@@ -949,6 +949,14 @@ pub enum AgentEvent {
         #[serde(default)]
         elapsed_s: u64,
     },
+    /// One of the owner's hooks stopped something in this turn or failed. `message`
+    /// is a whole line, shown as it is where it happened.
+    HookRan {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        message: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1005,6 +1013,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "account_switched",
     "provider_retrying",
     "provider_waiting",
+    "hook_ran",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -1078,7 +1087,8 @@ impl AgentEvent {
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
-            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -7551,6 +7561,14 @@ fn apply_event(
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
             }
+        }
+        AgentEvent::HookRan {
+            turn_id, message, ..
+        } => {
+            turns.update(|t| {
+                let turn = ensure_assistant_turn(t, turn_id);
+                turn.blocks.push(Block::Notice(message.clone()));
+            });
         }
         AgentEvent::ProviderWaiting { turn_id, .. } => {
             // Same live-turn gate as `ProviderRetrying`: a stale frame from an
@@ -15515,6 +15533,42 @@ mod tests {
     fn notice_frame(json: serde_json::Value) -> AgentEvent {
         // Exact daemon wire shape: internally tagged by `type`.
         serde_json::from_str(&json.to_string()).expect("daemon frame parses")
+    }
+
+    #[test]
+    fn a_hook_that_stopped_something_gets_a_line_where_it_happened() {
+        let daemon = Daemon::dummy();
+        daemon.session_id.set(Some("s1".into()));
+        let delta = |text: &str| {
+            notice_frame(serde_json::json!({
+                "type": "assistant_text_delta", "session_id": "s1", "turn_id": "t1", "delta": text
+            }))
+        };
+        apply_test_event(&daemon, delta("Before."));
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "hook_ran", "session_id": "s1", "turn_id": "t1", "hook": "block-rm",
+                "event": "PreToolUse", "result": "blocked",
+                "message": "Hook `block-rm` stopped Bash"
+            })),
+        );
+        apply_test_event(&daemon, delta("After."));
+
+        let turns = daemon.turns.get_untracked();
+        let [turn] = &turns[..] else {
+            panic!("one turn: {turns:?}");
+        };
+        assert!(
+            matches!(
+                &turn.blocks[..],
+                [Block::Text(before), Block::Notice(line), Block::Text(after)]
+                    if before == "Before."
+                        && line == "Hook `block-rm` stopped Bash"
+                        && after == "After."
+            ),
+            "{turn:?}"
+        );
     }
 
     fn reroute_frame(turn: &str) -> AgentEvent {
