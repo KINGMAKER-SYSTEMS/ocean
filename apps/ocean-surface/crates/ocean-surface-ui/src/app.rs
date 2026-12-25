@@ -3085,6 +3085,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             <LostNotice device=device />
             <DeviceNotice notice=device_notice />
             <UpdateNotice daemon=daemon_for_perms.get_value() />
+            <crate::upkeep::UpkeepNotice daemon=daemon_for_perms.get_value() />
             <AlertsOffer alerts=alerts />
 
             <Show when=native_offline>

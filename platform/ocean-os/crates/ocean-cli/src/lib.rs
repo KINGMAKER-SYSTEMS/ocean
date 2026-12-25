@@ -26,6 +26,7 @@ use commands::{
     agents, doctor, extension, health, hooks, hub, mcp, notify, onboard, prompt, restore, sessions,
 };
 
+pub use doctor::size as disk_size;
 pub use notify::{call_for_permission, AskingChat, Call};
 
 mod owner;

@@ -49,6 +49,7 @@ pub use self::owner::{
     Access, Asking, Code, Device, Devices, Joining, JoiningState, Machine, OwnerError,
 };
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
+use super::inspect::DaemonStatus;
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
 #[derive(Clone, serde::Deserialize)]
@@ -61,6 +62,21 @@ pub(super) struct DaemonHealth {
     /// too old to say.
     #[serde(default)]
     pub web_app: Option<bool>,
+    #[serde(default)]
+    problems: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    settings_problems: Vec<serde::de::IgnoredAny>,
+}
+
+impl DaemonHealth {
+    /// What the bottom row says while something needs the owner.
+    pub(super) fn needs_owner(&self) -> Option<String> {
+        match self.problems.len() + self.settings_problems.len() {
+            0 => None,
+            1 => Some("1 problem, /status".into()),
+            many => Some(format!("{many} problems, /status")),
+        }
+    }
 }
 
 /// The deadman of a turn that Ocean has not acknowledged.
@@ -1951,6 +1967,12 @@ impl DaemonClient {
         self.ask("/spend", request, "/limits").await
     }
 
+    /// `GET /v1/status`, for the `/status` panel.
+    pub async fn status(&self) -> Result<DaemonStatus, String> {
+        let request = self.http.get(format!("{}/v1/status", self.base));
+        self.ask("/status", request, "").await
+    }
+
     /// `GET /v1/jobs`: the commands that a chat runs or had in the background.
     pub async fn jobs(&self, session_id: AgentSessionId) -> Result<Vec<Job>, String> {
         let request = self
@@ -2653,6 +2675,28 @@ fn parse_sse_frame(frame: &str) -> Option<AgentTurnEvent> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_bottom_row_counts_what_needs_the_owner() {
+        let said = |extra: serde_json::Value| {
+            let mut health = serde_json::json!({
+                "ok": true, "service": "ocean-daemon", "version": "0.1.0", "backend": "test",
+            });
+            let fields = health.as_object_mut().unwrap();
+            fields.extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<DaemonHealth>(health)
+                .unwrap()
+                .needs_owner()
+        };
+        assert_eq!(said(serde_json::json!({})), None);
+        let nothing = serde_json::json!({"problems": [], "settings_problems": []});
+        assert_eq!(said(nothing), None);
+        let one = serde_json::json!({"problems": ["disk-low"]});
+        assert_eq!(said(one).as_deref(), Some("1 problem, /status"));
+        let mistake = serde_json::json!({"section": "titles", "line": 5, "reason": "x"});
+        let two = serde_json::json!({"problems": ["disk-low"], "settings_problems": [mistake]});
+        assert_eq!(said(two).as_deref(), Some("2 problems, /status"));
+    }
 
     #[test]
     fn steer_accepted_returns_the_daemon_steer_id() {

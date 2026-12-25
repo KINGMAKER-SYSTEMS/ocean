@@ -83,6 +83,13 @@ which also works while no turn of the helper runs. "Cancel" of a chat that waits
 provider leaves its helpers at work. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui helpers`.
 
+## When something is wrong with Ocean itself
+
+`upkeep.rs` shows one line below the header while `GET /v1/status` has a sentence about a
+problem, and nothing otherwise. The daemon writes the sentences; keep no list of its codes
+here. It asks once a minute, and never on a connected device, because the door refuses the
+route. Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui upkeep`.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule

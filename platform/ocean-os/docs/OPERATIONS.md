@@ -1093,7 +1093,9 @@ the data. That is how it notices that the second disk is not connected.
 `problems` in `/health` and `GET /v1/status` has a code for each thing that needs you,
 and the daemon log has the reason. A code disappears after the next round, or the next
 look at the disk, that finds nothing wrong. A mistake in `[copies]` is in
-`settings_problems` instead.
+`settings_problems` instead. `messages` in `GET /v1/status` has a sentence for each of
+both kinds. The terminal counts them in its bottom row, where `/status` shows the
+sentences, and the web app shows them above the chat, but not on a connected device.
 
 | Code | Meaning |
 |---|---|

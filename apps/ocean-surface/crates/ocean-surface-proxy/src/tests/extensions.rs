@@ -2,11 +2,11 @@
 use super::*;
 use serde_json::{json, Value};
 
-type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
 
 /// The proxy, signed in with an operator key at hand, before a daemon that gives
 /// one answer to everything.
-async fn proxy(status: StatusCode, answer: String) -> (Router, Seen, tempfile::TempDir) {
+pub(super) async fn proxy(status: StatusCode, answer: String) -> (Router, Seen, tempfile::TempDir) {
     let seen = Seen::default();
     let log = seen.clone();
     let daemon = Router::new().fallback(move |request: Request<Body>| {
@@ -28,7 +28,12 @@ async fn proxy(status: StatusCode, answer: String) -> (Router, Seen, tempfile::T
     (build_app(state, &dist.path().join("web")), seen, dist)
 }
 
-async fn send(app: &Router, method: &str, uri: &str, signed_in: bool) -> (StatusCode, Value) {
+pub(super) async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    signed_in: bool,
+) -> (StatusCode, Value) {
     let mut request = Request::builder().method(method).uri(uri);
     if signed_in {
         request = request.header(header::COOKIE, "ocean_session=test-session");

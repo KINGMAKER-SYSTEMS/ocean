@@ -811,6 +811,7 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         .route("/v1/requests/{id}/cancel", post(proxy_cancel))
         .route("/v1/requests/{id}/start", post(proxy_start))
         .route("/v1/running", get(proxy_running))
+        .route("/v1/status", get(proxy_status))
         // The browser pane is same-origin on the PWA: relay its long-lived
         // daemon screencast and bounded input through the existing session
         // auth boundary. Keep these as exact routes; this is not a wildcard
@@ -2016,6 +2017,11 @@ async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     proxy_get_json(&state, "/v1/running", None).await
 }
 
+/// Reverse-proxy GET /v1/status: what is wrong with Ocean itself.
+async fn proxy_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get_json(&state, "/v1/status", None).await
+}
+
 /// Stream the daemon browser screencast through the authenticated PWA origin.
 async fn proxy_browser_screencast(State(state): State<Arc<AppState>>, _req: Request) -> Response {
     let Some(url) = upstream_url(&state.daemon_url, "/v1/browser/screencast", None) else {
@@ -2886,6 +2892,7 @@ mod tests {
     // not collide with it.
     mod daemon_body;
     mod extensions;
+    mod handed_on;
     mod path_csrf;
 
     use super::{
