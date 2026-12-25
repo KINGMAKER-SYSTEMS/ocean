@@ -1,7 +1,8 @@
 //! A Git repository in which somebody chats is a project.
 
 use super::*;
-use std::fs;
+use crate::git_project::{GitProjects, Place};
+use std::{fs, sync::Mutex, time::Duration};
 
 pub(super) struct Fixture {
     pub(super) temp: tempfile::TempDir,
@@ -269,7 +270,8 @@ fn a_registered_project_owns_its_worktrees_in_every_answer() {
     fixture.repository("main", Some("https://example.com/team/app"));
     fixture.worktree("main", "linked");
     let project = fixture.register("main");
-    let index = fixture.runtime.project_index().unwrap();
+    let folders = ["main", "linked"].map(|folder| fixture.path(folder));
+    let index = fixture.runtime.project_index(folders.to_vec()).unwrap();
     for folder in ["main", "linked"] {
         assert_eq!(fixture.of(folder).unwrap(), project);
         let path = fixture.path(folder);
@@ -287,7 +289,10 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     let fixture = Fixture::new();
     fixture.repository("app", None);
     let path = fixture.path("app");
-    let in_a_list = || fixture.runtime.project_index().unwrap().project_of(&path);
+    let in_a_list = || {
+        let index = fixture.runtime.project_index(vec![path.clone()]);
+        index.unwrap().project_of(&path)
+    };
     let project = in_a_list().unwrap();
     fixture.git(
         "app",
@@ -297,4 +302,72 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     let moved = fixture.of("app").unwrap();
     assert_ne!(moved.id, project.id);
     assert_eq!(in_a_list().unwrap(), moved);
+}
+
+static DISK: Mutex<()> = Mutex::new(());
+
+/// A folder on a disk that does not answer while somebody holds [`DISK`].
+fn look_at(folder: &str) -> Place {
+    if folder.contains("/dead") {
+        drop(DISK.lock());
+    }
+    Place::look_at(folder)
+}
+
+/// Whoever is the first to ask waits a few seconds, and nobody loses a project that is on
+/// another disk. The one that is there can be removed.
+#[tokio::test]
+async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
+    let mut fixture = super::saved_notes::with_store();
+    fixture.repository("app", Some("https://example.com/team/app"));
+    fixture.worktree("app", "linked");
+    fixture.repository("dead", None);
+    for folder in ["dead/one", "dead/two", "dead/three"] {
+        fs::create_dir(fixture.path(folder)).unwrap();
+        fixture.chat(folder, 1);
+    }
+    fixture.chat("linked", 2);
+    let app = fixture.register("app");
+    let dead = fixture.register("dead");
+    fixture.runtime.git_projects = GitProjects::with(look_at);
+    let runtime = &fixture.runtime;
+    assert!(runtime.notes_in(&fixture.path("dead")).await.is_some());
+    let does_not_answer = DISK.lock().unwrap();
+    let in_time = |limit: u64, begun: std::time::Instant| {
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(limit), "{took:?}");
+    };
+
+    let begun = std::time::Instant::now();
+    let linked = fixture.path("linked");
+    assert_eq!(runtime.owning_project_for_root(&linked), Some(app.clone()));
+    in_time(6, begun);
+    // From now on nobody waits for this folder.
+    let begun = std::time::Instant::now();
+    assert!(runtime.notes_in(&linked).await.is_some());
+    assert!(runtime.notes_in(&fixture.path("dead")).await.is_none());
+    fixture.belongs_to("app", &app);
+    in_time(3, begun);
+
+    // Of several folders beside one that hangs only one is asked.
+    let begun = std::time::Instant::now();
+    let listed = fixture.listed();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    in_time(6, begun);
+    let begun = std::time::Instant::now();
+    assert!(runtime.notes_in(&fixture.path("dead/two")).await.is_none());
+    let note = runtime.save_memory("Lemons.", Some(Path::new(&fixture.path("dead/two"))));
+    assert!(note.unwrap_err().to_string().contains("does not answer"));
+    assert!(runtime.delete_project(dead.id).unwrap());
+    assert_eq!(runtime.list_projects().unwrap(), [app]);
+    in_time(3, begun);
+
+    drop(does_not_answer);
+    let is_back = async || {
+        while runtime.notes_in(&fixture.path("dead/one")).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let is_back = tokio::time::timeout(Duration::from_secs(20), is_back());
+    is_back.await.expect("the disk answers again");
 }

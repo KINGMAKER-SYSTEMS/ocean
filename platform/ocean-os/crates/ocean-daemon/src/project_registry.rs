@@ -555,7 +555,9 @@ pub(super) async fn project_patch(
     Json(req): Json<PatchProjectRequest>,
 ) -> (StatusCode, Json<ProjectResponse>) {
     let now = Utc::now().timestamp_millis();
-    let existing = match state.runtime.find_project(id) {
+    let runtime = state.runtime.clone();
+    let existing = tokio::task::spawn_blocking(move || runtime.find_project(id)).await;
+    let existing = match existing.unwrap_or_else(|error| Err(error.into())) {
         Ok(Some(p)) if p.implicit => {
             return (
                 StatusCode::CONFLICT,

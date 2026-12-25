@@ -173,8 +173,8 @@ impl ocean_protocol::Provider for Saves {
     }
 }
 
-/// The first message of a chat tells the notes that fit. Those of a chat that stays here
-/// would leave with it.
+/// The first message of a chat tells the notes that fit, and in a room `recall` does.
+/// Those of a chat or an agent that stays here would leave with them.
 #[tokio::test]
 async fn a_hosted_chat_hears_nothing_that_a_local_one_saved() {
     let mut chat = Chat::new();
@@ -184,15 +184,27 @@ async fn a_hosted_chat_hears_nothing_that_a_local_one_saved() {
     // A local model gets a long list of tools only when it asks for it.
     let tools = ["retain", "recall"].map(str::to_owned).to_vec();
     let control = plain().with_tool_allowlist(tools);
-    for (model, told) in [(HERE, false), (HERE, true), (ELSEWHERE, false)] {
-        chat.id = SessionId::new_v4();
-        let (response, _) = chat.turn(model, control.clone()).await;
-        assert!(response.ok, "{}", response.stderr);
-        let requests = std::mem::take(&mut *saves.0.lock().unwrap());
-        let first = serde_json::to_string(&requests[0].messages).unwrap();
-        assert_eq!(first.contains("are in a drawer"), told, "{model}");
-        let after = serde_json::to_string(&requests[1].messages).unwrap();
-        assert_eq!(after.contains("retained before"), told, "{model}");
+    let room = TestRoomMemoryAdmission("one");
+    let room = chat.rt.admit_room_memory(&room).unwrap();
+    for in_a_room in [false, true] {
+        for (model, is_known) in [(HERE, false), (HERE, true), (ELSEWHERE, false)] {
+            chat.id = SessionId::new_v4();
+            let mut control = control.clone();
+            if in_a_room {
+                let marked = model == HERE;
+                control = control
+                    .with_room_memory(room.clone())
+                    .with_local_only(marked);
+            }
+            let (response, _) = chat.turn(model, control).await;
+            assert!(response.ok, "{}", response.stderr);
+            let requests = std::mem::take(&mut *saves.0.lock().unwrap());
+            let first = serde_json::to_string(&requests[0].messages).unwrap();
+            let is_told = is_known && !in_a_room;
+            assert_eq!(first.contains("are in a drawer"), is_told, "{model}");
+            let after = serde_json::to_string(&requests[1].messages).unwrap();
+            assert_eq!(after.contains("retained before"), is_known, "{model}");
+        }
     }
 }
 

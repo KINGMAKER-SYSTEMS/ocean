@@ -509,11 +509,14 @@ transcripts by session id.
   `place` of `NoteProject` is the mark of the repository only for the project of the
   whole of it. `upsert_project` lets the chats below a newly registered folder keep the
   notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
-  before 2026-12-26 may have taken for the folder; it is found when a chat asks. Never read
-  the folders of chats or projects at the start: one on a disk that does not answer would
-  keep the daemon from its first answer. `notes_in` waits 3 seconds for them, off the
-  async threads. `delete_project` hands the older notes to the other project of the
-  folder. Extension scope and the folder of a voice
+  before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
+  can be on a disk that does not answer. So only `GitProjects::read` looks at one, on a
+  thread of its own: what says nothing for 3 seconds is left out until it answers, and
+  one that has never answered beside one that hangs is not asked. It still blocks for that
+  long, so call it off the async threads, and never at the start of the daemon. A
+  `ProjectIndex` is made for the folders that somebody asks about and does not look again.
+  `delete_project` lets the chats of the folder keep all notes that they could use, when
+  another project is registered for the same folder. Extension scope and the folder of a voice
   conversation use registered projects only (`list_projects`, `owning_project_for_root`). Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
@@ -609,7 +612,8 @@ transcripts by session id.
   config PATCH), never the `model_id` of a turn, which a client may have left from
   another chat. `with_local_only` is the mark of an agent, a room or a sending chat,
   which no choice takes away. A room's own sessions follow nothing but that. A tool
-  that asks models itself reads `SessionContext::local_only`. Verify with
+  that asks models itself reads `SessionContext::local_only`. Whoever makes a
+  `NoteReach` for a turn tells it the mark with `for_local_chat`, for a Room too. Verify with
   `cargo test --locked -p ocean-agent --lib local_only`, `cargo test --locked -p
   ocean-protocol --lib local_only` and `cargo test --locked -p ocean-daemon --test
   local_only`.

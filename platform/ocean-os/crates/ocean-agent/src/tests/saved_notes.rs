@@ -6,7 +6,6 @@ use super::*;
 use crate::{memory_tools::MemoryToolsFactory, notes::NoteChat};
 use ocean_core::{NoteResult, SavedNote};
 use serde_json::json;
-use std::time::Duration;
 
 /// What an agent that works in this folder does with its notes.
 pub(super) struct Agent(Vec<SharedTool>);
@@ -423,35 +422,6 @@ async fn a_folder_keeps_its_notes_while_it_has_a_project() {
     for folder in ["dev/twice", "dev"] {
         assert_eq!(found(folder).await, "(no memories match)", "{folder}");
     }
-}
-
-/// Some turns wait for a disk that does not answer, and the ones after them do not. The
-/// project there can be removed, and then everything is as before.
-#[test]
-fn nobody_waits_long_for_a_disk_that_does_not_answer() {
-    let fixture = with_store();
-    std::fs::create_dir(fixture.path("app")).unwrap();
-    let project = fixture.register("app");
-    let runtime = &fixture.runtime;
-    let look = || runtime.look_for_notes(fixture.path("app"));
-    let disk = Arc::new(std::sync::Mutex::new(()));
-    let does_not_answer = disk.lock().unwrap();
-    for _ in 0..4 {
-        assert!(look().is_ok());
-        let disk = disk.clone();
-        let wait = move |_: &AgentRuntime| {
-            drop(disk.lock());
-            Ok(())
-        };
-        assert!(runtime.look(Duration::from_millis(1), wait).is_err());
-    }
-    std::thread::sleep(Duration::from_secs(3));
-    let began = std::time::Instant::now();
-    assert!(look().is_err());
-    assert!(runtime.delete_project(project.id).unwrap());
-    assert_eq!(look().unwrap(), None);
-    assert!(began.elapsed() < Duration::from_secs(3));
-    drop(does_not_answer);
 }
 
 /// The owner reads names in the list and never the id of a project.

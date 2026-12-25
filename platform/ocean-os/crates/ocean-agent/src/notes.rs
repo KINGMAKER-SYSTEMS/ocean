@@ -219,7 +219,7 @@ impl AgentRuntime {
     pub(crate) async fn notes_in(&self, folder: &str) -> Option<NoteReach> {
         let store = self.memory_factory.as_ref()?;
         let (runtime, folder) = (self.clone(), folder.to_owned());
-        let look = move || runtime.look_for_notes(folder);
+        let look = move || runtime.project_of_notes(&folder);
         let reach = async { store.reach(tokio::task::spawn_blocking(look).await??).await };
         reach
             .await

@@ -267,6 +267,15 @@ async fn a_local_chat_makes_no_hosted_request() {
         .await;
     assert_eq!(chat["last_turn_status"], "failed", "{chat}");
 
+    // A voice chat about it would tell its model what the chat says.
+    for path in ["client-secret", "session"] {
+        let body = json!({"session_id": id, "offer_sdp": "v=0"});
+        let path = format!("/v1/voice/realtime/{path}");
+        let (status, answer) = fixture.post(&path, body).await;
+        assert_eq!(status, 409, "{answer}");
+        assert!(answer["error"].to_string().contains("stays on your own"));
+    }
+
     fixture.servers.lock().unwrap().broken = true;
     let chat = fixture.turn(Some(&id), "more secrets", json!({})).await;
     assert_eq!(chat["last_turn_status"], "failed", "{chat}");
@@ -313,6 +322,9 @@ async fn a_person_who_chooses_a_hosted_model_lets_the_chat_leave() {
         path == "chat/completions" && body.to_string().contains("secrets: please work")
     });
     assert!(asked, "{hosted:?}");
+    let voice = json!({"session_id": id, "offer_sdp": "v=0"});
+    let (status, answer) = fixture.post("/v1/voice/realtime/session", voice).await;
+    assert_eq!(status, 502, "only a login is missing: {answer}");
     let told = fixture.told(choose(HERE)).await;
     assert_eq!(told, ["This chat stays on your own computers."]);
 }

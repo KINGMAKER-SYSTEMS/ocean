@@ -201,8 +201,8 @@ over before they have done anything, but never take one.
 
 A chat that starts on a local model stays on your own computers, and the client says
 so: "This chat stays on your own computers." No request of it goes to a hosted model:
-not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
-gives to another chat. A turn, a role or an agent that names a hosted model for it fails
+not a turn, a stand-in, its title, its summary, a council, its advisor, a voice chat about
+it or work that it gives to another chat. A turn, a role or an agent that names a hosted model for it fails
 with that reason. The chat may leave again when you choose a hosted model for it, with
 `/model`, in the web app or in the editor, and the client says that too. The web app
 keeps its model when you open another chat, which is no choice for that chat. It then
@@ -221,8 +221,9 @@ An agent and a room can have the same mark:
   `[roles]`.
 
 Nobody can choose these away in a chat. The mark is about requests to models. Tools
-still do what you allow them to, such as a web search, and so does speech. A note that
-such a chat saves is told only to chats that stay on your own computers too.
+still do what you allow them to, such as a web search, and so do dictation and reading
+aloud. A note that such a chat or agent saves is told only to those that stay on your own
+computers too, also in a room.
 
 ### Backup accounts for one provider
 
@@ -1270,13 +1271,12 @@ several are registered for the same folder, and that of a folder above a linked 
 before that of its main checkout. The chats in these folders still find what those projects
 had when a newer Ocean first opened the file, as long as the projects are registered.
 
-To know whose notes a chat uses, Ocean looks at the folders of all registered projects. If
-one of them is on a disk that does not answer, the turn goes on after 3 seconds without
-saved notes: it is told none, its agent can neither look for notes nor save or change any,
-and the lessons of a job are lost. After four such turns the next ones do not wait at all.
-This lasts until the disk answers or until you change the list of projects, so remove the
-one on that disk. The chats of a project that you register or remove meanwhile may not keep
-the notes that they could use.
+To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
+projects. One that says nothing for 3 seconds, because its disk does not answer, is left
+out until it does: only the first turns wait for it, and you can remove its project. A
+turn in such a folder has no saved notes. It is told none, its agent can neither look for
+notes nor save or change any, and the lessons of a job are lost. If you register or remove
+a project meanwhile, its chats may not keep the notes that they could use.
 
 An older Ocean opens the file, and what it saves or changes is found later, unless it is
 in one of these folders. It shows a chat only your own notes and those of registered
