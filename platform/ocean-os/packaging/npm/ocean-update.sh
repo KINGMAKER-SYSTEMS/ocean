@@ -149,7 +149,7 @@ PY_SCHEDULE
 finish() {
   local status=$?
   if [[ -n "${HELD_LOCK:-}" ]]; then
-    rmdir "$HELD_LOCK" 2>/dev/null || true
+    release_lock "$HELD_LOCK" 2>/dev/null || true
   fi
   # RunAtLoad may start another update immediately. Finish the current update first.
   if "$SCHEDULE"; then
@@ -418,7 +418,7 @@ fi
 
 busy() { echo "daemon busy, will retry"; exit 0; }
 start_idle_deadline && idle wait >/dev/null || busy
-mkdir -p "$LIBEXEC" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || could_not_restart "daemon update lock is busy"
+mkdir -p "$LIBEXEC" 2>/dev/null && take_lock "$LOCK" 2>/dev/null || could_not_restart "daemon update lock is busy"
 HELD_LOCK="$LOCK"
 trap finish EXIT
 

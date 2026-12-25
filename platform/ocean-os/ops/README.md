@@ -961,7 +961,10 @@ A new build starts only six hours after the last update or recovery
 (`OCEAN_UPDATE_MIN_AGE`, default 21600 seconds, reason `updated-recently`) and
 with 10 GB of free disk space (reason `disk-low`).
 The updater releases its run lock before it waits, so a run by hand is possible
-meanwhile.
+meanwhile. Both locks are folders whose file `owner` names the program that holds
+them, so a lock counts only while that program runs: the next run, or the next
+install, takes over what a killed one left. A lock without that file is one of an older
+version, or of the daemon while it deletes the build, and counts for a day.
 
 Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124

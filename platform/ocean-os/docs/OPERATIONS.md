@@ -1181,8 +1181,8 @@ older than 7 days goes, then 3 days, one day, 6 hours and one hour, and it stops
 soon as the rest fits. The build stays while an update runs, or when it cannot be
 deleted. Nothing else goes for it then: `problems` has `storage-limit` until a later
 look deletes it. If the code stays although no update runs, the daemon log has the
-reason, or a power failure or a killed program has left the updater's lock behind, which
-also stops all updates; delete the empty folder `~/.local/libexec/ocean-daemon/update/.lock`. What was
+reason. The lock of an updater that was killed goes with the updater's next run, or after a day
+when no program is named in it. What was
 written to the undo record less than an hour ago gives its space back an hour later.
 Another limit, in GB, goes into `<config_dir>/ocean.toml` and counts from the next start:
 

@@ -580,6 +580,40 @@ class UpdaterFixture(Fixture):
                                 run.kill()
                                 run.wait()
 
+    def test_a_run_leaves_a_held_lock_alone(self):
+        for lock in ("update/.lock", ".install-lock"):
+            with self.subTest(lock=lock), self.updater([BUILD_OCEAN, BUILD_SURFACE]) as (home, libexec, command, env):
+                owner = libexec / lock / "owner"
+                owner.parent.mkdir(parents=True)
+                owner.write_text(f"{os.getpid()}\n{shown(os.getpid())}")
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertTrue(owner.exists())
+                self.assertEqual((home / "running").read_text(), PREVIOUS[:12])
+
+    def test_a_run_goes_on_after_one_that_was_killed(self):
+        with self.updater([BUILD_OCEAN, BUILD_SURFACE], activity={"locked": {"metrics_delay": 60}}) as (
+            home, libexec, command, env
+        ):
+            with (home / "output").open("w") as log:
+                run = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 30
+                while not (libexec / ".install-lock/owner").exists():
+                    self.assertIsNone(run.poll(), (home / "output").read_text())
+                    self.assertLess(time.monotonic(), deadline, (home / "output").read_text())
+                    time.sleep(0.02)
+            finally:
+                os.killpg(run.pid, signal.SIGKILL)
+                run.wait()
+            self.assertTrue((libexec / ".install-lock").is_dir())
+            fixture = json.loads((home / "fixture.json").read_text())
+            (home / "fixture.json").write_text(json.dumps({**fixture, "activity": {}}))
+            result = self.run_once(home, libexec, command, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.status["result"], "installed")
+            self.assertEqual(self.running, TARGET[:12])
+
     def test_main_moves_during_lock_held_idle_recheck(self):
         # A busy main would replace every build before an idle moment, so a newer
         # main no longer drops a finished build that it contains.
@@ -1196,6 +1230,43 @@ class MacScheduleInstaller(Fixture):
                 self.assertEqual(self.state(), before)
                 calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
                 self.assertLessEqual({call[2] for call in calls if call[0] == "launchctl"}, {"print", "print-disabled"})
+
+
+def shown(pid):
+    """The command line of a program, as a lock names it."""
+    return subprocess.check_output(["ps", "-ww", "-o", "command=", "-p", str(pid)], text=True).strip()
+
+
+class Locks(unittest.TestCase):
+    def test_a_lock_counts_only_while_its_program_runs(self):
+        with subprocess.Popen(["/bin/sleep", "60"]) as ended:
+            ended_command = shown(ended.pid)
+            ended.kill()
+        me = os.getpid()
+        for case, owner, days, held in (
+            ("runs", f"{me}\n{shown(me)}", 2, True),
+            ("ended", f"{ended.pid}\n{ended_command}", 0, False),
+            ("another program has its number", f"{me}\n{ended_command}", 0, False),
+            ("not written to its end", "", 0, False),
+            ("of an older version", None, 0, True),
+            ("of an older version that ended", None, 2, False),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                lock = Path(tmp) / "lock"
+                lock.mkdir()
+                if owner is not None:
+                    (lock / "owner").write_text(owner)
+                made = time.time() - days * 24 * 60 * 60
+                os.utime(lock, (made, made))
+                script = 'source "$1"; take_lock "$2" || exit 75; cat "$2/owner"; release_lock "$2"'
+                command = ["/bin/bash", "-c", script, "_", str(HELPER), str(lock)]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 75 if held else 0, result.stderr)
+                self.assertEqual(lock.exists(), held)
+                if held:
+                    self.assertEqual([path.read_text() for path in lock.iterdir()], [owner] if owner else [])
+                else:
+                    self.assertIn(str(lock), result.stdout.partition("\n")[2])
 
 
 class SystemdTemplates(unittest.TestCase):
