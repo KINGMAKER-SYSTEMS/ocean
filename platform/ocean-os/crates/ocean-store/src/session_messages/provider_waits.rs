@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use super::{
     get_on, insert_on, read_row, stop_on, Result, SessionMessage, SessionMessageState,
-    SessionMessageStore,
+    SessionMessageStore, WITHOUT_JOBS,
 };
 
 /// The rows that wait for a provider.
@@ -105,11 +105,11 @@ impl SessionMessageStore {
     }
 
     /// End what waits for a provider in a session that goes on without it, with all
-    /// beneath. Returned as by [`Self::stop`].
+    /// beneath but its jobs. Returned as by [`Self::stop`].
     pub fn replace_wait(&self, session: SessionId, now: i64) -> Result<Vec<SessionMessage>> {
         let tx = self.write()?;
         let top = format!("to_session = ?1 AND {WAITS}");
-        let mut stopped = stop_on(&tx, &top, session.to_string(), now)?;
+        let mut stopped = stop_on(&tx, &top, WITHOUT_JOBS, session.to_string(), now)?;
         for message in &mut stopped {
             if message.to_session == Some(session)
                 && message.state == SessionMessageState::Cancelled
@@ -179,6 +179,42 @@ mod tests {
         assert_eq!((went_on.not_before_ms, went_on.deadline_ms), (None, None));
         assert!(go_on(2, false, 700).unwrap());
         assert_eq!(row(&store, 2).body, None);
+    }
+
+    /// A server that the chat has started outlives the turn that waits.
+    #[test]
+    fn the_jobs_of_a_chat_go_on_when_its_wait_is_over() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        for (id, chat) in [(1, 7), (2, 8)] {
+            store.wait_for_provider(&waiting(id, chat, 500)).unwrap();
+            let job = crate::Job {
+                number: 0,
+                id: RequestId::from_u128(id + 20),
+                session: session(chat),
+                turn: RequestId::from_u128(id),
+                call: "call".into(),
+                message: Some(RequestId::from_u128(id)),
+                device: None,
+                command: "serve".into(),
+                folder: "/project".into(),
+                state: crate::JobState::Running,
+                exit: None,
+                started_ms: 60,
+                finished_ms: None,
+                background: true,
+            };
+            store.create_job(&job, 64).unwrap().unwrap();
+            assert!(!store.detach_job(job.id).unwrap());
+        }
+        assert_eq!(store.replace_wait(session(7), 120).unwrap().len(), 1);
+        let cancel = StopMessages::SessionOf(RequestId::from_u128(2));
+        assert_eq!(store.stop(cancel, 120).unwrap().len(), 1);
+        for id in [1, 2] {
+            assert_eq!(row(&store, id).state, SessionMessageState::Cancelled);
+            let job = row(&store, id + 20);
+            assert_eq!((job.state.is_open(), job.cancel_ms), (true, None));
+            assert_eq!(job.parent_id, Some(RequestId::from_u128(id)));
+        }
     }
 
     #[test]

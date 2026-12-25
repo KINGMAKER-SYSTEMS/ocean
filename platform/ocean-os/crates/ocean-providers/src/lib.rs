@@ -17,6 +17,7 @@ mod operator_key;
 mod resting;
 mod stays_local;
 pub use hub_keys::{HubKey, HubKeys};
+mod usage;
 pub use login_hub::{
     lent_selection, parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV,
     LOGIN_HUB_URL_ENV,
@@ -24,21 +25,22 @@ pub use login_hub::{
 
 #[cfg(unix)]
 pub use operator_key::validate_operator_key_file;
-pub use operator_key::{is_loopback_url, read_operator_key, OPERATOR_KEY_FILE};
+pub use operator_key::{is_loopback_url, operator_key_for, read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use codex_token::codex_claim;
 pub use model_list::{token_count, ListedModel};
 pub use models::{
-    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PromptCache,
-    ThinkingLevel, ThinkingLevels,
+    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PriceSource,
+    PromptCache, ThinkingLevel, ThinkingLevels,
 };
 use models::{named_model, NAMED_MODELS};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
-    antigravity_models, native_cli_executable, native_cli_status, split_antigravity_effort,
-    NativeCliStatus,
+    antigravity_models, native_cli_executable, native_cli_executable_with, native_cli_status,
+    split_antigravity_effort, NativeCliStatus,
 };
+pub use usage::{list_cost, login, PriceChange};
 
 pub use health::{
     HealthStore, HealthTable, LoginKey, Refusal, RefusalObservation, UnreadyDetails, UnreadyReason,
@@ -1347,6 +1349,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit {
             provider: config.selection.provider.as_str().to_string(),
         })
+    } else if native_status == NativeCliStatus::NoAnswer {
+        Some(ProviderConfigError::NativeCliNoAnswer {
+            provider: config.selection.provider.as_str().to_string(),
+        })
     } else if native {
         Some(ProviderConfigError::NativeCliUnavailable {
             provider: config.selection.provider.as_str().to_string(),
@@ -1364,9 +1370,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit { .. }) => {
             UnreadyReason::QuotaExhausted.into()
         }
-        Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
-            UnreadyReason::CliUnavailable.into()
-        }
+        Some(
+            ProviderConfigError::NativeCliUnavailable { .. }
+            | ProviderConfigError::NativeCliNoAnswer { .. },
+        ) => UnreadyReason::CliUnavailable.into(),
         Some(ProviderConfigError::LoginHubUnavailable { .. }) => {
             UnreadyReason::LoginHubUnavailable.into()
         }
@@ -1431,6 +1438,10 @@ pub enum ProviderConfigError {
     NativeCliUnavailable {
         provider: String,
     },
+    /// Its program did not say in time who is signed in, so a turn may try it.
+    NativeCliNoAnswer {
+        provider: String,
+    },
     NativeCliUnauthenticated {
         provider: String,
     },
@@ -1468,6 +1479,12 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::NativeCliUnavailable { provider } => {
                 write!(f, "native {provider} CLI executable is unavailable")
+            }
+            Self::NativeCliNoAnswer { provider } => {
+                write!(
+                    f,
+                    "native {provider} CLI did not say in time who is signed in"
+                )
             }
             Self::NativeCliUnauthenticated { provider } => {
                 write!(f, "native {provider} CLI is not signed in")
@@ -6928,6 +6945,13 @@ mod native_readiness_tests {
             assert_eq!(status.unready, UnreadyReason::Unauthenticated.into());
             let unavailable = provider_readiness(&cfg, NativeCliStatus::Unavailable);
             assert_eq!(unavailable.unready, UnreadyReason::CliUnavailable.into());
+            let silent = provider_readiness(&cfg, NativeCliStatus::NoAnswer);
+            assert!(!silent.ok);
+            assert_eq!(silent.unready, UnreadyReason::CliUnavailable.into());
+            assert!(matches!(
+                silent.error,
+                Some(ProviderConfigError::NativeCliNoAnswer { .. })
+            ));
             let spent = provider_readiness(&cfg, NativeCliStatus::OutOfCredit);
             assert!(!spent.ok);
             assert!(spent

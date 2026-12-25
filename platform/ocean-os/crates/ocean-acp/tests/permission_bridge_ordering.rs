@@ -47,7 +47,7 @@ use axum::{Json, Router};
 use ocean_agent_sdk::{
     AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnResponse, AgentTurnStatus,
 };
-use ocean_core::{EventEnvelope, OceanEvent};
+use ocean_core::{EventEnvelope, OceanEvent, PermissionDecision};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
@@ -415,7 +415,7 @@ async fn new_order_receives_permission_and_turn_completes() {
     client
         // OCEAN-185: the mock daemon does not enforce the token; `None` keeps
         // this ordering test focused on the subscribe-before-submit behaviour.
-        .decide_permission(permission_id, true, None, None)
+        .decide_permission(permission_id, PermissionDecision::Allow, None)
         .await
         .expect("decision POST");
 

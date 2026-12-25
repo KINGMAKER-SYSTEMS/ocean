@@ -1,11 +1,14 @@
-//! Which files hold credentials. The daemon's file routes refuse them, and the
-//! undo record never copies them.
+//! Which folders hold credentials, besides the files that
+//! [`ocean_core::private_files`] knows by their names. The daemon's file routes
+//! refuse them, and the undo record never copies them.
 
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use ocean_core::private_files::fold_case;
 
 /// Folders under home whose whole contents are private.
 pub const PRIVATE_FOLDERS: &[&str] = &[
@@ -22,12 +25,6 @@ pub const PRIVATE_FOLDERS: &[&str] = &[
     ".local/state/ocean",
     "Library/Keychains",
 ];
-
-fn fold_case(name: &OsStr) -> String {
-    // Upper then lower also folds characters such as `ſ` that a
-    // case-insensitive filesystem treats as ASCII letters.
-    name.to_string_lossy().to_uppercase().to_lowercase()
-}
 
 /// Resolve `path` one component at a time like `canonicalize`, but carry on
 /// past components that are missing, including a dangling symlink's target.
@@ -190,25 +187,4 @@ fn file_ids(folders: &[PathBuf]) -> std::io::Result<HashSet<(u64, u64)>> {
         }
     }
     Ok(ids)
-}
-
-/// True when the file name of `path` is one that conventionally holds
-/// credentials, so Ocean must neither serve, list nor copy it. Matching is
-/// case-insensitive.
-pub fn is_private_path(path: &Path) -> bool {
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    let name = fold_case(name);
-    match name.as_str() {
-        ".env.example" | ".env.sample" | ".env.template" => false,
-        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json"
-        | "mcp-logins.json" => true,
-        _ => {
-            name.starts_with(".env.")
-                || [".pem", ".key", ".p12", ".pfx"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
-        }
-    }
 }

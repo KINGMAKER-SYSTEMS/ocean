@@ -59,6 +59,8 @@ mod task26_tests {
             context_window: None,
             local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
+            jobs: None,
         }
     }
 

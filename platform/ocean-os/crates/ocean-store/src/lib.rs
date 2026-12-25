@@ -97,24 +97,38 @@ use ocean_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+mod agent_definitions;
 mod database_version;
+mod jobs;
 pub mod places;
+mod room_cards;
 mod room_connection;
+mod room_context;
+mod room_damage;
 mod room_local_only;
 mod room_mail_drafts;
+mod room_message_ids;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
 mod session_messages;
 pub mod snapshot;
+mod usage;
+
+pub use agent_definitions::RoomOfAgent;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
+pub use jobs::{Job, JobEnd, JobNews, JobState};
+pub use room_cards::RoomCards;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
+pub use room_context::{SummaryWrite, ROOM_SUMMARY_ID};
+pub use room_damage::DamagedEvent;
 pub use room_mail_drafts::{
     card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,
     ReservedRoomMail, RoomMailDraftDecisionRecord, RoomMailDraftInput, RoomMailDraftVersion,
     MAIL_BODY_MAX_CHARS, MAIL_DRAFT_MAX_VERSIONS, MAIL_RECIPIENT_MAX_CHARS,
     MAIL_SOURCE_THREAD_MAX_CHARS, MAIL_SUBJECT_MAX_CHARS,
 };
+pub use room_message_ids::PostedOnce;
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
@@ -128,6 +142,17 @@ pub use room_retirement::{
 pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
 };
+pub use usage::{LoginReadings, UsageDatabase, UsageReader, USAGE_SCHEMA_VERSION};
+
+/// What to change in a room artifact; None keeps what it has.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ArtifactChange<'a> {
+    pub title: Option<&'a str>,
+    pub body: Option<&'a str>,
+    pub state: Option<RoomArtifactState>,
+    /// Pinned notes go into the prompt of every room agent that reads the room.
+    pub pinned: Option<bool>,
+}
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///
@@ -559,6 +584,9 @@ pub enum RoomStoreError {
         draft: String,
         cap: u64,
     },
+    /// A post carried the id of another message of this room or, in a shared one,
+    /// of the same member. Nothing was written.
+    MessageIdTaken { room: RoomKey, message_id: String },
     /// An underlying SQLite error.
     Db(rusqlite::Error),
     /// A stored value could not be (de)serialized.
@@ -713,6 +741,10 @@ impl std::fmt::Display for RoomStoreError {
                     "mail draft '{draft}' in room '{room}' reached its version cap ({cap})"
                 )
             }
+            Self::MessageIdTaken { room, message_id } => write!(
+                f,
+                "room '{room}' already has another message with the id '{message_id}'"
+            ),
             Self::Db(e) => write!(f, "sqlite error: {e}"),
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
@@ -738,7 +770,8 @@ impl From<rusqlite::Error> for RoomStoreError {
 
 // ── S2-P1 retry-outbox error (inherent API, never widened on RoomStore) ────
 
-/// Errors specific to [`SqliteRoomStore::retry_failed_outbox`] (S2-P1).
+/// Errors specific to [`SqliteRoomStore::retry_failed_outbox`] (S2-P1) and
+/// [`SqliteRoomStore::discard_failed_outbox`].
 ///
 /// This is a separate type — not widened onto [`RoomStoreError`] — so the
 /// daemon's exhaustive match on `RoomStoreError` is never broken.
@@ -748,7 +781,7 @@ pub enum RetryOutboxError {
     RoomNotFound(RoomKey),
     /// The room exists but has no access projection (local room, not federated).
     RoomNotFederated(RoomKey),
-    /// The room's access state is `Revoked` — retry is forbidden.
+    /// The room's access state is `Revoked`: nothing can be sent there.
     RoomAccessRevoked(RoomKey),
     /// No outbox item exists for the given `client_event_id` in this room.
     OutboxItemNotFound {
@@ -2163,7 +2196,6 @@ impl SqliteRoomStore {
         }
         self.conn.execute_batch(
             r#"
-            CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
             -- G1 thread reads: bounded per-root reply lookups
             -- (`thread_reply_count`, `thread_page`) and the in-transaction
             -- parent check all filter on (room_id, thread_parent_seq) and order
@@ -2465,6 +2497,12 @@ impl SqliteRoomStore {
               FROM room_agent_bindings;
             "#,
         )?;
+        self.conn.execute_batch(&room_cards::ddl())?;
+        self.conn
+            .execute_batch(agent_definitions::AGENT_DEFINITIONS_DDL)?;
+        self.add_artifact_columns()?;
+        self.conn
+            .execute_batch(room_message_ids::ROOM_MESSAGE_IDS_DDL)?;
         // Rooms Phase 2b tables (idempotent; see `room_profile.rs`).
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
@@ -2971,9 +3009,6 @@ impl SqliteRoomStore {
         author: &str,
         now: DateTime<Utc>,
     ) -> Result<(RoomArtifact, RoomMessage)> {
-        if !self.room_is_open(key)? {
-            return Err(RoomStoreError::UnknownRoom(key.clone()));
-        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2981,6 +3016,37 @@ impl SqliteRoomStore {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         Self::require_roster_author_on(&tx, key, author)?;
+        let message = Self::create_artifact_on(
+            &tx,
+            key,
+            artifact_id,
+            kind,
+            title,
+            body,
+            author,
+            &marker_prose(author),
+            now,
+        )?;
+        tx.commit()?;
+        let artifact = self
+            .artifact(key, artifact_id)?
+            .expect("artifact just inserted");
+        Ok((artifact, message))
+    }
+
+    /// The rows of a new artifact. `who` is the author as the System line names it.
+    #[allow(clippy::too_many_arguments)]
+    fn create_artifact_on(
+        tx: &rusqlite::Transaction<'_>,
+        key: &RoomKey,
+        artifact_id: &str,
+        kind: RoomArtifactKind,
+        title: &str,
+        body: &str,
+        author: &str,
+        who: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RoomMessage> {
         // The route guards this too, but a guard that lives only on the route is
         // the shape this refusal exists to remove: the store is the one choke
         // point every writer goes through, and `room_summary`'s upsert reaches
@@ -3006,7 +3072,7 @@ impl SqliteRoomStore {
                 artifact: artifact_id.to_string(),
             });
         }
-        let on_behalf_of = Self::acting_for_on(&tx, key, author)?;
+        let on_behalf_of = Self::acting_for_on(tx, key, author)?;
         let ts = now.to_rfc3339();
         // Version starts at 1 so "0" can never be mistaken for a valid read.
         tx.execute(
@@ -3026,27 +3092,22 @@ impl SqliteRoomStore {
             ],
         )?;
         let message = Self::insert_message_on(
-            &tx,
+            tx,
             key,
             MessageDraft::marker(
                 "system",
                 RoomParticipantKind::System,
                 RoomMessageKind::System,
                 &format!(
-                    "{} created {} '{}'",
-                    marker_prose(author),
+                    "{who} created {} '{}'",
                     encode_artifact_kind(kind),
                     marker_prose(title)
                 ),
             ),
             now,
         )?;
-        Self::touch_on(&tx, key, now)?;
-        tx.commit()?;
-        let artifact = self
-            .artifact(key, artifact_id)?
-            .expect("artifact just inserted");
-        Ok((artifact, message))
+        Self::touch_on(tx, key, now)?;
+        Ok(message)
     }
 
     /// Amend an artifact in place under compare-and-swap.
@@ -3055,21 +3116,15 @@ impl SqliteRoomStore {
     /// this REFUSES with the actual version rather than merging — because the
     /// alternative is last-writer-wins, which is precisely the bug that ate a
     /// live roster twice. Nothing is written on refusal.
-    #[allow(clippy::too_many_arguments)]
     pub fn amend_artifact(
         &mut self,
         key: &RoomKey,
         artifact_id: &str,
         expected_version: u64,
-        title: Option<&str>,
-        body: Option<&str>,
-        state: Option<RoomArtifactState>,
+        change: ArtifactChange<'_>,
         author: &str,
         now: DateTime<Utc>,
     ) -> Result<(RoomArtifact, RoomMessage)> {
-        if !self.room_is_open(key)? {
-            return Err(RoomStoreError::UnknownRoom(key.clone()));
-        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3077,6 +3132,36 @@ impl SqliteRoomStore {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         Self::require_roster_author_on(&tx, key, author)?;
+        let message = Self::amend_artifact_on(
+            &tx,
+            key,
+            artifact_id,
+            expected_version,
+            change,
+            author,
+            &marker_prose(author),
+            now,
+        )?;
+        tx.commit()?;
+        let artifact = self
+            .artifact(key, artifact_id)?
+            .expect("artifact just updated");
+        Ok((artifact, message))
+    }
+
+    /// The rows of a changed artifact. `who` is the author as the System line
+    /// names it.
+    #[allow(clippy::too_many_arguments)]
+    fn amend_artifact_on(
+        tx: &rusqlite::Transaction<'_>,
+        key: &RoomKey,
+        artifact_id: &str,
+        expected_version: u64,
+        change: ArtifactChange<'_>,
+        author: &str,
+        who: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RoomMessage> {
         // An amend that carries a blank title would erase the one thing the room
         // uses to name this artifact, permanently — the old title survives
         // nowhere — and the System line minted below would report the erasure as
@@ -3085,22 +3170,22 @@ impl SqliteRoomStore {
         // the version: winning the compare-and-swap would not make an untitled
         // artifact acceptable. `None` is untouched, which is what keeps
         // `room_summary`'s body-only amend working.
-        if title.is_some_and(|t| t.trim().is_empty()) {
+        if change.title.is_some_and(|t| t.trim().is_empty()) {
             return Err(RoomStoreError::ArtifactTitleBlank {
                 room: key.clone(),
                 artifact: artifact_id.to_string(),
             });
         }
 
-        let current: Option<(i64, String, String, String)> = tx
+        let current: Option<(i64, String, String, String, bool)> = tx
             .query_row(
-                "SELECT version, title, body, state FROM room_artifacts
+                "SELECT version, title, body, state, pinned FROM room_artifacts
                   WHERE room_id = ?1 AND artifact_id = ?2",
                 params![key.as_str(), artifact_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((actual, cur_title, cur_body, cur_state)) = current else {
+        let Some((actual, cur_title, cur_body, cur_state, cur_pinned)) = current else {
             return Err(RoomStoreError::UnknownArtifact {
                 room: key.clone(),
                 artifact: artifact_id.to_string(),
@@ -3118,12 +3203,13 @@ impl SqliteRoomStore {
             });
         }
 
-        let next_title = title.unwrap_or(&cur_title).to_string();
-        let next_body = body.unwrap_or(&cur_body).to_string();
-        let next_state = state
+        let next_title = change.title.unwrap_or(&cur_title);
+        let next_body = change.body.unwrap_or(&cur_body);
+        let next_state = change
+            .state
             .map(encode_artifact_state)
-            .unwrap_or(cur_state.as_str())
-            .to_string();
+            .unwrap_or(cur_state.as_str());
+        let next_pinned = change.pinned.unwrap_or(cur_pinned);
         // An amend that changes NOTHING must not pretend it did. Bumping the
         // version on a no-op writes a transcript line saying somebody updated
         // the artifact when they did not — the room's own history telling a lie
@@ -3131,17 +3217,18 @@ impl SqliteRoomStore {
         // Any roster member could then issue content-free amends in a loop and
         // starve honest writers out of the CAS forever. Refuse it: nothing
         // changed, so there is nothing to record.
-        if next_title == cur_title && next_body == cur_body && next_state == cur_state {
+        let same_words =
+            next_title == cur_title && next_body == cur_body && next_state == cur_state;
+        if same_words && next_pinned == cur_pinned {
             return Err(RoomStoreError::ArtifactUnchanged {
                 room: key.clone(),
                 artifact: artifact_id.to_string(),
             });
         }
-        let ts = now.to_rfc3339();
         tx.execute(
             "UPDATE room_artifacts
-                SET title = ?3, body = ?4, state = ?5,
-                    updated_by = ?6, updated_at = ?7, version = version + 1
+                SET title = ?3, body = ?4, state = ?5, pinned = ?6,
+                    updated_by = ?7, updated_at = ?8, version = version + 1
               WHERE room_id = ?1 AND artifact_id = ?2",
             params![
                 key.as_str(),
@@ -3149,32 +3236,33 @@ impl SqliteRoomStore {
                 next_title,
                 next_body,
                 next_state,
+                next_pinned,
                 author,
-                ts
+                now.to_rfc3339()
             ],
         )?;
+        let did = match (same_words, next_pinned) {
+            (false, _) => "updated",
+            (true, true) => "pinned",
+            (true, false) => "unpinned",
+        };
         let message = Self::insert_message_on(
-            &tx,
+            tx,
             key,
             MessageDraft::marker(
                 "system",
                 RoomParticipantKind::System,
                 RoomMessageKind::System,
                 &format!(
-                    "{} updated '{}' (v{})",
-                    marker_prose(author),
-                    marker_prose(&next_title),
+                    "{who} {did} '{}' (v{})",
+                    marker_prose(next_title),
                     actual + 1
                 ),
             ),
             now,
         )?;
-        Self::touch_on(&tx, key, now)?;
-        tx.commit()?;
-        let artifact = self
-            .artifact(key, artifact_id)?
-            .expect("artifact just updated");
-        Ok((artifact, message))
+        Self::touch_on(tx, key, now)?;
+        Ok(message)
     }
 
     /// One artifact by id.
@@ -3182,7 +3270,7 @@ impl SqliteRoomStore {
         self.conn
             .query_row(
                 "SELECT artifact_id, kind, title, body, state, created_by, created_at,
-                        updated_by, updated_at, version, on_behalf_of
+                        updated_by, updated_at, version, on_behalf_of, pinned, covers_seq
                    FROM room_artifacts WHERE room_id = ?1 AND artifact_id = ?2",
                 params![key.as_str(), artifact_id],
                 Self::map_artifact,
@@ -3195,7 +3283,7 @@ impl SqliteRoomStore {
     pub fn artifacts(&self, key: &RoomKey) -> Result<Vec<RoomArtifact>> {
         let mut stmt = self.conn.prepare(
             "SELECT artifact_id, kind, title, body, state, created_by, created_at,
-                    updated_by, updated_at, version, on_behalf_of
+                    updated_by, updated_at, version, on_behalf_of, pinned, covers_seq
                FROM room_artifacts WHERE room_id = ?1
               ORDER BY updated_at DESC, artifact_id",
         )?;
@@ -3225,6 +3313,8 @@ impl SqliteRoomStore {
                 version: u64::try_from(version)
                     .map_err(|_| RoomStoreError::Encode("negative artifact version".into()))?,
                 on_behalf_of: row.get(10)?,
+                pinned: row.get(11)?,
+                covers_seq: row.get(12)?,
             })
         })())
     }
@@ -3631,7 +3721,7 @@ impl SqliteRoomStore {
         // membership in any one room, and requiring a roster row would mean the
         // one principal that can always be trusted could not close a room it is
         // not a member of.
-        let body = match closer {
+        let (body, actor) = match closer {
             RoomCloser::Member(id) => {
                 if !Self::roster_has_on(&tx, key, id)? {
                     return Err(RoomStoreError::RoomCloserNotInRoster {
@@ -3639,17 +3729,22 @@ impl SqliteRoomStore {
                         closer: id.to_string(),
                     });
                 }
-                format!("{} closed the room", marker_prose(id))
+                (
+                    format!("{} closed the room", marker_prose(id)),
+                    format!("member:{id}"),
+                )
             }
             // `id` here is the operator PRINCIPAL — the non-secret fingerprint
             // `room_local_roles` already records, never the key itself. Through
             // `marker_prose` anyway: this line is read by every member and by
             // every convened agent, and the rule on this crate's markers is that
             // what a sentence quotes is filtered wherever it came from.
-            RoomCloser::Operator(id) => {
-                format!("operator {} closed the room", marker_prose(id))
-            }
+            RoomCloser::Operator(id) => (
+                format!("operator {} closed the room", marker_prose(id)),
+                id.to_string(),
+            ),
         };
+        Self::suspend_agents_on(&tx, key, &actor, now)?;
         let message = Self::insert_message_on(
             &tx,
             key,
@@ -5279,26 +5374,33 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
         }
-        if let Some(parent_seq) = thread_parent_seq {
-            Self::validate_thread_parent_on(&tx, key, parent_seq)?;
-        }
-        let msg = Self::insert_message_on(
-            &tx,
-            key,
-            MessageDraft {
-                author_id,
-                author_kind,
-                kind,
-                body,
-                thread_parent_seq,
-                session_id,
-                attachment_id: None,
-            },
-            now,
-        )?;
-        Self::touch_on(&tx, key, now)?;
+        let draft = MessageDraft {
+            author_id,
+            author_kind,
+            kind,
+            body,
+            thread_parent_seq,
+            session_id,
+            attachment_id: None,
+        };
+        let msg = Self::append_on(&tx, key, draft, now)?;
         tx.commit()?;
         Ok(msg)
+    }
+
+    /// The writes of an append, for a transaction that has seen the room open.
+    fn append_on(
+        conn: &Connection,
+        key: &RoomKey,
+        draft: MessageDraft<'_>,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<RoomMessage, ThreadAppendError> {
+        if let Some(parent_seq) = draft.thread_parent_seq {
+            Self::validate_thread_parent_on(conn, key, parent_seq)?;
+        }
+        let message = Self::insert_message_on(conn, key, draft, now)?;
+        Self::touch_on(conn, key, now)?;
+        Ok(message)
     }
 
     fn authorized_room_agent_binding_on(
@@ -5967,25 +6069,52 @@ impl SqliteRoomStore {
         })
     }
 
-    /// Retry a failed outbox item (S2-P1).
-    ///
-    /// One transaction, six distinct outcomes:
+    /// Send a failed outbox item again (S2-P1): only its state changes, `Failed`
+    /// → `Pending`. A revoked room refuses it, because nothing can be sent there.
+    pub fn retry_failed_outbox(
+        &mut self,
+        key: &RoomKey,
+        client_event_id: &str,
+    ) -> std::result::Result<RoomAccessProjection, RetryOutboxError> {
+        self.settle_failed_outbox(
+            key,
+            client_event_id,
+            false,
+            "UPDATE outbox SET state = 'pending' WHERE room_id = ?1 AND client_event_id = ?2",
+        )
+    }
+
+    /// Delete a failed outbox item for good, also in a revoked room. A pending
+    /// item may have been sent, so it is refused.
+    pub fn discard_failed_outbox(
+        &mut self,
+        key: &RoomKey,
+        client_event_id: &str,
+    ) -> std::result::Result<RoomAccessProjection, RetryOutboxError> {
+        self.settle_failed_outbox(
+            key,
+            client_event_id,
+            true,
+            "DELETE FROM outbox WHERE room_id = ?1 AND client_event_id = ?2",
+        )
+    }
+
+    /// Run `change` on one outbox item that is `Failed` and return the full
+    /// ordered projection. No network calls.
     ///
     /// | Condition | Error |
     /// |---|---|
     /// | Room does not exist | `RoomNotFound` |
     /// | Room exists, no access row | `RoomNotFederated` |
-    /// | Access state is `Revoked` | `RoomAccessRevoked` |
+    /// | Access state is `Revoked` | `RoomAccessRevoked`, unless `in_revoked_room` |
     /// | Outbox item not found | `OutboxItemNotFound` |
     /// | Item exists but state != `Failed` | `OutboxItemNotFailed` |
-    /// | Success | Full ordered projection |
-    ///
-    /// Only the `state` column is changed (`Failed` → `Pending`); every other
-    /// field is preserved. No network calls.
-    pub fn retry_failed_outbox(
+    fn settle_failed_outbox(
         &mut self,
         key: &RoomKey,
         client_event_id: &str,
+        in_revoked_room: bool,
+        change: &str,
     ) -> std::result::Result<RoomAccessProjection, RetryOutboxError> {
         // One IMMEDIATE transaction from the start — all reads, checks, and
         // mutation happen inside it so no interleaving writer can change state.
@@ -6026,10 +6155,9 @@ impl SqliteRoomStore {
             RoomAccessState::Local => {
                 return Err(RetryOutboxError::RoomNotFederated(key.clone()));
             }
-            RoomAccessState::Revoked => {
+            RoomAccessState::Revoked if !in_revoked_room => {
                 return Err(RetryOutboxError::RoomAccessRevoked(key.clone()));
             }
-            // Connecting / Live / Recovering → retry is allowed.
             _ => {}
         }
         // 3. Outbox item must exist and be in Failed state.
@@ -6062,12 +6190,8 @@ impl SqliteRoomStore {
                 current_state: item_state_raw.trim_matches('"').to_string(),
             });
         }
-        // 4. Mutate only the state column.
-        tx.execute(
-            "UPDATE outbox SET state = 'pending' WHERE room_id = ?1 AND client_event_id = ?2",
-            params![key.as_str(), client_event_id],
-        )
-        .map_err(|e| RetryOutboxError::Store(e.into()))?;
+        tx.execute(change, params![key.as_str(), client_event_id])
+            .map_err(|e| RetryOutboxError::Store(e.into()))?;
         tx.commit().map_err(|e| RetryOutboxError::Store(e.into()))?;
         // Return full ordered projection.
         Ok(self.room_access(key)?)
@@ -9129,7 +9253,7 @@ impl SqliteRoomStore {
         payload: serde_json::Value,
         mention_member_ids: Vec<String>,
     ) -> Result<RoomOutboxItem> {
-        let instance_id = Self::federation_instance_id_on(conn)?;
+        let source_id = Self::producer_source_id_on(conn, key, author_member_id)?;
         let cur: Option<String> = conn
             .query_row(
                 "SELECT next_sequence FROM producer_counters
@@ -9159,12 +9283,7 @@ impl SqliteRoomStore {
         )?;
         let item = RoomOutboxItem {
             client_event_id: client_event_id.to_string(),
-            source_id: format!(
-                "room:{}:member:{}:producer:{}",
-                key.as_str(),
-                author_member_id,
-                instance_id
-            ),
+            source_id,
             source_sequence: next,
             author_member_id: author_member_id.to_string(),
             event_type: event_type.to_string(),
@@ -9174,6 +9293,19 @@ impl SqliteRoomStore {
         };
         Self::insert_outbox_item_on(conn, key, &item, pos as usize)?;
         Ok(item)
+    }
+
+    /// The producer stream of one member's messages from this Ocean.
+    fn producer_source_id_on(
+        conn: &Connection,
+        key: &RoomKey,
+        author_member_id: &str,
+    ) -> Result<String> {
+        let instance_id = Self::federation_instance_id_on(conn)?;
+        Ok(format!(
+            "room:{}:member:{author_member_id}:producer:{instance_id}",
+            key.as_str()
+        ))
     }
 
     pub fn allocate_outbox_pending(
@@ -9316,6 +9448,38 @@ impl SqliteRoomStore {
         Ok(n > 0)
     }
 
+    /// The number of the ledger that the room has reached: the later of the last
+    /// indexed row and the cursor of the access row, which recovery can set ahead
+    /// of the index. A room without an access row is not federated.
+    ///
+    /// The last row is found by `local_seq`, as a single seek on
+    /// `idx_federated_events_room_local_seq`. Never ORDER/MAX the canonical-decimal
+    /// TEXT column: lexicographic is not numeric.
+    fn confirmed_position_on(conn: &Connection, key: &RoomKey) -> Result<Option<u64>> {
+        let cursor: Option<Option<String>> = conn
+            .query_row(
+                "SELECT confirmed_sequence FROM room_access WHERE room_id = ?1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cursor) = cursor else {
+            return Err(RoomStoreError::RoomNotFederated(key.clone()));
+        };
+        let last_indexed: Option<String> = conn
+            .query_row(
+                "SELECT global_sequence FROM federated_events
+                 WHERE room_id = ?1 ORDER BY local_seq DESC LIMIT 1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let number = |text: Option<String>| text.as_deref().map(parse_canonical_u64_text);
+        Ok(number(cursor)
+            .transpose()?
+            .max(number(last_indexed).transpose()?))
+    }
+
     /// Atomically ingest one Bedrock-confirmed row (P2-A) — the ONLY writer
     /// of federated transcript rows. One `IMMEDIATE` transaction performs,
     /// in order:
@@ -9377,24 +9541,8 @@ impl SqliteRoomStore {
             ));
         }
 
-        // The access row is the federation marker: no row ⇒ not federated ⇒
-        // fail closed before any write. Its persisted cursor also joins the
-        // ordering baseline below (recovery/bootstrap can set it ahead of the
-        // local index).
-        let access_cursor: Option<Option<String>> = tx
-            .query_row(
-                "SELECT confirmed_sequence FROM room_access WHERE room_id = ?1",
-                params![key.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(cursor_txt) = access_cursor else {
-            return Err(RoomStoreError::RoomNotFederated(key.clone()));
-        };
-        let cursor = match cursor_txt {
-            None => None,
-            Some(t) => Some(parse_canonical_u64_text(&t)?),
-        };
+        // No access row ⇒ not federated ⇒ fail closed before any write.
+        let position = Self::confirmed_position_on(&tx, key)?;
 
         let meta = FederatedMessageMeta {
             ledger_event_id: event.ledger_event_id.clone(),
@@ -9508,29 +9656,8 @@ impl SqliteRoomStore {
             )));
         }
 
-        // 2. Strict monotonic global sequence against BOTH baselines: the
-        //    last indexed row (found by ORDER BY local_seq — never ORDER/MAX
-        //    the canonical-decimal TEXT column, lexicographic ≠ numeric — as a
-        //    single seek on idx_federated_events_room_local_seq) and
-        //    the persisted access cursor. A cursor set ahead of the local
-        //    index (bootstrap/recovery) must reject stale lower sequences.
-        let last_gs: Option<String> = tx
-            .query_row(
-                "SELECT global_sequence FROM federated_events
-                 WHERE room_id = ?1 ORDER BY local_seq DESC LIMIT 1",
-                params![key.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let last_indexed = match last_gs {
-            None => None,
-            Some(t) => Some(parse_canonical_u64_text(&t)?),
-        };
-        let baseline = match (last_indexed, cursor) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(last) = baseline {
+        // 2. Strict monotonic global sequence.
+        if let Some(last) = position {
             if event.global_sequence <= last {
                 return Err(RoomStoreError::FederationCorruption(format!(
                     "global sequence {} not after last confirmed {last}",
@@ -12266,9 +12393,10 @@ mod tests {
                 &key,
                 "t1",
                 1,
-                Some("Ship the thing v2"),
-                None,
-                None,
+                ArtifactChange {
+                    title: Some("Ship the thing v2"),
+                    ..Default::default()
+                },
                 "alice",
                 now(),
             )
@@ -12282,9 +12410,10 @@ mod tests {
                 &key,
                 "t1",
                 1,
-                Some("Bob's clobber"),
-                None,
-                None,
+                ArtifactChange {
+                    title: Some("Bob's clobber"),
+                    ..Default::default()
+                },
                 "bob",
                 now(),
             )
@@ -12366,9 +12495,10 @@ mod tests {
                 &key,
                 "board",
                 a.version,
-                None,
-                Some("- [ ] alice: ship the thing\n- [ ] bob: write the gate"),
-                None,
+                ArtifactChange {
+                    body: Some("- [ ] alice: ship the thing\n- [ ] bob: write the gate"),
+                    ..Default::default()
+                },
                 "scribe",
                 now(),
             )
@@ -12433,7 +12563,17 @@ mod tests {
     fn amending_an_unknown_artifact_is_refused() {
         let (mut s, key) = artifact_room();
         let err = s
-            .amend_artifact(&key, "nope", 1, Some("x"), None, None, "alice", now())
+            .amend_artifact(
+                &key,
+                "nope",
+                1,
+                ArtifactChange {
+                    title: Some("x"),
+                    ..Default::default()
+                },
+                "alice",
+                now(),
+            )
             .unwrap_err();
         assert!(matches!(err, RoomStoreError::UnknownArtifact { .. }));
         assert!(s.artifacts(&key).unwrap().is_empty());
@@ -12536,7 +12676,14 @@ mod tests {
 
         // Explicit all-None amend.
         let err = s
-            .amend_artifact(&key, "t1", a.version, None, None, None, "bob", now())
+            .amend_artifact(
+                &key,
+                "t1",
+                a.version,
+                ArtifactChange::default(),
+                "bob",
+                now(),
+            )
             .unwrap_err();
         assert!(matches!(err, RoomStoreError::ArtifactUnchanged { .. }));
 
@@ -12546,9 +12693,12 @@ mod tests {
                 &key,
                 "t1",
                 a.version,
-                Some("Ship it"),
-                Some("b"),
-                Some(RoomArtifactState::Open),
+                ArtifactChange {
+                    title: Some("Ship it"),
+                    body: Some("b"),
+                    state: Some(RoomArtifactState::Open),
+                    ..Default::default()
+                },
                 "bob",
                 now(),
             )
@@ -12569,7 +12719,17 @@ mod tests {
 
         // A real change still works at the unchanged version.
         let (a2, _) = s
-            .amend_artifact(&key, "t1", 1, Some("Ship it now"), None, None, "bob", now())
+            .amend_artifact(
+                &key,
+                "t1",
+                1,
+                ArtifactChange {
+                    title: Some("Ship it now"),
+                    ..Default::default()
+                },
+                "bob",
+                now(),
+            )
             .unwrap();
         assert_eq!(a2.version, 2);
     }
@@ -12620,7 +12780,17 @@ mod tests {
 
         for blank in ["", "   ", "\t\n"] {
             let err = s
-                .amend_artifact(&key, "t1", a.version, Some(blank), None, None, "bob", now())
+                .amend_artifact(
+                    &key,
+                    "t1",
+                    a.version,
+                    ArtifactChange {
+                        title: Some(blank),
+                        ..Default::default()
+                    },
+                    "bob",
+                    now(),
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, RoomStoreError::ArtifactTitleBlank { .. }),
@@ -12636,9 +12806,11 @@ mod tests {
                 &key,
                 "t1",
                 a.version,
-                Some(""),
-                Some("a body the caller meant to keep"),
-                None,
+                ArtifactChange {
+                    title: Some(""),
+                    body: Some("a body the caller meant to keep"),
+                    ..Default::default()
+                },
                 "bob",
                 now(),
             )
@@ -12662,14 +12834,34 @@ mod tests {
         // `None` is untouched — this is the body-only amend `room_summary`'s
         // upsert issues on every summarize, and it must keep working.
         let (a2, _) = s
-            .amend_artifact(&key, "t1", 1, None, Some("new body"), None, "bob", now())
+            .amend_artifact(
+                &key,
+                "t1",
+                1,
+                ArtifactChange {
+                    body: Some("new body"),
+                    ..Default::default()
+                },
+                "bob",
+                now(),
+            )
             .unwrap();
         assert_eq!(a2.version, 2);
         assert_eq!(a2.title, "Ship it");
 
         // And a real retitle still lands.
         let (a3, _) = s
-            .amend_artifact(&key, "t1", 2, Some("Ship it now"), None, None, "bob", now())
+            .amend_artifact(
+                &key,
+                "t1",
+                2,
+                ArtifactChange {
+                    title: Some("Ship it now"),
+                    ..Default::default()
+                },
+                "bob",
+                now(),
+            )
             .unwrap();
         assert_eq!(a3.title, "Ship it now");
     }
@@ -12731,9 +12923,10 @@ mod tests {
             &key,
             "t1",
             a.version,
-            None,
-            None,
-            Some(RoomArtifactState::Dropped),
+            ArtifactChange {
+                state: Some(RoomArtifactState::Dropped),
+                ..Default::default()
+            },
             "bob",
             now(),
         )
@@ -12975,9 +13168,10 @@ mod tests {
                 &key,
                 "t1",
                 1,
-                Some("[x](https://evil.co)"),
-                None,
-                None,
+                ArtifactChange {
+                    title: Some("[x](https://evil.co)"),
+                    ..Default::default()
+                },
                 "bob",
                 now(),
             )
@@ -13054,7 +13248,17 @@ mod tests {
         );
 
         let (_, amended) = s
-            .amend_artifact(&key, "t1", 1, Some("Spec v2"), None, None, forgery, now())
+            .amend_artifact(
+                &key,
+                "t1",
+                1,
+                ArtifactChange {
+                    title: Some("Spec v2"),
+                    ..Default::default()
+                },
+                forgery,
+                now(),
+            )
             .unwrap();
         assert_eq!(
             amended.body,
@@ -17669,6 +17873,42 @@ mod tests {
             .unwrap();
         let err = s.retry_failed_outbox(&key, "no-such-item").unwrap_err();
         assert!(matches!(err, RetryOutboxError::OutboxItemNotFound { .. }));
+    }
+
+    #[test]
+    fn discard_deletes_a_failed_item_and_nothing_that_may_have_been_sent() {
+        let mut s = store();
+        let key = RoomKey::new("r-discard");
+        s.create(key.clone(), "Discard", None, now()).unwrap();
+        for state in [RoomAccessState::Live, RoomAccessState::Revoked] {
+            let proj = RoomAccessProjection {
+                local_member_id: None,
+                state,
+                last_confirmed_global_sequence: Some(3),
+                members: vec![],
+                caller_member_id: None,
+                outbox: vec![
+                    outbox_item("evt-pending", OutboxItemState::Pending),
+                    outbox_item("evt-failed", OutboxItemState::Failed),
+                    outbox_item("evt-other", OutboxItemState::Failed),
+                ],
+            };
+            s.replace_room_access(&key, &proj).unwrap();
+
+            assert!(matches!(
+                s.discard_failed_outbox(&key, "evt-pending"),
+                Err(RetryOutboxError::OutboxItemNotFailed { .. })
+            ));
+            let left = s.discard_failed_outbox(&key, "evt-failed").unwrap();
+
+            let ids: Vec<_> = left.outbox.iter().map(|i| &i.client_event_id[..]).collect();
+            assert_eq!(ids, ["evt-pending", "evt-other"]);
+            assert_eq!(left.last_confirmed_global_sequence, Some(3));
+            assert!(matches!(
+                s.discard_failed_outbox(&key, "evt-failed"),
+                Err(RetryOutboxError::OutboxItemNotFound { .. })
+            ));
+        }
     }
 
     #[test]

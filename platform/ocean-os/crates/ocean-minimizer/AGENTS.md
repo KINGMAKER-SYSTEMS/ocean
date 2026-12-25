@@ -20,7 +20,12 @@ human command output from already-tokenized invocations.
   confirmation prompt plus npm chatter before confirmation. Preserve everything
   after the prompt because npm diagnostics and invoked-package output share the
   same stream.
-- Keep the public API already-tokenized and deterministic.
+- Keep the public API already-tokenized and deterministic. `general` is the one
+  function without an invocation, for the output of any program: it drops terminal
+  sequences, keeps the last state of a line that was written over, and puts one
+  marker for neighbouring lines that differ only in digits. It never leaves out a
+  line about an error, warning, failure or panic, nor a line without letters, and
+  has no line cap. The caller must not use it for what a command only reads.
 - `original_text` exists only for changed output; accounting is exact.
 - Keep the crate dependency-free and compatible with Rust 1.88.
 - Fixed filters and the final line cap are compile-time behavior; do not add
@@ -40,6 +45,7 @@ filter work.
   Git machine-output flags, trailers, log condensation, npm noise predicates,
   pytest line classifiers (including failure/error banners, named sections, noise,
   and long-run summaries), and argument matching for flags and command paths.
+- `cargo test -p ocean-minimizer general` checks the rules for any program.
 - `cargo test -p ocean-minimizer --test goldens` checks pytest success,
   assertion failure, and collection errors (exit 2) with import tracebacks.
 - `cargo test -p ocean-minimizer`

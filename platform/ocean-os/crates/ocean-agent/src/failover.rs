@@ -23,9 +23,22 @@ impl AgentRuntime {
         chat_route: Option<&str>,
     ) -> Result<RuntimeState, String> {
         // The overwhelmingly common path: only a readiness check.
-        let Some(primary_detail) = Self::preflight_error_for(&requested) else {
+        let readiness = requested.provider_config.readiness();
+        if readiness.ok {
             return Ok(requested);
-        };
+        }
+        Self::stand_in_for(requested, &readiness, env, control, chat_route)
+    }
+
+    /// [`Self::resolve_turn_state_with_failover`] for a route that is not ready.
+    pub(crate) fn stand_in_for(
+        requested: RuntimeState,
+        readiness: &ProviderReadiness,
+        env: &ProviderEnv,
+        control: &PromptControl,
+        chat_route: Option<&str>,
+    ) -> Result<RuntimeState, String> {
+        let primary_detail = Self::unready_detail(readiness);
         let primary = &requested.provider_config.selection;
         let tried = std::slice::from_ref(&requested.provider_config);
         if let Some(next) = next_route(env, tried, control, chat_route) {
@@ -38,6 +51,13 @@ impl AgentRuntime {
                 "provider degraded at selection; routing turn to ready fallback provider"
             );
             return Ok(next);
+        }
+        if let Some(ocean_providers::ProviderConfigError::NativeCliNoAnswer { .. }) =
+            &readiness.error
+        {
+            // Perhaps this machine is only busy, and nothing else can answer.
+            tracing::warn!(detail = %primary_detail, "no other route is ready; trying it all the same");
+            return Ok(requested);
         }
         if control.exact_model {
             return Err(primary_detail);
@@ -139,7 +159,7 @@ impl AgentRuntime {
                 let error = first_error.unwrap_or(error);
                 let error = all_refused(&control, &asked.selection, &refusals, error);
                 let error = with_free_again(error, resting.first());
-                if control.goes_on_after.is_some()
+                if (control.goes_on_after.is_some() || !resting.is_empty())
                     && (is_outage(&error) || stood_in && is_out_of_reach(env, asked).await)
                 {
                     // It may be back long before the limit of another route ends.
@@ -155,7 +175,6 @@ impl AgentRuntime {
                 fallback_model = %to.model,
                 finished_rounds = failure.model_rounds,
                 reason,
-                error = %error,
                 "provider call failed before it showed anything; the next route answers this round"
             );
             // Announced on the event stream and recorded on the session: a swapped
@@ -165,14 +184,11 @@ impl AgentRuntime {
             state = next;
         };
 
-        // Stop hooks (the ocean-hooks seam): the turn completed and persisted;
-        // before releasing it, give configured `[[hooks.Stop]]` subprocesses a
-        // chance to block the stop and continue the session with new input —
-        // the generic "reply before you sleep" engagement gate external
-        // channels (stitchpad pads, review queues, notifiers) plug into
-        // without Ocean core knowing them. Still under the session lock, so
-        // continuation turns are part of this turn's transaction. No hooks
-        // configured → zero cost, identical behavior.
+        // A continuation is no further move, and the chat has the line of this one.
+        control.reroute_notice = None;
+
+        // The turn is complete and saved, and its session still belongs to it, so what
+        // a `Stop` hook adds is a part of the same turn.
         Ok(self
             .run_stop_hook_continuations(turn, &req, &control, &state)
             .await)
@@ -198,11 +214,15 @@ impl PromptControl {
             (Some(model), Some(provider)) => (model.clone(), provider.clone()),
             _ => (from.model.clone(), from.provider.as_str().to_string()),
         };
+        let requested = reroute_event_route(&model, &provider, &to.model);
+        let effective = reroute_event_route(&to.model, to.provider.as_str(), &model);
+        let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, reason);
+        self.reroute_notice = Some(notice);
         if let Some(sink) = &self.event_sink {
             let _ = sink.send(AgentEvent::ModelRerouted {
                 session_id: session_id.map(|id| id.to_string()),
-                requested: reroute_event_route(&model, &provider, &to.model),
-                effective: reroute_event_route(&to.model, to.provider.as_str(), &model),
+                requested,
+                effective,
                 reason: reason.to_string(),
             });
         }
@@ -280,7 +300,11 @@ pub(crate) async fn is_out_of_reach(env: &ProviderEnv, route: &ProviderConfig) -
     match route.readiness().error {
         Some(LoginHubUnavailable { missing_key, .. }) => !missing_key,
         Some(MissingCredential { .. }) => {
-            oauth_refresh::renewal_is_put_off(env, &route.selection.provider).await
+            let provider = &route.selection.provider;
+            // It can have been renewed while a stand-in was at work.
+            let is_there = || ocean_providers::resolve_credential_for_env(env, provider);
+            oauth_refresh::renewal_is_put_off(env, provider).await
+                || matches!(is_there(), Ok(Some(_)))
         }
         Some(_) => false,
         // It was not, a moment ago.

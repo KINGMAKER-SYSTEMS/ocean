@@ -43,7 +43,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     mem,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+    },
     time::Duration,
 };
 
@@ -81,7 +84,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
+    jobs::{Jobs, Place},
     pending_permissions_snapshot,
+    people::Proven,
     provider_wait::{Shown, Wait},
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
@@ -90,8 +95,9 @@ use super::{
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
 /// this daemon honours `message_id` (1), serves `/v1/messages` (2), honours
 /// `on_restart` and `create_if_missing` (3), cancels messages with all beneath
-/// them (4) and lets the turn of a person wait for a provider (5).
-pub(crate) const VERSION: u32 = 5;
+/// them (4), resumes what a person wrote ([`goes_on`], 5) and lets the turn of a person
+/// wait for a provider (6).
+pub(crate) const VERSION: u32 = 6;
 
 /// The id could not be saved, so nothing ran.
 pub(crate) const NOT_SAVED: &str = "message_not_saved";
@@ -138,6 +144,7 @@ pub(crate) struct TurnSubmission {
     pub(crate) request: AgentTurnRequest,
     /// The connected device that sent it; none on this computer's own port.
     pub(crate) device: Option<DeviceCaller>,
+    pub(crate) proven: Proven,
     body_hash: String,
 }
 
@@ -150,6 +157,7 @@ impl TurnSubmission {
         Self {
             request,
             device: None,
+            proven: Proven::default(),
             body_hash,
         }
     }
@@ -163,15 +171,16 @@ impl From<AgentTurnRequest> for TurnSubmission {
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
+impl FromRequest<AppState> for TurnSubmission {
     type Rejection = JsonRejection;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Self::Rejection> {
         // Keep the chunks as the ordinary extractor reads them, so its checks,
         // their order and its size limit all stay its own.
         let chunks = Arc::new(Mutex::new(Vec::<Bytes>::new()));
         let seen = Arc::clone(&chunks);
         let (mut parts, body) = request.into_parts();
+        let proven = Proven::of(&parts, state);
         let device = parts.extensions.remove::<DeviceCaller>();
         let body = Body::from_stream(body.into_data_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
@@ -185,6 +194,7 @@ impl<S: Send + Sync> FromRequest<S> for TurnSubmission {
             submission.request.client_type = Some(DEVICE_CLIENT.to_string());
         }
         submission.device = device;
+        submission.proven = proven;
         Ok(submission)
     }
 }
@@ -486,29 +496,46 @@ pub(crate) struct SessionMessages {
     /// What clients were told last about the chats that wait for a provider.
     pub(crate) told: Mutex<HashMap<SessionId, Shown>>,
     /// Wakes the held requests when a turn has started or ended or its permissions
-    /// change.
-    changed: Notify,
+    /// change, and when a job has ended.
+    changed: Arc<Notify>,
     /// Wakes the dispatcher when a message was queued or stopped or has ended.
     news: Notify,
+    /// Calls of the old routes, which start work without a message.
+    legacy_calls: AtomicU64,
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
+    /// The commands that go on in the background. Each is a message too.
+    pub(crate) jobs: Arc<Jobs>,
     shutdown: CancellationToken,
 }
 
 impl SessionMessages {
-    fn new(store: SessionMessageStore, shutdown: CancellationToken) -> Arc<Self> {
+    fn new(
+        store: SessionMessageStore,
+        jobs: Option<Place>,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
+        let (store, changed) = (Arc::new(Mutex::new(store)), Arc::new(Notify::new()));
+        let jobs = Jobs::new(
+            Arc::clone(&store),
+            Arc::clone(&changed),
+            jobs,
+            shutdown.clone(),
+        );
         Arc::new(Self {
-            store: Arc::new(Mutex::new(store)),
+            store,
             admissions: Mutex::default(),
             unfinished: Mutex::default(),
             unsaved: Mutex::default(),
             interrupted_sessions: Mutex::default(),
             stopping: Mutex::default(),
             told: Mutex::default(),
-            changed: Notify::new(),
+            changed,
             news: Notify::new(),
+            legacy_calls: AtomicU64::new(0),
             #[cfg(test)]
             looks: Default::default(),
+            jobs,
             shutdown,
         })
     }
@@ -516,7 +543,7 @@ impl SessionMessages {
     #[cfg(test)]
     pub(crate) fn in_memory(shutdown: CancellationToken) -> Arc<Self> {
         let store = SessionMessageStore::open_in_memory().expect("in-memory session messages");
-        Self::new(store, shutdown)
+        Self::new(store, None, shutdown)
     }
 
     /// Open the store and decide about every turn that a previous daemon left
@@ -525,11 +552,12 @@ impl SessionMessages {
     pub(crate) async fn open(
         path: &Path,
         runtime: &Arc<AgentRuntime>,
+        jobs: Option<Place>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<(Arc<Self>, Owed)> {
         let store = SessionMessageStore::open(path)
             .with_context(|| format!("opening session messages in {}", path.display()))?;
-        let messages = Self::new(store, shutdown);
+        let messages = Self::new(store, jobs, shutdown);
         let mut owed = Owed {
             messages: Vec::new(),
             continuations: Vec::new(),
@@ -565,12 +593,24 @@ impl SessionMessages {
                 owed.messages.push(id);
             }
         }
+        let (jobs, runtime) = (Arc::clone(&messages.jobs), Arc::clone(runtime));
+        let adopted = tokio::task::spawn_blocking(move || jobs.adopt(&runtime)).await;
+        adopted?.context("reading the jobs of an earlier daemon")?;
         Ok((messages, owed))
     }
 
     /// Outcomes still waiting to be saved, for `/health`.
     pub(crate) fn writes_pending(&self) -> usize {
         lock(&self.unsaved).len()
+    }
+
+    pub(crate) fn count_legacy_call(&self) {
+        self.legacy_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Calls of `POST /v1/prompt` and `POST /v1/requests` so far, for `/health`.
+    pub(crate) fn legacy_calls(&self) -> u64 {
+        self.legacy_calls.load(Ordering::Relaxed)
     }
 
     async fn with_store<T: Send + 'static>(
@@ -986,6 +1026,7 @@ impl SessionMessages {
             if let Err(error) = cleaned.await {
                 tracing::warn!(%error, "could not clean up old messages");
             }
+            self.jobs.clean_up().await;
             tokio::select! {
                 () = self.shutdown.cancelled() => return,
                 () = tokio::time::sleep(DAY) => {}
@@ -1409,6 +1450,7 @@ fn lookup_failed(error: &anyhow::Error) -> ReadError {
 fn listed(row: &SessionMessage) -> Value {
     json!({
         "id": row.id,
+        "kind": row.kind,
         "from_label": row.from_label,
         "session_id": row.to_session,
         "state": row.state.as_str(),
@@ -1554,12 +1596,12 @@ pub(crate) struct CancelSession {
 }
 
 /// `POST /v1/messages/cancel`: stop all that a session has running or waiting,
-/// and all beneath. Answers with the messages that had not been stopped before.
+/// its jobs too, and all beneath. Answers with the messages that had not been stopped before.
 pub(crate) async fn cancel_session(
     State(state): State<AppState>,
     Json(CancelSession { session_id }): Json<CancelSession>,
 ) -> Result<Json<Value>, ReadError> {
-    let which = StopMessages::Session(session_id);
+    let which = StopMessages::SessionWithJobs(session_id);
     let stopped = state.session_messages.stop(which).await;
     let stopped = stopped.map_err(|error| lookup_failed(&error))?;
     let stopped: Vec<_> = stopped.iter().map(listed).collect();
@@ -1580,20 +1622,19 @@ mod tests {
         cors::BrowserOrigins,
         drain_request_tasks_then_cancel, health,
         host_guard::AllowedHosts,
-        message_dispatcher::DISPATCH_RESERVED_SLOTS,
         register_running_request,
         tests::{
             canonical_test_workspace, fill_lifecycle_bookkeeping, isolated_room_fixture_state,
             process_env_guard_async, write_agent_fixture, TestEnvRestore,
         },
         turn_continuation::{take_up, CONTINUATION_MARKER, TURN_CONTINUED_EXTENSION},
-        turn_limiter::TurnLimiter,
+        turn_limiter::{self, TurnLimiter},
         yolo_settings::YoloEnvHere,
         ORPHANED_TURN_ERROR,
     };
     use axum::{response::IntoResponse, routing::post, Router};
     use ocean_agent_sdk::AgentTurnEvent;
-    use ocean_core::{PermissionMode, RequestState};
+    use ocean_core::{PermissionMode, RequestState, SessionToolContext, NOBODY_CAN_APPROVE};
     use std::{future::Future, task::Poll};
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
@@ -1627,7 +1668,7 @@ mod tests {
             std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
             std::env::set_var("OCEAN_AGENTS_DIR", dir.path().join("agents"));
             let store = SessionMessageStore::open(dir.path().join("m.db")).unwrap();
-            state.session_messages = SessionMessages::new(store, state.shutdown.clone());
+            state.session_messages = SessionMessages::new(store, None, state.shutdown.clone());
             Self {
                 state,
                 dir,
@@ -1646,7 +1687,7 @@ mod tests {
             runtime.interrupt_unfinished_turns();
             let path = self.dir.path().join("m.db");
             let shutdown = self.state.shutdown.clone();
-            let opened = SessionMessages::open(&path, runtime, shutdown).await;
+            let opened = SessionMessages::open(&path, runtime, None, shutdown).await;
             let (messages, owed) = opened.unwrap();
             self.state.session_messages = messages;
             owed
@@ -2047,7 +2088,7 @@ mod tests {
             SessionMessageState::Done
         );
         let limiter = fixture.state.turn_limiter.clone();
-        let slot = limiter.acquire_owned().await.unwrap();
+        let slot = limiter.acquire_for(true).await.unwrap();
 
         let (status, repeat) = fixture.post(&fixture.body(id)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2165,7 +2206,8 @@ mod tests {
         let app = Router::new()
             .route("/plain", post(plain))
             .route("/submission", post(submission))
-            .layer(axum::extract::DefaultBodyLimit::max(200));
+            .layer(axum::extract::DefaultBodyLimit::max(200))
+            .with_state(Fixture::new().await.state);
         let good = json!({"prompt": "a", "cwd": "/", "message_id": Uuid::nil()}).to_string();
         let large = json!({"prompt": "a".repeat(300), "cwd": "/"}).to_string();
         let json_type = Some("application/json");
@@ -2317,7 +2359,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 5);
+        assert_eq!(health().await["session_messages"], 6);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages
@@ -2350,6 +2392,29 @@ mod tests {
         assert_eq!(fixture.ended_row(id).await.state, SessionMessageState::Done);
         wait_for(async || (messages.writes_pending() == 0).then_some(())).await;
         assert_eq!(fixture.message(id).await, unsaved);
+    }
+
+    /// The old routes go once nobody calls them any more.
+    #[tokio::test]
+    async fn health_counts_the_calls_that_start_work_without_a_message() {
+        let fixture = Fixture::new().await;
+        let calls = async || {
+            let (_, health) = get_from(fixture.state.clone(), "/health".into()).await;
+            health["legacy_prompt_calls_total"].clone()
+        };
+        let mut body = fixture.body(Uuid::new_v4());
+        fixture.post(&body).await;
+        get_from(fixture.state.clone(), "/v1/requests".into()).await;
+        assert_eq!(calls().await, 0);
+        body.as_object_mut().unwrap().remove("message_id");
+        for (path, counted) in [("/v1/prompt", 1), ("/v1/requests", 2)] {
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()));
+            let (status, answer) = send(fixture.state.clone(), request.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(calls().await, counted, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -3598,8 +3663,9 @@ mod tests {
             assert_eq!(row.attempt, 2);
             let session = row.to_session.unwrap();
             let detail = fixture.state.runtime.session_detail(session).unwrap();
-            let messages = json!(detail.messages).to_string();
-            assert!(messages.contains("nobody can give it"), "{messages}");
+            let steps = detail.tool_context;
+            let denied = |step: &SessionToolContext| step.text.contains(NOBODY_CAN_APPROVE);
+            assert!(steps.iter().any(denied), "{steps:?}");
         }
     }
 
@@ -3682,8 +3748,8 @@ mod tests {
             ("A message is kept", format!("{ROW_DAYS} days")),
             ("Queued messages for one session", MAX_QUEUED.to_string()),
             (
-                "Turn slots kept free for people",
-                DISPATCH_RESERVED_SLOTS.to_string(),
+                "Turn slots that only people get, of 24",
+                turn_limiter::FOR_PEOPLE.to_string(),
             ),
         ];
         assert_eq!(documented, limits);

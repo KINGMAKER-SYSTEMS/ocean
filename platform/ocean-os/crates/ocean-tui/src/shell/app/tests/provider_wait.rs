@@ -57,7 +57,7 @@ async fn a_chat_says_until_when_it_waits_and_what_can_be_done() {
     let screen = render_app_to_string(&mut app, 110, 24);
     assert!(screen.contains("waiting for Claude until "), "{screen}");
     assert!(screen.contains("Esc cancels"), "{screen}");
-    assert!(screen.contains("Claude is at its limit."), "{screen}");
+    assert!(screen.contains("Claude cannot answer now."), "{screen}");
     assert!(!screen.contains("turn failed"), "{screen}");
 
     // It went on, or somebody cancelled it on another screen.
@@ -76,6 +76,33 @@ async fn the_daemons_list_tells_a_terminal_that_was_not_there_and_only_about_its
     app.dispatch(listed(uuid::Uuid::from_u128(8), wait()));
     let screen = render_app_to_string(&mut app, 110, 24);
     assert!(!screen.contains("waiting for Claude until "), "{screen}");
+}
+
+/// The saved chat says only that its last turn failed.
+#[tokio::test]
+async fn a_chat_that_is_opened_again_says_that_it_waits_and_not_that_it_failed() {
+    let session = json!({
+        "id": CHAT, "created_ms": 1, "updated_ms": 1, "model": "claude-opus-5-5",
+        "provider": "claude-code", "turns": 1, "title": "", "resumable": true,
+        "state": "errored", "last_turn_error": "provider returned an error (status 429)",
+        "transcript": [{ "role": "user", "text": "Fix the build" }],
+    });
+    let session: ocean_core::SessionDetail = serde_json::from_value(session).unwrap();
+    let says = |app: &mut App| {
+        let screen = render_app_to_string(app, 110, 24);
+        let waits = screen.contains("Claude cannot answer now.");
+        assert_ne!(waits, screen.contains("turn failed"), "{screen}");
+        waits
+    };
+    let story = || crate::shell::components::chat::Story::of_session(&session);
+    let mut app = app_in_chat();
+    app.chat.load_history(story());
+    assert!(!says(&mut app));
+    app.dispatch(listed(CHAT, wait()));
+    assert!(says(&mut app));
+    // The connection came back, and the chat was read once more.
+    app.chat.load_synchronized_history(story());
+    assert!(says(&mut app));
 }
 
 #[tokio::test]

@@ -16,14 +16,15 @@ use axum::extract::{FromRequest as _, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use ocean_core::usage::{Asker, Purpose};
 use ocean_protocol::pictures::HUB_PICTURE_BYTES;
 use ocean_protocol::providers::hub::{HubRefusal, HubStreamRequest};
 use ocean_protocol::retry::{retry_config, RetryConfig};
 use ocean_protocol::{
-    AssistantMessage, AssistantMessageEvent, Context, Error, FailureClass, Model, StopReason,
-    StreamOptions, Usage,
+    AssistantMessage, AssistantMessageEvent, Context, Error, FailureClass, Meter, MeterSink, Model,
+    StopReason, StreamOptions, Usage,
 };
-use ocean_providers::{lent_selection, HubKeys, ModelSelection};
+use ocean_providers::{lent_selection, HubKeys, ModelSelection, PRIMARY_ACCOUNT};
 use serde_json::json;
 use tokio_stream::StreamExt;
 
@@ -97,6 +98,8 @@ pub(crate) async fn model_stream(State(state): State<AppState>, request: Request
     };
     let provider = selection.provider.clone();
     let model = lent_model(&selection, &request);
+    let sink = state.runtime.meter_sink();
+    let meter = sink.map(|sink| relay_meter(sink, &selection, &request));
     let context = Context {
         system_prompt: request.context.system_prompt,
         messages: request.context.messages,
@@ -117,6 +120,7 @@ pub(crate) async fn model_stream(State(state): State<AppState>, request: Request
                 ..own.clone()
             }
         }),
+        meter,
         cancel: Some(cancel.clone()),
         ..StreamOptions::default()
     };
@@ -149,6 +153,22 @@ pub(crate) async fn model_stream(State(state): State<AppState>, request: Request
         body,
     )
         .into_response()
+}
+
+/// The other Ocean keeps its own row, and this one shows what its logins gave away.
+/// [`ocean_agent::lend`] says which login it was.
+fn relay_meter(sink: &MeterSink, selection: &ModelSelection, request: &HubStreamRequest) -> Meter {
+    let ModelSelection {
+        provider, base_url, ..
+    } = selection;
+    Meter {
+        sink: sink.clone(),
+        asker: Asker {
+            session: request.options.session_id.clone(),
+            ..Asker::new(Purpose::Relay)
+        },
+        login: ocean_providers::login(provider, base_url, None, PRIMARY_ACCOUNT),
+    }
 }
 
 /// The model as this Ocean would call it. Its name for the provider and its limits are
@@ -255,12 +275,22 @@ mod tests {
 
     /// The same, until `shutdown`.
     fn hub_until(shutdown: CancellationToken, upstream: &str, auth_json: &str) -> Hub {
+        hub_with(shutdown, upstream, auth_json, None)
+    }
+
+    /// The same, which measures what it lends.
+    fn hub_with(
+        shutdown: CancellationToken,
+        upstream: &str,
+        auth_json: &str,
+        meter: Option<MeterSink>,
+    ) -> Hub {
         // The fixture must outlive the request it serves: leak the directory.
         let dir: &tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let auth_file = dir.path().join("auth.json");
         std::fs::write(&auth_file, auth_json).unwrap();
         let vars = [("OCEAN_GLM_BASE_URL".to_string(), upstream.to_string())];
-        let state = AppState {
+        let mut state = AppState {
             room_operator: Arc::new(crate::room_operator::OperatorIdentity::for_test(
                 Some(OPERATOR_KEY),
                 vec!["http://127.0.0.1:8790".into()],
@@ -275,6 +305,9 @@ mod tests {
             shutdown,
             ..crate::tests::fake_convene_state(dir)
         };
+        if let Some(meter) = meter {
+            state.runtime = Arc::new((*state.runtime).clone().with_meter(meter));
+        }
         Hub {
             app: crate::app_router(Default::default(), Default::default(), true).with_state(state),
             dir: dir.path(),
@@ -602,6 +635,31 @@ mod tests {
         let failure = read(status, &text).failure();
         assert_eq!(failure.class, FailureClass::QuotaSpent, "{text}");
         assert_eq!(failure.resets_in, Some(Duration::from_secs(3600)));
+    }
+
+    #[tokio::test]
+    async fn a_relayed_request_leaves_a_row_with_the_hubs_login() {
+        let upstream = stub(format!("{FIRST_EVENT}{SECOND_EVENT}"), false).await;
+        let mut body = payload("glm", "glm-5.4");
+        body["options"]["session_id"] = json!("a chat over there");
+        let rows = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = rows.clone();
+        let sink = MeterSink::new(move |row| kept.lock().unwrap().push(row));
+        let shutdown = CancellationToken::new();
+        let hub = hub_with(shutdown, &upstream.origin, GLM_AUTH, Some(sink));
+        let (status, _, _) = send(&hub, request(Some(&hub.key), &body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = rows.lock().unwrap();
+        let [row] = &rows[..] else {
+            panic!("one row: {rows:?}");
+        };
+        assert_eq!(row.asker.purpose, Purpose::Relay);
+        assert_eq!(row.asker.session.as_deref(), Some("a chat over there"));
+        assert_eq!(row.login.provider, "glm");
+        assert_eq!(row.login.label.as_deref(), Some(PRIMARY_ACCOUNT));
+        assert!(row.login.key.is_some());
+        assert_eq!(row.failure, None);
+        assert!(!format!("{row:?}").contains("hub-glm-key"));
     }
 
     /// Axum's default limit is 2 MiB. A chat that fills a 1,000,000-token

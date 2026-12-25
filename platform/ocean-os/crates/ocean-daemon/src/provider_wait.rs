@@ -12,6 +12,8 @@
 //! - If it is refused again, or its provider is out of reach then, it waits again, at
 //!   least a minute and longer each time, but a day in all. A finished round starts the
 //!   day over.
+//! - A chat of a person takes one of the slots of people when it goes on
+//!   (`people.rs`), if the request that waits had shown whose it is.
 //! - Whatever else the chat does ends the wait: the next turn has the unfinished work
 //!   in its history. A turn of an Ocean that knew nothing of the wait is noticed
 //!   when its time comes.
@@ -70,6 +72,9 @@ pub(crate) struct Wait {
     /// The deadline that the message came with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deadline_ms: Option<i64>,
+    /// The turn that stopped had the slot of a person.
+    #[serde(default)]
+    for_person: bool,
 }
 
 impl Wait {
@@ -99,6 +104,7 @@ impl Wait {
             refusals,
             restarted,
             deadline_ms,
+            for_person: false,
         };
         let until = back_ms.max(now + at_least_ms);
         (until <= wait.since_ms + LONGEST_MS).then_some((wait, until))
@@ -177,6 +183,7 @@ pub(crate) struct Draft {
     message: Option<RequestId>,
     before: Option<Wait>,
     restarted: bool,
+    for_person: bool,
 }
 
 impl Draft {
@@ -185,6 +192,7 @@ impl Draft {
         request: &AgentTurnRequest,
         message: Option<&MessageClaim>,
         device: Option<&DeviceCaller>,
+        for_person: bool,
     ) -> Option<Self> {
         let sender = clients::client(request.client_type.as_deref());
         if !sender.waits && !sender.wakes {
@@ -207,6 +215,7 @@ impl Draft {
             message: message.map(|message| message.message_id().0),
             restarted: message.is_some_and(MessageClaim::is_restarted)
                 || before.is_some_and(|before| before.restarted),
+            for_person: for_person || before.is_some_and(|before| before.for_person),
             before: before.cloned(),
         })
     }
@@ -262,14 +271,16 @@ impl Waiter {
             message,
             before,
             restarted,
+            for_person,
         } = self.draft;
         request.max_turns = Some(ocean_agent::rounds_left(
             request.max_turns,
             result.model_rounds,
         )?);
         let rounds = result.model_rounds;
-        let (wait, until) =
+        let (mut wait, until) =
             Wait::next(before.as_ref(), routes, rounds, restarted, deadline_ms, now)?;
+        wait.for_person = for_person;
         let body = SavedRequest {
             config_dir,
             device,
@@ -356,7 +367,8 @@ pub(crate) fn begun(state: &AppState, session_id: SessionId, shown: Shown) {
 /// What may go on now, and when to look again.
 #[derive(Default)]
 pub(crate) struct Due {
-    pub(crate) ready: Vec<(RequestId, SessionId)>,
+    /// Each with whether it takes the slot of a person.
+    pub(crate) ready: Vec<((RequestId, SessionId), bool)>,
     pub(crate) next_ms: Option<i64>,
 }
 
@@ -398,7 +410,10 @@ pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
     let ready = tokio::task::spawn_blocking(move || {
         rows.iter()
             .filter(|row| is_due(&state, row, now))
-            .filter_map(|row| Some((row.id, row.to_session?)))
+            .filter_map(|row| {
+                let for_person = saved(row).is_some_and(|(_, wait)| wait.for_person);
+                Some(((row.id, row.to_session?), for_person))
+            })
             .collect()
     });
     Ok(Due {
@@ -524,6 +539,7 @@ mod tests {
                 message: None,
                 before: None,
                 restarted: false,
+                for_person: true,
             };
             let waiter = Waiter {
                 draft,

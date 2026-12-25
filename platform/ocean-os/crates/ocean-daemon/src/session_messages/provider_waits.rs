@@ -74,15 +74,15 @@ impl SessionMessages {
         Ok(changed)
     }
 
-    /// Stop the message that waits under this id, with all beneath it. False when
-    /// none does.
+    /// Stop the message that waits under this id, with all beneath it but its jobs: they
+    /// go on when a person stops a turn. False when none does.
     pub(crate) async fn stop_wait(self: &Arc<Self>, id: RequestId) -> bool {
         let row = self.provider_wait(id).await.unwrap_or_else(|error| {
             tracing::warn!(request_id = %id, %error, "could not look up a waiting turn");
             None
         });
         match row {
-            Some(row) => self.try_stop(StopMessages::Message(row.id)).await,
+            Some(row) => self.try_stop(StopMessages::SessionOf(row.id)).await,
             None => false,
         }
     }

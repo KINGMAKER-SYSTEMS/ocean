@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::artifacts::SharedArtifacts;
 use crate::progress::ToolProgress;
+use crate::round_listener::RoundListener;
 use crate::tool_files::ToolFile;
 
 /// Process-wide monotonic id for committed file mutations. Every
@@ -173,6 +174,18 @@ pub struct AgentToolResult {
     /// wrapper exactly as before. Public only so other crates' struct literals
     /// may use `..Default::default()`; there is no public way to set it.
     pub bounded_by_producer: bool,
+    /// Set when the call is over and its command is not.
+    pub goes_on: Option<GoesOn>,
+}
+
+/// A command that goes on after its call.
+#[derive(Debug, Clone)]
+pub struct GoesOn {
+    /// Fires when nothing of the command is left.
+    pub ended: tokio_util::sync::CancellationToken,
+    /// The model did not ask for it, so what it asked for in the same step may
+    /// need the command to be done. The loop does not start that.
+    pub cut_off: bool,
 }
 
 impl AgentToolResult {
@@ -395,6 +408,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn concurrency(&self) -> Concurrency {
         Concurrency::Exclusive
     }
+    /// The same for one call, for a tool whose arguments decide it. A call that
+    /// answers [`Concurrency::Shared`] must not write files, and is not recorded
+    /// for undo.
+    fn concurrency_for(&self, _args: &Value) -> Concurrency {
+        self.concurrency()
+    }
     /// Whether a call may write files of the project itself. The undo record takes
     /// what changes there during such a call for its work, so a tool that only
     /// waits or keeps its data elsewhere says no.
@@ -472,6 +491,7 @@ pub enum SteerRefusal {
 #[derive(Debug, Default)]
 pub struct SteeringInbox {
     state: std::sync::Mutex<SteeringState>,
+    arrived: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -507,7 +527,21 @@ impl SteeringInbox {
             return Err(SteerRefusal::Full);
         }
         state.pending.push_back(message);
+        drop(state);
+        self.arrived.notify_waiters();
         Ok(())
+    }
+
+    /// Returns once a message waits for delivery. It leaves the message there.
+    pub async fn message_arrived(&self) {
+        loop {
+            // Listen before looking, so a message in between counts as well.
+            let arrived = self.arrived.notified();
+            if !self.lock().pending.is_empty() {
+                return;
+            }
+            arrived.await;
+        }
     }
 
     /// Take everything waiting, oldest first, leaving the inbox open.
@@ -594,6 +628,12 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// Asked after each round for what the model should know about the files it
+    /// used. What they say joins the round's runtime note.
+    pub listeners: Vec<Arc<dyn RoundListener>>,
+    /// The commands of this session that outlive their calls. The loop hands their
+    /// results to the model between two rounds.
+    pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
     /// Records what each tool that may write files, and each launch of an outside
     /// program, changes in the project. The edit tools name their files
     /// only when it is also their [`SessionContext::mutation_sink`].
@@ -604,6 +644,8 @@ pub struct AgentConfig {
     /// the files a tool returned beside it. Set it only when the run's `read`
     /// resolves `artifact://` against this store: the result links to it.
     pub artifacts: Option<SharedArtifacts>,
+    /// Hears of every tool call and can refuse one.
+    pub tool_hooks: Option<Arc<dyn crate::ToolHooks>>,
 }
 
 impl AgentConfig {
@@ -632,8 +674,11 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            listeners: Vec::new(),
+            jobs: None,
             undo: None,
             artifacts: None,
+            tool_hooks: None,
         }
     }
 
@@ -910,6 +955,15 @@ pub enum AgentEvent {
         /// or the queue folder is shared across users.
         ahead: Option<String>,
     },
+    /// A hook that the turn waited for stopped something or failed. `message` says so
+    /// in one line, without what the hook runs or printed.
+    HookRan {
+        session_id: Option<String>,
+        hook: String,
+        event: String,
+        result: String,
+        message: String,
+    },
     /// The agent wants the client to mount or update an interactive component.
     /// Clients maintain a component registry per session.
     Render {
@@ -978,6 +1032,7 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -1020,6 +1075,7 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }

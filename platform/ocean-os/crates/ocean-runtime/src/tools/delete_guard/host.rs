@@ -1,27 +1,29 @@
 //! The daemon's side of the delete guard: the guard folder, the environment
-//! of each bash call, reading back refusals, and the self-test.
+//! of each bash call, and the self-test.
 
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ocean_protocol::Content;
 use ocean_spawn::Purpose;
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::program::{
-    self, account_home, find_real, message, open_record, RecordLine, RecordResult, Settings,
-    CLAIMS, GUARDS, MARKER, RECORD, SETTINGS, TEST_FOLDER,
+    self, account_home, find_real, open_record, Settings, CLAIMS, GUARDS, MARKER, RECORD, SETTINGS,
+    TEST_FOLDER,
 };
+use super::record::{Record, Refusals};
 use super::rules::{Program, Protected};
 use super::{GuardConfig, GuardState, GuardStatus, OFF_SWITCH};
+use crate::jobs::Folder;
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::bash::{shell_command, BashTool};
@@ -37,8 +39,6 @@ const WAIT_LIMIT: Duration = Duration::from_secs(30);
 /// first run, which can take a while on a busy machine.
 const SELF_TEST_LIMIT: Duration = Duration::from_secs(120);
 const CLAIMS_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
-/// Refusals shown at the top of one bash result.
-const MAX_SHOWN: usize = 10;
 /// What bash searches when it is started without a `PATH`.
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -212,8 +212,6 @@ impl DeleteGuard {
         }
         .map_err(|reason| paused(&reason))?;
         let call = uuid::Uuid::new_v4().to_string();
-        let open = OpenCall::default();
-        lock(&self.record).open_calls.insert(call.clone(), open);
         let working_folder = match folder {
             Some(folder) => Some(absolute(folder)),
             None => std::env::current_dir().ok(),
@@ -373,19 +371,21 @@ fn text_of(result: &AgentToolResult) -> String {
 
 // --- One bash call -------------------------------------------------------
 
-/// The environment of one bash call. Dropping it forgets the call.
+/// The environment of one bash call, and what the guard refuses to its command.
 pub(in crate::tools) struct Launch {
-    guard: Option<Arc<DeleteGuard>>,
+    /// `None` for the self-test, which counts for nothing.
+    guard: Option<(Arc<DeleteGuard>, Refusals)>,
     guard_folder: PathBuf,
-    call: String,
+    /// The process group of the command, once it runs.
+    group: OnceLock<u32>,
     variables: Vec<(&'static str, Option<OsString>)>,
 }
 
 impl Launch {
     fn new(guard: &Arc<DeleteGuard>, guard_folder: &Path, call: &str) -> Self {
         let mut launch = Self::for_self_test(guard, guard_folder);
-        launch.guard = Some(Arc::clone(guard));
-        launch.call = call.to_owned();
+        let refusals = Refusals::from_now_on(&guard.config.state.join(RECORD), call);
+        launch.guard = Some((Arc::clone(guard), refusals));
         launch.set(program::VAR_CALL, Some(call.into()));
         launch.set(program::VAR_STARTED, Some(started_now().into()));
         launch
@@ -396,7 +396,7 @@ impl Launch {
         let mut launch = Self {
             guard: None,
             guard_folder: guard_folder.to_path_buf(),
-            call: String::new(),
+            group: OnceLock::new(),
             variables: Vec::new(),
         };
         launch.set(
@@ -442,9 +442,19 @@ impl Launch {
 
     /// The call's command now runs, in a process group of its own.
     pub(in crate::tools) fn started(&self, group: Option<u32>) {
-        let Some(guard) = &self.guard else { return };
-        if let Some(call) = lock(&guard.record).open_calls.get_mut(&self.call) {
-            call.group = group.and_then(|id| id.try_into().ok());
+        if let Some(group) = group {
+            let _ = self.group.set(group);
+        }
+    }
+
+    /// The call's command is this job. Its refusals can then still be found when the
+    /// call is over; see [`refused_to`](super::refused_to).
+    pub(in crate::tools) fn follow(&self, job: &Folder) {
+        let Some((_, refusals)) = &self.guard else {
+            return;
+        };
+        if let Err(error) = job.say_guard(refusals) {
+            tracing::warn!(%error, "what is refused to a job later will not be in its result");
         }
     }
 
@@ -468,33 +478,28 @@ impl Launch {
     }
 
     /// Put the call's refusals at the top of its result and make it an error.
-    /// Agents hide error output, and `;` carries on after a refusal.
+    /// Agents hide error output, and `;` carries on after a refusal. Only a command
+    /// that goes on is no error yet: what waits for it must learn that it does.
     pub(in crate::tools) fn finish(
         self,
         result: Result<AgentToolResult, String>,
     ) -> Result<AgentToolResult, String> {
-        let Some(guard) = &self.guard else {
+        let Some((guard, refusals)) = &self.guard else {
             return result;
         };
-        let refusals = {
-            let mut record = lock(&guard.record);
-            record.read_new();
-            let call = record.open_calls.remove(&self.call);
-            call.unwrap_or_default().refusals
-        };
-        if refusals.is_empty() {
+        lock(&guard.record).read_new();
+        let refused = refusals.lines(self.group.get().copied()).join("\n");
+        if refused.is_empty() {
             return result;
         }
-        let mut lines: Vec<String> = refusals.iter().take(MAX_SHOWN).cloned().collect();
-        if refusals.len() > MAX_SHOWN {
-            lines.push(format!(
-                "ocean: {} more refusals are not shown",
-                refusals.len() - MAX_SHOWN
-            ));
-        }
-        let output = result.map_or_else(
-            |error| error,
-            |result| {
+        let output = match result {
+            Ok(mut result) if result.goes_on.is_some() => {
+                if let Some(Content::Text { text }) = result.content.first_mut() {
+                    text.insert_str(0, &format!("{refused}\n\n"));
+                }
+                return Ok(result);
+            }
+            Ok(result) => {
                 // An error result has no place for the note on how to read
                 // the rest of a long output, so keep it in the text.
                 let mut text = text_of(&result);
@@ -503,17 +508,10 @@ impl Launch {
                     text.push_str(&footer);
                 }
                 text
-            },
-        );
-        Err(format!("{}\n\n{output}", lines.join("\n")))
-    }
-}
-
-impl Drop for Launch {
-    fn drop(&mut self) {
-        if let Some(guard) = &self.guard {
-            lock(&guard.record).open_calls.remove(&self.call);
-        }
+            }
+            Err(error) => error,
+        };
+        Err(format!("{refused}\n\n{output}"))
     }
 }
 
@@ -537,103 +535,6 @@ fn started_now() -> String {
         .unwrap_or_default()
         .as_nanos()
         .to_string()
-}
-
-// --- The record ----------------------------------------------------------
-
-/// A bash call that has not finished.
-#[derive(Default)]
-struct OpenCall {
-    /// The process group of its command.
-    group: Option<i32>,
-    refusals: Vec<String>,
-}
-
-/// Reads back what the guard programs of this daemon wrote.
-struct Record {
-    path: PathBuf,
-    /// The name of this daemon's guard folder.
-    guard: String,
-    offset: u64,
-    open_calls: HashMap<String, OpenCall>,
-    refusals: u64,
-    last_refusal: Option<String>,
-}
-
-impl Record {
-    fn new(path: PathBuf) -> Self {
-        let offset = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-        Self {
-            path,
-            guard: String::new(),
-            offset,
-            open_calls: HashMap::new(),
-            refusals: 0,
-            last_refusal: None,
-        }
-    }
-
-    fn read_new(&mut self) {
-        let text = match self.new_text() {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return,
-            Err(error) => {
-                tracing::warn!(%error, "delete guard record could not be read");
-                return;
-            }
-        };
-        for line in text.split(|byte| *byte == b'\n') {
-            let Ok(line) = serde_json::from_slice::<RecordLine>(line) else {
-                continue;
-            };
-            if line.guard != self.guard || line.result != RecordResult::Refused {
-                continue;
-            }
-            tracing::warn!(
-                program = %line.program,
-                protected = %line.protected,
-                reason = %line.reason,
-                session_id = line.session_id.as_deref().unwrap_or_default(),
-                tool_call_id = line.tool_call_id.as_deref().unwrap_or_default(),
-                "delete guard refused a command"
-            );
-            self.refusals += 1;
-            self.last_refusal = Some(line.time);
-            let call = match line.call_id {
-                Some(id) => self.open_calls.get_mut(&id),
-                // The command cleaned its environment, as `sudo` does.
-                None => self
-                    .open_calls
-                    .values_mut()
-                    .find(|call| call.group.is_some() && call.group == line.process_group),
-            };
-            if let Some(call) = call {
-                call.refusals.push(message(&line.program, &line.reason));
-            }
-        }
-    }
-
-    /// The complete lines written since the last read.
-    fn new_text(&mut self) -> io::Result<Vec<u8>> {
-        let mut file = File::open(&self.path)?;
-        let length = file.metadata()?.len();
-        if length < self.offset {
-            self.offset = 0; // Someone started the file again.
-        }
-        if length == self.offset {
-            return Ok(Vec::new());
-        }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
-        let complete = text
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |end| end + 1);
-        text.truncate(complete);
-        self.offset += complete as u64;
-        Ok(text)
-    }
 }
 
 // --- The guard folder ----------------------------------------------------

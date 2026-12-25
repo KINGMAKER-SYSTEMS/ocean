@@ -15,7 +15,7 @@ use std::{
 };
 
 use ocean_agent_sdk::AgentSessionId;
-use ocean_core::RequestId;
+use ocean_core::{RequestId, SessionKind};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use tokio::{
@@ -45,6 +45,8 @@ pub struct RunningTurn {
     pub turn: String,
     pub chat: Option<AgentSessionId>,
     pub title: String,
+    #[serde(default)]
+    pub kind: Option<SessionKind>,
     pub model: Option<String>,
     pub folder: Option<PathBuf>,
     pub state: String,

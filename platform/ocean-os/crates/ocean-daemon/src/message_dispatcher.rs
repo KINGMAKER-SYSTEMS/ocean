@@ -36,9 +36,6 @@ use super::{
     AppState,
 };
 
-/// The turn slots that queued messages leave to people.
-pub(crate) const DISPATCH_RESERVED_SLOTS: usize = 4;
-
 /// What the messages that could not start wait for.
 #[derive(Default)]
 struct Blocked {
@@ -114,7 +111,8 @@ async fn dispatch(state: AppState) {
             )) => {
                 next_ms = queued.next_ms.into_iter().chain(next).min();
                 if pause.is_over() {
-                    let ready = ready.into_iter().chain(queued.ready);
+                    let queued = queued.ready.into_iter().map(|it| (it, false));
+                    let ready = ready.into_iter().chain(queued);
                     blocked = start_ready(&state, ready, &mut starts);
                 }
             }
@@ -147,21 +145,22 @@ async fn until(ms: Option<i64>) {
 }
 
 /// Start what has a free session and a free slot, each on a task of its own, so
-/// that a slow start holds nothing up.
+/// that a slow start holds nothing up. It comes with whether it takes the slot of a
+/// person.
 fn start_ready(
     state: &AppState,
-    ready: impl Iterator<Item = (RequestId, SessionId)>,
+    ready: impl Iterator<Item = ((RequestId, SessionId), bool)>,
     starts: &mut JoinSet<bool>,
 ) -> Blocked {
     let mut blocked = Blocked::default();
-    for (id, session_id) in ready {
+    for ((id, session_id), for_person) in ready {
         if state.session_messages.is_interrupted(session_id) {
             continue;
         }
-        let slots = &state.turn_limiter;
-        let Some(permit) = slots.try_acquire_leaving(DISPATCH_RESERVED_SLOTS) else {
+        // Nobody waits in front of a queued message, whoever sent it.
+        let Ok(permit) = state.turn_limiter.try_acquire_for(for_person) else {
             blocked.slot = true;
-            break;
+            continue;
         };
         // The lease goes with the start, so nothing starts twice.
         match state.runtime.try_session_operation(session_id) {
@@ -206,8 +205,11 @@ async fn start(
     }
 }
 
-/// Tell the turn of a message that it stops.
+/// Tell the turn of a message that it stops, or kill the command that a job is.
 async fn stop(state: AppState, id: AgentTurnId) {
+    if state.session_messages.jobs.stop(id.0) {
+        return;
+    }
     if let Some(turn_id) = state.session_messages.turn_to_stop(id).await {
         let _ = tell_turn_to_stop(&state, turn_id, turn_id).await;
     }

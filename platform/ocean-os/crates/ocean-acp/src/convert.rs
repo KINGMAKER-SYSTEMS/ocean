@@ -121,6 +121,10 @@ pub fn event_to_update(
             "{provider} account {from} hit its limit; continuing on account {to}\n"
         )))),
 
+        AgentTurnEvent::HookRan { message, .. } => Some(SessionUpdate::AgentMessageChunk(
+            text_chunk(format!("{message}\n")),
+        )),
+
         // Network honesty: a silent reconnect is indistinguishable from a hung
         // agent in an editor, so say it out loud the same way a reroute does.
         AgentTurnEvent::ProviderRetrying {

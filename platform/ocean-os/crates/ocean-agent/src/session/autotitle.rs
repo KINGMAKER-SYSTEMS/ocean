@@ -14,7 +14,7 @@
 
 use std::{fmt, sync::OnceLock, time::Duration};
 
-use ocean_core::{clients, is_interactive_session, SessionId};
+use ocean_core::{clients, is_interactive_session, usage::Purpose, SessionId};
 use ocean_protocol::{AnswerShape, Content, Context, Message, StreamOptions, ThinkingLevel, Usage};
 use ocean_providers::{
     mesh_wire_model, model_facts, model_routes, HealthStore, ModelTier, ProviderId,
@@ -28,7 +28,8 @@ use super::{
     TitleSource,
 };
 use crate::{
-    read_reply, shaped_answer::shaped_answer, AgentRuntime, RuntimeState, SessionOperationLease,
+    meter::about_chat, read_reply, shaped_answer::shaped_answer, AgentRuntime, RuntimeState,
+    SessionOperationLease,
 };
 
 /// The chat gets its second and last title once this many messages were typed.
@@ -87,6 +88,7 @@ pub(crate) struct TitleCall {
     /// The provider and the model that answered last.
     provider: String,
     model: String,
+    client: Option<String>,
     excerpt: String,
     local_only: bool,
 }
@@ -119,6 +121,7 @@ impl TitleCall {
             session: session.id,
             provider,
             model,
+            client: session.client_type.clone(),
             excerpt,
             local_only: session.stays_local(),
         };
@@ -233,7 +236,6 @@ impl AgentRuntime {
         };
         let (provider, model) = (&call.provider, &state.model.id);
         match time::timeout(TIME_LIMIT, self.written_title(&state, call)).await {
-            // Until Ocean counts the tokens of every request, this line does.
             Ok(Ok((written, Usage { input, output, .. }))) => {
                 tracing::info!(%session_id, provider, model, input, output, "asked for a title");
                 Some(written.title)
@@ -286,7 +288,8 @@ impl AgentRuntime {
         state: &RuntimeState,
         call: &TitleCall,
     ) -> anyhow::Result<(Written, Usage)> {
-        let mut options = self.request_options(state, call.local_only);
+        let asker = about_chat(Purpose::Title, call.session, call.client.as_deref());
+        let mut options = self.request_options(state, call.local_only, asker);
         // The small model has limits of its own. Its refusal must not make the
         // provider or a login look unready to the turns of any chat.
         options.readiness_observer = None;

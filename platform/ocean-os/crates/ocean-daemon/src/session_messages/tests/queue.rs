@@ -9,11 +9,7 @@ use ocean_protocol::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{
-    message_dispatcher::{self, DISPATCH_RESERVED_SLOTS},
-    provider_wait,
-    turn_limiter::TurnLimiter,
-};
+use crate::{message_dispatcher, provider_wait, turn_limiter::TurnLimiter};
 
 /// A model that answers once for each permit, and notes the tools it was offered.
 struct Model {
@@ -281,22 +277,15 @@ async fn a_message_waits_for_whatever_has_its_session() {
 async fn queued_messages_leave_turn_slots_to_people() {
     let mut fixture = Fixture::new().await;
     fixture.model(ALL);
-    fixture.state.turn_limiter = TurnLimiter::new(DISPATCH_RESERVED_SLOTS + 2);
-    let slot = || {
-        fixture
-            .state
-            .turn_limiter
-            .clone()
-            .try_acquire_owned()
-            .unwrap()
-    };
-    let people = [slot(), slot()];
+    fixture.state.turn_limiter = TurnLimiter::new(2);
+    let limiter = fixture.state.turn_limiter.clone();
+    let program = limiter.try_acquire_for(false).unwrap();
     let id = fixture.enqueue(fixture.task(Uuid::new_v4(), "waits")).await;
     fixture.dispatch();
     fixture.falls_asleep().await;
     assert_eq!(fixture.turns_started(), 0);
-    let [first, _second] = people;
-    drop(first);
+    let _person = limiter.try_acquire_for(true).unwrap();
+    drop(program);
     assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
 }
 
@@ -838,6 +827,30 @@ async fn a_message_that_waited_runs_at_its_time_and_a_restart_may_resume_it() {
     let prompts = fixture.prompts(session);
     assert_eq!(prompts.len(), 2, "{prompts:?}");
     assert!(prompts[0] == "ping" && prompts[1].starts_with(CONTINUATION_MARKER));
+}
+
+/// Programs fill what they may have of the daemon, and a person's chat still goes on.
+#[tokio::test]
+async fn a_chat_of_a_person_goes_on_in_a_slot_of_people() {
+    let mut fixture = Fixture::new().await;
+    fixture.state.turn_limiter = TurnLimiter::new(2);
+    fixture.model(ALL);
+    let program = fixture.state.turn_limiter.try_acquire_for(false).unwrap();
+    let (unproven, proven) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [unproven, proven] {
+        fixture.waiting(id, in_ms(-1000), None).await;
+    }
+    fixture.sql(&format!(
+        "UPDATE session_messages SET body = json_set(body, '$.wait.for_person', json('true'))
+         WHERE id = '{proven}'"
+    ));
+    fixture.dispatch();
+    let done = SessionMessageState::Done;
+    assert_eq!(fixture.over(proven).await.state, done);
+    let waits = fixture.state_of(unproven).await.0;
+    assert_eq!(waits, SessionMessageState::Waiting);
+    drop(program);
+    assert_eq!(fixture.over(unproven).await.state, done);
 }
 
 /// The clients heard of the wait when the turn ended, and the dispatcher never saw it.

@@ -2,6 +2,7 @@
 
 use super::*;
 use ocean_protocol::{AssistantMessageEvent, AssistantMessageEventStream, Context, StreamOptions};
+use serde_json::Value;
 use std::{sync::Mutex, time::Duration};
 
 const HERE: &str = "ollama/qwen4:35b";
@@ -218,10 +219,11 @@ async fn small_calls_about_a_local_chat_ask_no_hosted_model() {
         schema: serde_json::json!({"type": "object"}),
     };
     let small_calls = async {
-        let summary = rt.complete_once(ELSEWHERE, "", "secret words", true).await;
+        let words = "secret words";
+        let asker = || Asker::new(Purpose::Summary);
+        let summary = rt.complete_once(ELSEWHERE, "", words, true, asker()).await;
         let summary = summary.unwrap_err().to_string();
-        let advice =
-            rt.complete_shaped::<serde_json::Value>(ELSEWHERE, "", "secret words", shape, true);
+        let advice = rt.complete_shaped::<Value>(ELSEWHERE, "", words, shape, true, asker());
         let advice = advice.await.unwrap_err().to_string();
         // A chat that lost its local model to a hosted one.
         let (id, _) = seeded_session(rt, (0..30).map(|_| big_user(600)).collect());

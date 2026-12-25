@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ocean_core::private_files::is_private_path;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedMutexGuard};
 
@@ -14,7 +15,7 @@ use super::git::{Git, Output};
 use super::record::Running;
 use super::repository::Repository;
 use super::{lock, Change, LeftOut, Marks, Snapshot, UndoError, UndoStore, Why};
-use crate::private_files::{is_private_path, is_within, PrivateFolders};
+use crate::private_files::{is_within, PrivateFolders};
 
 /// A project with more files than this is not recorded.
 const MAX_FILES: usize = 50_000;

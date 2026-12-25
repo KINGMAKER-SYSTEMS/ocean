@@ -3,7 +3,8 @@
 //! A round "repeats" when the model made exactly the same tool calls (names and
 //! arguments) and got exactly the same results as the previous round, except for
 //! what is new in every bash result: the output of a timed-out command, and the
-//! process and log of one that still runs in the background. After
+//! process and log of one that still runs in the background. What the owner's
+//! hooks say beside a result does not count either. After
 //! [`NOTE_AFTER`] identical rounds in a row a runtime note tells the model it is
 //! looping; after [`SYNTHESIZE_AFTER`] the loop switches to the final synthesis
 //! round, as at the step limit, for the rest of the turn. Nothing is rewritten
@@ -12,6 +13,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use ocean_agent_sdk::turn_notes::is_hook_context;
 use ocean_protocol::{Content, Message, ToolResultMessage};
 
 use crate::tools::bash::{BACKGROUND, TIMED_OUT};
@@ -114,6 +116,9 @@ fn round_signature(messages: &[Message]) -> Option<u64> {
                 result.is_error.hash(&mut hasher);
                 for content in &result.content {
                     let text = content.as_text().unwrap_or("<non-text>");
+                    if is_hook_context(text) {
+                        continue;
+                    }
                     compared(result, text).hash(&mut hasher);
                 }
             }

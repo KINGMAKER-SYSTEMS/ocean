@@ -66,9 +66,22 @@ pub struct DaemonConfig {
     pub delete_guard: DeleteGuardSection,
     /// `None` → the copies of the data stay on one disk.
     pub copies: Option<CopiesSection>,
+    pub github: GithubSection,
     /// `None` → no model names a chat. A file without the table gets the default
     /// one, which lets it.
     pub titles: Option<TitlesSection>,
+    /// `None` → the terminal is quiet, because the table is broken. The daemon
+    /// itself does not use it.
+    pub alerts: Option<AlertsSection>,
+}
+
+/// The `[github]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubSection {
+    /// Whether the GitHub views ask `gh`, with the login that the owner gave it,
+    /// and so also show private repositories.
+    pub use_gh: bool,
 }
 
 /// The `[titles]` table.
@@ -82,6 +95,25 @@ pub struct TitlesSection {
 impl Default for TitlesSection {
     fn default() -> Self {
         Self { automatic: true }
+    }
+}
+
+/// The `[alerts]` table: how the terminal calls somebody who looks away while a
+/// call waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsSection {
+    pub bell: bool,
+    /// An alert of the desktop, in the terminals that can show one.
+    pub desktop: bool,
+}
+
+impl Default for AlertsSection {
+    fn default() -> Self {
+        Self {
+            bell: true,
+            desktop: true,
+        }
     }
 }
 
@@ -341,6 +373,15 @@ impl ProjectSource {
     /// Compatibility spelling for existing command and daemon consumers.
     #[allow(non_upper_case_globals)]
     pub const OpenCode: Self = Self::Opencode;
+
+    /// The word for it in `ocean.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Opencode => "opencode",
+        }
+    }
 }
 
 impl DaemonConfig {
@@ -874,9 +915,11 @@ mod tests {
         assert_eq!(cfg.mcp.server.len(), 1);
         assert_eq!(cfg.mcp.server[0].name, "brave");
         assert_eq!(cfg.mcp.server[0].env, vec!["BRAVE_API_KEY".to_string()]);
-        assert_eq!(cfg.hooks.stop.len(), 1);
-        assert_eq!(cfg.hooks.stop[0].command, "/tmp/stop-hook.sh");
-        assert_eq!(cfg.hooks.stop[0].timeout_secs, 9);
+        let [stop] = cfg.hooks.commands_for(ocean_hooks::HookEvent::Stop) else {
+            panic!("{:?}", cfg.hooks);
+        };
+        assert_eq!(stop.command, "/tmp/stop-hook.sh");
+        assert_eq!(stop.timeout_secs, 9);
     }
 
     #[test]

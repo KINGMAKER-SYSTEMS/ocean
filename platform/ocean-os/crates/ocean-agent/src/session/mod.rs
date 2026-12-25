@@ -10,15 +10,18 @@ mod autotitle;
 mod edits;
 mod goal;
 mod index;
+mod notices;
+mod saved_job;
 mod search;
 mod undone;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
-pub(crate) use edits::EditRecord;
+pub(crate) use edits::{successful_calls, written_by, EditRecord};
 pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub use index::{BadEnding, SessionOverview};
+pub use saved_job::SavedJob;
 pub(crate) use undone::undone_files_in;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
@@ -167,6 +170,9 @@ pub struct Session {
     /// a turn decides it, also after an Ocean without this field has saved the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) local_only: Option<bool>,
+    /// What people were told between the messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notices: Vec<notices::Notice>,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -235,6 +241,8 @@ struct SessionWire {
     room_session: bool,
     #[serde(default)]
     undone: Vec<String>,
+    #[serde(default, deserialize_with = "read_stored")]
+    notices: Option<Vec<notices::Notice>>,
     #[serde(default)]
     rows_dropped: bool,
     #[serde(default, deserialize_with = "read_stored")]
@@ -340,6 +348,7 @@ impl From<SessionWire> for Session {
             edits,
             undone: raw.undone,
             local_only: raw.local_only,
+            notices: raw.notices.unwrap_or_default(),
         };
         session.settle_room_use();
         session
@@ -412,6 +421,7 @@ impl Session {
             edits: EditRecord::default(),
             undone: Vec::new(),
             local_only: None,
+            notices: Vec::new(),
         }
     }
 
@@ -1112,8 +1122,8 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>
 
 /// Whether a person asked for this, as far as the latest request goes that a
 /// handover, a compaction and a hide step repeat. Advice from the runtime, the
-/// notice of an earlier compaction and the daemon's continuation of a turn are no
-/// requests, except a continuation that holds the only copy of one.
+/// notice of an earlier compaction, the daemon's continuation of a turn and that of a
+/// hook are no requests, except a continuation that holds the only copy of one.
 pub(crate) fn is_request(message: &Message) -> bool {
     let Message::User { content, .. } = message else {
         return false;
@@ -1121,8 +1131,10 @@ pub(crate) fn is_request(message: &Message) -> bool {
     let text = content.first().and_then(Content::as_text);
     let text = text.unwrap_or_default();
     let asked = strip_injected_turn_prep(text);
+    let shows = |part: &Content| matches!(part, Content::Image { .. });
     !message.is_runtime_note()
         && text != COMPACTED_NOTICE
+        && (!asked.trim().is_empty() || content.iter().any(shows))
         && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
 }
 
@@ -1321,10 +1333,10 @@ fn strip_surface_switch_notice(text: &str) -> &str {
 /// the daemon prepended plus the user's words — but a product transcript must
 /// render the user's own words, not the injected preamble. Reuses the same
 /// marker-anchored primitives the session-label derivation uses
-/// ([`strip_surface_flag`], [`turn_notes::strip`], [`strip_browser_context_block`],
-/// [`strip_longhouse_block`], [`strip_folder_agent_block`],
+/// ([`strip_surface_flag`], [`turn_notes::strip`], [`strip_longhouse_block`],
+/// [`strip_browser_context_block`], [`strip_folder_agent_block`],
 /// [`strip_operator_guidance_block`]) so each marker has a single source of
-/// truth. The daemon STACKS layers (`[FLAG] {notes}{browser}\n\n{longhouse}\n\n
+/// truth. The daemon STACKS layers (`[FLAG] {notes}{longhouse}\n\n{browser}\n\n
 /// {folder-agent}\n\n{guidance}\n\n{prompt}`), so this peels in a loop: each pass
 /// removes at most one leading layer and repeats until the front no longer
 /// matches a known marker. The loop is order-tolerant — every optional layer may
@@ -1350,7 +1362,7 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
         let peeled = strip_operator_guidance_block(strip_folder_agent_block(
-            strip_longhouse_block(strip_browser_context_block(turn_notes::strip(
+            strip_browser_context_block(strip_longhouse_block(turn_notes::strip(
                 strip_surface_flag(strip_surface_switch_notice(cur)),
             ))),
         ));
@@ -1637,6 +1649,7 @@ pub(crate) fn session_sync_snapshot(session: &Session) -> ocean_core::SessionSyn
             tool_call_id: None,
             tool_name: None,
             is_error,
+            call: None,
         });
         if omitted > 0 {
             break;
@@ -1685,6 +1698,7 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
                 tool_call_id: None,
                 tool_name: None,
                 is_error: None,
+                call: None,
             }
         }
         Message::Assistant(assistant) => SessionTranscriptEntry {
@@ -1695,15 +1709,17 @@ pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
             tool_call_id: None,
             tool_name: None,
             is_error: assistant.error_message.as_ref().map(|_| true),
+            call: None,
         },
         Message::ToolResult(tool) => SessionTranscriptEntry {
             role: "tool".into(),
             timestamp_ms: Some(tool.timestamp),
-            text: text_from_content(&tool.content),
+            text: said_by_tool(&tool.content),
             images: images_from_content(&tool.content),
             tool_call_id: Some(tool.tool_call_id.clone()),
             tool_name: Some(tool.tool_name.clone()),
             is_error: Some(tool.is_error),
+            call: None,
         },
     }
 }
@@ -1736,10 +1752,18 @@ fn tool_context_entries(message: &Message) -> Vec<SessionToolContext> {
             tool_name: tool.tool_name.clone(),
             arguments: None,
             is_error: Some(tool.is_error),
-            text: text_from_content(&tool.content),
+            text: said_by_tool(&tool.content),
         }],
         Message::User { .. } => Vec::new(),
     }
+}
+
+/// The text of a result without what hooks added to it for the model.
+fn said_by_tool(content: &[Content]) -> String {
+    let texts = content.iter().filter_map(Content::as_text);
+    texts
+        .filter(|text| !turn_notes::is_hook_context(text))
+        .collect()
 }
 
 /// Public/display transcript text. Provider reasoning remains in raw persisted
@@ -1864,6 +1888,7 @@ mod history_search_tests {
             edits: EditRecord::default(),
             undone: Vec::new(),
             local_only: None,
+            notices: Vec::new(),
         }
     }
 
@@ -2094,9 +2119,9 @@ mod history_search_tests {
 mod title_tests {
     use super::*;
 
-    /// The first byte-for-byte prefix of the daemon's real Longhouse advisory
-    /// block (see `render_longhouse_prep` in ocean-daemon). The strip fallback
-    /// anchors on this marker, so the test uses the real text.
+    /// The header of the advisory block as saved chats of earlier versions have
+    /// it. The strip fallback anchors on how it starts, like today's
+    /// (`ocean_skills::hints`).
     const LONGHOUSE_MARKER: &str =
         "Longhouse consult (advisory — relevant skills/SOPs for this turn; \
          recommendations only, not granted capabilities; you still route every \
@@ -2504,8 +2529,8 @@ mod title_tests {
 mod body_strip_tests {
     use super::*;
 
-    /// The real daemon Longhouse advisory header (see `render_longhouse_prep`);
-    /// the body strip anchors on its `Longhouse consult (advisory` prefix.
+    /// The advisory header in saved chats of earlier versions; the body strip
+    /// anchors on its `Longhouse consult (advisory` prefix.
     const LONGHOUSE_MARKER: &str =
         "Longhouse consult (advisory — relevant skills/SOPs for this turn; \
          recommendations only, not granted capabilities; you still route every \

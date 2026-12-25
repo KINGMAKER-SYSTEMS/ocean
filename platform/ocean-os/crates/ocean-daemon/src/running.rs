@@ -101,6 +101,12 @@ struct NeedsYou {
     chat: Option<SessionId>,
     #[serde(skip)]
     turn: Option<RequestId>,
+    /// The tool that waits for a permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    /// The key of the room whose agent asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room: Option<String>,
     title: String,
     folder: Option<String>,
     since_ms: i64,
@@ -178,6 +184,13 @@ pub(super) async fn attention(state: &AppState) -> Vec<AttentionItem> {
         })
     };
     needs_you.into_iter().filter_map(item).collect()
+}
+
+/// The ids of the questions that nobody has answered or seen.
+pub(super) async fn questions(state: &AppState) -> Result<HashSet<String>, ApiError> {
+    let needs_you = unseen(state).await?.needs_you.into_iter();
+    let questions = needs_you.filter(|entry| matches!(entry.kind, Kind::Question));
+    Ok(questions.map(|entry| entry.id).collect())
 }
 
 /// What nobody has seen yet, beside what runs.
@@ -272,12 +285,17 @@ impl Facts {
         let mut needs_you = Vec::new();
         for asked in self.permissions {
             let turn = about(asked.session_id, asked.request_id);
-            needs_you.push(turn.needs_you(
+            let question = turn.needs_you(
                 Kind::Question,
                 asked.permission_id.to_string(),
                 asked.created_at.timestamp_millis(),
                 format!("It asks to use `{}`.", asked.tool),
-            ));
+            );
+            needs_you.push(NeedsYou {
+                tool: Some(asked.tool),
+                room: asked.room,
+                ..question
+            });
         }
         let mut running = Vec::new();
         for request in &self.requests {
@@ -333,6 +351,8 @@ impl Turn {
             kind,
             chat: self.chat,
             turn: Some(self.id),
+            tool: None,
+            room: None,
             title: self.title,
             folder: self.folder,
             since_ms,
@@ -388,6 +408,8 @@ fn empty_plan(login: SpentLogin) -> NeedsYou {
         kind,
         chat: None,
         turn: None,
+        tool: None,
+        room: None,
         title: provider,
         folder: None,
         since_ms,

@@ -80,6 +80,11 @@ impl ContextHistory {
                 matches!(message, Message::Assistant(_)) && row.is_some_and(|row| row >= turn_start)
             });
         let mut prefix = newest_round.unwrap_or(costs.len().saturating_sub(1));
+        // What came right before the request, such as the result of a job, comes once,
+        // and no model has read it yet.
+        while newest_round.is_none() && prefix > 0 && view.messages[prefix - 1].is_runtime_note() {
+            prefix -= 1;
+        }
         let mut kept = costs[prefix..].iter().sum::<usize>();
         while prefix > 0 && kept + costs[prefix - 1] <= third {
             prefix -= 1;
@@ -287,6 +292,19 @@ mod tests {
             assert!(hide(&mut history, &rows, &config()).is_none());
             assert_eq!(json!(history.project(&rows)[..view.len()]), json!(view));
         }
+    }
+
+    #[test]
+    fn the_result_of_a_job_that_came_with_a_long_request_is_kept() {
+        let mut rows = vec![Message::user_text("start")];
+        rows.extend(rounds(100));
+        rows.push(Message::runtime_note("Job 12 has ended."));
+        rows.push(Message::user_text("read this ".repeat(20_000)));
+        let mut history = ContextHistory::default();
+        hide(&mut history, &rows, &config()).unwrap();
+        let view = history.project(&rows);
+        assert_eq!(view.len(), 3, "the request alone is more than a third");
+        assert!(text(&view[1]).contains("Job 12 has ended."));
     }
 
     #[test]

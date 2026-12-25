@@ -275,6 +275,9 @@ pub struct StreamOptions {
     pub readiness_provider: Option<String>,
     /// Optional persistence seam; standalone protocol users remain side-effect free.
     pub readiness_observer: Option<crate::ReadinessObserver>,
+    /// Who asks and where the row of this request goes. Without one nothing is
+    /// measured.
+    pub meter: Option<crate::Meter>,
     pub reasoning: Option<ThinkingLevel>,
     /// Stable identity for one agent session. Providers may use this for prompt
     /// cache routing and request correlation across multiple model rounds.
@@ -301,6 +304,9 @@ pub struct StreamOptions {
     /// Request-specific retry policy. Daemon callers use this for provider/model
     /// overrides; standalone callers retain the process-wide environment policy.
     pub retry_config: Option<crate::retry::RetryConfig>,
+    /// Go at once also at a login that was just rate limited, because the caller has
+    /// another way if it refuses.
+    pub skips_line: bool,
 }
 
 impl StreamOptions {

@@ -14,6 +14,9 @@ pub struct PermissionDetail {
     pub value: String,
 }
 
+/// The label of the agent's own words.
+pub(crate) const AGENT_SAYS: &str = "The agent says";
+
 /// Everything the call would do, one entry per top-level field. Text stays as
 /// it is, anything else is compact JSON, and nothing is cut. The agent's own
 /// `reason` comes last, under a label that says whose words it is.
@@ -38,7 +41,7 @@ pub fn permission_details(args: &Value) -> Vec<PermissionDetail> {
     details.extend(
         fields
             .get("reason")
-            .map(|reason| detail("The agent says", reason)),
+            .map(|reason| detail(AGENT_SAYS, reason)),
     );
     details
 }
@@ -62,26 +65,31 @@ pub fn permission_answer(allowed: bool, reason: Option<&str>, device: Option<&st
 
 impl PermissionDetail {
     /// The lines a screen shows for this field. Every line after the first is
-    /// indented, so text inside a value cannot pass for another field. A
-    /// character that shows nothing, or that redraws the text around it, is
-    /// shown as its code.
+    /// indented, so text inside a value cannot pass for another field.
     pub fn lines(&self) -> Vec<String> {
         format!("{}: {}", self.label, self.value)
             .split('\n')
             .enumerate()
             .map(|(index, line)| {
-                let mut shown = String::from(if index == 0 { "" } else { "  " });
-                for c in line.chars() {
-                    match c {
-                        '\t' => shown.push_str("    "),
-                        c if is_hidden(c) => shown.extend(c.escape_unicode()),
-                        c => shown.push(c),
-                    }
-                }
-                shown
+                let indent = if index == 0 { "" } else { "  " };
+                format!("{indent}{}", visible(line))
             })
             .collect()
     }
+}
+
+/// `line` with a code for each character that shows nothing, or that redraws the
+/// text around it.
+pub(crate) fn visible(line: &str) -> String {
+    let mut shown = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            '\t' => shown.push_str("    "),
+            c if is_hidden(c) => shown.extend(c.escape_unicode()),
+            c => shown.push(c),
+        }
+    }
+    shown
 }
 
 fn is_hidden(c: char) -> bool {

@@ -400,6 +400,8 @@ mod tests {
             context_window: None,
             local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
+            jobs: None,
         };
         let fetch = provider
             .tools(&ctx)
@@ -431,6 +433,8 @@ mod tests {
             context_window: None,
             local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
+            jobs: None,
         };
         let fetch = provider
             .tools(&unbound)

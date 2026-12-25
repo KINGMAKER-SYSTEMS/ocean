@@ -4,7 +4,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use ocean_agent::AgentRuntime;
 use ocean_agent_sdk::AgentTurnId;
-use ocean_core::SessionId;
+use ocean_core::{usage::Asker, SessionId};
 use ocean_protocol::AnswerShape;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -97,13 +97,14 @@ fn advice_shape() -> AnswerShape {
 pub(super) async fn ask(
     runtime: Arc<AgentRuntime>,
     chat: SessionId,
+    asker: Asker,
     alias: String,
     system: String,
     user: String,
 ) -> anyhow::Result<(Advice, String)> {
     let local_only = runtime.stays_local(chat);
     runtime
-        .complete_shaped(&alias, &system, &user, advice_shape(), local_only)
+        .complete_shaped(&alias, &system, &user, advice_shape(), local_only, asker)
         .await
 }
 

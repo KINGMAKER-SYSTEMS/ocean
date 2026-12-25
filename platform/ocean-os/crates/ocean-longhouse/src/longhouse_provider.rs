@@ -39,6 +39,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use ocean_protocol::MeterSink;
 use ocean_runtime::capability::{CapabilityProvider, ProviderHealth, SessionContext, SharedTool};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
@@ -59,10 +60,8 @@ pub type LonghouseRegistryHandle = Arc<Mutex<LonghouseRegistry>>;
 /// A capability provider backed by the Longhouse council machinery.
 pub struct LonghouseProvider {
     id: String,
-    tools: Vec<SharedTool>,
-    /// Takes the place of `longhouse__convene` in a chat that stays on its owner's own
-    /// computers.
-    local_convene: SharedTool,
+    registry: LonghouseRegistryHandle,
+    meter: Option<MeterSink>,
 }
 
 impl LonghouseProvider {
@@ -70,24 +69,16 @@ impl LonghouseProvider {
     /// `Arc` the daemon serves its HTTP topic routes off, so tool-driven
     /// councils and operator-driven councils share one observable board.
     pub fn new(registry: LonghouseRegistryHandle) -> Self {
-        let tools: Vec<SharedTool> = vec![
-            Arc::new(BoardReadTool {
-                registry: registry.clone(),
-            }),
-            Arc::new(ConveneTool {
-                registry: registry.clone(),
-                local_only: false,
-            }),
-        ];
-        let local_convene = Arc::new(ConveneTool {
-            registry,
-            local_only: true,
-        });
         Self {
             id: "longhouse".to_string(),
-            tools,
-            local_convene,
+            registry,
+            meter: None,
         }
+    }
+
+    /// Hand a row for each request of a council to `meter`.
+    pub fn with_meter(self, meter: Option<MeterSink>) -> Self {
+        Self { meter, ..self }
     }
 }
 
@@ -98,14 +89,17 @@ impl CapabilityProvider for LonghouseProvider {
     }
 
     async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
-        // Cheap Arc clones of a fixed, in-process toolset — no network/handshake,
-        // so this is safe to call once per turn.
-        let mut tools = self.tools.clone();
-        if ctx.local_only {
-            tools.retain(|tool| tool.name() != self.local_convene.name());
-            tools.push(self.local_convene.clone());
-        }
-        tools
+        vec![
+            Arc::new(BoardReadTool {
+                registry: self.registry.clone(),
+            }),
+            Arc::new(ConveneTool {
+                registry: self.registry.clone(),
+                meter: self.meter.clone(),
+                session: ctx.session_id.clone(),
+                local_only: ctx.local_only,
+            }),
+        ]
     }
 
     async fn health(&self) -> ProviderHealth {
@@ -194,6 +188,8 @@ impl AgentTool for BoardReadTool {
 /// final outcome: the topic id, whether it converged, and the proposal texts.
 struct ConveneTool {
     registry: LonghouseRegistryHandle,
+    meter: Option<MeterSink>,
+    session: Option<String>,
     local_only: bool,
 }
 
@@ -259,6 +255,8 @@ impl AgentTool for ConveneTool {
             serde_json::from_value(args.get("models").cloned().unwrap_or_else(|| json!([])))
                 .map_err(|_| "`models` must be an array of model ids".to_string())?;
         let mut req = ConveneRequest::new(question, federation, models)?;
+        req.meter = self.meter.clone();
+        req.session = self.session.clone();
         req.local_only = self.local_only;
         if req.local_only {
             let mut models = req.models.iter();
@@ -358,6 +356,8 @@ mod tests {
             context_window: None,
             local_only: false,
             mutation_sink: None,
+            resources: Default::default(),
+            jobs: None,
         }
     }
 
@@ -517,6 +517,8 @@ mod tests {
         let reg: LonghouseRegistryHandle = Arc::new(Mutex::new(LonghouseRegistry::new()));
         let tool = ConveneTool {
             registry: reg.clone(),
+            meter: None,
+            session: None,
             local_only: false,
         };
         for args in [

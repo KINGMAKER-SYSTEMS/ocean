@@ -5,11 +5,14 @@ use std::process::ExitCode;
 use chrono::{DateTime, Utc};
 use ocean_core::SessionId;
 
+pub mod once;
+
 mod commands {
     pub(crate) mod agents;
     pub(crate) mod doctor;
     pub(crate) mod extension;
     pub(crate) mod health;
+    mod hook_sample;
     pub(crate) mod hooks;
     pub(crate) mod hub;
     pub(crate) mod mcp;
@@ -22,6 +25,8 @@ mod commands {
 use commands::{
     agents, doctor, extension, health, hooks, hub, mcp, notify, onboard, prompt, restore, sessions,
 };
+
+pub use notify::{call_for_permission, AskingChat, Call};
 
 mod owner;
 
@@ -56,7 +61,7 @@ pub enum Command {
         #[command(subcommand)]
         subcmd: agents::AgentsCmd,
     },
-    /// Let Ocean run a program when something happens.
+    /// Let Ocean run a program when something happens, try it out and see its last runs.
     Hooks {
         #[command(subcommand)]
         command: hooks::HooksCommand,
@@ -109,7 +114,7 @@ pub fn run(
             Command::Agents { subcmd } => return agents::run(subcmd),
             Command::Extension { subcmd } => return extension::run(&daemon, subcmd).await,
             Command::Restore(args) => restore::run(args),
-            Command::Hooks { command } => hooks::run(command),
+            Command::Hooks { command } => hooks::run(&daemon, command).await,
             Command::Hub { command } => hub::run(command),
             Command::Mcp { command } => mcp::run(&daemon, command).await,
             Command::Notify => notify::run(),
