@@ -139,7 +139,10 @@ jobs:
       - *rust
       - *platform-cache
       - name: Test
-        run: cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands -p ocean-spawn
+        run: cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands -p ocean-spawn -p ocean-walker
+      # Shipped for the Mac, with much code that only a Mac compiles.
+      - name: Check the terminal app
+        run: cargo check --locked -p ocean-tui --all-targets
       - name: Test Ocean Buddy
         run: swift test --package-path integrations/ocean-buddy
       - name: Test Ocean iMessage
