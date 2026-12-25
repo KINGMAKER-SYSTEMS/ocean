@@ -21,6 +21,8 @@
 //! - A continuation that was itself interrupted (the sweep owes it nothing).
 //! - A session whose record moved on (cancelled, completed, newer turn). The
 //!   owed record is cleared and the outcome the session shows stands.
+//! - A turn of a connected device that was removed, or whose time is over. It
+//!   ends like one that admission refuses.
 //! - A turn admission refuses, for example because its named agent no longer
 //!   resolves or its model no longer routes. It ends as failed with the reason,
 //!   in the session and as a `turn_finished` event.
@@ -36,13 +38,13 @@ use ocean_agent_sdk::{
     AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest, AgentTurnStatus,
 };
 pub(crate) use ocean_core::CONTINUATION_MARKER;
-use ocean_core::{PendingContinuation, RequestId, SessionId};
+use ocean_core::{PendingContinuation, RequestId, SessionId, CONTINUATION_IN_FULL};
 use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
     agent_turn_admission, core_sid, emit_agent,
-    session_messages::{MessageClaim, Owed},
+    session_messages::{MessageClaim, Owed, SavedRequest},
     AppState,
 };
 
@@ -64,7 +66,7 @@ pub(crate) fn continuation_prompt(context: &str, full_request: bool) -> String {
         .replace(CLOSE_TAG, "</interrupted_request_>")
         .replace(OPEN_TAG, "<interrupted_request_>");
     let provenance = if full_request {
-        "The request below was never saved to the transcript, so it is quoted in full."
+        CONTINUATION_IN_FULL
     } else {
         "The request below is an excerpt; the full request is earlier in the transcript."
     };
@@ -112,17 +114,23 @@ pub(crate) async fn take_up(state: AppState, owed: Owed) {
 
 /// Admit a turn that continues the `interrupted` one, and tell the session's
 /// clients. Runs on a task of its own, so that neither a panic nor a shutdown
-/// leaves it halfway. The error is why the turn was refused.
+/// leaves it halfway. A turn that a connected device sent goes on as the work of
+/// that device or not at all. The error is why the turn was refused.
 async fn admit(
     state: &AppState,
     request: AgentTurnRequest,
     permit: OwnedSemaphorePermit,
     lease: SessionOperationLease,
     message: Option<MessageClaim>,
+    device: Option<String>,
     interrupted: RequestId,
 ) -> Result<AgentTurnId, String> {
+    let device = device
+        .map(|id| state.devices.connected(&id).ok_or("device_not_connected"))
+        .transpose()?;
     let session_id = lease.session_id();
-    let admission = agent_turn_admission(state.clone(), request, permit, Some(lease), message);
+    let lease = Some(lease);
+    let admission = agent_turn_admission(state.clone(), request, permit, lease, message, device);
     let (_, Json(ack)) = tokio::spawn(admission)
         .await
         .map_err(|error| error.to_string())?;
@@ -150,14 +158,17 @@ async fn resume_message(state: &AppState, id: AgentTurnId) {
     // Asked before the lease as well: a newer turn that holds it ends the row
     // now, not only when that turn is over.
     let owed = messages.owed(id, &state.runtime).await;
-    let Some(session_id) = owed.and_then(|request| request.session_id) else {
+    let Some(session_id) = owed.and_then(|saved| saved.request.session_id) else {
         return;
     };
     let lease = state.runtime.session_operation(core_sid(session_id)).await;
-    let Some((request, claim)) = messages.claim_resume(id, &state.runtime).await else {
+    let Some((saved, claim)) = messages.claim_resume(id, &state.runtime).await else {
         return;
     };
-    match admit(state, request, permit, lease, Some(claim), id.0).await {
+    let SavedRequest {
+        request, device, ..
+    } = saved;
+    match admit(state, request, permit, lease, Some(claim), device, id.0).await {
         Ok(turn_id) => {
             tracing::info!(message_id = %id, %turn_id, "resumed a turn after daemon restart");
         }
@@ -241,7 +252,8 @@ async fn continue_one(
         exact_model: owed.exact_model.is_some(),
         ..Default::default()
     };
-    match admit(state, request, permit, lease, None, owed.request_id).await {
+    let device = owed.device.clone();
+    match admit(state, request, permit, lease, None, device, owed.request_id).await {
         Ok(turn_id) => ContinuationOutcome::Continued(turn_id),
         Err(reason) => {
             fail_interrupted(state, session_id, owed.request_id, &reason).await;

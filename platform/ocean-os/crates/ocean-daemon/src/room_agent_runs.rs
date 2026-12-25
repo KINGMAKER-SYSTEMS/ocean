@@ -10,8 +10,9 @@
 //!
 //! P4 adds the agent's voice inside the run: `room_post_update` progress posts,
 //! `room_ask` parking (`AwaitingReply`, resumed by a human thread reply), and
-//! in-room approvals (`AwaitingPermission` + a per-run decision token that only
-//! the owning daemon's `POST .../runs/{run_id}/permission` route presents).
+//! in-room approvals (`AwaitingPermission`). The run has a decision token of its
+//! own that only the owner's `POST .../runs/{run_id}/permission` route presents;
+//! a connected device answers the same waiter without it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -38,9 +39,10 @@ const SUMMARY_CHARS: usize = 280;
 const LABEL_CHARS: usize = 60;
 
 /// Per-run permission decision tokens, held only in daemon memory for the
-/// life of the turn. A room turn's permission waiters are bound to its token,
-/// so the generic `/v1/permissions/{id}/decision` route cannot resolve them
-/// without it; the room run route looks it up here.
+/// life of the turn. A room turn's permission waiters are bound to its token, so
+/// on the owner's port the generic `/v1/permissions/{id}/decision` route cannot
+/// resolve them; the room run route looks it up here. A connected device needs no
+/// token, so for a device the generic route answers them too.
 static RUN_DECISION_TOKENS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 

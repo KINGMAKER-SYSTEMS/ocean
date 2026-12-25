@@ -169,6 +169,7 @@ async fn a_screenshot_fits_and_shows_the_scrolled_view() {
 
     let full = h.screenshot(true, 256 * 1024).await.unwrap();
     assert_eq!(full.css_height, 6_000.0);
+    assert_eq!(full.height, 2_560);
     let refused = h.screenshot(false, 10).await;
     assert!(
         matches!(refused, Err(BrowserError::ScreenshotTooLarge(_))),

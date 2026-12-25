@@ -5,6 +5,7 @@ use ocean_core::{
     CacheTokens, ContextBreakdown, DiffFile, FileChange, LineCounts, CONTINUATION_MARKER,
 };
 use ocean_protocol::AssistantMessageEvent;
+use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 
 /// Answers each request with the next message.
 struct Answers(std::sync::Mutex<std::collections::VecDeque<AssistantMessage>>);
@@ -230,8 +231,11 @@ async fn compaction_counts_the_window_again() {
         "{before:?} {after:?}"
     );
     assert_eq!(after.prompt_tokens, parts_sum(&after));
-    let kept = session::load(&rt.config_dir, id).unwrap().messages.len() as u64;
-    assert_eq!((after.messages_sent, after.messages_total), (kept, kept));
+    let stored = session::load(&rt.config_dir, id).unwrap();
+    assert_eq!(stored.messages.len(), 6);
+    let read = stored.active_messages().len() as u64;
+    assert!(read < 6);
+    assert_eq!((after.messages_sent, after.messages_total), (read, read));
     let _ = std::fs::remove_dir_all(&rt.config_dir);
 }
 
@@ -467,7 +471,7 @@ async fn a_compacted_session_hands_over_its_summary() {
         &rt,
         &root,
         vec![
-            Message::user_text(session::COMPACTED_NOTICE),
+            Message::user_text(COMPACTED_NOTICE),
             Message::Assistant(scripted_assistant("They chose exponential waits.")),
             Message::user_text("go on"),
         ],
@@ -479,10 +483,10 @@ async fn a_compacted_session_hands_over_its_summary() {
     let text = std::fs::read_to_string(written.path).unwrap();
     assert!(text.contains("## Summary of the earlier part\n\nThey chose exponential waits.\n"));
     assert!(text.contains("## What the user asked for\n\n> go on\n"));
-    assert!(!text.contains(session::COMPACTED_NOTICE));
+    assert!(!text.contains(COMPACTED_NOTICE));
     assert!(!text.contains("## Last answer"), "{text}");
 
-    // With checkpoint history the rows stay, and the summary is kept beside them.
+    // Now the rows stay, and the summary is kept beside them.
     let mut stored = session::load(&rt.config_dir, id).unwrap();
     stored.messages = vec![
         Message::user_text("start"),
@@ -490,7 +494,8 @@ async fn a_compacted_session_hands_over_its_summary() {
         Message::user_text("go on"),
     ];
     let mut history = ocean_runtime::context_checkpoint::ContextHistory::default();
-    history.compact(2, Message::Assistant(scripted_assistant("They started.")));
+    let heading = |_| "[a summary]".into();
+    history.compact(3, 2, heading, None, "They started.");
     stored.context_history = Some(history);
     session::save(&rt.config_dir, &stored).unwrap();
     let text = handover(&rt, id);
@@ -506,20 +511,19 @@ fn handover(rt: &AgentRuntime, id: SessionId) -> String {
 const ROWS_GONE: &str =
     "(Older messages are no longer stored, so earlier requests may be missing.)";
 
-/// The row limit may leave an answer first, which summarises nothing.
+/// Earlier versions could leave an answer first, which summarises nothing.
 #[test]
 fn a_cut_history_is_not_taken_for_a_summary() {
     let (rt, root, _guards) = workspace();
     let id = seed(&rt, &root, vec![]);
     let mut stored = session::load(&rt.config_dir, id).unwrap();
-    let rows = (0..301)
+    stored.messages = (101..301)
         .map(|n| match n % 2 {
             0 => Message::user_text(format!("request {n}")),
             _ => Message::Assistant(scripted_assistant(&format!("answer {n}"))),
         })
         .collect();
-    replace_capped_session_history(&mut stored, rows, None);
-    assert!(matches!(stored.messages[0], Message::Assistant(_)));
+    stored.rows_dropped = true;
     // This turn ended before its request was among the rows.
     let request = RequestId::new_v4();
     AgentRuntime::mark_turn_started(
@@ -529,6 +533,7 @@ fn a_cut_history_is_not_taken_for_a_summary() {
         None,
         None,
         false,
+        None,
         None,
         None,
     );
@@ -544,7 +549,7 @@ fn a_cut_history_is_not_taken_for_a_summary() {
 }
 
 #[tokio::test]
-async fn a_turn_past_the_row_limit_keeps_its_request_and_its_edits() {
+async fn a_long_turn_keeps_its_request_and_its_edits() {
     let (mut rt, root, guards) = workspace();
     let write = |path: String| {
         let arguments = serde_json::json!({"path": path, "content": "text\n"});
@@ -567,36 +572,38 @@ async fn a_turn_past_the_row_limit_keeps_its_request_and_its_edits() {
     };
     let response = ask("write early.txt and the logs", root.join("src")).await;
     assert!(response.ok, "{}", response.stderr);
-    let stored = session::load(&rt.config_dir, id).unwrap();
-    assert!(stored.messages.len() <= MAX_SESSION_MESSAGES);
-    let is_request = |row: &Message| matches!(row, Message::User { .. });
-    assert!(!stored.messages.iter().any(is_request));
-    let text = handover(&rt, id);
-    let asked = format!("{ROWS_GONE}\n\n> write early.txt and the logs\n");
-    assert!(text.contains(&asked), "{text}");
-    assert!(!text.contains("Summary of the earlier part"), "{text}");
-
-    // The record says what was written, and in which folder, whatever is left
-    // of the rows.
-    let edits_with_text = || {
-        let work = rt.session_work(id).unwrap().unwrap();
-        assert_eq!((work.edits.len(), work.edits_incomplete), (121, false));
-        let early = &work.edits[&root.join("src/early.txt")];
-        assert_eq!((early.count, early.stored.len()), (1, 0));
-        let with_text = work.edits.values().filter(|edits| !edits.stored.is_empty());
-        with_text.count()
-    };
-    assert!(edits_with_text() > 90);
-    let response = ask("go on", root.clone()).await;
-    assert!(response.ok, "{}", response.stderr);
-    assert!(edits_with_text() > 90);
-
-    let compacted = rt.compact_session(id).await.unwrap();
-    assert!(compacted.ok, "{}", compacted.stderr);
-    assert!(edits_with_text() < 20);
+    let rows = || session::load(&rt.config_dir, id).unwrap().messages;
+    assert_eq!(rows().len(), 1 + 2 * 121 + 1);
+    assert!(matches!(rows()[0], Message::User { .. }));
     let text = handover(&rt, id);
     assert!(
-        text.contains(&format!("{ROWS_GONE}\n\n> go on\n")),
+        text.contains("the user asked for\n\n> write early.txt and the logs\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Summary of the earlier part"), "{text}");
+
+    // The record and the rows say what was written, and in which folder.
+    let assert_edits = || {
+        let work = rt.session_work(id).unwrap().unwrap();
+        assert_eq!((work.edits.len(), work.edits_incomplete), (121, false));
+        for path in ["src/early.txt", "src/log/119.txt"] {
+            let edits = &work.edits[&root.join(path)];
+            assert_eq!((edits.count, edits.stored.len()), (1, 1), "{path}");
+        }
+    };
+    assert_edits();
+    let response = ask("go on", root.clone()).await;
+    assert!(response.ok, "{}", response.stderr);
+
+    let before = rows().len();
+    let compacted = rt.compact_session(id).await.unwrap();
+    assert!(compacted.ok, "{}", compacted.stderr);
+    assert!(compacted.elided_messages > 0, "{}", compacted.stderr);
+    assert_eq!(rows().len(), before);
+    assert_edits();
+    let text = handover(&rt, id);
+    assert!(
+        text.contains("the user asked for\n\n> write early.txt and the logs\n\n> go on\n"),
         "{text}"
     );
     assert!(

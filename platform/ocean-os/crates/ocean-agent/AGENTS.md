@@ -131,10 +131,9 @@ transcripts by session id.
   `cargo check --locked -p ocean-daemon --tests`.
 - Persist the latest admitted turn identity and accepted-user boundary under the
   session operation lease; only its matching unfinished identity can terminalize.
-  History capping and legacy manual compaction remap that checkpoint with row
-  movement, clearing it when the accepted row is removed (never matching text).
-  Verify `cargo test --locked -p ocean-agent --lib cap_session_history` and
-  `cargo test --locked -p ocean-agent --lib compact_session_replaces_transcript_with_summary_and_protected_window`.
+  The boundary is set once, when the request is saved: rows never move.
+  Verify `cargo test --locked -p ocean-agent --lib saved_history` and
+  `cargo test --locked -p ocean-agent --lib compact_session_hides_older_rows`.
   `interrupted_turn_sessions` exposes the same candidates read-only before the sweep
   settles them (the daemon's #635 restart continuation reads its identity from
   it); admission over a SETTLED marker requires a NEW request id, while an open
@@ -170,10 +169,10 @@ transcripts by session id.
 - Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and a positive request `max_turns` takes precedence.
   Stop hooks run on capped turns, but continuations share the remaining budget
   and cannot overwrite `max_turns`. Sessions persist cumulative `model_rounds`
-  and `last_turn_model_rounds` independently of history trimming. Verify with
+  and `last_turn_model_rounds` apart from the rows. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
-  the daemon `agent_turn_max_turns` integration test covers trimmed history.
+  the daemon `agent_turn_max_turns` integration test covers a turn of more than 200 rows.
 - In `ocean.toml`, `[browser]` picks where each session's browser runs:
   `backend = "local"` (default) or `"remote"`. Local has `local_mode =
   "shared"` (default: one visible Chrome on `<config_dir>/chrome-profile` for
@@ -322,17 +321,17 @@ transcripts by session id.
   them, and its bytes count as rules in `Session.context`. Ocean's own client text
   is no file and counts as system prompt.
 - `Session.edits` (`src/session/edits.rs`) lists every file the session's edit
-  tools wrote, by its whole path. A checkpoint adds to it before the row limit
-  applies, so neither that limit nor a compaction can make an edit look like
-  somebody else's. It also keeps the folders they ran in, because a row names a
-  relative path without one: the text of an edit is shown for a file only when no
-  other file can be meant. `Session.rows_dropped` says that older rows are gone. A
-  session stored without the two gets both from the rows it has left, and
-  `/diff` then says that the record may have a gap.
+  tools wrote, by its whole path. Each checkpoint adds to it, so an edit cannot
+  look like somebody else's when its row is gone. It also keeps the folders they
+  ran in, because a row names a relative path without one: the text of an edit is
+  shown for a file only when no other file can be meant. `Session.rows_dropped`
+  says that an earlier version dropped older rows. A session stored without the
+  two gets both from the rows it has left, and `/diff` then says that the record
+  may have a gap.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal
-  and the changed files, each with a size limit. A request whose row is gone is
+  and the changed files, each with a size limit. A request without a row yet is
   taken from `durable_turn`, and only a real compaction counts as a summary of
   the earlier part. A runtime note and the daemon's continuation of a turn are
   no requests. A room session is refused, because a Room's words stay in the
@@ -387,13 +386,19 @@ transcripts by session id.
   explicit Ocean trust. OMP's `@` imports, layered rule delivery, and
   conditional streaming rules remain outside this contract.
 - `agentdir::resolve_snapshot` parses runtime fields only from the caller's
-  immutable relative-path byte map and never reopens the live tree. The caller
+  immutable relative-path byte map and never reopens the live tree; it only looks
+  whether an unnamed program with a space or `=` in its path exists. The caller
   owns confined capture and hashes the same bytes it passes to the parser.
 - `agent.toml` refuses an unknown key, also inside `[[subprocess_capability]]`,
   and names the nearest known one, because a misspelled limit must not read as no
   limit. A new setting is a field of `agentdir::AgentConfig`. Its errors are one
-  line and never quote the file's other lines. `agentdir::validate` reports
-  settings that parse but do nothing, such as `yolo = true`.
+  line and never quote a value or the file's other lines, because the file can
+  hold a key and the errors reach clients that may not read it. For the same
+  reason an unnamed `[[subprocess_capability]]` whose `command` has arguments, or
+  variables before it, and is no existing program is named after its first word,
+  and `TOKEN=abc ./serve` after `TOKEN`. A quoted value can have spaces, so no
+  later word is safe. `agentdir::validate` reports settings that parse but do
+  nothing, such as `yolo = true`.
 - `config_dir_from_env` delegates directory selection to
   `ocean_providers::default_config_dir`, keeping state and default auth under
   the same Windows profile. Only when that returns None does Agent retain
@@ -429,11 +434,30 @@ transcripts by session id.
   8 digits of the text's SHA-256) of its latest turn, and the session detail shows
   it. Verify with `cargo test --locked -p ocean-agent --lib client_`.
 - For eligible operator turns with a TUI or ACP harness, persist the checkpoint history projection
-  with the original transcript under the existing session operation lease. After
-  the first successful mark, the session retains original rows across model/surface changes,
-  automatic tool-result elision, and explicit compaction. Session detail and
-  search read the original rows. Verify with `cargo test --locked -p ocean-agent
-  --lib checkpoint_rewind_`.
+  with the original transcript under the existing session operation lease. Session
+  detail and search read the original rows. Verify with
+  `cargo test --locked -p ocean-agent --lib checkpoint_rewind_`.
+- A saved session is append-only, for every provider and client. `run_prompt` shapes
+  `history`, a copy for the request, and saves only `session.messages`: never write
+  a shaped row back, and never drop one. What the model reads changes in three
+  recorded ways: rows are added, a rewind, or a summary or hide step
+  (`ContextHistory`). `run_prompt` gives every session a context history, because
+  earlier versions cut sessions without one to 200 rows. On one route, a request
+  starts with the bytes of the one before until a rewind or a step: the provider's
+  cache needs that.
+  - `ContextHistory::hide_oldest` limits what is sent, at the start of a turn (see
+    `ocean-runtime`). `compact_history` blanks old tool output instead, only where
+    `context_budget` is `None` and the route is not a native CLI: small windows.
+  - `session::is_request` tells a person's request from Ocean's own user rows. The
+    handover, `/compact` and a hide step repeat the latest request by it.
+  - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
+    that ran into its output limit.
+  - Session files are never deleted for their age unless the operator sets
+    `OCEAN_SESSION_TTL_DAYS`.
+  - A second file of one session id is removed only when the file that stays has
+    all its rows. Otherwise `clear_other_copies` renames it to
+    `<id>.json.kept-<ms>`, which no reader opens.
+  Verify with `cargo test --locked -p ocean-agent --lib saved_history`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
 - Hub-routed turns keep the agent loop and tools local. The relay receives
   the upstream API and base URL separately from the hub destination. The
@@ -538,9 +562,9 @@ transcripts by session id.
 - Persisted history search ranks the display-projected user/assistant text in that index, whatever the size of the session files. It must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Verify with `cargo test --locked -p ocean-agent --lib session::search`.
 - A client that shows a session reads a `SessionWindow` of it
   (`src/session/window.rs`): the newest messages, bounded in number and bytes,
-  then the ones before by cursor. An ordinary session drops its oldest messages
-  on save, so rows move. A `TranscriptCursor` therefore names a message by row and
-  time, and clients send it back unread. Windows that meet repeat nothing, miss
+  then the ones before by cursor. Rows only get added, but earlier versions dropped
+  the oldest on save, so a cursor can be from before a cut. A `TranscriptCursor`
+  therefore names a message by row and time, and clients send it back unread. Windows that meet repeat nothing, miss
   nothing, and agree on which components are on screen. Verify with
   `cargo test --locked -p ocean-agent --lib session::window`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
@@ -631,7 +655,9 @@ transcripts by session id.
   reasoning items and MUST receive them back — stripping them degenerates
   gpt-5.x into malformed tool calls across tool rounds). Kimi K2.x and other
   OpenAI-compatible routes retain the existing thinking-strip boundary;
-  provider encoders still drop cross-provider thinking. Manual compaction sends
+  provider encoders still drop cross-provider thinking. A route whose encoder
+  sends none (GLM, xAI and Gemini too) is stripped here, so that saved reasoning
+  does not count as sent. Manual compaction sends
   no tools, so it strips DeepSeek thinking too: DeepSeek ignores it there, and it
   must not use up the summary budget. A turn and a compaction drop thinking that
   the encoder never sends before any size estimate: DeepSeek's at another
@@ -663,24 +689,34 @@ transcripts by session id.
   placeholder with no metadata, at most 512 rows and 1 MiB text, with explicit
   front-row/text truncation counts. Tool rows, raw messages, tool context,
   provider thinking, image bytes, and MIME metadata never enter this response.
-- `compact_session` is owned here: one-shot no-tools model call, atomically
-  replaces session transcript with summary + protected recent window. The
+- `compact_session` is owned here: a one-shot no-tools model call writes a
+  summary that stands for the older rows in what the model reads
+  (`ContextHistory::compact`). It never removes or changes a saved row. The
+  summary is one user message:
+  a heading that says a model wrote it, the latest real user message with its
+  original blocks if that one is hidden (at most 25,000 estimated tokens or an
+  eighth of the window, with a note where it was cut), then the summary text. The
   session lock must be held for the entire load-call-save cycle. The
   session pin is resolved through `SessionModelConfig` with the same model,
   provider credentials and routing as a normal turn; unpinned sessions use the
-  current runtime selection. Summarizer requests pass through
-  `trim_to_context_window`, reserving the system prompt and summary output
-  (`model.max_tokens / 4`). If trimming would omit any source message,
+  current runtime selection. A summarizer request must pass
+  `fits_context_window`, with room for the system prompt and summary output (the
+  model's own limit, at most 16,000 tokens and a quarter of the window). If the
+  request trim would omit any source message,
   refuse before provider dispatch and preserve the session bytes; a partial
   suffix summary must never replace unsummarized history. Oversized tool
   arguments are subject to the same refusal, not silent deletion.
   The protected window keeps at most 20 messages and at most 20% of the context
   window (always the newest message) and never begins on an orphan tool
-  result. A fully-protected transcript is an `ok:true` no-op with no model
-  call. Provider readiness fails closed before the call; the call is bounded
-  by the 300-second turn budget; every failure path (not-ready, provider
-  error, timeout, empty summary) leaves the stored transcript untouched, and
-  corrupt storage is an `Err`, never a wipe.
+  result. When only an earlier summary or a request that would be repeated is
+  older than that window, it is an `ok:true` no-op with no model call. Provider
+  readiness fails closed before the call; the call is bounded by the 300-second
+  turn budget. A reply counts as a summary only if it ended by itself, calls no
+  tool, has text, and is under half the size of what it stands for. Every failure
+  path (not-ready, provider error, timeout, a cut-off or refused summary) leaves
+  the stored session byte for byte as it was, and corrupt storage is an `Err`,
+  never a wipe. Rows that a summary hides do not count toward the elision of old
+  tool results. Verify with `cargo test --locked -p ocean-agent --lib compact_session_`.
 
 - The opaque final-admission Room tool handle appends thread voice, owner-granted
   outbound tools, device actions and AgentsWorld floor levers after the ambient

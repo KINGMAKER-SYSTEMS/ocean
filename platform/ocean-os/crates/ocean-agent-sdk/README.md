@@ -262,7 +262,8 @@ gating predates the `/v1/agent/*` rail and lives in `ocean-core`:
   `needs_person` and the call keeps waiting.
 - A call can be settled without you, for example after ten minutes without an
   answer. `OceanEvent::PermissionDecision` with its `permission_id` says so: close
-  the question.
+  the question. `ocean_core::permission_answer` puts it in words, with the name of
+  the connected device that answered, if one did.
 
 `crates/ocean-cli/src/commands/prompt.rs` (`permission_bridge` + `post_decision`) is the
 reference implementation: it subscribes to `/v1/events` before submitting the

@@ -108,7 +108,7 @@ effectively `automatic`. The legacy `PromptRequest.yolo` wire flag is inert and
 cannot escalate daemon authority.
 
 Permission decisions remain bound to the submitting turn's `decision_token`
-(OCEAN-185). A voice turn without a token is accepted only in effective
+(OCEAN-185); only a [connected device](#connected-devices) answers without it. A voice turn without a token is accepted only in effective
 `skip_all` mode; otherwise the daemon rejects it up front rather than hanging on
 a prompt the spoken interface cannot answer.
 
@@ -440,6 +440,8 @@ headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 4. fallback `.ocean-rs`
 
 Sessions are currently JSON-backed. Same-session load, run, and save is serialized by a per-session execution lock; different sessions can run concurrently.
+
+A session keeps every message. When a long one outgrows its model, a turn hides the oldest messages from the model in one step, with a note in their place that repeats the latest request among them; they stay in the file and in every client. A step leaves about a third of the budget: the smallest of 75% of the window without the reply, 300,000 tokens, and 90% of the size at which the provider starts to charge more. Models with a window under 64,000 tokens are sent old tool output blanked instead. Session files are never deleted for their age, unless you set `OCEAN_SESSION_TTL_DAYS` to a number of days. If two files have the same session id, Ocean uses the newest. It renames the other to `<id>.json.kept-<ms>`, in the same folder, unless all its messages are in the newest too.
 
 Five SQLite databases and the files of rooms live beside the sessions:
 
@@ -1021,7 +1023,7 @@ POST   /v1/requests/{id}/cancel           cancel an in-flight request; {id} may 
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
-POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request; 409 needs_person when only a person who saw the call may allow it
+POST   /v1/permissions/{id}/decision      allow/allow_session/deny a waiting call; 409 needs_person when only a person who saw the call may allow it
 
 # Rooms — persistent lifecycle (SQLite-backed; survives restarts)
 GET    /v1/me                             daemon owner identity { participant_id, display_name }; id = member.toml / OCEAN_MEMBER_ID member id, else minted once from OCEAN_OWNER_NAME / USER
@@ -1093,7 +1095,7 @@ POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join to
 # Sessions (legacy view)
 GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions; ?interactive=true for chats only)
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
-POST   /v1/sessions/{id}/compact          replace transcript and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
+POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
 GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
 POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
@@ -1319,10 +1321,38 @@ one-time code and a yes from the owner:
 
 A device that is not connected gets to `/connect` from every page of the app.
 
-A connected device can read chats, rooms, projects, models, waiting approvals and
-live events, and mark a room as read. So far it can do nothing else, with or
-without `send`. A device ends 90 days after it joined, or after 30 days without use.
-`DELETE /v1/devices/{device}` ends it at once, with everything it has open.
+Every connected device can read chats, rooms, projects, models, waiting approvals
+and live events, mark a room as read, stop work and answer approvals. It answers
+for work that was started anywhere, room agents included: allow once, always allow
+or deny, with `POST /v1/permissions/{id}/decision` and no `decision_token`. "Always
+allow" (`allow_session`) covers that tool until the run ends or the device is
+removed. In `manual` mode, and for each launch of a native command-line agent, it
+counts once, on every screen. A [call that needs a person](#calls-that-need-a-person)
+has no "always". The other screens show which device answered.
+
+With `send` a device can also write in chats and rooms, start chats, answer cards,
+change a chat's model, title or goal, upload files to rooms and use speech
+(`POST /api/stt` and `/api/tts`). Whoever can send to an agent can have any command
+run on this computer. A device without `send` gets `403` with
+`"error": "device_may_not_send"`, and the reason it gives with a deny does not
+reach the agent. Everything else is refused, the owner's routes above all.
+
+A device ends 90 days after it joined, or after 30 days without use.
+`DELETE /v1/devices/{device}` ends it at once:
+
+- Everything it has open is cut.
+- The chat turns it started are stopped, also one that Ocean continued after a
+  restart. One that a restart cut off does not go on.
+- Its "always allow" ends, so the next call of that tool asks again.
+
+Removing it does not take back an approval that was used, text that it added to a
+turn somebody else started, or its messages in rooms: agents that already answer
+those go on. So do helpers that one of its turns started, and programs that a turn
+left running in the background.
+
+A request that is still on its way in then gets `401` with
+`"error": "device_not_connected"`. When the door closes or Ocean stops, it gets
+`503` with `"error": "door_closed"`: the device is still in the list.
 
 The Connect page sends the code to `POST /v1/devices/knock`. At the door a device can
 ask `GET /v1/devices/self` whether it is `waiting`, `connected`, `refused` or

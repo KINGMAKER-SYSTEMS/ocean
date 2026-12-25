@@ -34,6 +34,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   is left out, and no message is dropped to make room for it. Verify
   `cargo test --locked -p ocean-protocol --lib goal`.
 
+- `pictures.rs` keeps a request to a Claude model, on any route, within its picture
+  limits: a side of at most 3,000 pixels once the request holds more than 20 pictures,
+  those of earlier turns included, and 8,000 otherwise. `stream_simple` replaces a larger
+  one with a note in the request alone, because Claude refuses the whole request and
+  every later one of that chat. Verify with `cargo test -p ocean-protocol --lib pictures`.
+
 - `failure.rs` is the one table of what a provider failure means.
   `Error::failure()` reads the error behind an exhausted request retry and
   returns a `FailureClass`, the stated reset and `wait_helps`. It looks at the
