@@ -25,7 +25,9 @@ use ocean_agent_sdk::{
     AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId, AgentTurnEvent,
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
+use ocean_cli::once::{self, SendError};
 use ocean_core::{
+    extensions::{read_extensions, ListedExtension},
     CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
     PermissionControlResponse, PermissionDecision, PermissionDecisionRequest, PermissionId,
     PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, PermissionsResponse,
@@ -56,7 +58,8 @@ pub(super) struct DaemonHealth {
 
 /// Submission certainty matters because a turn may contain side-effecting
 /// tools. Only `DefinitelyUnsent` is safe to retry/restore automatically;
-/// `OutcomeUnknown` means the daemon may already be executing the prompt.
+/// `OutcomeUnknown` means the daemon may already be executing the prompt: no try
+/// got an answer, or the daemon starts no message id once.
 #[derive(Debug)]
 pub enum TurnSubmitError {
     DefinitelyUnsent(String),
@@ -98,7 +101,8 @@ impl DaemonClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(1800))
             .build()?;
-        // Turn submission is infrequent and non-idempotent. Reusing an idle
+        // Turn submission is infrequent, and an older daemon runs a request that
+        // comes twice as two turns. Reusing an idle
         // HTTP/1 connection lets a server-side keep-alive close race the next
         // POST: the daemon can accept the turn while reqwest reports that the
         // acknowledgement connection closed. A fresh localhost connection per
@@ -159,100 +163,33 @@ impl DaemonClient {
     }
 
     /// Submit a fire-and-ack turn, riding out a daemon restart without risking
-    /// duplicate side effects. Only connect failures are retried; they prove no
-    /// HTTP connection existed. Once connected, any timeout, transport, decode,
-    /// or 5xx failure has an unknown outcome and must not be replayed. The daemon
-    /// normally acknowledges immediately while output continues over SSE; the
-    /// long timeout is only a deadman for a wedged acknowledgement path.
+    /// duplicate side effects: [`once::send`] says when the request goes again.
     pub async fn agent_turn_retrying(
         &self,
         req: &AgentTurnRequest,
-        mut on_retry: impl FnMut(usize, usize),
+        on_retry: impl FnMut(usize, usize),
     ) -> Result<AgentTurnResponse, TurnSubmitError> {
-        const RETRY_DELAYS_MS: &[u64] = &[500, 1000, 2000, 3000, 4000, 5000];
-        let total = RETRY_DELAYS_MS.len() + 1;
-        let url = format!("{}/v1/agent/turns", self.base);
-        let mut attempt = 0usize;
-        loop {
-            attempt += 1;
-            let response = match self.turn_http.post(&url).json(req).send().await {
-                Ok(response) => response,
-                Err(error) if error.is_connect() && attempt < total => {
-                    on_retry(attempt, total);
-                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
-                    continue;
-                }
-                Err(error) if error.is_connect() => {
-                    return Err(TurnSubmitError::DefinitelyUnsent(format!(
-                        "daemon unreachable after {attempt} attempts: {error}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(TurnSubmitError::OutcomeUnknown(
-                        "turn response was interrupted after the request connected".into(),
-                    ));
-                }
-            };
-
-            let status = response.status();
-            // Ocean uses HTTP 408 only after the runtime has actually executed
-            // and emitted a failed TurnFinished. Its JSON body is therefore a
-            // normal known terminal response, not an admission rejection.
-            if status_proves_turn_rejection(status) {
-                let reason = response
-                    .text()
-                    .await
-                    .ok()
-                    .and_then(|body| rejection_reason(&body));
-                if status == reqwest::StatusCode::CONFLICT
-                    && reason.as_deref() == Some(SESSION_ACTIVE_OPERATION)
-                {
-                    return Err(TurnSubmitError::SessionBusy);
-                }
-                let message = match status {
-                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                        "turn authorization was rejected".into()
-                    }
-                    reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                        "too many concurrent turns; try again shortly".into()
-                    }
-                    reqwest::StatusCode::CONFLICT => {
-                        "turn conflicted with current session state".into()
-                    }
-                    reqwest::StatusCode::BAD_REQUEST
-                    | reqwest::StatusCode::UNPROCESSABLE_ENTITY => match reason {
-                        Some(reason) => {
-                            format!("{}{reason}", super::errfmt::DAEMON_REASON_PREFIX)
-                        }
-                        None => "turn request was rejected".into(),
-                    },
-                    _ => format!("turn rejected ({})", status.as_u16()),
-                };
-                return Err(TurnSubmitError::Rejected(message));
-            }
-            if status.is_server_error() {
-                return Err(TurnSubmitError::OutcomeUnknown(format!(
-                    "turn service returned {} after receiving the request",
-                    status.as_u16()
-                )));
-            }
-            return response.json::<AgentTurnResponse>().await.map_err(|_| {
-                TurnSubmitError::OutcomeUnknown("turn acknowledgement could not be decoded".into())
-            });
-        }
+        let sent = once::send(&self.turn_http, &self.base, req, on_retry).await;
+        sent.map_err(|error| match error {
+            SendError::Unsent(error) => TurnSubmitError::DefinitelyUnsent(format!(
+                "daemon unreachable after {} attempts: {error}",
+                once::PAUSES.len() + 1
+            )),
+            SendError::Unknown(why) => TurnSubmitError::OutcomeUnknown(why),
+            SendError::TooOld => TurnSubmitError::Rejected(error.to_string()),
+            SendError::Refused { status, reason } => refused_turn(status, reason),
+        })
     }
 
     /// POST `body` as JSON and decode a JSON response, retrying connect-class
-    /// transport failures on [`RETRY_DELAYS_MS`] backoff. Used for session mint.
+    /// transport failures after the [`once::PAUSES`]. Used for session mint.
     async fn post_json_retrying<B: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
         body: &B,
         mut on_retry: impl FnMut(usize, usize),
     ) -> Result<T, String> {
-        /// Backoff before attempts 2..=N (attempt 1 fires immediately).
-        const RETRY_DELAYS_MS: &[u64] = &[500, 1000, 2000, 3000, 4000, 5000];
-        let total = RETRY_DELAYS_MS.len() + 1;
+        let total = once::PAUSES.len() + 1;
         let mut attempt = 0usize;
         loop {
             attempt += 1;
@@ -281,8 +218,8 @@ impl DaemonClient {
                 // No connection was established: the daemon is down or
                 // mid-restart and the request never landed — safe to retry.
                 Err(e) if e.is_connect() && attempt < total => {
-                    on_retry(attempt, total);
-                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
+                    on_retry(attempt + 1, total);
+                    tokio::time::sleep(once::PAUSES[attempt - 1]).await;
                 }
                 Err(e) => {
                     return Err(if e.is_connect() {
@@ -1534,18 +1471,41 @@ async fn read_undo_answer<T: serde::de::DeserializeOwned>(
 /// The daemon's stated reason in a rejected request's JSON body (`error`),
 /// bounded so a long "valid ids" listing cannot flood the transcript notice.
 fn rejection_reason(body: &str) -> Option<String> {
-    const MAX_CHARS: usize = 240;
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let reason = value.get("error")?.as_str()?.trim();
-    if reason.is_empty() {
-        return None;
-    }
-    let mut out: String = reason.chars().take(MAX_CHARS).collect();
-    if reason.chars().count() > MAX_CHARS {
-        out.push('…');
-    }
-    Some(out)
+    once::stated_reason(body).map(bounded_reason)
 }
+
+fn bounded_reason(reason: String) -> String {
+    const MAX_CHARS: usize = 240;
+    match reason.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &reason[..end]),
+        None => reason,
+    }
+}
+
+/// What a refused turn means here.
+fn refused_turn(status: reqwest::StatusCode, reason: Option<String>) -> TurnSubmitError {
+    use reqwest::StatusCode;
+    if status == StatusCode::CONFLICT && reason.as_deref() == Some(SESSION_ACTIVE_OPERATION) {
+        return TurnSubmitError::SessionBusy;
+    }
+    TurnSubmitError::Rejected(match (status, reason) {
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
+            "turn authorization was rejected".into()
+        }
+        (StatusCode::TOO_MANY_REQUESTS, _) => "too many concurrent turns; try again shortly".into(),
+        (StatusCode::CONFLICT, _) => "turn conflicted with current session state".into(),
+        (_, Some(reason)) => {
+            let reason = bounded_reason(reason);
+            format!("{}{reason}", super::errfmt::DAEMON_REASON_PREFIX)
+        }
+        (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, None) => {
+            "turn request was rejected".into()
+        }
+        _ => format!("turn rejected ({})", status.as_u16()),
+    })
+}
+
+const UNREADABLE: &str = "could not read the daemon's answer";
 
 fn too_old(command: &str) -> String {
     format!("this daemon does not support {command} yet; update and restart it")
@@ -1832,7 +1792,25 @@ impl DaemonClient {
         request: reqwest::RequestBuilder,
         pointer: &str,
     ) -> Result<T, String> {
-        const UNREADABLE: &str = "could not read the daemon's answer";
+        let (status, body) = Self::answer(request).await?;
+        if !status.is_success() {
+            return Err(match rejection_reason(&body) {
+                Some(reason) => reason,
+                None if status == reqwest::StatusCode::NOT_FOUND => too_old(command),
+                None => format!("the daemon answered {status}"),
+            });
+        }
+        let mut answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| UNREADABLE)?;
+        let value = answer
+            .pointer_mut(pointer)
+            .ok_or_else(|| too_old(command))?;
+        serde_json::from_value(value.take()).map_err(|_| UNREADABLE.into())
+    }
+
+    /// Whatever the daemon answers, or why it does not.
+    async fn answer(
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let response = request
             .timeout(Duration::from_secs(20))
             .send()
@@ -1846,18 +1824,14 @@ impl DaemonClient {
             })?;
         let status = response.status();
         let body = response.text().await.map_err(|_| UNREADABLE)?;
-        if !status.is_success() {
-            return Err(match rejection_reason(&body) {
-                Some(reason) => reason,
-                None if status == reqwest::StatusCode::NOT_FOUND => too_old(command),
-                None => format!("the daemon answered {status}"),
-            });
-        }
-        let mut answer: serde_json::Value = serde_json::from_str(&body).map_err(|_| UNREADABLE)?;
-        let value = answer
-            .pointer_mut(pointer)
-            .ok_or_else(|| too_old(command))?;
-        serde_json::from_value(value.take()).map_err(|_| UNREADABLE.into())
+        Ok((status, body))
+    }
+
+    /// `GET /v1/extensions`, for the `/extensions` panel.
+    pub async fn extensions(&self) -> Result<Vec<ListedExtension>, String> {
+        let request = self.http.get(format!("{}/v1/extensions", self.base));
+        let (status, body) = Self::answer(request).await?;
+        read_extensions(status.as_u16(), &body).map_err(str::to_string)
     }
 
     /// Read the session goal, or change it, and return it as the daemon now has
@@ -2605,10 +2579,6 @@ pub(crate) fn classify_steer_response(
     }
 }
 
-fn status_proves_turn_rejection(status: reqwest::StatusCode) -> bool {
-    status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT
-}
-
 fn parse_sse_frame(frame: &str) -> Option<AgentTurnEvent> {
     let mut data = String::new();
     for line in frame.lines() {
@@ -2851,23 +2821,6 @@ pub(crate) mod tests {
         let bounded = rejection_reason(&long).unwrap();
         assert_eq!(bounded.chars().count(), 241);
         assert!(bounded.ends_with('…'));
-    }
-
-    #[test]
-    fn only_pre_execution_4xx_statuses_are_rejections() {
-        assert!(status_proves_turn_rejection(
-            reqwest::StatusCode::BAD_REQUEST
-        ));
-        assert!(status_proves_turn_rejection(
-            reqwest::StatusCode::TOO_MANY_REQUESTS
-        ));
-        assert!(
-            !status_proves_turn_rejection(reqwest::StatusCode::REQUEST_TIMEOUT),
-            "Ocean 408 is emitted only after turn execution"
-        );
-        assert!(!status_proves_turn_rejection(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        ));
     }
 
     #[test]
@@ -3288,76 +3241,112 @@ pub(crate) mod tests {
         ))));
     }
 
+    /// Answer one request on each connection, or none for `None`, and return the
+    /// request lines and bodies. The connections stay open, so a client that
+    /// uses one again gets no answer.
+    async fn answer_in_turn(
+        listener: tokio::net::TcpListener,
+        answers: Vec<Option<(&str, serde_json::Value)>>,
+    ) -> Vec<(String, serde_json::Value)> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let mut requests = Vec::new();
+        let mut open = Vec::new();
+        for answer in answers {
+            let accepted = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+            let (socket, _) = accepted.await.expect("a new connection").unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                match line.trim_end() {
+                    "" => break,
+                    line => lines.push(line.to_ascii_lowercase()),
+                }
+            }
+            let length = lines
+                .iter()
+                .find_map(|line| line.strip_prefix("content-length: "));
+            let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+            socket.read_exact(&mut body).await.unwrap();
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            requests.push((lines.remove(0), body));
+            let Some((status, answer)) = answer else {
+                continue;
+            };
+            let answer = answer.to_string();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+                answer.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            open.push(socket);
+        }
+        requests
+    }
+
+    /// A client of a daemon that gives these answers.
+    pub(crate) async fn client_of(
+        answers: Vec<Option<(&'static str, serde_json::Value)>>,
+    ) -> (
+        DaemonClient,
+        tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let daemon = tokio::spawn(answer_in_turn(listener, answers));
+        (DaemonClient::new(&url).unwrap(), daemon)
+    }
+
+    pub(crate) fn health(session_messages: u32) -> Option<(&'static str, serde_json::Value)> {
+        let health = serde_json::json!({"ok": true, "session_messages": session_messages});
+        Some(("200 OK", health))
+    }
+
+    fn turn_request() -> AgentTurnRequest {
+        AgentTurnRequest {
+            session_id: Some(AgentSessionId(uuid::Uuid::from_u128(41))),
+            message_id: Some(ocean_agent_sdk::AgentTurnId(uuid::Uuid::from_u128(42))),
+            prompt: "a prompt".into(),
+            cwd: "/tmp".into(),
+            client_type: Some("tui".into()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn turn_answer(ok: bool, error: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "ok": ok,
+            "turn_id": uuid::Uuid::from_u128(42),
+            "session_id": uuid::Uuid::from_u128(41),
+            "status": if ok { "running" } else { "failed" },
+            "event_id_prefix": "00000000",
+            "error": error,
+        })
+    }
+
     #[tokio::test]
     async fn a_refused_turn_reports_a_busy_session_or_the_daemons_reason() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         const UNKNOWN_ROLE: &str = "unknown model role `deep`";
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock turn server");
-        let address = listener.local_addr().expect("mock address");
-        let session_id = AgentSessionId(uuid::Uuid::from_u128(41));
-        let turn_id = uuid::Uuid::from_u128(42);
-        let server = tokio::spawn(async move {
-            for (status, reason) in [
-                ("409 Conflict", SESSION_ACTIVE_OPERATION),
-                ("400 Bad Request", UNKNOWN_ROLE),
-            ] {
-                let body = serde_json::json!({
-                    "ok": false,
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "status": "failed",
-                    "event_id_prefix": turn_id,
-                    "error": reason,
-                })
-                .to_string();
-                let (mut socket, _) = listener.accept().await.expect("accept turn request");
-                let mut request = [0u8; 8192];
-                let _ = socket.read(&mut request).await.expect("read turn request");
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len(),
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write refusal");
-            }
-        });
-
-        let client = DaemonClient::new(&format!("http://{address}")).expect("client");
-        let request = AgentTurnRequest {
-            project_command: None,
-            session_id: Some(session_id),
-            prompt: "second prompt".into(),
-            cwd: "/tmp".into(),
-            guidance: None,
-            project_id: None,
-            client_type: Some("tui".into()),
-            agent: None,
-            require_named_agent: false,
-            exact_model: false,
-            role: None,
-            thinking_level: None,
-            model_id: None,
-            images: None,
-            decision_token: None,
-            client_context: None,
-            max_turns: None,
-            advisor: None,
-            ..Default::default()
-        };
+        let busy = turn_answer(false, Some(SESSION_ACTIVE_OPERATION));
+        let unknown = turn_answer(false, Some(UNKNOWN_ROLE));
+        let (client, daemon) = client_of(vec![
+            health(5),
+            Some(("409 Conflict", busy)),
+            health(5),
+            Some(("400 Bad Request", unknown)),
+        ])
+        .await;
         let error = client
-            .agent_turn_retrying(&request, |_, _| {})
+            .agent_turn_retrying(&turn_request(), |_, _| {})
             .await
             .expect_err("busy session must reject the second turn");
         assert!(matches!(error, TurnSubmitError::SessionBusy));
         assert_eq!(error.to_string(), "session is still working");
 
         let error = client
-            .agent_turn_retrying(&request, |_, _| {})
+            .agent_turn_retrying(&turn_request(), |_, _| {})
             .await
             .expect_err("a refused request must reject the turn");
         assert!(matches!(error, TurnSubmitError::Rejected(_)));
@@ -3365,85 +3354,51 @@ pub(crate) mod tests {
             crate::shell::errfmt::humanize(&format!("turn: {error}")),
             UNKNOWN_ROLE
         );
-        server.await.expect("mock server completed");
+        daemon.await.unwrap();
     }
 
     #[tokio::test]
-    async fn turn_posts_do_not_reuse_idle_connections() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    async fn a_turn_whose_answer_got_lost_is_sent_again_and_runs_once() {
+        let mut repeated = turn_answer(true, None);
+        repeated["repeated"] = true.into();
+        let (client, daemon) =
+            client_of(vec![health(5), None, health(5), Some(("200 OK", repeated))]).await;
+        let mut retries = Vec::new();
+        let turn = client
+            .agent_turn_retrying(&turn_request(), |attempt, total| {
+                retries.push((attempt, total))
+            })
             .await
-            .expect("bind mock turn server");
-        let address = listener.local_addr().expect("mock address");
-        let session_id = AgentSessionId(uuid::Uuid::from_u128(51));
-        let server = tokio::spawn(async move {
-            // Keep the first socket open after its response. A pooled client
-            // would reuse it for the second POST and hang here waiting for a
-            // new accept; the turn client must instead open a fresh socket.
-            let mut open_sockets = Vec::new();
-            for turn in 0..2u128 {
-                let (mut socket, _) =
-                    tokio::time::timeout(Duration::from_secs(2), listener.accept())
-                        .await
-                        .expect("turn client opened a fresh connection")
-                        .expect("accept turn request");
-                let mut request = [0u8; 8192];
-                let _ = socket.read(&mut request).await.expect("read turn request");
-                let turn_id = uuid::Uuid::from_u128(52 + turn);
-                let body = serde_json::json!({
-                    "ok": true,
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "status": "running",
-                    "event_id_prefix": turn_id.to_string()[..8].to_string()
-                })
-                .to_string();
-                let response = format!(
-                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write turn acknowledgement");
-                open_sockets.push(socket);
-            }
-        });
+            .expect("the second try is answered");
+        assert!(turn.repeated);
+        assert_eq!(retries, [(2, 5)]);
+        let requests = daemon.await.unwrap();
+        assert_eq!(requests[1].0, "post /v1/agent/turns http/1.1");
+        assert_eq!(requests[1], requests[3], "the same request goes again");
+        assert_eq!(
+            requests[1].1["message_id"],
+            turn_request().message_id.unwrap().to_string()
+        );
+    }
 
-        let client = DaemonClient::new(&format!("http://{address}")).expect("client");
-        let request = AgentTurnRequest {
-            project_command: None,
-            session_id: Some(session_id),
-            prompt: "ack test".into(),
-            cwd: "/tmp".into(),
-            guidance: None,
-            project_id: None,
-            client_type: Some("tui".into()),
-            agent: None,
-            require_named_agent: false,
-            exact_model: false,
-            role: None,
-            thinking_level: None,
-            model_id: None,
-            images: None,
-            decision_token: None,
-            client_context: None,
-            max_turns: None,
-            advisor: None,
-            ..Default::default()
-        };
-        for _ in 0..2 {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                client.agent_turn_retrying(&request, |_, _| {}),
-            )
+    #[tokio::test]
+    async fn an_older_daemon_gets_a_turn_once_and_without_an_id() {
+        let accepted = Some(("202 Accepted", turn_answer(true, None)));
+        let (client, daemon) = client_of(vec![health(0), accepted, health(4), None]).await;
+        client
+            .agent_turn_retrying(&turn_request(), |_, _| {})
             .await
-            .expect("turn acknowledgement arrived")
             .expect("turn accepted");
+        let error = client
+            .agent_turn_retrying(&turn_request(), |_, _| panic!("no second try"))
+            .await
+            .expect_err("the answer got lost");
+        assert!(matches!(error, TurnSubmitError::OutcomeUnknown(_)));
+        let requests = daemon.await.unwrap();
+        for sent in [&requests[1].1, &requests[3].1] {
+            assert_eq!(sent["prompt"], "a prompt");
+            assert!(sent.get("message_id").is_none(), "{sent}");
         }
-        server.await.expect("mock server completed");
     }
 
     #[tokio::test]

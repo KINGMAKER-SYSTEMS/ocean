@@ -374,6 +374,8 @@ target.
   disarm after checked result recording (including an ignored superseded result).
   Cancellation retains its terminal precedence; no agent-bus events are invented.
   Existing Room/agent completion adapters retain their separate contracts.
+  Both routes are deprecated, and `legacy_prompt_calls_total` in `/health` counts
+  their calls. They go once it stays at zero, so add no caller.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408, reporting and persisting the request's completed checkpointed `model_rounds` rather than zero; cancelled persistent Room turns read and persist the same checkpointed delta under their session lease. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `session_messages.rs` lets that caller send the turn again. With a
@@ -947,7 +949,8 @@ target.
   reads that start and probe nothing. List reads one coherent generation and
   names its `state_revision`; status reads only the supervisor's in-memory
   cache. List, inspect and doctor add that cached status as `runtime`, filtered
-  by package. Only list answers a registry held by a writer with 503
+  by package, and `projects`: each registered project with a setting of its own.
+  Only list answers a registry held by a writer with 503
   `extension_state_busy` and `retryable: true`; inspect and doctor keep their
   accepted error answers.
 - `POST /v1/extensions/install`, `POST /v1/extensions/{id}/trust`, `/enable`,

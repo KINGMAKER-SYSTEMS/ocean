@@ -489,8 +489,9 @@ outlines without a browser or canvas.
   network or the person comes back, and then on "Try again". Only Ocean ends that, with an answer to the request,
   a `turn_started` or a session snapshot that names the turn. HTML, a 5xx of a proxy
   and silence are no answer. Never put new words under an old id.
-- Ocean must start one id once for this, which `/health` says with
-  `session_messages`. The proxy passes it on, with 0 for a daemon without the field
+- Ocean must start one id once for this, and go on with the message after a restart as
+  it does without an id. `/health` says both with `session_messages` 5 or more. The
+  proxy passes it on, with 0 for a daemon without the field
   and null when no daemon answers; null means wait and ask again. It is
   asked once for each connection and before every repeat, because an older daemon may
   have taken over. That one gets a message once and without an id, and a lost answer is
@@ -1608,6 +1609,22 @@ ships today and are updated slice by slice.
   with their methods and paths, refuse unexpected ids and unknown kinds, and
   bound the id alphabet: a 64-byte `[A-Za-z0-9_-]` id parses while empty,
   65-byte, `/`, `.`, `%`, space and non-ASCII ids are refused).
+
+### Extensions
+
+- `src/extensions_panel.rs` shows the daemon's installed extensions and only reads.
+  State, reason and next command come from
+  `platform/ocean-os/crates/ocean-core/src/extensions.rs`, included by path, so the
+  terminal app says the same. It has no button that changes one: the daemon takes a
+  change only from a terminal on its own machine. Reached from the header `⋯` row and
+  the command palette; `tests/extensions_panel.rs` pins the row and the single GET.
+  A connected device does not offer the panel, because Ocean refuses it the list.
+- The proxy routes `GET /v1/extensions` and nothing else below that path. It hands on
+  the fields of `ExtensionList` only, without the operator key; a package's source
+  folder, its grants and process ids stay behind. A list without those fields comes
+  from an older daemon and becomes a 404.
+- Verification: `cargo test -p ocean-surface-ui extensions` and
+  `cargo test -p ocean-surface-proxy extensions`.
 
 ## Workspace Files lifecycle
 

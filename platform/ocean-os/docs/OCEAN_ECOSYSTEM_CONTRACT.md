@@ -172,6 +172,24 @@ again, also after a daemon restart:
   does not know whether the turn has run. Send the same request with the same id
   again, never under a new one. `status` and `session_id` say nothing here.
 
+This is how Ocean's own clients try again: the web app, the terminal,
+`ocean prompt`, the courier hub and `oceanmesh`. Use the same rules.
+
+- Read `GET /health` before every try. Another Ocean may answer by now, and one that
+  does not know the ids would run a repeat as new work.
+- Send what a person wrote, without `on_restart`, with an id only to an Ocean that
+  reports `5` or more. An older one resumes such a turn only without an id, so there
+  it goes without one, and only once.
+- Wait 15 seconds for an answer, and longer for a request with pictures. Without one,
+  try again after 1, 2, 4 and 8 seconds.
+- Any answer of Ocean but `message_lookup_failed` is final, and so is every other
+  `4xx`. Anything else counts as no answer.
+- After the last try the web app waits until the connection or the person comes back.
+  The others say that nobody can tell whether the turn runs.
+- Once a program has its answer, a lost request for the result costs nothing. It asks
+  again every 8 seconds at most: `ocean prompt` until Ocean has been away for five
+  minutes, the courier hub and `oceanmesh` as long as the turn may take.
+
 ### When the daemon restarts during a turn
 
 A daemon that starts looks at every turn with a `message_id` that the one before
@@ -182,7 +200,8 @@ it, once, only when the caller sent `"on_restart": "resume"`. A program that doe
 not send the field therefore never gets a second turn that it did not start. What a
 person wrote is different: with a `client_type` where a person writes, such as
 `surface-web` or `tui`, a turn without `on_restart` is resumed once as well, as it is
-without a `message_id`:
+without a `message_id`. `GET /health` reports `session_messages` of `5` or more when it
+does; an older Ocean ends such a turn as `interrupted`:
 
 - A resumed turn is one more turn in the same session, with the model, thinking
   level, turn limit and agent of the request. It is told that the daemon
@@ -190,8 +209,9 @@ without a `message_id`:
   message stays `running`, with `attempt` `2` and the `turn_id` of the new turn.
   A turn that had not started yet starts with its own prompt.
 - Nobody is there to answer a turn that was resumed with `resume`, so whatever needs
-  an approval is denied at once. It never waits for a permission. What a person
-  wrote asks that person, as before.
+  an approval is denied at once. It never waits for a permission. `ocean prompt`
+  says on stderr when that happened, and exits with 1 if it was started to allow
+  those calls. What a person wrote asks that person, as before.
 - `interrupted` with the reason `daemon_restarted` means that a restart ended the
   turn: it was not to be resumed, it had been resumed before, or it could not
   be resumed. That includes a request whose pictures had not reached the session

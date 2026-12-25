@@ -86,9 +86,9 @@ include project binding, named agent selection, model/role, thinking level,
 images, permission decision token, client context, and advisor control. Read the
 type rather than copying its full field list into client documentation.
 
-The lower-level `/v1/prompt`, `/v1/events`, request, permission, and legacy
-session routes remain compatibility/control surfaces. New product clients use
-the session-scoped agent API.
+The lower-level `/v1/events`, request, permission, and legacy session routes remain
+compatibility/control surfaces. `POST /v1/prompt` and `POST /v1/requests` are
+deprecated. New product clients use the session-scoped agent API.
 
 ## Session and workspace invariants
 

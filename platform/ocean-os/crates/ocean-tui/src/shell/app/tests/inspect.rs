@@ -134,6 +134,7 @@ async fn only_the_session_commands_need_a_session() {
     for (topic, needs_session) in [
         (Topic::Context, true),
         (Topic::Changes, true),
+        (Topic::Extensions, false),
         (Topic::Jobs, true),
         (Topic::Rules, false),
         (Topic::LanguageServers, false),
@@ -170,6 +171,62 @@ async fn the_panel_shows_the_daemons_answer_or_its_refusal() {
     assert!(shown.contains("no servers today"), "{shown}");
     assert!(!shown.contains("loading…"), "{shown}");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn extensions_are_only_read_and_a_missing_list_says_why() {
+    let listed = json!({"ok": true, "state_revision": 7, "extensions": [{
+        "extension": {
+            "id": "example.a", "installed": true, "digest": "sha256:ab",
+            "artifact_verified": true, "manifest_valid": true, "compatible": true,
+            "trusted": true, "global_enabled": false, "projects": [],
+            "resources": {"services": []},
+        },
+        "runtime": [],
+    }]});
+    let busy = json!({"ok": false, "error": "extension_state_busy", "retryable": true});
+    let cases = [
+        ("200 OK", listed.to_string(), "trusted but off"),
+        (
+            "503 Service Unavailable",
+            busy.to_string(),
+            "Being changed, try again",
+        ),
+        (
+            "404 Not Found",
+            String::new(),
+            "This daemon does not support extension listing",
+        ),
+    ];
+    let answers = cases.clone().map(|(status, body, _)| (status, body));
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
+    let mut app = offline_app();
+    let offline = std::mem::replace(&mut app.client, client);
+    for (_, _, expected) in cases {
+        app.dispatch(Action::Inspect(Topic::Extensions));
+        settle(&mut app).await;
+        let shown = render_app_to_string(&mut app, 140, 30);
+        assert!(shown.contains("EXTENSIONS"), "{shown}");
+        assert!(shown.contains(expected), "{shown}");
+        // Enter closes it and copies the command, where there is one.
+        app.on_crossterm(key_event(KeyCode::Enter));
+        assert!(app.inspect.is_none());
+        let copied = matches!(
+            app.actions_rx.try_recv(),
+            Ok(Action::CopyToClipboard(command)) if command == "ocean extension enable example.a"
+        );
+        assert_eq!(copied, expected == "trusted but off");
+    }
+    let requests = server.await.unwrap();
+    let read = ("GET /v1/extensions HTTP/1.1".to_string(), Value::Null);
+    assert_eq!(requests, vec![read; 3]);
+    assert_eq!(app.chat.composer_text(), "");
+
+    app.client = offline;
+    app.dispatch(Action::Inspect(Topic::Extensions));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 140, 30);
+    assert!(shown.contains("could not reach daemon"), "{shown}");
 }
 
 #[tokio::test]

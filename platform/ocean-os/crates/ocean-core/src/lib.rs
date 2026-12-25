@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub mod clients;
+pub mod extensions;
 mod inspect;
 mod permission;
 pub mod speech;
@@ -103,7 +104,7 @@ pub struct PromptImage {
     pub data: String,
 }
 
-/// Payload for `POST /v1/prompt`.
+/// Payload for the deprecated `POST /v1/prompt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptRequest {
     pub prompt: String,
@@ -622,6 +623,10 @@ pub struct SessionTranscriptEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
 }
+
+/// Stands in the `text` of every call that needed an approval and was denied
+/// because Ocean had started the turn by itself, so that a reader can find it.
+pub const NOBODY_CAN_APPROVE: &str = "this needs approval, but nobody can give it";
 
 /// Tool-call or tool-result context derived from persisted transcript messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

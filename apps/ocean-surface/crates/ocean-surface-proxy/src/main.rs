@@ -41,6 +41,11 @@ use tracing_subscriber::EnvFilter;
 
 #[path = "coding_plans.rs"]
 mod coding_plans;
+/// The daemon's own type for what a screen shows of an extension. This proxy
+/// shows nothing itself; it only hands on those fields.
+#[allow(dead_code)]
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/extensions.rs"]
+mod extensions;
 #[path = "sign_in.rs"]
 mod sign_in;
 
@@ -705,6 +710,9 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // Agent identity picker (TASK-9/TASK-11): surfaces call GET /v1/agents
         // same-origin; the proxy forwards to the daemon and returns the JSON list.
         .route("/v1/agents", get(proxy_agents))
+        // Installed extensions, to read. No route that changes one is here: the
+        // daemon takes a change from a terminal on its own machine only.
+        .route("/v1/extensions", get(proxy_extensions))
         // Daemon owner identity (team-platform P2): every room author derives
         // from it; the browser never mints an identity.
         .route("/v1/me", get(proxy_me_get).put(proxy_me_put))
@@ -1693,6 +1701,26 @@ async fn proxy_coding_plans(State(state): State<Arc<AppState>>, req: Request) ->
 /// Reverse-proxy GET /v1/agents (named agent identity picker, TASK-9/TASK-11).
 async fn proxy_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/agents", None).await
+}
+
+/// GET /v1/extensions with the fields that the panel shows and no others, such as
+/// the folder a package came from. An answer without them is an older daemon's,
+/// and gets the 404 of a daemon that has no list at all.
+async fn proxy_extensions(State(state): State<Arc<AppState>>) -> Response {
+    let (status, body) = match get_json(&state, "/v1/extensions", None).await {
+        Ok(answer) => answer,
+        Err(response) => return response,
+    };
+    if status != StatusCode::OK {
+        return json_response(status, body);
+    }
+    match serde_json::from_slice::<extensions::ExtensionList>(&body) {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => {
+            let error = r#"{"ok":false,"error":"extension_listing_unsupported"}"#;
+            json_response(StatusCode::NOT_FOUND, Bytes::from_static(error.as_bytes()))
+        }
+    }
 }
 
 /// Reverse-proxy GET /v1/agent/history/search?q=&limit= (transcript search).
@@ -2813,6 +2841,7 @@ mod tests {
     // auth-off cross-site gate: their own file, so slices on this module do
     // not collide with it.
     mod daemon_body;
+    mod extensions;
     mod path_csrf;
 
     use super::{

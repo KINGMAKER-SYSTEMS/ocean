@@ -5,10 +5,10 @@ A `planned` part does not exist yet. The change that builds it changes its mark.
 
 A session or a program gives work to a session, waits for it, reads how it ended
 and stops it through one saved message. The daemon keeps every message in one
-table, `session_messages`, and delivers it. So far this works for programs and for
-the web app: a turn that is sent with a `message_id` is such a message. A command
-that goes on in the background of a chat is one too, and its result reaches that
-chat once. Ocean can also queue work for a session, and stop a message with
+table, `session_messages`, and delivers it. So far this works for programs, the
+terminal and the web app: a turn that is sent with a `message_id` is such a message.
+A command that goes on in the background of a chat is one too, and its result reaches
+that chat once. Ocean can also queue work for a session, and stop a message with
 everything beneath it. Sessions cannot send each other messages yet, so nothing uses
 the queue so far.
 
@@ -334,9 +334,9 @@ moves or deletes what it names.
 
 | Route | What it does today | What becomes of it |
 | --- | --- | --- |
-| `POST /v1/prompt` | Runs a turn and answers when it has ended. The same request again runs it again | Deleted once its callers below send turns with an id |
-| `POST /v1/requests` | The same in the background. Nothing in this repository calls it | Deleted with `POST /v1/prompt` |
-| `POST /v1/agent/turns` | Without a `message_id` it leaves no message | Programs send an id. What a person types needs none, but the web app sends one, so that it can repeat a message whose answer got lost |
+| `POST /v1/prompt` | Deprecated. Runs a turn and answers when it has ended. The same request again runs it again. Of the programs here only the crew demo calls it | Deleted once `legacy_prompt_calls_total` in `/health` stays at zero |
+| `POST /v1/requests` | Deprecated. The same in the background. Nothing in this repository calls it | Deleted with `POST /v1/prompt` |
+| `POST /v1/agent/turns` | Without a `message_id` it leaves no message | Programs send an id. What a person types needs none, but the web app and the terminal send one, so that they can repeat a message whose answer got lost |
 | `POST /v1/rooms/persistent/{key}/messages` | A mention, or an answer to a room agent, starts the agent from memory. A restart can lose it, and the post waits while the agent is busy | The task is saved together with the room message, and the post returns at once |
 | `POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/invoke` | Starts a room agent for a message that a person has posted | No step covers it yet |
 
@@ -350,10 +350,6 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| [`ocean prompt`](../crates/ocean-cli/src/commands/prompt.rs) | Uses `POST /v1/prompt` | Sends a turn with an id and waits with a held request |
-| Courier hub ([`router.py`](../../../packages/ocean-agents/couriers/hub/router.py)) | Uses `POST /v1/prompt`, and after a timeout again, so one command can run twice | Sends one id with every try |
-| [`oceanmesh`](../../../tools/oceanmesh/README.md) | Uses `POST /v1/prompt` | Sends an id made from the mesh message. Later retired |
-| [Terminal](../crates/ocean-tui/src/shell/client.rs) | Sends no id, so after a lost answer it cannot tell whether the turn runs | Sends an id and asks again |
 | Voice plans in Surface and its check scripts, ACP, `ocean-heartbeat`, iMessage, Grok Bot, `ocean_eval.py` | Send no id | Can send one, in no fixed order |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |
@@ -380,6 +376,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Jobs of a chat | [`ocean-daemon/src/jobs.rs`](../crates/ocean-daemon/src/jobs.rs), [`ocean-store/src/jobs.rs`](../crates/ocean-store/src/jobs.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon jobs::` and `--test jobs` |
 | The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
+| Sending once and waiting, for Ocean's own clients | [`ocean-cli/src/once.rs`](../crates/ocean-cli/src/once.rs) | `cargo test --locked -p ocean-cli --test lost_answers` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |
 
 The daemon's test `the_document_says_what_is_built` compares this document with

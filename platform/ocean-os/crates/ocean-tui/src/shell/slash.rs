@@ -236,6 +236,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "agent",
     },
     SlashCommand {
+        name: "/extensions",
+        desc: "installed extensions, how they are doing and what to do next",
+        group: "agent",
+    },
+    SlashCommand {
         name: "/goal",
         desc: "show the session goal, or set one (done · clear)",
         group: "agent",

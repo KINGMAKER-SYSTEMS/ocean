@@ -3622,6 +3622,7 @@ dependencies = [
  "fs2",
  "libc",
  "ocean-agent",
+ "ocean-agent-sdk",
  "ocean-core",
  "ocean-hooks",
  "ocean-longhouse",

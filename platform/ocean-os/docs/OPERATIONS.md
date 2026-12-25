@@ -686,12 +686,12 @@ takes its place. Nothing is deleted. What the copy does not have stays where it 
 A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
 chat misses one, take it from `replaced-<time>`.
 
-Turns that were sent with a `message_id`, by a program or by the web app, go back to
-their state in the copy as well. One that ran at that moment runs once more if a
-person wrote it or if it was sent with `on_restart: "resume"`. One that was sent later
-is unknown, so whoever sends it again starts it anew. Messages that Ocean had queued at
-that moment start once more too, even if they ran after the copy was made, unless
-their deadline has passed.
+Turns that were sent with a `message_id` go back to their state in the copy as well.
+That includes every prompt from the terminal app, the web app and `ocean prompt`. One
+that ran at that moment runs once more if a person wrote it or if it was sent with
+`on_restart: "resume"`. One that was sent later is unknown, so whoever sends it again
+starts it anew. Messages that Ocean had queued at that moment start once more too,
+even if they ran after the copy was made, unless their deadline has passed.
 
 Then start the daemon again:
 

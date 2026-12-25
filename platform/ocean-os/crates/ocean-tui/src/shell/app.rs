@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest, ThinkingLevel};
+use ocean_agent_sdk::{
+    AgentSessionId, AgentTurnEvent, AgentTurnRequest, AgentTurnStatus, ThinkingLevel,
+};
 use ocean_core::{
     HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
     SessionGoalUpdate,
@@ -867,7 +869,7 @@ pub struct App {
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`, when open.
+    /// The panel of `inspect.rs`, when open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
@@ -1757,8 +1759,8 @@ impl App {
                 _ => return,
             }
         }
-        // The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp` is modal and
-        // has no text sink, so a paste must not reach the composer beneath it.
+        // The panel of `inspect.rs` is modal and has no text sink, so a paste must
+        // not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
@@ -1766,6 +1768,10 @@ impl App {
                 _ => false,
             };
             if closed {
+                let enter = matches!(evt, CrosstermEvent::Key(key) if key.code == KeyCode::Enter);
+                if let Some(command) = panel.command().filter(|_| enter) {
+                    let _ = self.actions_tx.send(Action::CopyToClipboard(command));
+                }
                 self.inspect = None;
             }
             return;
@@ -2967,6 +2973,16 @@ impl App {
                     );
                     self.kick_pending_new_session_reconciliation();
                 }
+            }
+            Action::TurnEndedUnheard {
+                submission_id,
+                session_id,
+            } if self.chat.has_pending_submission(*submission_id) => {
+                self.handle_session_invalidation(
+                    *session_id,
+                    self.session_binding_generation,
+                    "the turn has ended meanwhile · synchronizing context…",
+                );
             }
             Action::RequestNewSession { cwd } => {
                 self.pending_interrupt_send = None;
@@ -4797,7 +4813,7 @@ impl App {
                 let tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     let msg = match copy_to_clipboard(&text) {
-                        Ok(()) => "copied last reply to clipboard".to_string(),
+                        Ok(()) => "copied to clipboard".to_string(),
                         Err(e) => format!("copy failed: {e}"),
                     };
                     let _ = tx.send(Action::Status(msg));
@@ -6709,6 +6725,7 @@ impl App {
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
             let answer = match (topic, session_id) {
+                (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -8435,10 +8452,10 @@ impl App {
         let guidance = super::offshore::guidance(super::offshore::enabled());
 
         tokio::spawn(async move {
-            // Both the session mint and the turn POST ride the daemon-blip
-            // retry for definitely-unsent connect failures. Turn submission has
-            // no whole-request timeout; after connection, an interrupted result
-            // is outcome-unknown and MUST NOT restore/replay the prompt.
+            // Both the session mint and the turn POST ride out a daemon blip.
+            // The turn has an id of its own, so its request may go again until
+            // the daemon answers. When no try got an answer, the result is
+            // outcome-unknown and MUST NOT restore/replay the prompt.
             let retry_status = |what: &'static str, tx: mpsc::UnboundedSender<Action>| {
                 move |attempt: usize, total: usize| {
                     let _ = tx.send(Action::Status(format!(
@@ -8493,6 +8510,7 @@ impl App {
                 client_context: None,
                 max_turns: None,
                 advisor,
+                message_id: Some(ocean_agent_sdk::AgentTurnId::new_v4()),
                 ..Default::default()
             };
             let on_retry = retry_status("turn", tx.clone());
@@ -8502,6 +8520,16 @@ impl App {
                         submission_id,
                         turn_id: response.turn_id,
                     });
+                    let runs = matches!(
+                        response.status,
+                        AgentTurnStatus::Queued | AgentTurnStatus::Running
+                    );
+                    if !runs {
+                        let _ = tx.send(Action::TurnEndedUnheard {
+                            submission_id,
+                            session_id,
+                        });
+                    }
                 }
                 Err(error) => {
                     let action = match error {
@@ -15454,6 +15482,7 @@ mod tests {
         assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
 
+    mod late_answer;
     mod steering_delivered;
 
     #[tokio::test]
@@ -16259,41 +16288,12 @@ mod tests {
 
     #[tokio::test]
     async fn project_compat_command_palette_to_turn_http_preserves_intent() {
+        use crate::shell::client::tests::{client_of, health};
         use crossterm::event::KeyEvent;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                if let Some(boundary) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&bytes[..boundary]);
-                    let length: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap())
-                        })
-                        .unwrap();
-                    if bytes.len() >= boundary + 4 + length {
-                        let body: serde_json::Value =
-                            serde_json::from_slice(&bytes[boundary + 4..boundary + 4 + length])
-                                .unwrap();
-                        assert!(headers.starts_with("POST /v1/agent/turns "));
-                        socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
-                        return body;
-                    }
-                }
-            }
-        });
+        let refused = ("400 Bad Request", serde_json::json!({}));
+        let (client, daemon) = client_of(vec![health(5), Some(refused)]).await;
         let mut app = offline_app();
-        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.client = client;
         app.session_id = Some(AgentSessionId(uuid::Uuid::from_u128(532)));
         app.chat
             .set_project_commands(project_compat_command_test_catalog("/bound/root"));
@@ -16306,10 +16306,8 @@ mod tests {
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         app.dispatch(action);
-        let body = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
+        let (line, body) = daemon.await.unwrap().remove(1);
+        assert_eq!(line, "post /v1/agent/turns http/1.1");
         assert_eq!(body["project_command"]["root"], "/bound/root");
         assert_eq!(body["project_command"]["name"], "/review");
         assert_eq!(body["project_command"]["arguments"], "a  b $ARGUMENTS");

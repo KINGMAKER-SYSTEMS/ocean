@@ -291,7 +291,13 @@ pub enum Action {
         submission_id: u64,
         turn_id: ocean_agent_sdk::AgentTurnId,
     },
-    /// The turn POST was connected but its final response was lost/invalid.
+    /// The answer to the turn POST came late, and the turn has ended already. If a
+    /// restart ended it, no stream will tell, so the session has to be read again.
+    TurnEndedUnheard {
+        submission_id: u64,
+        session_id: AgentSessionId,
+    },
+    /// The turn POST may have reached the daemon, and no try got an answer.
     /// The daemon may already be executing it, so do NOT restore the prompt or
     /// offer an automatic retry that could duplicate side effects.
     TurnOutcomeUnknown {
@@ -375,7 +381,7 @@ pub enum Action {
     NewSessionInProject {
         cwd: PathBuf,
     },
-    /// `/copy` — put the given text (the last reply) on the system clipboard.
+    /// Put the given text on the system clipboard, as `/copy` does the last reply.
     CopyToClipboard(String),
     /// `/model <id>` — optimistically select a model, then persist it through
     /// the daemon's session-config authority when a session is bound.
@@ -456,8 +462,8 @@ pub enum Action {
     /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
     /// that the chat has, which is what `/stop` means where no turn runs.
     StopJobs(Option<i64>),
-    /// `/context`, `/diff`, `/jobs`, `/rules` or `/lsp` — open the read-only panel and
-    /// ask the daemon what it shows.
+    /// `/context`, `/diff`, `/extensions`, `/jobs`, `/rules` or `/lsp` — open the
+    /// read-only panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
     /// it says.

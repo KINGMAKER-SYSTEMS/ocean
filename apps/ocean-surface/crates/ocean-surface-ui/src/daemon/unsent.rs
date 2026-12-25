@@ -206,12 +206,13 @@ fn refusal(status: u16, text: &str) -> String {
     words.map_or_else(|| format!("{status}: {text}"), String::from)
 }
 
-/// Whether an Ocean with this `/health` starts one message once. The proxy says
-/// null when it got no answer from Ocean, and then nobody knows.
+/// Whether an Ocean with this `/health` starts one message once, and goes on with it
+/// after a restart as it does without an id. The proxy says null when it got no
+/// answer from Ocean, and then nobody knows.
 fn starts_once(health: &Value) -> Option<bool> {
     match health.as_object()?.get("session_messages") {
         Some(Value::Null) => None,
-        level => Some(level.and_then(Value::as_u64) >= Some(1)),
+        level => Some(level.and_then(Value::as_u64) >= Some(5)),
     }
 }
 
@@ -1070,7 +1071,8 @@ mod tests {
         for (health, once) in [
             (json!({ "ok": true }), Some(false)),
             (json!({ "session_messages": 0 }), Some(false)),
-            (json!({ "session_messages": 1 }), Some(true)),
+            (json!({ "session_messages": 4 }), Some(false)),
+            (json!({ "session_messages": 5 }), Some(true)),
             // Nobody asked Ocean itself.
             (json!({ "session_messages": null }), None),
             (json!("Sign in"), None),
