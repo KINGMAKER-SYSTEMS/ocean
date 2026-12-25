@@ -34,7 +34,7 @@ const INDEX_FILE: &str = "session-index.db";
 
 /// Raise this when a column changes, or a rule that fills one: display titles,
 /// user-message counting, transcript text, the restart flags, bad endings.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// `sessions` holds one copy per session, ranked as the resume loader ranks
 /// them. A file that holds no session keeps a row without a summary, so it is
@@ -979,7 +979,9 @@ mod tests {
                 "request_id": id, "started_ms": 1, "prompt": "Fix", "accepted_user_boundary": 1
             },
             "messages": [
-                {"role": "user", "timestamp": 3, "content": text("[TUI] Fix  the\nparser")},
+                {"role": "user", "timestamp": 3, "content": text(
+                    "[TUI] [workspace: cwd /w/a/b | root /w/a | branch main]\nFix  the\nparser"
+                )},
                 {"role": "user", "timestamp": 4, "content": text("<environment_context>x")},
                 {"role": "toolResult", "tool_call_id": "c", "tool_name": "bash", "timestamp": 5,
                  "is_error": false, "content": text("tool output")},
@@ -1024,7 +1026,7 @@ mod tests {
                 (4, "user".into(), 6, CONTINUATION_MARKER.into()),
             ]
         );
-        assert_eq!(VERSION, 3);
+        assert_eq!(VERSION, 4);
     }
 
     #[test]

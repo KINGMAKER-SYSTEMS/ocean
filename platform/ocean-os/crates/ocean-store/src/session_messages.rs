@@ -124,17 +124,23 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     tx.execute_batch(COMPLETE)?;
     tx.execute_batch(super::jobs::DDL)?;
     tx.commit()?;
-    // An older Ocean ends a message without looking at what is beneath it. Jobs go on
-    // beneath a turn that was cut off. If this fails, nothing of it stays and the store opens all the same.
+    // If this fails, nothing of it stays, the store opens all the same, and the
+    // next one that opens it tries again.
+    let _ = stop_what_was_left_open(conn);
+    Ok(())
+}
+
+/// An older Ocean ends a message without looking at what is beneath it. Jobs go on
+/// beneath a turn that was cut off.
+fn stop_what_was_left_open(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let left_open = "?1 AND kind <> 'job' AND parent_id IN (
         SELECT id FROM session_messages
         WHERE state IN ('cancelled', 'interrupted') OR (state = 'failed' AND reason = 'deadline')
     )";
     let now = chrono::Utc::now().timestamp_millis();
-    if stop_on(&tx, left_open, WITHOUT_JOBS, true, now).is_ok() {
-        tx.commit()?;
-    }
+    stop_on(&tx, left_open, WITHOUT_JOBS, true, now)?;
+    tx.commit()?;
     Ok(())
 }
 

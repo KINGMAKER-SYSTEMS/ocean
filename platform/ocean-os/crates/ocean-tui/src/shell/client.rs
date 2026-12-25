@@ -526,7 +526,7 @@ impl DaemonClient {
 
     /// Whether the daemon has an address of this computer.
     pub(super) fn is_on_this_computer(&self) -> bool {
-        reqwest::Url::parse(&self.base).is_ok_and(|url| is_loopback(&url))
+        reqwest::Url::parse(&self.base).is_ok_and(|url| ocean_providers::is_loopback_url(&url))
     }
 
     /// Show the permissions that already wait in the chat that was just opened.
@@ -1528,16 +1528,6 @@ fn rejection_reason(body: &str) -> Option<String> {
     Some(out)
 }
 
-fn is_loopback(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
-}
-
 fn too_old(command: &str) -> String {
     format!("this daemon does not support {command} yet; update and restart it")
 }
@@ -1779,7 +1769,7 @@ impl DaemonClient {
     ) -> Result<(), String> {
         let url = reqwest::Url::parse(&format!("{}/v1/models/load", self.base))
             .map_err(|_| "Invalid daemon address.".to_owned())?;
-        if !is_loopback(&url) || !matches!(url.scheme(), "http" | "https") {
+        if !ocean_providers::is_loopback_url(&url) {
             return Err("Loading requires a local Ocean daemon.".into());
         }
         let key =

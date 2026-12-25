@@ -552,6 +552,7 @@ mod tests {
         let begin = Instant::now();
         kill_running_commands();
         assert!(begin.elapsed() < Duration::from_secs(10));
+        assert!(running().starting > 0, "the start did not hang to the end");
         std::process::exit(75);
     }
 

@@ -379,6 +379,34 @@ struct RestartHistory {
     blocked_reason: Option<RuntimeReason>,
 }
 
+impl RestartHistory {
+    /// Record that the service failed at `now` after it was healthy for this long.
+    /// Returns the wait before its next start, or `None` when the circuit opens.
+    fn failed(
+        &mut self,
+        now: tokio::time::Instant,
+        healthy_for: Duration,
+        reason: RuntimeReason,
+    ) -> Option<Duration> {
+        if healthy_for >= STABLE_RESET {
+            self.failures.clear();
+            self.backoff_index = 0;
+        }
+        self.failures
+            .retain(|failure| now.duration_since(*failure) <= FAILURE_WINDOW);
+        self.failures.push_back(now);
+        let delay = BACKOFF[self.backoff_index.min(BACKOFF.len() - 1)];
+        self.backoff_index = self.backoff_index.saturating_add(1);
+        self.restart_count = self.restart_count.saturating_add(1);
+        if self.failures.len() < CIRCUIT_FAILURES {
+            return Some(delay);
+        }
+        self.circuit_open = true;
+        self.blocked_reason = Some(reason);
+        None
+    }
+}
+
 struct ManagedService {
     descriptor: ServiceDescriptor,
     cancel: CancellationToken,
@@ -885,6 +913,13 @@ impl ExtensionSupervisor {
             stops.push((key, progress == CleanupProgress::Proven));
         }
         stops
+    }
+
+    /// While this is held no pass can end. Every pass needs the lock after it
+    /// has asked the obsolete services to stop.
+    #[cfg(test)]
+    pub(crate) async fn hold_passes(&self) -> impl Drop + '_ {
+        self.pending_histories.lock().await
     }
 
     #[cfg(test)]
@@ -2387,35 +2422,15 @@ async fn run_service_with_epoch(
             return None;
         }
 
-        let now = tokio::time::Instant::now();
-        let (delay, circuit_open) = {
-            let mut history = history
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if attempt.healthy_for >= STABLE_RESET {
-                history.failures.clear();
-                history.backoff_index = 0;
-                history.circuit_open = false;
-                history.blocked_reason = None;
-            }
-            history.failures.push_back(now);
-            while history
-                .failures
-                .front()
-                .is_some_and(|failure| now.duration_since(*failure) > FAILURE_WINDOW)
-            {
-                history.failures.pop_front();
-            }
-            if history.failures.len() >= CIRCUIT_FAILURES {
-                history.circuit_open = true;
-                history.blocked_reason = Some(attempt.reason);
-            }
-            let delay = BACKOFF[history.backoff_index.min(BACKOFF.len() - 1)];
-            history.backoff_index = history.backoff_index.saturating_add(1);
-            history.restart_count = history.restart_count.saturating_add(1);
-            (delay, history.circuit_open)
-        };
-        if circuit_open {
+        let delay = history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .failed(
+                tokio::time::Instant::now(),
+                attempt.healthy_for,
+                attempt.reason,
+            );
+        let Some(delay) = delay else {
             status.update(
                 &activation,
                 RuntimeState::CircuitOpen,
@@ -2424,7 +2439,7 @@ async fn run_service_with_epoch(
                 Some(attempt.reason),
             );
             return None;
-        }
+        };
         status.update(
             &activation,
             RuntimeState::Backoff,
@@ -3883,6 +3898,8 @@ fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    mod acceptance;
+
     use super::*;
     use crate::extension_lifecycle::LifecycleSource;
     use crate::extension_registry::{
@@ -4940,9 +4957,8 @@ done
             .unwrap();
         let running = remove();
 
-        // Every pass needs this lock after it asked the obsolete services to
-        // stop, so B can end while the pass cannot.
-        let held = supervisor.pending_histories.lock().await;
+        // B can end while the pass cannot.
+        let held = supervisor.hold_passes().await;
         let reconcile = tokio::spawn({
             let supervisor = Arc::clone(&supervisor);
             async move {
@@ -5492,9 +5508,7 @@ done
         fixture.wait_starts("a", 1).await;
         fixture.wait_starts("b", 1).await;
         fixture.commit(8, &["example.b"]);
-        // Every pass needs this lock after it asked the obsolete services to
-        // stop, so this one cannot end.
-        let held = supervisor.pending_histories.lock().await;
+        let held = supervisor.hold_passes().await;
         let change = tokio::spawn({
             let supervisor = Arc::clone(&supervisor);
             async move {
@@ -6235,10 +6249,13 @@ done
 
     #[tokio::test]
     async fn three_missed_pongs_trigger_ping_timeout_and_full_cleanup() {
-        let script = "#!/bin/sh\nIFS= read -r hello\nprintf '%s\\n' '{\"protocol\":\"ocean.extension.service\",\"version\":1,\"frame\":\"service_hello\",\"subscriptions\":[],\"resume\":null}'\nIFS= read -r ready\nwhile IFS= read -r frame; do\n case \"$frame\" in\n  *'\"frame\":\"shutdown\"'*) printf '%s\\n' '{\"protocol\":\"ocean.extension.service\",\"version\":1,\"frame\":\"shutdown_complete\"}'; exit 0 ;;\n esac\ndone\n";
+        let script = "#!/bin/sh\nsleep 300 </dev/null >/dev/null 2>&1 &\nprintf '%s' $! > \"$HOME/helper\"\nIFS= read -r hello\nprintf '%s\\n' '{\"protocol\":\"ocean.extension.service\",\"version\":1,\"frame\":\"service_hello\",\"subscriptions\":[],\"resume\":null}'\nIFS= read -r ready\nwhile IFS= read -r frame; do\n case \"$frame\" in\n  *'\"frame\":\"shutdown\"'*) printf '%s\\n' '{\"protocol\":\"ocean.extension.service\",\"version\":1,\"frame\":\"shutdown_complete\"}'; exit 0 ;;\n esac\ndone\n";
         let (temp, mut activation) = executable_fixture(script);
         install_fixture_store(&temp, &mut activation);
         activation.events.clear();
+        let helper = activation
+            .config_dir
+            .join("extensions/state/example.noop/data/helper");
         let lifecycle = LifecycleDispatcher::new(Uuid::new_v4(), HashSet::new());
         let status = RuntimeStatusCache::default();
         let task = tokio::spawn(run_service_a2b(
@@ -6249,6 +6266,10 @@ done
         ));
         let healthy = wait_for_runtime_state(&status, RuntimeState::Healthy).await;
         assert_eq!(healthy.state, RuntimeState::Healthy);
+        let leader = healthy.pid.unwrap() as libc::pid_t;
+        let helper: libc::pid_t = fs::read_to_string(helper).unwrap().parse().unwrap();
+        // SAFETY: this only reads.
+        assert_eq!(unsafe { libc::getpgid(helper) }, leader);
         // Freeze time only after the real child has completed startup. Pausing
         // from test entry lets Tokio auto-advance the startup deadline while an
         // OS process is merely waiting for scheduler time under workspace load.
@@ -6274,6 +6295,7 @@ done
         let final_status = status.snapshot().pop().expect("status");
         assert_eq!(final_status.reason, Some(RuntimeReason::PingTimeout));
         assert_eq!(final_status.pid, None);
+        assert!(!group_has_live_members(leader).unwrap());
     }
 
     #[tokio::test]
