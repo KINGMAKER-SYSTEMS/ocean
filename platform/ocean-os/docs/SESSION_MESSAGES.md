@@ -276,7 +276,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| [`ocean-rs prompt`](../crates/ocean-cli/src/main.rs) | Uses `POST /v1/prompt` | Sends a turn with an id and waits with a held request |
+| [`ocean prompt`](../crates/ocean-cli/src/commands/prompt.rs) | Uses `POST /v1/prompt` | Sends a turn with an id and waits with a held request |
 | Courier hub ([`router.py`](../../../packages/ocean-agents/couriers/hub/router.py)) | Uses `POST /v1/prompt`, and after a timeout again, so one command can run twice | Sends one id with every try |
 | [`oceanmesh`](../../../tools/oceanmesh/README.md) | Uses `POST /v1/prompt` | Sends an id made from the mesh message. Later retired |
 | [Terminal](../crates/ocean-tui/src/shell/client.rs) | Sends no id, so after a lost answer it cannot tell whether the turn runs | Sends an id and asks again |

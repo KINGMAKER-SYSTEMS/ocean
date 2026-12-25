@@ -226,7 +226,14 @@ Native surface direction:
   reads claim a separate projection epoch before fetching; only the
   latest read may commit or trigger caller retry/status cleanup, even within
   one SSE generation without a new activity frame. Permission-only reconciliation
-  retains its independent epoch and cannot retire a transcript read. Every admitted
+  retains its independent epoch and cannot retire a transcript read. Live output
+  of a running call (`tool_call_chunk`, `live_output.rs`) does not advance the
+  activity fence: it comes several times a second, is not in a snapshot, and the
+  result replaces it. Its frames have no SSE id, and the browser reports an older
+  one for them, so `is_repeated_event` must leave them out. A snapshot has no
+  running call, so a commit keeps those in the view. A new stream starts with the
+  calls that still run, so `agent_stream_opened` removes the old ones before its
+  first frame is read. Every admitted
   session metadata, transcript, tool or pinned-component mutation advances the
   activity fence before changing snapshot-owned state; wrong-session
   frames do not. Admitted steering deliveries bypass the ordinary reducer and must
@@ -630,7 +637,7 @@ Web surface session UI:
   place while rows land above it, and shows progress and the retry. A
   session's pages are in `daemon/session_pages.rs`, in front of the live
   window in `Daemon.turns`. They are named by the daemon's `transcript_start`,
-  an opaque cursor: row numbers move in a session that drops old messages. A
+  an opaque cursor: row numbers moved in sessions that earlier versions cut. A
   reconnect reads `from` the message the window began with, which keeps the
   pages in front of it; if the daemon begins elsewhere, they are dropped. A live
   component frame reaches those pages too. Clear a transcript only through

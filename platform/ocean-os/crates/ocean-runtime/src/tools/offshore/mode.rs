@@ -60,6 +60,9 @@ impl AgentTool for OffshoreModeTool {
     fn requires_permission(&self) -> bool {
         true
     }
+    fn writes_files(&self) -> bool {
+        false
+    }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let Some(mode_file) = &self.mode_file else {
             return Err("cannot resolve the mode file: $HOME is not set".into());

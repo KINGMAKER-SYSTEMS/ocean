@@ -1,11 +1,13 @@
 //! Event buses — the daemon's broadcast/pub-sub backbone.
 //!
-//! Two parallel buses:
+//! Three parallel buses:
 //! - `EventBus` — legacy `OceanEvent` broadcast (SSE `/v1/events`).
 //! - `AgentEventBus` — full-fidelity `AgentTurnEvent` broadcast (SSE
 //!   `/v1/agent/events`), with `Last-Event-ID` replay via a bounded ring buffer.
+//! - `ToolOutputBus` — what running tool calls print (SSE `/v1/agent/events`, for
+//!   readers of one session), without replay.
 //!
-//! Both provide `subscribe_with_replay` for atomic subscribe + snapshot so no
+//! The first two provide `subscribe_with_replay` for atomic subscribe + snapshot so no
 //! event slips between joining the live broadcast and catching up.
 
 use std::{
@@ -14,9 +16,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
+use ocean_agent_sdk::{
+    live_output::LiveOutput, AgentSessionId, AgentTurnEvent, AgentTurnId, ToolCallId,
+};
 use ocean_core::EventEnvelope;
 use tokio::sync::broadcast;
+use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 use uuid::Uuid;
 
 // ── constants ───────────────────────────────────────────────────────────────
@@ -504,10 +509,127 @@ impl AgentEventBus {
     }
 }
 
+// ── ToolOutputBus ────────────────────────────────────────────────────────────
+
+/// How many pieces may wait for a slow reader, at most 8 KiB each.
+const TOOL_OUTPUT_PIECES: usize = 256;
+
+/// How much of each running call a reader gets that joins.
+const TOOL_OUTPUT_KEPT: usize = 16 * 1024;
+
+/// What running tool calls print. Apart from [`AgentEventBus`], so that it cannot
+/// push out an event there, neither for a slow reader nor from the replay ring. A
+/// piece that a reader misses does not matter: the next one replaces the text, and
+/// the result of the call has all of it.
+#[derive(Clone)]
+pub(crate) struct ToolOutputBus {
+    tx: broadcast::Sender<AgentTurnEvent>,
+    /// In the order in which they started.
+    running: Arc<Mutex<Vec<RunningCall>>>,
+}
+
+struct RunningCall {
+    session_id: AgentSessionId,
+    turn_id: AgentTurnId,
+    call_id: ToolCallId,
+    /// The `ToolCallStarted` of the call.
+    started: AgentTurnEvent,
+    output: LiveOutput,
+}
+
+impl RunningCall {
+    fn chunk(&self, offset: u64, chunk: String) -> AgentTurnEvent {
+        AgentTurnEvent::ToolCallChunk {
+            session_id: self.session_id,
+            turn_id: self.turn_id,
+            call_id: self.call_id.clone(),
+            offset: Some(offset),
+            chunk,
+        }
+    }
+}
+
+impl ToolOutputBus {
+    pub(crate) fn new() -> Self {
+        Self {
+            tx: broadcast::channel(TOOL_OUTPUT_PIECES).0,
+            running: Arc::default(),
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Vec<RunningCall>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Remember a call. Do this before `started` goes out.
+    pub(crate) fn start_call(
+        &self,
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        call_id: ToolCallId,
+        started: AgentTurnEvent,
+    ) {
+        self.running().push(RunningCall {
+            session_id,
+            turn_id,
+            call_id,
+            started,
+            output: LiveOutput::default(),
+        });
+    }
+
+    pub(crate) fn emit(&self, call_id: &ToolCallId, offset: u64, chunk: String) {
+        let mut running = self.running();
+        let Some(call) = running.iter_mut().find(|call| call.call_id == *call_id) else {
+            return;
+        };
+        call.output.add(Some(offset), &chunk, TOOL_OUTPUT_KEPT);
+        // Sent under the lock, so that a reader that joins gets this piece once. An
+        // error only says that nobody reads.
+        let _ = self.tx.send(call.chunk(offset, chunk));
+    }
+
+    /// Forget the output of a call. Do this before its result goes out.
+    pub(crate) fn finish_call(&self, call_id: &ToolCallId) {
+        self.running().retain(|call| call.call_id != *call_id);
+    }
+
+    /// Forget the calls of a turn that ended before they did.
+    pub(crate) fn finish_turn(&self, turn_id: AgentTurnId) {
+        self.running().retain(|call| call.turn_id != turn_id);
+    }
+
+    /// The running calls of `session`, each with its newest output, and a stream of
+    /// every new piece. Nothing for a reader without a session.
+    pub(crate) fn subscribe(
+        &self,
+        session: Option<AgentSessionId>,
+    ) -> (Vec<AgentTurnEvent>, impl Stream<Item = AgentTurnEvent>) {
+        let running = self.running();
+        let live = BroadcastStream::new(self.tx.subscribe());
+        let mut kept = Vec::new();
+        for call in running.iter() {
+            if Some(call.session_id) == session {
+                kept.push(call.started.clone());
+                if !call.output.text().is_empty() {
+                    kept.push(call.chunk(call.output.offset(), call.output.text().into()));
+                }
+            }
+        }
+        let live = live
+            .filter_map(Result::ok)
+            .filter(move |event| event.session_id() == session);
+        (kept, live)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_agent_sdk::{AgentTurnId, AgentTurnStatus, ToolCallId, ToolResult};
+    use futures::FutureExt as _;
+    use ocean_agent_sdk::{AgentTurnId, AgentTurnStatus, ToolCall, ToolCallId, ToolResult};
     use tokio::sync::broadcast::error::TryRecvError;
 
     fn turn_finished(session_id: AgentSessionId) -> AgentTurnEvent {
@@ -535,6 +657,102 @@ mod tests {
             turn_id: AgentTurnId::new_v4(),
             delta: text.into(),
         }
+    }
+
+    fn start(bus: &ToolOutputBus, session_id: AgentSessionId, turn_id: AgentTurnId) -> ToolCallId {
+        let id = ToolCallId::new_v4();
+        let call = ToolCall {
+            id: id.clone(),
+            name: "bash".into(),
+            args_json: serde_json::Value::Null,
+        };
+        let started = AgentTurnEvent::ToolCallStarted {
+            session_id,
+            turn_id,
+            call,
+            started_at_ms: Some(1),
+        };
+        bus.start_call(session_id, turn_id, id.clone(), started);
+        id
+    }
+
+    /// `(offset, chunk)` of a piece, `None` for the start of a call.
+    fn piece(event: AgentTurnEvent) -> Option<(u64, String)> {
+        match event {
+            AgentTurnEvent::ToolCallChunk { offset, chunk, .. } => Some((offset.unwrap(), chunk)),
+            AgentTurnEvent::ToolCallStarted { .. } => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What a reader gets that joins now.
+    fn kept(bus: &ToolOutputBus, session: AgentSessionId) -> Vec<Option<(u64, String)>> {
+        let (kept, _) = bus.subscribe(Some(session));
+        kept.into_iter().map(piece).collect()
+    }
+
+    /// What has come for a reader since it joined.
+    fn waiting(reader: impl Stream<Item = AgentTurnEvent>) -> Vec<(u64, String)> {
+        let mut reader = std::pin::pin!(reader);
+        let mut pieces = Vec::new();
+        // Otherwise Tokio pauses the reader after 128 of them.
+        let mut next = || tokio::task::unconstrained(reader.next()).now_or_never();
+        while let Some(Some(event)) = next() {
+            pieces.push(piece(event).unwrap());
+        }
+        pieces
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_joins_gets_its_running_calls_and_their_output_once() {
+        let bus = ToolOutputBus::new();
+        let (session, turn) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
+        let call = start(&bus, session, turn);
+        assert_eq!(kept(&bus, session), [None], "it has not printed yet");
+        let emit = |offset, chunk: &str| bus.emit(&call, offset, chunk.into());
+        emit(0, "one\n");
+        emit(4, "two\n");
+        let (joined, reader) = bus.subscribe(Some(session));
+        let (nothing, of_another_session) = bus.subscribe(Some(AgentSessionId::new_v4()));
+        let (nothing_either, of_no_session) = bus.subscribe(None);
+        emit(8, "three\n");
+        let joined: Vec<_> = joined.into_iter().map(piece).collect();
+        assert_eq!(joined, [None, Some((0, "one\ntwo\n".into()))]);
+        assert_eq!(waiting(reader), [(8, "three\n".into())]);
+        assert!(nothing.is_empty() && nothing_either.is_empty());
+        assert_eq!(waiting(of_another_session), []);
+        assert_eq!(waiting(of_no_session), []);
+
+        let ended = start(&bus, session, turn);
+        bus.emit(&ended, 0, "other\n".into());
+        assert_eq!(kept(&bus, session).len(), 4);
+        bus.finish_call(&ended);
+        bus.emit(&ended, 6, "late\n".into());
+        let all = [None, Some((0, "one\ntwo\nthree\n".into()))];
+        assert_eq!(kept(&bus, session), all);
+        bus.finish_turn(turn);
+        assert!(bus.running().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_of_tool_output_gets_the_newest_pieces() {
+        let bus = ToolOutputBus::new();
+        let (session, turn) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
+        let call = start(&bus, session, turn);
+        let (_, slow) = bus.subscribe(Some(session));
+        let piece = format!("{}\n", "x".repeat(99));
+        for number in 0..1000 {
+            bus.emit(&call, number * 100, piece.clone());
+        }
+        let pieces = waiting(slow);
+        assert_eq!(pieces.len(), TOOL_OUTPUT_PIECES);
+        assert_eq!(pieces.last(), Some(&(99_900, piece)));
+        let kept = kept(&bus, session);
+        let [None, Some((offset, text))] = &kept[..] else {
+            panic!("{} events", kept.len());
+        };
+        assert_eq!(offset + text.len() as u64, 100_000);
+        assert!(text.len() <= TOOL_OUTPUT_KEPT);
     }
 
     /// Characterize finite byte pressure at the bounded downstream bus. The

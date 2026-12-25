@@ -11,6 +11,7 @@ import threading
 import time
 import tomllib
 import unittest
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -213,7 +214,8 @@ class FakeDaemon:
                         self.reply(200, {"ok": True, "agent": owner.worker})
                     return
                 if self.path.startswith("/v1/sessions/"):
-                    session_id = self.path.rsplit("/", 1)[1]
+                    session_id, _, query = self.path.rsplit("/", 1)[1].partition("?")
+                    limit = int(urllib.parse.parse_qs(query)["limit"][0])
                     if owner.sessions_unreadable:
                         self.reply(500, {"ok": False, "error": "session could not be read"})
                         return
@@ -221,7 +223,7 @@ class FakeDaemon:
                         if session_id not in owner.sessions:
                             self.reply(404, {"ok": False, "error": "session not found"})
                             return
-                        transcript = list(owner.sessions[session_id])
+                        transcript = list(owner.sessions[session_id])[-limit:]
                         active = [
                             item["request_id"]
                             for item in owner.requests.values()
@@ -492,10 +494,16 @@ class OceanSubagentTests(unittest.TestCase):
     def test_manifest_and_live_tools_match(self):
         manifest = tomllib.loads((ROOT / "plugin.toml").read_text())
         declared = [
-            (tool["name"], tool["description"], tool["input_schema"]) for tool in manifest["tool"]
+            (tool["name"], tool["description"], tool["input_schema"], tool["writes_files"])
+            for tool in manifest["tool"]
         ]
-        live = [(tool["name"], tool["description"], tool["inputSchema"]) for tool in module.TOOLS]
+        live = [
+            (tool["name"], tool["description"], tool["inputSchema"], tool["writesFiles"])
+            for tool in module.TOOLS
+        ]
         self.assertEqual(declared, live)
+        # The children write under chats of their own.
+        self.assertFalse(any(writes_files for *_, writes_files in live))
 
     def test_spawn_returns_the_local_run_id_not_a_daemon_ack_field(self):
         with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:

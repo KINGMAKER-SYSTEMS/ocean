@@ -14,7 +14,10 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ocean_agent_sdk::{AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel, ToolCallId};
+use ocean_agent_sdk::{
+    live_output::LiveOutput, AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel,
+    ToolCallId,
+};
 use ocean_core::{
     permission_answer, permission_details, DeviceChangeKind, OceanEvent, PermissionDetail,
     PermissionId, RequestId, SessionGoal, SessionGoalStatus, SessionGoalUpdate,
@@ -32,10 +35,12 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
+    app::rewind::RewindAction,
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
     errfmt,
+    flow_panel::elapsed_label,
     history::PromptHistory,
     inspect::Topic,
     kitty::{self, LogicalImage, Placement},
@@ -173,6 +178,8 @@ enum Turn {
         status: ToolStatus,
         diff: Option<Vec<DiffRow>>,
         expanded: bool,
+        /// Only while the daemon says that the call is running.
+        live: Option<LiveCall>,
     },
     /// An advisor aside — a note from the observer/advisor extension. Rendered as
     /// a set-off amber card, clearly not the agent's own output.
@@ -238,6 +245,56 @@ struct DrawerHit {
 enum DrawerTarget {
     Group(ToolCallId),
     Tool(ToolCallId),
+}
+
+/// How much live output of a running call stays.
+const LIVE_OUTPUT_KEPT: usize = 16 * 1024;
+
+/// What there is to show of a running call.
+#[derive(Debug, Clone, Default)]
+pub struct LiveCall {
+    /// Unix time, if the daemon said it.
+    started_at_ms: Option<u64>,
+    output: LiveOutput,
+}
+
+impl LiveCall {
+    /// How long the call has been running, such as ` 42s`.
+    fn elapsed(&self, now_ms: u64) -> String {
+        self.started_at_ms.map_or(String::new(), |started| {
+            let secs = now_ms.saturating_sub(started) / 1000;
+            format!(" {}", elapsed_label(secs))
+        })
+    }
+
+    /// A row with the last line that the call printed.
+    fn last_line(&self, indent: &str, width: usize) -> Option<Line<'static>> {
+        let line = sanitize_line(self.output.last_line()?.trim());
+        let text = truncate_to_width(&format!("{indent}{line}"), width);
+        Some(Line::from(Span::styled(
+            text,
+            Style::default().fg(theme::COMMENT),
+        )))
+    }
+}
+
+/// What a call shows of its run. Without a turn it has ended, even when nothing said
+/// so.
+fn live_call(turn: &Turn, busy: bool) -> Option<&LiveCall> {
+    match turn {
+        Turn::Tool { live, .. } if busy => live.as_ref(),
+        _ => None,
+    }
+}
+
+/// The text of the transcript that changes with the clock alone.
+fn clock_text(turns: &[Turn], busy: bool, now_ms: u64) -> Vec<String> {
+    let live = turns.iter().filter_map(|turn| live_call(turn, busy));
+    live.map(|live| live.elapsed(now_ms)).collect()
+}
+
+fn unix_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +550,8 @@ pub struct ChatComponent {
     /// it (provider usage when available, its estimate otherwise). Cleared on
     /// `TurnStarted` — never a stale rate dressed up as current.
     last_tok_per_s: Option<f64>,
+    /// `clock_text` as last painted.
+    painted_clock: Vec<String>,
     /// Authoritative provider total for the last finished turn. Unknown stays
     /// absent; cache breakdowns are not added to the total.
     last_provider_footprint: Option<u64>,
@@ -3154,6 +3213,12 @@ impl ChatComponent {
             .or(Some("working"))
     }
 
+    /// Whether the clocks of running calls would show something else at `now_ms` than
+    /// they did when last painted.
+    pub fn clock_moved(&self, now_ms: u64) -> bool {
+        clock_text(&self.turns, self.busy, now_ms) != self.painted_clock
+    }
+
     /// Last finished turn's tokens/sec for the status row. `None` until a
     /// turn completes or when the daemon reported no rate.
     pub fn tok_per_s(&self) -> Option<f64> {
@@ -3506,6 +3571,7 @@ impl ChatComponent {
             "/models" => Some(Action::OpenModels),
             "/advisor" => Some(Action::OpenAdvisor),
             "/memory" => Some(Action::OpenMemory),
+            "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
@@ -5366,10 +5432,18 @@ impl Component for ChatComponent {
                     self.waiting_status = None;
                     self.push_thinking(delta)
                 }
-                AgentTurnEvent::ToolCallStarted { call, .. } => {
+                AgentTurnEvent::ToolCallStarted {
+                    call,
+                    started_at_ms,
+                    ..
+                } => {
                     // A tool call is progress too, and often a model's first output.
                     self.retry_status = None;
                     self.waiting_status = None;
+                    // A new connection starts with the calls that are running.
+                    if self.tool_by_id(&call.id).is_some() {
+                        return None;
+                    }
                     let name = call.name.to_string();
                     // Edit tools render as diff cards; a malformed payload yields
                     // `None` and falls back to the plain output card.
@@ -5384,22 +5458,39 @@ impl Component for ChatComponent {
                         status: ToolStatus::Running,
                         diff,
                         expanded: false,
+                        live: Some(LiveCall {
+                            started_at_ms: *started_at_ms,
+                            output: LiveOutput::default(),
+                        }),
                     });
                 }
-                AgentTurnEvent::ToolCallChunk { call_id, chunk, .. } => {
-                    if let Some(Turn::Tool { output, .. }) = self.tool_by_id(call_id) {
-                        output.push_str(chunk);
+                AgentTurnEvent::ToolCallChunk {
+                    call_id,
+                    offset,
+                    chunk,
+                    ..
+                } => {
+                    if let Some(Turn::Tool {
+                        live: Some(live), ..
+                    }) = self.tool_by_id(call_id)
+                    {
+                        live.output.add(*offset, chunk, LIVE_OUTPUT_KEPT);
                     }
                 }
                 AgentTurnEvent::ToolCallFinished {
                     call_id, result, ..
                 } => {
                     let ok = result.ok;
-                    if let Some(Turn::Tool { status, output, .. }) = self.tool_by_id(call_id) {
+                    if let Some(Turn::Tool {
+                        status,
+                        output,
+                        live,
+                        ..
+                    }) = self.tool_by_id(call_id)
+                    {
                         *status = if ok { ToolStatus::Ok } else { ToolStatus::Err };
-                        if output.is_empty() {
-                            *output = result.output.clone();
-                        }
+                        *output = result.output.clone();
+                        *live = None;
                     }
                 }
                 AgentTurnEvent::ComponentRender {
@@ -5694,6 +5785,8 @@ impl Component for ChatComponent {
         let mut markdown_slot = 0;
         let tools_expanded = self.tools_expanded;
         let busy = self.busy;
+        let now_ms = unix_ms();
+        self.painted_clock = clock_text(&self.turns, busy, now_ms);
         let n_turns = self.turns.len();
         let tool_groups = tool_groups(&self.turns);
         let mut tool_group_for_turn = vec![None; n_turns];
@@ -5767,9 +5860,12 @@ impl Component for ChatComponent {
                             Style::default().fg(theme::ORANGE),
                         ));
                     }
+                    let mut live = group.tool_indices.iter().rev();
+                    let live = live.find_map(|index| live_call(&self.turns[*index], busy));
                     if running > 0 {
+                        let elapsed = live.map_or(String::new(), |live| live.elapsed(now_ms));
                         summary.push(Span::styled(
-                            format!(" · {running} running"),
+                            format!(" · {running} running{elapsed}"),
                             Style::default().fg(theme::YELLOW),
                         ));
                     }
@@ -5795,6 +5891,9 @@ impl Component for ChatComponent {
                         .push((DrawerTarget::Group(group.root.clone()), lines.len()));
                     lines.push(Line::from(summary));
                     if !group_open {
+                        lines.extend(
+                            live.and_then(|live| live.last_line("    ", body.width as usize)),
+                        );
                         lines.push(Line::from(""));
                     }
                 }
@@ -5995,12 +6094,15 @@ impl Component for ChatComponent {
                     status,
                     diff,
                     expanded,
+                    ..
                 } => {
+                    let live = live_call(turn, busy);
                     // Each tool call is an independent drawer. A body is open
                     // when the per-call `expanded` OR the global ⌃O override is
                     // on; toggling one drawer never touches another.
                     let open = tools_expanded || *expanded;
                     let disc = if open { g("▾", "v") } else { g("▸", ">") };
+                    let elapsed = live.map_or(String::new(), |live| live.elapsed(now_ms));
                     let (status_word, status_color) = match status {
                         ToolStatus::Running => ("running", theme::YELLOW),
                         ToolStatus::Ok => ("done", theme::GREEN),
@@ -6009,6 +6111,7 @@ impl Component for ChatComponent {
                         // reserving persistent red for turn-level failures.
                         ToolStatus::Err => ("failed", theme::ORANGE),
                     };
+                    let status_word = format!("{status_word}{elapsed}");
                     // One NON-wrapping header row:
                     //   "  {disc} {name}[ · {preview}][ · {status}]"
                     // Reserve disclosure / name / status by terminal-cell width
@@ -6025,7 +6128,7 @@ impl Component for ChatComponent {
                     let prefix_w = UnicodeWidthStr::width(prefix.as_str());
                     let sep = " · ";
                     let sep_w = UnicodeWidthStr::width(sep);
-                    let status_w = UnicodeWidthStr::width(status_word);
+                    let status_w = UnicodeWidthStr::width(status_word.as_str());
                     let name_budget = width.saturating_sub(prefix_w + sep_w + status_w);
                     let name_disp = truncate_to_width(name, name_budget);
                     let name_w = UnicodeWidthStr::width(name_disp.as_str());
@@ -6083,6 +6186,9 @@ impl Component for ChatComponent {
                     // map BEFORE pushing, so the index points at the header row.
                     drawer_header_lines.push((DrawerTarget::Tool(id.clone()), lines.len()));
                     lines.push(Line::from(header));
+                    if !open {
+                        lines.extend(live.and_then(|live| live.last_line("      ", width)));
+                    }
 
                     if open {
                         // Lossless, terminal-sanitized args section. Lines may
@@ -6126,7 +6232,11 @@ impl Component for ChatComponent {
                                 }
                             }
                             None => {
-                                let body_rows: Vec<&str> = output.lines().collect();
+                                // Also of a call that never got a result.
+                                let body_rows: Vec<&str> = match live_call(turn, true) {
+                                    Some(live) => live.output.lines().collect(),
+                                    None => output.lines().collect(),
+                                };
                                 if body_rows.is_empty() {
                                     if matches!(status, ToolStatus::Running) {
                                         lines.push(Line::from(Span::styled(
@@ -9305,6 +9415,7 @@ mod tests {
                     name: "bash".to_string(),
                     args_json: serde_json::Value::Null,
                 },
+                started_at_ms: None,
             },
         )));
         assert!(!chat
@@ -9731,6 +9842,7 @@ mod tests {
             status: ToolStatus::Ok,
             diff: None,
             expanded: false,
+            live: None,
         }
     }
 
@@ -9746,6 +9858,7 @@ mod tests {
             status: ToolStatus::Ok,
             diff: None,
             expanded: false,
+            live: None,
         });
         id
     }
@@ -10079,6 +10192,7 @@ mod tests {
             status: ToolStatus::Ok,
             diff: Some(crate::shell::diff::string_rows("old_alpha\n", "new_beta\n")),
             expanded: open,
+            live: None,
         };
         // Collapsed: just the header — no diff body leaks into the transcript.
         let mut closed = ChatComponent::default();
@@ -11838,12 +11952,120 @@ mod tests {
             status: ToolStatus::Running,
             diff: None,
             expanded: true,
+            live: None,
         });
         let screen = render_chat_to_string(&mut chat, 80, 12);
         assert!(
             screen.contains("(no output yet)"),
             "open Running drawer with no output shows the placeholder: {screen:?}"
         );
+    }
+
+    #[test]
+    fn a_running_call_shows_its_clock_and_newest_output_until_the_result_comes() {
+        let (session_id, turn_id) = (AgentSessionId::new_v4(), AgentTurnId::new_v4());
+        let send = |chat: &mut ChatComponent, event| {
+            chat.update(&Action::AgentEvent(Box::new(event)));
+        };
+        let start = |chat: &mut ChatComponent, started_at_ms| {
+            let id = ocean_agent_sdk::ToolCallId::new_v4();
+            let event = AgentTurnEvent::ToolCallStarted {
+                session_id,
+                turn_id,
+                call: ocean_agent_sdk::ToolCall {
+                    id: id.clone(),
+                    name: "bash".into(),
+                    args_json: serde_json::Value::Null,
+                },
+                started_at_ms,
+            };
+            send(chat, event);
+            id
+        };
+        let piece = |id: &ToolCallId, offset, chunk: &str| AgentTurnEvent::ToolCallChunk {
+            session_id,
+            turn_id,
+            call_id: id.clone(),
+            offset: Some(offset),
+            chunk: chunk.into(),
+        };
+        let finish = |id: &ToolCallId, output: &str| AgentTurnEvent::ToolCallFinished {
+            session_id,
+            turn_id,
+            call_id: id.clone(),
+            result: ocean_agent_sdk::ToolResult {
+                ok: true,
+                output: output.into(),
+                metadata_json: None,
+            },
+        };
+
+        let mut chat = ChatComponent {
+            busy: true,
+            ..ChatComponent::default()
+        };
+        // Half a second of room, so that a slow test sees the same second.
+        let started_at_ms = unix_ms() - 42_500;
+        let id = start(&mut chat, Some(started_at_ms));
+        send(
+            &mut chat,
+            piece(&id, 0, "first\nCompiling 1\rCompiling 2\r"),
+        );
+        let screen = render_chat_to_string(&mut chat, 80, 12);
+        assert!(screen.contains("bash · running 42s"), "{screen}");
+        assert!(screen.contains("      Compiling 2 "), "{screen}");
+        assert!(!screen.contains("first"), "{screen}");
+        assert!(!chat.clock_moved(started_at_ms + 42_900));
+        assert!(chat.clock_moved(started_at_ms + 43_000));
+
+        chat.toggle_drawer(&id);
+        send(&mut chat, piece(&id, 30, "\nlast\n"));
+        let screen = render_chat_to_string(&mut chat, 80, 12);
+        for line in ["│ first", "│ Compiling 2", "│ last"] {
+            assert!(screen.contains(line), "{line}: {screen}");
+        }
+        // A new connection names the call again.
+        let again = AgentTurnEvent::ToolCallStarted {
+            session_id,
+            turn_id,
+            call: ocean_agent_sdk::ToolCall {
+                id: id.clone(),
+                name: "bash".into(),
+                args_json: serde_json::Value::Null,
+            },
+            started_at_ms: Some(started_at_ms),
+        };
+        send(&mut chat, again);
+        assert_eq!(chat.turns.len(), 1);
+        assert!(render_chat_to_string(&mut chat, 80, 12).contains("│ last"));
+        send(&mut chat, piece(&id, 500, "after a gap\n"));
+        let screen = render_chat_to_string(&mut chat, 80, 12);
+        assert!(screen.contains("after a gap") && !screen.contains("first"));
+
+        chat.busy = false;
+        let screen = render_chat_to_string(&mut chat, 80, 12);
+        assert!(screen.contains("after a gap") && !screen.contains("42s"));
+        chat.busy = true;
+
+        // A second call makes a group, which is closed.
+        let other = start(&mut chat, Some(started_at_ms));
+        send(&mut chat, piece(&other, 0, "of the group\n"));
+        let screen = render_chat_to_string(&mut chat, 80, 12);
+        assert!(screen.contains("tools · 2 · 2 running 42s"), "{screen}");
+        assert!(screen.contains("    of the group"), "{screen}");
+
+        send(&mut chat, finish(&id, "first\nlast\n\n[exit 0]"));
+        send(&mut chat, finish(&other, ""));
+        send(&mut chat, piece(&id, 506, "late\n"));
+        for (id, text) in [(&id, "first\nlast\n\n[exit 0]"), (&other, "")] {
+            let Some(Turn::Tool { output, live, .. }) = chat.tool_by_id(id) else {
+                panic!("no call");
+            };
+            assert_eq!((output.as_str(), live.is_none()), (text, true));
+        }
+        let screen = render_chat_to_string(&mut chat, 80, 12);
+        assert!(!screen.contains("42s") && !screen.contains("late"));
+        assert!(!chat.clock_moved(started_at_ms + 60_000));
     }
 
     #[test]
@@ -11861,6 +12083,7 @@ mod tests {
                     name: "bash".to_string(),
                     args_json: serde_json::Value::Null,
                 },
+                started_at_ms: None,
             }))
         };
         let chunk = |id: &ToolCallId| {
@@ -11868,6 +12091,7 @@ mod tests {
                 session_id: sid,
                 turn_id: tid,
                 call_id: id.clone(),
+                offset: None,
                 chunk: "streamed\n".to_string(),
             }))
         };

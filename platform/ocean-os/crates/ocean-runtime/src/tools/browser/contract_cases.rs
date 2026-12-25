@@ -161,7 +161,9 @@ async fn a_person_s_tab_is_left_alone(provider: &BrowserProvider, profile: &Path
         let tool = tools.iter().find(|tool| tool.name() == name);
         tool.unwrap().requires_permission()
     };
-    assert!(asks("browser_switch_tab") && asks("browser_capture_network"));
+    for tool in ["switch_tab", "capture_network", "downloads"] {
+        assert!(asks(&format!("browser_{tool}")), "{tool}");
+    }
     let switch = json!({ "tab_id": opened["id"] });
     call(&tools, "browser_switch_tab", switch).await.unwrap();
     let read = call(&tools, "browser_read_page", theirs).await.unwrap();

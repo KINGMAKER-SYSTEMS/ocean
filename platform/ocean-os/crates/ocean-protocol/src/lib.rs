@@ -11,6 +11,7 @@ pub mod http;
 pub mod local_context;
 mod model_list;
 pub mod oauth;
+pub mod pictures;
 pub mod prompt_capture;
 pub mod providers;
 mod readiness;
@@ -68,6 +69,7 @@ pub async fn stream_simple(
             model.provider, model.id
         )));
     }
+    let context = &*pictures::within_limits(model, context);
     let result = match model.api.as_str() {
         "native-cli" => providers::native_cli::stream(model, context, options).await,
         "anthropic-messages" => {

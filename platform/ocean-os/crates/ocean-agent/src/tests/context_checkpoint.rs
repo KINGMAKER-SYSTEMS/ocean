@@ -263,11 +263,11 @@ async fn checkpoint_rewind_keeps_durable_batches_permissions_steering_and_retry(
 }
 
 #[tokio::test]
-async fn checkpoint_rewind_keeps_the_legacy_row_cap_until_a_successful_mark() {
+async fn checkpoint_rewind_keeps_every_row_of_a_chat_without_a_mark() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = context_runtime(dir.path());
-    let original = (0..205).map(|_| Message::user_text("old input")).collect();
-    let (id, _) = seeded_session(&rt, original);
+    let original: Vec<_> = (0..205).map(|_| Message::user_text("old input")).collect();
+    let (id, _) = seeded_session(&rt, original.clone());
     rt.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
         calls: Default::default(),
         rounds: vec![vec![AssistantMessageEvent::Done {
@@ -295,8 +295,12 @@ async fn checkpoint_rewind_keeps_the_legacy_row_cap_until_a_successful_mark() {
         .await;
     assert!(response.ok, "{}", response.stderr);
     let saved = session::load_resumable(dir.path(), id).unwrap().unwrap();
-    assert!(saved.context_history.is_none());
-    assert_eq!(saved.messages.len(), MAX_SESSION_MESSAGES);
+    assert!(saved.context_history.is_some());
+    assert_eq!(saved.messages.len(), 207);
+    assert_eq!(
+        serde_json::to_vec(&saved.messages[..205]).unwrap(),
+        serde_json::to_vec(&original).unwrap()
+    );
 }
 
 #[test]

@@ -178,6 +178,11 @@ impl AgentTool for HandsTool {
         matches!(self.op, Op::Observe | Op::Act)
     }
 
+    /// An app on the screen may save a file of the project.
+    fn writes_files(&self) -> bool {
+        self.op == Op::Act
+    }
+
     async fn execute(&self, _: &str, args: Value) -> Result<AgentToolResult, String> {
         let bad = |e: serde_json::Error| format!("invalid {} arguments: {e}", self.name());
         let ask = match self.op {

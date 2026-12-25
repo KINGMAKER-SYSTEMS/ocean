@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ocean_spawn::Purpose;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -22,6 +23,7 @@ use super::program::{
 use super::rules::{Program, Protected};
 use super::{GuardConfig, GuardState, GuardStatus, OFF_SWITCH};
 use crate::output_meta::OutputMeta;
+use crate::progress::ToolProgress;
 use crate::tools::bash::{shell_command, BashTool};
 use crate::types::AgentToolResult;
 
@@ -304,13 +306,13 @@ impl DeleteGuard {
             script.push(path);
             script.push("; ");
         }
-        let mut command = shell_command(&script);
+        let mut command = shell_command(&script, Purpose::Probe);
         let launch = Launch::for_self_test(self, folder);
         launch.apply(&mut command);
         command.env(program::VAR_SELF_TEST, "1");
         let limit = SELF_TEST_LIMIT.as_millis() as u64;
         let output = BashTool::for_cwd(folder.to_path_buf())
-            .run_captured(command, None, None, limit, limit)
+            .run_captured(command, None, None, limit, limit, ToolProgress::default())
             .await
             .map_err(|error| {
                 // The lines after the first are its output, which has paths.

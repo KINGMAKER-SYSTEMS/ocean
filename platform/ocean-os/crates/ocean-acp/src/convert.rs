@@ -1,6 +1,6 @@
 //! Translation from Ocean daemon [`AgentTurnEvent`]s to ACP [`SessionUpdate`]s.
 //!
-//! This is a pure, side-effect-free mapping. The caller is responsible for
+//! The only state is [`RunningCalls`]. The caller is responsible for
 //! filtering events to the active session and for turn lifecycle (turn_started
 //! / turn_finished drive the prompt response, not a SessionUpdate).
 //!
@@ -15,7 +15,17 @@ use agent_client_protocol::schema::{
     ContentBlock, ContentChunk, SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use ocean_agent_sdk::{AgentTurnEvent, AgentTurnStatus, ToolCall as OceanToolCall, ToolResult};
+use ocean_agent_sdk::{
+    live_output::LiveOutput, AgentTurnEvent, AgentTurnStatus, ToolCall as OceanToolCall, ToolResult,
+};
+use std::collections::HashMap;
+
+/// How much live output of a call the editor gets with each piece.
+const LIVE_OUTPUT_KEPT: usize = 8 * 1024;
+
+/// What the running calls of a turn have printed. An update replaces the content of
+/// a call in the editor, so each one has to repeat what came before.
+pub type RunningCalls = HashMap<uuid::Uuid, LiveOutput>;
 
 /// Wrap a plain string into an ACP text `ContentBlock`.
 pub fn text_block(text: impl Into<String>) -> ContentBlock {
@@ -75,8 +85,12 @@ fn tool_kind(name: &str) -> ToolKind {
 /// Convert one daemon event into zero or one ACP session update.
 ///
 /// Returns `None` for events that don't correspond to a streamed update
-/// (turn lifecycle, session bookkeeping, component unmount, extensions).
-pub fn event_to_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
+/// (turn lifecycle, session bookkeeping, component unmount, extensions) and for
+/// output of a call that is not running.
+pub fn event_to_update(
+    event: &AgentTurnEvent,
+    running: &mut RunningCalls,
+) -> Option<SessionUpdate> {
     match event {
         AgentTurnEvent::AssistantTextDelta { delta, .. } => {
             Some(SessionUpdate::AgentMessageChunk(text_chunk(delta.clone())))
@@ -118,13 +132,22 @@ pub fn event_to_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
         }
 
         AgentTurnEvent::ToolCallStarted { call, .. } => {
+            running.insert(call.id.0, LiveOutput::default());
             Some(SessionUpdate::ToolCall(ocean_tool_to_acp(call)))
         }
 
-        AgentTurnEvent::ToolCallChunk { call_id, chunk, .. } => {
+        AgentTurnEvent::ToolCallChunk {
+            call_id,
+            offset,
+            chunk,
+            ..
+        } => {
+            let output = running.get_mut(&call_id.0)?;
+            output.add(*offset, chunk, LIVE_OUTPUT_KEPT);
+            let shown: Vec<&str> = output.lines().collect();
             let mut fields = ToolCallUpdateFields::default();
             fields.status = Some(ToolCallStatus::InProgress);
-            fields.content = Some(vec![tool_content(chunk.clone())]);
+            fields.content = Some(vec![tool_content(shown.join("\n"))]);
             Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 acp_tool_id(call_id),
                 fields,
@@ -133,9 +156,12 @@ pub fn event_to_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
 
         AgentTurnEvent::ToolCallFinished {
             call_id, result, ..
-        } => Some(SessionUpdate::ToolCallUpdate(tool_result_update(
-            call_id, result,
-        ))),
+        } => {
+            running.remove(&call_id.0);
+            Some(SessionUpdate::ToolCallUpdate(tool_result_update(
+                call_id, result,
+            )))
+        }
 
         // Components: summarize as Markdown so the content survives in editors
         // that can't render the live component.
@@ -174,14 +200,14 @@ fn tool_result_update(
     } else {
         ToolCallStatus::Failed
     };
-    let content = if result.output.is_empty() {
-        None
-    } else {
-        Some(vec![tool_content(result.output.clone())])
+    // Also when there is none, because it replaces the live output.
+    let content = match result.output.as_str() {
+        "" => Vec::new(),
+        output => vec![tool_content(output)],
     };
     let mut fields = ToolCallUpdateFields::default();
     fields.status = Some(status);
-    fields.content = content;
+    fields.content = Some(content);
     fields.raw_output = result.metadata_json.clone();
     ToolCallUpdate::new(acp_tool_id(call_id), fields)
 }
@@ -597,6 +623,10 @@ mod tests {
         );
     }
 
+    fn one_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
+        event_to_update(event, &mut RunningCalls::new())
+    }
+
     #[test]
     fn acp_tool_id_is_the_uuid_hyphenated_string() {
         let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
@@ -606,7 +636,7 @@ mod tests {
 
     #[test]
     fn assistant_text_becomes_a_message_chunk() {
-        let update = event_to_update(&AgentTurnEvent::AssistantTextDelta {
+        let update = one_update(&AgentTurnEvent::AssistantTextDelta {
             session_id: AgentSessionId(Uuid::nil()),
             turn_id: AgentTurnId(Uuid::nil()),
             delta: "hello".into(),
@@ -619,7 +649,7 @@ mod tests {
 
     #[test]
     fn thinking_becomes_a_thought_chunk() {
-        let update = event_to_update(&AgentTurnEvent::ThinkingDelta {
+        let update = one_update(&AgentTurnEvent::ThinkingDelta {
             session_id: AgentSessionId(Uuid::nil()),
             turn_id: AgentTurnId(Uuid::nil()),
             delta: "thinking".into(),
@@ -639,7 +669,7 @@ mod tests {
             ("offshore_dispatch", ToolKind::Edit),
             ("surface_patch", ToolKind::Edit),
         ] {
-            let update = event_to_update(&AgentTurnEvent::ToolCallStarted {
+            let update = one_update(&AgentTurnEvent::ToolCallStarted {
                 session_id: AgentSessionId(Uuid::nil()),
                 turn_id: AgentTurnId(Uuid::nil()),
                 call: OceanToolCall {
@@ -647,6 +677,7 @@ mod tests {
                     name: name.into(),
                     args_json: args.clone(),
                 },
+                started_at_ms: None,
             });
             let Some(SessionUpdate::ToolCall(call)) = update else {
                 panic!("expected a tool call");
@@ -667,7 +698,7 @@ mod tests {
             (true, ToolCallStatus::Completed),
             (false, ToolCallStatus::Failed),
         ] {
-            let update = event_to_update(&AgentTurnEvent::ToolCallFinished {
+            let update = one_update(&AgentTurnEvent::ToolCallFinished {
                 session_id: AgentSessionId(Uuid::nil()),
                 turn_id: AgentTurnId(Uuid::nil()),
                 call_id: ocean_agent_sdk::ToolCallId(id),
@@ -688,8 +719,61 @@ mod tests {
     }
 
     #[test]
+    fn live_output_grows_until_the_result_replaces_it() {
+        let id = ocean_agent_sdk::ToolCallId(Uuid::from_u128(1));
+        let (session_id, turn_id) = (AgentSessionId(Uuid::nil()), AgentTurnId(Uuid::nil()));
+        let chunk = |offset, chunk: &str| AgentTurnEvent::ToolCallChunk {
+            session_id,
+            turn_id,
+            call_id: id.clone(),
+            offset: Some(offset),
+            chunk: chunk.into(),
+        };
+        let mut running = RunningCalls::new();
+        let mut shown = |event| {
+            let Some(SessionUpdate::ToolCallUpdate(update)) = event_to_update(&event, &mut running)
+            else {
+                return None;
+            };
+            Some((update.fields.status, update.fields.content))
+        };
+        let live = |text: &str| {
+            let content = vec![tool_content(text)];
+            Some((Some(ToolCallStatus::InProgress), Some(content)))
+        };
+
+        assert_eq!(shown(chunk(0, "early\n")), None, "the call has not started");
+        shown(AgentTurnEvent::ToolCallStarted {
+            session_id,
+            turn_id,
+            call: OceanToolCall {
+                id: id.clone(),
+                name: "bash".into(),
+                args_json: json!({}),
+            },
+            started_at_ms: Some(1),
+        });
+        assert_eq!(shown(chunk(0, "one\n")), live("one"));
+        assert_eq!(shown(chunk(4, "10%\r20%\r")), live("one\n20%"));
+        assert_eq!(shown(chunk(100, "after a gap\n")), live("after a gap"));
+        let finished = AgentTurnEvent::ToolCallFinished {
+            session_id,
+            turn_id,
+            call_id: id.clone(),
+            result: ToolResult {
+                ok: true,
+                output: String::new(),
+                metadata_json: None,
+            },
+        };
+        let nothing = Some((Some(ToolCallStatus::Completed), Some(Vec::new())));
+        assert_eq!(shown(finished), nothing);
+        assert_eq!(shown(chunk(112, "late\n")), None, "the call has ended");
+    }
+
+    #[test]
     fn turn_started_has_no_session_update() {
-        assert!(event_to_update(&AgentTurnEvent::TurnStarted {
+        assert!(one_update(&AgentTurnEvent::TurnStarted {
             session_id: AgentSessionId(Uuid::nil()),
             turn_id: AgentTurnId(Uuid::nil()),
             model: None,

@@ -57,6 +57,9 @@ pub struct ToolDecl {
     /// TOML-idiomatic) or `inputSchema` (to match the JSON wire spelling).
     #[serde(default, alias = "inputSchema")]
     pub input_schema: Option<Value>,
+    /// Whether a call may write files of the project itself.
+    #[serde(default = "crate::plugin::yes", alias = "writesFiles")]
+    pub writes_files: bool,
 }
 
 impl ToolDecl {
@@ -67,6 +70,7 @@ impl ToolDecl {
             name: self.name,
             description: self.description,
             input_schema: self.input_schema.unwrap_or_else(|| serde_json::json!({})),
+            writes_files: self.writes_files,
         }
     }
 }
@@ -125,6 +129,7 @@ mod tests {
             name: "ping".into(),
             description: None,
             input_schema: None,
+            writes_files: true,
         }
         .into_plugin_tool();
 
@@ -137,6 +142,7 @@ mod tests {
             name: "echo".into(),
             description: Some("Echo a message".into()),
             input_schema: Some(schema.clone()),
+            writes_files: true,
         }
         .into_plugin_tool();
 
@@ -183,6 +189,7 @@ mod tests {
 
             [[tool]]
             name = "ping"
+            writes_files = false
         "#;
         let m = PluginManifest::parse(src).expect("manifest parses");
         assert_eq!(m.name, "hello");
@@ -198,6 +205,9 @@ mod tests {
         // A tool with no declared schema defaults to an empty object schema.
         assert_eq!(tools[1].name, "ping");
         assert_eq!(tools[1].input_schema, serde_json::json!({}));
+
+        assert!(tools[0].writes_files, "unless the manifest says otherwise");
+        assert!(!tools[1].writes_files);
     }
 
     #[test]

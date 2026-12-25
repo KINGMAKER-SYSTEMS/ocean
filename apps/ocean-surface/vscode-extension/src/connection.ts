@@ -123,7 +123,6 @@ export class OceanConnection {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...process.env,
-        OCEAN_ACP_CLIENT_TYPE: "acp-vscode",
         OCEAN_ACP_LOG: process.env.OCEAN_ACP_LOG ?? "info",
       },
     });
