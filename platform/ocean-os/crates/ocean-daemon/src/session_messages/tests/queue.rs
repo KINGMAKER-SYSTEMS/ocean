@@ -97,6 +97,7 @@ impl Fixture {
             session_id: parent.to_session.unwrap(),
             turn_id: parent.turn_id,
             message_id: AgentTurnId(parent.id),
+            own: None,
         };
         NewTask {
             sender: Some(sender),
@@ -625,14 +626,14 @@ async fn stopping_a_session_stops_what_it_has_running_or_waiting() {
         let helper = fixture.enqueue(task).await;
         fixture.has_started(helper).await;
         let id = Uuid::new_v4();
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{id}' WHERE id = '{open}'"
+        ));
         let mut waiting = unfinished(id, session, None);
         waiting.state = SessionMessageState::Waiting;
         let messages = &fixture.state.session_messages;
         let insert = messages.with_store(move |store| store.insert(&waiting));
         insert.await.unwrap();
-        fixture.sql(&format!(
-            "UPDATE session_messages SET parent_id = '{id}' WHERE id = '{open}'"
-        ));
         let queued = fixture.enqueue(fixture.task(session, "queued")).await;
 
         if with_turn {

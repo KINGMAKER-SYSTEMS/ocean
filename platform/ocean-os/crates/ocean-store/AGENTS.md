@@ -45,11 +45,19 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   model has answered, also while a wake carries it, because an older Ocean looks for
   `owed` only. Rows of any kind can use it: whoever ends one calls `plan_on`. Verify with
   `cargo test --locked -p ocean-store --lib wakes`.
+- `src/helpers.rs` has the rules for tasks between sessions. `send` saves a task beneath
+  the message of its sender, with that message if it has none yet, or nothing at all when
+  one of the `TaskLimits` is reached. A task that ends is `owed` to its sender (`owe_on`),
+  unless the sender is over or asked to stop. `end_turn` leaves a message `waiting` while
+  `is_open_on` says so, `begin_wake` gives it its next turn, `put_back` undoes that, and
+  `due` ends what waits for nothing any more. So a `waiting` row needs something open
+  beneath it, also in a test. Verify with `cargo test --locked -p ocean-store --lib helpers`.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
   the right to run it: `start` keeps it only for a turn that may be resumed,
-  `resume` uses it up, and `finish` clears it. `cancel_ms` says that the message was
+  `resume` uses it up, and `finish` clears it. `settings` has the same without the text, for
+  the later turns of a helper's task, and stays. `cancel_ms` says that the message was
   asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
@@ -58,7 +66,7 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   row below its parent, and refuses when that is over or the receiver has enough.
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
-  to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
+  to `rooms.db` with `synchronous=FULL`. `finish` and `end_turn` save the final state and the
   result in one update, and the first final state of a row stays. `list` never
   reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in

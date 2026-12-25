@@ -127,7 +127,7 @@ newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other
 models retain the static tool request shape and fail closed if given K3-only
 dynamic declarations. With nine or more tools they get the essential
-ones (`read`, `bash`, `edit`, `write`, `glob`, `grep` and `jobs`), `search_tools` and
+ones (`read`, `bash`, `edit`, `write`, `glob`, `grep`, `jobs` and `session_send`), `search_tools` and
 `call_tool`: a search result in the conversation holds the definitions, and `call_tool` runs them, so the cached start of a request stays the
 same. The two OpenAI routes, and models with a context window under 64K tokens,
 list what a search found in the next round instead.
@@ -169,10 +169,13 @@ question, whether Ocean may go on with its chats by itself, and what the agent i
 told about it. Titles, chat lists, tools and the prompt all read that row. A name is
 only what the sender calls itself, so no permission depends on it.
 
+A chat can give tasks to [helpers](SESSION_MESSAGES.md#helpers), which are sessions of
+their own under the name `ocean-helper`. They only read, and their results wake the chat.
+
 A chat keeps the name of the client it belongs to. Only a client that a person
 types in takes over a person's chat. A wake (`agentsworld-wake`,
 `ocean-daemon-restart` for a turn the daemon carries on after a restart, and
-`ocean-wake` for one it starts because a [job of the chat has
+`ocean-wake` for one it starts because a [job or a helper of the chat has
 ended](SESSION_MESSAGES.md#wakes)) runs as the chat it arrives in: name, client text and tools stay, and so does the cached
 start of the prompt. Structural edits are the exception: a Surface chat has them
 only in turns the person sent, because each needs that person's preview and click.

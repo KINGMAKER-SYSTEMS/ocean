@@ -131,7 +131,7 @@ fn log_text(error: &AgentError) -> String {
 fn essential_tool(name: &str) -> bool {
     matches!(
         name,
-        "read" | "bash" | "edit" | "write" | "glob" | "grep" | "jobs"
+        "read" | "bash" | "edit" | "write" | "glob" | "grep" | "jobs" | "session_send"
     )
 }
 
@@ -6121,7 +6121,16 @@ mod tests {
     /// variant, other real tools, and the empty string all fall outside it.
     #[test]
     fn essential_tool_covers_exactly_the_core_names() {
-        for name in ["read", "bash", "edit", "write", "glob", "grep", "jobs"] {
+        for name in [
+            "read",
+            "bash",
+            "edit",
+            "write",
+            "glob",
+            "grep",
+            "jobs",
+            "session_send",
+        ] {
             assert!(essential_tool(name), "{name} is essential");
         }
         for name in ["Read", "web_fetch", "todo", "hashline_edit", ""] {

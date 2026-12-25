@@ -65,6 +65,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `allow_session` would cover later calls of the tool. Offer that answer only then:
   otherwise it counts for the one call. `PermissionStatus.room` is the key of the
   room whose agent asks. Both are additive and absent when they say nothing.
+- `clients.rs`: `helpers` says whose agents may send helpers, and `HELPER` is the name
+  under which Ocean runs one. The name alone gives a sender nothing.
 - `wake.rs` has the first words of the message with which Ocean wakes a chat, and
   tells such a message apart. The web client includes the file by path, so it may use
   only the standard library and no `crate::` path.

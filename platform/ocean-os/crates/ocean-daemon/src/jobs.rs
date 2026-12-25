@@ -10,7 +10,7 @@
 //! - A command that goes on gets a second row, in `session_messages`. Its result is
 //!   `owed` there until the session file has the note that holds it. A turn takes
 //!   such notes when it starts and between two rounds. An idle chat is woken for them
-//!   (`wakes.rs`).
+//!   (`wakes.rs`). The same turns tell it the results of its helpers (`helpers.rs`).
 //! - One thread per job waits for the end of its runner, also when an earlier daemon
 //!   started that. A runner that is gone without a word is `lost`.
 //! - What a connected device has in the background ends when the device is removed.
@@ -41,7 +41,8 @@ use ocean_runtime::{
     SteeringInbox,
 };
 use ocean_store::{
-    Job, JobEnd, JobState, RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore,
+    Job, JobEnd, JobNews, JobState, RoomStoreError, SessionMessage, SessionMessageState,
+    SessionMessageStore, TaskNews,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -53,6 +54,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    helpers,
     room_agent_authority::ApiError,
     session_messages::{FIRST_RETRY, LAST_RETRY},
     AppState,
@@ -67,8 +69,8 @@ type StoreResult<T> = Result<T, RoomStoreError>;
 const MAX_JOBS: u32 = 64;
 /// How long what a job printed is kept.
 const LOG_DAYS: u32 = 7;
-/// The most bytes that one note about jobs holds.
-const NEWS_BYTES: usize = 32 * 1024;
+/// The most bytes that one note about jobs holds, and one about helpers.
+pub(crate) const NEWS_BYTES: usize = 32 * 1024;
 /// How much of a command is saved.
 const COMMAND_BYTES: usize = 4 * 1024;
 /// How long a stopped call may wait for the end of its command, so that nothing it
@@ -165,33 +167,24 @@ impl Jobs {
         })
     }
 
-    /// The jobs of a turn that is about to run, for its commands too if it
-    /// `runs_commands` as jobs. `None` where there are none. `device` is the connected
-    /// device that sent the turn.
-    pub(crate) fn of_turn(
-        self: &Arc<Self>,
-        runs_commands: bool,
-        session: SessionId,
-        turn: RequestId,
-        message: Option<RequestId>,
-        device: Option<String>,
-        inbox: Arc<SteeringInbox>,
-    ) -> Option<Arc<dyn JobHost>> {
-        self.place.as_ref()?;
-        Some(Arc::new(TurnJobs {
+    /// The jobs of a turn that is about to run, and all else that its chat hears of.
+    pub(crate) fn of_turn(self: &Arc<Self>, turn: NewTurn) -> Arc<TurnJobs> {
+        let hears_jobs = turn.hears_jobs && self.place.is_some();
+        Arc::new(TurnJobs {
             jobs: Arc::clone(self),
-            runs_commands,
-            session,
-            turn,
-            message,
-            device,
-            inbox,
+            hears_jobs,
+            runs_commands: turn.runs_commands && hears_jobs,
+            session: turn.session,
+            turn: turn.turn,
+            message: turn.message,
+            device: turn.device,
+            inbox: turn.inbox,
             told: Arc::new(Mutex::new(Told {
                 // An earlier turn can have ended without an answer.
                 unanswered: true,
                 ..Told::default()
             })),
-        }))
+        })
     }
 
     async fn with_store<T: Send + 'static>(
@@ -632,9 +625,25 @@ impl Drop for SavedJob {
     }
 }
 
-/// The jobs of one turn.
-struct TurnJobs {
+/// A turn that is about to run.
+pub(crate) struct NewTurn {
+    pub(crate) session: SessionId,
+    pub(crate) turn: RequestId,
+    /// The message that it works on.
+    pub(crate) message: Option<RequestId>,
+    /// The connected device that sent it.
+    pub(crate) device: Option<String>,
+    pub(crate) inbox: Arc<SteeringInbox>,
+    /// Whether it hears of jobs, and whether its own commands are some. The results of
+    /// helpers reach every turn.
+    pub(crate) hears_jobs: bool,
+    pub(crate) runs_commands: bool,
+}
+
+/// The jobs of one turn, and the results of helpers that it tells its session.
+pub(crate) struct TurnJobs {
     jobs: Arc<Jobs>,
+    hears_jobs: bool,
     runs_commands: bool,
     session: SessionId,
     turn: RequestId,
@@ -654,10 +663,10 @@ struct Told {
     gone_on: Vec<Arc<Running>>,
     /// Whether the session file may have results that no model has read.
     unanswered: bool,
-    /// Calls of the tool `jobs` that returned the result of a job.
-    stopped: Vec<(String, RequestId)>,
+    /// Tool calls that returned the result of a job or a helper.
+    returned_results: Vec<(String, RequestId)>,
     notes: Vec<Note>,
-    /// The jobs whose results the turn has so far, and those of which a note said that
+    /// The jobs and tasks whose results the turn has so far, and the jobs of which a note said that
     /// they run.
     results: HashSet<RequestId>,
     known: HashSet<RequestId>,
@@ -688,6 +697,29 @@ impl TurnJobs {
             .filter(own)
             .ok_or_else(|| format!("this chat has no job {number}"))
     }
+
+    /// What the turn has not told its session about its helpers.
+    async fn task_news(&self) -> anyhow::Result<TaskNews> {
+        let (session, message) = (self.session, self.message);
+        let news = self
+            .jobs
+            .with_store(move |store| store.task_news(session, message));
+        let mut news = news.await?;
+        let told = lock(&self.told);
+        news.ended.retain(|row| !told.results.contains(&row.id));
+        Ok(news)
+    }
+
+    /// The same, for a tool `call` that returns it.
+    pub(crate) async fn take_results(&self, call: &str) -> anyhow::Result<TaskNews> {
+        let news = self.task_news().await?;
+        let mut told = lock(&self.told);
+        for task in &news.ended {
+            told.results.insert(task.id);
+            told.returned_results.push((call.into(), task.id));
+        }
+        Ok(news)
+    }
 }
 
 fn unreadable(error: anyhow::Error) -> String {
@@ -697,6 +729,10 @@ fn unreadable(error: anyhow::Error) -> String {
 
 #[async_trait]
 impl JobHost for TurnJobs {
+    fn are_there(&self) -> bool {
+        self.hears_jobs
+    }
+
     fn runs_commands(&self) -> bool {
         self.runs_commands
     }
@@ -794,26 +830,39 @@ impl JobHost for TurnJobs {
         };
         let mut told = lock(&self.told);
         told.results.insert(id);
-        told.stopped.push((call.into(), id));
+        told.returned_results.push((call.into(), id));
         Ok(result_text(&result))
     }
 
     async fn news(&self) -> Option<Message> {
-        let session = self.session;
-        let news = self.jobs.with_store(move |store| store.job_news(session));
-        let mut news = news.await.map_err(unreadable).ok()?;
+        let (session, hears_jobs) = (self.session, self.hears_jobs);
+        let news = self.jobs.with_store(move |store| match hears_jobs {
+            true => store.job_news(session),
+            false => Ok(JobNews::default()),
+        });
+        let mut news = news.await.map_err(unreadable).unwrap_or_default();
+        let tasks = self.task_news().await.map_err(unreadable);
+        let tasks = tasks.unwrap_or_default();
         let mut told = lock(&self.told);
         let says_itself = |told: &Told, id| told.gone_on.iter().any(|gone| gone.job.id == id);
         news.ended.retain(|row| !told.results.contains(&row.id));
         news.cut_off
             .retain(|job| !told.known.contains(&job.id) && !says_itself(&told, job.id));
-        if news.ended.is_empty() && news.cut_off.is_empty() {
+        let mut parts = Vec::new();
+        if !news.ended.is_empty() || !news.cut_off.is_empty() {
+            parts.push(note(&news.ended, &news.cut_off));
+        }
+        if !tasks.ended.is_empty() {
+            parts.push(helpers::note(&tasks));
+        }
+        if parts.is_empty() {
             return None;
         }
-        let row = Message::runtime_note(&note(&news.ended, &news.cut_off));
+        let row = Message::runtime_note(&parts.join("\n"));
+        let ended = news.ended.iter().chain(&tasks.ended);
         let note = Note {
             text: user_text(&row)?.to_owned(),
-            results: news.ended.iter().map(|row| row.id).collect(),
+            results: ended.map(|row| row.id).collect(),
             running: news.cut_off.iter().map(|job| job.id).collect(),
         };
         told.results.extend(&note.results);
@@ -834,8 +883,9 @@ impl JobHost for TurnJobs {
                     let its = |running: &mut Arc<Running>| running.job.call == result.tool_call_id;
                     returned.extend(told.returned.extract_if(.., its));
                     known.extend(told.gone_on.extract_if(.., its).map(|gone| gone.job.id));
-                    let its = |stopped: &mut (String, _)| stopped.0 == result.tool_call_id;
-                    results.extend(told.stopped.extract_if(.., its).map(|(_, job)| job));
+                    let its = |returned: &mut (String, _)| returned.0 == result.tool_call_id;
+                    let returned = told.returned_results.extract_if(.., its);
+                    results.extend(returned.map(|(_, id)| id));
                 } else if let Some(text) = user_text(row) {
                     for note in told.notes.extract_if(.., |note| note.text == text) {
                         results.extend(note.results);
@@ -899,12 +949,9 @@ fn note(ended: &[SessionMessage], cut_off: &[Job]) -> String {
     for row in ended {
         let result = result_text(row.result.as_deref().unwrap_or_default());
         let result = shortened(&result, NEWS_BYTES / ended.len());
-        let result = result.replace("</session_message", "&lt;/session_message");
-        text.push_str(&format!(
-            "<session_message id=\"{}\" kind=\"job\" state=\"{}\">\n{result}\n</session_message>\n",
-            row.id,
-            row.state.as_str(),
-        ));
+        let state = row.state.as_str();
+        let attributes = format!("id=\"{}\" kind=\"job\" state=\"{state}\"", row.id);
+        text.push_str(&helpers::block(&attributes, &result));
     }
     if !cut_off.is_empty() {
         text.push_str(
@@ -922,7 +969,7 @@ fn note(ended: &[SessionMessage], cut_off: &[Job]) -> String {
 
 /// The first line of a `result`, which says what it is about, and as much of its end as
 /// there is room for.
-fn shortened(result: &str, limit: usize) -> String {
+pub(crate) fn shortened(result: &str, limit: usize) -> String {
     if result.len() <= limit {
         return result.to_owned();
     }
@@ -936,7 +983,7 @@ fn shortened(result: &str, limit: usize) -> String {
     )
 }
 
-fn milliseconds(ms: i64) -> Duration {
+pub(crate) fn milliseconds(ms: i64) -> Duration {
     Duration::from_millis(ms.try_into().unwrap_or(0))
 }
 

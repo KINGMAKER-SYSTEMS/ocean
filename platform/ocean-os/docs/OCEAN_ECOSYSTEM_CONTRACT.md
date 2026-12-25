@@ -217,6 +217,11 @@ in the list. That includes its [jobs](SESSION_MESSAGES.md#jobs), whose `kind` is
 `job`. `POST /v1/requests/{id}/cancel` stops the turn and does the same for its
 session, but its jobs go on. A message stays `running` until its turn has stopped.
 
+A turn of the terminal, Zed or the Surface clients can send [helpers](SESSION_MESSAGES.md#helpers).
+Its message is then `waiting`, without a result, until they have reported, and ends with
+the text of its last turn. A turn that was sent without an id gets a message for this,
+under its turn id. Turns of other clients never wait.
+
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
 without the pictures, the `decision_token` and the `client_context`. It never stores
 the request of a turn that it would not resume.

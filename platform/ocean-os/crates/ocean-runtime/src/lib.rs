@@ -20,6 +20,7 @@ pub mod jobs;
 mod pictures;
 pub mod private_files;
 pub mod progress;
+pub mod reading;
 mod repeat_guard;
 mod request_measure;
 mod round_retry;

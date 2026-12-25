@@ -1391,6 +1391,13 @@ impl AgentRuntime {
         self.resolve_state_for_model(model_spec).is_ok()
     }
 
+    /// Whether the model that this names runs in the command line tool of its vendor,
+    /// where no tool list of Ocean holds. The error says why it cannot run at all.
+    pub fn is_native_cli(&self, model_spec: &str) -> anyhow::Result<bool> {
+        let state = self.resolve_state_for_model(model_spec)?;
+        Ok(state.model.api == "native-cli")
+    }
+
     /// The model that runs in place of the one `model_spec` names, when the
     /// provider of that one shut it down.
     pub fn successor_of(&self, model_spec: &str) -> Option<String> {
@@ -3794,7 +3801,9 @@ impl AgentRuntime {
             // named here so the destructure stays exhaustive.
             display_title: _,
             agent_instructions,
-            extra_tools,
+            mut extra_tools,
+            session_tools,
+            only_reads,
             requested_model: _,
             requested_provider: _,
             reroute_reason: _,
@@ -3909,6 +3918,7 @@ impl AgentRuntime {
                 }
             }
         }
+        extra_tools.extend(session_tools);
         if !tools_disabled && !extra_tools.is_empty() {
             let mut seen: std::collections::HashSet<String> =
                 tools.iter().map(|t| t.name().to_string()).collect();
@@ -3972,6 +3982,10 @@ impl AgentRuntime {
                 project_mcp::close(project_mcp_leases).await;
                 return Err(error);
             }
+        }
+
+        if only_reads {
+            tools = ocean_runtime::reading::only(tools);
         }
 
         // Final exact-name ceiling: includes extra tools and admitted Room tools,
@@ -4779,6 +4793,12 @@ pub struct PromptControl {
     /// narrowing and folder-agent capabilities; never shadows an existing
     /// tool, and suppressed by `tools_disabled`. Empty for every other turn.
     pub extra_tools: Vec<SharedTool>,
+    /// Tools with which the session of this turn sends work to others. They are extra
+    /// tools, but a native CLI route goes without them instead of refusing the turn, so
+    /// that an ordinary chat can still move to one.
+    session_tools: Vec<SharedTool>,
+    /// The turn is a helper's, which may only read ([`ocean_runtime::reading`]).
+    only_reads: bool,
     /// Model the operator originally requested when failover rerouted this turn
     /// to an alternate, plus the clamped reason. `None` for ordinary turns; set
     /// by [`PromptControl::note_reroute`] and persisted on the session.
@@ -4844,14 +4864,16 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
     tools
 }
 
-/// Built-in tools a turn offers only under its harness profile or workspace.
-const TURN_GATED_TOOL_NAMES: [&str; 6] = [
+/// Built-in tools a turn offers only under its client, harness profile or workspace.
+const TURN_GATED_TOOL_NAMES: [&str; 8] = [
     "jobs",
     "lsp",
     "hashline_edit",
     "ast_grep",
     "ast_edit",
     "ast_edit_apply",
+    "session_send",
+    "session_list",
 ];
 
 /// Refuse a turn whose tool list names anything outside `known`.
@@ -4914,7 +4936,7 @@ const ROOM_RESERVED_TOOL_NAMES: [&str; 6] = [
 /// Plain entries and `builtin:` name exact tools. Provider entries authorize
 /// only that provider's namespaced tools; prefix matching is delimiter-bound so
 /// `subprocess:git` cannot authorize `plugin__github__*`.
-fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool {
+pub fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool {
     capabilities.iter().any(|capability| {
         capability == tool_name
             || capability
@@ -5113,6 +5135,8 @@ impl PromptControl {
             display_title: None,
             agent_instructions: None,
             extra_tools: Vec::new(),
+            session_tools: Vec::new(),
+            only_reads: false,
             requested_model: None,
             requested_provider: None,
             reroute_reason: None,
@@ -5145,6 +5169,18 @@ impl PromptControl {
     /// Append turn-bound tools (see [`PromptControl::extra_tools`]).
     pub fn with_extra_tools(mut self, tools: Vec<SharedTool>) -> Self {
         self.extra_tools.extend(tools);
+        self
+    }
+
+    /// Append the tools that send work to other sessions.
+    pub fn with_session_tools(mut self, tools: Vec<SharedTool>) -> Self {
+        self.session_tools = tools;
+        self
+    }
+
+    /// Hold this turn to what a helper may do.
+    pub fn reading_only(mut self) -> Self {
+        self.only_reads = true;
         self
     }
 
@@ -6008,7 +6044,8 @@ fn validate_native_cli_control(
             && control.room_resources.is_none()
             && control.room_mail.is_none()
             && control.room_turn_tools.is_none()
-            && control.extra_tools.is_empty(),
+            && control.extra_tools.is_empty()
+            && !control.only_reads,
         "native_cli_restricted_context_unsupported"
     );
     // A sandboxed native CLI (grok) is approved once per launch in
@@ -15242,6 +15279,19 @@ mod native_cli_tests {
         c.strict_tool_allowlist = None;
         c.tool_allowlist = Some(vec!["read".into()]);
         assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
+    }
+    /// A chat that could send helpers still moves to such a route. A helper never does.
+    #[test]
+    fn native_cli_goes_without_session_tools_but_not_with_extra_ones() {
+        let tools =
+            || -> Vec<SharedTool> { vec![Arc::new(ocean_runtime::tools::ls::LsTool::new())] };
+        let control = || PromptControl::new(Arc::new(SkipAll));
+        let chat = control().with_session_tools(tools());
+        assert!(validate_native_cli_control(&model(), &chat, "/tmp").is_ok());
+        let extra = control().with_extra_tools(tools());
+        assert!(validate_native_cli_control(&model(), &extra, "/tmp").is_err());
+        let helper = control().reading_only();
+        assert!(validate_native_cli_control(&model(), &helper, "/tmp").is_err());
     }
     #[test]
     fn xai_model_id_selects_chat_transport_for_restricted_turn() {

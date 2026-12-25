@@ -17,7 +17,9 @@ use rusqlite::{
     params, Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
 };
 
-use super::{apply_durability_pragmas, enforce_owner_only_db_mode, wakes, Result, RoomStoreError};
+use super::{
+    apply_durability_pragmas, enforce_owner_only_db_mode, helpers, wakes, Result, RoomStoreError,
+};
 
 const SESSION_MESSAGES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS session_messages (
@@ -46,7 +48,9 @@ const SESSION_MESSAGES_DDL: &str = "
         reply         TEXT,
         reply_turn     TEXT,
         reply_tries    INTEGER NOT NULL DEFAULT 0,
-        reply_after_ms INTEGER
+        reply_after_ms INTEGER,
+        settings       TEXT,
+        woken          INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS session_messages_running
         ON session_messages (turn_id) WHERE state = 'running';
@@ -55,7 +59,7 @@ const SESSION_MESSAGES_DDL: &str = "
 ";
 
 /// The columns that the first version of the table did not have.
-const ADDED_COLUMNS: [(&str, &str); 15] = [
+const ADDED_COLUMNS: [(&str, &str); 17] = [
     ("result", "TEXT"),
     ("body", "TEXT"),
     ("cancel_ms", "INTEGER"),
@@ -71,6 +75,8 @@ const ADDED_COLUMNS: [(&str, &str); 15] = [
     ("reply_turn", "TEXT"),
     ("reply_tries", "INTEGER NOT NULL DEFAULT 0"),
     ("reply_after_ms", "INTEGER"),
+    ("settings", "TEXT"),
+    ("woken", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Run once the table has every column. A row of an older version, which knows
@@ -82,6 +88,11 @@ const COMPLETE: &str = "
         ON session_messages (parent_id) WHERE parent_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS session_messages_owed
         ON session_messages (from_session) WHERE reply = 'owed';
+    CREATE INDEX IF NOT EXISTS session_messages_sent
+        ON session_messages (from_session, created_ms)
+        WHERE from_session IS NOT NULL AND kind <> 'job';
+    CREATE INDEX IF NOT EXISTS session_messages_chain
+        ON session_messages (origin) WHERE from_session IS NOT NULL AND kind <> 'job';
     UPDATE session_messages SET origin = id WHERE origin IS NULL;
 ";
 
@@ -90,7 +101,7 @@ const LIST: &str = "
     SELECT id, body_hash, from_label, to_session, state, reason, turn_id,
            attempt, created_ms, started_ms, finished_ms, NULL AS result,
            NULL AS body, cancel_ms, kind, from_session, from_turn, parent_id,
-           origin, depth, deadline_ms, not_before_ms, reply
+           origin, depth, deadline_ms, not_before_ms, reply, NULL AS settings, woken
     FROM session_messages
     WHERE kind <> 'job' AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
     ORDER BY created_ms DESC, rowid DESC LIMIT ?3
@@ -156,7 +167,7 @@ pub enum SessionMessageState {
     /// Saved, and its turn has not started.
     Queued,
     Running,
-    /// Its turn has ended, but not the task.
+    /// Its turn has ended, but not what it has sent (`helpers.rs`).
     Waiting,
     Done,
     Failed,
@@ -242,6 +253,12 @@ pub struct SessionMessage {
     /// Whether its result has reached the session that sent it: [`Self::OWED`] or
     /// [`Self::SEEN`]. `None` while there is no result, and when nobody waits for it.
     pub reply: Option<String>,
+    /// JSON with what each later turn of a task from another session runs with. It is
+    /// kept with the row, because the next task for the same helper takes it over.
+    pub settings: Option<String>,
+    /// Whether its newest turn is a wake. That is followed by another one after a
+    /// restart, never continued.
+    pub woken: bool,
 }
 
 impl SessionMessage {
@@ -249,6 +266,8 @@ impl SessionMessage {
     pub const CANCELLED: &str = "cancelled";
     /// The reason of a message whose time ran out.
     pub const DEADLINE: &str = "deadline";
+    /// The reason of a task whose session could not be woken for what it waited for.
+    pub const WAKE_FAILED: &str = "wake_failed";
     /// The kind of a message that is a command.
     pub const JOB: &str = "job";
     pub const OWED: &str = "owed";
@@ -280,6 +299,8 @@ impl SessionMessage {
             deadline_ms: None,
             not_before_ms: None,
             reply: None,
+            settings: None,
+            woken: false,
         }
     }
 
@@ -314,6 +335,10 @@ pub enum Enqueued {
     ReceiverFull,
     /// Its parent has ended or is to stop, or there is none.
     ParentEnded,
+    /// The three limits of [`super::TaskLimits`] on what a turn sends.
+    TooDeep,
+    SenderFull,
+    ChainFull,
 }
 
 /// What there is to do now, and when to look again.
@@ -321,6 +346,8 @@ pub enum Enqueued {
 pub struct DueMessages {
     /// The messages that were past their deadline, and those beneath them.
     pub stopped: Vec<SessionMessage>,
+    /// Whether messages ended because they wait for nothing any more.
+    pub ended: bool,
     /// The next message of each session that has nothing else to do.
     pub ready: Vec<(RequestId, SessionId)>,
     /// The sessions that wait for a result which has come.
@@ -336,9 +363,9 @@ pub(super) fn insert_on(conn: &Connection, message: &SessionMessage) -> Result<(
              id, body_hash, from_label, to_session, state, reason,
              turn_id, attempt, created_ms, started_ms, finished_ms, result,
              body, cancel_ms, kind, from_session, from_turn, parent_id, origin,
-             depth, deadline_ms, not_before_ms, reply
+             depth, deadline_ms, not_before_ms, reply, settings, woken
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                   ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                   ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             message.id.to_string(),
             message.body_hash,
@@ -363,6 +390,8 @@ pub(super) fn insert_on(conn: &Connection, message: &SessionMessage) -> Result<(
             message.deadline_ms,
             message.not_before_ms,
             message.reply,
+            message.settings,
+            message.woken,
         ],
     )?;
     Ok(())
@@ -376,7 +405,11 @@ pub(super) fn get_on(conn: &Connection, id: RequestId) -> Result<Option<SessionM
 }
 
 /// Queue a message, in its place below its parent.
-fn enqueue_on(conn: &Connection, message: &SessionMessage, limit: u32) -> Result<Enqueued> {
+pub(super) fn enqueue_on(
+    conn: &Connection,
+    message: &SessionMessage,
+    limit: u32,
+) -> Result<Enqueued> {
     let mut message = message.clone();
     if let Some(parent) = message.parent_id {
         let parent = get_on(conn, parent)?;
@@ -452,7 +485,36 @@ fn stop_on(
             ],
         )?;
     }
+    // Only now is it known which of their senders stop as well.
+    for message in stopped.iter().filter(|message| !message.state.is_open()) {
+        helpers::owe_on(conn, message.id, now)?;
+    }
     Ok(stopped)
+}
+
+/// End an open row, for good, and forget its request. Whoever sent it is owed the
+/// result. What is still open beneath it stops, except for jobs, and is returned as by
+/// [`SessionMessageStore::stop`].
+pub(super) fn end_on(
+    conn: &Connection,
+    id: RequestId,
+    state: SessionMessageState,
+    reason: Option<&str>,
+    result: Option<&str>,
+    finished_ms: i64,
+) -> Result<Vec<SessionMessage>> {
+    let ended = conn.execute(
+        "UPDATE session_messages
+         SET state = ?2, reason = ?3, result = ?4, finished_ms = ?5, body = NULL
+         WHERE id = ?1 AND finished_ms IS NULL",
+        params![id.to_string(), state.as_str(), reason, result, finished_ms],
+    )?;
+    if ended == 0 {
+        return Ok(Vec::new());
+    }
+    helpers::owe_on(conn, id, finished_ms)?;
+    let top = "parent_id = ?1 AND kind <> 'job'";
+    stop_on(conn, top, WITHOUT_JOBS, id.to_string(), finished_ms)
 }
 
 pub(super) fn parse_id(value: &str) -> Result<RequestId> {
@@ -461,7 +523,7 @@ pub(super) fn parse_id(value: &str) -> Result<RequestId> {
         .map_err(|_| RoomStoreError::Encode("invalid session message id".into()))
 }
 
-fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
+pub(super) fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
     let id = |name: &str| {
         let id = row.get::<_, Option<String>>(name)?;
         id.map(|id| parse_id(&id)).transpose()
@@ -490,6 +552,8 @@ fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
         deadline_ms: row.get("deadline_ms")?,
         not_before_ms: row.get("not_before_ms")?,
         reply: row.get("reply")?,
+        settings: row.get("settings")?,
+        woken: row.get("woken")?,
     })
 }
 
@@ -542,7 +606,8 @@ impl SessionMessageStore {
         Ok(enqueued)
     }
 
-    /// Stop what is past its deadline, and tell what may start.
+    /// Stop what is past its deadline, end what waits for nothing any more, and tell what
+    /// may start.
     pub fn due(&self, now: i64) -> Result<DueMessages> {
         let deadline = || -> Result<Option<i64>> {
             Ok(self.conn.query_row(
@@ -562,6 +627,13 @@ impl SessionMessageStore {
             due.stopped = stop_on(&tx, overdue, ALL, now, now)?;
             tx.commit()?;
             due.next_ms = deadline()?;
+        }
+        let waits = "SELECT EXISTS (SELECT 1 FROM session_messages
+             WHERE finished_ms IS NULL AND state = 'waiting')";
+        if self.conn.query_row(waits, [], |row| row.get(0))? {
+            let tx = self.write()?;
+            due.ended = helpers::end_waiting_on(&tx, now)?;
+            tx.commit()?;
         }
         let mut later = |at: i64| due.next_ms = Some(due.next_ms.map_or(at, |next| next.min(at)));
         for (session, at) in wakes::due_on(&self.conn)? {
@@ -670,10 +742,45 @@ impl SessionMessageStore {
         Ok(resumed == 1)
     }
 
+    /// The turn of a row has ended like this. The row ends with it, as by
+    /// [`Self::finish`], unless something beneath it is open: then it waits, also when
+    /// the turn failed. One that was stopped or cut off waits for nothing.
+    pub fn end_turn(
+        &self,
+        id: RequestId,
+        state: SessionMessageState,
+        reason: Option<&str>,
+        result: Option<&str>,
+        finished_ms: i64,
+    ) -> Result<Vec<SessionMessage>> {
+        use SessionMessageState::{Done, Failed};
+        let tx = self.write()?;
+        let may_wait = matches!(state, Done | Failed) && reason != Some(SessionMessage::DEADLINE);
+        let waits = may_wait
+            && helpers::is_open_on(&tx, id)?
+            && tx.execute(
+                "UPDATE session_messages
+                 SET state = 'waiting', reason = ?2, result = ?3, body = NULL
+                 WHERE id = ?1 AND state = 'running' AND cancel_ms IS NULL",
+                params![id.to_string(), reason, result],
+            )? == 1;
+        let stopped = if waits {
+            Vec::new()
+        } else {
+            let (state, reason) = match may_wait && helpers::has_unread_on(&tx, id)? {
+                true => (Failed, Some(SessionMessage::WAKE_FAILED)),
+                false => (state, reason),
+            };
+            end_on(&tx, id, state, reason, result, finished_ms)?
+        };
+        tx.commit()?;
+        Ok(stopped)
+    }
+
     /// Set the final state and the result of an open row in one update, and forget
     /// its request. The first outcome stays: a row that already ended is left
-    /// alone. What is beneath a message that was stopped or interrupted stops with
-    /// it, except for jobs, and is returned as by [`Self::stop`].
+    /// alone. What is open beneath it stops, except for jobs, and is returned as by
+    /// [`Self::stop`].
     pub fn finish(
         &self,
         id: RequestId,
@@ -682,22 +789,8 @@ impl SessionMessageStore {
         result: Option<&str>,
         finished_ms: i64,
     ) -> Result<Vec<SessionMessage>> {
-        use SessionMessageState::{Cancelled, Interrupted};
         let tx = self.write()?;
-        let ended = tx.execute(
-            "UPDATE session_messages
-             SET state = ?2, reason = ?3, result = ?4, finished_ms = ?5, body = NULL
-             WHERE id = ?1 AND finished_ms IS NULL",
-            params![id.to_string(), state.as_str(), reason, result, finished_ms],
-        )?;
-        let cut_short =
-            matches!(state, Cancelled | Interrupted) || reason == Some(SessionMessage::DEADLINE);
-        let stopped = if ended == 1 && cut_short {
-            let top = "parent_id = ?1 AND kind <> 'job'";
-            stop_on(&tx, top, WITHOUT_JOBS, id.to_string(), finished_ms)?
-        } else {
-            Vec::new()
-        };
+        let stopped = end_on(&tx, id, state, reason, result, finished_ms)?;
         tx.commit()?;
         Ok(stopped)
     }
@@ -1097,9 +1190,15 @@ mod tests {
         let id = RequestId::from_u128;
         assert!(store.start(id(2), false, 100).unwrap());
         assert_eq!(ready(&due()), [4], "the turn of 2 has the session");
+        let beneath = SessionMessage {
+            parent_id: Some(id(2)),
+            to_session: Some(SessionId::from_u128(7)),
+            ..message(5, SessionMessageState::Running)
+        };
+        store.insert(&beneath).unwrap();
         store
             .conn
-            .execute_batch("UPDATE session_messages SET state = 'waiting' WHERE state = 'running'")
+            .execute_batch("UPDATE session_messages SET state = 'waiting' WHERE started_ms = 100")
             .unwrap();
         assert_eq!(ready(&due()), [4], "2 is still open");
         store
@@ -1162,10 +1261,16 @@ mod tests {
             (row.state, row.deadline_ms) = (state, Some(deadline_ms));
             store.insert(&row).unwrap();
         }
+        // 3 waits for this one.
+        let beneath = SessionMessage {
+            parent_id: Some(RequestId::from_u128(3)),
+            ..message(5, Running)
+        };
+        store.insert(&beneath).unwrap();
         let due = store.due(99).unwrap();
         assert_eq!((due.stopped, due.next_ms), (Vec::new(), Some(100)));
         let due = store.due(100).unwrap();
-        assert_eq!(ids(&due.stopped), [1, 2, 3]);
+        assert_eq!(ids(&due.stopped), [1, 2, 3, 5]);
         assert_eq!((ready(&due), due.next_ms), (vec![4], Some(101)));
         let late = (Failed, Some(SessionMessage::DEADLINE.to_owned()));
         assert_eq!([state(&store, 1), state(&store, 3)], [late.clone(), late]);
@@ -1278,17 +1383,16 @@ mod tests {
             assert_eq!(after(&store), before);
         }
 
-        // A message that is cut short takes what is beneath it along.
-        for (state, reason, beneath) in [
-            (Cancelled, Some(SessionMessage::CANCELLED), vec![4, 5]),
-            (Interrupted, None, vec![4, 5]),
-            (Failed, Some(SessionMessage::DEADLINE), vec![4, 5]),
-            (Failed, Some("error"), vec![]),
-            (Done, None, vec![]),
+        // Nothing goes on beneath a message that has ended.
+        for (state, reason) in [
+            (Cancelled, Some(SessionMessage::CANCELLED)),
+            (Interrupted, None),
+            (Failed, Some("error")),
+            (Done, None),
         ] {
             let store = tree();
             let stopped = store.finish(id(3), state, reason, None, 50).unwrap();
-            assert_eq!(ids(&stopped), beneath, "{state:?} {reason:?}");
+            assert_eq!(ids(&stopped), [4, 5], "{state:?} {reason:?}");
             let again = store.finish(id(3), Cancelled, None, None, 60).unwrap();
             assert_eq!(again, [], "it has ended");
         }

@@ -280,6 +280,7 @@ impl SessionMessageStore {
         let mut owed = self.conn.prepare(
             "SELECT id FROM session_messages
              WHERE from_session = ?1 AND reply = 'owed' AND reply_turn IS NULL
+               AND kind = 'job'
              ORDER BY finished_ms, rowid",
         )?;
         let owed = owed.query_map([session.to_string()], |row| row.get::<_, String>(0))?;

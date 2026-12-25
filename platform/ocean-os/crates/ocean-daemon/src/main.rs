@@ -86,6 +86,8 @@ mod startup;
 /// seam currently controls (hashline edits and artifact spill); global/unwired
 /// capabilities are intentionally not advertised here.
 mod harness_profile;
+// Work that a chat gives to helpers (sessions of their own), and their results.
+mod helpers;
 
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
@@ -3843,8 +3845,8 @@ impl PermissionPolicy for DaemonPermissionPolicy {
         }
         if self.unattended {
             return AgentPermissionDecision::Deny {
-                reason: "this needs approval, but nobody can give it: Ocean continues this turn \
-                         by itself after a restart. Do what needs no approval and say what is left"
+                reason: "this needs approval, but nobody can give it: Ocean started this turn by \
+                         itself. Do what needs no approval and say what is left"
                     .into(),
             };
         }
@@ -6762,12 +6764,12 @@ async fn persist_abandoned_session_turn(
     runtime: Arc<AgentRuntime>,
     session_id: SessionId,
     request_id: RequestId,
-    message: Option<session_messages::RunningMessage>,
+    message: helpers::TurnMessage,
 ) {
     let lease = runtime.session_operation(session_id).await;
     let result = turn_failure(request_id, session_id, "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
-    if let Some(mut message) = message {
+    if let Some(mut message) = message.take().await {
         message.finish(&result).await;
         drop(lease);
     }
@@ -6792,8 +6794,8 @@ struct DurableTurnGuard {
     runtime: Arc<AgentRuntime>,
     session_id: SessionId,
     request_id: RequestId,
-    /// The turn's row when its caller sent a `message_id`.
-    message: Option<session_messages::RunningMessage>,
+    /// The turn's row, if its caller sent a `message_id` or once it has sent a task.
+    message: helpers::TurnMessage,
     armed: bool,
 }
 
@@ -6871,7 +6873,7 @@ impl DurableTurnGuard {
             runtime: runtime.clone(),
             session_id: lease.session_id(),
             request_id,
-            message: None,
+            message: helpers::TurnMessage::default(),
             armed: true,
         })
     }
@@ -6883,7 +6885,7 @@ impl DurableTurnGuard {
                 self.runtime.clone(),
                 self.session_id,
                 self.request_id,
-                self.message.take(),
+                self.message.clone(),
             )
             .await;
         }
@@ -6899,7 +6901,7 @@ impl DurableTurnGuard {
         &mut self,
         result: &ocean_core::PromptResponse,
     ) -> Option<session_messages::RunningMessage> {
-        let mut message = self.message.take()?;
+        let mut message = self.message.take().await?;
         message.finish(result).await;
         Some(message)
     }
@@ -6913,7 +6915,7 @@ impl Drop for DurableTurnGuard {
                     self.runtime.clone(),
                     self.session_id,
                     self.request_id,
-                    self.message.take(),
+                    self.message.clone(),
                 ));
             }
         }
@@ -7339,6 +7341,11 @@ pub(crate) async fn agent_turn_admission(
     message: Option<MessageClaim>,
     device: Option<DeviceCaller>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
+    // What a restart goes on with if the turn gets a message only later.
+    let own_request = message
+        .is_none()
+        .then(|| session_messages::resumable(&req))
+        .flatten();
     let AgentTurnRequest {
         project_command,
         session_id,
@@ -7721,7 +7728,8 @@ pub(crate) async fn agent_turn_admission(
             };
         }
     };
-    durable.message = running_message;
+    let turn_message = helpers::TurnMessage::new(running_message);
+    durable.message = turn_message.clone();
     // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
     // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
     // prompt against the CACHED local skill libraries (off the hot path via
@@ -8388,6 +8396,8 @@ pub(crate) async fn agent_turn_admission(
     let saved_tools = message
         .as_ref()
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
+    let is_helper = message.as_ref().is_some_and(MessageClaim::helper);
+    let own_tools = saved_tools.clone().or_else(|| agent_tool_allowlist.clone());
     // A named agent has only the tools that it lists, and `jobs` is one of them.
     let with_jobs = client.person
         && [&agent_tool_allowlist, &saved_tools]
@@ -8401,6 +8411,10 @@ pub(crate) async fn agent_turn_admission(
         (Some(tools), None) if require_named_agent => control.with_strict_tool_allowlist(tools),
         (Some(tools), None) => control.with_tool_allowlist(tools),
         (None, None) => control,
+    };
+    let control = match is_helper {
+        true => control.reading_only(),
+        false => control,
     };
     let control = match &agent {
         Some(name) => control.with_agent_name(name),
@@ -8419,6 +8433,7 @@ pub(crate) async fn agent_turn_admission(
         Some((root, caps)) => control.with_agent_capabilities(root, caps),
         None => control,
     };
+    let own_capabilities = agent_capability_limit.clone();
     let control = match agent_capability_limit {
         Some(limit) => control.with_authorized_capabilities(limit),
         None => control,
@@ -8431,21 +8446,50 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let jobs = with_jobs.then(|| {
-        let message = message.as_ref().map(|message| message.message_id().0);
-        let jobs = &state.session_messages.jobs;
-        jobs.of_turn(
-            client.jobs,
-            core_sid(session_id),
-            request_id,
-            message,
-            device_id,
-            steering.inbox(),
-        )
+    let news = (client.person || is_helper).then(|| {
+        state.session_messages.jobs.of_turn(jobs::NewTurn {
+            session: core_sid(session_id),
+            turn: request_id,
+            message: message.as_ref().map(|message| message.message_id().0),
+            device: device_id.clone(),
+            inbox: steering.inbox(),
+            hears_jobs: with_jobs,
+            runs_commands: client.jobs,
+        })
     });
+    let session_tools = match &news {
+        Some(news) if client.helpers || is_helper => {
+            helpers::tools(helpers::SendingTurn {
+                state: state.clone(),
+                session: core_sid(session_id),
+                turn: request_id,
+                message: turn_message,
+                is_wake,
+                client,
+                request: own_request.map(|request| AgentTurnRequest {
+                    session_id: Some(session_id),
+                    create_if_missing: false,
+                    prompt: prompt.clone(),
+                    project_command: None,
+                    cwd: cwd.clone(),
+                    ..*request
+                }),
+                device: device_id,
+                cwd: cwd.clone(),
+                model: model_resolution.announced_model.clone(),
+                tools: own_tools,
+                capabilities: own_capabilities,
+                mode: permission_mode,
+                news: Arc::clone(news),
+            })
+            .await
+        }
+        _ => Vec::new(),
+    };
     let control = control
         .with_steering(steering.inbox())
-        .with_jobs(jobs.flatten());
+        .with_jobs(news.map(|news| news as _))
+        .with_session_tools(session_tools);
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
     // client correlates the SSE stream (/v1/agent/events) that delivers ALL turn
@@ -20393,8 +20437,13 @@ esac
             .unwrap();
         let expected = state.runtime.session_detail(session).unwrap();
         drop(lease);
-        persist_abandoned_session_turn(state.runtime.clone(), session, legacy.request_id, None)
-            .await;
+        persist_abandoned_session_turn(
+            state.runtime.clone(),
+            session,
+            legacy.request_id,
+            helpers::TurnMessage::default(),
+        )
+        .await;
         assert_eq!(state.runtime.session_detail(session).unwrap(), expected);
 
         let (_, Json(result)) = prompt(State(state.clone()), PlainTurn(req.clone())).await;

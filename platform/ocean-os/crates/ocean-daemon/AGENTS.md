@@ -419,7 +419,7 @@ target.
   stopped beside it. Resuming a row notifies as well.
   Whatever else changes a `rev` has to do the same.
   `SessionMessages::enqueue` saves work that Ocean itself gives to a session as
-  `queued`. No route does that. `message_dispatcher.rs` is the one task that starts
+  `queued`. No route does that; `helpers.rs` does. `message_dispatcher.rs` is the one task that starts
   it, through `turn_continuation::admit` like a resumed turn: with the lease and the
   slot in hand, unattended, and only on a model that is there. It never starts a
   message while its session has an open row, a lease or an owed continuation, and
@@ -523,7 +523,20 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
-- `wakes.rs` starts a turn in an idle chat when a job of it has ended.
+- `helpers.rs` has the tools `session_send` and `session_list` and what sessions read of
+  each other. `ocean-store/src/helpers.rs` has the rules of the rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#helpers) those for people.
+  - `SendingTurn` is what the daemon knows about the turn. No argument of a tool may say
+    who sends.
+  - `TurnMessage` holds the row of the running turn. A turn without one gets it in the
+    transaction that saves its first task, and `take` at its end waits for a send in
+    progress, so no task is saved that a stop does not find.
+  - `tools_for` is the only place that makes the list of a helper. `MessageClaim::helper`
+    makes `agent_turn_admission` call `PromptControl::reading_only` for its first turn, a
+    resume and a wake alike.
+  - Everything that another session wrote goes through `block`.
+  Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
+- `wakes.rs` starts a turn in an idle chat when a job or a helper of it has ended.
   `ocean-store/src/wakes.rs` plans the wakes, and
   [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#wakes) has the rules for people.
   - What a chat is owed, and when, is in its rows (`reply_*`). A try is counted before it
@@ -533,9 +546,12 @@ target.
   - Only a saved stop counts as the person's (`stopped_chats`): the session file says
     `cancelled` for a shutdown as well.
   - A turn is a wake when Ocean started it (`held_lease`) under the name `ocean-wake`.
-    It has no row, its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
+    If a message of its session waits, the turn goes on with that (`Start::Woken`), and a
+    refused admission puts it back (`Outcome::PutBack`). Its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
     Its message starts with `ocean_core::wake::MARKER`, and every screen and every rule
     about what a person typed tells it by that.
+  - A session with a waiting task of another session wakes by `begin_task`, on the saved
+    settings and unattended. What stands in its way ends the task.
   - It has no decision token, like a continuation: its questions wait for the person,
     and `check_explicit` denies.
   Verify with `--bin ocean-daemon wakes::`.

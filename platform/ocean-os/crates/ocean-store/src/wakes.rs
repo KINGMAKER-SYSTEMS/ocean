@@ -8,6 +8,7 @@ use ocean_core::{RequestId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
+    helpers::open_tasks_on,
     session_messages::{get_on, parse_id},
     Result, SessionMessage, SessionMessageStore, StopMessages,
 };
@@ -24,14 +25,27 @@ pub(super) const DDL: &str = "
     ) WITHOUT ROWID;
 ";
 
+/// The turn that is to be a wake.
+#[derive(Debug, Clone, Copy)]
+pub struct WakeTurn {
+    pub id: RequestId,
+    /// The task of another session that it goes on with, if the session has one.
+    pub task: Option<RequestId>,
+    /// Whether it may hear of jobs. If not, their results wait for another turn.
+    pub hears_jobs: bool,
+}
+
 /// A wake that is about to begin.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Wake {
+    /// The message that its turn goes on with: one that waits for these results, or
+    /// `None` when only jobs have ended.
+    pub message: Option<RequestId>,
     /// What it is for, oldest first.
     pub results: Vec<SessionMessage>,
     /// Whether there was one for the same before.
     pub again: bool,
-    /// How many jobs of the chat still run in the background.
+    /// How many jobs still run in the background and how many tasks have not ended.
     pub open: u32,
 }
 
@@ -111,17 +125,30 @@ impl SessionMessageStore {
     }
 
     /// Count a try to wake a chat, and plan the next one in case that nobody answers
-    /// this one. `None` when it is owed no wake any more.
-    pub fn begin_wake(&self, session: SessionId, now: i64) -> Result<Option<Wake>> {
+    /// this one. A message that waits gets the turn at once, so nothing else can end it
+    /// before that has begun: see [`Self::put_back`]. `None` when the chat is owed no
+    /// wake any more.
+    pub fn begin_wake(&self, session: SessionId, turn: WakeTurn, now: i64) -> Result<Option<Wake>> {
         const PLANNED: &str = "from_session = ?1 AND reply = 'owed' AND reply_after_ms IS NOT NULL";
+        let sender = session;
         let session = session.to_string();
         let tx = self.write()?;
+        if !turn.hears_jobs {
+            tx.execute(
+                &format!(
+                    "UPDATE session_messages SET reply_after_ms = NULL
+                     WHERE {PLANNED} AND kind = 'job'"
+                ),
+                [&session],
+            )?;
+        }
         let due: Option<i64> = tx.query_row(
             &format!("SELECT min(reply_after_ms) FROM session_messages WHERE {PLANNED}"),
             [&session],
             |row| row.get(0),
         )?;
         if due.is_none_or(|due| due > now) {
+            tx.commit()?;
             return Ok(None);
         }
         let planned = tx
@@ -131,16 +158,42 @@ impl SessionMessageStore {
             ))?
             .query_map([&session], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(String, usize)>>>()?;
-        let mut wake = Wake {
-            results: Vec::new(),
-            again: false,
-            open: tx.query_row(
+        let jobs: u32 = match turn.hears_jobs {
+            true => tx.query_row(
                 "SELECT count(*) FROM jobs JOIN session_messages USING (id)
                  WHERE session = ?1 AND jobs.state = 'running'",
                 [&session],
                 |row| row.get(0),
             )?,
+            false => 0,
         };
+        let waiting: Option<String> = match turn.task {
+            Some(task) => Some(task.to_string()),
+            None => tx
+                .query_row(
+                    "SELECT id FROM session_messages
+                     WHERE finished_ms IS NULL AND to_session = ?1 AND state = 'waiting'
+                     ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+                    [&session],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        let mut wake = Wake {
+            message: None,
+            results: Vec::new(),
+            again: false,
+            open: jobs + open_tasks_on(&tx, sender)?,
+        };
+        if let Some(message) = waiting {
+            tx.execute(
+                "UPDATE session_messages
+                 SET state = 'running', turn_id = ?2, started_ms = ?3, woken = 1
+                 WHERE id = ?1",
+                params![message, turn.id.to_string(), now],
+            )?;
+            wake.message = Some(parse_id(&message)?);
+        }
         for (id, tries) in planned {
             let next = WAKE_AGAIN_AFTER_MINUTES.get(tries);
             tx.execute(
@@ -202,6 +255,11 @@ mod tests {
 
     const CHAT: SessionId = SessionId::from_u128(9);
     const MINUTE: i64 = 60_000;
+    const BY_ITSELF: WakeTurn = WakeTurn {
+        id: RequestId::from_u128(80),
+        task: None,
+        hears_jobs: true,
+    };
 
     fn id(id: u128) -> RequestId {
         RequestId::from_u128(id)
@@ -258,7 +316,7 @@ mod tests {
     }
 
     fn begin(store: &SessionMessageStore, now: i64) -> Option<(Vec<u128>, bool, u32)> {
-        let wake = store.begin_wake(CHAT, now).unwrap()?;
+        let wake = store.begin_wake(CHAT, BY_ITSELF, now).unwrap()?;
         let results = wake.results.iter().map(|row| row.id.as_u128()).collect();
         Some((results, wake.again, wake.open))
     }

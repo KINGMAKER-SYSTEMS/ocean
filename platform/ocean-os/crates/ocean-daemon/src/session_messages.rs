@@ -26,6 +26,8 @@
 //!
 //! - Work for a session that may be busy is saved as `queued`
 //!   ([`SessionMessages::enqueue`]). `message_dispatcher.rs` starts it.
+//! - A message whose turn has ended waits while something that it sent is open
+//!   (`helpers.rs`). `wakes.rs` goes on with it.
 //! - A stop reaches everything beneath a message. It is saved for all of them at
 //!   once, and that ends those without a turn. The dispatcher tells the turns of
 //!   the others. A deadline that has passed is such a stop.
@@ -58,7 +60,8 @@ use ocean_agent_sdk::{
     AgentSessionId, AgentTurnId, AgentTurnRequest, AgentTurnResponse, AgentTurnStatus, OnRestart,
 };
 use ocean_core::{
-    PendingContinuation, PermissionStatus, PromptRequest, PromptResponse, RequestId, SessionId,
+    PendingContinuation, PermissionStatus, PromptRequest, PromptResponse, RequestId, SessionDetail,
+    SessionId,
 };
 use ocean_store::{
     DueMessages, Enqueued, RoomStoreError, SessionMessage, SessionMessageState,
@@ -76,6 +79,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
+    helpers,
     jobs::{Jobs, Place},
     pending_permissions_snapshot,
     turn_continuation::continuation_prompt,
@@ -101,6 +105,9 @@ const ENDED: &str = "message_ended";
 /// Why a message is not queued.
 const RECEIVER_FULL: &str = "receiver_full";
 const PARENT_ENDED: &str = "parent_ended";
+const TOO_DEEP: &str = "too_deep";
+const SENDER_FULL: &str = "sender_full";
+const CHAIN_FULL: &str = "chain_full";
 
 /// Reasons of a row's end that are not the turn's own.
 const CANCELLED: &str = SessionMessage::CANCELLED;
@@ -109,16 +116,16 @@ const BY_OCEAN: &str = "by_ocean";
 /// A restart cut the turn off, and it does not run again.
 const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// Nothing tells how far the turn got, so it does not run again.
-const UNKNOWN_OUTCOME: &str = "unknown_outcome";
+pub(crate) const UNKNOWN_OUTCOME: &str = "unknown_outcome";
 /// Admission refused a queued message in words that have no code.
 const NOT_ADMITTED: &str = "not_admitted";
 
 /// The most bytes a result keeps of the turn's text. The session has all of it.
-const RESULT_TEXT_LIMIT: usize = 32 * 1024;
+pub(crate) const RESULT_TEXT_LIMIT: usize = 32 * 1024;
 const LONGEST_WAIT_SECS: u64 = 55;
 const LONGEST_LIST: u32 = 200;
 /// The most messages that wait for one session.
-const MAX_QUEUED: u32 = 16;
+pub(crate) const MAX_QUEUED: u32 = 16;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RESULT_DAYS: u32 = 7;
@@ -226,7 +233,11 @@ pub(crate) enum Outcome {
         /// JSON for the row; `None` when only the session file knows the end.
         result: Option<String>,
         finished_ms: i64,
+        /// Its turn ended so. The message itself waits if something beneath it is open.
+        of_turn: bool,
     },
+    /// The wake that went on with it came to nothing, so it waits again.
+    PutBack,
     /// Admission refused before the turn existed: the row goes away.
     Refused,
 }
@@ -239,10 +250,11 @@ impl Outcome {
             reason: Some(reason.into()),
             result: None,
             finished_ms: Utc::now().timestamp_millis(),
+            of_turn: false,
         }
     }
 
-    fn interrupted(reason: &str) -> Self {
+    pub(crate) fn interrupted(reason: &str) -> Self {
         Self::ended(SessionMessageState::Interrupted, reason)
     }
 
@@ -270,6 +282,7 @@ impl Outcome {
             reason: reason.map(Into::into),
             result: Some(saved_result(turn, error)),
             finished_ms: Utc::now().timestamp_millis(),
+            of_turn: true,
         }
     }
 
@@ -281,12 +294,16 @@ impl Outcome {
         let reason = if is_code { code } else { NOT_ADMITTED };
         let turn = turn_failure(RequestId::nil(), SessionId::nil(), reason);
         let state = SessionMessageState::Failed;
-        Self::with_result(&turn, state, Some(reason), Some(refusal.into()))
+        let mut outcome = Self::with_result(&turn, state, Some(reason), Some(refusal.into()));
+        if let Self::Finished { of_turn, .. } = &mut outcome {
+            *of_turn = false;
+        }
+        outcome
     }
 }
 
 /// What a row keeps so that its turn can start later, or once more after a restart.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SavedRequest {
     /// The [`config_dir`] of the daemon that got the request. A daemon started on
     /// a copy of the database has another one and must not run the turn, which
@@ -298,16 +315,30 @@ pub(crate) struct SavedRequest {
     pub(crate) device: Option<String>,
     /// All that its turns may ever use, whatever the agent lists by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<String>>,
+    pub(crate) tools: Option<Vec<String>>,
+    /// The session that works on it is a helper of the one that sent it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) helper: bool,
     pub(crate) request: AgentTurnRequest,
+}
+
+impl SavedRequest {
+    /// Whether this daemon got the request.
+    pub(crate) fn is_of(&self, runtime: &AgentRuntime) -> bool {
+        self.config_dir == config_dir(runtime)
+    }
+
+    pub(crate) fn read(saved: Option<&str>) -> Option<Self> {
+        serde_json::from_str(saved?).ok()
+    }
+
+    fn json(&self) -> String {
+        serde_json::to_string(self).expect("turn request serializes")
+    }
 }
 
 /// Work that Ocean gives to a session. It starts once the session has nothing
 /// else to do.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "helpers and rooms will send it")
-)]
 pub(crate) struct NewTask {
     pub(crate) id: AgentTurnId,
     pub(crate) to_session: AgentSessionId,
@@ -322,11 +353,12 @@ pub(crate) struct NewTask {
 }
 
 /// A turn that works on a message and sends another one.
-#[cfg_attr(not(test), expect(dead_code, reason = "helpers will be sent by one"))]
 pub(crate) struct Sender {
     pub(crate) session_id: SessionId,
     pub(crate) turn_id: RequestId,
     pub(crate) message_id: AgentTurnId,
+    /// The message itself, if it is saved only now.
+    pub(crate) own: Option<SessionMessage>,
 }
 
 /// The folder with this daemon's sessions, whatever alias it was given.
@@ -365,8 +397,10 @@ fn after_restart(row: &SessionMessage, runtime: &AgentRuntime) -> Result<SavedRe
                     Some(_) => SessionMessageState::Failed,
                 },
                 reason: error.map(|error| PromptResponse::saved_stop_reason(error).into()),
-                result: None,
+                // Whoever sent the task reads its result from here.
+                result: row.from_session.map(|_| last_answer(session)),
                 finished_ms,
+                of_turn: true,
             });
         }
         turn = Some(recorded);
@@ -410,6 +444,15 @@ fn after_restart(row: &SessionMessage, runtime: &AgentRuntime) -> Result<SavedRe
         }
     };
     Ok(saved)
+}
+
+/// The result of a turn whose end only the session file tells.
+fn last_answer(session: &SessionDetail) -> String {
+    let answer = session.transcript.last();
+    let answer = answer.filter(|row| row.role == "assistant");
+    let mut turn = turn_failure(RequestId::nil(), session.id, "");
+    turn.stdout = answer.map(|row| row.text.clone()).unwrap_or_default();
+    saved_result(&turn, session.last_turn_error.clone())
 }
 
 /// What a row keeps of how its turn ended. The stop reason is the runtime's
@@ -583,9 +626,17 @@ impl SessionMessages {
                     reason,
                     result,
                     finished_ms,
+                    of_turn,
                 } => {
                     let (reason, result) = (reason.as_deref(), result.as_deref());
-                    let beneath = store.finish(id.0, state, reason, result, finished_ms)?;
+                    let beneath = match of_turn {
+                        true => store.end_turn(id.0, state, reason, result, finished_ms)?,
+                        false => store.finish(id.0, state, reason, result, finished_ms)?,
+                    };
+                    messages.pass_on(&beneath);
+                }
+                Outcome::PutBack => {
+                    let beneath = store.put_back(id.0, Utc::now().timestamp_millis())?;
                     messages.pass_on(&beneath);
                 }
                 Outcome::Refused => store.delete(id.0)?,
@@ -597,10 +648,6 @@ impl SessionMessages {
     }
 
     /// Queue work for a session. The error says why it is not queued.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "helpers and rooms will send it")
-    )]
     pub(crate) async fn enqueue(
         self: &Arc<Self>,
         task: NewTask,
@@ -618,13 +665,21 @@ impl SessionMessages {
             config_dir: config_dir(runtime),
             device: task.device,
             tools: task.tools,
+            helper: task.sender.is_some(),
             request,
         };
+        // The turns after the first one have a text of their own.
+        let settings = task.sender.is_some().then(|| {
+            let mut settings = body.clone();
+            settings.request.prompt.clear();
+            settings.json()
+        });
         let sender = task.sender.as_ref();
         let row = SessionMessage {
             body_hash,
             from_label: client_type.unwrap_or_else(|| UNKNOWN_CLIENT.into()),
-            body: Some(serde_json::to_string(&body).expect("turn request serializes")),
+            body: Some(body.json()),
+            settings,
             from_session: sender.map(|sender| sender.session_id),
             from_turn: sender.map(|sender| sender.turn_id),
             parent_id: sender.map(|sender| sender.message_id.0),
@@ -632,9 +687,13 @@ impl SessionMessages {
             not_before_ms: task.not_before_ms,
             ..SessionMessage::new(id.0, to_session, Utc::now().timestamp_millis())
         };
+        let own = task.sender.and_then(|sender| sender.own);
         let messages = Arc::clone(self);
         let enqueued = self.with_store(move |store| {
-            let enqueued = store.enqueue(&row, MAX_QUEUED)?;
+            let enqueued = match row.from_session {
+                Some(_) => store.send(&row, own.as_ref(), &helpers::LIMITS)?,
+                None => store.enqueue(&row, MAX_QUEUED)?,
+            };
             messages.news.notify_one();
             Ok(enqueued)
         });
@@ -642,6 +701,9 @@ impl SessionMessages {
             Ok(Enqueued::Saved) => Ok(()),
             Ok(Enqueued::ReceiverFull) => Err(RECEIVER_FULL),
             Ok(Enqueued::ParentEnded) => Err(PARENT_ENDED),
+            Ok(Enqueued::TooDeep) => Err(TOO_DEEP),
+            Ok(Enqueued::SenderFull) => Err(SENDER_FULL),
+            Ok(Enqueued::ChainFull) => Err(CHAIN_FULL),
             Err(error) => {
                 tracing::warn!(message_id = %id, %error, "could not queue a message");
                 Err(NOT_SAVED)
@@ -721,6 +783,9 @@ impl SessionMessages {
         self.with_store(move |store| {
             let due = store.due(Utc::now().timestamp_millis())?;
             messages.pass_on(&due.stopped);
+            if due.ended {
+                messages.changed.notify_waiters();
+            }
             Ok(due)
         })
         .await
@@ -794,10 +859,24 @@ impl SessionMessages {
         runtime: &Arc<AgentRuntime>,
     ) -> Option<SavedRequest> {
         let id = AgentTurnId(row.id);
+        let wake = row.to_session.filter(|_| row.woken);
+        let turn = row.turn_id;
         let runtime = Arc::clone(runtime);
         let decided = tokio::task::spawn_blocking(move || after_restart(&row, &runtime)).await;
         match decided.unwrap_or_else(|_| Err(Outcome::interrupted(UNKNOWN_OUTCOME))) {
             Ok(request) => Some(request),
+            // After a wake that was cut off comes another one.
+            Err(Outcome::Finished {
+                state: SessionMessageState::Interrupted,
+                ..
+            }) if wake.is_some() => {
+                let session = wake.unwrap_or_default();
+                if let Err(error) = self.wake_again(session, turn).await {
+                    tracing::warn!(message_id = %id, %error, "results may come with the next turn");
+                }
+                self.end(id, Outcome::PutBack).await;
+                None
+            }
             Err(outcome) => {
                 self.end(id, outcome).await;
                 None
@@ -841,6 +920,7 @@ impl SessionMessages {
             start: Start::Resumed,
             tools: request.tools.clone(),
             unattended: request.request.on_restart.is_some(),
+            helper: request.helper,
             _admission: admission,
         };
         Some((request, claim))
@@ -858,11 +938,9 @@ impl SessionMessages {
         let Some(row) = row.filter(|row| row.state == SessionMessageState::Queued) else {
             return Ok(None);
         };
-        let body = row.body.as_deref().unwrap_or_default();
-        let saved = serde_json::from_str(body).ok();
+        let saved = SavedRequest::read(row.body.as_deref());
         // On a copy of the database it is not this daemon's to run.
-        let own = |saved: &SavedRequest| saved.config_dir == config_dir(runtime);
-        let Some(saved) = saved.filter(own) else {
+        let Some(saved) = saved.filter(|saved| saved.is_of(runtime)) else {
             self.end(id, Outcome::interrupted(UNKNOWN_OUTCOME)).await;
             return Ok(None);
         };
@@ -875,9 +953,31 @@ impl SessionMessages {
             },
             tools: saved.tools.clone(),
             unattended: true,
+            helper: saved.helper,
             _admission: admission,
         };
         Ok(Some((saved, claim)))
+    }
+
+    /// The right to go on with a message in this turn, for which a wake has begun
+    /// ([`SessionMessageStore::begin_wake`]). `task` has the settings of a helper's; the
+    /// message of a chat takes those of the chat.
+    pub(crate) async fn claim_wake(
+        self: &Arc<Self>,
+        id: AgentTurnId,
+        turn_id: AgentTurnId,
+        task: Option<&SavedRequest>,
+    ) -> MessageClaim {
+        MessageClaim {
+            messages: Arc::clone(self),
+            id,
+            turn_id,
+            start: Start::Woken,
+            tools: task.and_then(|task| task.tools.clone()),
+            unattended: task.is_some(),
+            helper: task.is_some(),
+            _admission: self.admission(id).await,
+        }
     }
 
     /// The turn of a message that was asked to stop. Waits while it is being
@@ -986,6 +1086,7 @@ impl SessionMessages {
                     reason,
                     result,
                     finished_ms,
+                    ..
                 }),
             ) => {
                 (row.state, row.reason, row.result) = (state, reason, result);
@@ -1049,6 +1150,7 @@ impl SessionMessages {
                 }),
                 tools: None,
                 unattended: false,
+                helper: false,
                 _admission: admission,
             }),
         }
@@ -1109,7 +1211,7 @@ fn goes_on(request: &AgentTurnRequest) -> bool {
 
 /// What is saved of a request that [`goes_on`]. Leaves out the caller's pictures:
 /// an empty list tells that there were some.
-fn resumable(request: &AgentTurnRequest) -> Option<Box<AgentTurnRequest>> {
+pub(crate) fn resumable(request: &AgentTurnRequest) -> Option<Box<AgentTurnRequest>> {
     if !goes_on(request) {
         return None;
     }
@@ -1140,6 +1242,7 @@ pub(crate) struct MessageClaim {
     /// See [`SavedRequest`].
     tools: Option<Vec<String>>,
     unattended: bool,
+    helper: bool,
     _admission: OwnedMutexGuard<()>,
 }
 
@@ -1151,6 +1254,8 @@ enum Start {
     Queued { resume: bool },
     /// One more, after a restart.
     Resumed,
+    /// One more, for the results of what an earlier one sent. Its row has it already.
+    Woken,
 }
 
 struct NewMessage {
@@ -1168,6 +1273,11 @@ impl MessageClaim {
     /// program. A person still has the chat of the message.
     pub(crate) fn unattended(&self) -> bool {
         self.unattended
+    }
+
+    /// Whether the turn is one of a helper, on a task of another session.
+    pub(crate) fn helper(&self) -> bool {
+        self.helper
     }
 
     pub(crate) fn message_id(&self) -> AgentTurnId {
@@ -1207,6 +1317,7 @@ impl MessageClaim {
                 Start::New(_) => Outcome::Refused,
                 Start::Queued { .. } => Outcome::not_admitted(TURN_ADMISSION_FAILED),
                 Start::Resumed => Outcome::interrupted(DAEMON_RESTARTED),
+                Start::Woken => Outcome::PutBack,
             },
             // There is no row to settle yet.
             settled: true,
@@ -1218,6 +1329,7 @@ impl MessageClaim {
                     config_dir: config_dir(runtime),
                     device,
                     tools: None,
+                    helper: false,
                     request: AgentTurnRequest {
                         session_id: admitted.session_id.map(AgentSessionId),
                         create_if_missing: admitted.create_if_missing,
@@ -1234,8 +1346,7 @@ impl MessageClaim {
                     from_label: client_type.unwrap_or(UNKNOWN_CLIENT).to_owned(),
                     state: SessionMessageState::Running,
                     started_ms: Some(now),
-                    body: body
-                        .map(|body| serde_json::to_string(&body).expect("turn request serializes")),
+                    body: body.map(|body| body.json()),
                     ..SessionMessage::new(id, admitted.session_id, now)
                 };
                 let insert = move |store: &SessionMessageStore| store.insert(&row).map(|()| true);
@@ -1249,6 +1360,10 @@ impl MessageClaim {
             Start::Resumed => {
                 let resume = move |store: &SessionMessageStore| store.resume(id, turn_id, now);
                 self.messages.with_store(resume).await
+            }
+            Start::Woken => {
+                let is_woken = move |store: &SessionMessageStore| store.is_woken(id, turn_id);
+                self.messages.with_store(is_woken).await
             }
         };
         self.messages.changed.notify_waiters();
@@ -1280,6 +1395,62 @@ pub(crate) struct RunningMessage {
 }
 
 impl RunningMessage {
+    /// Send this task for a turn, and get the message of that turn, which is saved with
+    /// it. The error says why nothing was saved.
+    pub(crate) async fn begin_with(
+        messages: &Arc<SessionMessages>,
+        task: NewTask,
+        runtime: &AgentRuntime,
+    ) -> Result<Option<Self>, &'static str> {
+        let own = task.sender.as_ref().and_then(|sender| sender.own.as_ref());
+        let own = own.map(|own| (AgentTurnId(own.id), own.turn_id));
+        // From now on a stop of the turn finds the message.
+        if let Some((id, turn_id)) = own {
+            lock(&messages.unfinished).insert(id, Some(turn_id));
+        }
+        let sent = messages.enqueue(task, runtime).await;
+        if let (Some((id, _)), Err(_)) = (own, sent) {
+            messages.release(id);
+        }
+        sent?;
+        Ok(own.map(|(id, _)| Self {
+            messages: Arc::clone(messages),
+            id,
+            refusal: Outcome::interrupted(DAEMON_RESTARTED),
+            settled: false,
+        }))
+    }
+
+    pub(crate) fn id(&self) -> AgentTurnId {
+        self.id
+    }
+
+    /// The row of a turn that has none yet. `request` is what a restart goes on with.
+    pub(crate) fn row(
+        session: SessionId,
+        turn: RequestId,
+        client: &str,
+        request: Option<AgentTurnRequest>,
+        device: Option<String>,
+        runtime: &AgentRuntime,
+    ) -> SessionMessage {
+        let now = Utc::now().timestamp_millis();
+        let body = request.map(|request| SavedRequest {
+            config_dir: config_dir(runtime),
+            device,
+            tools: None,
+            helper: false,
+            request,
+        });
+        SessionMessage {
+            from_label: client.to_owned(),
+            state: SessionMessageState::Running,
+            started_ms: Some(now),
+            body: body.map(|body| body.json()),
+            ..SessionMessage::new(turn, Some(session), now)
+        }
+    }
+
     pub(crate) async fn finish(&mut self, result: &PromptResponse) {
         let mut outcome = Outcome::of(result);
         if !result.ok && result.stop_reason == CANCELLED {
@@ -1390,8 +1561,9 @@ async fn show(state: &AppState, id: AgentTurnId) -> Result<Value, ReadError> {
     message["rev"] = json!(rev(&row, &pending));
     message["question"] = Value::Null;
     message["permissions"] = json!(pending);
-    message["result"] = row
-        .result
+    // A message that waits has only what its last turn said.
+    let result = row.result.filter(|_| row.finished_ms.is_some());
+    message["result"] = result
         .and_then(|result| serde_json::from_str(&result).ok())
         .unwrap_or_default();
     if !message["result"]["error"].is_null() {
@@ -3598,6 +3770,8 @@ mod tests {
             .map(|row| (row[0], row[1].to_string()))
             .collect();
         let kib = RESULT_TEXT_LIMIT / 1024;
+        let [time, longest] =
+            [helpers::TASK_TIME, helpers::LONGEST_TASK_TIME].map(|time| time.as_secs() / 3_600);
         let [first, second, third] = ocean_store::WAKE_AGAIN_AFTER_MINUTES;
         let limits = [
             ("Text in a result", format!("{kib} KiB")),
@@ -3609,6 +3783,17 @@ mod tests {
             (
                 "Turn slots kept free for people",
                 DISPATCH_RESERVED_SLOTS.to_string(),
+            ),
+            ("Depth of a chain", helpers::LIMITS.depth.to_string()),
+            ("Open tasks of one sender", helpers::LIMITS.open.to_string()),
+            ("Tasks in one chain", helpers::LIMITS.chain.to_string()),
+            (
+                "Text of a task from an agent",
+                format!("{} KiB", helpers::TASK_BYTES / 1024),
+            ),
+            (
+                "Time for a task from an agent",
+                format!("{time} h, at most {longest} h"),
             ),
             (
                 "More tries to wake a session",

@@ -1412,6 +1412,30 @@ Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, becau
 systemd otherwise kills everything that a service started; launchd leaves them alone.
 A command that is still running when the computer shuts down is `lost`.
 
+### Helpers
+
+In the terminal, Zed and the Surface clients an agent can give a task to a helper: a
+session of its own that works beside the chat and reports back. Ocean then goes on with
+the chat by itself, except in Zed, where the result comes with your next message. The
+tool for it, `session_send`, exists only while an agent is installed that can be one:
+
+```toml
+# <agents root>/reader/agent.toml
+description = "Finds things in the code"
+tools = ["read", "ls", "glob", "grep", "bash"]
+```
+
+**A helper only reads**, whatever its agent lists: no tool that writes, sends something
+out or uses the web. It gets `bash` only with `skip-all` permissions, and there only for
+commands that read. It never has a tool that the chat lacks, and nobody is asked anything
+while it works. Each helper is an ordinary use of its model, so it costs like a chat.
+
+Stop ends the helpers with the turn, and `/stop` in the terminal ends them when no turn
+runs. `GET /v1/messages` lists their tasks: `parent_id` is the message of the chat, which
+is `waiting` meanwhile, and `session_id` the chat of the helper.
+[Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)
+the numbers.
+
 ### Permission decision
 
 When the daemon emits a permission request, post a decision to:

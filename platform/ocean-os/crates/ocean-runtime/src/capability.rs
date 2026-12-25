@@ -629,7 +629,7 @@ impl CapabilityProvider for BuiltinProvider {
                     _ => {}
                 }
             }
-            if let Some(jobs) = &ctx.jobs {
+            if let Some(jobs) = ctx.jobs.as_ref().filter(|jobs| jobs.are_there()) {
                 tools.push(Arc::new(crate::tools::jobs::JobsTool::new(jobs.clone())));
             }
             // Hashline profile: offer the content-anchored edit tool, sharing the

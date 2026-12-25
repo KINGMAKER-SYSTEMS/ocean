@@ -620,6 +620,9 @@ transcripts by session id.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
   Legacy `with_tool_allowlist` ignores an empty list and never widens; an
   unknown name in either allowlist refuses the turn.
+  `with_session_tools` adds what sends work to other sessions. Unlike extra tools it does
+  not keep a chat from a native CLI route, which goes without them. `reading_only` holds
+  the turn of a helper to `ocean_runtime::reading`, whatever its lists say.
   `with_strict_tool_allowlist` instead captures an exact-name ceiling applied
   after ambient, extra and admitted Room tools; empty/zero-match fails before
   inference with a fixed error ineligible for provider fallback. The ceiling

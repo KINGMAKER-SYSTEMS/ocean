@@ -1,9 +1,11 @@
-//! A chat goes on by itself when something that it waited for has ended.
+//! A chat goes on by itself when something that it waited for has ended: a job, or a
+//! task of one of its helpers (`helpers.rs`).
 //!
 //! `ocean-store/src/wakes.rs` says which chat is owed a wake and when. The dispatcher
 //! brings it here with a turn slot and the lease of the session. The turn that begins
 //! takes the results as any turn does, from [`Jobs`](super::jobs::Jobs), and this
-//! module only says why it runs.
+//! module only says why it runs. It goes on with the message that waits for them, so
+//! what it sends counts in the same chain and a stop finds it.
 //!
 //! - Only the chat of a person is woken who sees it (`Client::woken`), on the settings of its last turn: folder,
 //!   agent, model and connected device. Nothing is approved with it. A call that needs
@@ -14,18 +16,24 @@
 //!   Ocean cut off is followed by another one: the next daemon does not continue the
 //!   turn itself ([`turn_continuation`]).
 //! - What a chat is not woken for comes with its next turn.
+//! - A helper that waits for helpers of its own is woken too, with the settings that
+//!   were saved with its task. It has nobody to ask and no next turn: when it cannot go
+//!   on, its task ends and its sender hears why.
+
+use std::sync::Arc;
 
 use chrono::Utc;
 use ocean_agent::{RestingChat, SessionOperationLease};
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequest};
 use ocean_core::{clients, wake, PromptResponse, RequestId, SessionId, TURN_ORIGIN_ROOM};
-use ocean_store::{SessionMessage, Wake};
+use ocean_store::{SessionMessage, Wake, WakeTurn};
 use serde_json::json;
 use tokio::task::spawn_blocking;
 
 use super::{
+    helpers,
     jobs::{lists_jobs, result_text},
-    session_messages::SessionMessages,
+    session_messages::{MessageClaim, Outcome, SavedRequest, SessionMessages, UNKNOWN_OUTCOME},
     turn_agent::resolve_turn_agent,
     turn_continuation,
     turn_limiter::TurnPermit,
@@ -63,26 +71,48 @@ pub(crate) async fn wake(
             return false;
         }
     };
-    let (request, device, lease) = begun;
-    match turn_continuation::admit(&state, request, permit, lease, None, device).await {
+    let Begun {
+        request,
+        device,
+        lease,
+        claim,
+    } = begun;
+    let message = claim.as_ref().map(MessageClaim::message_id);
+    match turn_continuation::admit(&state, request, permit, lease, claim, device).await {
         Ok(turn_id) => tracing::info!(%session, %turn_id, "woke a chat"),
         // The next try is planned already.
-        Err(refusal) => tracing::warn!(%session, refusal, "a chat could not be woken"),
+        Err(refusal) => {
+            tracing::warn!(%session, refusal, "a chat could not be woken");
+            if let Some(message) = message {
+                state.session_messages.end(message, Outcome::PutBack).await;
+            }
+        }
     }
     true
 }
 
-type Begun = (AgentTurnRequest, Option<String>, SessionOperationLease);
+/// A wake that only has to be admitted.
+struct Begun {
+    request: AgentTurnRequest,
+    device: Option<String>,
+    lease: SessionOperationLease,
+    /// The message that waited, if one did.
+    claim: Option<MessageClaim>,
+}
 
 async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result<Option<Begun>> {
     let session = lease.session_id();
     let messages = &state.session_messages;
+    let task = messages.with_store(move |store| store.waiting_task(session));
+    if let Some(task) = task.await? {
+        return begin_task(state, lease, task).await;
+    }
     let stopped = messages.with_store(move |store| store.stopped_at(session));
     let stopped = stopped.await?;
     let runtime = state.runtime.clone();
     let looked = spawn_blocking(move || {
         let chat = match runtime.resting_chat(&lease) {
-            Ok(Some(chat)) => may_wake(&chat, stopped).map(|()| chat),
+            Ok(Some(chat)) => may_wake(&chat, stopped).map(|hears_jobs| (chat, hears_jobs)),
             Ok(None) => Err("there is no chat"),
             Err(error) => {
                 tracing::warn!(%error, "a chat that is owed a result is unreadable");
@@ -92,7 +122,7 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
         (chat, lease)
     });
     let (chat, lease) = looked.await?;
-    let chat = match chat {
+    let (chat, hears_jobs) = match chat {
         Ok(chat) => chat,
         Err(reason) => {
             tracing::info!(%session, reason, "a chat is not woken");
@@ -100,11 +130,15 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
             return Ok(None);
         }
     };
-    let now = Utc::now().timestamp_millis();
-    let wake = messages.with_store(move |store| store.begin_wake(session, now));
-    let Some(wake) = wake.await? else {
+    let turn = WakeTurn {
+        id: RequestId::new_v4(),
+        task: None,
+        hears_jobs,
+    };
+    let Some(wake) = messages.begin_wake(session, turn).await? else {
         return Ok(None);
     };
+    let claim = claim(messages, &wake, turn, None).await;
     let RestingChat {
         turn, cwd, wakes, ..
     } = chat;
@@ -119,12 +153,81 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
         require_named_agent: turn.agent_strict,
         ..Default::default()
     };
-    Ok(Some((request, turn.device, lease)))
+    Ok(Some(Begun {
+        request,
+        device: turn.device,
+        lease,
+        claim,
+    }))
 }
 
-/// Whether a chat may go on by itself, or why it may not. `stopped` is when somebody
-/// last stopped it.
-fn may_wake(chat: &RestingChat, stopped: Option<i64>) -> Result<(), &'static str> {
+/// The same for a helper that waits for its own helpers.
+async fn begin_task(
+    state: &AppState,
+    lease: SessionOperationLease,
+    task: SessionMessage,
+) -> anyhow::Result<Option<Begun>> {
+    let messages = &state.session_messages;
+    let id = AgentTurnId(task.id);
+    let settings = SavedRequest::read(task.settings.as_deref());
+    // On a copy of the database it is not this daemon's to run.
+    let Some(settings) = settings.filter(|settings| settings.is_of(&state.runtime)) else {
+        messages
+            .end(id, Outcome::interrupted(UNKNOWN_OUTCOME))
+            .await;
+        return Ok(None);
+    };
+    let is_gone = |device: &str| !state.devices.is_connected(device);
+    let gone = match resolve_turn_agent(settings.request.agent.as_deref(), true) {
+        Err(reason) => Some(reason),
+        Ok(_) if settings.device.as_deref().is_some_and(is_gone) => {
+            Some("device_not_connected".into())
+        }
+        Ok(_) => None,
+    };
+    if let Some(reason) = gone {
+        tracing::warn!(message_id = %id, reason, "a helper cannot go on");
+        messages.end(id, Outcome::not_admitted(&reason)).await;
+        return Ok(None);
+    }
+    let turn = WakeTurn {
+        id: RequestId::new_v4(),
+        task: Some(task.id),
+        hears_jobs: false,
+    };
+    let Some(wake) = messages.begin_wake(lease.session_id(), turn).await? else {
+        return Ok(None);
+    };
+    let claim = claim(messages, &wake, turn, Some(&settings)).await;
+    let request = AgentTurnRequest {
+        prompt: message(&wake, false),
+        client_type: Some(CLIENT.into()),
+        create_if_missing: false,
+        title: None,
+        ..settings.request
+    };
+    Ok(Some(Begun {
+        request,
+        device: settings.device,
+        lease,
+        claim,
+    }))
+}
+
+async fn claim(
+    messages: &Arc<SessionMessages>,
+    wake: &Wake,
+    turn: WakeTurn,
+    task: Option<&SavedRequest>,
+) -> Option<MessageClaim> {
+    let id = AgentTurnId(wake.message?);
+    let turn = AgentTurnId(turn.id);
+    Some(messages.claim_wake(id, turn, task).await)
+}
+
+/// Whether a chat may go on by itself, or why it may not. If it may, then whether it
+/// hears of its jobs. `stopped` is when somebody last stopped it.
+fn may_wake(chat: &RestingChat, stopped: Option<i64>) -> Result<bool, &'static str> {
     let turn = &chat.turn;
     if !clients::client(chat.client_type.as_deref()).woken {
         return Err("no person would see it");
@@ -140,18 +243,19 @@ fn may_wake(chat: &RestingChat, stopped: Option<i64>) -> Result<(), &'static str
     }
     let agent = resolve_turn_agent(turn.agent.as_deref(), turn.agent_strict);
     let agent = agent.map_err(|_| "its agent is gone")?;
-    if !agent.tool_allowlist.as_deref().is_none_or(lists_jobs) {
-        return Err("its agent has no jobs");
-    }
-    Ok(())
+    Ok(agent.tool_allowlist.as_deref().is_none_or(lists_jobs))
 }
 
 /// The message that begins the turn. People see its first line.
 fn message(wake: &Wake, is_last: bool) -> String {
-    let results = wake.results.iter();
-    // The first line about a job is Ocean's own.
-    let ended = results.map(|row| result_text(row.result.as_deref().unwrap_or_default()));
-    let mut ended = ended.map(|text| text.lines().next().unwrap_or_default().to_owned());
+    let mut ended = wake.results.iter().map(|row| {
+        if row.kind != SessionMessage::JOB {
+            return helpers::ended_line(row);
+        }
+        // The first line about a job is Ocean's own.
+        let text = result_text(row.result.as_deref().unwrap_or_default());
+        text.lines().next().unwrap_or_default().to_owned()
+    });
     let mut why = ended.by_ref().take(NAMED).collect::<Vec<_>>().join(" ");
     match ended.count() {
         0 => {}
@@ -231,6 +335,12 @@ pub(crate) async fn ended(
 }
 
 impl SessionMessages {
+    async fn begin_wake(&self, session: SessionId, turn: WakeTurn) -> anyhow::Result<Option<Wake>> {
+        let now = Utc::now().timestamp_millis();
+        self.with_store(move |store| store.begin_wake(session, turn, now))
+            .await
+    }
+
     /// See [`ocean_store::SessionMessageStore::let_rest`].
     async fn let_rest(&self, session: SessionId) -> anyhow::Result<()> {
         self.with_store(move |store| store.let_rest(session)).await

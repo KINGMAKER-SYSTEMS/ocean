@@ -48,6 +48,18 @@ struct Fixture {
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
+fn new_turn(session: SessionId, message: Option<RequestId>) -> NewTurn {
+    NewTurn {
+        session,
+        turn: RequestId::new_v4(),
+        message,
+        device: None,
+        inbox: Arc::default(),
+        hears_jobs: true,
+        runs_commands: true,
+    }
+}
+
 impl Fixture {
     async fn new() -> Self {
         let guard = process_env_guard_async().await;
@@ -92,11 +104,7 @@ impl Fixture {
 
     /// A turn of `chat`, which works on `message` if on any.
     fn turn(&self, chat: SessionId, message: Option<RequestId>) -> Arc<dyn JobHost> {
-        let turn = RequestId::new_v4();
-        let host = self
-            .jobs()
-            .of_turn(true, chat, turn, message, None, Arc::default());
-        host.unwrap()
+        self.jobs().of_turn(new_turn(chat, message))
     }
 
     fn bash(&self, turn: &Arc<dyn JobHost>) -> BashTool {
@@ -298,10 +306,11 @@ async fn a_turn_without_jobs_of_its_own_gets_the_results_of_others() {
     let turn = fixture.turn(fixture.chat, None);
     let number = fixture.start(&turn, "echo done").await;
     fixture.ended(number).await;
-    let id = RequestId::new_v4();
-    let jobs = fixture.jobs();
-    let guest = jobs.of_turn(false, fixture.chat, id, None, None, Arc::default());
-    let guest = guest.unwrap();
+    let guest = NewTurn {
+        runs_commands: false,
+        ..new_turn(fixture.chat, None)
+    };
+    let guest = fixture.jobs().of_turn(guest);
     assert!(!guest.runs_commands() && turn.runs_commands());
     assert!(guest.news().await.is_some());
     assert!(guest.list().await.unwrap().contains("job 1: "));

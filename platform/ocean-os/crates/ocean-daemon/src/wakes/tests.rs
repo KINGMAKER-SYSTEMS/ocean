@@ -478,8 +478,13 @@ async fn a_wake_that_no_model_answered_is_tried_again_and_brings_nothing_twice()
     // A minute later. The chat has the result already.
     let chat = fixture.chat;
     let minute = Utc::now().timestamp_millis() + 120_000;
+    let turn = WakeTurn {
+        id: RequestId::new_v4(),
+        task: None,
+        hears_jobs: true,
+    };
     let wake = fixture
-        .store(move |store| store.begin_wake(chat, minute))
+        .store(move |store| store.begin_wake(chat, turn, minute))
         .await;
     let text = message(&wake.unwrap(), false);
     assert!(text.contains("got no answer"), "{text}");
