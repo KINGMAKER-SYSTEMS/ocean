@@ -469,9 +469,12 @@ impl Connect {
     }
 
     fn ask_for_number(&mut self, device: Asking) {
-        if device.machine.is_some() {
-            self.what = For::Machine;
-        }
+        // Another window may have made a code of the other kind meanwhile.
+        self.what = match self.what {
+            _ if device.machine.is_some() => For::Machine,
+            For::Machine => For::Device(None),
+            phone => phone,
+        };
         self.go(Step::Number {
             device,
             typed: String::new(),

@@ -482,6 +482,34 @@ async fn a_machine_that_was_not_connected_says_why_and_esc_stops_one() {
 }
 
 #[tokio::test]
+async fn a_phone_that_asks_a_window_for_machines_is_asked_about_as_a_phone() {
+    let (mut fixture, _) = Fixture::with_machine().await;
+    // Another window makes a code for a phone, and the phone uses it.
+    let now = devices(waiting(), ends_in(10));
+    fixture.daemon.answers("GET /v1/devices", now);
+    fixture.announce();
+    fixture.until("This code no longer counts.").await;
+    fixture.type_in("\n");
+    let card = fixture.until("iPhone, signed in as").await;
+    assert!(card.contains("CONNECT A PHONE OR LAPTOP"), "{card}");
+    fixture.type_in("42\n");
+    let card = fixture.card();
+    assert!(card.contains("What may iPhone do?"), "{card}");
+    fixture.type_in("2");
+    let device = json!({
+        "id": DEVICE, "name": "iPhone", "send": false, "sign_in": ANA,
+        "last_seen_at": ends_in(0), "ends_at": ends_in(9),
+    });
+    let connected = json!({ "ok": true, "device": device });
+    fixture.daemon.answers(DECISION, connected);
+    fixture.daemon.asked();
+    fixture.type_in("\n");
+    fixture.until("iPhone is connected.").await;
+    let yes = json!({ "number": 42, "send": false, "name": "iPhone" });
+    assert_eq!(fixture.daemon.asked(), [(DECISION.to_string(), yes)]);
+}
+
+#[tokio::test]
 async fn a_machine_needs_no_web_app_and_an_old_ocean_says_so() {
     let mut fixture = Fixture::new().await;
     let health = json!({
