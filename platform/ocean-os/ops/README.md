@@ -899,6 +899,10 @@ in the log says so. The updater's `state.json` has `web_app`, which says whether
 last build has the app inside; `GET /health` says it for the running daemon. An updater
 that was installed before this needs `ops/install-ocean-daemon-update.sh` once.
 
+If the installed daemon has no app, install the tools and run `install-ocean-daemon.sh`
+again: it replaces the program of the same commit. It never replaces one by a build
+without the app. The updater adds the app with the next version of `main`.
+
 To put the app into a daemon by hand:
 
 ```bash

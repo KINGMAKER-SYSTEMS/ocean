@@ -7,11 +7,13 @@ fixture executables; file operations remain real inside one temporary directory.
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SOURCE = Path(__file__).with_name("install-ocean-daemon.sh")
@@ -70,7 +72,7 @@ elif name == "cargo":
     target = pathlib.Path(args[args.index("--target-dir") + 1]) / "release/ocean-daemon"
     target.parent.mkdir(parents=True, exist_ok=True)
     app = b"# app\n" if "OCEAN_WEB_BUNDLE" in os.environ else b""
-    target.write_bytes(b"#!/bin/sh\nexit 0\n" + app)
+    target.write_bytes(b"#!/bin/sh\necho ocean-daemon 111111111111\n" + app)
     target.chmod(0o755)
     end()
 elif name == "launchctl":
@@ -237,12 +239,31 @@ class InstallerFixture(unittest.TestCase):
                 result[str(path)] = None
         return result
 
-    def run_install(self, scenario="success"):
+    def prepare(self, scenario="success"):
         self.state["scenario"] = scenario
         self.state_file.write_text(json.dumps(self.state))
         env = dict(os.environ)
         env["OCEAN_INSTALL_FIXTURE_HOME"] = str(self.fixture_home)
         env["CARGO_TARGET_DIR"] = str(self.root / "wrong inherited target")
+        return env
+
+    def write_web_build(self, commands):
+        script = self.repo / "packaging/build-web-bundle.sh"
+        script.write_text(f"#!/bin/bash\n{commands}\n")
+        script.chmod(0o755)
+
+    def assert_ends(self, pid):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail(f"process {pid} still runs")
+
+    def run_install(self, scenario="success"):
+        env = self.prepare(scenario)
         completed = subprocess.run(["bash", str(self.script)], env=env, capture_output=True,
                                    text=True, timeout=20)
         self.state = json.loads(self.state_file.read_text())
@@ -279,12 +300,10 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(self.plist.read_text(), f"<plist>{self.fixture_home}</plist>\n")
 
     def test_the_web_app_goes_into_the_daemon_if_it_can_be_built(self):
-        script = self.repo / "packaging/build-web-bundle.sh"
         installed = self.libexec / f"ocean-daemon-{NEW_SHA}"
         for commands, app in (("exit 3", False), ('mkdir "$1"; exit 1', False), ('mkdir "$1"', True)):
             with self.subTest(commands=commands):
-                script.write_text(f"#!/bin/bash\n{commands}\n")
-                script.chmod(0o755)
+                self.write_web_build(commands)
                 installed.unlink(missing_ok=True)
                 self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
                 result = self.run_install()
@@ -292,6 +311,63 @@ class InstallerFixture(unittest.TestCase):
                 self.assertEqual(b"# app" in installed.read_bytes(), app)
                 self.assertEqual("building the daemon without the web app" in self.last_output, not app)
                 self.assertEqual(list(self.libexec.glob(".install.*")), [])
+
+    def test_installing_a_commit_again_adds_the_web_app_and_never_loses_it(self):
+        installed = self.libexec / f"ocean-daemon-{NEW_SHA}"
+        for commands, app, kept in (("exit 3", False, False), ('mkdir "$1"', True, False),
+                                    ("exit 3", True, True), ('mkdir "$1"', True, False)):
+            with self.subTest(commands=commands, app=app):
+                self.write_web_build(commands)
+                result = self.run_install()
+                self.assertEqual(result.returncode, 0, self.last_output)
+                self.assertEqual(b"# app" in installed.read_bytes(), app)
+                self.assertEqual("keeping the program of this commit" in self.last_output, kept)
+                self.assertEqual(os.readlink(self.current), str(installed))
+                self.assertEqual(self.state["running_rev"], NEW_REV)
+
+    def test_a_failed_install_brings_the_program_of_the_same_commit_back(self):
+        installed = self.libexec / f"ocean-daemon-{NEW_SHA}"
+        self.write_web_build("exit 3")
+        self.assertEqual(self.run_install().returncode, 0, self.last_output)
+        before = installed.read_bytes()
+        self.write_web_build('mkdir "$1"')
+        self.assertEqual(self.run_install("publication_failure").returncode, 31, self.last_output)
+        self.assertIn("previous installation restored", self.last_output)
+        self.assertEqual(installed.read_bytes(), before)
+        self.assertEqual(os.readlink(self.current), str(installed))
+        self.assertTrue(self.state["loaded"])
+
+    def test_ctrl_c_ends_the_web_build_and_the_installation(self):
+        self.write_web_build('/bin/sleep 60 & echo "building $!."; wait')
+        env = self.prepare()
+        installer, terminal = pty.fork()
+        if installer == 0:
+            os.execve("/bin/bash", ["bash", str(self.script)], env)
+        shown = b""
+        pressed = False
+        while True:
+            try:
+                read = os.read(terminal, 4096)
+            except OSError: # Linux says so when the other end is closed
+                break
+            if not read:
+                break
+            shown += read
+            if not pressed and re.search(rb"building \d+\.", shown):
+                os.write(terminal, b"\x03")
+                pressed = True
+        os.close(terminal)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(installer, 0)[1]), 130, shown)
+        self.assert_ends(int(re.search(rb"building (\d+)\.", shown)[1]))
+        self.assertFalse(any(call[0] == "cargo"
+                             for call in json.loads(self.state_file.read_text())["calls"]))
+        self.assertEqual(self.snapshot(), self.baseline)
+
+    def test_the_limit_ends_the_web_build_with_everything_it_started(self):
+        script = f'source "{HELPER}"; bounded 1 bash -c \'/bin/sleep 60 & echo $!; wait\''
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assert_ends(int(result.stdout))
 
     def test_prepublication_failures_leave_prior_installation_untouched(self):
         for scenario, code in (("fetch_failure", 12), ("old_main", 64), ("dirty", 64),
@@ -316,7 +392,7 @@ class InstallerFixture(unittest.TestCase):
 
     def test_reinstall_reuses_identical_artifact(self):
         destination = self.libexec / f"ocean-daemon-{NEW_SHA}"
-        destination.write_bytes(b"#!/bin/sh\nexit 0\n")
+        destination.write_bytes(b"#!/bin/sh\necho ocean-daemon 111111111111\n")
         destination.chmod(0o755)
         inode = destination.stat().st_ino
         result = self.run_install()

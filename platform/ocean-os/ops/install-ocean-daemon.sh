@@ -35,6 +35,7 @@ if [[ "$SOURCE_SHA" != "$(git -C "$REPO" rev-parse origin/main)" ]] ||
   exit 64
 fi
 
+DEST_BIN="$LIBEXEC/ocean-daemon-$SOURCE_SHA"
 mkdir -p "$LIBEXEC" "$(dirname "$PLIST_DST")" "$(dirname "$COMMAND_LINK")"
 LOCK="$LIBEXEC/.install-lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -42,6 +43,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   exit 75
 fi
 STAGE=""
+REPLACE=0
 PROMOTED=0
 SERVICE_TOUCHED=0
 UPDATE_TOUCHED=0
@@ -147,6 +149,7 @@ rollback() {
     launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
     wait_unloaded "$LABEL" || failed=1
   fi
+  if [[ "$REPLACE" == 1 ]]; then restore_path previous-binary "$DEST_BIN" || failed=1; fi
   restore_path previous-current "$LIBEXEC/current" || failed=1
   restore_path previous-launcher "$LIBEXEC/launch.sh" || failed=1
   restore_path previous-plist "$PLIST_DST" || failed=1
@@ -181,7 +184,7 @@ finish() {
   if [[ "$status" != 0 && "$PROMOTED" == 1 && "$COMMITTED" == 0 ]]; then
     rollback || retain=1
   fi
-  for path in "$LIBEXEC/current" "$LIBEXEC/launch.sh" "$PLIST_DST" "$COMMAND_LINK" \
+  for path in "$DEST_BIN" "$LIBEXEC/current" "$LIBEXEC/launch.sh" "$PLIST_DST" "$COMMAND_LINK" \
               "$UPDATE_SCRIPT_DST" "$UPDATE_HELPER_DST" "$UPDATE_PLIST_DST"; do
     rm -f "$path.install.$$"
   done
@@ -210,16 +213,23 @@ if [[ "$SOURCE_SHA" != "$BUILT_SHA" ]] || [[ -n "$BUILT_STATUS" ]]; then
 fi
 BIN="$REPO/target/release/ocean-daemon"
 [[ -x "$BIN" ]] || { echo "FATAL: build did not produce $BIN" >&2; exit 70; }
-DEST_BIN="$LIBEXEC/ocean-daemon-$SOURCE_SHA"
 install -m 0755 "$BIN" "$STAGE/binary"
-if [[ -e "$DEST_BIN" || -L "$DEST_BIN" ]]; then
-  if [[ -L "$DEST_BIN" || ! -f "$DEST_BIN" || ! -x "$DEST_BIN" ]] || ! cmp -s "$STAGE/binary" "$DEST_BIN"; then
-    echo "FATAL: immutable revision artifact already exists with different content: $DEST_BIN" >&2
-    exit 65
-  fi
-else
+if [[ ! -e "$DEST_BIN" && ! -L "$DEST_BIN" ]]; then
   # Hard-link creation cannot overwrite an existing artifact, even on a race.
   ln "$STAGE/binary" "$DEST_BIN"
+elif [[ -L "$DEST_BIN" || ! -f "$DEST_BIN" || ! -x "$DEST_BIN" ]]; then
+  echo "FATAL: the artifact of this revision is not a program: $DEST_BIN" >&2
+  exit 65
+elif ! cmp -s "$STAGE/binary" "$DEST_BIN"; then
+  # The same commit gives another program with the web app than without it.
+  if [[ "$("$DEST_BIN" --version 2>/dev/null)" != "ocean-daemon $EXPECTED_REV" ]]; then
+    echo "FATAL: the artifact of this revision is another program: $DEST_BIN" >&2
+    exit 65
+  elif [[ -d "$STAGE/web-app" ]]; then
+    REPLACE=1
+  else
+    echo "==> keeping the program of this commit that is installed already: this build has no web app" >&2
+  fi
 fi
 install -m 0755 "$REPO/deploy/ocean-daemon.sh" "$STAGE/launcher"
 # Escape replacement metacharacters in an operator home path.
@@ -287,6 +297,7 @@ else
   }
 fi
 
+if [[ "$REPLACE" == 1 ]]; then snapshot_path previous-binary "$DEST_BIN"; fi
 snapshot_path previous-current "$LIBEXEC/current"
 snapshot_path previous-launcher "$LIBEXEC/launch.sh"
 snapshot_path previous-plist "$PLIST_DST"
@@ -348,6 +359,7 @@ PROMOTED=1
 SERVICE_TOUCHED=1
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 wait_unloaded "$LABEL" || exit 75
+if [[ "$REPLACE" == 1 ]]; then publish_path "$STAGE/binary" "$DEST_BIN"; fi
 publish_path "$STAGE/current" "$LIBEXEC/current"
 publish_path "$STAGE/launcher" "$LIBEXEC/launch.sh"
 publish_path "$STAGE/plist" "$PLIST_DST"
