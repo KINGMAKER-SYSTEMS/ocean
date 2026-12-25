@@ -141,7 +141,7 @@ fn a_question_rings_once_is_read_whole_and_gets_each_answer() {
     daemon.lock().unwrap().ask(2, "make short");
     let screen = terminal.until("command: make short");
     assert!(screen.contains("Allow every bash call until this run ends"));
-    assert!(screen.contains("Run in ~"), "{screen}");
+    assert!(screen.contains("▎ Run in "), "{screen}");
     terminal.press("\x12");
     assert_eq!(decided(&terminal, 2)["decision"], "allow_session");
 

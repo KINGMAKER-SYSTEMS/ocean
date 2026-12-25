@@ -98,6 +98,8 @@ impl Terminal {
         command.env("PATH", "/usr/bin:/bin");
         command.env("TERM", "xterm-256color");
         command.env("NO_PROXY", "*");
+        // Not the AgentsWorld that may run on this computer.
+        command.env("AGENTSWORLD_URL", &url);
         command.args(["--url", &url]);
         command.args(prepare(&config));
         command.cwd(home.path());
