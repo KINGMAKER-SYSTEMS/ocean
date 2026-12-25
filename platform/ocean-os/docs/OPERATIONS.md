@@ -592,7 +592,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
-| The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
+| The approval mode, the last model and what you took off the list of what needs you (`permission_mode_pref`, `yolo_pref`, `last_model`, `needs-you-seen.json`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
 undo record, the log and the reports of the watchdog stay where they are after a
