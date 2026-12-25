@@ -10,6 +10,8 @@ async fn a_signed_in_browser_reaches_these_routes_without_the_operator_key() {
         ("GET", "/v1/status"),
         ("GET", "/v1/jobs?running=true"),
         ("POST", "/v1/jobs/12/stop"),
+        ("GET", "/v1/sessions/c1/changes"),
+        ("POST", "/v1/sessions/c1/undo"),
     ] {
         let (status, _) = send(&app, method, uri, false).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");

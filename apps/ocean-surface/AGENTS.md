@@ -92,6 +92,13 @@ it. Stop sends the number to `POST /v1/jobs/{n}/stop`. The door for connected de
 refuses both routes, so a device does not ask and shows none. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui background`.
 
+## Taking back a turn
+
+`/rewind` (`rewind.rs`) lists the turns that changed files, shows the daemon's plan for
+one and sends that plan's digest back. The daemon decides everything; the dialog shows its
+words. After a refusal the plan is gone, because the project may have changed. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui rewind`.
+
 ## When something is wrong with Ocean itself
 
 `upkeep.rs` shows one line below the header while `GET /v1/status` has a sentence about a

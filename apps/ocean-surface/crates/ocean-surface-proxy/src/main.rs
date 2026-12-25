@@ -707,6 +707,9 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
             get(proxy_sessions).post(proxy_sessions_post),
         )
         .route("/v1/sessions/{id}", get(proxy_session_detail))
+        // What the turns of a chat changed in its project, and taking that back.
+        .route("/v1/sessions/{id}/changes", get(proxy_session_changes))
+        .route("/v1/sessions/{id}/undo", post(proxy_session_undo))
         .route("/v1/agent/sessions/{id}", get(proxy_agent_session_detail))
         // Model picker + halt button reach the daemon through this origin too.
         .route("/v1/models", get(proxy_models))
@@ -2022,6 +2025,30 @@ async fn proxy_requests(State(state): State<Arc<AppState>>, req: Request) -> imp
 /// Reverse-proxy GET /v1/running: what runs or waits, with the helpers of each chat.
 async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/running", None).await
+}
+
+/// Reverse-proxy GET /v1/sessions/{id}/changes.
+async fn proxy_session_changes(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(path) = daemon_path_with_segment("/v1/sessions/", &id, "/changes") else {
+        return invalid_path();
+    };
+    proxy_get_json(&state, &path, None).await
+}
+
+/// Reverse-proxy POST /v1/sessions/{id}/undo: a plan, or carrying out the plan whose
+/// digest the body has.
+async fn proxy_session_undo(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(path) = daemon_path_with_segment("/v1/sessions/", &id, "/undo") else {
+        return invalid_path();
+    };
+    proxy_post_json(&state, &path, body).await
 }
 
 /// Reverse-proxy GET /v1/status: what is wrong with Ocean itself.

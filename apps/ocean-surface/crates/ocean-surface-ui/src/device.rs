@@ -52,6 +52,8 @@ pub enum Feature {
     Extensions,
     /// The commands that go on in the background.
     Jobs,
+    /// Taking back what a turn changed.
+    Rewind,
     /// What is wrong with Ocean itself.
     Upkeep,
 }
@@ -71,6 +73,7 @@ fn available_on_device(feature: Feature, send: bool) -> bool {
         | Feature::ManageRooms
         | Feature::Extensions
         | Feature::Jobs
+        | Feature::Rewind
         | Feature::Upkeep => false,
     }
 }
@@ -541,6 +544,13 @@ mod tests {
             (Feature::ManageProjects, &["POST /v1/projects"]),
             (Feature::Extensions, &["GET /v1/extensions"]),
             (Feature::Jobs, &["GET /v1/jobs", "POST /v1/jobs/{n}/stop"]),
+            (
+                Feature::Rewind,
+                &[
+                    "GET /v1/sessions/{id}/changes",
+                    "POST /v1/sessions/{id}/undo",
+                ],
+            ),
             (Feature::Upkeep, &["GET /v1/status"]),
             (
                 Feature::ManageRooms,

@@ -1278,7 +1278,8 @@ stop the daemon and delete the `undo` folder.
 
 Type `/rewind` in the terminal, pick a turn and press Enter to see the plan. Enter
 again carries it out. The turn need not be the last one, and later turns stay as
-they are. Other clients use `GET /v1/sessions/{id}/changes` and
+they are. `/rewind` in the web app shows the same, but not on a connected device. Other
+clients use `GET /v1/sessions/{id}/changes` and
 `POST /v1/sessions/{id}/undo`: without a `digest` the second one only returns the
 plan, with the plan's `digest` it carries out exactly that plan. When a file of the
 plan has changed meanwhile, it answers 409 and writes nothing.

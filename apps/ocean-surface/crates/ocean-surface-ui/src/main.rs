@@ -47,6 +47,7 @@ mod palette;
 #[path = "../../../../../platform/ocean-os/crates/ocean-core/src/permission.rs"]
 mod permission;
 mod place_call;
+mod rewind;
 mod room_attention;
 mod room_close;
 mod room_markdown;
