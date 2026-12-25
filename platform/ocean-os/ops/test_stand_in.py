@@ -95,7 +95,8 @@ class StandInTest(unittest.TestCase):
         data = {"tools": ["bash", "read"], "bytes": 90, "messages": [{"role": "user"}, {"role": "tool", "text": "exit 0"}]}
         for expect in (
             {"tools": {"has": "bash", "lacks": ["write", "edit"]}, "bytes": {"min": 90, "max": 90}},
-            {"messages.-1.text": {"has": ["exit", "0"]}, "messages.0": {"role": "user"}, "messages.7": None},
+            {"messages.-1.text": {"has": ["exit", "0"]}, "messages.0": {"role": "user"}, "messages.-2.role": "user"},
+            {"messages.2": None, "messages.-3": None},
         ):
             self.assertIsNone(stand_in.mismatch(data, expect))
         for expect, message in (

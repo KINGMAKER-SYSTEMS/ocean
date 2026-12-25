@@ -112,11 +112,8 @@ jobs:
       # can hide a program that does not build alone.
       - name: Build the five programs
         run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp
-      - name: Script tests on the built daemon
-        run: python3 ../../.github/run-script-tests.py daemon
-      - name: Test
-        run: cargo test --locked --no-fail-fast -p ocean-daemon
-      # Only reports, so nothing here may fail the job or hold it up for long.
+      # Only reports, so nothing here may fail the job or hold it up for long. It comes
+      # before the tests, so that a build that fails them has a score too.
       - name: Score on the old faults
         continue-on-error: true
         timeout-minutes: 2
@@ -129,6 +126,10 @@ jobs:
         with:
           name: score
           path: ${{ runner.temp }}/score.json
+      - name: Script tests on the built daemon
+        run: python3 ../../.github/run-script-tests.py daemon
+      - name: Test
+        run: cargo test --locked --no-fail-fast -p ocean-daemon
 
   packages:
     name: Packages

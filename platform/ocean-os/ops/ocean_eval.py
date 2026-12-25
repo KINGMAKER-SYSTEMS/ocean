@@ -1072,7 +1072,7 @@ def run_cases(run, lock):
         else:
             try:
                 result = evaluate_case(run, config, case, lock)
-            except DeadlineExceeded as error:
+            except (DeadlineExceeded, TimeoutError) as error:
                 result = {"status": "timeout", "score": None, "error": str(error)}
             except StepFailed as error:
                 result = {"status": "failed", "score": 0, "error": str(error)}
@@ -1354,12 +1354,13 @@ def take_score(args):
 
 def compare_scores(args):
     old, new = score.read_score(args.old), score.read_score(args.new)
-    worse = score.compare(old, new, score.read_accepted())
+    worse, unknown = score.compare(old, new, score.read_accepted())
     print(f"Before {score.in_words(old)}\nNow {score.in_words(new)}")
-    for line in worse:
+    for line in worse + unknown:
         print(f"- {line}")
-    print("Worse." if worse else "Not worse.")
-    return int(bool(worse))
+    code, verdict = (1, "Worse.") if worse else (2, "No verdict.") if unknown else (0, "Not worse.")
+    print(verdict)
+    return code
 
 
 def timeout_value(value):

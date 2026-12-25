@@ -122,6 +122,11 @@ class EvaluationTest(unittest.TestCase):
                     child.wait()
             self.assertIsNotNone(child.poll())
 
+    def test_a_request_that_the_daemon_does_not_answer_is_a_timeout(self):
+        with patch.object(runner, "execute_turn", side_effect=TimeoutError("timed out")):
+            self.assertEqual(self.run_cli(*self.new_run("--only", "pass")), 2)
+        self.assertEqual([r["status"] for r in self.results()], ["timeout"])
+
     def test_missing_verifier_is_an_error_without_a_score(self):
         self.suite["cases"][0]["test"] = [str(self.root / "missing-verifier")]
         (self.root / "smoke.json").write_text(json.dumps(self.suite))

@@ -53,7 +53,7 @@ def look_up(data, path):
         if isinstance(data, dict):
             data = data.get(part)
         elif isinstance(data, list) and re.fullmatch(r"-?\d+", part):
-            data = next(iter(data[int(part):][:1]), None)
+            data = data[int(part)] if -len(data) <= int(part) < len(data) else None
         else:
             return None
     return data

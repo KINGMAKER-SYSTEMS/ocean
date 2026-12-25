@@ -238,16 +238,21 @@ python3 ops/ocean_eval.py compare old.json new.json
 
 `score` plays the same cases, four at a time, and writes for each one how it ended, how many
 requests it took and how many bytes they had, with the sums, the daemon's revision and its
-SHA-256. A failed case is part of the score, so the command returns 0. It takes about half a
-minute and never more than 100 seconds; a case that is not through by then is `unfinished`.
-The job `Daemon` ends with it: the result is in the summary of the run, and the file is its
-artifact `score` (`gh run download <run> -n score`). Neither can fail the job.
+SHA-256. A failed case is part of the score, so the command returns 0. A case that takes
+over 30 seconds is played once more with nothing beside it, so `timeout` means that it hung
+twice. The score takes about half a minute on a Linux runner. A busy machine or a Mac can
+reach its limit of 100 seconds; a case that is not through by then is `unfinished`.
+The job `Daemon` takes a score as soon as the programs are built, so a build that fails its
+tests has one too: the result is in the summary of the run, and the file is its artifact
+`score` (`gh run download <run> -n score`). Neither can fail the job.
 
 `compare` returns 1 when a case that passed in the old score does not pass in the new one or
-is gone, or when a case takes over 10% more requests or bytes. It never judges time. Compare
-scores of the same kind of build, because its features decide which tools a request holds. A
-change for the worse that is wanted gets a line in
-[`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
+is gone, or when a case takes over 10% more requests or bytes. A case that is `unfinished` in
+one of the two says nothing about the build: `compare` names it and, when nothing is worse,
+returns 2, no verdict. Take that score again. Compare scores of the same kind of build,
+because its features decide which tools a request holds. A change for the worse that is wanted
+gets a line in [`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old
+score.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_stand_in.py

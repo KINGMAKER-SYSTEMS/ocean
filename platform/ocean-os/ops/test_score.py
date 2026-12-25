@@ -36,7 +36,7 @@ class ScoreTest(unittest.TestCase):
         daemon.write_text("#!/bin/sh\necho ocean-daemon 0123456789ab\n")
         daemon.chmod(0o755)
         path = self.root / "runner.py"
-        path.write_text("import json, pathlib, sys, time\nrun, case = pathlib.Path(sys.argv[2]), sys.argv[-1]\n"
+        path.write_text("import json, pathlib, sys, time\nrun, case = pathlib.Path(sys.argv[-3]), sys.argv[-1]\n"
                         + textwrap.dedent(runner))
         return score.measure(path, daemon, self.suite)
 
@@ -79,6 +79,33 @@ class ScoreTest(unittest.TestCase):
                 (done / case).touch()
             ''', *cases)
         self.assertEqual(result["passed"], len(cases), result)
+
+    def test_a_case_that_took_too_long_is_played_once_more_alone(self):
+        with patch.object(score, "SECONDS", 60):
+            result = self.measure('''
+                run.mkdir()
+                alone = run.parent.name == "alone"
+                running = run.parent / "running"
+                if alone:
+                    running.touch(exist_ok=False)
+                    time.sleep(0.2)
+                    running.unlink()
+                status = "passed" if case == "quick" or alone and case.startswith("slow") else "timeout"
+                (run / "results.json").write_text(json.dumps({"cases": [{"status": status, "error": str(alone)}]}))
+            ''', "hangs", "quick", "slow-1", "slow-2")
+        self.assertEqual({name: case["status"] for name, case in result["cases"].items()},
+                         {"hangs": "timeout", "quick": "passed", "slow-1": "passed", "slow-2": "passed"})
+        self.assertEqual(result["cases"]["hangs"]["error"], "True")
+
+    def test_without_time_for_a_second_try_a_slow_case_is_unfinished(self):
+        with patch.object(score, "SECONDS", 3):
+            result = self.measure('''
+                if run.parent.name == "alone":
+                    time.sleep(60)
+                run.mkdir()
+                (run / "results.json").write_text('{"cases": [{"status": "timeout", "error": "too long"}]}')
+            ''', "slow")
+        self.assertEqual(result["cases"]["slow"]["status"], "unfinished")
 
     def test_the_time_for_a_score_ends(self):
         cases = [f"case-{n}" for n in range(score.AT_ONCE + 2)]
@@ -135,6 +162,25 @@ class ScoreTest(unittest.TestCase):
         code, out = self.compare(
             one={"rounds": 5, "bytes": 10}, three={"rounds": 90}, four={"status": "failed", "error": "no"})
         self.assertEqual((code, out.splitlines()[-1]), (0, "Not worse."))
+
+    def test_a_case_that_was_not_measured_is_neither_lost_nor_fine(self):
+        unfinished = {"status": "unfinished", "error": "the score ended"}
+        code, out = self.compare(two=unfinished)
+        self.assertEqual((code, out.splitlines()[-1]), (2, "No verdict."))
+        self.assertIn("- two was not measured: passed before, now unfinished\n", out)
+        # A fault that did not stay away before cannot come back.
+        self.assertEqual(self.compare(three=unfinished)[0], 0)
+        # Whatever else is unknown, a lost case is worse.
+        code, out = self.compare(one={"status": "failed", "error": "no"}, two=unfinished)
+        self.assertEqual((code, out.splitlines()[-1]), (1, "Worse."))
+        self.assertIn("- two was not measured", out)
+
+        measured = {"rounds": 1, "bytes": 1}
+        for status in ("failed", "passed"):
+            old, new = ({"revision": "old", "cases": {"two": {**measured, "status": one, "error": "no"}}}
+                        for one in ("unfinished", status))
+            self.assertEqual(score.compare(old, new, []),
+                             ([], [f"two was not measured: unfinished before, now {status}"]))
 
     def test_a_wanted_change_is_accepted_against_the_score_it_was_written_for(self):
         grown = {"one": {"bytes": 1200}, "two": {"status": "failed", "error": "no"}}

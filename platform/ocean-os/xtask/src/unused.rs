@@ -72,7 +72,7 @@ fn survey(root: &Path, timings: Option<&Path>) -> Result<String, String> {
             .args(["--target", "all", "--prefix", "none", "--format", "{p}"])
             .arg("--package")
             .args(package);
-        for part in local_packages(&output(tree.current_dir(root.join(workspace)))?) {
+        for part in packages_of(&output(tree.current_dir(root.join(workspace)))?) {
             programs.entry(part).or_default().push(package[0]);
         }
     }
@@ -117,10 +117,9 @@ fn output(command: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The packages in the lines of `cargo tree` that are in a folder here.
-fn local_packages(tree: &str) -> BTreeSet<String> {
+/// The packages in the lines of `cargo tree`.
+fn packages_of(tree: &str) -> BTreeSet<String> {
     tree.lines()
-        .filter(|line| line.contains(" (/"))
         .filter_map(|line| line.split(' ').next().map(str::to_string))
         .collect()
 }
@@ -555,13 +554,8 @@ mod tests {
     fn a_package_without_a_program_is_named() {
         let tree = "ocean-tui v0.1.0 (/ocean/crates/ocean-tui)\n\
                     serde v1.0.228\nserde_derive v1.0.228 (proc-macro)\n\
-                    ocean-store v0.1.0 (/ocean/crates/ocean-store) (*)\n";
-        let reached = local_packages(tree);
-        assert_eq!(
-            reached,
-            BTreeSet::from(["ocean-store".into(), "ocean-tui".into()])
-        );
-        let programs = (reached.into_iter())
+                    ocean-store v0.1.0 (C:\\ocean\\crates\\ocean-store) (*)\n";
+        let programs = (packages_of(tree).into_iter())
             .map(|name| (name, vec!["ocean-tui"]))
             .collect();
 

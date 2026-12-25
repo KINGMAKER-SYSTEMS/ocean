@@ -22,31 +22,42 @@ SECONDS = 100
 GROWTH = 10
 
 
-def play(runner, daemon, suite, folder):
-    """Play each case of `suite` in a run of its own, a few at a time, and yield its result."""
-    waiting = sorted((path.stem for path in suite.glob("*.json")), reverse=True)
-    running, end = {}, time.monotonic() + SECONDS
+def play_all(runner, daemon, suite, folder):
+    """Case -> its result. One that took too long is played once more, with nothing beside it.
+
+    So a slow machine is told from a daemon that hangs.
+    """
+    end = time.monotonic() + SECONDS
+    command = [sys.executable, "-IB", runner, "run", "--daemon", daemon, "--suite", suite]
+    cases = play(command, [path.stem for path in suite.glob("*.json")], AT_ONCE, folder / "together", end)
+    slow = [name for name, case in cases.items() if case["status"] == "timeout"]
+    cases.update(play(command, slow, 1, folder / "alone", end))
+    return dict(sorted(cases.items()))
+
+
+def play(command, cases, at_once, folder, end):
+    """Play each of `cases` in a run of its own, `at_once` at a time, until `end`."""
+    folder.mkdir()
+    waiting, running, results = sorted(cases, reverse=True), {}, {}
     try:
         while (waiting or running) and time.monotonic() < end:
-            while waiting and len(running) < AT_ONCE:
+            while waiting and len(running) < at_once:
                 case = waiting.pop()
                 running[case] = subprocess.Popen(
-                    [sys.executable, "-IB", runner, "run", folder / case, "--daemon", daemon,
-                     "--suite", suite, "--only", case],
-                    stdout=subprocess.DEVNULL,
-                )
+                    [*command, folder / case, "--only", case], stdout=subprocess.DEVNULL)
             for case in [case for case, child in running.items() if child.poll() is not None]:
                 del running[case]
-                yield case, result_of(folder / case, case)
+                results[case] = result_of(folder / case, case)
             time.sleep(0.05)
     finally:
         for child in running.values():
             child.terminate()
         for child in running.values():
             child.wait()
-    for case in [*running, *reversed(waiting)]:
-        yield case, {"status": "unfinished", "rounds": 0, "bytes": 0,
-                     "error": f"the score ended after {SECONDS} seconds"}
+    for case in [*running, *waiting]:
+        results[case] = {"status": "unfinished", "rounds": 0, "bytes": 0,
+                         "error": f"the score ended after {SECONDS} seconds"}
+    return results
 
 
 def result_of(run, case):
@@ -69,7 +80,7 @@ def measure(runner, daemon, suite=FIXES):
     with daemon.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        cases = dict(sorted(play(runner, daemon, suite, Path(folder))))
+        cases = play_all(runner, daemon, suite, Path(folder))
     return {
         "schema": 1,
         "revision": version.stdout.split()[-1],
@@ -107,18 +118,21 @@ def read_accepted():
 
 
 def compare(old, new, accepted):
-    """What is worse in `new` and nobody wanted, one sentence each."""
+    """What is worse in `new` and nobody wanted, and what cannot be compared, one sentence each."""
     accepted = [line for line in accepted if line["since"] == old["revision"]]
 
     def allowed(what, case, otherwise):
         return max([otherwise] + [line[what] for line in accepted
                                   if what in line and line.get("case", case) == case])
 
-    worse = []
+    worse, unknown = [], []
     for case, before in old["cases"].items():
-        if before["status"] != "passed":
-            continue
         now = new["cases"].get(case, {"status": "gone", "error": "no case has this name"})
+        if before["status"] not in ("passed", "unfinished"):
+            continue
+        if "unfinished" in (before["status"], now["status"]):
+            unknown.append(f"{case} was not measured: {before['status']} before, now {now['status']}")
+            continue
         if now["status"] != "passed":
             if not allowed("lost", case, False):
                 worse.append(f"{case} passed before, now {now['status']}: {now['error']}")
@@ -126,4 +140,4 @@ def compare(old, new, accepted):
         for what, name in (("rounds", "requests"), ("bytes", "bytes")):
             if now[what] * 100 > before[what] * (100 + allowed(what, case, GROWTH)):
                 worse.append(f"{case} takes {now[what]:,} {name}, before {before[what]:,}.")
-    return worse
+    return worse, unknown
