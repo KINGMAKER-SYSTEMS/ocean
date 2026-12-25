@@ -196,6 +196,12 @@ impl Unsent {
         })
     }
 
+    /// What can change of all that is saved. A new `body` has a new `id`.
+    fn saved_state(&self) -> impl PartialEq {
+        let names = (self.id.clone(), self.turn.clone());
+        (names, self.wish, self.stop, self.sent, self.spent)
+    }
+
     /// After a reload nothing goes out by itself.
     fn from_saved(text: &str) -> Option<Self> {
         let mut message: Self = serde_json::from_str(text).ok()?;
@@ -505,12 +511,16 @@ impl Outbox {
         self.get(id, test) == Some(true)
     }
 
-    /// Change a message, and keep the change over a reload.
+    /// Change a message, and keep the change over a reload. To save a large message
+    /// takes time, so it happens only if there is something to keep.
     fn change<R>(self, id: &str, change: impl FnOnce(&mut Unsent) -> R) -> Option<R> {
         let changed = self.messages.try_update(|all| {
             let message = all.iter_mut().find(|message| message.id == id)?;
+            let before = message.saved_state();
             let result = change(message);
-            save(message);
+            if message.saved_state() != before {
+                save(message);
+            }
             Some(result)
         });
         changed.flatten()
@@ -659,9 +669,7 @@ impl Daemon {
         });
         if answer == Cancelled::Ended {
             self.arrived(id, id, false);
-            if self.shows(&chat) {
-                wire.load(chat, None);
-            }
+            self.show_ended(wire, chat, None);
         }
         true
     }
@@ -873,6 +881,19 @@ impl Daemon {
         }
     }
 
+    /// Ocean has a message of this chat, and as far as it said the turn does not run.
+    /// Show what became of it.
+    fn show_ended(&self, wire: &impl Wire, chat: String, words: Option<&'static str>) {
+        if !self.shows(&chat) {
+            return;
+        }
+        // The load can fail, so it must not be what ends the waiting.
+        if self.active_turn_id.with_untracked(Option::is_none) {
+            self.streaming.set(false);
+        }
+        wire.load(chat, words);
+    }
+
     /// Take in what Ocean, or somebody on the way, says to a message.
     pub(super) fn answered(&self, wire: &impl Wire, id: &str, answer: Reply) {
         let known = |message: &Unsent| {
@@ -887,18 +908,14 @@ impl Daemon {
             Reply::Ocean(turn) if turn.ok && turn.status == "cancelled" => {
                 // As the answer to the first try since the person sent it, this is
                 // about a stop before that. Later it can be somebody else's stop.
-                let stopped_since = unanswered && !unwanted;
-                if stopped_since && open {
+                if unanswered && !unwanted {
                     self.outbox.take(id);
-                    wire.load(chat, Some(WAS_STOPPED));
+                    self.show_ended(wire, chat, Some(WAS_STOPPED));
                     return;
                 }
                 self.outbox.change(id, |message| {
                     message.spent = true;
                     message.stop = Stop::No;
-                    if stopped_since {
-                        message.wish = Wish::Hold;
-                    }
                 });
                 return;
             }
@@ -910,8 +927,13 @@ impl Daemon {
                     self.activity_revision
                         .update(|revision| *revision = revision.wrapping_add(1));
                 }
-                if open && turn.repeated {
-                    // Some of the reply, or all of it, came while nobody listened.
+                if !runs {
+                    self.show_ended(wire, chat, None);
+                } else if open && turn.repeated {
+                    // The start and some of the reply came while nobody listened.
+                    if !unwanted {
+                        self.active_turn_id.set(Some(turn.turn_id));
+                    }
                     wire.load(chat, None);
                 }
                 return;
@@ -943,7 +965,7 @@ impl Daemon {
         if error == CONFLICT {
             if message.pictures_lost {
                 // Ocean has it with its pictures.
-                wire.load(message.session_id, Some(IS_THERE));
+                self.show_ended(wire, message.session_id, Some(IS_THERE));
                 return;
             }
             error = format!("Ocean has another message with the id of this one ({CONFLICT}).");

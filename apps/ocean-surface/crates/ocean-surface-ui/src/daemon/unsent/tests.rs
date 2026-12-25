@@ -24,6 +24,8 @@ thread_local! {
     /// Counts what the tasks do, so that `World::run` knows when all of them wait.
     static STEPS: Cell<u32> = const { Cell::new(0) };
     static IDS: Cell<u32> = const { Cell::new(0) };
+    /// How often a message was saved.
+    static SAVES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The storage of a tab, for a test without a browser.
@@ -36,6 +38,7 @@ pub(super) fn storage() -> Option<Tab> {
 impl Tab {
     pub(super) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
         TAB.with_borrow_mut(|tab| tab.insert(key.into(), text.into()));
+        SAVES.set(SAVES.get() + 1);
         Ok(())
     }
 
@@ -78,7 +81,7 @@ enum What {
     Post(Value),
     Cancel(String),
     Pause(u32),
-    Load(String, Option<&'static str>),
+    Load(String),
 }
 
 impl What {
@@ -88,7 +91,7 @@ impl What {
             Self::Post(_) => "post",
             Self::Cancel(_) => "cancel",
             Self::Pause(_) => "pause",
-            Self::Load(..) => "load",
+            Self::Load(_) => "load",
         }
     }
 }
@@ -163,7 +166,7 @@ impl Wire for Net {
     fn load(&self, chat: String, words: Option<&'static str>) {
         let daemon = self.0.clone();
         spawn(async move {
-            let loaded = call(What::Load(chat.clone(), words), || false).await;
+            let loaded = call(What::Load(chat.clone()), || false).await;
             if !daemon.shows(&chat) {
                 return;
             }
@@ -212,7 +215,7 @@ impl Ocean {
             What::Health => (200, json!({ "session_messages": u8::from(self.knows_ids) })),
             What::Post(request) => self.start(request, word),
             What::Cancel(id) => (200, self.cancel(id)),
-            What::Load(chat, _) => (200, self.show(chat)),
+            What::Load(chat) => (200, self.show(chat)),
             What::Pause(_) => (200, Value::Null),
         }
     }
@@ -304,13 +307,12 @@ enum Last {
     Remove,
     /// Ocean has it, and the app knows.
     Arrived,
-    /// The app has said that it did not go, or that it was stopped.
+    /// The app has said that it did not go.
     Told,
 }
 
 #[derive(Debug)]
 struct Message {
-    chat: String,
     last: Last,
     /// Counts what the person has said about it.
     word: u32,
@@ -365,11 +367,12 @@ impl World {
         }
         let daemon = &self.daemon;
         daemon.turns.update(|turns| turns.push(Row::user(words)));
+        // The turn before has ended, or this message would wait in the queue.
+        daemon.active_turn_id.set(None);
         daemon.streaming.set(true);
-        let message = Unsent::new(id, chat.clone(), body.to_string(), words.into(), false);
+        let message = Unsent::new(id, chat, body.to_string(), words.into(), false);
         daemon.send_new(message, false);
         let message = Message {
-            chat,
             last: Last::Send,
             word: 1,
             stopped_elsewhere: false,
@@ -594,12 +597,6 @@ impl World {
         });
         let queued = self.daemon.queued_prompts.get_untracked();
         self.daemon.queued_prompts.set(Vec::new());
-        let was_stopped = |chat: &str| {
-            CALLS.with_borrow(|calls| {
-                let load = |call: &Call| matches!(&call.what, What::Load(of, Some(WAS_STOPPED)) if of == chat);
-                calls.iter().any(load)
-            })
-        };
         let failed = self.status().starts_with("turn failed");
         let ocean = &self.ocean;
         let there = |words: &str| {
@@ -613,13 +610,11 @@ impl World {
             if message.last != Last::Send || in_outbox(&self.daemon, words).is_some() {
                 continue;
             }
-            message.last = if queued.iter().any(|queued| queued.prompt == *words)
-                || was_stopped(&message.chat)
-                || failed
-            {
+            message.last = if failed || queued.iter().any(|queued| queued.prompt == *words) {
                 Last::Told
             } else {
-                assert!(there(words), "{words} is lost without a word");
+                // Also if the app says that somebody has stopped it.
+                assert!(there(words), "{words} is lost, or our own stop is blamed");
                 Last::Arrived
             };
         }
@@ -843,17 +838,96 @@ fn what_somebody_stops_elsewhere_stays_stopped() {
         world.answer("health");
         world.answer("post");
         if open {
-            assert_eq!(world.unsent(), None);
             world.answer("load");
             assert_eq!(world.status(), WAS_STOPPED);
         } else {
-            // Nobody can say so there, so the message says that it is not sent.
+            // The chat has the message and its stopped turn.
+            assert!(world.waits_for().is_empty());
             world.go_to("s1");
-            assert_eq!(world.sends(), Some(false));
+            assert!(world.daemon.turns.get_untracked().is_empty(), "not twice");
         }
+        assert_eq!(world.unsent(), None);
         world.end();
         assert_eq!(world.states(), ["cancelled"]);
     }
+}
+
+/// The chat could not be loaded after the last answer to a message.
+#[test]
+fn the_app_waits_for_no_turn_that_has_ended() {
+    let repeat = |state: &'static str| {
+        let mut world = World::sending();
+        world.answer("health");
+        world.reach("post");
+        world.lose("post");
+        let id = world.ocean.turns.keys().next().unwrap().clone();
+        if state == "cancelled" {
+            world.stop_elsewhere(&id);
+        }
+        world.ocean.turns.get_mut(&id).unwrap().state = state;
+        world.answer("pause");
+        world.answer("health");
+        world.answer("post");
+        (world, id)
+    };
+    let ended_before_the_cancel = || {
+        let mut world = World::sending();
+        world.answer("health");
+        world.reach("post");
+        world.stop();
+        world.lose("post");
+        world.ocean.turns.values_mut().next().unwrap().state = "completed";
+        world.reach("cancel");
+        world.try_again();
+        world.answer("cancel");
+        world
+    };
+    let lost_pictures = || {
+        let mut world = sent_before_a_reload(&[picture(SAVED_BYTES)]);
+        world.try_again();
+        world.answer("health");
+        world.reach("post");
+        let conflict = json!({ "ok": false, "status": "failed", "error": CONFLICT });
+        world.answer_with("post", 409, turn_answer("x", conflict));
+        world
+    };
+    let cases: [(&str, &dyn Fn() -> World); 5] = [
+        ("stopped elsewhere", &|| repeat("cancelled").0),
+        ("completed", &|| repeat("completed").0),
+        ("failed", &|| repeat("failed").0),
+        ("ended before the cancel", &ended_before_the_cancel),
+        ("lost pictures", &lost_pictures),
+    ];
+    for (case, world) in cases {
+        let mut world = world();
+        world.lose("load");
+        assert_eq!(world.unsent(), None, "{case}");
+        assert!(!world.daemon.streaming.get_untracked(), "{case}");
+    }
+
+    // One that runs can be stopped, and its end is seen.
+    let (mut world, id) = repeat("running");
+    world.lose("load");
+    assert!(world.daemon.streaming.get_untracked());
+    assert_eq!(world.daemon.active_turn_id.get_untracked(), Some(id));
+}
+
+#[test]
+fn a_turn_that_somebody_else_runs_goes_on_in_the_app() {
+    let mut world = World::sending();
+    world.answer("health");
+    world.reach("post");
+    world.lose("post");
+    let id = world.ocean.turns.keys().next().unwrap().clone();
+    world.stop_elsewhere(&id);
+    // The stream names the turn that has begun since.
+    world.daemon.active_turn_id.set(Some("theirs".into()));
+    world.answer("pause");
+    world.answer("health");
+    world.answer("post");
+    world.lose("load");
+    assert_eq!(world.unsent(), None);
+    assert!(world.daemon.streaming.get_untracked());
 }
 
 #[test]
@@ -1220,6 +1294,26 @@ fn a_reload_goes_on_from_what_is_saved() {
             }
         }
     }
+}
+
+/// A photo of many megabytes makes each save slow.
+#[test]
+fn a_message_is_saved_only_when_there_is_something_to_keep() {
+    SAVES.set(0);
+    let mut world = World::sending();
+    assert_eq!(SAVES.get(), 1);
+    world.answer("health");
+    assert_eq!(SAVES.get(), 2, "that it goes out");
+    world.lose("post");
+    world.come_back();
+    world.answer("health");
+    world.lose("post");
+    world.lose_all();
+    world.come_back();
+    assert_eq!(SAVES.get(), 2);
+    world.stop();
+    assert_eq!(SAVES.get(), 3);
+    world.end();
 }
 
 /// As the version before reads it.

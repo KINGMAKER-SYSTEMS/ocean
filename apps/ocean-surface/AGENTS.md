@@ -507,7 +507,14 @@ outlines without a browser or canvas.
   decides. Ocean never runs an id again that it has stopped (`spent`), so the same words
   get a new id. `cancelled` as the answer to the first try since the person sent the
   message is about an earlier stop; after a lost try it can be a stop on another screen,
-  so the message does not go again, and the app says so.
+  so the message leaves the outbox, and the app says so if the chat is open. One case is
+  accepted: if the first cancel got through but its answer was lost, the next one gets
+  "request not found" (Ocean has restarted), and the first answer after "Try again" is
+  lost too, then `cancelled` is about our own stop and the app takes it for somebody
+  else's. The person reads that the message was stopped. The other way round, work that
+  somebody has stopped would start again.
+- When a turn of the open chat has ended, `streaming` ends before the chat is loaded, not
+  because of it: the load can fail, and then nothing else would let the next message go.
 - An unanswered message is part of the chat: a loaded snapshot keeps its row, and what
   is sent next waits behind it. "Sending…" and Stop are there exactly while a worker runs
   and the wish is `Send`; otherwise "Not sent yet." with "Try again" and "Remove".
@@ -515,7 +522,8 @@ outlines without a browser or canvas.
   Ocean has the message after all though nobody wants it, it is part of the chat, and
   only the stop stays in the outbox.
 - `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
-  by itself then but a stop. Every change is saved before the request that it is about.
+  by itself then but a stop. Every change is saved before the request that it is about,
+  and only a change of what is saved, because a message can have a large photo.
   Over 1 MB the message is saved without its pictures. The version before must be able to
   read it, so `wish` is saved as `stand` with the names of that version.
 - `daemon/unsent/tests.rs` runs the real worker against a model of Ocean, and a test
