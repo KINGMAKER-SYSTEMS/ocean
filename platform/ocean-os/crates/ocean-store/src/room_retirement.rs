@@ -20,9 +20,9 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{fmt_ts, MessageDraft, Result, RoomStoreError, SqliteRoomStore};
+use super::{fmt_ts, MessageDraft, Result, RoomReader, RoomStoreError, RoomWriter};
 
 /// The hop bound when following `from -> to` chains. A placeholder retired
 /// into a member that is itself later retired resolves two hops; anything
@@ -137,7 +137,7 @@ pub(super) fn resolve_alias_on(conn: &Connection, key: &RoomKey, id: &str) -> Re
     }
 }
 
-impl SqliteRoomStore {
+impl RoomReader {
     /// Read only identity metadata without hydrating the room transcript.
     pub fn inspect_room_identity(&self, key: &RoomKey) -> Result<Option<RoomIdentityInspection>> {
         self.conn
@@ -196,7 +196,9 @@ impl SqliteRoomStore {
     pub fn resolve_participant_alias(&self, key: &RoomKey, id: &str) -> Result<String> {
         resolve_alias_on(&self.conn, key, id)
     }
+}
 
+impl RoomWriter {
     /// Merge one human participant into another under one operator decision.
     ///
     /// Returns `(retired, changed, audit)`. An exact replay returns the
@@ -222,10 +224,8 @@ impl SqliteRoomStore {
                 "from, successor, actor, decision id, and request digest are required".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
 
@@ -435,7 +435,10 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore};
+    use crate::{
+        ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore,
+        SqliteRoomStore,
+    };
     use ocean_core::RoomParticipant;
 
     fn human(id: &str) -> RoomParticipant {

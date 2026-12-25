@@ -383,6 +383,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   with `cargo test --locked -p ocean-runtime --test tools_smoke bash`,
   `--lib tools::bash::tests`, `--lib output_economy`,
   `--test artifact_spill_wiring bash` and `--test m2b_command_minimization`.
+- `src/reading.rs` is the one place that says what a helper may do, which is to read:
+  `TOOLS` has its tools, `only` holds a turn to them and to the shell commands that
+  `tools/bash/readers.rs` accepts, and `RULE` tells the models. A tool that writes, sends
+  something out or changes a machine may join it only by a decision of the owner. Every new
+  tool of Ocean needs one: it belongs into `TOOLS` or into the list of
+  `ocean-agent/src/tests/helper_tools.rs`, which fails until then. Verify
+  with `cargo test --locked -p ocean-runtime --lib reading` and
+  `cargo test --locked -p ocean-agent --lib helper_tools`.
 - `src/jobs.rs` and `src/jobs/` let a command outlive its call. `BashTool::with_jobs`
   gives a tool a `JobHost`, which only the daemon has; without one nothing changes,
   and `m2a_characterization.rs` and `m2b_command_minimization.rs` pin that. What people
@@ -410,7 +418,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     record of the call ends there, and `Recorder::still_running` keeps other chats from
     taking what the job writes for theirs.
   - The loop asks `JobHost::news` between two rounds and adds the answer as a runtime
-    note, before steering. No text may promise that Ocean calls the model back.
+    note, before steering. The daemon adds the results of helpers there, and a turn
+    without jobs (`are_there`) gets those alone. The text of a job names a turn that
+    starts by itself as one way in which the result comes, and tells the model not to
+    wait. It must not promise that turn: chats in Zed, and those that were stopped or
+    woken too often in a row, get the result with the next message.
   - Tests start their own program as the runner (`the_runner`), and stop every job in a
     `Drop`, so that nothing is left when they fail.
 - `src/progress.rs` shows what a tool prints while it runs. The loop calls
@@ -600,7 +612,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `search_tools` or `call_tool`, and the turn has a budget of at least three
   rounds. `tool_discovery` decides for the turn (`Discovery`).
   The request lists `search_tools`, `call_tool` and the permitted `read`, `bash`,
-  `edit`, `write`, `glob`, `grep` and `jobs` (`essential_tool`), and nothing is ever added: the list and the
+  `edit`, `write`, `glob`, `grep`, `jobs`, `session_send` and `session_ask` (`essential_tool`), and nothing is ever added: the list and the
   system prompt come before the conversation in what a provider caches.
   - A search ranks deferred tools by name, description, and top-level argument
     keys, from the run's schema snapshot, and returns up to eight matches with

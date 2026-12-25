@@ -77,37 +77,44 @@ impl SessionMessages {
         Ok(changed)
     }
 
-    /// Stop the message that waits under this id, with all beneath it but its jobs: they
-    /// go on when a person stops a turn. False when none does.
-    pub(crate) async fn stop_wait(self: &Arc<Self>, id: RequestId) -> bool {
-        let row = self.provider_wait(id).await.unwrap_or_else(|error| {
-            tracing::warn!(request_id = %id, %error, "could not look up a waiting turn");
-            None
-        });
-        match row {
-            Some(row) => self.try_stop(StopMessages::SessionOf(row.id)).await,
-            None => false,
-        }
+    /// A person cancels what waits for a provider under this id. What it has sent goes on,
+    /// and the chat rests until somebody writes to it. The same again changes nothing.
+    /// False when nothing waits so and nobody has cancelled that before.
+    pub(crate) async fn stop_wait(self: &Arc<Self>, id: RequestId) -> anyhow::Result<bool> {
+        let is_it = move |row: &SessionMessage| row.id == id || row.turn_id == id;
+        Ok(self.end_wait(is_it, SessionMessage::CANCELLED).await?
+            || self
+                .with_store(move |store| store.rests_after_cancel(id))
+                .await?)
     }
 
     /// The session goes on without what waits in it.
     pub(crate) async fn replace_wait(self: &Arc<Self>, session_id: SessionId) {
-        let messages = Arc::clone(self);
-        let now = Utc::now().timestamp_millis();
-        let replaced = self.with_store(move |store| {
-            // Every turn comes here, and most need not wait for the write lock.
-            let in_chat = |row: &SessionMessage| row.to_session == Some(session_id);
-            if !store.provider_waits()?.iter().any(in_chat) {
-                return Ok(());
-            }
-            let replaced = store.replace_wait(session_id, now)?;
-            messages.pass_on(&replaced);
-            Ok(())
-        });
+        let in_chat = move |row: &SessionMessage| row.to_session == Some(session_id);
+        let replaced = self.end_wait(in_chat, SessionMessage::REPLACED);
         if let Err(error) = replaced.await {
             // It ends when its time comes, because the chat has a newer turn.
             tracing::warn!(%session_id, %error, "could not end a waiting message");
         }
+    }
+
+    async fn end_wait(
+        self: &Arc<Self>,
+        is_it: impl Fn(&SessionMessage) -> bool + Send + 'static,
+        reason: &'static str,
+    ) -> anyhow::Result<bool> {
+        let messages = Arc::clone(self);
+        let now = Utc::now().timestamp_millis();
+        self.with_store(move |store| {
+            // Every turn comes here, and most need not wait for the write lock.
+            let Some(row) = store.provider_waits()?.into_iter().find(is_it) else {
+                return Ok(false);
+            };
+            messages.pass_on(&store.end_wait(row.id, reason, now)?);
+            messages.tell_all();
+            Ok(true)
+        })
+        .await
     }
 
     /// The right to give a waiting message its next turn, or how the message ends:
@@ -135,19 +142,14 @@ impl SessionMessages {
         let last = last.filter(|turn| turn.request_id == row.turn_id);
         let last = last.ok_or(replaced)?;
         let restarted = saved.wait.as_ref().is_some_and(Wait::is_restarted);
+        let start = Start::GoesOn {
+            after: last.accepted_user_boundary,
+            resume: goes_on(&saved.request) && !restarted,
+        };
         Ok(MessageClaim {
-            messages: Arc::clone(self),
-            id: AgentTurnId(row.id),
             turn_id: AgentTurnId::new_v4(),
-            start: Start::GoesOn {
-                after: last.accepted_user_boundary,
-                resume: goes_on(&saved.request) && !restarted,
-            },
-            tools: saved.tools.clone(),
-            local_only: saved.local_only,
-            wait: saved.wait.clone(),
             unattended: saved.request.on_restart.is_some(),
-            _admission: admission,
+            ..self.claim_with(AgentTurnId(row.id), start, Some(saved), admission)
         })
     }
 }

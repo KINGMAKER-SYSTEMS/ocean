@@ -673,6 +673,10 @@ async fn only_who_may_look_for_notes_is_told_some() {
         ("room", fix, allow().without_operator_memory(), 0),
         ("factory", job, allow(), 0),
         ("factory", marked, allow(), 1),
+        // A task is what a helper is asked, and nobody has written what wakes a chat.
+        ("ocean-helper", fix, allow().reading_only(), 1),
+        ("ocean-helper", fix, only("bash").reading_only(), 0),
+        ("ocean-wake", fix, allow().as_wake(true), 0),
     ] {
         ask(&runtime, None, client, prompt, control).await;
         let requests = requests.0.lock().unwrap();

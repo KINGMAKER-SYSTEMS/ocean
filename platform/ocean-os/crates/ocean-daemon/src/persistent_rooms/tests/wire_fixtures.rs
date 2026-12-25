@@ -505,18 +505,20 @@ async fn room_archive_round_trip_preserves_history_and_roster() {
     let room_uri = format!("{list_uri}/{ROOM}");
     let prefs_uri = format!("{room_uri}/prefs");
     let message_uri = format!("{room_uri}/messages");
-    with_rooms(&state, |store| {
-        for id in [ANNEX, "wire-second-active"] {
-            store.create(RoomKey::new(id), id, None, fixed_instant())?;
-        }
-        store.create(
-            RoomKey::new(ROOM),
-            ROOM,
-            None,
-            fixed_instant() + chrono::Duration::days(1),
-        )
-    })
-    .unwrap();
+    state
+        .rooms
+        .write(|store| {
+            for id in [ANNEX, "wire-second-active"] {
+                store.create(RoomKey::new(id), id, None, fixed_instant())?;
+            }
+            store.create(
+                RoomKey::new(ROOM),
+                ROOM,
+                None,
+                fixed_instant() + chrono::Duration::days(1),
+            )
+        })
+        .unwrap();
 
     let put_prefs = |body| send_json(&state, Method::PUT, &prefs_uri, &[], body);
     let post = |body| {
@@ -668,18 +670,20 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
     // `updated_at DESC, id ASC` order is settled regardless of how the clock
     // falls during the run.
     let policy = json!({ "on_mention": true, "on_thread_reply": true });
-    with_rooms(&state, |store| {
-        store.create(
-            RoomKey::new(ANNEX),
-            "Wire Annex",
-            Some(RoomTriggerPolicy {
-                on_mention: true,
-                ..Default::default()
-            }),
-            fixed_instant() - chrono::Duration::days(1),
-        )
-    })
-    .expect("annex creates");
+    state
+        .rooms
+        .write(|store| {
+            store.create(
+                RoomKey::new(ANNEX),
+                "Wire Annex",
+                Some(RoomTriggerPolicy {
+                    on_mention: true,
+                    ..Default::default()
+                }),
+                fixed_instant() - chrono::Duration::days(1),
+            )
+        })
+        .expect("annex creates");
     expect_status(
         send_json(
             &state,
@@ -722,7 +726,7 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
         "join answered {join_status}: {join}"
     );
     fixtures.insert("room_join", join);
-    with_rooms(&state, |store| {
+    state.rooms.write(|store| {
         store
             .add_participant(
                 &key,
@@ -751,7 +755,9 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
         "post answered {post_status}: {post}"
     );
     let last_seq = |state: &AppState| {
-        with_rooms(state, |store| store.transcript_page(&key, None, None))
+        state
+            .rooms
+            .read(|store| store.transcript_page(&key, None, None))
             .expect("transcript reads")
             .messages
             .last()
@@ -775,20 +781,22 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
         reply_status.is_success(),
         "reply answered {reply_status}: {reply}"
     );
-    let agent_reply_seq = with_rooms(&state, |store| {
-        store.append_message_threaded(
-            &key,
-            "researcher",
-            RoomParticipantKind::Agent,
-            RoomMessageKind::Message,
-            "On it.",
-            Utc::now(),
-            Some(root_seq),
-            Some("session-researcher-1"),
-        )
-    })
-    .expect("agent reply appends")
-    .seq;
+    let agent_reply_seq = state
+        .rooms
+        .write(|store| {
+            store.append_message_threaded(
+                &key,
+                "researcher",
+                RoomParticipantKind::Agent,
+                RoomMessageKind::Message,
+                "On it.",
+                Utc::now(),
+                Some(root_seq),
+                Some("session-researcher-1"),
+            )
+        })
+        .expect("agent reply appends")
+        .seq;
 
     // Read cursor: PATCH then GET share one body shape.
     fixtures.insert(
@@ -876,34 +884,36 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
     // write that bumps the room's `updated_at`, which pins it to the fixed
     // instant and makes the list cursor below (an `updated_at`/`id` keyset)
     // reproducible; keep any later mutation of `wire-room` off the clock.
-    with_rooms(&state, |store| {
-        store.authorize_room_agent(
-            &key,
-            AuthorizeAgentInput {
-                agent_member_id: "researcher".into(),
-                agent_package_id: "kingmaker/researcher".into(),
-                agent_definition_digest: "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
-                agent_definition_revision: Some("1.2.0".into()),
-                display_name: "Researcher".into(),
-                owner_member_id: "john".into(),
-                authorized_by: "john".into(),
-                activation_policy: ActivationPolicy::Mention,
-                context_policy: ContextPolicy::RoomRecent,
-                memory_scope: MemoryScope::Room,
-                requested_capabilities: vec![
-                    "room.post".into(),
-                    "room.read".into(),
-                    "device:studio:status".into(),
-                    "device:studio:restart".into(),
-                ],
-                room_capability_grants: vec!["room.read".into(), "device:studio:status".into()],
-                decision_id: "decision-wire-1".into(),
-                request_digest: "digest-wire-1".into(),
-            },
-            fixed_instant(),
-        )
-    })
-    .expect("binding authorizes");
+    state
+        .rooms
+        .write(|store| {
+            store.authorize_room_agent(
+                &key,
+                AuthorizeAgentInput {
+                    agent_member_id: "researcher".into(),
+                    agent_package_id: "kingmaker/researcher".into(),
+                    agent_definition_digest: "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
+                    agent_definition_revision: Some("1.2.0".into()),
+                    display_name: "Researcher".into(),
+                    owner_member_id: "john".into(),
+                    authorized_by: "john".into(),
+                    activation_policy: ActivationPolicy::Mention,
+                    context_policy: ContextPolicy::RoomRecent,
+                    memory_scope: MemoryScope::Room,
+                    requested_capabilities: vec![
+                        "room.post".into(),
+                        "room.read".into(),
+                        "device:studio:status".into(),
+                        "device:studio:restart".into(),
+                    ],
+                    room_capability_grants: vec!["room.read".into(), "device:studio:status".into()],
+                    decision_id: "decision-wire-1".into(),
+                    request_digest: "digest-wire-1".into(),
+                },
+                fixed_instant(),
+            )
+        })
+        .expect("binding authorizes");
     let bindings = expect_status(
         get(&state, &format!("{room_uri}/agents")).await,
         StatusCode::OK,
@@ -995,7 +1005,7 @@ argv = ["private-restart-command", "--requester", "{{requester}}"]
 
     // One work card per run state, replayed by the merged tail below.
     let runs = seeded_runs(root_seq, agent_reply_seq);
-    with_rooms(&state, |store| {
+    state.rooms.write(|store| {
         for run in &runs {
             store.put_room_agent_run(run).expect("run persists");
         }
@@ -1116,14 +1126,16 @@ argv = ["private-restart-command", "--requester", "{{requester}}"]
         let seeded = RoomKey::new(room);
         seed_access(&state, &seeded, projection);
         if credentialed {
-            with_rooms(&state, |store| {
-                store.install_room_credential(
-                    &seeded,
-                    "wire-bearer-never-projected",
-                    "22222222-2222-4222-8222-222222222222",
-                )
-            })
-            .expect("credential installs");
+            state
+                .rooms
+                .write(|store| {
+                    store.install_room_credential(
+                        &seeded,
+                        "wire-bearer-never-projected",
+                        "22222222-2222-4222-8222-222222222222",
+                    )
+                })
+                .expect("credential installs");
         }
         let body = expect_status(
             get(&state, &format!("/v1/rooms/persistent/{room}")).await,
@@ -1189,10 +1201,10 @@ argv = ["private-restart-command", "--requester", "{{requester}}"]
     // state whose supervisor talks to it (the fixture state's is disabled).
     let (base, _bedrock) = start_route_bedrock().await;
     let invite_state = with_route_supervisor(fake_convene_state(&tmp), &base);
-    with_rooms(&invite_state, |store| {
-        store.create(RoomKey::new("wire-invite"), "Wire Invite", None, Utc::now())
-    })
-    .expect("invite room");
+    invite_state
+        .rooms
+        .write(|store| store.create(RoomKey::new("wire-invite"), "Wire Invite", None, Utc::now()))
+        .expect("invite room");
     fixtures.insert(
         "room_invite",
         expect_status(

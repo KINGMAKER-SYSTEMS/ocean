@@ -29,18 +29,23 @@ use ocean_core::{
     SessionSummary,
 };
 use ocean_observatory::{AttentionItem, AttentionPriority};
+use ocean_store::{SessionMessage, SessionMessageState};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
 use crate::provider_auth::{spent_logins, SpentLogin};
-use crate::provider_wait::{self, Shown};
+use crate::provider_wait::{self, Shown, WaitingChat};
 use crate::{
-    pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError, AppState,
+    helpers, pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError,
+    AppState,
 };
 
 /// A chat that ended badly longer ago does not need anybody any more.
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Before the text of an entry whose turn no person began.
+const WOKEN: &str = "Ocean woke this chat. ";
 
 /// A turn that runs now, or that waits until a provider can serve it.
 #[derive(Serialize)]
@@ -58,6 +63,9 @@ struct Running {
     last_event_ms: Option<i64>,
     /// The tool at work.
     tool: Option<String>,
+    /// Ocean started it by itself, for something that the chat waited for. It can wait
+    /// for a provider like any other turn.
+    wake: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<Shown>,
 }
@@ -116,16 +124,35 @@ struct NeedsYou {
     until_ms: Option<i64>,
 }
 
+/// A task that a chat has given to a helper and that has not ended.
+#[derive(Serialize)]
+struct Helper {
+    /// Its message. `POST /v1/requests/{id}/cancel` stops it, whether a turn runs or not.
+    id: RequestId,
+    /// The chat that sent it, and the helper's own.
+    chat: Option<SessionId>,
+    session: Option<SessionId>,
+    title: String,
+    /// What it does now, in a few words.
+    doing: String,
+    since_ms: i64,
+}
+
 struct Overview {
     running: Vec<Running>,
     needs_you: Vec<NeedsYou>,
+    helpers: Vec<Helper>,
 }
 
 pub(super) async fn running(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let Overview { running, needs_you } = unseen(&state).await?;
-    Ok(Json(
-        json!({ "ok": true, "running": running, "needs_you": needs_you }),
-    ))
+    let Overview {
+        running,
+        needs_you,
+        helpers,
+    } = unseen(&state).await?;
+    Ok(Json(json!({
+        "ok": true, "running": running, "needs_you": needs_you, "helpers": helpers,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -223,17 +250,25 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
     let mut requests = requests_snapshot(&state.requests).await;
     requests.retain(|request| !request.state.is_terminal());
     let permissions = pending_permissions_snapshot(&state.permissions).await;
+    let tasks = state
+        .session_messages
+        .with_store(|store| store.open_tasks());
+    let tasks = tasks.await.map_err(|error| {
+        tracing::warn!(%error, "the helpers could not be read for the list of running turns");
+        unavailable()
+    })?;
     let ids: HashSet<SessionId> = requests
         .iter()
         .filter_map(|request| request.session_id)
         .chain(permissions.iter().filter_map(|asked| asked.session_id))
+        .chain(tasks.iter().filter_map(|task| task.to_session))
         .collect();
     let runtime = state.runtime.clone();
     let waiting = provider_wait::waiting(state).await.map_err(|error| {
         tracing::warn!(%error, "the waiting turns could not be read");
         unavailable()
     })?;
-    let waits = waiting.iter().map(|(chat, _)| *chat);
+    let waits = waiting.iter().map(|waits| waits.id);
     let ids: Vec<_> = ids.into_iter().chain(waits).collect();
     let provider_logins = state.provider_logins.clone();
     let read = spawn_blocking(move || {
@@ -251,6 +286,7 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
     let facts = Facts {
         requests,
         permissions,
+        tasks,
         sessions,
         logins,
         waiting,
@@ -264,9 +300,11 @@ struct Facts {
     /// The requests that did not end.
     requests: Vec<RequestStatus>,
     permissions: Vec<PermissionStatus>,
+    /// What chats have given to helpers.
+    tasks: Vec<SessionMessage>,
     sessions: SessionOverview,
     logins: Vec<SpentLogin>,
-    waiting: Vec<(SessionId, Shown)>,
+    waiting: Vec<WaitingChat>,
     now_ms: i64,
 }
 
@@ -282,6 +320,8 @@ impl Facts {
                 folder: known.and_then(folder).map(str::to_owned),
             }
         };
+        let wakes = self.requests.iter().filter(|request| request.wake);
+        let wakes: HashSet<_> = wakes.map(|request| request.request_id).collect();
         let mut needs_you = Vec::new();
         for asked in self.permissions {
             let turn = about(asked.session_id, asked.request_id);
@@ -297,13 +337,15 @@ impl Facts {
                 ..question
             });
         }
+        let of_helpers: HashSet<_> = self.tasks.iter().map(|task| task.turn_id).collect();
         let mut running = Vec::new();
         for request in &self.requests {
             let signs = runtime.turn_signs(request.request_id);
             if let Some(signs) = &signs {
                 let turn = || about(request.session_id, request.request_id);
+                let is_helper = of_helpers.contains(&request.request_id);
                 needs_you.extend(open_question(turn(), signs));
-                needs_you.extend(silence(turn(), signs));
+                needs_you.extend(silence(turn(), signs, is_helper));
             }
             let chat = request.session_id.and_then(|chat| chats.get(&chat));
             running.push(at_work(request, signs, chat));
@@ -313,7 +355,7 @@ impl Facts {
             .requests
             .iter()
             .map(|request| request.session_id)
-            .chain(self.waiting.iter().map(|(chat, _)| Some(*chat)))
+            .chain(self.waiting.iter().map(|waits| Some(waits.id)))
             .collect();
         let oldest_ms = self.now_ms - FORGET_AFTER.as_millis() as i64;
         let endings = self.sessions.bad_endings.into_iter();
@@ -326,11 +368,31 @@ impl Facts {
                 })
                 .map(failure),
         );
+        for entry in &mut needs_you {
+            if entry.turn.is_some_and(|turn| wakes.contains(&turn)) {
+                entry.text.insert_str(0, WOKEN);
+            }
+        }
         let waits = self.waiting.into_iter();
-        running.extend(waits.map(|(chat, shown)| at_rest(chat, shown, chats.get(&chat))));
+        running.extend(waits.map(|waits| {
+            let chat = chats.get(&waits.id);
+            at_rest(waits, chat)
+        }));
         needs_you.extend(self.logins.into_iter().map(empty_plan));
         needs_you.sort_by_key(|entry| Reverse(entry.since_ms));
-        Overview { running, needs_you }
+        let helpers = self.tasks.iter().map(|task| {
+            let chat = task.to_session.and_then(|chat| chats.get(&chat));
+            let tool = runtime
+                .turn_signs(task.turn_id)
+                .and_then(|signs| signs.tool);
+            helper(task, chat, tool)
+        });
+        let helpers = helpers.collect();
+        Overview {
+            running,
+            needs_you,
+            helpers,
+        }
     }
 }
 
@@ -368,8 +430,9 @@ fn open_question(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
     Some(turn.needs_you(Kind::Question, call, since_ms, text))
 }
 
-fn silence(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
-    let since_ms = signs.silent.then_some(signs.last_heard_ms)?;
+/// Nobody has to care for a helper: its time runs out, and its sender is told.
+fn silence(turn: Turn, signs: &TurnSigns, is_helper: bool) -> Option<NeedsYou> {
+    let since_ms = (signs.silent && !is_helper).then_some(signs.last_heard_ms)?;
     let text = match &signs.tool {
         Some(tool) => format!("`{tool}` is still at work, and nothing came from it since."),
         None => "Nothing came from it since, and no tool is at work.".into(),
@@ -378,13 +441,16 @@ fn silence(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
 }
 
 fn failure((chat, ending): (SessionSummary, BadEnding)) -> NeedsYou {
-    let text = match (ending.outcome, ending.error) {
+    let mut text = match (ending.outcome, ending.error) {
         (TurnEnding::Interrupted, _) => "Ocean stopped while it was at work.".into(),
         (TurnEnding::MaxTurns, _) => "It used up its model rounds.".into(),
         (TurnEnding::Repeat, _) => "It kept repeating the same step.".into(),
         (_, Some(error)) => format!("It failed: {error}"),
         (_, None) => "It failed.".into(),
     };
+    if ending.wake {
+        text.insert_str(0, WOKEN);
+    }
     let turn = Turn {
         chat: Some(chat.id),
         id: ending.turn,
@@ -418,20 +484,22 @@ fn empty_plan(login: SpentLogin) -> NeedsYou {
     }
 }
 
-fn at_rest(id: SessionId, waiting: Shown, chat: Option<&SessionSummary>) -> Running {
+fn at_rest(waits: WaitingChat, chat: Option<&SessionSummary>) -> Running {
+    let WaitingChat { id, shown, wake } = waits;
     Running {
-        turn: waiting.message,
+        turn: shown.message,
         chat: Some(id),
         title: chat.map(|chat| chat.title.clone()).unwrap_or_default(),
         client: chat.and_then(|chat| chat.client_type.clone()),
         kind: chat.map_or(SessionKind::Chat, kind_of),
-        model: Some(waiting.model.clone()),
+        model: Some(shown.model.clone()),
         folder: chat.and_then(folder).map(str::to_owned),
         state: json!("waiting"),
         started_ms: None,
         last_event_ms: None,
         tool: None,
-        waiting: Some(waiting),
+        wake,
+        waiting: Some(shown),
     }
 }
 
@@ -454,7 +522,29 @@ fn at_work(
         started_ms: started,
         last_event_ms: heard_ms.or(started),
         tool: signs.and_then(|signs| signs.tool),
+        wake: request.wake,
         waiting: None,
+    }
+}
+
+fn helper(task: &SessionMessage, chat: Option<&SessionSummary>, tool: Option<String>) -> Helper {
+    let title = chat.map(|chat| chat.title.clone());
+    let doing = match (task.state, tool) {
+        (SessionMessageState::Queued, _) => "waits to start".into(),
+        (SessionMessageState::Waiting, _) => match task.reason.as_deref() {
+            Some(SessionMessage::QUESTION) => "waits for an answer".into(),
+            _ => "waits for its helpers".into(),
+        },
+        (_, Some(tool)) => format!("uses {tool}"),
+        (_, None) => "thinks".into(),
+    };
+    Helper {
+        id: task.id,
+        chat: task.from_session,
+        session: task.to_session,
+        title: title.unwrap_or_else(|| helpers::title_of(task)),
+        doing,
+        since_ms: task.created_ms,
     }
 }
 

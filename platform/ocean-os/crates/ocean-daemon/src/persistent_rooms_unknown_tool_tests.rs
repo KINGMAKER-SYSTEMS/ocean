@@ -64,7 +64,7 @@ async fn room_agent_unknown_tool_refuses_turn_and_valid_list_is_exact() {
             &state.runtime,
         );
         let session_id = authorized_room_agent_session_id(&key, agent, generation);
-        let trigger = with_rooms(&state, |store| store.transcript(&key, None))
+        let trigger = state.rooms.read(|store| store.transcript(&key, None))
             .unwrap()
             .last()
             .unwrap()
@@ -196,7 +196,7 @@ async fn room_agent_empty_tools_sends_exactly_no_tools() {
         &state.runtime,
     );
     let session_id = authorized_room_agent_session_id(&key, agent, generation);
-    let trigger = with_rooms(&state, |store| store.transcript(&key, None))
+    let trigger = state.rooms.read(|store| store.transcript(&key, None))
         .unwrap()
         .last()
         .unwrap()

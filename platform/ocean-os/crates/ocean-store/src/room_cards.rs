@@ -9,7 +9,7 @@ use ocean_board::ENVELOPE_KIND;
 use ocean_core::{RoomKey, RoomMessage};
 use rusqlite::params;
 
-use super::{RawMessageRow, Result, RoomStoreError, SqliteRoomStore, MESSAGE_ROW_COLUMNS};
+use super::{RawMessageRow, Result, RoomReader, RoomStoreError, MESSAGE_ROW_COLUMNS};
 
 /// What a board starts from.
 #[derive(Debug)]
@@ -35,7 +35,7 @@ pub(super) fn ddl() -> String {
     )
 }
 
-impl SqliteRoomStore {
+impl RoomReader {
     /// The cards of a room, open or closed.
     pub fn room_cards(&self, key: &RoomKey) -> Result<RoomCards> {
         if !self.room_exists(key)? {
@@ -64,7 +64,7 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomStore;
+    use crate::{RoomStore, SqliteRoomStore};
     use chrono::Utc;
     use ocean_board::{CardEnvelope, CardOp};
     use ocean_core::{RoomMessageKind, RoomParticipantKind};

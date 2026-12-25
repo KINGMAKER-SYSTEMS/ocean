@@ -23,7 +23,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{action::Action, client::DaemonClient, flow_panel::FactoryCounts};
+use super::{action::Action, client::DaemonClient, flow_panel::FactoryCounts, helpers::Helper};
 
 const POLL_EVERY: Duration = Duration::from_secs(5);
 /// Other programs' sessions are read from their files, and the factory has a
@@ -37,6 +37,9 @@ const FACTORY_DEFAULT_URL: &str = "http://127.0.0.1:4795";
 pub struct RunningList {
     pub running: Vec<RunningTurn>,
     pub needs_you: Vec<NeedsYou>,
+    /// What chats have given to helpers. An older daemon does not tell.
+    #[serde(default)]
+    pub helpers: Vec<Helper>,
 }
 
 /// A turn that runs now.
@@ -53,6 +56,9 @@ pub struct RunningTurn {
     pub started_ms: Option<i64>,
     /// The tool at work.
     pub tool: Option<String>,
+    /// Ocean started it by itself. An older daemon never does.
+    #[serde(default)]
+    pub wake: bool,
     /// Set while no provider can serve it. Then it does not run.
     pub waiting: Option<ProviderWait>,
 }

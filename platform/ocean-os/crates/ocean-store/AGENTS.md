@@ -27,6 +27,16 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
 
 ### Schema (private; consumers use APIs, never SQL)
 
+- `RoomReader` has every read of `rooms.db` and `RoomWriter` every change; the
+  writer lends its reader through `Deref`, and `SqliteRoomStore` is another name
+  for it. A method of `RoomReader` takes `&self`, writes nothing and never mints
+  what is missing. A change that looks at the rows first starts with
+  `begin_write`, which takes the write lock before that look. `RoomReader::open`
+  is a connection of its own that SQLite lets read only; two reads that must agree
+  need one `snapshot`, so no method of `RoomReader` begins a transaction itself.
+- SQLite is built with `LIBSQLITE3_FLAGS` from `.cargo/config.toml` at the root of the
+  repository, or connections wait for each other at every page. Cargo looks for that
+  file from the folder in which it starts, not from `--manifest-path`.
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
   credential, access history or pending redemption, and never replaces an origin.
@@ -61,17 +71,46 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   same id to `session_messages`, below the message of the turn, and `finish_job` ends
   both in one transaction and marks the result `owed`. Such a row has no `to_session`,
   so it never holds up a queued message, and `running`, `list` and the start of the
-  daemon leave it out. `StopMessages` says which stops reach jobs. An older Ocean ends
-  the row of a job that still runs; `reopen_jobs` takes that back when the daemon starts.
-  A number is never given out twice.
+  daemon leave it out. `StopMessages` says which stops reach jobs. When the daemon starts,
+  `catch_up_jobs` makes good what an older Ocean did: it opens the row of a job that still
+  runs, and plans the wake for one that has ended under an Ocean without wakes. `told` is 1
+  from the moment when the chat hears that the job goes on until its wake is planned, so
+  that this happens once. A number is never given out twice.
+- `src/wakes.rs` plans when Ocean wakes a chat for a result that it is owed
+  (`reply_after_ms`), counts the tries, and keeps when somebody last stopped a chat
+  (`stopped_chats`, written by `stop` in its transaction). A result stays `owed` until a
+  model has answered, also while a wake carries it, because an older Ocean looks for
+  `owed` only. `cut_off_wakes`, at the start of a daemon, brings forward those that had
+  begun without a turn. Rows of any kind can use it: whoever ends one calls `plan_on`. A chat
+  with a row that runs or waits for a provider (`has_turn`) is not woken, and no try is
+  used up. But a wait for a provider holds up no task that can go on (`GOES_ON`), as when a
+  person has typed into the session of a helper: the wake takes its place. Verify with
+  `cargo test --locked -p ocean-store --lib wakes`.
+- `src/helpers.rs` has the rules for tasks between sessions. `send` saves a task beneath
+  the message of its sender, with that message if it has none yet, or nothing at all when
+  one of the `TaskLimits` is reached. A task that ends is `owed` to its sender (`owe_on`),
+  unless the sender is over or asked to stop. When no turn of a message goes on (its turn
+  has ended, or its wait for a provider), `wait_on` leaves it `waiting` while `is_open_on`
+  says so, with the end that it has afterwards. `begin_wake` gives it its next turn,
+  `put_back` undoes that, and `due` ends what waits for nothing any more. So a `waiting`
+  row needs something open beneath it or a `not_before_ms`, also in a test. An older Ocean
+  ends a task without a word; `catch_up` tells its sender when the store is opened. Verify with `cargo test --locked -p ocean-store --lib helpers`.
+- `src/questions.rs` has the rules for what a task asks. The question is a `waiting` row
+  beneath it whose result is the answer. For the session that gave the task there is a second
+  row of the kind `asked`, which is owed to it like a result and is deleted when the question
+  is closed. `PAUSED` keeps the task out of the scan for deadlines, and `close_all_on` moves
+  its deadline on whichever way the question ends. A question has no `to_session`, so
+  no rule for the work of a session takes it for some. Verify with
+  `cargo test --locked -p ocean-store --lib questions`.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
   the right to run it: `start` keeps it only for a turn that may be resumed,
-  `resume` uses it up, and `finish` clears it. `cancel_ms` says that the message was
+  `resume` uses it up, and `finish` clears it. `settings` has the same without the text, for
+  the later turns of a helper's task and of one that has asked, and stays. `cancel_ms` says that the message was
   asked to stop, and `resume` leaves such a row alone. A `waiting` row with
-  `not_before_ms` waits for a provider and has the queries of its own in
-  `src/session_messages/provider_waits.rs`; `SessionMessage::stopped`
+  `not_before_ms` waits for a provider, whatever is beneath it, and has the queries of its
+  own in `src/session_messages/provider_waits.rs`; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
   there, and the running ones are returned for the daemon to tell. Opening the
@@ -79,8 +118,8 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   row below its parent, and refuses when that is over or the receiver has enough.
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
-  to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
-  result in one update, and the first final state of a row stays, but for `reopen_jobs`. `list` never
+  to `rooms.db` with `synchronous=FULL`. `finish` and `end_turn` save the final state and the
+  result in one update, and the first final state of a row stays, but for `catch_up_jobs`. `list` never
   reads requests or results, and walks an index instead of the table. `clean_up` leaves rows that are still open. Add
   columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
   `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with

@@ -203,6 +203,12 @@ its call ends, and `tool_response` says that it goes on. Its end is told to no h
 `UserPromptSubmit` does not see what you send into a turn that already runs. Titles,
 summaries and the advisor call a model without any hook.
 
+When [Ocean wakes a chat](SESSION_MESSAGES.md#wakes) by itself, nobody has written a
+message, so `UserPromptSubmit` does not run. All other events are told as for any turn of
+that chat. A [helper](SESSION_MESSAGES.md#helpers) is a chat of its own of the kind
+`headless`, and its first message is the task: a hook for `kinds = ["chat"]`, such as the
+one of `ocean hooks add tell-me`, does not hear of it.
+
 Chats in Ocean never close, so `SessionEnd` stands for a chat that was left alone. If the
 daemon stops during the 30 minutes, it is not told, and the next message starts the chat
 again if 30 minutes have passed by then. A message that goes to no model, because a hook

@@ -54,6 +54,16 @@ async fn other_chats_get_the_lessons_of_merged_work_only() {
     turn_in(&runtime, merged, "fix it", "factory", Path::new(&copy)).await;
     turn_in(&runtime, dropped, "fix it", "factory", Path::new(&copy)).await;
     turn_in(&runtime, person, "fix it", "tui", Path::new(&app)).await;
+    // A helper reports to whoever sent it, also where a job works.
+    let job = "factory/worktrees/team/app/job";
+    fixture.worktree("app", job);
+    let helper = SessionId::new_v4();
+    let mut request = prompt_req("look", Some(helper));
+    request.cwd = fixture.path(job);
+    request.client_type = Some("ocean-helper".into());
+    let control = PromptControl::yolo(true).reading_only();
+    let answer = runtime.prompt(request, control).await;
+    assert!(answer.ok, "{}", answer.stderr);
     runtime.test_turn_provider = heard;
 
     let agent = Agent::of(&runtime, &app).await;
@@ -62,8 +72,10 @@ async fn other_chats_get_the_lessons_of_merged_work_only() {
     let lease = runtime.session_operation(dropped).await;
     let settled = settle(&runtime, &lease, WorkResult::Dropped);
     assert_eq!((settled.lessons, settled.chat), (0, true));
-    let lease = runtime.session_operation(person).await;
-    assert_eq!(settle(&runtime, &lease, WorkResult::Merged).lessons, 0);
+    for other in [person, helper] {
+        let lease = runtime.session_operation(other).await;
+        assert_eq!(settle(&runtime, &lease, WorkResult::Merged).lessons, 0);
+    }
     assert_eq!(agent.recall("").await, nothing);
 
     let lease = runtime.session_operation(merged).await;
@@ -106,7 +118,7 @@ async fn other_chats_get_the_lessons_of_merged_work_only() {
 /// What a job saves while it works would reach other chats before anybody has looked at
 /// that work.
 #[tokio::test]
-async fn a_job_finds_notes_and_saves_none() {
+async fn a_job_and_a_helper_find_notes_and_save_none() {
     let fixture = with_store();
     fixture.repository("app", None);
     let requests = Arc::<Requests>::default();
@@ -136,6 +148,28 @@ async fn a_job_finds_notes_and_saves_none() {
             assert!(system.contains("- `recall {"), "{client}");
             assert_eq!(system.contains("- `retain {"), client == "tui");
         }
+    }
+    for (names, may_look) in [(&names[..], true), (&names[..1], false)] {
+        let mut request = prompt_req("go", None);
+        request.cwd = app.clone();
+        request.client_type = Some("ocean-helper".into());
+        let control = PromptControl::yolo(true).with_tool_allowlist(names.to_vec());
+        let answer = runtime.prompt(request, control.reading_only()).await;
+        assert!(answer.ok, "{}", answer.stderr);
+        let request = requests.0.lock().unwrap().pop().unwrap();
+        let mut tools: Vec<_> = request.tools.iter().map(|tool| &*tool.name).collect();
+        tools.sort_unstable();
+        assert_eq!(
+            tools,
+            if may_look {
+                &["bash", "recall"][..]
+            } else {
+                &["bash"]
+            }
+        );
+        let system = request.system_prompt.unwrap();
+        assert_eq!(system.contains("- `recall {"), may_look, "{system}");
+        assert!(!system.contains("- `retain {"), "{system}");
     }
 }
 

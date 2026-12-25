@@ -28,7 +28,7 @@ use ocean_agent_sdk::{
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_cli::once::{self, SendError};
-use ocean_core::usage_answers::{LoginLimits, UsageReport};
+use ocean_core::usage_answers::{LoginLimits, UsageBy, UsageReport};
 use ocean_core::{
     extensions::{read_extensions, ListedExtension},
     CompactResponse, ContextBreakdown, EventEnvelope, FolderRules, HandoffFile, HandoffRequest,
@@ -1928,17 +1928,18 @@ impl DaemonClient {
         self.ask("/diff", self.http.get(url), "/diff").await
     }
 
-    /// `GET /v1/usage`: what the requests since `since_ms` used, by login, all of
-    /// them or those of one session.
+    /// `GET /v1/usage`: what the requests since `since_ms` used, all of them or those of
+    /// one session.
     pub async fn usage(
         &self,
+        by: UsageBy,
         since_ms: i64,
         session: Option<AgentSessionId>,
     ) -> Result<UsageReport, String> {
         let request = self
             .http
             .get(format!("{}/v1/usage", self.base))
-            .query(&[("by", "login")])
+            .query(&[("by", by)])
             .query(&[("since", since_ms)])
             .query(&session.map(|id| [("session", id.to_string())]));
         self.ask("/spend", request, "/usage").await

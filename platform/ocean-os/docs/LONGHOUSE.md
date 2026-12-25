@@ -244,7 +244,7 @@ below:
   [`escrow.rs`](../crates/ocean-longhouse/src/escrow.rs). The
   grant/exercise/revoke principals now exist as durable, daemon-held code:
   - **`SqliteTitleRegistry` — authority at rest.** A `rusqlite`-backed store
-    (the same bundled-SQLite pattern as `ocean-store`'s `SqliteRoomStore`) that
+    (the same bundled-SQLite pattern as `ocean-store`'s `RoomWriter`) that
     issues/holds/reclaims titles. Crucially the title now **survives across
     turns**: a title minted when a council converges is looked up and verified in
     a *later* turn, which is exactly what lets `claim_outcome` become a

@@ -22,11 +22,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    clear_persisted_session, surface_turn_failure, take_echoed_user_turn,
+    clear_persisted_session, echoed_user_text, surface_turn_failure, take_echoed_user_turn,
     AgentSessionCreateResponse, AgentTurnResponse, Daemon, DecisionGrant, RequestCancelResponse,
     TurnImage, SESSION_BUSY_MARKER, SESSION_PROJECTION_RETIRED, VOICE_CLIENT_TYPE,
 };
 use crate::device::{in_time, within, ANSWER_TIMEOUT_MS};
+use crate::model::Turn;
 
 /// The pauses before a message goes again by itself.
 const PAUSES_MS: [u32; 4] = [1_000, 2_000, 4_000, 8_000];
@@ -868,6 +869,24 @@ impl Daemon {
             if !self.outbox.is(turn, Unsent::goes_anew) {
                 self.arrived(turn, turn, runs);
             }
+        }
+    }
+
+    /// Show what a turn says that began before Ocean had the message of the open chat,
+    /// such as a wake: above that message, or it would look like the answer to it.
+    pub(super) fn show_above_unsent(&self, show: impl FnOnce()) {
+        let open = self.session_id.get_untracked().unwrap_or_default();
+        let unsent = self.outbox.display(&open);
+        let row = unsent.and_then(|unsent| {
+            let take = |turns: &mut Vec<Turn>| {
+                let is_last = echoed_user_text(turns).as_ref() == Some(&unsent);
+                is_last.then(|| turns.pop()).flatten()
+            };
+            self.turns.try_update(take).flatten()
+        });
+        show();
+        if let Some(row) = row {
+            self.turns.update(|turns| turns.push(row));
         }
     }
 

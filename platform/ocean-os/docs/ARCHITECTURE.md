@@ -131,7 +131,7 @@ newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other
 models retain the static tool request shape and fail closed if given K3-only
 dynamic declarations. With nine or more tools they get the essential
-ones (`read`, `bash`, `edit`, `write`, `glob`, `grep` and `jobs`), `search_tools` and
+ones (`read`, `bash`, `edit`, `write`, `glob`, `grep`, `jobs`, `session_send` and `session_ask`), `search_tools` and
 `call_tool`: a search result in the conversation holds the definitions, and `call_tool` runs them, so the cached start of a request stays the
 same. The two OpenAI routes, and models with a context window under 64K tokens,
 list what a search found in the next round instead.
@@ -169,16 +169,24 @@ runtime-to-daemon MPSC remains a separate live-queue design concern tracked in
 A turn's `client_type` names the program that sent it. What a name means is one
 row in `ocean_core::clients`: its flag, whether a person types there, where its
 chats stand in a list, its harness profile, whether anybody can answer a
-question, and what the agent is told about it. Titles, chat lists, tools and the
-prompt all read that row. A name is only what the sender calls itself, so no
-permission depends on it.
+question, whether Ocean may go on with its chats by itself, and what the agent is
+told about it. Titles, chat lists, tools and the prompt all read that row. A name is
+only what the sender calls itself, so no permission depends on it.
+
+A chat can give tasks to [helpers](SESSION_MESSAGES.md#helpers), which are sessions of
+their own under the name `ocean-helper`. They only read, and their results and
+[questions](SESSION_MESSAGES.md#questions) wake the chat.
 
 A chat keeps the name of the client it belongs to. Only a client that a person
-types in takes over a person's chat. A wake (`agentsworld-wake`, and
-`ocean-daemon-restart` for a turn the daemon carries on after a restart) runs as
-the chat it arrives in: name, client text and tools stay, and so does the cached
-start of the prompt. Structural edits are the exception: a Surface chat has them
-only in turns the person sent, because each needs that person's preview and click.
+types in takes over a person's chat. A wake (`agentsworld-wake`,
+`ocean-daemon-restart` for a turn the daemon carries on after a restart, and
+`ocean-wake` for one it starts because a [job or a helper of the chat has
+ended](SESSION_MESSAGES.md#wakes)) runs as the chat it arrives in: name, client text and tools stay, and so does the cached
+start of the prompt. Two kinds of tools are the exception, because each call needs an
+answer that only the person can give: a Surface chat has structural edits only in turns the
+person sent, and a chat has the [owner's machines](DEVICE_ACTIONS.md) only in those. What a
+provider caches begins with the tools, so a wake in a chat that has one of the two reads
+the whole chat without the cache.
 `GET /health` reports the level of names a daemon knows as `clients`.
 
 What the agent is told is a short text of facts, `ocean-core/src/clients/*.md`:
@@ -241,7 +249,7 @@ Both routes share the model selection routes' middleware. The daemon holds one
 active job per endpoint and refreshes model discovery before publishing the job's
 final state. Finished jobs stay in memory for one hour.
 
-The canonical `app_router` currently registers 215 explicit method/path pairs, 64 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
+The canonical `app_router` currently registers 217 explicit method/path pairs, 65 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
 
 ## Clients
 

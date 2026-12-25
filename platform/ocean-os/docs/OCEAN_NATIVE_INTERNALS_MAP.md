@@ -29,7 +29,7 @@ These were once planned future seams and now exist as workspace crates:
 
 | Crate | Path | State |
 |---|---|---|
-| `ocean-store` | `crates/ocean-store` | Built. SQLite-backed (`rusqlite`, bundled) durable storage. Ships `SqliteRoomStore` — a synchronous `RoomStore`-trait implementation that mirrors the in-memory `RoomRegistry` in `ocean-agent` (`crates/ocean-agent/src/rooms.rs`) method-for-method, so the two are interchangeable behind a `dyn RoomStore`. |
+| `ocean-store` | `crates/ocean-store` | Built. SQLite-backed (`rusqlite`, bundled) durable storage. `RoomReader` has every read of the room database and `RoomWriter` every change; both are synchronous and mirror the in-memory `RoomRegistry` in `ocean-agent` (`crates/ocean-agent/src/rooms.rs`) method for method. |
 | `ocean-plugin` | `crates/ocean-plugin` | Built. Subprocess-first plugin runtime for agent skill packs. Ships the `Plugin` trait, `PluginManifest` (`plugin.toml` parser), and `SubprocessPlugin` (JSON-RPC 2.0 over stdio, mirroring `ocean-mcp`'s transport without depending on it). Behind the on-by-default `runtime` feature it exposes `PluginProvider`, a `CapabilityProvider` adapter that composes plugin tools into the same `CapabilityRegistry` as built-ins and MCP tools. |
 
 ## Planned future seams

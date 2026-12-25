@@ -575,11 +575,7 @@ fn a_cut_history_is_not_taken_for_a_summary() {
         request,
         "and the docs",
         None,
-        None,
-        false,
-        None,
-        None,
-        None,
+        Default::default(),
     );
     stored.durable_turn.as_mut().unwrap().started_ms += 1;
     session::save(&rt.config_dir, &stored).unwrap();
