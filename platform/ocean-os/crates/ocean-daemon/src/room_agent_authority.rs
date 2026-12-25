@@ -3212,7 +3212,8 @@ mod tests {
             crate::device_actions::test_devices(),
         )
         .unwrap();
-        let registry = crate::device_actions::DeviceRegistry::load(config.path(), &[]).unwrap();
+        let registry =
+            crate::device_actions::DeviceRegistry::load(config.path(), Some(&[])).unwrap();
         let mut package = ResolvedPackage {
             package_id: "builder".into(),
             display_name: "Builder".into(),

@@ -83,7 +83,7 @@ async fn a_machine_is_connected_step_by_step_and_goes_without_a_trace() {
         assert!(!shown.contains(&machine.secret_sha256) && !shown.contains("ssh-ed25519"));
         let registry = DeviceRegistry::of(&place.ocean.state).unwrap();
         assert!(registry.action_for_grant("device:box:status").is_some());
-        assert_eq!(place.devices().joined()[0].host_key, TEST_HOST_KEY);
+        assert_eq!(place.devices().joined().unwrap()[0].host_key, TEST_HOST_KEY);
 
         let known_hosts = place.devices().list.folder().join("known_hosts/box");
         assert!(known_hosts.exists());
@@ -296,15 +296,17 @@ async fn a_gate_of_your_own_is_used_and_none_is_installed() {
 async fn joining_again_replaces_the_line_the_entry_and_the_key() {
     let place = Place::with_keys().await;
     let first = place.connected(&[]).await;
-    let code = place.code().await;
-    let mut script = place.paste("/bin/sh", &[&code]).await;
-    script.until("Number: ").await;
     // It is offered the name that it has, whatever the network calls it now.
     place.signed_in(json!({
         "Node": { "Name": "attic.example.ts.net.", "Tags": [] },
         "UserProfile": { "LoginName": ANA },
     }));
-    assert_eq!(place.overview().await["waiting"]["machine"]["name"], "box");
+    let code = place.code().await;
+    let mut script = place.paste("/bin/sh", &[&code]).await;
+    script.until("Number: ").await;
+    let waiting = place.overview().await["waiting"].clone();
+    assert_eq!(waiting["label"], "attic.example.ts.net");
+    assert_eq!(waiting["machine"]["name"], "box");
     place.says_yes(&script, "box").await;
     script.until("Add this? [y/n]").await;
     script.types("y\n");
@@ -384,16 +386,131 @@ async fn a_machine_that_is_off_is_removed_here_and_the_person_told_the_rest() {
 #[tokio::test]
 async fn the_list_has_the_last_use_as_exactly_as_that_of_a_phone() {
     let place = Place::new().await;
-    let joined = place.connected(&[]).await.last_seen_at;
+    let machine = place.connected(&[]).await;
+    let joined = machine.last_seen_at;
     let list = &place.devices().list;
     let last = || list.machines().unwrap()[0].last_seen_at;
     let soon = joined + chrono::TimeDelta::minutes(59);
     let later = joined + chrono::TimeDelta::minutes(61);
-    list.machine_used("box", soon);
+    list.machine_used(&machine.id, soon);
     list.machine_used("another", later);
     assert_eq!(last(), joined);
-    list.machine_used("box", later);
+    list.machine_used(&machine.id, later);
     assert_eq!(last(), later);
+}
+
+#[tokio::test]
+async fn every_call_of_a_run_comes_from_one_address_and_ipv4_is_the_first_choice() {
+    for (no_ipv4, host) in [(false, HERE), (true, HERE_6)] {
+        for shell in shells() {
+            let place = Place::with_keys().await;
+            if no_ipv4 {
+                place.set("no-ipv4", true);
+            }
+            let code = place.code().await;
+            let mut script = place.paste(shell, &[&code]).await;
+            place.says_yes(&script, "box").await;
+            script.until("Add this? [y/n]").await;
+            script.types("y\n");
+            assert!(script.ends().await.success(), "{}", script.said());
+            assert_eq!(place.devices().list.machines().unwrap()[0].host, host);
+        }
+    }
+}
+
+/// The script was stopped before it heard that Ocean had kept the machine.
+#[tokio::test]
+async fn a_machine_that_is_connected_can_still_take_it_back() {
+    let place = Place::with_keys().await;
+    let (secret, id) = place.waits_for_the_line().await;
+    let (devices, address) = (place.devices(), HERE.parse().unwrap());
+    let machine = devices.live().machine.as_ref().unwrap().machine.clone();
+    devices.line_added(&secret, address);
+    devices.checked(&machine, Ok(()));
+    assert_eq!(devices.joined().unwrap().len(), 1);
+    assert!(devices.keys().join(&id).exists());
+
+    let mine = [("x-ocean-machine", secret.as_str())];
+    let leave = "DELETE /v1/devices/machine/self";
+    let (status, said) = asks(&place, leave, &mine, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    place.nothing_is_connected().await;
+}
+
+#[tokio::test]
+async fn a_key_that_no_machine_got_does_not_stay() {
+    let place = Place::with_keys().await;
+    let kept = place.connected(&[]).await;
+    let keys = place.devices().keys();
+    let names = || {
+        let files = std::fs::read_dir(&keys).unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        names.collect::<std::collections::BTreeSet<_>>()
+    };
+    let name = |id: &str| id.to_string();
+    // Ocean stopped after the owner's yes. Another Ocean may still be at the second.
+    let (left, young) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let long_ago = std::time::SystemTime::now() - LONGEST_JOINING - Duration::from_secs(60);
+    let public = format!("{left}.pub");
+    for (name, old) in [
+        (left.to_string(), true),
+        (public, true),
+        (kept.id.clone(), true),
+        // A person put this one there.
+        (name("box"), true),
+        (young.to_string(), false),
+    ] {
+        let path = keys.join(name);
+        let mut open = std::fs::OpenOptions::new();
+        let file = open.append(true).create(true).open(path).unwrap();
+        if old {
+            file.set_modified(long_ago).unwrap();
+        }
+    }
+    let list = place.devices().list.folder().join("devices.json");
+    let saved = std::fs::read(&list).unwrap();
+    std::fs::write(&list, "{").unwrap();
+    place.devices().delete_left_keys();
+    assert_eq!(
+        names().len(),
+        5,
+        "without a list nobody knows which to delete"
+    );
+    std::fs::write(&list, saved).unwrap();
+    place.devices().delete_left_keys();
+    let expected = [name("box"), kept.id.clone(), young.to_string()];
+    assert_eq!(names(), expected.into());
+
+    // Nobody asks how far a machine is whose time is over.
+    let (_, id) = place.waits_for_the_line().await;
+    place.devices().delete_left_keys();
+    assert!(names().contains(&id));
+    place.devices().live().machine.as_mut().unwrap().ends = Instant::now();
+    place.devices().delete_left_keys();
+    assert!(!names().contains(&id));
+}
+
+#[tokio::test]
+async fn a_damaged_list_takes_only_the_joined_machines_away() {
+    let place = Place::new().await;
+    place.connected(&[]).await;
+    let list = place.devices().list.folder().join("devices.json");
+    std::fs::write(list, "{").unwrap();
+    let file = place.ocean.folder.path().join("devices.toml");
+    let by_hand = crate::device_actions::test_devices();
+    std::fs::write(&file, &by_hand).unwrap();
+    let registry = DeviceRegistry::of(&place.ocean.state).unwrap();
+    assert!(registry
+        .action_for_grant("device:workbench:status")
+        .is_some());
+    assert!(registry.action_for_grant("device:box:status").is_none());
+    std::fs::write(&file, by_hand + "\n[devices.box]\n").unwrap();
+    let refused = DeviceRegistry::of(&place.ocean.state).unwrap_err();
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("cannot read its list of connected machines"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
@@ -407,7 +524,7 @@ async fn a_machine_stays_in_the_list_until_its_key_is_deleted() {
     let (_, answer) = place.ocean.owner(&route, json!({})).await;
     std::fs::set_permissions(&keys, Permissions::from_mode(0o700)).unwrap();
     assert_eq!(answer["error"], "key_not_deleted");
-    assert_eq!(place.devices().joined().len(), 1);
+    assert_eq!(place.devices().joined().unwrap().len(), 1);
     let (status, _) = place.ocean.owner(&route, json!({})).await;
     assert_eq!(status, StatusCode::OK);
     place.nothing_is_connected().await;
@@ -572,6 +689,24 @@ fn knock_with(code: &str) -> Value {
         "code": code, "user": "gardener", "port": 22, "host_key": TEST_HOST_KEY,
         "own_gate": false,
     })
+}
+
+impl Place {
+    /// A machine that got the owner's yes as `box`, without a script. Returns its
+    /// secret and its id.
+    async fn waits_for_the_line(&self) -> (String, String) {
+        let code = self.code().await;
+        let (status, said) = asks(self, KNOCK, &[], knock_with(&code)).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let number: u8 = said.split(['\n', ' ']).nth(1).unwrap().parse().unwrap();
+        let secret = said.split("secret ").nth(1).unwrap().trim().to_string();
+        let id = self.devices().overview().unwrap().waiting.unwrap().id;
+        let route = format!("POST /v1/devices/{id}/decision");
+        let yes = json!({ "number": number, "name": "box" });
+        let (status, answer) = self.ocean.owner(&route, yes).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        (secret, id)
+    }
 }
 
 #[tokio::test]

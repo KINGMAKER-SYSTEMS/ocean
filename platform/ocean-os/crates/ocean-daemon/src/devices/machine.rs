@@ -40,6 +40,10 @@ use crate::{
 /// Not looked up by name, so nothing else can take its place.
 const KEYGEN: &str = "/usr/bin/ssh-keygen";
 
+/// Another Ocean of this user may still connect the machine of a key that is younger:
+/// the y may take one lifetime of a code, and the test another.
+const LONGEST_JOINING: Duration = LIFETIME.saturating_mul(3);
+
 /// The machine that the owner said yes to, until the next code is made.
 pub(super) struct Pending {
     machine: Machine,
@@ -199,7 +203,9 @@ impl Devices {
             let replaces = old.map(|old| machines.swap_remove(old).id);
             machines.push(machine.clone());
             let joined: Vec<_> = machines.iter().map(|machine| self.place(machine)).collect();
-            DeviceRegistry::load(config_dir, &joined).map_err(|error| {
+            let registry = DeviceRegistry::load(config_dir, Some(&joined));
+            let fits = registry.and_then(|registry| registry.has_joined(&self.place(&machine)));
+            fits.map_err(|error| {
                 tracing::warn!(%error, "a machine cannot have this name");
                 ApiError::conflict("name_not_usable").saying(
                     "Ocean cannot use this name: another machine has it, or devices.toml has a \
@@ -354,7 +360,7 @@ impl Devices {
                  machine, run: ~/.ocean-gate/gate {id} leave"
             ));
         }
-        if let Err(error) = DeviceRegistry::load(config_dir, &self.joined()) {
+        if let Err(error) = DeviceRegistry::load(config_dir, self.joined().as_deref()) {
             to_do.push(format!(
                 "Until devices.toml is right, Ocean can use no machine: {error}"
             ));
@@ -368,13 +374,45 @@ impl Devices {
     }
 
     /// The machines that joined. None if the list cannot be read, which it logs.
-    pub(crate) fn joined(&self) -> Vec<Joined> {
-        let machines = self.list.machines().unwrap_or_default();
-        machines.iter().map(|machine| self.place(machine)).collect()
+    pub(crate) fn joined(&self) -> Option<Vec<Joined>> {
+        let machines = self.list.machines().ok()?;
+        Some(machines.iter().map(|machine| self.place(machine)).collect())
     }
 
-    pub(crate) fn machine_used(&self, name: &str) {
-        self.list.machine_used(name, Utc::now());
+    /// The machine with this key has just run an action, if it has joined.
+    pub(crate) fn machine_used(&self, identity_file: &str) {
+        let key = Path::new(identity_file).strip_prefix(self.keys());
+        if let Some(id) = key.ok().and_then(Path::to_str) {
+            self.list.machine_used(id, Utc::now());
+        }
+    }
+
+    /// Delete the key of a machine that nobody finished connecting: its time is over,
+    /// or Ocean stopped in the middle, and then only the file is left of it.
+    pub(crate) fn delete_left_keys(&self) {
+        self.live().pending(Instant::now());
+        let Ok(files) = std::fs::read_dir(self.keys()) else {
+            return;
+        };
+        let is_left = |file: &PathBuf| {
+            let changed = file.metadata().and_then(|about| about.modified());
+            let age = changed.ok().and_then(|changed| changed.elapsed().ok());
+            id_of_key(file).is_some() && age > Some(LONGEST_JOINING)
+        };
+        let files = files.flatten().map(|file| file.path());
+        let left: Vec<_> = files.filter(is_left).collect();
+        if left.is_empty() {
+            return;
+        }
+        // Read after the files, so that a machine that was kept meanwhile is in it.
+        let Ok(ids) = self.list.ids() else {
+            return;
+        };
+        for file in left {
+            if !ids.iter().any(|id| id_of_key(&file) == Some(id)) {
+                delete(&file);
+            }
+        }
     }
 
     fn known(&self, secret: &str, address: IpAddr) -> Option<Machine> {
@@ -400,7 +438,8 @@ impl Devices {
     /// Delete the files of a machine that is no longer in the list.
     fn forget(&self, machine: &Machine) {
         delete(&self.keys().join(&machine.id));
-        if !self.joined().iter().any(|other| other.name == machine.name) {
+        let others = self.list.machines().unwrap_or_default();
+        if !others.iter().any(|other| other.name == machine.name) {
             delete(&self.list.folder().join("known_hosts").join(&machine.name));
         }
     }
@@ -523,6 +562,14 @@ impl Drop for Key {
             delete(&self.file);
         }
     }
+}
+
+/// The id of the machine that Ocean made this key for. Files that a person put beside
+/// it have names of another form.
+fn id_of_key(file: &Path) -> Option<&str> {
+    let name = file.file_stem()?.to_str()?;
+    let id = uuid::Uuid::parse_str(name).ok()?;
+    (id.to_string() == name).then_some(name)
 }
 
 /// Whether the file is gone now.

@@ -10,8 +10,9 @@
 //!
 //! The file lives in the daemon's Ocean config directory beside `member.toml`
 //! and `rooms.db`. Machines that joined through `/connect` are in the registry
-//! too, under their names; a table of the file that has one of those names only
-//! adds actions. A missing file adds nothing. A file with any mistake
+//! too, under their names; a table of the file that has one of those names and no
+//! address only adds actions, and one with an address is used in place of the joined
+//! machine. A missing file adds nothing. A file with any mistake
 //! is refused whole, with the broken rule named: nothing is repaired or partially
 //! loaded, and with no registry no device grant exists, so no room agent holds
 //! device authority.
@@ -203,8 +204,10 @@ impl Joined {
 
 const NAME_RULE: &str = "a name must be 1 to 64 lowercase letters, digits, `-` or `_`, \
      and must not start with `-`";
-const JOINED_RULE: &str = "a connected machine has this name, so only `actions` may stand here";
+const TAKEN_RULE: &str = "another machine has this name";
 const UNREACHABLE_RULE: &str = "it has no `host`, and no connected machine has this name";
+const UNREADABLE_LIST: &str =
+    "it has no `host`, and Ocean cannot read its list of connected machines, which its log names";
 const REQUESTER_RULE: &str =
     "`argv` needs the words `--requester`, `{requester}` together, exactly once";
 
@@ -242,11 +245,17 @@ pub(super) enum ArgError {
 impl DeviceRegistry {
     /// What this Ocean can use now: its `devices.toml` and the joined machines.
     pub(crate) fn of(state: &AppState) -> Result<Self, RegistryError> {
-        Self::load(state.runtime.config_dir(), &state.devices.joined())
+        let joined = state.devices.joined();
+        Self::load(state.runtime.config_dir(), joined.as_deref())
     }
 
-    /// Load `devices.toml` from the daemon's config directory.
-    pub(crate) fn load(config_dir: &Path, joined: &[Joined]) -> Result<Self, RegistryError> {
+    /// Load `devices.toml` from the daemon's config directory. `joined` is `None` if
+    /// the list of the joined machines cannot be read: whatever the file has with an
+    /// address of its own works all the same.
+    pub(crate) fn load(
+        config_dir: &Path,
+        joined: Option<&[Joined]>,
+    ) -> Result<Self, RegistryError> {
         const UNREADABLE: &str = "the file cannot be read";
         let path = config_dir.join(DEVICES_FILE);
         let meta = match std::fs::metadata(&path) {
@@ -265,33 +274,49 @@ impl DeviceRegistry {
 
     #[cfg(test)]
     pub(super) fn parse(raw: &str) -> Result<Self, RegistryError> {
-        Self::merged(raw, &[])
+        Self::merged(raw, Some(&[]))
+    }
+
+    /// Whether the name of a machine that wants to join leads to it here, and to no
+    /// entry of the file.
+    pub(crate) fn has_joined(&self, machine: &Joined) -> Result<(), RegistryError> {
+        let device = self.device(&machine.name);
+        let is_it = device.is_some_and(|device| device.identity_file == machine.identity_file);
+        require(is_it, TAKEN_RULE).map_err(|rule| RegistryError {
+            device: Some(machine.name.clone()),
+            ..rule.into()
+        })
     }
 
     /// Parse and validate registry text. Every rule below fails the WHOLE file:
     /// a registry is one operator-authored unit, and a half-loaded one would
     /// silently grant less than the operator wrote or more than they checked.
-    fn merged(raw: &str, joined: &[Joined]) -> Result<Self, RegistryError> {
+    /// The other Oceans of this user share the list of joined machines, so a name that
+    /// is taken here can still join there: the entry of the file stays what it was.
+    fn merged(raw: &str, joined: Option<&[Joined]>) -> Result<Self, RegistryError> {
         let file: RegistryFile = toml::from_str(raw).map_err(|error| shape_error(raw, &error))?;
         require(
             file.devices.len() <= MAX_DEVICES,
             "there are too many devices",
         )?;
         let mut tables = file.devices;
-        for (id, table) in &mut tables {
-            if joined.iter().any(|machine| machine.name == *id) {
-                require(table.only_actions(), JOINED_RULE)
-            } else {
-                require(!table.only_actions(), UNREACHABLE_RULE)
-            }
-            .map_err(|rule| RegistryError {
-                device: valid_name(id),
-                ..rule.into()
+        let missing = joined.map_or(UNREADABLE_LIST, |_| UNREACHABLE_RULE);
+        let joined = joined.unwrap_or_default();
+        for (id, table) in &tables {
+            let has_joined = joined.iter().any(|machine| machine.name == *id);
+            require(has_joined || !table.only_actions(), missing).map_err(|rule| {
+                RegistryError {
+                    device: valid_name(id),
+                    ..rule.into()
+                }
             })?;
         }
         for machine in joined {
             match tables.iter_mut().find(|(id, _)| *id == machine.name) {
-                Some((_, table)) => *table = machine.table(std::mem::take(&mut table.actions)),
+                Some((_, table)) if table.only_actions() => {
+                    *table = machine.table(std::mem::take(&mut table.actions));
+                }
+                Some(_) => {}
                 None => tables.push((machine.name.clone(), machine.table(Vec::new()))),
             }
         }
@@ -940,7 +965,8 @@ mod tests {
             include_str!("../../../../docs/devices.toml.example"),
         )
         .unwrap();
-        let registry = DeviceRegistry::load(config.path(), &[]).expect("example registry loads");
+        let registry =
+            DeviceRegistry::load(config.path(), Some(&[])).expect("example registry loads");
         assert_eq!(registry.grant_ids(), ["device:box:status"]);
         let status = registry.action_for_grant("device:box:status").unwrap();
         assert_eq!(
@@ -1755,7 +1781,7 @@ one_of = ["on", "off"]
         };
         let machines = [joined("shed"), joined("attic")];
         let merged = |file: &str| {
-            let merged = DeviceRegistry::merged(file, &machines);
+            let merged = DeviceRegistry::merged(file, Some(&machines));
             merged.map_err(|error| error.to_string())
         };
         let alone = merged("").unwrap();
@@ -1790,21 +1816,41 @@ one_of = ["on", "off"]
             "mine"
         );
 
-        // Whoever was removed does not come back, and nobody gets another address.
+        // Whoever was removed does not come back.
         assert_eq!(
             merged(&action("gone", "restart")).unwrap_err(),
             "device `gone`: it has no `host`, and no connected machine has this name"
         );
-        let moved = format!(
-            "[devices.shed]\nhost = \"192.0.2.8\"\n{}",
-            action("shed", "restart")
-        );
+        let half = "[devices.shed]\nhost = \"192.0.2.8\"\n";
         assert_eq!(
-            merged(&moved).unwrap_err(),
-            "device `shed`: a connected machine has this name, so only `actions` may stand here"
+            merged(half).unwrap_err(),
+            "device `shed`: `user` is missing or is not an account name"
         );
-        let twins = DeviceRegistry::merged("", &[joined("shed"), joined("shed")]);
+        let twins = DeviceRegistry::merged("", Some(&[joined("shed"), joined("shed")]));
         assert!(twins.is_err());
+    }
+
+    /// The list of joined machines is that of every Ocean of this user.
+    #[test]
+    fn an_entry_by_hand_stays_whatever_becomes_of_the_joined_machines() {
+        let by_hand = crate::device_actions::test_devices();
+        let alone = DeviceRegistry::parse(&by_hand).unwrap();
+        let machines = [joined("workbench"), joined("shed")];
+        let both = DeviceRegistry::merged(&by_hand, Some(&machines)).unwrap();
+        assert_eq!(both.device("workbench"), alone.device("workbench"));
+        assert!(both.has_joined(&machines[1]).is_ok());
+        assert_eq!(
+            both.has_joined(&machines[0]).unwrap_err().to_string(),
+            "device `workbench`: another machine has this name"
+        );
+
+        assert_eq!(DeviceRegistry::merged(&by_hand, None).unwrap(), alone);
+        let more = format!("{by_hand}\n[[devices.shed.actions]]\nname = \"status\"\n");
+        assert_eq!(
+            DeviceRegistry::merged(&more, None).unwrap_err().to_string(),
+            "device `shed`: it has no `host`, and Ocean cannot read its list of connected \
+             machines, which its log names"
+        );
     }
 
     #[test]
@@ -1812,13 +1858,13 @@ one_of = ["on", "off"]
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join(DEVICES_FILE);
         let refusal = || {
-            DeviceRegistry::load(tmp.path(), &[])
+            DeviceRegistry::load(tmp.path(), Some(&[]))
                 .unwrap_err()
                 .to_string()
         };
         // No file at all.
         let missing =
-            DeviceRegistry::load(tmp.path(), &[]).expect("absent file is an empty registry");
+            DeviceRegistry::load(tmp.path(), Some(&[])).expect("absent file is an empty registry");
         assert!(missing.is_empty());
         assert!(missing.grant_ids().is_empty());
         assert!(missing
@@ -1842,7 +1888,10 @@ one_of = ["on", "off"]
         assert_eq!(refusal(), "the file cannot be read");
         // Valid content loads exactly what the file says.
         std::fs::write(&file, REGISTRY.replace("HOST_KEY", TEST_HOST_KEY)).unwrap();
-        assert_eq!(DeviceRegistry::load(tmp.path(), &[]).unwrap(), registry());
+        assert_eq!(
+            DeviceRegistry::load(tmp.path(), Some(&[])).unwrap(),
+            registry()
+        );
         // An oversize file is refused without being parsed.
         let sized = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
         sized.set_len(MAX_FILE_BYTES + 1).unwrap();

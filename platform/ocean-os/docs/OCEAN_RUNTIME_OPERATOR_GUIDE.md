@@ -115,8 +115,8 @@ a prompt the spoken interface cannot answer.
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
-applying a structural edit, and the room tools that stop, answer, land or pause
-AgentsWorld work. For such a call:
+applying a structural edit, [an action that changes a machine](DEVICE_ACTIONS.md#changes),
+and the room tools that stop, answer, land or pause AgentsWorld work. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
   full card of the web client, the room card, `ocean prompt` and the question
@@ -1538,9 +1538,12 @@ longer reach any of them: turn access on again in the one that you use. Turn
 access off in an Ocean you no longer use before you open the door in another one;
 otherwise either of them may get the port at the next start.
 
-Only a person with the same Tailscale sign-in as this computer gets to the door.
-If the computer is signed in by tag, everyone in the network may try a code, and
-you see who asks. The door keeps other computers out. It does not keep out the
+Of phones and laptops, only those with the same Tailscale sign-in as this computer get
+to the door. If the computer is signed in by tag, everyone in the network may try a
+code, and you see who asks. The routes for machines, below, also answer computers that
+are signed in by tag, and they give everyone in your Tailscale network the script that
+connects a machine. It holds no secret: without a code from you it connects nothing.
+The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
 The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
@@ -1659,7 +1662,8 @@ other. Its script comes from `GET /connect/machine` and uses `POST
 so on these routes Ocean asks Tailscale who has the address that the request came from.
 After the yes `joining` in `GET /v1/devices` says how far the machine is: `adding` until the
 person there agrees, `checking`, `connected`, or `failed` with a `message`. The key is
-`devices/keys/<id>` in the state folder and is deleted unless the machine is kept.
+`devices/keys/<id>` in the state folder and is deleted unless the machine is kept. If
+Ocean stops in the middle, the next one deletes it once it is half an hour old.
 
 The list is `devices/devices.json` in Ocean's state folder
 (`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each

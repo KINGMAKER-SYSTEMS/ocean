@@ -824,9 +824,9 @@ struct DeviceActionTool {
 }
 
 impl DeviceActionTool {
-    /// The questions about one call, by all of its input. A call is always asked
-    /// about before it runs, so what an earlier refusal left behind only ever
-    /// adds a stricter condition.
+    /// The questions about one call, by all of its input. One that a person denied
+    /// stays, because nobody says so here. It can only add a condition, and
+    /// [`Self::execute`] drops it once that has refused a call.
     fn asked_about<T>(&self, input: &Value, with: impl FnOnce(&mut Vec<OpenSince>) -> T) -> T {
         let mut asked = self
             .asked
@@ -888,9 +888,12 @@ impl AgentTool for DeviceActionTool {
             asked.pop();
             shown
         });
-        self.binding
-            .attempt(&Call::of_tool(&args), &shown)
-            .await
+        let answer = self.binding.attempt(&Call::of_tool(&args), &shown).await;
+        if answer == Err(Outcome::Refused("earlier_run_unknown")) {
+            // So the yes to the next question counts by itself.
+            self.asked_about(&args, Vec::clear);
+        }
+        answer
             .map(|answer| AgentToolResult::text(answer.to_string()))
             .map_err(Outcome::refusal)
     }
@@ -1085,7 +1088,7 @@ async fn do_run(
         None => unseen,
     };
     if exit_code.is_some() {
-        binding.state.devices.machine_used(&device.id);
+        binding.state.devices.machine_used(&device.identity_file);
     }
     let mut answer = json!({
         "status": outcome.status(),
@@ -2043,6 +2046,30 @@ mod tests {
                     "interrupted"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn a_question_that_was_denied_stops_a_later_yes_at_most_once() {
+            let garden = Garden::new(AGENT, FakeSsh::gated("exit 255")).await;
+            let tool = garden.agent();
+            let ask = || tool.explicit_permission_preview(&input("heater")).unwrap();
+            // The person says no to this one, so it never runs.
+            assert_eq!(ask().unwrap().get("earlier_run"), None);
+            // Then another chat's run is cut off.
+            assert!(call(&garden.chat(), "heater").await.is_ok());
+            garden.counter("heater").wait(10);
+
+            assert!(ask().unwrap()["earlier_run"].is_string());
+            let refused = run(&tool, "heater").await.unwrap_err();
+            assert!(refused.starts_with("earlier_run_unknown:"), "{refused}");
+            assert_eq!(garden.actions().len(), 1);
+            // Another call of the same message has lost its question with that.
+            let refused = run(&tool, "heater").await.unwrap_err();
+            assert!(refused.starts_with("not_asked:"), "{refused}");
+
+            assert!(ask().unwrap()["earlier_run"].is_string());
+            assert!(run(&tool, "heater").await.is_ok());
+            assert_eq!(garden.actions().len(), 2);
         }
 
         #[tokio::test]

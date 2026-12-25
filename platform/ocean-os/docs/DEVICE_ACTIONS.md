@@ -79,6 +79,11 @@ otherwise. After you remove a machine, delete its tables from `devices.toml`: a
 table without `host` whose machine is gone is a mistake in the file, so that an old entry
 can bring nothing back.
 
+All Oceans that run under your account share the list of joined machines, but each has a
+`devices.toml` of its own. So delete the tables of a removed machine from each of them. If a
+machine joins under a name that has a whole entry, with `host`, in the `devices.toml` of
+another Ocean, that Ocean keeps its own entry and does not offer the joined machine.
+
 ### A gate of your own
 
 With `--gate` Ocean's key starts your program, and Ocean installs none. It has to
@@ -221,7 +226,8 @@ day in the gate's log.
 
 Ocean takes `devices.toml` whole or not at all. If it has a mistake, no machine can
 be used, not even one that joined; the log and the route from step 5 then name the device, the action and
-the broken rule.
+the broken rule. If Ocean cannot read its list of joined machines, those are gone until
+it can, and entries with `host` go on working. A table without `host` is then a mistake too.
 
 | `[devices.<device>]` | |
 | --- | --- |

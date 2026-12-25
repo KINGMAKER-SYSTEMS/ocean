@@ -18,7 +18,7 @@ END_OF_GATE
 
 main() {
   url="https://{host}/v1/devices/machine"
-  code='' port=22 own_gate='' secret='' id='' written='' connected='' made_folder='' made_keys=''
+  code='' port=22 own_gate='' secret='' id='' written='' connected='' made_folder='' made_keys='' ip=-4
   folder=$HOME/.ocean-gate
   keys=$HOME/.ssh/authorized_keys
   while [ $# -gt 0 ]; do
@@ -39,7 +39,9 @@ main() {
 
   existing=false
   [ -z "$own_gate" ] || existing=true
-  ask POST knock -d "{\"code\":\"$code\",\"user\":\"$user\",\"port\":$port,\"host_key\":\"$host_key\",\"own_gate\":$existing}" ||
+  about="{\"code\":\"$code\",\"user\":\"$user\",\"port\":$port,\"host_key\":\"$host_key\",\"own_gate\":$existing}"
+  # Ocean knows a machine by its address, so all calls use the same kind: IPv4 if it works.
+  ask POST knock -d "$about" || { [ "$status" = 000 ] && ip=-6 && ask POST knock -d "$about"; } ||
     stop "${answer:-Ocean does not answer.}"
   secret=$(field secret)
   echo "Number: $(field number)"
@@ -115,7 +117,7 @@ ask() {
   method=$1 path=$2
   shift 2
   said=$(printf 'header = "x-ocean-machine: %s"\n' "$secret" |
-    curl -q -s -K - -m 30 -X "$method" -H 'content-type: application/json' -w '\n%{http_code}' "$@" "$url/$path")
+    curl -q -s "$ip" -K - -m 30 -X "$method" -H 'content-type: application/json' -w '\n%{http_code}' "$@" "$url/$path")
   status=${said##*"
 "}
   answer=${said%"

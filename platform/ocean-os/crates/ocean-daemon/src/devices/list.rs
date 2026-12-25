@@ -282,6 +282,15 @@ impl List {
         Ok(self.read()?.machines)
     }
 
+    /// Of everything but the phones, also of a kind that this Ocean does not know.
+    pub(super) fn ids(&self) -> Result<Vec<String>, ApiError> {
+        let saved = self.read()?;
+        let others = saved.others.iter().filter_map(|other| other["id"].as_str());
+        let others = others.map(String::from);
+        let machines = saved.machines.into_iter().map(|machine| machine.id);
+        Ok(machines.chain(others).collect())
+    }
+
     /// Returns the entries that this one replaces.
     pub(super) fn add_machine(
         &self,
@@ -311,10 +320,9 @@ impl List {
         })
     }
 
-    /// The machine with this name has just run an action.
-    pub(super) fn machine_used(&self, name: &str, now: DateTime<Utc>) {
-        let stale =
-            |machine: &Machine| machine.name == name && now - machine.last_seen_at >= SEEN_STEP;
+    /// The machine with this id has just run an action.
+    pub(super) fn machine_used(&self, id: &str, now: DateTime<Utc>) {
+        let stale = |machine: &Machine| machine.id == id && now - machine.last_seen_at >= SEEN_STEP;
         if self.machines().is_ok_and(|all| all.iter().any(stale)) {
             // Only this date is lost if it cannot be saved.
             let _ = self.change(now, |saved| {

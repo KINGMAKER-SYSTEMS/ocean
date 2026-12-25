@@ -39,7 +39,7 @@ agent runtime. Clients do not call providers or execute tools themselves.
 | State or decision | Owner | Notes |
 | --- | --- | --- |
 | HTTP routes, middleware, live request registry, event buses, metrics, runtime composition | `ocean-daemon` | Long-running service and only first-party HTTP/SSE authority; cohesive private leaves are being extracted under the active daemon mission |
-| The owner's connected devices and what each may do | `ocean-daemon` | `devices/devices.json` in the state folder, and `devices/alert-key.pk8`, which signs their alerts; one-time codes and waiting requests only in memory. A turn keeps the id of the device that sent it, and ends with it |
+| The owner's connected devices and what each may do, and the machines that joined | `ocean-daemon` | `devices/devices.json` in the state folder, `devices/alert-key.pk8`, which signs the devices' alerts, and `devices/keys/<id>`, Ocean's private key for each machine; one-time codes and waiting requests only in memory. A turn keeps the id of the device that sent it, and ends with it |
 | Whether connected devices can come in | `ocean-daemon` | `device-door.json` in the config directory; a second listener on `127.0.0.1:4783`, closed until the owner opens it |
 | Product sessions, transcript/history persistence, workspace rebinding | `ocean-agent` | Shared by every client; no client-local session authority |
 | Messages and tasks between sessions | `ocean-daemon`, saved by `ocean-store` | So far turns that programs, the terminal and the web app send with a `message_id`, and commands that go on in the background; [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) marks what is built and what is planned |

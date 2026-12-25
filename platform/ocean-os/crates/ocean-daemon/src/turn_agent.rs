@@ -111,11 +111,12 @@ mod tests {
         app_router,
         cors::BrowserOrigins,
         host_guard::AllowedHosts,
+        session_messages::{Owed, SessionMessages},
         tests::{
             canonical_test_workspace, capture_sent_tools, isolated_room_fixture_state,
             process_env_guard_async, write_agent_fixture, TestEnvRestore, WritesOnce,
         },
-        turn_continuation::continue_after_restart,
+        turn_continuation::{continue_after_restart, take_up},
         AppState,
     };
     use axum::body::Body;
@@ -174,6 +175,16 @@ mod tests {
                 _env: env,
                 _guard: guard,
             }
+        }
+
+        /// Keep the messages in a file. Returns what the daemon before left to continue.
+        async fn keep_messages(&mut self) -> Owed {
+            let (file, runtime) = (self.dir.path().join("m.db"), &self.state.runtime);
+            let shutdown = self.state.shutdown.clone();
+            let opened = SessionMessages::open(&file, runtime, None, shutdown).await;
+            let (messages, owed) = opened.unwrap();
+            self.state.session_messages = messages;
+            owed
         }
 
         /// Send a turn with these extra fields to a route of the real router.
@@ -408,39 +419,45 @@ mod tests {
     /// A wake that arrives in the same chat has nobody in front of it either.
     #[tokio::test]
     async fn a_turn_that_ocean_resumes_has_no_machines() {
-        let config = "tools = ['write', 'device_action']\nyolo = false";
-        let mut fixture = Fixture::new(&[("writer", config)]).await;
-        let file = fixture.state.runtime.config_dir().join("devices.toml");
-        std::fs::write(file, crate::device_actions::test_devices()).unwrap();
-        fixture.model_writes(&fixture.dir.path().join("written.txt"));
-        let fields = json!({
-            "agent": "writer",
-            "client_type": "tui",
-            "decision_token": "secret",
-        });
-        let (status, turn) = fixture.post(TURNS, fields.clone()).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
-        fixture.asks_for_permission().await;
-
-        (fixture.state, fixture.offered) = daemon(&fixture.dir);
-        let runtime = fixture.state.runtime.clone();
-        assert!(runtime.interrupt_unfinished_turns().is_empty());
-        continue_after_restart(fixture.state.clone(), runtime.pending_continuations()).await;
-        fixture.ended(&turn).await;
-
-        for (client, expected) in [
-            ("agentsworld-wake", &["write"][..]),
-            ("tui", &["write", TOOL]),
-        ] {
-            let mut next = fields.clone();
-            next["session_id"] = turn["session_id"].clone();
-            next["client_type"] = json!(client);
-            let (status, turn) = fixture.post(TURNS, next).await;
+        // A turn with a `message_id` goes on under the name of its own client.
+        for message_id in [None, Some(uuid::Uuid::new_v4())] {
+            let config = "tools = ['write', 'device_action']\nyolo = false";
+            let mut fixture = Fixture::new(&[("writer", config)]).await;
+            let file = fixture.state.runtime.config_dir().join("devices.toml");
+            std::fs::write(file, crate::device_actions::test_devices()).unwrap();
+            fixture.model_writes(&fixture.dir.path().join("written.txt"));
+            fixture.keep_messages().await;
+            let fields = json!({
+                "agent": "writer",
+                "client_type": "tui",
+                "decision_token": "secret",
+            });
+            let mut first = fields.clone();
+            first["message_id"] = json!(message_id);
+            let (status, turn) = fixture.post(TURNS, first).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+            fixture.asks_for_permission().await;
+
+            (fixture.state, fixture.offered) = daemon(&fixture.dir);
+            fixture.state.runtime.interrupt_unfinished_turns();
+            let owed = fixture.keep_messages().await;
+            take_up(fixture.state.clone(), owed).await;
             fixture.ended(&turn).await;
-            let offered = fixture.offered.lock().unwrap().clone();
-            assert_eq!(offered.first().unwrap(), &["write"], "the resumed turn");
-            assert_eq!(offered.last().unwrap(), expected, "{client}");
+
+            for (client, expected) in [
+                ("agentsworld-wake", &["write"][..]),
+                ("tui", &["write", TOOL]),
+            ] {
+                let mut next = fields.clone();
+                next["session_id"] = turn["session_id"].clone();
+                next["client_type"] = json!(client);
+                let (status, turn) = fixture.post(TURNS, next).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+                fixture.ended(&turn).await;
+                let offered = fixture.offered.lock().unwrap().clone();
+                assert_eq!(offered.first().unwrap(), &["write"], "the resumed turn");
+                assert_eq!(offered.last().unwrap(), expected, "{client}");
+            }
         }
     }
 

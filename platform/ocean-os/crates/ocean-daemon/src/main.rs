@@ -8377,7 +8377,8 @@ pub(crate) async fn agent_turn_admission(
     );
     let machines = harness_profile::machines(
         prompt_req.client_type.as_deref(),
-        decision_token.is_some() && !ocean_starts_it,
+        // Ocean saves no token, so a turn that it starts itself has none.
+        decision_token.is_some(),
     );
     let device_tool = machines
         .then(|| device_actions::chat_device_tool(&state, core_sid(session_id), &cancel))

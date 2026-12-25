@@ -34,6 +34,8 @@ use crate::{
 
 /// Where the machine calls from, as Tailscale says.
 const HERE: &str = "203.0.113.7";
+/// The same machine over IPv6.
+const HERE_6: &str = "2001:db8::7";
 /// More than any step takes on a busy computer.
 const LONG: Duration = Duration::from_secs(60);
 
@@ -133,17 +135,27 @@ impl Place {
             (
                 "curl",
                 format!(
-                    r#"for word; do
+                    r#"# Ocean's name has both kinds of address, and curl takes either.
+                    from={HERE_6}
+                    [ ! -e {folder}/turn ] || from={HERE}
+                    rm {folder}/turn 2>/dev/null || : > {folder}/turn
+                    for word; do
                         shift
                         case $word in
+                            -4) from={HERE} && continue ;;
+                            -6) from={HERE_6} && continue ;;
                             https://{ADDRESS}:{port}/*) word=http://127.0.0.1:{port}/${{word#https://*/}} ;;
                         esac
                         set -- "$@" "$word"
                     done
+                    if [ $from = {HERE} ] && [ -e {folder}/no-ipv4 ]; then
+                        printf '\n000'
+                        exit 6
+                    fi
                     # The first option has to stay the first.
                     [ "$1" = -q ] && shift
                     exec /usr/bin/curl -q --noproxy '*' -H 'host: {ADDRESS}:{port}' \
-                        -H 'x-forwarded-for: {HERE}' "$@""#
+                        -H "x-forwarded-for: $from" "$@""#
                 ),
             ),
             (
@@ -271,7 +283,7 @@ impl Place {
         let now = self.overview().await;
         assert_eq!(now["machines"], json!([]), "{now}");
         assert_eq!(files(&self.devices().keys()), 0);
-        assert!(self.devices().joined().is_empty());
+        assert!(self.devices().joined().unwrap().is_empty());
     }
 }
 
