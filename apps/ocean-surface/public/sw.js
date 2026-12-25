@@ -16,8 +16,8 @@
 //     by stale cache — cache is only a last resort when the network is dead.
 //   • Hashed static assets are immutable (content-addressed), so cache-first is
 //     safe and fast for THOSE — they never change for a given hash.
-//   • On activation the new worker claims all clients and tells them to reload,
-//     so a deploy auto-updates the user with no manual cache-clear.
+//   • On activation the new worker claims all clients. The app itself loads a new
+//     version (src/daemon/update.rs), because only it knows what would be lost.
 //
 // NEVER touch /v1/* or /api/* — those are live daemon/proxy calls (turns, SSE,
 // STT, TTS, config, permissions) and must always go straight to the network.
@@ -69,8 +69,7 @@ self.addEventListener('install', (event) => {
       } catch (_) {}
     })
   );
-  // Take over immediately — don't wait for old tabs to close. Combined with the
-  // activate-time claim + reload message below, a new deploy heals on the spot.
+  // Take over immediately — don't wait for old tabs to close.
   self.skipWaiting();
 });
 
@@ -106,13 +105,6 @@ self.addEventListener('activate', (event) => {
         keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))
       );
       await self.clients.claim();
-      // Tell every controlled client a fresh worker is live so it can reload
-      // onto the new shell without a manual cache-clear. Pairs with the
-      // index.html controllerchange handler (belt-and-suspenders reload).
-      const clientList = await self.clients.matchAll({ type: 'window' });
-      for (const client of clientList) {
-        client.postMessage({ type: 'SW_ACTIVATED', cache: CACHE });
-      }
     })()
   );
 });
@@ -254,6 +246,10 @@ self.addEventListener('fetch', (event) => {
   // below, it would become the shell that the app falls back to when offline.
   if (url.pathname === '/connect' || url.pathname === '/connect.js') return;
 
+  // The app reads its own page to see whether another version is served. A stored
+  // page would be an answer from the past.
+  if (url.pathname === '/' && event.request.mode !== 'navigate') return;
+
   // Only handle same-origin GETs; everything else passes through.
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
     return;
@@ -345,6 +341,64 @@ self.addEventListener('fetch', (event) => {
         return resp;
       })
       .catch(() => caches.match(event.request))
+  );
+});
+
+// Alerts. Ocean's push says only that a question waits. What it is comes from Ocean
+// itself, over the private network of the person.
+const ALERT_TAG = 'ocean-waiting'; // alerts.rs closes the alerts that have it
+const ASK_LIMIT_MS = 5000;
+
+// Everybody can read a locked screen, so an alert never says what a call would do.
+// Only one question leads to its chat. The page of a room is not that of a chat.
+function alertAbout(questions) {
+  if (questions.length === 0) return { title: 'Nothing waits for you now' };
+  if (questions.length > 1) return { title: `${questions.length} questions wait for you` };
+  const [{ chat, title, text, room }] = questions;
+  return {
+    title: 'Ocean needs an answer',
+    body: [room ? 'In a room' : title, text.replaceAll('`', '')].filter(Boolean).join('\n'),
+    data: room ? {} : { chat, title },
+  };
+}
+
+async function askWhatWaits() {
+  const response = await fetch('/v1/running', { cache: 'no-store' });
+  const { needs_you } = await response.json();
+  return alertAbout(needs_you.filter(({ kind }) => kind === 'question'));
+}
+
+// Every push shows something: Apple takes the permission back from an app that stays
+// silent. The next alert takes the place of the one before it.
+self.addEventListener('push', (event) => {
+  const unknown = { title: 'Ocean needs an answer', body: 'Open Ocean to see it.' };
+  const limit = new Promise((resolve) => setTimeout(resolve, ASK_LIMIT_MS, unknown));
+  const asked = askWhatWaits().catch(() => unknown);
+  event.waitUntil(
+    Promise.race([asked, limit]).then(({ title, body = '', data = {} }) =>
+      self.registration.showNotification(title, {
+        body,
+        data,
+        tag: ALERT_TAG,
+        renotify: true,
+        icon: '/icon-192.png',
+      })
+    )
+  );
+});
+
+// A tap leads to the chat that asks, or else to the list of all that waits.
+self.addEventListener('notificationclick', (event) => {
+  const { chat = null, title = '' } = event.notification.data;
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const app = pages.find((page) => new URL(page.url).pathname !== '/connect');
+      if (!app) return self.clients.openWindow(chat ? `/?session=${chat}` : '/?waiting=1');
+      app.postMessage({ type: 'OPEN_QUESTION', chat, title });
+      return app.focus();
+    })()
   );
 });
 

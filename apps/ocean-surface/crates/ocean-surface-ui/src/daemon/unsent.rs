@@ -319,6 +319,12 @@ impl Outbox {
         })
     }
 
+    /// Whether there is a message that waits for its new chat. It is not saved yet.
+    pub(super) fn has_first(self) -> bool {
+        self.messages
+            .with(|all| all.iter().any(|message| message.session_id.is_empty()))
+    }
+
     /// The message of a chat, as the transcript shows it.
     pub(super) fn display(self, chat: &str) -> Option<String> {
         self.messages
@@ -813,9 +819,9 @@ fn of_chat<'a>(all: &'a [Unsent], chat: &str) -> Option<&'a Unsent> {
 }
 
 #[cfg(not(test))]
-use tab_storage as storage;
+pub(super) use tab_storage as storage;
 #[cfg(test)]
-use tests::storage;
+pub(super) use tests::storage;
 
 fn save(message: &Unsent) {
     let Some(storage) = storage().filter(|_| !message.session_id.is_empty()) else {
@@ -956,32 +962,32 @@ mod tests {
     }
 
     /// The storage of a tab, for a test without a browser.
-    pub(super) struct Tab;
+    pub(in crate::daemon) struct Tab;
 
-    pub(super) fn storage() -> Option<Tab> {
+    pub(in crate::daemon) fn storage() -> Option<Tab> {
         Some(Tab)
     }
 
     impl Tab {
-        pub(super) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
+        pub(in crate::daemon) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
             TAB.with_borrow_mut(|tab| tab.insert(key.into(), text.into()));
             Ok(())
         }
 
-        pub(super) fn remove_item(&self, key: &str) -> Result<(), ()> {
+        pub(in crate::daemon) fn remove_item(&self, key: &str) -> Result<(), ()> {
             TAB.with_borrow_mut(|tab| tab.remove(key));
             Ok(())
         }
 
-        pub(super) fn get_item(&self, key: &str) -> Result<Option<String>, ()> {
+        pub(in crate::daemon) fn get_item(&self, key: &str) -> Result<Option<String>, ()> {
             Ok(TAB.with_borrow(|tab| tab.get(key).cloned()))
         }
 
-        pub(super) fn length(&self) -> Result<u32, ()> {
+        pub(in crate::daemon) fn length(&self) -> Result<u32, ()> {
             Ok(TAB.with_borrow(BTreeMap::len) as u32)
         }
 
-        pub(super) fn key(&self, index: u32) -> Result<Option<String>, ()> {
+        pub(in crate::daemon) fn key(&self, index: u32) -> Result<Option<String>, ()> {
             Ok(TAB.with_borrow(|tab| tab.keys().nth(index as usize).cloned()))
         }
     }

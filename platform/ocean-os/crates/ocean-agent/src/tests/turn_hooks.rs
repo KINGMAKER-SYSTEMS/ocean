@@ -260,8 +260,13 @@ async fn a_turn_that_needs_somebody_says_why() {
     };
     let long = 8 * silence;
 
+    let mut needed = runtime.somebody_needed();
+    let mut is_told = || std::mem::replace(&mut needed, runtime.somebody_needed()).has_changed();
+    assert!(!is_told().unwrap());
+
     // Somebody was asked, so the silence is explained.
     let asking = notices.ask_permission();
+    assert!(is_told().unwrap());
     let quiet = tokio::time::timeout(long, next_event(Some(&notices), &mut received));
     assert!(quiet.await.is_err());
     assert_eq!(kinds(fixture.wait(1).await), ["permission_prompt"]);
@@ -282,7 +287,9 @@ async fn a_turn_that_needs_somebody_says_why() {
             args: json!({"id": "form"}),
         })
         .unwrap();
+    assert!(is_told().unwrap(), "silent");
     assert!(next_event(Some(&notices), &mut received).await.is_some());
+    assert!(is_told().unwrap(), "a form");
     let told = fixture.wait(3).await;
     assert_eq!(told[2]["hook_event_name"], "Notification");
     assert_eq!(kinds(told)[2], "question");

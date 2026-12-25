@@ -8,8 +8,11 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
+use crate::alerts::{Alerts, AlertsDialog, AlertsOffer};
 use crate::components::{DeviceNotice, PermissionPrompts, PinnedRail};
-use crate::daemon::{Daemon, ProjectInfo, TokenStats, TurnImage};
+use crate::daemon::{
+    kept, requested_session, Daemon, ProjectInfo, TokenStats, TurnImage, UpdateNotice,
+};
 use crate::device::{DisconnectDialog, Feature, LostNotice, ReadOnlyNote};
 use crate::host::DaemonStatus;
 use crate::island_dynamic::{DynamicIsland, IslandMode};
@@ -1655,6 +1658,13 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     let composer_attachments = RwSignal::new(Vec::<ComposerAttachment>::new());
     let attachment_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
     let textarea_ref: NodeRef<leptos::html::Textarea> = NodeRef::new();
+    kept::follow_chat(input, daemon.session_id, move || {
+        request_animation_frame(move || {
+            if let Some(el) = textarea_ref.get_untracked() {
+                fit_composer_textarea(&el);
+            }
+        });
+    });
     let daemon_council = daemon.clone();
     let daemon_for_floor = StoredValue::new(daemon.clone());
 
@@ -1735,6 +1745,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     };
     let rooms = Rooms::new(&daemon);
     let show_disconnect = RwSignal::new(false);
+    let alerts = Alerts::new();
+    let show_alerts = RwSignal::new(false);
     // Coding plans (web identity M3): this daemon's Claude/Codex plan
     // logins. Opened from the header overflow and ⌘K.
     let coding_plans = crate::coding_plans::CodingPlansState::new(daemon.url);
@@ -1814,6 +1826,24 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 }
             }
         }
+    });
+    // After a reload the room that was open comes back, unless a link names a chat.
+    let room = kept::room().filter(|_| requested_session().is_none());
+    Effect::new(move |before: Option<bool>| {
+        let is_ready = endpoint_ready.get();
+        if let Some(key) = room.clone().filter(|_| is_ready && before != Some(true)) {
+            on_question.run(AskedIn::Room { key });
+        }
+        is_ready
+    });
+    Effect::new(move |_| {
+        let room = rooms.open_key.get().filter(|_| show_rooms.get());
+        if endpoint_ready.get() {
+            kept::keep_room(room.as_deref());
+        }
+    });
+    crate::alerts::follow(alerts, &daemon, on_question, move || {
+        open_island.run(IslandMode::Sessions);
     });
     // Preserve mutual exclusion when another entry point (native menu, room
     // navigation, or a future deep link) opens a sibling overlay directly.
@@ -2291,7 +2321,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             // Native OS notification when a turn finishes off-focus, so the
             // user is pulled back to the answer (OS-presence slice). Same
             // falling edge the TTS speak guards; independent of `muted`.
-            if !window_focused() {
+            if device.tells_of_ended_turns() && !window_focused() {
                 let title = "Ocean".to_string();
                 wasm_bindgen_futures::spawn_local(async move {
                     crate::host::notify(&title, "Turn complete").await;
@@ -3001,6 +3031,19 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     "Capture tab"
                                 </button>
                             </Show>
+                            <Show when=move || device.is_on() && alerts.exist()>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        show_alerts.set(true);
+                                    }
+                                >
+                                    "Alerts"
+                                </button>
+                            </Show>
                             <Show when=move || device.is_on()>
                                 <button
                                     class="ocean-more__item"
@@ -3041,6 +3084,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
 
             <LostNotice device=device />
             <DeviceNotice notice=device_notice />
+            <UpdateNotice daemon=daemon_for_perms.get_value() />
+            <AlertsOffer alerts=alerts />
 
             <Show when=native_offline>
                 <crate::model_control::NativeStartup status=daemon_shell_status compact=native_connected_once.get_untracked() />
@@ -3485,6 +3530,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             </Show>
             <Show when=move || show_disconnect.get()>
                 <DisconnectDialog device=device on_close=Callback::new(move |()| show_disconnect.set(false)) />
+            </Show>
+            <Show when=move || show_alerts.get()>
+                <AlertsDialog alerts=alerts on_close=Callback::new(move |()| show_alerts.set(false)) />
             </Show>
             <SessionsPanel daemon=daemon_for_panel rooms=rooms open=show_sessions on_question=on_question />
 

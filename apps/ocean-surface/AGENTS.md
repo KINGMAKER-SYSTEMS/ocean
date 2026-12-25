@@ -503,6 +503,22 @@ outlines without a browser or canvas.
   connection is back, whatever chat is open; "Try again" takes a Stop back.
   `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
   by itself then. Over 1 MB it is saved without its pictures.
+- `daemon/update.rs` compares the file names in the head of this page with those in
+  `GET /`, when the page starts and when the person, the network or the stream comes
+  back. Trunk puts a hash of the contents into each name, so other names are another
+  version. Do not compare with `/health`: the proxy's app is not the daemon's. The page
+  loads the other version by itself only if nothing would be lost, and each tab gets a
+  version that way only once, so two Oceans behind one name cannot make a loop.
+  Otherwise `UpdateNotice` shows a line with "Reload". Nothing happens until all files
+  of the other version are here. Anything new on the page that a reload would end must
+  count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. A closed dialog
+  that stays on the page needs `hidden`, or no update loads by itself. Nothing else may
+  reload the page, also not a new `sw.js`.
+- `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
+  reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
+  too, before the one in `localStorage`, which another tab can change.
+  What was sent or emptied must not come back: a reply is taken out when it arrives,
+  also if its thread is closed by then.
 - A request with a time limit goes through `within` in `device.rs`, which aborts it when
   the time is over. A forgotten request goes out once the network is back, after the
   person was told that it did not.
@@ -1960,7 +1976,16 @@ the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
   allow" is offered, on every host, when the question has `can_always_allow`.
 - `approvals::send_answer` never takes a missing reply for a yes. It looks whether the
   question still waits. A 404 is "already answered".
-- `waiting.rs` is the list on top of the chats. Its rows have no Allow.
+- `waiting.rs` is the list on top of the chats: the open permissions, and from
+  `GET /v1/running` the forms and choices that wait. Its rows have no Allow.
+- `alerts.rs` turns the alerts of this device on and off; the daemon sends them and
+  `public/sw.js` shows them. Ask the browser for its permission only in the handler of a
+  tap. Every push must show an alert, also if Ocean cannot be asked, because Apple ends
+  the permission of an app that stays silent. An alert never says what a call would do.
+  "Turn complete" (`host::notify`) shares that permission and asks for it without a tap,
+  so it stays off on a device (`Device::tells_of_ended_turns`).
+  A device that leaves or was removed ends its subscription (`alerts::unsubscribe`), so
+  that joining again does not turn alerts on by itself.
 - A device loads the 30 newest chats, with one request, and 30 more on "More". An open
   list (the Island's, or the sessions panel) refreshes every 10 s, and
   `fetch_attention` runs every 30 s and after each question or answer on the control
@@ -1980,7 +2005,7 @@ the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
   cards show their link.
 
 Verify with `cargo test --locked -p ocean-surface-ui` and
-`node --test scripts/sw-connect.test.mjs`.
+`node --test scripts/sw-alerts.test.mjs scripts/sw-connect.test.mjs`.
 
 ## File Preview Deep-Link (Lane D)
 

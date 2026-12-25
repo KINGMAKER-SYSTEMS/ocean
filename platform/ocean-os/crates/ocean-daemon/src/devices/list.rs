@@ -13,7 +13,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::{joining::Request, sha256};
+use super::{alerts::Key, joining::Request, sha256};
 use crate::{room_agent_authority::ApiError, room_operator::constant_time_eq};
 
 /// The layout of the file. One with a higher number is left alone.
@@ -52,6 +52,9 @@ pub(super) struct Device {
     pub(super) created_at: DateTime<Utc>,
     pub(super) last_seen_at: DateTime<Utc>,
     pub(super) ends_at: DateTime<Utc>,
+    /// Where the browser takes alerts, if they are on. It is as good as a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) alerts: Option<String>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -94,6 +97,14 @@ impl Saved {
                 ApiError::not_found("unknown_device")
                     .saying("This device is no longer in the list.")
             })
+    }
+
+    fn forget_alerts(&mut self, endpoint: &str) {
+        for device in &mut self.phones {
+            if device.alerts.as_deref() == Some(endpoint) {
+                device.alerts = None;
+            }
+        }
     }
 
     /// `name` for the device `id`; if another device has it, `name 2` and so on.
@@ -169,6 +180,7 @@ impl List {
                 created_at: now,
                 last_seen_at: now,
                 ends_at: now + LIFE,
+                alerts: None,
                 rest: Map::new(),
             };
             saved.phones.push(device.clone());
@@ -202,6 +214,52 @@ impl List {
             saved.phones.retain(|kept| kept.id != id);
             Ok(device)
         })
+    }
+
+    /// A device that joined twice has two entries and one browser, which must not
+    /// get every alert twice.
+    pub(super) fn set_alerts(
+        &self,
+        id: &str,
+        endpoint: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ApiError> {
+        self.change(now, |saved| {
+            if let Some(endpoint) = &endpoint {
+                saved.forget_alerts(endpoint);
+            }
+            saved.phone(id)?.alerts = endpoint;
+            Ok(())
+        })
+    }
+
+    pub(super) fn forget_alerts(&self, endpoint: &str, now: DateTime<Utc>) -> Result<(), ApiError> {
+        self.change(now, |saved| {
+            saved.forget_alerts(endpoint);
+            Ok(())
+        })
+    }
+
+    /// The key for alerts, made on first use. One that cannot be read stays: a new
+    /// key would end the alerts of every device without a word.
+    pub(super) fn alert_key(&self) -> Option<Key> {
+        let path = self.folder.join("alert-key.pk8");
+        let read = || {
+            let _lock = self.lock()?;
+            match std::fs::read(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let key = Key::make();
+                    write_private(&path, &key)?;
+                    Ok(key)
+                }
+                read => read,
+            }
+        };
+        let key = read().ok().and_then(|saved| Key::read(&saved));
+        if key.is_none() {
+            tracing::warn!(path = %path.display(), "the key for alerts cannot be read");
+        }
+        key
     }
 
     /// Read, change and save as one step, without the devices that have ended.
@@ -257,7 +315,10 @@ impl List {
     }
 
     fn save(&self, saved: Saved) -> io::Result<()> {
-        write_private(&self.folder, "devices", &saved.into_file()?)
+        write_private(
+            &self.path(),
+            &serde_json::to_vec_pretty(&saved.into_file()?)?,
+        )
     }
 
     /// Held until the returned file is dropped.
@@ -278,16 +339,18 @@ impl List {
     }
 }
 
-/// Replace `<name>.json` in `folder` as one step, readable by its owner only.
-pub(super) fn write_private(folder: &Path, name: &str, contents: &Value) -> io::Result<()> {
-    let temporary = folder.join(format!("{name}.tmp"));
+/// Replace the file at `path` as one step, readable by its owner only.
+pub(super) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
     let mut file = private_file().truncate(true).open(&temporary)?;
-    file.write_all(&serde_json::to_vec_pretty(contents)?)?;
+    file.write_all(contents)?;
     file.sync_all()?;
-    std::fs::rename(&temporary, folder.join(format!("{name}.json")))?;
+    std::fs::rename(&temporary, path)?;
     // Without this a power cut could bring the old file back.
     #[cfg(unix)]
-    File::open(folder)?.sync_all()?;
+    if let Some(folder) = path.parent() {
+        File::open(folder)?.sync_all()?;
+    }
     Ok(())
 }
 

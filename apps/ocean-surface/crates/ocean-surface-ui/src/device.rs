@@ -16,7 +16,10 @@ use serde_json::Value;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::AbortController;
 
-use crate::daemon::{local_storage, percent_encode_query_component, tab_storage};
+use crate::{
+    alerts,
+    daemon::{local_storage, percent_encode_query_component, tab_storage},
+};
 
 /// This device, as the owner put it on the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +117,12 @@ impl Device {
         })
     }
 
+    /// Whether this page itself shows a notification when a turn ends. A browser has
+    /// one permission for them all, and on a connected device it is for `alerts.rs`.
+    pub(crate) fn tells_of_ended_turns(self) -> bool {
+        self.now().is_none()
+    }
+
     pub fn is_lost(self) -> bool {
         self.lost.with(Option::is_some)
     }
@@ -152,6 +161,7 @@ impl Device {
         loop {
             let standing = ask_standing().await;
             if standing == Standing::Gone {
+                alerts::unsubscribe().await;
                 go_to(&connect_page(&here(), true));
                 // Nothing here can go on.
                 std::future::pending::<()>().await;
@@ -178,6 +188,11 @@ impl Device {
     pub(crate) fn person_is_back(self) {
         self.wake();
         self.look_for_computer();
+    }
+
+    /// Whether nobody sees this page now.
+    pub(crate) fn is_hidden(self) -> bool {
+        self.hidden.get()
     }
 
     pub(crate) fn set_hidden(self, hidden: bool) {
@@ -313,9 +328,10 @@ fn saved_mode() -> Option<DeviceMode> {
 
 /// Leave for the Connect page if `/api/config` was refused because this device is
 /// not connected. Other servers refuse with another error.
-pub(crate) fn leave_if_not_connected(refusal: &Value) -> bool {
+pub(crate) async fn leave_if_not_connected(refusal: &Value) -> bool {
     let refused = refusal["error"] == "device_not_connected";
     if refused {
+        alerts::unsubscribe().await;
         go_to(&connect_page(&here(), false));
     }
     refused
@@ -351,6 +367,7 @@ async fn disconnect() -> Result<(), String> {
                 .into(),
         );
     }
+    alerts::unsubscribe().await;
     for storage in [local_storage(), tab_storage()].into_iter().flatten() {
         let _ = storage.clear();
     }
@@ -544,6 +561,13 @@ mod tests {
         }
         // The door sends no key for maps.
         assert!(!device(true).offers(Feature::Maps));
+    }
+
+    #[test]
+    fn a_turn_that_ends_asks_for_no_permission_on_a_device() {
+        assert!(Device::new().tells_of_ended_turns());
+        assert!(!device(true).tells_of_ended_turns());
+        assert!(!device(false).tells_of_ended_turns());
     }
 
     #[test]

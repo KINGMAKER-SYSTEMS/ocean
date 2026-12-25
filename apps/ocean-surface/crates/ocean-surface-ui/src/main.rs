@@ -11,6 +11,7 @@ use leptos::prelude::*;
 
 mod accounts;
 mod agent_events_reset;
+mod alerts;
 mod app;
 mod approvals;
 mod call;

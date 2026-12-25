@@ -43,16 +43,21 @@ use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::waiting::{open_forms, OpenForm};
 
+pub(crate) mod kept;
 mod session_list;
 mod session_pages;
 mod unsent;
+mod update;
 
 pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
 pub(crate) use unsent::{tab_storage, Stand, UnsentHere};
 use unsent::{uuid, Outbox, Reply, Unsent};
+use update::AppUpdate;
+pub use update::UpdateNotice;
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -280,7 +285,7 @@ async fn fetch_proxy_config() -> Option<ProxyConfig> {
     let response = Request::get("/api/config").send().await.ok()?;
     if response.status() == 401 {
         let refusal: Value = response.json().await.ok()?;
-        if leave_if_not_connected(&refusal) {
+        if leave_if_not_connected(&refusal).await {
             // Nothing here can go on without it.
             std::future::pending::<()>().await;
         }
@@ -2454,6 +2459,8 @@ pub struct Daemon {
     /// after a successful snapshot decode.
     pub request_list: RwSignal<Vec<RequestSnapshot>>,
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
+    /// The forms and choices that wait, on a connected device.
+    pub open_forms: RwSignal<Vec<OpenForm>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
     /// authoritative (last poll settled); `Some(reason)` when the poll failed and
     /// the last-known list may be stale (already-resolved gates could still show).
@@ -2590,6 +2597,7 @@ pub struct Daemon {
     queue_busy_retries: RwSignal<u32>,
     /// Messages that wait for Ocean's answer.
     outbox: Outbox,
+    app_update: AppUpdate,
     /// A busy-retry timer is pending: the drain waits for it instead of
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
@@ -3024,6 +3032,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3063,6 +3072,7 @@ impl Daemon {
             queued_prompt_seq: RwSignal::new(0),
             queue_busy_retries: RwSignal::new(0),
             outbox: Outbox::new(),
+            app_update: AppUpdate::new(),
             queue_retry_pending: RwSignal::new(false),
             canvas_patches: RwSignal::new(Vec::new()),
             pinned_widgets: RwSignal::new(Vec::new()),
@@ -3127,6 +3137,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3160,6 +3171,7 @@ impl Daemon {
             queued_prompt_seq: RwSignal::new(0),
             queue_busy_retries: RwSignal::new(0),
             outbox: Outbox::new(),
+            app_update: AppUpdate::new(),
             queue_retry_pending: RwSignal::new(false),
             canvas_patches: RwSignal::new(Vec::new()),
             pinned_widgets: RwSignal::new(Vec::new()),
@@ -3499,6 +3511,7 @@ impl Daemon {
                 // Mark that we have opened the stream at least once for this
                 // generation. From here on, any loop re-entry is a reconnect and
                 // triggers the re-hydrate/stuck-streaming recovery at the top.
+                let is_back = connected_once;
                 connected_once = true;
 
                 // EventSource delivers events by `event:` name. The daemon
@@ -3552,6 +3565,10 @@ impl Daemon {
                 ));
                 daemon.outbox.new_connection();
                 daemon.connection_is_back();
+                if is_back {
+                    // The Ocean that answers now may be another one.
+                    daemon.look_for_update();
+                }
                 set_stream_source(
                     &planner_stream_sources,
                     &active_session_id,
@@ -4858,11 +4875,18 @@ impl Daemon {
                 #[serde(default)]
                 requests: Vec<RequestSnapshot>,
             }
-            let (requests_response, permission_result) = futures_util::join!(
+            let (requests_response, permission_result, forms) = futures_util::join!(
                 in_time(Request::get(&format!("{base}/v1/requests"))),
                 waiting_permissions(&base),
+                async {
+                    daemon.device.now()?;
+                    open_forms(&base).await
+                },
             );
             attention_fetching.set(false);
+            if let Some(forms) = forms {
+                daemon.open_forms.set(forms);
+            }
             if permission_result.is_err() {
                 daemon.device.look_for_computer();
             }
@@ -8903,11 +8927,15 @@ fn clear_persisted_model_override() {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const SESSION_STORAGE_KEY: &str = "ocean.session_id";
 
+/// The chat that this tab showed, or in a new tab the last one of this browser.
+/// Another tab may have another chat open.
 fn load_persisted_session() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
-        local_storage()
-            .and_then(|s| s.get_item(SESSION_STORAGE_KEY).ok().flatten())
+        let saved = |s: web_sys::Storage| s.get_item(SESSION_STORAGE_KEY).ok().flatten();
+        tab_storage()
+            .and_then(saved)
+            .or_else(|| local_storage().and_then(saved))
             .filter(|s| !s.is_empty())
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -8919,8 +8947,8 @@ fn load_persisted_session() -> Option<String> {
 fn persist_session(_id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
-        if let Some(s) = local_storage() {
-            let _ = s.set_item(SESSION_STORAGE_KEY, _id);
+        for storage in [local_storage(), tab_storage()].into_iter().flatten() {
+            let _ = storage.set_item(SESSION_STORAGE_KEY, _id);
         }
     }
 }
@@ -8930,6 +8958,10 @@ fn clear_persisted_session() {
     {
         if let Some(s) = local_storage() {
             let _ = s.remove_item(SESSION_STORAGE_KEY);
+        }
+        // This tab shows a new chat, whatever another one opens.
+        if let Some(s) = tab_storage() {
+            let _ = s.set_item(SESSION_STORAGE_KEY, "");
         }
     }
 }
@@ -9051,7 +9083,7 @@ fn query_without_session(search: &str) -> String {
 }
 
 /// The session the page URL asks for (`?session=<id>`), if any.
-fn requested_session() -> Option<String> {
+pub(crate) fn requested_session() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         web_sys::window()
