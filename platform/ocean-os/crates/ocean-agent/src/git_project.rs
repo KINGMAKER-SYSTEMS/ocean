@@ -3,6 +3,8 @@
 //! `projects.json`. What is asked of Git is read from its files: a list of
 //! chats must not start a program for each folder.
 
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
 use std::{
     cmp::Reverse,
     collections::{hash_map::Entry, HashMap},
@@ -29,6 +31,8 @@ pub(crate) struct Checkout {
     root: PathBuf,
     /// The folder that holds Git's common one: `root`, except for a bare repository.
     holder: PathBuf,
+    /// Git's common folder.
+    common: PathBuf,
     /// The same for every working copy of one repository.
     id: ProjectId,
 }
@@ -60,6 +64,7 @@ impl Checkout {
         Some(Self {
             root: if is_checkout { holder } else { top }.to_owned(),
             holder: holder.to_owned(),
+            common: common.clone(),
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()),
         })
     }
@@ -68,6 +73,23 @@ impl Checkout {
     /// every working copy of it.
     pub(crate) fn homes(&self) -> [&Path; 2] {
         [&self.holder, &self.root]
+    }
+
+    /// What stays when the repository is moved, registered or gets another `origin`,
+    /// and what one that comes into the same folder later does not get. None where
+    /// the disk does not tell when a folder was made.
+    #[cfg(unix)]
+    pub(crate) fn mark(&self) -> Option<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let folder = self.common.metadata().ok()?;
+        let made = folder.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(format!("{}-{}", folder.ino(), made.as_nanos()))
+    }
+
+    /// Windows gives a new folder the age of one with its name that has just gone.
+    #[cfg(not(unix))]
+    pub(crate) fn mark(&self) -> Option<String> {
+        None
     }
 
     fn project(&self) -> Project {
@@ -179,6 +201,13 @@ impl GitProjects {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteProject {
+    pub(crate) id: ProjectId,
+    /// See [`Checkout::mark`].
+    pub(crate) repository: Option<String>,
+}
+
 /// Answers which project a folder belongs to, for many folders from one reading
 /// of `projects.json`.
 pub struct ProjectIndex<'a> {
@@ -265,6 +294,20 @@ impl AgentRuntime {
         let index = self.project_index()?;
         self.git_projects.read(folder);
         Ok(index.project_of(folder))
+    }
+
+    /// The project of the notes that a chat in this folder saves, and the mark of its
+    /// repository.
+    pub(crate) fn project_of_notes(&self, folder: &str) -> anyhow::Result<Option<NoteProject>> {
+        let project = self.project_of_folder(folder)?;
+        Ok(project.map(|project| NoteProject {
+            id: project.id,
+            repository: self
+                .git_projects
+                .kept(folder)
+                .checkout
+                .and_then(|it| it.mark()),
+        }))
     }
 
     /// One bounded page of projects: the registered ones, as

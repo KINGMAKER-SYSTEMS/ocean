@@ -1,6 +1,7 @@
 //! Local fact lifecycle over the same scoped rows and cursors as legacy memory.
 
 use super::*;
+use ocean_context::Anchor;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -8,6 +9,7 @@ pub const MAX_FACT_CHARS: usize = 4_000;
 pub const MAX_FACT_ID_BYTES: usize = 256;
 
 /// A bounded tool-facing projection. Audit metadata stays in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedFact {
     pub id: MemoryId,
     pub revision: u64,
@@ -17,6 +19,48 @@ pub struct RetainedFact {
     pub truncated: bool,
 }
 
+/// Where a note comes from. Ocean fills this in, never the model.
+#[derive(Debug, Clone, Default)]
+pub struct NoteSource {
+    pub session: Uuid,
+    pub client: Option<String>,
+    pub commit: Option<String>,
+    /// The files that the text names, from the root of the working copy.
+    pub files: Vec<String>,
+}
+
+impl From<Uuid> for NoteSource {
+    fn from(session: Uuid) -> Self {
+        Self {
+            session,
+            ..Self::default()
+        }
+    }
+}
+
+impl NoteSource {
+    /// What a row holds of the note and of its source.
+    fn row(&self, text: &str) -> (serde_json::Value, Provenance) {
+        let mut body = json!({ "text": text });
+        if let Some(client) = &self.client {
+            body["client"] = json!(client);
+        }
+        let anchors = self.files.iter().map(|file| Anchor {
+            file: Some(file.clone()),
+            symbol: None,
+            lines: Vec::new(),
+            sig_hash: None,
+        });
+        let provenance = Provenance {
+            anchors: anchors.collect(),
+            tickets: Vec::new(),
+            commit_sha: self.commit.clone().unwrap_or_default(),
+        };
+        (body, provenance)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum MemoryEdit<'a> {
     Update(&'a str),
     Invalidate,
@@ -34,23 +78,25 @@ impl MemoryEdit<'_> {
 }
 
 impl ScopedMemoryStore<'_> {
-    /// Retain text with trusted session provenance and no caller-supplied metadata.
+    /// Retain text as one more note, whatever others there are.
     pub fn retain_fact(
         &mut self,
         text: &str,
         kind: MemoryKind,
-        session_id: Uuid,
+        source: impl Into<NoteSource>,
         now: i64,
     ) -> Result<RetainedFact> {
         self.partition()?;
         let text = validate_text(text)?;
+        let source = source.into();
+        let (body, provenance) = source.row(text);
         let stored = self.put(Memory {
             id: MemoryId::new(),
             scope: MemoryScope::Operator,
             owner: self.owner.clone(),
             kind,
-            body: json!({ "text": text }),
-            provenance: empty_provenance(),
+            body,
+            provenance,
             trust: ClaimStatus::Asserted,
             seq: 0,
             written_at: now,
@@ -58,7 +104,7 @@ impl ScopedMemoryStore<'_> {
             history: vec![ClaimEvent {
                 at: now,
                 event: "retain".into(),
-                by_session: session_id.to_string(),
+                by_session: source.session.to_string(),
             }],
         })?;
         Ok(RetainedFact {
@@ -71,44 +117,6 @@ impl ScopedMemoryStore<'_> {
         })
     }
 
-    /// Search first, then limit, preserving the same sequence order and matching as recall.
-    pub fn recall_facts(&self, query: &str, limit: usize) -> Result<Vec<RetainedFact>> {
-        let partition = self.partition()?;
-        let mut stmt = self.store.conn.prepare(
-            "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq,
-                    substr(json_extract(m.body, '$.text'), 1, ?5),
-                    length(json_extract(m.body, '$.text')) > ?5
-             FROM memories m LEFT JOIN memory_changes c USING (partition, owner, id)
-             WHERE m.partition = ?1 AND m.owner = ?2 AND m.deleted_at IS NULL
-                   AND json_type(m.body, '$.text') = 'text'
-                   AND (?3 = '' OR instr(lower(m.body), lower(?3)) > 0)
-                   AND length(CAST(m.id AS BLOB)) <= ?6
-             ORDER BY m.seq DESC LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                partition,
-                self.owner.0,
-                query,
-                clamp_page_limit(Some(limit)) as i64,
-                MAX_FACT_CHARS as i64,
-                MAX_FACT_ID_BYTES as i64,
-            ],
-            |row| {
-                let kind: String = row.get(2)?;
-                Ok(RetainedFact {
-                    id: MemoryId(row.get(0)?),
-                    revision: row.get(1)?,
-                    kind: MemoryKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)?,
-                    seq: row.get(3)?,
-                    text: row.get(4)?,
-                    truncated: row.get(5)?,
-                })
-            },
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
     /// Compare and edit under one SQLite write transaction. Keep the insertion
     /// sequence (including on tombstones) so existing cursors remain valid.
     pub fn edit_fact(
@@ -116,7 +124,7 @@ impl ScopedMemoryStore<'_> {
         id: &MemoryId,
         expected_revision: u64,
         edit: MemoryEdit<'_>,
-        session_id: Uuid,
+        source: impl Into<NoteSource>,
         now: i64,
     ) -> Result<u64> {
         let partition = self.partition()?.to_owned();
@@ -126,10 +134,14 @@ impl ScopedMemoryStore<'_> {
             ));
         }
         let operation = edit.operation();
-        let body = match edit {
-            MemoryEdit::Update(text) => Some(json!({ "text": validate_text(text)? }).to_string()),
-            MemoryEdit::Invalidate => None,
-            MemoryEdit::Forget => Some("{}".into()),
+        let source = source.into();
+        let (body, provenance) = match edit {
+            MemoryEdit::Update(text) => {
+                let (body, provenance) = source.row(validate_text(text)?);
+                (Some(body.to_string()), provenance)
+            }
+            MemoryEdit::Invalidate => (None, NoteSource::default().row("").1),
+            MemoryEdit::Forget => (Some("{}".into()), NoteSource::default().row("").1),
         };
         let tx = self
             .store
@@ -171,7 +183,7 @@ impl ScopedMemoryStore<'_> {
                 self.owner.0,
                 id.0,
                 body,
-                serde_json::to_string(&empty_provenance())?,
+                serde_json::to_string(&provenance)?,
                 operation,
                 now,
             ],
@@ -182,22 +194,14 @@ impl ScopedMemoryStore<'_> {
              ON CONFLICT (partition, owner, id) DO UPDATE SET
                  revision = excluded.revision, operation = excluded.operation,
                  session_id = excluded.session_id, changed_at = excluded.changed_at",
-            params![partition, self.owner.0, id.0, next, operation, session_id.to_string(), now],
+            params![partition, self.owner.0, id.0, next, operation, source.session.to_string(), now],
         )?;
         tx.commit()?;
         Ok(next)
     }
 }
 
-fn empty_provenance() -> Provenance {
-    Provenance {
-        anchors: Vec::new(),
-        tickets: Vec::new(),
-        commit_sha: String::new(),
-    }
-}
-
-fn validate_text(text: &str) -> Result<&str> {
+pub(crate) fn validate_text(text: &str) -> Result<&str> {
     let text = text.trim();
     if text.is_empty() || text.contains('\0') || text.chars().count() > MAX_FACT_CHARS {
         return Err(MemoryError::BadInput(format!(
@@ -266,6 +270,20 @@ fn validate_text(text: &str) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ScopedMemoryStore<'_> {
+        fn recall_facts(&mut self, words: &str, limit: usize) -> Result<Vec<RetainedFact>> {
+            let words: Vec<_> = words.split(' ').map(str::to_owned).collect();
+            let query = NoteQuery {
+                words: if words == [""] { &[] } else { &words },
+                limit,
+                ..NoteQuery::default()
+            };
+            let reach = NoteReach::from(self.scope.clone());
+            let found = self.store.find_notes(&reach, &query, 10)?;
+            Ok(found.into_iter().map(|note| note.fact).collect())
+        }
+    }
 
     #[test]
     fn memory_edit_operation_names_are_stable_and_distinct() {
@@ -364,7 +382,7 @@ mod tests {
         assert_eq!(next.memories[0].seq, older.seq);
         assert_eq!(next.memories[0].body["text"], "replacement");
         assert_eq!(next.memories[0].history[0].by_session, session.to_string());
-        assert!(writer.recall_facts("old fact", 1).unwrap().is_empty());
+        assert!(writer.recall_facts("old", 1).unwrap().is_empty());
         // Filter before limiting, so the older match is still visible.
         assert_eq!(
             writer.recall_facts("REPLACEMENT", 1).unwrap()[0].revision,

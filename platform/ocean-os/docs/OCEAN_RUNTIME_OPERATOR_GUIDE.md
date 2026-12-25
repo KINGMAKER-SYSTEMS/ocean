@@ -473,7 +473,7 @@ Five SQLite databases and the files of rooms live beside the sessions:
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
-- `memory.sqlite` — what agents remember.
+- `memory.sqlite` — what agents remember; see [Saved notes](OPERATIONS.md#saved-notes).
 - `observatory.db` — the recorded events behind the Observatory.
 - `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
 
@@ -1262,7 +1262,7 @@ POST   /v1/models/pull                    start a background Ollama download, 20
 GET    /v1/models/pull/{id}                read Ollama download progress and outcome
 
 # Memory and workspace intelligence
-GET    /v1/memory                         list retained long-term memories
+GET    /v1/memory                         list retained long-term memories, yours and those of all projects
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools

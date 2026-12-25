@@ -4367,18 +4367,19 @@ async fn sessions(
     }
 }
 
-/// `GET /v1/memory` — the operator's retained long-term memories (from the
-/// `retain` tool), newest first, for the TUI `/memory` picker. Read-only;
-/// SQLite reads ride `spawn_blocking`. A missing store yields an empty list.
-async fn memory_list() -> Json<serde_json::Value> {
+/// `GET /v1/memory` — the operator's retained long-term memories and those of all
+/// projects (from the `retain` tool), newest first, for the TUI `/memory` picker.
+/// Read-only; a store that cannot be read yields an empty list.
+async fn memory_list(State(state): State<AppState>) -> Json<serde_json::Value> {
     const CAP: usize = 500;
-    let memories = tokio::task::spawn_blocking(|| {
-        let path = ocean_agent::config_dir_from_env().join("memory.sqlite");
-        ocean_agent::list_memories(&path, CAP)
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "ok": true, "memories": memories }))
+    let runtime = state.runtime.clone();
+    let memories = tokio::task::spawn_blocking(move || runtime.list_memories(CAP)).await;
+    let memories = memories.ok().and_then(|memories| {
+        memories
+            .inspect_err(|error| tracing::warn!(%error, "no list of memories"))
+            .ok()
+    });
+    Json(json!({ "ok": true, "memories": memories.unwrap_or_default() }))
 }
 
 #[derive(serde::Deserialize)]

@@ -969,6 +969,30 @@ including resumed sessions. Invalid daemon configuration disables
 compatibility imports while native guidance remains available. Project-local
 settings and project registration do not grant compatibility trust.
 
+## Saved notes
+
+An agent saves what later chats should know with `retain` and looks for it with
+`recall`. A note belongs to the project of the chat, and every working copy of a
+repository is the same project, by the address of its `origin`. With `personal: true`,
+or from a folder that belongs to no project, it is one of your own and counts in every
+project. The notes of a room stay in the room.
+
+The first message of a chat tells the agent up to five notes that fit your question,
+with their chat, client, commit and age, as information and not as orders. A note that
+nobody used for half a year, or that names a file that is gone, comes last and says
+"check this". `/memory` in the terminal lists your own notes and those of all projects.
+
+A repository keeps its notes when you register it as a project, give it another
+`origin` or move it on the same disk. Notes from then on belong to the new project.
+Another copy with the new address does not get the older ones, because Ocean cannot
+tell a renamed repository from a new one that began as a copy. Neither does a copy that
+you make by hand or restore from a backup after the change, nor a repository on
+Windows. If you remove the project of a folder that is no repository, its chats lose
+the notes of that project too. `/memory` still has them all.
+
+An older Ocean opens the file, and what it saves or changes is found later. It shows a
+chat only your own notes and those of registered projects.
+
 ## Skills
 
 A skill is a folder with a `SKILL.md`, or a `skill.yaml`, that says how to do

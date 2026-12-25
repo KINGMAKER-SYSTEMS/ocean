@@ -1,5 +1,5 @@
 //! What Ocean writes into a turn's user message before the prompt:
-//! `{surface switch}[FLAG] {goal}{undone changes}{hook context}{workspace line}{prompt}`.
+//! `{surface switch}[FLAG] {goal}{undone changes}{hook context}{workspace line}{advice}{prompt}`.
 //!
 //! These facts change from turn to turn or from worktree to worktree. In the
 //! system prompt, each change would cost the provider's cache of the whole
@@ -17,6 +17,11 @@ pub const UNDONE_FOOTER: &str = "\n[end undone changes]\n\n";
 const HOOKS_HEADER: &str = "[hook context]\n";
 const HOOKS_END: &str = "[end hook context]";
 const HOOKS_FOOTER: &str = "\n[end hook context]\n\n";
+
+/// The first words of the advice: skills that may fit, and notes that somebody saved.
+/// It ends at its first empty line.
+pub const ADVICE_START: &str = "Longhouse consult (advisory";
+const ADVICE_END: &str = "\n\n";
 
 const WORKSPACE_START: &str = "[workspace: cwd ";
 const WORKSPACE_END: &str = "]\n";
@@ -104,7 +109,8 @@ fn from_workspace_line(message: &str) -> Option<&str> {
 }
 
 fn after_workspace_line(text: &str) -> Option<&str> {
-    after_frame(text, WORKSPACE_START, WORKSPACE_END).map(str::trim_start)
+    let text = after_frame(text, WORKSPACE_START, WORKSPACE_END)?.trim_start();
+    Some(after_frame(text, ADVICE_START, ADVICE_END).map_or(text, str::trim_start))
 }
 
 fn after_frame<'a>(text: &'a str, header: &str, footer: &str) -> Option<&'a str> {
@@ -194,6 +200,12 @@ mod tests {
                 assert_eq!(prompt(&message), None);
                 assert_eq!(find_workspace_line(&message), None);
             }
+        }
+        let advice = format!("{ADVICE_START}):\n- a skill\nSaved notes:\n- a note\n\n");
+        for advised in [words, "a\n\nb"] {
+            let message = format!("[WEB] {hooks}{line}{advice}{advised}");
+            assert_eq!(prompt(&message), Some(advised));
+            assert_eq!(find_workspace_line(&message), Some(line.as_str()));
         }
         for own in [format!("[TODO] {line}x"), format!("see {line}x"), line] {
             assert_eq!(prompt(&own), None, "{own}");

@@ -3,13 +3,13 @@
 use super::*;
 use std::fs;
 
-struct Fixture {
-    temp: tempfile::TempDir,
-    runtime: AgentRuntime,
+pub(super) struct Fixture {
+    pub(super) temp: tempfile::TempDir,
+    pub(super) runtime: AgentRuntime,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let provider = provider_config(ProviderId::Fake, "fake-ok", false);
         let runtime = runtime(temp.path().join("config"), provider);
@@ -17,12 +17,12 @@ impl Fixture {
         Self { temp, runtime }
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         let root = self.temp.path().canonicalize().unwrap();
         root.join(name).to_string_lossy().into_owned()
     }
 
-    fn git(&self, folder: &str, args: &[&str]) {
+    pub(super) fn git(&self, folder: &str, args: &[&str]) {
         let status = std::process::Command::new("git")
             .arg("-C")
             .arg(self.path(folder))
@@ -38,7 +38,7 @@ impl Fixture {
     }
 
     /// A repository with one commit, in a new folder.
-    fn repository(&self, name: &str, origin: Option<&str>) {
+    pub(super) fn repository(&self, name: &str, origin: Option<&str>) {
         fs::create_dir(self.path(name)).unwrap();
         self.git(name, &["init", "-q"]);
         self.git(name, &["commit", "-q", "--allow-empty", "-m", "first"]);
@@ -47,7 +47,7 @@ impl Fixture {
         }
     }
 
-    fn worktree(&self, repository: &str, name: &str) {
+    pub(super) fn worktree(&self, repository: &str, name: &str) {
         let path = self.path(name);
         self.git(repository, &["worktree", "add", "-q", "--detach", &path]);
     }
@@ -60,7 +60,7 @@ impl Fixture {
         session::save(&self.runtime.config_dir, &session).unwrap();
     }
 
-    fn register(&self, folder: &str) -> Project {
+    pub(super) fn register(&self, folder: &str) -> Project {
         let project = Project {
             id: uuid::Uuid::new_v4(),
             name: "registered".into(),
@@ -82,8 +82,11 @@ impl Fixture {
     fn belongs_to(&self, folder: &str, project: &Project) {
         assert_eq!(self.of(folder).as_ref(), Some(project), "{folder}");
         assert_eq!(
-            self.runtime.local_memory_scope(&self.path(folder)),
-            ocean_memory::SessionMemoryScope::for_project(project.id),
+            self.runtime
+                .project_of_notes(&self.path(folder))
+                .unwrap()
+                .map(|notes| notes.id),
+            Some(project.id),
             "{folder}"
         );
     }
@@ -245,15 +248,10 @@ fn the_repositories_of_the_chats_are_listed_after_the_registered_projects() {
         .unwrap();
     assert_eq!(next.items, listed[2..]);
 
-    // Registered projects are the only ones with a file, an extension scope and
-    // memories of their own.
+    // Registered projects are the only ones with a file and an extension scope.
     assert_eq!(fixture.runtime.list_projects().unwrap(), [known]);
     let stored = fs::read_to_string(fixture.runtime.config_dir.join("projects.json")).unwrap();
     assert!(!stored.contains("implicit"), "{stored}");
-    assert_eq!(
-        fixture.runtime.local_memory_scope(&fixture.path("clone")),
-        ocean_memory::SessionMemoryScope::Operator
-    );
 
     fs::remove_dir_all(fixture.path("tool")).unwrap();
     assert_eq!(fixture.listed().len(), 2);

@@ -1,0 +1,536 @@
+//! What one chat can use of all notes, and finding the right ones among them.
+
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+use ocean_context::{FileExistsResolver, Resolution, Resolver, WORKTREE};
+use uuid::Uuid;
+
+use super::*;
+use crate::lifecycle::validate_text;
+
+const DAY: i64 = 24 * 60 * 60;
+/// A note that nobody has used for so long may no longer be true.
+const UNUSED: i64 = 180 * DAY;
+/// So many words of a question count.
+const MAX_WORDS: usize = 64;
+/// A word is rare when no more notes than this have it.
+const RARE: usize = 3;
+/// So many of the notes that fit best are looked at closer.
+const CANDIDATES: usize = 200;
+
+/// The notes that one chat can use. New ones go to the first place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteReach(Vec<Shelf>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shelf {
+    scope: SessionMemoryScope,
+    owner: PrincipalId,
+    /// The chat's repository has left this project. It keeps the notes up to this
+    /// number, and no later one.
+    until: Option<u64>,
+}
+
+impl Shelf {
+    fn all(scope: SessionMemoryScope) -> Self {
+        let owner = match scope {
+            SessionMemoryScope::Room(_) => ROOM_PARTITION_OWNER,
+            _ => LOCAL_OWNER,
+        };
+        Self {
+            scope,
+            owner: PrincipalId::new(owner),
+            until: None,
+        }
+    }
+
+    fn is_personal(&self) -> bool {
+        self.scope == SessionMemoryScope::Operator
+    }
+
+    fn partition(&self) -> Result<&str> {
+        let partition = self.scope.partition_principal();
+        partition.ok_or(MemoryError::Disabled)
+    }
+
+    fn until(&self) -> i64 {
+        self.until.map_or(i64::MAX, |until| until as i64)
+    }
+}
+
+/// The notes of one scope and no others.
+impl From<SessionMemoryScope> for NoteReach {
+    fn from(scope: SessionMemoryScope) -> Self {
+        Self(vec![Shelf::all(scope)])
+    }
+}
+
+/// What to look for.
+#[derive(Debug, Default)]
+pub struct NoteQuery<'a> {
+    /// A note with any of them is found, and more of them count more. Without any,
+    /// the newest notes are.
+    pub words: &'a [String],
+    pub limit: usize,
+    /// Leave out what has only one of several words, and a common one.
+    pub only_fitting: bool,
+    /// The working copy in which a file that a note names has to be.
+    pub root: Option<&'a Path>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundNote {
+    pub fact: RetainedFact,
+    /// One of the operator's own, not of the chat's project or Room.
+    pub personal: bool,
+    /// The chat that wrote the text as it is, and its client and commit.
+    pub chat: Option<String>,
+    pub client: Option<String>,
+    pub commit: Option<String>,
+    /// Unix seconds.
+    pub written_at: i64,
+    pub doubt: Option<Doubt>,
+}
+
+/// Why a note may no longer be true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doubt {
+    Unused,
+    /// It names this file, which is gone.
+    FileGone(String),
+}
+
+/// What became of a note to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retained {
+    New(RetainedFact),
+    /// This one says the same.
+    Known(RetainedFact),
+    /// This one has four fifths of the words, so it is the one to edit.
+    Similar(RetainedFact),
+}
+
+/// One line of the operator's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedNote {
+    pub id: MemoryId,
+    /// None for one of the operator's own.
+    pub project: Option<Uuid>,
+    pub kind: MemoryKind,
+    pub text: String,
+    pub updated_at: i64,
+}
+
+/// How well a note fits, and where it is.
+struct Hit<'a> {
+    shelf: &'a Shelf,
+    id: String,
+    words: usize,
+    rare: bool,
+    rank: f64,
+}
+
+impl SqliteMemoryStore {
+    /// What a chat in a project can use: the notes of the project, those of the
+    /// projects that its repository belonged to before, and the operator's own.
+    ///
+    /// `repository` is a mark that stays when the repository gets another address
+    /// or is registered. The notes that it could use until then stay with it. They
+    /// are not given to the other copies of the project that it has come to.
+    pub fn project_reach(&mut self, project: Uuid, repository: Option<&str>) -> Result<NoteReach> {
+        let mut shelves = vec![Shelf::all(SessionMemoryScope::for_project(project))];
+        if let Some(repository) = repository {
+            self.move_in(repository, project)?;
+            let mut earlier = self.conn.prepare(
+                "SELECT project, until_seq FROM memory_homes
+                 WHERE repository = ?1 AND until_seq > 0 ORDER BY project",
+            )?;
+            let earlier = earlier.query_map([repository], |row| {
+                Ok(Shelf {
+                    until: Some(row.get(1)?),
+                    ..Shelf::all(SessionMemoryScope::for_project(row.get(0)?))
+                })
+            })?;
+            for shelf in earlier {
+                shelves.push(shelf?);
+            }
+        }
+        shelves.push(Shelf::all(SessionMemoryScope::Operator));
+        Ok(NoteReach(shelves))
+    }
+
+    fn move_in(&mut self, repository: &str, project: Uuid) -> Result<()> {
+        let is_home: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_homes
+                           WHERE repository = ?1 AND project = ?2 AND until_seq IS NULL)",
+            params![repository, project],
+            |row| row.get(0),
+        )?;
+        if is_home {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let left: Option<Uuid> = tx
+            .query_row(
+                "SELECT project FROM memory_homes WHERE repository = ?1 AND until_seq IS NULL",
+                [repository],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(left) = left {
+            let scope = SessionMemoryScope::for_project(left);
+            tx.execute(
+                "UPDATE memory_homes SET until_seq =
+                     (SELECT COALESCE(MAX(seq), 0) FROM memories
+                      WHERE partition = ?3 AND owner = ?4)
+                 WHERE repository = ?1 AND project = ?2",
+                params![repository, left, scope.partition_principal(), LOCAL_OWNER],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO memory_homes (repository, project) VALUES (?1, ?2)
+             ON CONFLICT (repository, project) DO UPDATE SET until_seq = NULL",
+            params![repository, project],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The notes that fit best: those with more of the words first, and of two with
+    /// as many that of the project before the operator's own. One that may no longer
+    /// be true comes after all others.
+    pub fn find_notes(
+        &mut self,
+        reach: &NoteReach,
+        query: &NoteQuery<'_>,
+        now: i64,
+    ) -> Result<Vec<FoundNote>> {
+        let limit = clamp_page_limit(Some(query.limit));
+        let mut hits = match query.words {
+            [] => self.newest(reach, limit)?,
+            words => self.with_words(reach, words)?,
+        };
+        if query.only_fitting {
+            let enough = query.words.len().min(2);
+            hits.retain(|hit| hit.words >= enough || hit.rare);
+        }
+        hits.sort_by(|a, b| {
+            let order = |hit: &Hit<'_>| (Reverse(hit.words), hit.shelf.is_personal());
+            order(a)
+                .cmp(&order(b))
+                .then_with(|| a.rank.total_cmp(&b.rank))
+        });
+        hits.truncate(CANDIDATES.max(limit));
+        let mut found = Vec::new();
+        for hit in hits {
+            if let Some((note, used_at)) = self.look_at(&hit, query.root, now)? {
+                found.push((note, used_at, hit.shelf));
+            }
+        }
+        found.sort_by_key(|(note, ..)| note.doubt.is_some());
+        found.truncate(limit);
+        for (note, used_at, shelf) in &found {
+            // Once a day is enough, and a full disk must not stop the search.
+            if now - used_at >= DAY {
+                let _ = self.conn.execute(
+                    "INSERT INTO memory_uses (partition, owner, id, used_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (partition, owner, id) DO UPDATE SET used_at = excluded.used_at",
+                    params![shelf.partition()?, shelf.owner.0, note.fact.id.0, now],
+                );
+            }
+        }
+        Ok(found.into_iter().map(|(note, ..)| note).collect())
+    }
+
+    fn newest<'a>(&self, reach: &'a NoteReach, limit: usize) -> Result<Vec<Hit<'a>>> {
+        let mut rows = self.conn.prepare(
+            "SELECT m.id, m.updated_at
+             FROM memory_text t JOIN memories m USING (partition, owner, id)
+             WHERE t.partition = ?1 AND t.owner = ?2 AND m.seq <= ?3
+             ORDER BY m.updated_at DESC, m.seq DESC LIMIT ?4",
+        )?;
+        let mut hits = Vec::new();
+        for shelf in &reach.0 {
+            let key = params![
+                shelf.partition()?,
+                shelf.owner.0,
+                shelf.until(),
+                limit as i64
+            ];
+            let rows = rows.query_map(key, |row| {
+                Ok(Hit {
+                    shelf,
+                    id: row.get(0)?,
+                    words: 0,
+                    rare: false,
+                    rank: -(row.get::<_, i64>(1)? as f64),
+                })
+            })?;
+            for hit in rows {
+                hits.push(hit?);
+            }
+        }
+        Ok(hits)
+    }
+
+    fn with_words<'a>(&self, reach: &'a NoteReach, words: &[String]) -> Result<Vec<Hit<'a>>> {
+        let mut rows = self.conn.prepare(
+            "SELECT m.id, bm25(memory_text)
+             FROM memory_text t JOIN memories m USING (partition, owner, id)
+             WHERE memory_text MATCH ?1 AND t.partition = ?2 AND t.owner = ?3
+                   AND m.seq <= ?4",
+        )?;
+        let mut hits: HashMap<(usize, String), Hit<'a>> = HashMap::new();
+        for word in words.iter().take(MAX_WORDS) {
+            // In quotes nothing in it is an operator.
+            let word = format!("\"{}\"", word.replace('"', " "));
+            let mut found: Vec<((usize, String), f64)> = Vec::new();
+            for (at, shelf) in reach.0.iter().enumerate() {
+                let key = params![word, shelf.partition()?, shelf.owner.0, shelf.until()];
+                let rows = rows.query_map(key, |row| Ok(((at, row.get(0)?), row.get(1)?)))?;
+                for row in rows {
+                    found.push(row?);
+                }
+            }
+            let rare = found.len() <= RARE;
+            for ((at, id), rank) in found {
+                let hit = hits.entry((at, id)).or_insert_with_key(|(at, id)| Hit {
+                    shelf: &reach.0[*at],
+                    id: id.clone(),
+                    words: 0,
+                    rare: false,
+                    rank: 0.0,
+                });
+                hit.words += 1;
+                hit.rare |= rare;
+                hit.rank += rank;
+            }
+        }
+        let mut hits: Vec<_> = hits.into_values().collect();
+        hits.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(hits)
+    }
+
+    /// The note itself, and when somebody has last used it.
+    fn look_at(
+        &self,
+        hit: &Hit<'_>,
+        root: Option<&Path>,
+        now: i64,
+    ) -> Result<Option<(FoundNote, i64)>> {
+        let personal = hit.shelf.is_personal();
+        let mut row = self.conn.prepare_cached(
+            "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq,
+                    substr(json_extract(m.body, '$.text'), 1, ?5),
+                    length(json_extract(m.body, '$.text')) > ?5,
+                    json_extract(m.body, '$.client'), m.provenance,
+                    COALESCE(c.session_id, json_extract(m.history, '$[0].by_session')),
+                    m.updated_at, max(m.updated_at, COALESCE(u.used_at, 0))
+             FROM memories m LEFT JOIN memory_changes c USING (partition, owner, id)
+                             LEFT JOIN memory_uses u USING (partition, owner, id)
+             WHERE m.partition = ?1 AND m.owner = ?2 AND m.id = ?3
+                   AND length(CAST(m.id AS BLOB)) <= ?4",
+        )?;
+        let key = params![
+            hit.shelf.partition()?,
+            hit.shelf.owner.0,
+            hit.id,
+            MAX_FACT_ID_BYTES as i64,
+            MAX_FACT_CHARS as i64,
+        ];
+        let found = row.query_row(key, |row| {
+            let provenance: String = row.get(7)?;
+            let provenance: Option<Provenance> = serde_json::from_str(&provenance).ok();
+            let note = FoundNote {
+                fact: read_fact(row)?,
+                personal,
+                client: row.get(6)?,
+                commit: provenance
+                    .as_ref()
+                    .map(|from| from.commit_sha.clone())
+                    .filter(|commit| !commit.is_empty()),
+                chat: row.get(8)?,
+                written_at: row.get(9)?,
+                doubt: None,
+            };
+            Ok((note, provenance, row.get(10)?))
+        });
+        let Some((mut note, provenance, used_at)) = found.optional()? else {
+            return Ok(None);
+        };
+        note.doubt = match (root, provenance) {
+            (Some(root), Some(from)) if !personal => missing_file(root, &from),
+            _ => None,
+        };
+        if now - used_at > UNUSED {
+            note.doubt.get_or_insert(Doubt::Unused);
+        }
+        Ok(Some((note, used_at)))
+    }
+
+    /// Save a note, unless the chat can already use one that says it.
+    pub fn retain_note(
+        &mut self,
+        reach: &NoteReach,
+        personal: bool,
+        text: &str,
+        kind: MemoryKind,
+        source: NoteSource,
+        now: i64,
+    ) -> Result<Retained> {
+        let mut shelves = reach.0.iter();
+        let (shelf, known_to) = match personal {
+            true => {
+                let shelf = shelves.find(|shelf| shelf.is_personal());
+                let shelf = shelf.ok_or_else(|| {
+                    MemoryError::BadInput("the operator's own notes are not in reach here".into())
+                })?;
+                (shelf, std::slice::from_ref(shelf))
+            }
+            false => (shelves.next().ok_or(MemoryError::Disabled)?, &*reach.0),
+        };
+        let text = validate_text(text)?;
+        if let Some(known) = self.find_same(known_to, text)? {
+            return Ok(known);
+        }
+        let mut place = self.scoped(&shelf.scope, &shelf.owner)?;
+        let fact = place.retain_fact(text, kind, source, now)?;
+        Ok(Retained::New(fact))
+    }
+
+    fn find_same(&self, shelves: &[Shelf], text: &str) -> Result<Option<Retained>> {
+        let words = distinct_words(text);
+        let mut similar = None;
+        let mut rows = self.conn.prepare(
+            "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq, t.text, 0
+             FROM memory_text t JOIN memories m USING (partition, owner, id)
+                                LEFT JOIN memory_changes c USING (partition, owner, id)
+             WHERE t.partition = ?1 AND t.owner = ?2 AND m.seq <= ?3
+             ORDER BY m.seq",
+        )?;
+        for shelf in shelves {
+            let key = params![shelf.partition()?, shelf.owner.0, shelf.until()];
+            for fact in rows.query_map(key, read_fact)? {
+                let fact = fact?;
+                if fact.text.split_whitespace().eq(text.split_whitespace()) {
+                    return Ok(Some(Retained::Known(fact)));
+                }
+                let its = distinct_words(&fact.text);
+                let shared = its.intersection(&words).count();
+                if shared > 0 && shared * 5 >= its.len().max(words.len()) * 4 {
+                    similar.get_or_insert(fact);
+                }
+            }
+        }
+        Ok(similar.map(Retained::Similar))
+    }
+
+    /// Edit a note that the chat can use, wherever it is.
+    pub fn edit_note(
+        &mut self,
+        reach: &NoteReach,
+        id: &MemoryId,
+        expected_revision: u64,
+        edit: MemoryEdit<'_>,
+        source: NoteSource,
+        now: i64,
+    ) -> Result<u64> {
+        for shelf in &reach.0 {
+            let is_later: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memories
+                               WHERE partition = ?1 AND owner = ?2 AND id = ?3 AND seq > ?4)",
+                params![shelf.partition()?, shelf.owner.0, id.0, shelf.until()],
+                |row| row.get(0),
+            )?;
+            if is_later {
+                continue;
+            }
+            let mut place = self.scoped(&shelf.scope, &shelf.owner)?;
+            match place.edit_fact(id, expected_revision, edit, source.clone(), now) {
+                Err(MemoryError::NotFound) => {}
+                edited => return edited,
+            }
+        }
+        Err(MemoryError::NotFound)
+    }
+
+    /// The operator's own notes and those of all projects, the newest first. Those
+    /// of a Room stay in the Room.
+    pub fn list_notes(&self, limit: usize) -> Result<Vec<ListedNote>> {
+        let mut rows = self.conn.prepare(
+            "SELECT m.id, m.partition, m.kind, substr(t.text, 1, ?5), m.updated_at
+             FROM memory_text t JOIN memories m USING (partition, owner, id)
+             WHERE t.owner = ?1 AND (t.partition = ?2 OR substr(t.partition, 1, length(?3)) = ?3)
+                   AND length(CAST(m.id AS BLOB)) <= ?4
+             ORDER BY m.updated_at DESC, m.seq DESC LIMIT ?6",
+        )?;
+        let key = params![
+            LOCAL_OWNER,
+            OPERATOR_PARTITION,
+            PROJECT_PARTITION,
+            MAX_FACT_ID_BYTES as i64,
+            MAX_FACT_CHARS as i64,
+            clamp_page_limit(Some(limit)) as i64,
+        ];
+        let rows = rows.query_map(key, |row| {
+            let partition: String = row.get(1)?;
+            let project = partition.strip_prefix(PROJECT_PARTITION);
+            Ok(ListedNote {
+                id: MemoryId(row.get(0)?),
+                project: project.and_then(|id| id.parse().ok()),
+                kind: read_kind(row)?,
+                text: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// `id, revision, kind, seq, text, truncated`, as every query here begins.
+fn read_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<RetainedFact> {
+    Ok(RetainedFact {
+        id: MemoryId(row.get(0)?),
+        revision: row.get(1)?,
+        kind: read_kind(row)?,
+        seq: row.get(3)?,
+        text: row.get(4)?,
+        truncated: row.get(5)?,
+    })
+}
+
+fn read_kind(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryKind> {
+    let kind: String = row.get(2)?;
+    MemoryKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn missing_file(root: &Path, provenance: &Provenance) -> Option<Doubt> {
+    let files = FileExistsResolver {
+        repo_root: root.to_owned(),
+    };
+    // To look for one without a folder, the resolver would start Git.
+    let mut named = provenance.anchors.iter().filter_map(|anchor| {
+        let file = anchor.file.as_ref().filter(|file| file.contains('/'))?;
+        Some((anchor, file))
+    });
+    let (_, gone) =
+        named.find(|(anchor, _)| files.resolve(anchor, WORKTREE) == Resolution::Dead)?;
+    Some(Doubt::FileGone(gone.clone()))
+}
+
+fn distinct_words(text: &str) -> HashSet<String> {
+    text.split(|char: char| !char.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

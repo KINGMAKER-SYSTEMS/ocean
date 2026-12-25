@@ -38,6 +38,15 @@ pub struct TurnBrief {
 }
 
 impl TurnBrief {
+    /// What somebody asked for, without what programs wrote around it. Of a job it is
+    /// the marked task, and nothing without marks.
+    pub fn asked(&self) -> String {
+        match self.client_type.as_deref() {
+            Some(JOBS_CLIENT) => marked_task(&self.prompt).unwrap_or_default().to_owned(),
+            _ => operator_text(&self.prompt),
+        }
+    }
+
     /// Convenience constructor for the common "just a prompt" case.
     pub fn from_prompt(prompt: impl Into<String>) -> Self {
         Self {
@@ -678,10 +687,7 @@ fn generic_description_terms(skills: &[SkillBrief]) -> std::collections::HashSet
 /// Copy of `brief` whose prompt is only what somebody asked for.
 fn operator_brief(brief: &TurnBrief) -> TurnBrief {
     TurnBrief {
-        prompt: match brief.client_type.as_deref() {
-            Some(JOBS_CLIENT) => marked_task(&brief.prompt).unwrap_or_default().to_owned(),
-            _ => operator_text(&brief.prompt),
-        },
+        prompt: brief.asked(),
         ..brief.clone()
     }
 }
@@ -1045,6 +1051,13 @@ const STOP_WORDS: &[&str] = &[
     "those",
     "these",
 ];
+
+/// Whether a word says nothing about what somebody asks for. One with a digit in it
+/// always does.
+pub fn is_filler(word: &str) -> bool {
+    let has_digit = word.contains(|char: char| char.is_ascii_digit());
+    !has_digit && (!is_relevance_term(word) || is_stop_word_ascii_case(word))
+}
 
 fn is_stop_word_ascii_case(word: &str) -> bool {
     STOP_WORDS
