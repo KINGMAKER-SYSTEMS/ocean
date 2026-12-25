@@ -28,8 +28,8 @@ use crate::{paginate_by_id, project, sort_projects_newest_first, AgentRuntime, P
 
 /// A folder that has said nothing for so long does not answer.
 const PATIENCE: Duration = Duration::from_secs(3);
-/// The same for all folders of one question.
-const LIMIT: Duration = Duration::from_secs(20);
+/// When nothing is heard for so long, those that wait behind a folder get more threads.
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// Far above any `.git/config`, so that no other file fills the memory.
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -205,36 +205,28 @@ struct Known {
     places: HashMap<String, Place>,
     /// What [`AgentRuntime::unregistered_projects`] found last.
     projects: HashMap<ProjectId, Project>,
-    /// The folders that threads look at now, since when, and a number for each look.
-    looks: Vec<(u64, String, Instant)>,
+    /// The looks that have not ended, by a number of their own.
+    looks: HashMap<u64, Look>,
     last_look: u64,
 }
 
-impl Known {
-    /// Whether it is of use to look at `folder`. Not while an earlier look at it hangs,
-    /// nor at one that has never answered beside one that hangs: many chats can have a
-    /// folder of their own on one disk.
-    fn may_answer(&self, folder: &str) -> bool {
-        let is_known = self.places.contains_key(folder);
-        let above = Path::new(folder).parent();
-        let hang = |(_, other, since): &(u64, String, Instant)| {
-            since.elapsed() >= PATIENCE
-                && (other == folder || !is_known && Path::new(other).parent() == above)
-        };
-        !self.looks.iter().any(hang)
-    }
+/// A thread looks at this folder.
+#[derive(Debug)]
+struct Look {
+    folder: String,
+    /// It has said nothing for too long, and nobody waits for it any more.
+    hangs: bool,
 }
 
-/// A thread looks at a folder, until this is dropped.
-struct Look {
+/// The number of a [`Look`], which ends with this.
+struct Looking {
     git: GitProjects,
     number: u64,
 }
 
-impl Drop for Look {
+impl Drop for Looking {
     fn drop(&mut self) {
-        let mut known = self.git.known();
-        known.looks.retain(|(number, ..)| *number != self.number);
+        self.git.known().looks.remove(&self.number);
     }
 }
 
@@ -249,62 +241,90 @@ impl GitProjects {
     /// Never hold this while the disk is asked: one that does not answer would
     /// stop everybody.
     fn known(&self) -> MutexGuard<'_, Known> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.known)
     }
 
-    /// Look at these folders now, one after the other. One that does not answer is left
-    /// out, now and until it does. Blocks, but not for ever.
-    fn read(&self, folders: Vec<String>) -> HashMap<String, Place> {
-        let mut found = HashMap::new();
-        let end = Instant::now() + LIMIT;
-        let mut open = VecDeque::from(folders);
-        while Instant::now() < end {
-            open.retain(|folder| self.known().may_answer(folder));
-            if open.is_empty() {
-                break;
-            }
-            let (tell, told) = mpsc::channel();
-            let (git, folders) = (self.clone(), open.clone());
-            let look = move || {
-                for folder in folders {
-                    let place = git.look(&folder);
-                    if tell.send((folder, place)).is_err() {
-                        return;
-                    }
-                }
+    /// Look at these folders now. One that does not answer is left out, now and until it
+    /// does, and holds up no other. Blocks, but not for ever.
+    fn read(&self, mut folders: Vec<String>) -> HashMap<String, Place> {
+        {
+            let known = self.known();
+            let hangs = |folder: &String| {
+                let mut looks = known.looks.values();
+                looks.any(|look| look.hangs && look.folder == *folder)
             };
-            let thread = thread::Builder::new().name("ocean-folders".into());
-            if let Err(error) = thread.spawn(look) {
-                tracing::warn!(%error, "nobody can look at the folders of the projects");
-                break;
+            folders.retain(|folder| !hangs(folder));
+        }
+        let mut found = HashMap::new();
+        let mut open: HashSet<String> = folders.iter().cloned().collect();
+        let waiting = Arc::new(Mutex::new(VecDeque::from(folders)));
+        let (tell, told) = mpsc::channel();
+        let mut threads = 1;
+        let mut heard = Instant::now();
+        while !open.is_empty() && heard.elapsed() < PATIENCE {
+            let left = lock(&waiting).len();
+            for _ in 0..threads.min(left) {
+                self.start_looking(&waiting, &tell);
+                heard = Instant::now();
             }
-            while let Ok((folder, place)) = told.recv_timeout(PATIENCE) {
-                open.pop_front();
+            threads *= 2;
+            while let Ok((folder, place)) = told.recv_timeout(PAUSE) {
+                open.remove(&folder);
                 found.insert(folder, place);
-                if Instant::now() >= end {
-                    return found;
+                heard = Instant::now();
+                if open.is_empty() {
+                    break;
                 }
             }
-            if let Some(folder) = open.pop_front() {
-                tracing::warn!(folder, "the disk with this folder does not answer");
+        }
+        // Nobody asks for these any more, should a thread come back.
+        lock(&waiting).clear();
+        for look in self.known().looks.values_mut() {
+            if open.contains(&look.folder) && !look.hangs {
+                look.hangs = true;
+                tracing::warn!(look.folder, "the disk with this folder does not answer");
             }
         }
         found
     }
 
+    /// Look at one waiting folder after the other, on a new thread.
+    fn start_looking(
+        &self,
+        waiting: &Arc<Mutex<VecDeque<String>>>,
+        tell: &mpsc::Sender<(String, Place)>,
+    ) {
+        let (git, waiting, tell) = (self.clone(), waiting.clone(), tell.clone());
+        let look = move || loop {
+            let Some(folder) = lock(&waiting).pop_front() else {
+                return;
+            };
+            let place = git.look(&folder);
+            let _ = tell.send((folder, place));
+        };
+        let thread = thread::Builder::new().name("ocean-folders".into());
+        if let Err(error) = thread.spawn(look) {
+            tracing::warn!(%error, "nobody can look at the folders of the projects");
+        }
+    }
+
     fn look(&self, folder: &str) -> Place {
-        let look = {
+        let looking = {
             let mut known = self.known();
             known.last_look += 1;
             let number = known.last_look;
-            known.looks.push((number, folder.into(), Instant::now()));
-            Look {
+            let look = Look {
+                folder: folder.into(),
+                hangs: false,
+            };
+            known.looks.insert(number, look);
+            Looking {
                 git: self.clone(),
                 number,
             }
         };
         let place = (self.look_at)(folder);
-        drop(look);
+        drop(looking);
         self.known().places.insert(folder.into(), place.clone());
         place
     }
@@ -326,6 +346,10 @@ impl GitProjects {
         kept.map(|(folder, place)| (folder.clone(), place.clone()))
             .collect()
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whose notes a chat uses.
@@ -676,10 +700,7 @@ impl AgentRuntime {
         }
         let kept = self.git_projects.known().projects.get(&id).cloned();
         if let Some(project) = kept {
-            if self
-                .are_there([&project].into_iter())
-                .contains(&project.workspace_root)
-            {
+            if self.gone([&project].into_iter()).is_empty() {
                 return Ok(Some(project));
             }
         }
@@ -687,12 +708,13 @@ impl AgentRuntime {
         Ok(projects.find(|project| project.id == id))
     }
 
-    /// The folders of those of these repositories that are still there.
-    fn are_there<'a>(&self, projects: impl Iterator<Item = &'a Project>) -> HashSet<String> {
+    /// The folders of those of these repositories that are gone. One whose disk does not
+    /// answer may still be there.
+    fn gone<'a>(&self, projects: impl Iterator<Item = &'a Project>) -> HashSet<String> {
         let folders: HashSet<_> = projects.map(|it| it.workspace_root.clone()).collect();
         let places = self.git_projects.read(folders.into_iter().collect());
-        let there = places.into_iter().filter(|(_, it)| it.checkout.is_some());
-        there.map(|(folder, _)| folder).collect()
+        let gone = places.into_iter().filter(|(_, it)| it.checkout.is_none());
+        gone.map(|(folder, _)| folder).collect()
     }
 
     /// The repositories of the chats that nobody registered, newest first. Of several
@@ -713,13 +735,13 @@ impl AgentRuntime {
             })
             .filter(|(project, _)| project.implicit)
             .collect();
-        let there = self.are_there(used.iter().map(|(project, _)| project));
+        let gone = self.gone(used.iter().map(|(project, _)| project));
         let mut found: HashMap<ProjectId, Project> = HashMap::new();
         for (project, used_ms) in used {
             match found.entry(project.id) {
                 Entry::Occupied(mut newer) => newer.get_mut().created_ms = used_ms,
                 Entry::Vacant(place) => {
-                    if there.contains(&project.workspace_root) {
+                    if !gone.contains(&project.workspace_root) {
                         place.insert(Project {
                             created_ms: used_ms,
                             updated_ms: used_ms,
