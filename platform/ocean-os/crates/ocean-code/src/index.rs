@@ -203,9 +203,9 @@ impl Index {
         let root = &self.root;
         let (listed, changed) = std::thread::scope(|scope| {
             let listed = scope.spawn(|| git(root, &["ls-files", "-s", "-z"], String::new()));
-            // `ls-files -m` finds the same, but looks at one file after the other.
-            let question = ["diff-files", "--name-only", "--ignore-submodules=all", "-z"];
-            let changed = git(root, &question, String::new());
+            // `diff-files` is faster, but also names files whose time alone is new: all
+            // files of a copied checkout, which would then be parsed for every chat.
+            let changed = git(root, &["ls-files", "-m", "-z"], String::new());
             (listed.join().expect("listing does not panic"), changed)
         });
         let mut files = Files::new(None, records(&listed?));

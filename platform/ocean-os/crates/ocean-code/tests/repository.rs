@@ -361,6 +361,28 @@ fn worktrees_share_the_rows_and_keep_their_own_changes() {
     );
 }
 
+/// As after a copy of the checkout. A name that only the index has shows that the
+/// file was not parsed again.
+#[test]
+fn a_file_with_only_a_new_time_is_not_read_again() {
+    let text = "def go_there():\n    pass\n";
+    let repository = Repository::new(&[("a.py", text)]);
+    repository.pack("go_there");
+    let db = rusqlite::Connection::open(repository.index_file()).unwrap();
+    db.execute("UPDATE definitions SET name = 'only_stored'", [])
+        .unwrap();
+
+    write(&repository.root, "a.py", text);
+    let file = fs::File::options()
+        .write(true)
+        .open(repository.root.join("a.py"));
+    let time = SystemTime::now() - Duration::from_secs(60 * 60);
+    file.unwrap().set_modified(time).unwrap();
+    let pack = repository.pack("go_there only_stored").unwrap();
+    assert_eq!(pack.text, "File a.py:\n1\tdef go_there():\n2\t    pass\n\n");
+    assert_eq!(repository.pack("go_there"), None);
+}
+
 #[test]
 fn a_commit_shows_the_code_of_its_time() {
     let repository = Repository::new(&[("a.rs", "pub fn go_there() -> u8 { 1 }\n")]);
