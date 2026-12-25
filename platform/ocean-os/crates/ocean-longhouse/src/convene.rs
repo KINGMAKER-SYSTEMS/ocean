@@ -33,7 +33,11 @@ use ocean_agent_sdk::{
 // `decision_token_matches` compares in constant time. We reuse it verbatim so
 // the firekeeper's proof-of-title is the same trust-boundary primitive as a
 // permission approval — never a fresh, ad-hoc secret.
-use ocean_core::{decision_token_matches, mint_decision_token};
+use ocean_core::{
+    decision_token_matches, mint_decision_token,
+    usage::{Asker, Purpose},
+};
+use ocean_protocol::MeterSink;
 use uuid::Uuid;
 
 use crate::agent::ModelHandle;
@@ -65,6 +69,10 @@ pub struct ConveneRequest {
     /// call budget of `(max_rounds - 1) * seated_workers`; legacy net-weight
     /// mode retains one static reassertion pass per remaining round.
     pub max_rounds: usize,
+    /// Where the row of each request to a model goes, if anywhere.
+    pub meter: Option<MeterSink>,
+    /// The chat that asked for the council.
+    pub session: Option<String>,
 }
 
 impl ConveneRequest {
@@ -88,6 +96,8 @@ impl ConveneRequest {
             quorum: QuorumConfig::default(),
             deadline_ms_from_now: 120_000,
             max_rounds: 4,
+            meter: None,
+            session: None,
         })
     }
 }
@@ -243,7 +253,15 @@ pub async fn convene<F>(req: ConveneRequest, clock: &dyn Clock, emit: F) -> Conv
 where
     F: FnMut(LonghouseEvent),
 {
-    convene_with_resolver(req, clock, emit, ModelHandle::resolve).await
+    let meter = req.meter.clone();
+    let asker = Asker {
+        session: req.session.clone(),
+        ..Asker::new(Purpose::Council)
+    };
+    convene_with_resolver(req, clock, emit, |alias| {
+        ModelHandle::resolve(alias, meter.clone(), &asker)
+    })
+    .await
 }
 
 /// Generic only over handle resolution so integration tests can script the LLM
@@ -1918,6 +1936,8 @@ mod tests {
             },
             deadline_ms_from_now,
             max_rounds,
+            meter: None,
+            session: None,
         }
     }
 

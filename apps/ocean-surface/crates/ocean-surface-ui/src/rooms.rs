@@ -41,6 +41,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
+use crate::device::Device;
 use crate::older::{BeforeInsert, OlderRows};
 use crate::permission::PermissionDetail;
 
@@ -664,22 +665,44 @@ struct PostMessageBody<'a> {
     thread_parent_seq: Option<u64>,
 }
 
-#[allow(dead_code)]
+/// What to do with a message that a shared room refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxSettle {
+    Retry,
+    Discard,
+}
+
+impl OutboxSettle {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::Discard => "discard",
+        }
+    }
+
+    fn url(self, base: &str, key: &str) -> String {
+        match self {
+            Self::Retry => format!("{base}/v1/rooms/persistent/{}/outbox/retry", encode(key)),
+            Self::Discard => {
+                format!("{base}/v1/rooms/persistent/{}/outbox/discard", encode(key))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
-struct RetryOutboxBody<'a> {
+struct SettleOutboxBody<'a> {
     client_event_id: &'a str,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
-struct RetryOutboxSuccess {
+struct SettleOutboxSuccess {
     ok: bool,
     access: RoomAccessProjection,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
-struct RetryOutboxErrorResponse {
+struct SettleOutboxErrorResponse {
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
@@ -745,6 +768,7 @@ pub struct Rooms {
     /// origin learned at bootstrap (phone-via-tunnel resolves it asynchronously,
     /// so we must read it live at request time, not snapshot it at construction).
     pub url: RwSignal<String>,
+    pub(crate) device: Device,
     /// All persistent rooms (from `GET /v1/rooms/persistent`).
     pub list: RwSignal<Vec<Room>>,
     /// Whether the first `fetch_rooms` has resolved (success or failure). Starts
@@ -946,17 +970,18 @@ impl Rooms {
     /// always targets the origin resolved by bootstrap. Room collaboration is
     /// daemon-native text; LiveKit state is intentionally outside this type.
     pub fn new(daemon: &crate::daemon::Daemon) -> Self {
-        Self::with_url(daemon.url)
+        Self::with_url(daemon.url, daemon.device)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(url: &str) -> Self {
-        Self::with_url(RwSignal::new(url.into()))
+        Self::with_url(RwSignal::new(url.into()), Device::new())
     }
 
-    fn with_url(url: RwSignal<String>) -> Self {
+    fn with_url(url: RwSignal<String>, device: Device) -> Self {
         Self {
             url,
+            device,
             list: RwSignal::new(Vec::new()),
             rooms_loaded: RwSignal::new(false),
             rooms_loading: RwSignal::new(false),
@@ -2817,10 +2842,16 @@ impl Rooms {
             {
                 Ok(req) => match req.send().await {
                     Ok(resp) if resp.ok() => Ok(()),
-                    Ok(resp) => Err(format!(
-                        "message failed: {}",
-                        resp.text().await.unwrap_or_default()
-                    )),
+                    Ok(resp) => {
+                        if resp.status() == 403 {
+                            // This device may have lost the right to send.
+                            me.device.look_for_computer();
+                        }
+                        Err(format!(
+                            "message failed: {}",
+                            resp.text().await.unwrap_or_default()
+                        ))
+                    }
                     Err(err) => Err(format!("message post error: {err}")),
                 },
                 Err(err) => Err(format!("message encode error: {err}")),
@@ -2836,9 +2867,9 @@ impl Rooms {
         });
     }
 
-    /// Retry a failed outbox item (`POST …/outbox/retry`).
-    #[allow(dead_code)]
-    pub fn retry_outbox(&self, client_event_id: String) {
+    /// Send a message that was not sent again, or delete it
+    /// (`POST …/outbox/{retry,discard}`).
+    pub fn settle_outbox(&self, client_event_id: String, settle: OutboxSettle) {
         let Some(key) = self.open_key.get_untracked() else {
             return;
         };
@@ -2846,25 +2877,23 @@ impl Rooms {
         let me = *self;
         let generation_id = self.generation.get_untracked();
         spawn_local(async move {
-            let payload = RetryOutboxBody {
+            let action = settle.action();
+            let payload = SettleOutboxBody {
                 client_event_id: &client_event_id,
             };
-            let post_url = format!("{base}/v1/rooms/persistent/{}/outbox/retry", encode(&key));
-            let result = match Request::post(&post_url)
+            let result = match Request::post(&settle.url(&base, &key))
                 .header("content-type", "application/json")
                 .json(&payload)
             {
                 Ok(req) => match req.send().await {
-                    Ok(resp) if resp.status() == 202 => {
-                        match resp.json::<RetryOutboxSuccess>().await {
-                            Ok(r) if r.ok => Ok(r.access),
-                            Ok(_) => Err("retry response invalid".into()),
-                            Err(err) => Err(format!("retry decode error: {err}")),
-                        }
-                    }
+                    Ok(resp) if resp.ok() => match resp.json::<SettleOutboxSuccess>().await {
+                        Ok(r) if r.ok => Ok(r.access),
+                        Ok(_) => Err(format!("{action} response invalid")),
+                        Err(err) => Err(format!("{action} decode error: {err}")),
+                    },
                     Ok(resp) => {
                         let http_status = resp.status();
-                        match resp.json::<RetryOutboxErrorResponse>().await {
+                        match resp.json::<SettleOutboxErrorResponse>().await {
                             Ok(r) => {
                                 let detail = match (r.code, r.error) {
                                     (Some(code), Some(error)) => format!("{code}: {error}"),
@@ -2872,14 +2901,14 @@ impl Rooms {
                                     (None, Some(error)) => error,
                                     (None, None) => format!("HTTP {http_status}"),
                                 };
-                                Err(format!("retry failed: {detail}"))
+                                Err(format!("{action} failed: {detail}"))
                             }
-                            Err(err) => Err(format!("retry failed: HTTP {http_status} ({err})")),
+                            Err(err) => Err(format!("{action} failed: HTTP {http_status} ({err})")),
                         }
                     }
-                    Err(err) => Err(format!("retry post error: {err}")),
+                    Err(err) => Err(format!("{action} post error: {err}")),
                 },
-                Err(err) => Err(format!("retry encode error: {err}")),
+                Err(err) => Err(format!("{action} encode error: {err}")),
             };
             if !me.room_is_current(generation_id, &key) {
                 return;
@@ -2887,7 +2916,7 @@ impl Rooms {
             match result {
                 Ok(access) => {
                     apply_access_projection(&me.access, access);
-                    me.status.set("retry queued".into());
+                    me.status.set(String::new());
                 }
                 Err(error) => me.status.set(error),
             }
@@ -2916,6 +2945,9 @@ impl Rooms {
             let mut reconnecting = false;
 
             loop {
+                if reconnecting {
+                    me.device.find_computer().await;
+                }
                 if !me.room_is_current(generation_id, &key) {
                     break;
                 }
@@ -4590,6 +4622,10 @@ pub struct RoomAgentBinding {
     #[serde(default)]
     pub owner_member_id: String,
     pub status: String,
+    /// Whether the agent can answer now, as the daemon worked it out for this read.
+    /// Empty from a daemon that only knows `status`.
+    #[serde(default)]
+    pub state: String,
     #[serde(default)]
     pub generation: String,
     #[serde(default)]
@@ -4704,7 +4740,8 @@ pub struct RoomConsentDraft {
     /// (`preview.activation_policy`: the daemon default for a new binding,
     /// the current policy for a reauthorization).
     pub activation: ConsentActivation,
-    /// Checked capability grants (default empty; bounded by the dialog budget).
+    /// Checked capability grants: at first the ones that the agent holds here.
+    /// Bounded by the dialog budget.
     pub capability_grants: BTreeSet<String>,
     /// Set once a decision reached the daemon with an unknown outcome: the
     /// shell replays that decision id only with the same body, so the sheet
@@ -4721,12 +4758,13 @@ impl RoomConsentDraft {
             .as_deref()
             .and_then(ConsentActivation::parse)
             .unwrap_or_default();
+        let capability_grants = preview.held_grants.iter().cloned().collect();
         Self {
             preview,
             room_generation,
             busy: false,
             activation,
-            capability_grants: BTreeSet::new(),
+            capability_grants,
             activation_locked: false,
             consumed_reason: None,
         }
@@ -5076,6 +5114,7 @@ pub(crate) fn invocation_error_text(code: &str) -> String {
         // Definitive for this (agent, message): `may_invoke` blocks any
         // repeat attempt, so the text promises no retry (#102).
         "room_turn_capacity" => "Ocean is busy.",
+        "room_connecting" => "This room is not connected yet.",
         code if code.starts_with("agent_package_") => "Ocean could not load that agent folder.",
         _ => "Ocean could not invoke the agent.",
     }
@@ -5229,6 +5268,7 @@ pub(crate) fn consent_error_text(code: &str) -> String {
         }
         "invalid_capability" => "One of the selected capabilities is invalid.",
         "consent_expired" | "consent_invalidated" => "This review expired.",
+        "nothing_to_renew" => "No room is waiting for this agent any more.",
         "daemon_unreachable" => "Ocean could not reach the daemon.",
         "consent_unavailable" => "Agent authorization is unavailable here.",
         code if code.starts_with("operator_") => "The operator credential is unavailable.",
@@ -6356,24 +6396,33 @@ mod tests {
     }
 
     #[test]
-    fn retry_wire_requires_exact_body_and_success_access_envelope() {
+    fn settle_wire_requires_exact_body_and_success_access_envelope() {
+        for settle in [OutboxSettle::Retry, OutboxSettle::Discard] {
+            assert_eq!(
+                settle.url("http://ocean", "a room"),
+                format!(
+                    "http://ocean/v1/rooms/persistent/a%20room/outbox/{}",
+                    settle.action()
+                )
+            );
+        }
         assert_eq!(
-            serde_json::to_value(RetryOutboxBody {
+            serde_json::to_value(SettleOutboxBody {
                 client_event_id: "client-1"
             })
             .unwrap(),
             serde_json::json!({ "client_event_id": "client-1" })
         );
 
-        let success: RetryOutboxSuccess = serde_json::from_value(serde_json::json!({
+        let success: SettleOutboxSuccess = serde_json::from_value(serde_json::json!({
             "ok": true,
             "access": { "state": "live" }
         }))
-        .expect("202 envelope should decode");
+        .expect("envelope should decode");
         assert!(success.ok);
         assert_eq!(success.access.state, RoomAccessState::Live);
         assert!(
-            serde_json::from_value::<RetryOutboxSuccess>(serde_json::json!({ "ok": true }))
+            serde_json::from_value::<SettleOutboxSuccess>(serde_json::json!({ "ok": true }))
                 .is_err()
         );
     }
@@ -7441,7 +7490,7 @@ mod tests {
     #[test]
     fn owner_responses_retire_on_origin_switch_and_newer_read() {
         let url = RwSignal::new("https://old.example".into());
-        let rooms = Rooms::with_url(url);
+        let rooms = Rooms::with_url(url, Device::new());
         let owner = |id: &str, name: &str| OwnerIdentity {
             participant_id: id.into(),
             display_name: name.into(),
@@ -7478,7 +7527,7 @@ mod tests {
         let owner = Owner::new();
         owner.set();
         let url = RwSignal::new("https://first.example".to_string());
-        let rooms = Rooms::with_url(url);
+        let rooms = Rooms::with_url(url, Device::new());
         let ticket = RwSignal::new(1_u64);
         let slot = RwSignal::new(None::<String>);
         rooms.open_key.set(Some("room-a".into()));
@@ -7536,7 +7585,7 @@ mod tests {
         let owner = Owner::new();
         owner.set();
         let url = RwSignal::new("https://first.example".to_string());
-        let rooms = Rooms::with_url(url);
+        let rooms = Rooms::with_url(url, Device::new());
         let message: RoomMessage = serde_json::from_str(r#"{"seq":7,"author_id":"ada","author_kind":"human","kind":"message","body":"root","created_at":"2026-10-04T05:33:00Z"}"#).unwrap();
         rooms.transcript.set(vec![message]);
         rooms.open_key.set(Some("previous".into()));
@@ -7650,6 +7699,7 @@ mod tests {
             display_name: "Scout".into(),
             owner_member_id: "human-a".into(),
             status: status.into(),
+            state: String::new(),
             generation: "1".into(),
             owner_eligible: true,
         }]
@@ -9008,6 +9058,7 @@ mod tests {
             definition_digest: "sha256:00".into(),
             definition_revision: None,
             requested_capabilities: vec![],
+            held_grants: Vec::new(),
             package_preview: RoomAgentPackagePreview::default(),
             mode: "authorize".into(),
             binding_status: None,
@@ -9091,6 +9142,11 @@ mod tests {
         d.busy = false;
         d.lock_activation();
         assert!(!d.toggle_capability_grant("device:studio:restart"));
+
+        // An agent that is approved again starts with what it holds.
+        let mut held = d.preview.clone();
+        held.held_grants = vec!["room_post".into()];
+        assert_eq!(grants(&RoomConsentDraft::new(held, 7)), ["room_post"]);
 
         let big: Vec<String> = (0..42)
             .map(|i| format!("device:studio:status_{i:02}"))

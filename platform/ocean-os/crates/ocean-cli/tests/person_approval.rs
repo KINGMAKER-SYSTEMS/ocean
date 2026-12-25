@@ -1,143 +1,110 @@
 //! What `ocean-rs prompt` answers with and without a terminal, against a stub
 //! daemon.
 
+mod stub;
+
+#[cfg(unix)]
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::{Read, Write},
+    time::Duration,
+};
+use std::{
     process::{Command, Stdio},
     thread,
-    time::Duration,
 };
 
 use serde_json::{json, Value};
+use stub::{accepted, done, message, Request, Stub};
 
 const FIRST: &str = "00000000-0000-0000-0000-000000000007";
 
-/// Accept one request and return its connection, request line and body.
-fn accept(listener: &TcpListener) -> (TcpStream, String, Value) {
-    let (stream, _) = listener.accept().unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut request = String::new();
-    reader.read_line(&mut request).unwrap();
-    let mut length = 0;
-    loop {
-        let mut header = String::new();
-        assert_ne!(reader.read_line(&mut header).unwrap(), 0);
-        let header = header.trim_end().to_ascii_lowercase();
-        if header.is_empty() {
-            break;
-        }
-        if let Some(value) = header.strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap();
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    let body = serde_json::from_slice(&body).unwrap_or_default();
-    (reader.into_inner(), request.trim_end().to_owned(), body)
-}
-
-fn reply(mut stream: TcpStream, body: Value) {
-    let body = body.to_string();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-}
-
 /// A stub daemon with one turn that waits for its first question.
 struct Turn {
-    listener: TcpListener,
-    events: TcpStream,
-    response: TcpStream,
-    prompt: Value,
+    daemon: Stub,
+    request: Value,
+    news: usize,
 }
 
 impl Turn {
-    fn accept(listener: TcpListener) -> Self {
-        let (mut events, request, _) = accept(&listener);
-        assert_eq!(request, "GET /v1/events HTTP/1.1");
-        write!(
-            events,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
-        )
-        .unwrap();
-        let (response, request, prompt) = accept(&listener);
-        assert_eq!(request, "POST /v1/prompt HTTP/1.1");
+    fn accept(daemon: Stub) -> Self {
+        let turn = daemon.turn();
+        let request = turn.body.clone();
+        turn.reply(accepted(&request));
         Self {
-            listener,
-            events,
-            response,
-            prompt,
+            daemon,
+            request,
+            news: 0,
         }
     }
 
-    fn tell(&mut self, permission_id: &str, mut event: Value) {
-        event["id"] = permission_id.into();
-        event["at"] = "2026-12-23T00:00:00Z".into();
-        event["request_id"] = self.prompt["request_id"].clone();
-        event["permission_id"] = permission_id.into();
-        write!(self.events, "data: {event}\n\n").unwrap();
+    fn tell(&mut self, held: Request, fields: Value) {
+        assert!(held.line.starts_with("GET /v1/messages/"), "{}", held.line);
+        self.news += 1;
+        held.reply(message(&self.request, &self.news.to_string(), fields));
     }
 
-    fn ask(&mut self, permission_id: &str, tool: &str, person_required: bool) {
-        self.tell(
-            permission_id,
-            json!({
-                "type": "permission_request",
-                "tool": tool,
-                "reason": format!("permission required for {tool}"),
-                "args": {"number": 7},
-                "person_required": person_required,
-            }),
-        );
+    /// The turn waits for the answers to these questions now.
+    fn ask(&mut self, questions: &[(&str, &str, bool)]) {
+        let permissions: Vec<_> = questions
+            .iter()
+            .map(|(permission_id, tool, person_required)| {
+                json!({
+                    "permission_id": permission_id,
+                    "request_id": self.request["message_id"],
+                    "tool": tool,
+                    "reason": format!("permission required for {tool}"),
+                    "args": {"number": 7},
+                    "created_at": "2026-12-23T00:00:00Z",
+                    "person_required": person_required,
+                })
+            })
+            .collect();
+        let held = self.daemon.next();
+        self.tell(held, json!({"permissions": permissions}));
     }
 
     /// Take one decision, then end the turn.
-    fn finish(self) -> Value {
-        let (decided, request, decision) = accept(&self.listener);
+    fn finish(mut self) -> Value {
+        // The command asks for news before or after it decides.
+        let mut next = self.daemon.next();
+        let mut held = None;
+        if next.line.starts_with("GET ") {
+            held = Some(std::mem::replace(&mut next, self.daemon.next()));
+        }
+        let decision = next.body.clone();
         let permission_id = &decision["permission_id"];
         assert_eq!(
-            request,
+            next.line,
             format!(
-                "POST /v1/permissions/{}/decision HTTP/1.1",
+                "POST /v1/permissions/{}/decision",
                 permission_id.as_str().unwrap()
             )
         );
-        assert_eq!(decision["decision_token"], self.prompt["decision_token"]);
-        reply(
-            decided,
-            json!({"ok": true, "permission_id": permission_id, "message": "recorded"}),
-        );
-        reply(
-            self.response,
-            json!({"ok": true, "wall_ms": 0, "stdout": "", "stderr": ""}),
-        );
+        assert_eq!(decision["decision_token"], self.request["decision_token"]);
+        next.reply(json!({"ok": true, "permission_id": permission_id, "message": "recorded"}));
+        let held = held.unwrap_or_else(|| self.daemon.next());
+        self.tell(held, done("", false));
+        self.daemon
+            .expect("GET /v1/sessions/")
+            .reply(json!({"ok": false}));
         decision
     }
 }
 
-fn prompt_command(listener: &TcpListener) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ocean-rs"));
-    command
-        .env_remove("OCEAN_CLI_PERMISSION")
-        .env("NO_PROXY", "*")
-        .arg("--url")
-        .arg(format!("http://{}", listener.local_addr().unwrap()))
-        .args(["prompt", "land it"]);
+fn prompt_command(daemon: &Stub) -> Command {
+    let mut command = daemon.command();
+    command.args(["prompt", "land it"]);
     command
 }
 
 /// Ask one question during a turn without a terminal. Returns the posted
 /// decision and stderr.
 fn answer(flags: &[&str], person_required: bool) -> (Value, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut command = prompt_command(&listener);
+    let daemon = Stub::start();
+    let mut command = prompt_command(&daemon);
     let daemon = thread::spawn(move || {
-        let mut turn = Turn::accept(listener);
-        turn.ask(FIRST, "land_pr", person_required);
+        let mut turn = Turn::accept(daemon);
+        turn.ask(&[(FIRST, "land_pr", person_required)]);
         turn.finish()
     });
     let output = command.args(flags).stdin(Stdio::null()).output().unwrap();
@@ -239,31 +206,24 @@ fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     const SECOND: &str = "00000000-0000-0000-0000-000000000008";
     const CHOICES: &str = "[d]eny (default: deny) > ";
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let daemon = Stub::start();
     let (mut terminal, theirs) = Terminal::open();
-    let mut command = prompt_command(&listener)
+    let mut command = prompt_command(&daemon)
         .stdin(theirs.try_clone().unwrap())
         .stderr(theirs)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let mut turn = Turn::accept(listener);
+    let mut turn = Turn::accept(daemon);
 
-    turn.ask(FIRST, "land_pr", true);
+    turn.ask(&[(FIRST, "land_pr", true)]);
     assert!(terminal.wait_for(CHOICES).contains("'land_pr' wants"));
     // Somebody starts to answer, but the ten minutes are over.
     terminal.keys.write_all(b"a").unwrap();
     terminal.wait_for("a");
-    turn.tell(
-        FIRST,
-        json!({
-            "type": "permission_decision",
-            "allowed": false,
-            "reason": "nobody answered in ten minutes",
-        }),
-    );
-    terminal.wait_for("'land_pr' no longer waits for an answer: nobody answered in ten minutes");
-    turn.ask(SECOND, "stop_run", true);
+    turn.ask(&[]);
+    terminal.wait_for("'land_pr' no longer waits for an answer");
+    turn.ask(&[(SECOND, "stop_run", true)]);
     assert!(terminal.wait_for(CHOICES).contains("'stop_run' wants"));
 
     // The key pressed before is gone: with it, this line would be a deny. A line

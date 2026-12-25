@@ -126,10 +126,8 @@ daemon.
   own permission mode can skip approvals, and `ocean agents lint` reports it.
 
 - Model-honoring: a named agent's `agent.toml` `model` drives the turn when the
-  request didn't pin a `model_id`. An unresolvable package model falls back
-  to the global model with a warning when `fallback` is omitted. A package
-  with a declared fallback policy fails the turn if its selected model cannot
-  resolve. Model selection accepts Ocean's aliases and qualified picker IDs
+  request didn't pin a `model_id`. A package model that does not resolve stops
+  the turn with that reason, whatever `fallback` says. Model selection accepts Ocean's aliases and qualified picker IDs
   (see `GET /v1/models`).
 - Model fallback: omit `fallback` to use the daemon's normal fallback order.
   Set `fallback = "none"` to forbid stand-ins, or set a list such as
@@ -137,8 +135,8 @@ daemon.
   candidates from that order. A bare model ID matches any provider. A
   qualified ID matches one route. Matches are exact, including the peer suffix
   for mesh models. An empty list allows no stand-ins. The same rule applies
-  before dispatch and after a provider failure before streaming, including
-  local/mesh fallback. Explicit per-turn model selection and retries with
+  before the turn and to every model round that failed before it showed
+  anything, including local/mesh fallback. Explicit per-turn model selection and retries with
   another login on the selected route still work normally. If no allowed
   stand-in is ready, the turn reports the requested model and why it failed.
 

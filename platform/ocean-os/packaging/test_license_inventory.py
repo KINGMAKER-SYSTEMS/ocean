@@ -79,6 +79,7 @@ class LicenseInventoryTest(unittest.TestCase):
             "livekit-protocol-0.7.8/protocol/NOTICE": "Copyright 2023 LiveKit, Inc.",
             "aarch64-apple-darwin-1.0.0/NOTICE": "macOS dependency notice",
             "x86_64-unknown-linux-gnu-1.0.0/NOTICE": "Linux dependency notice",
+            "wasm32-unknown-unknown-1.0.0/NOTICE": "web app dependency notice",
         }.items():
             notice = self.root / path
             notice.parent.mkdir(parents=True, exist_ok=True)
@@ -100,9 +101,10 @@ class LicenseInventoryTest(unittest.TestCase):
             json.loads(line)
             for line in (self.root / "calls.jsonl").read_text().splitlines()
         ]
+        web_policy = {**policy, "targets": ["wasm32-unknown-unknown"]}
         self.assertEqual(calls, [
-            [package, format, policy]
-            for package in ("ocean-tui", "ocean-daemon")
+            [package, format, policy if package != "ocean-surface-ui" else web_policy]
+            for package in ("ocean-tui", "ocean-daemon", "ocean-surface-ui")
             for format in ("text", "json")
         ])
         inventory = self.output.read_text()
@@ -110,6 +112,9 @@ class LicenseInventoryTest(unittest.TestCase):
         self.assertIn(f"dependencies for {target} are included", inventory)
         for package in ("ocean-tui", "ocean-daemon"):
             self.assertIn(f"{package} licenses for {target}", inventory)
+        self.assertIn("ocean-surface-ui licenses for wasm32-unknown-unknown", inventory)
+        self.assertIn("web app dependency notice", inventory)
+        self.assertIn("The Poppins Project Authors", inventory)
         self.assertIn(notice, inventory)
         self.assertNotIn(other_notice, inventory)
         self.assertEqual((PACKAGING / "about.toml").read_text(), self.policy)

@@ -2,10 +2,10 @@
 //! gets a page of it again only when the page changed.
 use super::*;
 
-type Page = Arc<Mutex<(StatusCode, &'static str)>>;
+pub(super) type Page = Arc<Mutex<(StatusCode, &'static str)>>;
 
 /// A daemon that answers every request with the current `page`.
-async fn daemon(page: Page) -> String {
+pub(super) async fn daemon(page: Page) -> String {
     let answer = move || {
         let (status, body) = *page.lock().unwrap();
         async move { (status, body) }

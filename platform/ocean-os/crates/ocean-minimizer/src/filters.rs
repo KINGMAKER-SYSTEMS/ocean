@@ -956,7 +956,7 @@ fn command_path(args: &[String], first: &str, second: &str) -> bool {
     matches!(args, [actual_first, actual_second, ..] if actual_first == first && actual_second == second)
 }
 
-fn push_line(out: &mut String, line: &str) {
+pub(crate) fn push_line(out: &mut String, line: &str) {
     out.push_str(line);
     out.push('\n');
 }

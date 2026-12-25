@@ -1,7 +1,7 @@
 //! The private network that leads to the door: this computer's Tailscale, and
 //! the one port of it that Ocean uses. Its other ports are never touched.
 
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{io, net::IpAddr, path::Path, process::Stdio, time::Duration};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,15 @@ pub(crate) struct Computer {
     pub(super) address: String,
     /// The person it is signed in as. A computer signed in by tag has none.
     pub(super) sign_in: Option<String>,
+}
+
+/// Who has an address on the private network.
+pub(crate) struct Peer {
+    /// Its name there, such as `box.example.ts.net`.
+    pub(super) name: String,
+    /// What it is signed in as if it is not a person's.
+    pub(super) tags: Vec<String>,
+    pub(super) person: Option<String>,
 }
 
 /// Why devices cannot come in.
@@ -88,7 +97,8 @@ pub(crate) trait Tailnet: Send + Sync {
     /// What the program prints when it is run with these arguments.
     async fn run(&self, arguments: &[&str]) -> Result<Vec<u8>, Problem>;
 
-    async fn computer(&self) -> Result<Computer, Problem> {
+    /// What Tailscale says about this computer while it is connected.
+    async fn status(&self) -> Result<Value, Problem> {
         let status = match self.run(&["status", "--json"]).await {
             // It fails when the service behind the program does not run.
             Err(Problem::TailscaleFailed) => return Err(Problem::SignedOut),
@@ -97,6 +107,11 @@ pub(crate) trait Tailnet: Send + Sync {
         if status["BackendState"] != "Running" {
             return Err(Problem::SignedOut);
         }
+        Ok(status)
+    }
+
+    async fn computer(&self) -> Result<Computer, Problem> {
+        let status = self.status().await?;
         let own = &status["Self"];
         let address = own["DNSName"].as_str().unwrap_or_default();
         let address = address.trim_end_matches('.');
@@ -117,6 +132,37 @@ pub(crate) trait Tailnet: Send + Sync {
         Ok(Computer {
             address: address.to_string(),
             sign_in,
+        })
+    }
+
+    /// The addresses that other computers see when this one calls them.
+    async fn addresses(&self) -> Result<Vec<IpAddr>, Problem> {
+        let own = self.status().await?["Self"]["TailscaleIPs"].take();
+        let own: Vec<IpAddr> = serde_json::from_value(own).unwrap_or_default();
+        if own.is_empty() {
+            tracing::warn!("tailscale does not say which addresses this computer has");
+            return Err(Problem::TailscaleFailed);
+        }
+        Ok(own)
+    }
+
+    async fn whois(&self, address: IpAddr) -> Result<Peer, Problem> {
+        let address = address.to_string();
+        let known = parsed(&self.run(&["whois", "--json", &address]).await?)?;
+        let name = known["Node"]["Name"].as_str().unwrap_or_default();
+        let name = name.trim_end_matches('.');
+        if name.is_empty() {
+            tracing::warn!("tailscale does not say who has an address");
+            return Err(Problem::TailscaleFailed);
+        }
+        let tags = known["Node"]["Tags"].as_array().into_iter().flatten();
+        let tags: Vec<_> = tags.filter_map(Value::as_str).map(String::from).collect();
+        let person = known["UserProfile"]["LoginName"].as_str();
+        let person = person.filter(|person| !person.is_empty() && tags.is_empty());
+        Ok(Peer {
+            name: name.to_string(),
+            person: person.map(String::from),
+            tags,
         })
     }
 

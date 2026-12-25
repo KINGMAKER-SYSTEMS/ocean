@@ -1,4 +1,4 @@
-//! Windows skill and Room-package reads anchored to retained directory handles.
+//! Windows Room-package reads anchored to retained directory handles.
 //!
 //! Only absolute local-drive paths are accepted. Each component is opened
 //! relative to the preceding handle and every reparse point is refused.
@@ -144,10 +144,6 @@ fn open_child_kind(
     validate(unsafe { File::from_raw_handle(handle) }, directory)
 }
 
-pub(super) fn open(path: &Path) -> io::Result<File> {
-    open_path(path, false)
-}
-
 pub(super) fn open_directory(path: &Path) -> io::Result<File> {
     open_path(path, true)
 }
@@ -286,6 +282,10 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    fn open(path: &Path) -> io::Result<File> {
+        open_path(path, false)
+    }
 
     fn read(path: &Path) -> io::Result<String> {
         let mut body = String::new();
