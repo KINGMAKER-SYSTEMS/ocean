@@ -81,6 +81,12 @@ transcripts by session id.
   they list only what `ocean_runtime::reading` allows, no shell and no model. Verify with
   `cargo test --locked -p ocean-agent --lib own_agents` and
   `cargo test --locked -p ocean-daemon --test helpers`.
+- `src/old_helpers.rs` deletes the plugin `ocean-subagents` and its agent when the daemon
+  starts, before any plugin does. It knows them by the SHA-256 of every version that main
+  ever had, which no longer changes. One changed file, or a link, keeps the whole folder.
+  It must never look into the state folder, where the results of the old helpers are.
+  Verify with `cargo test --locked -p ocean-agent --lib old_helpers` and
+  `cargo test --locked -p ocean-daemon --test old_helpers`.
 - `src/settings_file.rs` changes one named entry and keeps the owner's comments.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`

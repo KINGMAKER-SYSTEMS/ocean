@@ -21,9 +21,9 @@ judging it, stay outside.
 
 They are core because only the daemon knows who is calling, holds the session
 lease and sees its own restarts. The July manifests gave tasks to an extension,
-and so everything that needed a task built its own: the subagent plugin and the
-crew demo each keep a ledger, and a program that lost an answer had to guess
-whether its turn ran.
+and so everything that needed a task built its own: a plugin for subagents and a
+demo of a crew, both gone now, each kept a ledger, and a program that lost an
+answer had to guess whether its turn ran.
 
 A new feature belongs here when a room mention, a helper and a program such as
 AgentsWorld would all need it, or when a message or a result could be lost
@@ -614,7 +614,7 @@ moves or deletes what it names.
 
 | Route | What it does today | What becomes of it |
 | --- | --- | --- |
-| `POST /v1/prompt` | Deprecated. Runs a turn and answers when it has ended. The same request again runs it again. Of the programs here only the crew demo calls it | Deleted once `legacy_prompt_calls_total` in `/health` stays at zero |
+| `POST /v1/prompt` | Deprecated. Runs a turn and answers when it has ended. The same request again runs it again. Nothing in this repository calls it | Deleted once `legacy_prompt_calls_total` in `/health` stays at zero |
 | `POST /v1/requests` | Deprecated. The same in the background. Nothing in this repository calls it | Deleted with `POST /v1/prompt` |
 | `POST /v1/agent/turns` | Without a `message_id` it leaves no message | Programs send an id. What a person types needs none, but the web app and the terminal send one, so that they can repeat a message whose answer got lost |
 | `POST /v1/rooms/persistent/{key}/messages` | A mention, or an answer to a room agent, starts the agent from memory. A restart can lose it, and the post waits while the agent is busy | The task is saved together with the room message, and the post returns at once |
@@ -634,8 +634,6 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |
 | `offshore_dispatch`, `offshore_sessions`, `offshore_events` and `offshore_cancel` ([`remote.rs`](../crates/ocean-runtime/src/tools/offshore/remote.rs)) | Start, watch and stop sessions of a daemon on another machine | Retired later. The tools that move files stay |
-| [Subagent plugin](../plugins/ocean-subagents/README.md) | Starts child sessions, polls them and keeps its own ledger. Its children may write | Deleted once helpers can take its place |
-| [Crew demo](../integrations/ocean-crew-demo/README.md) | Uses `POST /v1/prompt` and keeps its own ledger | Deleted with the plugin |
 
 ## Known weak spots
 
@@ -657,6 +655,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Wakes | [`ocean-daemon/src/wakes.rs`](../crates/ocean-daemon/src/wakes.rs), [`ocean-store/src/wakes.rs`](../crates/ocean-store/src/wakes.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon wakes::` and `-p ocean-store --lib wakes` |
 | Helpers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs), [`ocean-store/src/helpers.rs`](../crates/ocean-store/src/helpers.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon helpers::`, `--test helpers` and `-p ocean-store --lib helpers` |
 | Questions | [`ocean-daemon/src/questions.rs`](../crates/ocean-daemon/src/questions.rs), [`ocean-store/src/questions.rs`](../crates/ocean-store/src/questions.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon questions::`, `--test helpers` and `-p ocean-store --lib questions` |
+| Removal of the plugin that started helpers before | [`ocean-agent/src/old_helpers.rs`](../crates/ocean-agent/src/old_helpers.rs), [`ops/archive_subagent_runs.py`](../ops/archive_subagent_runs.py) | `cargo test --locked -p ocean-agent --lib old_helpers`, `-p ocean-daemon --test old_helpers` and `python3 -B -m unittest discover -s ops -p test_archive_subagent_runs.py` |
 | What a helper may do | [`ocean-runtime/src/reading.rs`](../crates/ocean-runtime/src/reading.rs) | `cargo test --locked -p ocean-runtime --lib reading` and `-p ocean-agent --lib helper_tools` |
 | Helpers of chats that stay on the owner's computers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs) | `cargo test --locked -p ocean-daemon --test local_helpers` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |

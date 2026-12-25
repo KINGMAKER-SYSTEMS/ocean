@@ -1275,9 +1275,6 @@ These files are left out of the copies, so they do not come back:
 A plan names those that the turn created or deleted. It also names a file with
 credentials or a file over 32 MiB when the turn wrote it.
 
-What a helper of the `ocean-subagents` plugin changes is recorded under the
-helper's own chat, not under the chat that started it.
-
 On a disk that ignores case, as on most Macs, a rename that only changes the case
 of a name is not recorded.
 

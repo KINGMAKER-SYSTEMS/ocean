@@ -6,7 +6,7 @@ Connect Grok Bot to ordinary daemon-owned Ocean sessions using authenticated
 MCP. `control.py` owns client operation receipts and scoped projections;
 `transport.py` owns a bounded stateless loopback HTTP MCP server; `run.py` owns
 private setup, serving and operator-local permission decisions. This is not an
-agent runtime, core scheduler, or replacement for the subagent plugin.
+agent runtime or core scheduler.
 
 ## Contracts
 
@@ -29,7 +29,7 @@ agent runtime, core scheduler, or replacement for the subagent plugin.
   permission owner; continuation gets a new bound token.
 - Default 16 active managed tasks, configurable via `max_active_tasks`.
   Multiple tasks may share a workspace unless `allow_shared_workspace` is false.
-  These are client limits, not global runtime or subagent-fleet quotas.
+  These are client limits, not global runtime quotas.
   Retention defaults are 2000 tasks and 20000 operation receipts, both configurable.
 - Persist operation keys/digests before dispatch. Unknown ACKs remain unresolved
   occupied holds, including after restart. Never automatically replay a dispatch
@@ -39,8 +39,7 @@ agent runtime, core scheduler, or replacement for the subagent plugin.
 - Only matching request/session truth updates tracked state. Latest output must
   match the last submitted prompt digest; foreign follow-ups are not our output.
   A `user` row with neither text nor images is a runtime note, not a prompt.
-- One lifetime SQLite writer under a separate, private local Unix state root;
-  no use of `ocean-subagents/runs.json` or its unaccepted custody proposal.
+- One lifetime SQLite writer under a separate, private local Unix state root.
   Owner-local permission admin reads this database read-only. Same-UID hostile
   processes and network filesystems are outside this adapter's custody claim.
 - Bind numeric loopback only. HTTPS termination/pairing is separate. Require the

@@ -103,7 +103,7 @@ pub fn install(root: &Path, deleted: bool) -> io::Result<Vec<(&'static str, Outc
     Ok(outcomes)
 }
 
-fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 

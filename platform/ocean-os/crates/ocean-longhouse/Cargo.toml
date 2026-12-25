@@ -27,7 +27,7 @@ ocean-providers = { path = "../ocean-providers" }
 # agents as tools (LonghouseProvider). We depend UP on ocean-runtime; it never
 # depends back on us, so there is no cycle — same posture as ocean-mcp.
 ocean-runtime = { path = "../ocean-runtime" }
-# The skill and workflow lists that subagent specs are assembled from.
+# The skill and workflow lists, passed on to the daemon.
 ocean-skills.workspace = true
 
 anyhow.workspace = true

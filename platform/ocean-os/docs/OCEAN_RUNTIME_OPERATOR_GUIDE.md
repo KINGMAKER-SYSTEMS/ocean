@@ -1354,7 +1354,6 @@ POST   /v1/longhouse/prepare              compact briefs of the skills and workf
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
-POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (starts nothing)
 GET    /v1/longhouse/topics               list longhouse topics
 GET    /v1/longhouse/topics/{topic_id}    longhouse topic detail
 POST   /v1/longhouse/claim                ratify a converged outcome against the title registry { title_id, agent_id, token, decision }
@@ -1564,6 +1563,14 @@ ends only that wait. Once the terminal no longer shows it, `/stop` ends the help
 is `waiting` meanwhile, and `session_id` the chat of the helper.
 [Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)
 the numbers.
+
+Before that, the plugin `ocean-subagents` started helpers. The daemon removes it and its
+agent `ocean-subagent-worker` when it starts. If you have changed a file of either, that one
+stays, and a warning in the daemon's log names the file. To remove it too, delete its folder
+and restart the daemon. The results of the old helpers stay in
+`~/.local/state/ocean/subagents/runs.json`, which Ocean never touches. The file also has
+secrets of those runs. `python3 ops/archive_subagent_runs.py`, in a copy of the repository,
+writes `runs-archive.json` beside it without them, and prints only how many runs there are.
 
 ### Permission decision
 

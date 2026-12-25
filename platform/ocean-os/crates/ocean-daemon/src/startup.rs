@@ -31,6 +31,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use ocean_agent::{
+    old_helpers,
     own_agents::{self, Outcome},
     Settings,
 };
@@ -512,6 +513,30 @@ pub fn install_own_agents(agents: &Path) {
         Err(error) => {
             tracing::warn!(%error, folder = %agents.display(), "Ocean's own agents are not installed");
         }
+    }
+}
+
+/// Remove the plugin and the agent that started helpers before Ocean did. What somebody has
+/// changed stays, and the log names it. A daemon that cannot do that still runs.
+pub fn remove_old_helpers(plugins: &Path, agents: &Path) {
+    use old_helpers::Outcome::{Kept, Removed};
+    match old_helpers::remove(plugins, agents) {
+        Ok(done) => {
+            for outcome in done {
+                match outcome {
+                    Removed(folder) => {
+                        tracing::info!(folder = %folder.display(), "removed the old way to start helpers");
+                    }
+                    Kept(path) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "the old way to start helpers stays, because this is not as Ocean installed it; delete its folder if you do not need it"
+                        );
+                    }
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "the old way to start helpers is not removed"),
     }
 }
 
