@@ -1055,7 +1055,7 @@ fn cause(root: &Path, row: &Row, found_by: SearchEngine) -> Cause {
 
 /// Every row that one search finds, read from its saved output when they do not
 /// fit on a page, and the milliseconds it takes. Rows are missing when they fit
-/// in neither.
+/// whole in neither.
 fn timed(engine: SearchEngine, root: &Path, pattern: &str) -> Result<(Found, u128), String> {
     let state = tempfile::tempdir().unwrap();
     let session = SessionContext {
@@ -1083,9 +1083,12 @@ fn timed(engine: SearchEngine, root: &Path, pattern: &str) -> Result<(Found, u12
         _ => String::from("failed"),
     })?;
     let (mut found, _) = read(&result, root);
-    if let Some(id) = result.details["records"]["recovery"]["id"].as_str() {
+    let records = &result.details["records"];
+    if let Some(id) = records["recovery"]["id"].as_str() {
         let (_, saved) = read_durable_artifact(state.path(), "replay", id).unwrap();
         found.rows = rows(&String::from_utf8(saved).unwrap(), root);
+    } else if records["rows_clipped"] == true {
+        found.rows.clear();
     }
     Ok((found, time))
 }
@@ -1176,16 +1179,22 @@ fn replay_output_is_private() {
         for file in 0..3 {
             write(&root, &format!("secret-large/{file}"), line.repeat(30));
         }
+        // Clipped, all rows fit on a page. Whole, an artifact cannot hold them.
+        let line = format!("secret-word{}\n", "x".repeat(1024 * 1024));
+        for file in 0..3 {
+            write(&root, &format!("secret-long/{file}"), line.repeat(3));
+        }
         let searches = [
             r#"{"pattern": "secret-word", "path": "secret-folder"}"#,
             r#"{"pattern": "secret-word", "path": "secret-missing"}"#,
             r#"{"pattern": "secret-word", "path": "secret-many"}"#,
             r#"{"pattern": "secret-word", "path": "secret-large"}"#,
+            r#"{"pattern": "secret-word", "path": "secret-long"}"#,
             r#"{"pattern": "secret-word""#,
         ];
         let report = replay(&root, &searches.join("\n"));
         let lines: Vec<&str> = report.lines().collect();
-        assert_eq!(lines.len(), 6, "{report}");
+        assert_eq!(lines.len(), 7, "{report}");
         let (_, only) = lines[0].split_once("only classic ").unwrap();
         assert_eq!(
             only,
@@ -1198,8 +1207,10 @@ fn replay_output_is_private() {
         assert!(lines[2].contains("only native 0 "), "{report}");
         assert_eq!(lines[3].matches(" 90 in ").count(), 2, "{report}");
         assert!(lines[3].ends_with("rows not compared"), "{report}");
-        assert_eq!(lines[4], "line 5: not a pattern and a path");
-        assert_eq!(lines[5], "unexplained rows: 2; searches not compared: 1");
+        assert_eq!(lines[4].matches(" 9 in ").count(), 2, "{report}");
+        assert!(lines[4].ends_with("rows not compared"), "{report}");
+        assert_eq!(lines[5], "line 6: not a pattern and a path");
+        assert_eq!(lines[6], "unexplained rows: 2; searches not compared: 2");
         assert!(!report.contains("secret"), "{report}");
         assert!(!report.contains(root.to_str().unwrap()), "{report}");
     });
