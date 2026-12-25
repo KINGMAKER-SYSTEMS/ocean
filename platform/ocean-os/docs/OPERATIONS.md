@@ -729,7 +729,7 @@ could damage the data. Start the newer daemon again, or put back a copy from
 before the update.
 
 A newer Ocean can also put something into a copy that an older one does not know.
-`ocean restore` names it and leaves it in the copy.
+`ocean restore --use` names it and leaves it in the copy.
 
 ## Search engine
 

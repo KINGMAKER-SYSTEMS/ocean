@@ -118,14 +118,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
     }
     tx.execute_batch(COMPLETE)?;
-    // An older Ocean ends a message without looking at what is beneath it. A row
-    // that cannot be read must not keep the store closed.
+    tx.commit()?;
+    // An older Ocean ends a message without looking at what is beneath it. If this
+    // fails, nothing of it stays and the store opens all the same.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let left_open = "?1 AND parent_id IN (
         SELECT id FROM session_messages
         WHERE state IN ('cancelled', 'interrupted') OR (state = 'failed' AND reason = 'deadline')
     )";
-    let _ = stop_on(&tx, left_open, true, chrono::Utc::now().timestamp_millis());
-    tx.commit()?;
+    if stop_on(&tx, left_open, true, chrono::Utc::now().timestamp_millis()).is_ok() {
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1116,7 +1119,7 @@ mod tests {
     /// The version before knows nothing of what is beneath a message.
     #[test]
     fn opening_the_store_stops_what_an_older_ocean_left_beneath_an_ended_message() {
-        use SessionMessageState::{Cancelled, Queued};
+        use SessionMessageState::{Cancelled, Queued, Running};
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("rooms.db");
         let store = SessionMessageStore::open(&path).unwrap();
@@ -1129,10 +1132,15 @@ mod tests {
         ];
         for (parent, (state, reason, _)) in (1..).zip(ends) {
             store.insert(&queued(parent, parent, 10)).unwrap();
-            let (child, grandchild) = (parent + 10, parent + 20);
-            for (id, above) in [(child, parent), (grandchild, child)] {
+            // The daemon decides about a running one when it starts.
+            let (child, grandchild, running) = (parent + 10, parent + 20, parent + 30);
+            for (id, above, state) in [
+                (child, parent, Queued),
+                (grandchild, child, Queued),
+                (running, child, Running),
+            ] {
                 let mut row = queued(id, id, 20);
-                row.parent_id = Some(RequestId::from_u128(above));
+                (row.state, row.parent_id) = (state, Some(RequestId::from_u128(above)));
                 store.insert(&row).unwrap();
             }
             let parent = RequestId::from_u128(parent).to_string();
@@ -1149,6 +1157,9 @@ mod tests {
             for id in [parent + 10, parent + 20] {
                 assert_eq!(state(&store, id).0, expected, "{ending}, {reason}");
             }
+            let running = row(&store, parent + 30);
+            assert_eq!(running.state, Running, "{ending}, {reason}");
+            assert_eq!(running.cancel_ms.is_some(), expected == Cancelled);
         }
     }
 

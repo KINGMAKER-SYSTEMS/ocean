@@ -22,7 +22,7 @@ pub struct Places {
     /// from the chats, and compares it with them each time it reads it.
     ///
     /// `needs-you-seen.json` is missing until every Ocean in use skips a name that
-    /// it does not know. Those before 25 December 2026 refuse the whole copy.
+    /// it does not know. Those from before #2694 refuse the whole copy.
     pub items: Vec<Source>,
 }
 

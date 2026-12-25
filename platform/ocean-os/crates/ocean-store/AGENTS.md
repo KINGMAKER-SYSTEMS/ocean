@@ -40,7 +40,8 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
-  there, and the running ones are returned for the daemon to tell. `enqueue` puts a
+  there, and the running ones are returned for the daemon to tell. Opening the
+  store does the same beneath messages that an older Ocean ended. `enqueue` puts a
   row below its parent, and refuses when that is over or the receiver has enough.
   Every open row has `finished_ms` NULL, which is what the partial index holds.
   `SessionMessageStore` is a second connection
@@ -193,8 +194,8 @@ transaction; top-level scheduled output still enforces the daily post cap.
 that a restore brings back, so a new file or database of the config folder belongs
 there, unless it holds logins or keys, opens a door or can be made again. What stays
 out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says when to copy.
-A restore names and skips what it does not know, but Oceans from before
-25 December 2026 refuse the whole copy. So a new item waits until none of those is
+`ocean restore --use` names and skips what it does not know, but Oceans from
+before #2694 refuse the whole copy. So a new item waits until none of those is
 in use; `needs-you-seen.json` does.
 
 - A copy exists only after its final rename, and nothing changes it afterwards:
