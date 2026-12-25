@@ -161,6 +161,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }),
             Message::ToolResult(ToolResultMessage {

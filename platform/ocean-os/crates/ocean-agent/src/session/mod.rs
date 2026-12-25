@@ -1913,6 +1913,7 @@ mod history_search_tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp,
         })
     }
@@ -2155,6 +2156,7 @@ mod title_tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }),
         ];
@@ -2578,6 +2580,7 @@ mod body_strip_tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }));
         }

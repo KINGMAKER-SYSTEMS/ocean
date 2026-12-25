@@ -52,6 +52,7 @@ mod tests {
             usage: Default::default(),
             stop_reason,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }

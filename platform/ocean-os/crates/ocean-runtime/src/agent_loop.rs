@@ -2572,6 +2572,7 @@ pub async fn run_agent_with_history(
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: ocean_protocol::now_ms(),
         }));
         emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
@@ -4126,6 +4127,7 @@ mod tests {
             usage: ocean_protocol::Usage::default(),
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -4658,6 +4660,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }));
             messages.push(Message::ToolResult(ToolResultMessage {
@@ -4886,6 +4889,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }),
             Message::ToolResult(ToolResultMessage {
@@ -4952,6 +4956,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }),
             Message::ToolResult(ToolResultMessage {
@@ -5025,6 +5030,7 @@ mod tests {
                 },
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             };
             let events = if round == 0 {
@@ -5238,6 +5244,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             },
         }
@@ -5453,6 +5460,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             };
             Ok(match step {
@@ -5671,6 +5679,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: StopReason::Length,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         });
 
@@ -6116,6 +6125,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -6348,6 +6358,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }

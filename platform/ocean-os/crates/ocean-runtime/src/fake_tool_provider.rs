@@ -131,6 +131,7 @@ fn fake_assistant_message(content: Vec<Content>, stop: StopReason) -> AssistantM
         usage: Usage::default(),
         stop_reason: stop,
         error_message: None,
+        native_run: None,
         timestamp: ocean_protocol::now_ms(),
     }
 }

@@ -3401,6 +3401,7 @@ impl AgentRuntime {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: ocean_protocol::now_ms(),
         }));
         // First user turn names the session (see `run_prompt`): adopt the
@@ -4405,6 +4406,7 @@ impl AgentRuntime {
                         model: snapshot.model.id.clone(),
                         stop_reason: ocean_protocol::StopReason::Error,
                         error_message: None,
+                        native_run: None,
                         timestamp: ocean_protocol::now_ms(),
                     }));
                 }
@@ -8665,6 +8667,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         });
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
@@ -8686,6 +8689,7 @@ mod tests {
             usage,
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -9913,6 +9917,7 @@ mod tests {
             },
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         let mut failure = scripted_assistant("");
@@ -10033,6 +10038,7 @@ mod tests {
                 },
                 stop_reason,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }
         };
@@ -10314,6 +10320,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         });
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
@@ -10366,6 +10373,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: ocean_protocol::StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         }
     }
@@ -12898,6 +12906,7 @@ done
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 1,
         })];
 
@@ -14712,6 +14721,7 @@ done
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             }),
             Message::ToolResult(ocean_protocol::ToolResultMessage {
@@ -14784,6 +14794,7 @@ done
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             })
         }));

@@ -1333,6 +1333,7 @@ impl Provider for CodexProvider {
                 usage,
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             };
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
@@ -1735,6 +1736,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
         let out = convert_input(&messages, None);
@@ -1770,6 +1772,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -1860,6 +1863,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })
         };
@@ -2563,6 +2567,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -2612,6 +2617,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 

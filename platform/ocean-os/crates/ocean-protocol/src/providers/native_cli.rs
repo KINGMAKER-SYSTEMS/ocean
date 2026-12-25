@@ -996,7 +996,7 @@ fn stream_with_executable(
         let reason = parser.stop_reason();
         let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
             provider: model.provider, model: model.id, usage: parser.usage, stop_reason: reason,
-            error_message: None, timestamp: now_ms() };
+            error_message: None, native_run: None, timestamp: now_ms() };
         yield AssistantMessageEvent::Done { reason, message };
     }))
 }

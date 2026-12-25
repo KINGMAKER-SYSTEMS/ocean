@@ -211,6 +211,7 @@ fn wire_line(
                     usage: Usage::default(),
                     stop_reason: StopReason::Error,
                     error_message: Some(error_message),
+                    native_run: None,
                     timestamp: ocean_protocol::now_ms(),
                 },
             }

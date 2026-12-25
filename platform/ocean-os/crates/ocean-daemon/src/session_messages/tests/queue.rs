@@ -37,6 +37,7 @@ impl ocean_protocol::Provider for Model {
             usage: Default::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         let done = AssistantMessageEvent::Done {

@@ -122,6 +122,7 @@ impl Reply {
             usage: Usage::default(),
             stop_reason: StopReason::Error,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         }))
     }

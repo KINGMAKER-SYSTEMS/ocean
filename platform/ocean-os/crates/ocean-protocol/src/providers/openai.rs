@@ -1963,6 +1963,7 @@ impl Provider for OpenAiProvider {
                         usage: usage.clone(),
                         stop_reason: StopReason::Error,
                         error_message: Some(msg),
+                        native_run: None,
                         timestamp: now_ms(),
                     };
                     yield Ok(AssistantMessageEvent::Error { reason: StopReason::Error, error: am });
@@ -2189,6 +2190,7 @@ impl Provider for OpenAiProvider {
                     ),
                     usage: usage.clone(),
                     stop_reason: StopReason::Error,
+                    native_run: None,
                     error_message: Some(
                         "the provider's content filter blocked the response".to_string(),
                     ),
@@ -2301,6 +2303,7 @@ impl Provider for OpenAiProvider {
                 usage,
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             };
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
@@ -3221,6 +3224,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -3409,6 +3413,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })
         };
@@ -3468,6 +3473,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })
         };
@@ -3882,6 +3888,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })
     }
@@ -4116,6 +4123,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
             Message::ToolResult(crate::types::ToolResultMessage {
@@ -4140,6 +4148,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
         ];
@@ -4274,6 +4283,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
         let context = Context {
