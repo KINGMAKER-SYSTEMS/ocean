@@ -41,6 +41,7 @@ use crate::shell::{
     diff::{self, DiffKind, DiffRow},
     errfmt,
     flow_panel::elapsed_label,
+    helpers::{self, Helper},
     history::PromptHistory,
     inspect::Topic,
     kitty::{self, LogicalImage, Placement},
@@ -554,6 +555,8 @@ pub struct ChatComponent {
     last_tok_per_s: Option<f64>,
     /// `clock_text` as last painted.
     painted_clock: Vec<String>,
+    /// The helpers that the open chat has sent. The app sets them before it draws.
+    pub(crate) helpers: Vec<Helper>,
     /// Authoritative provider total for the last finished turn. Unknown stays
     /// absent; cache breakdowns are not added to the total.
     last_provider_footprint: Option<u64>,
@@ -3468,6 +3471,7 @@ impl ChatComponent {
         match name {
             "/quit" => Some(Action::Quit),
             "/restart" => Some(Action::Restart),
+            "/stop" | "/abort" if !args.is_empty() => Some(Action::StopHelper(args.into())),
             "/stop" | "/abort" => {
                 let cleared = self.discard_queued_prompts();
                 if self.busy {
@@ -5730,6 +5734,8 @@ impl Component for ChatComponent {
         } else {
             (chunks[0], chunks[1])
         };
+
+        let transcript_area = helpers::draw(frame, transcript_area, &self.helpers);
 
         // Command palette state for this frame (empty unless in `/`-mode, and
         // suppressed while the ⌃R search overlay owns the screen). Clamp the
@@ -8425,6 +8431,8 @@ mod tests {
             );
         }
         assert!(matches!(run("/stop", ""), Some(Action::StopJobs(None))));
+        let helper = run("/stop", " 91aa ");
+        assert!(matches!(helper, Some(Action::StopHelper(name)) if name == "91aa"));
     }
 
     #[test]

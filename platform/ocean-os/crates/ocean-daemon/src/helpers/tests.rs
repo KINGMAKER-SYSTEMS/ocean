@@ -42,24 +42,24 @@ const ENV: &[&str] = &[
 ];
 
 /// A request to the model.
-struct Asked {
+pub(crate) struct Asked {
     /// Whether a helper asks, by what it is told about its client.
-    helper: bool,
-    tools: Vec<String>,
+    pub(crate) helper: bool,
+    pub(crate) tools: Vec<String>,
     /// The text of `session_send`, if it is there.
     send: String,
     /// The last message, as JSON.
-    last: String,
+    pub(crate) last: String,
 }
 
 impl Asked {
     /// What a person or another session wrote has just come.
-    fn begins(&self, words: &str) -> bool {
+    pub(crate) fn begins(&self, words: &str) -> bool {
         self.last.contains("\"role\":\"user\"") && self.last.contains(words)
     }
 }
 
-enum Answer {
+pub(crate) enum Answer {
     Says(&'static str),
     Calls(Vec<(&'static str, Value)>),
     Fails,
@@ -68,11 +68,11 @@ enum Answer {
 }
 
 impl Answer {
-    fn waits() -> Self {
+    pub(crate) fn waits() -> Self {
         Self::Says("waited").later()
     }
 
-    fn later(self) -> Self {
+    pub(crate) fn later(self) -> Self {
         Self::Later(Box::new(self))
     }
 }
@@ -161,10 +161,10 @@ impl ocean_protocol::Provider for Model {
 }
 
 /// A daemon with one chat and the agent `reader`.
-struct Fixture {
-    state: AppState,
+pub(crate) struct Fixture {
+    pub(crate) state: AppState,
     model: Arc<Model>,
-    chat: SessionId,
+    pub(crate) chat: SessionId,
     dispatcher: JoinHandle<()>,
     dir: tempfile::TempDir,
     _env: TestEnvRestore,
@@ -172,15 +172,16 @@ struct Fixture {
 }
 
 /// Every tool that a helper could want.
-const GREEDY: &str = "tools = ['read', 'ls', 'grep', 'bash', 'write', 'edit', 'web_fetch', \
+pub(crate) const GREEDY: &str =
+    "tools = ['read', 'ls', 'grep', 'bash', 'write', 'edit', 'web_fetch', \
      'session_send', 'session_list']\n";
 
-fn send(agent: &str, text: &str) -> (&'static str, Value) {
+pub(crate) fn send(agent: &str, text: &str) -> (&'static str, Value) {
     (SEND, json!({ "agent": agent, "text": text }))
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let guard = process_env_guard_async().await;
         let env = TestEnvRestore::capture(ENV);
         let dir = tempfile::tempdir().unwrap();
@@ -204,12 +205,12 @@ impl Fixture {
         fixture
     }
 
-    fn agent(&self, name: &str, config: &str) {
+    pub(crate) fn agent(&self, name: &str, config: &str) {
         write_agent_fixture(&self.dir.path().join("agents"), name, config, None);
     }
 
     /// The next daemon on the same files. The turns of this one stop where they are.
-    async fn restart(&mut self, yolo: &str) {
+    pub(crate) async fn restart(&mut self, yolo: &str) {
         self.dispatcher.abort();
         *self.model.go.lock().unwrap() = Arc::new(Semaphore::new(0));
         let (state, owed) = daemon(&self.dir, &self.model, yolo).await;
@@ -218,22 +219,22 @@ impl Fixture {
         tokio::spawn(take_up(self.state.clone(), owed));
     }
 
-    fn plays(&self, script: impl Fn(&Asked) -> Answer + Send + Sync + 'static) {
+    pub(crate) fn plays(&self, script: impl Fn(&Asked) -> Answer + Send + Sync + 'static) {
         *self.model.script.lock().unwrap() = Box::new(script);
     }
 
-    fn next_chat(&mut self) {
+    pub(crate) fn next_chat(&mut self) {
         self.chat = SessionId::new_v4();
         self.model.asked.lock().unwrap().clear();
     }
 
-    fn goes_on(&self, answers: usize) {
+    pub(crate) fn goes_on(&self, answers: usize) {
         self.model.go.lock().unwrap().add_permits(answers);
     }
 
     /// The first turn of the chat sends these tasks at once, and every other request is
     /// answered with `rest`.
-    fn sends(
+    pub(crate) fn sends(
         &self,
         calls: Vec<(&'static str, Value)>,
         rest: impl Fn(&Asked) -> Answer + Send + Sync + 'static,
@@ -248,7 +249,7 @@ impl Fixture {
     }
 
     /// Start a turn of the chat, and return its id.
-    async fn start(&self, fields: Value) -> RequestId {
+    pub(crate) async fn start(&self, fields: Value) -> RequestId {
         let mut request = json!({
             "prompt": "begin",
             "cwd": canonical_test_workspace(self.dir.path()),
@@ -264,18 +265,18 @@ impl Fixture {
         answer.0.turn_id.0
     }
 
-    async fn say(&self, fields: Value) -> RequestId {
+    pub(crate) async fn say(&self, fields: Value) -> RequestId {
         let turn = self.start(fields).await;
         self.is_free(self.chat).await;
         turn
     }
 
-    async fn is_free(&self, session: SessionId) {
+    pub(crate) async fn is_free(&self, session: SessionId) {
         let lease = self.state.runtime.session_operation(session);
         drop(timeout(Duration::from_secs(20), lease).await.unwrap());
     }
 
-    async fn store<T: Send + 'static>(
+    pub(crate) async fn store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&SessionMessageStore) -> Result<T, ocean_store::RoomStoreError>
             + Send
@@ -284,7 +285,7 @@ impl Fixture {
         self.state.session_messages.with_store(work).await.unwrap()
     }
 
-    async fn row(&self, id: RequestId) -> SessionMessage {
+    pub(crate) async fn row(&self, id: RequestId) -> SessionMessage {
         self.store(move |store| store.get(id)).await.unwrap()
     }
 
@@ -295,11 +296,11 @@ impl Fixture {
         tasks
     }
 
-    async fn tasks(&self) -> Vec<SessionMessage> {
+    pub(crate) async fn tasks(&self) -> Vec<SessionMessage> {
         self.tasks_of(self.chat).await
     }
 
-    async fn is(&self, id: RequestId, state: SessionMessageState) -> SessionMessage {
+    pub(crate) async fn is(&self, id: RequestId, state: SessionMessageState) -> SessionMessage {
         wait_for(&format!("a {} message", state.as_str()), async || {
             // A wake need not wait for others that could share it.
             self.sql("UPDATE session_messages SET reply_after_ms = 0 WHERE reply_tries = 0 AND reply_after_ms > 0");
@@ -310,21 +311,21 @@ impl Fixture {
         .await
     }
 
-    fn sql(&self, statement: &str) {
+    pub(crate) fn sql(&self, statement: &str) {
         let database = rusqlite::Connection::open(self.dir.path().join("messages.db")).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
         database.execute_batch(statement).unwrap();
     }
 
     /// All that a session file has, as one text.
-    fn saved(&self, session: SessionId) -> String {
+    pub(crate) fn saved(&self, session: SessionId) -> String {
         let session = self.state.runtime.session_write_for_test(session);
         serde_json::to_string(&session.messages)
             .unwrap()
             .replace("\\\"", "\"")
     }
 
-    async fn asks(&self, what: impl Fn(&Asked) -> bool) {
+    pub(crate) async fn asks(&self, what: impl Fn(&Asked) -> bool) {
         wait_for("a request to the model", async || {
             self.model
                 .asked
@@ -348,7 +349,7 @@ impl Fixture {
     }
 
     /// The tools of every request of a helper so far.
-    fn helped_with(&self) -> Vec<Vec<String>> {
+    pub(crate) fn helped_with(&self) -> Vec<Vec<String>> {
         let asked = self.model.asked.lock().unwrap();
         let helpers = asked.iter().filter(|asked| asked.helper);
         helpers.map(|asked| asked.tools.clone()).collect()
@@ -376,7 +377,7 @@ async fn daemon(
     (state, owed)
 }
 
-async fn wait_for<T>(what: &str, ask: impl AsyncFn() -> Option<T>) -> T {
+pub(crate) async fn wait_for<T>(what: &str, ask: impl AsyncFn() -> Option<T>) -> T {
     let answer = async {
         loop {
             if let Some(answer) = ask().await {
@@ -810,7 +811,11 @@ async fn a_chat_that_sends_a_helper_at_every_wake_stops_at_the_limit() {
     fixture.is(turn, Done).await;
     assert_eq!(fixture.tasks().await.len(), 50);
     let saved = fixture.saved(fixture.chat);
-    assert_eq!(saved.matches("50 tasks have come").count(), 1, "{saved}");
+    assert_eq!(
+        saved.matches("50 tasks and questions have come").count(),
+        1,
+        "{saved}"
+    );
 }
 
 /// What the model reads when a task is not sent. Nothing is left of it.
@@ -823,7 +828,7 @@ async fn a_refusal_says_why_and_names_the_limit() {
     let stranger = SessionId::new_v4();
     let args = |fields: Value| with(json!({ "agent": "reader", "text": "work" }), fields);
     for (args, reason) in [
-        (args(json!({ "text": " " })), "the task has no text"),
+        (args(json!({ "text": " " })), "`text` is empty"),
         (
             args(json!({ "text": "x".repeat(TASK_BYTES + 1) })),
             "at most 32768 bytes",

@@ -52,12 +52,19 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   `is_open_on` says so, `begin_wake` gives it its next turn, `put_back` undoes that, and
   `due` ends what waits for nothing any more. So a `waiting` row needs something open
   beneath it, also in a test. Verify with `cargo test --locked -p ocean-store --lib helpers`.
+- `src/questions.rs` has the rules for what a task asks. The question is a `waiting` row
+  beneath it whose result is the answer. For the session that gave the task there is a second
+  row of the kind `asked`, which is owed to it like a result and is deleted when the question
+  is closed. `PAUSED` keeps the task out of the scan for deadlines, and `close_all_on` moves
+  its deadline on whichever way the question ends. A question has no `to_session`, so
+  no rule for the work of a session takes it for some. Verify with
+  `cargo test --locked -p ocean-store --lib questions`.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
   the right to run it: `start` keeps it only for a turn that may be resumed,
   `resume` uses it up, and `finish` clears it. `settings` has the same without the text, for
-  the later turns of a helper's task, and stays. `cancel_ms` says that the message was
+  the later turns of a helper's task and of one that has asked, and stays. `cancel_ms` says that the message was
   asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end

@@ -21,6 +21,7 @@ use crate::shell::{
     action::{Action, Nav},
     component::Component,
     flow_panel::{self, dim, elapsed_label, heading, FactoryCounts, HostStatus},
+    helpers::{self, Helper},
     panel,
     rail::{self, RowState},
     running::{Need, NeedsYou, NoList, ProgramSession, RunningList, RunningTurn},
@@ -224,6 +225,11 @@ impl FlowComponent {
         self.source = source;
         self.keep_selection();
         news
+    }
+
+    /// The helpers of this chat that are at work.
+    pub fn helpers_of(&self, chat: Option<AgentSessionId>) -> Vec<Helper> {
+        helpers::of_chat(&self.list.helpers, chat)
     }
 
     /// Take off the list what the chat on screen shows by itself. Returns whether

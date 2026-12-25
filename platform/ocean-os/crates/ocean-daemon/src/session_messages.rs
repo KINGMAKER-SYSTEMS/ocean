@@ -81,16 +81,16 @@ use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
     helpers,
     jobs::{Jobs, Place},
-    pending_permissions_snapshot,
+    pending_permissions_snapshot, questions,
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
 };
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
 /// this daemon honours `message_id` (1), serves `/v1/messages` (2), honours
-/// `on_restart` and `create_if_missing` (3) and cancels messages with all beneath
-/// them (4).
-pub(crate) const VERSION: u32 = 4;
+/// `on_restart` and `create_if_missing` (3), cancels messages with all beneath
+/// them (4) and lets a message ask its sender (5).
+pub(crate) const VERSION: u32 = 5;
 
 /// The id could not be saved, so nothing ran.
 pub(crate) const NOT_SAVED: &str = "message_not_saved";
@@ -99,7 +99,7 @@ pub(crate) const LOOKUP_FAILED: &str = "message_lookup_failed";
 const CONFLICT: &str = "message_id_conflict";
 /// The label of a sender that names no client type.
 const UNKNOWN_CLIENT: &str = "unknown";
-const NOT_FOUND: &str = "message_not_found";
+pub(crate) const NOT_FOUND: &str = "message_not_found";
 /// The message was stopped before its turn could start.
 const ENDED: &str = "message_ended";
 /// Why a message is not queued.
@@ -108,6 +108,7 @@ const PARENT_ENDED: &str = "parent_ended";
 const TOO_DEEP: &str = "too_deep";
 const SENDER_FULL: &str = "sender_full";
 const CHAIN_FULL: &str = "chain_full";
+const ALREADY_ASKED: &str = "already_asked";
 
 /// Reasons of a row's end that are not the turn's own.
 const CANCELLED: &str = SessionMessage::CANCELLED;
@@ -323,6 +324,21 @@ pub(crate) struct SavedRequest {
 }
 
 impl SavedRequest {
+    /// What the later turns of a program's message run with.
+    pub(crate) fn new(
+        request: AgentTurnRequest,
+        device: Option<String>,
+        runtime: &AgentRuntime,
+    ) -> Self {
+        Self {
+            config_dir: config_dir(runtime),
+            device,
+            tools: None,
+            helper: false,
+            request,
+        }
+    }
+
     /// Whether this daemon got the request.
     pub(crate) fn is_of(&self, runtime: &AgentRuntime) -> bool {
         self.config_dir == config_dir(runtime)
@@ -332,9 +348,22 @@ impl SavedRequest {
         serde_json::from_str(saved?).ok()
     }
 
-    fn json(&self) -> String {
+    pub(crate) fn json(&self) -> String {
         serde_json::to_string(self).expect("turn request serializes")
     }
+}
+
+/// What became of a message that was to be saved, with a code for each refusal.
+pub(crate) fn saved(enqueued: Enqueued) -> Result<(), &'static str> {
+    Err(match enqueued {
+        Enqueued::Saved => return Ok(()),
+        Enqueued::ReceiverFull => RECEIVER_FULL,
+        Enqueued::ParentEnded => PARENT_ENDED,
+        Enqueued::TooDeep => TOO_DEEP,
+        Enqueued::SenderFull => SENDER_FULL,
+        Enqueued::ChainFull => CHAIN_FULL,
+        Enqueued::AlreadyAsked => ALREADY_ASKED,
+    })
 }
 
 /// Work that Ocean gives to a session. It starts once the session has nothing
@@ -698,12 +727,7 @@ impl SessionMessages {
             Ok(enqueued)
         });
         match enqueued.await {
-            Ok(Enqueued::Saved) => Ok(()),
-            Ok(Enqueued::ReceiverFull) => Err(RECEIVER_FULL),
-            Ok(Enqueued::ParentEnded) => Err(PARENT_ENDED),
-            Ok(Enqueued::TooDeep) => Err(TOO_DEEP),
-            Ok(Enqueued::SenderFull) => Err(SENDER_FULL),
-            Ok(Enqueued::ChainFull) => Err(CHAIN_FULL),
+            Ok(enqueued) => saved(enqueued),
             Err(error) => {
                 tracing::warn!(message_id = %id, %error, "could not queue a message");
                 Err(NOT_SAVED)
@@ -743,8 +767,35 @@ impl SessionMessages {
         }
         let running = stopped.iter().filter(|row| row.state.is_open());
         lock(&self.stopping).extend(running.map(|row| AgentTurnId(row.id)));
+        self.tell_all();
+    }
+
+    /// Something about a message is new: for callers who wait, and for the dispatcher.
+    pub(crate) fn tell_all(&self) {
         self.changed.notify_waiters();
         self.news.notify_one();
+    }
+
+    /// Stop a message with all beneath it. Nothing happens when it has ended.
+    pub(crate) async fn cancel(self: &Arc<Self>, id: AgentTurnId) -> anyhow::Result<()> {
+        // The row of a turn that is being admitted may not be there yet.
+        let _admission = self.admission(id).await;
+        self.stop(StopMessages::Message(id.0)).await.map(drop)
+    }
+
+    /// A message once it has ended, if that is soon.
+    pub(crate) async fn end_of(&self, id: AgentTurnId, limit: Duration) -> Option<SessionMessage> {
+        let ended = async {
+            loop {
+                let changed = self.changed.notified();
+                let row = self.lookup(id).await.ok()??;
+                if !row.state.is_open() {
+                    return Some(row);
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(limit, ended).await.ok()?
     }
 
     /// Wait until there may be something to do since the last call. For the
@@ -960,8 +1011,8 @@ impl SessionMessages {
     }
 
     /// The right to go on with a message in this turn, for which a wake has begun
-    /// ([`SessionMessageStore::begin_wake`]). `task` has the settings of a helper's; the
-    /// message of a chat takes those of the chat.
+    /// ([`SessionMessageStore::begin_wake`]). `task` has the settings of the message, if it
+    /// has its own; that of a chat takes those of the chat.
     pub(crate) async fn claim_wake(
         self: &Arc<Self>,
         id: AgentTurnId,
@@ -975,7 +1026,7 @@ impl SessionMessages {
             start: Start::Woken,
             tools: task.and_then(|task| task.tools.clone()),
             unattended: task.is_some(),
-            helper: task.is_some(),
+            helper: task.is_some_and(|task| task.helper),
             _admission: self.admission(id).await,
         }
     }
@@ -996,8 +1047,8 @@ impl SessionMessages {
     /// with it all that its session has running or waiting. Waits while the turn
     /// is being admitted. A resumed turn goes by its own id and by that of its
     /// message. One without a message has its session in the request list.
-    /// Returns the turn to stop. `None` when none runs: the message was waiting
-    /// to be resumed and has now ended.
+    /// Returns the turn to stop. `None` when none runs: the message was queued, or was
+    /// waiting to go on, and has now ended.
     pub(crate) async fn stop_turn(
         self: &Arc<Self>,
         turn_id: RequestId,
@@ -1009,13 +1060,17 @@ impl SessionMessages {
             .find(|(id, turn)| id.0 == turn_id || **turn == Some(turn_id))
             .map(|(id, _)| *id);
         let Some(id) = message else {
-            if let Some(session_id) = session_id {
-                // The turn has no row, so it need not wait for the table.
-                let messages = Arc::clone(self);
-                tokio::spawn(async move {
-                    messages.try_stop(StopMessages::Session(session_id)).await;
-                });
-            }
+            let Some(session_id) = session_id else {
+                // No turn of this id runs. It can be that of a message.
+                let stopped = self.stop(StopMessages::Message(turn_id)).await;
+                let is_stopped = stopped.is_ok_and(|stopped| !stopped.is_empty());
+                return (!is_stopped).then_some(turn_id);
+            };
+            // The turn has no row, so it need not wait for the table.
+            let messages = Arc::clone(self);
+            tokio::spawn(async move {
+                messages.try_stop(StopMessages::Session(session_id)).await;
+            });
             return Some(turn_id);
         };
         // A resumed turn is admitted under the id of its message.
@@ -1494,9 +1549,9 @@ impl Drop for RunningMessage {
     }
 }
 
-type ReadError = (StatusCode, Json<Value>);
+pub(crate) type ReadError = (StatusCode, Json<Value>);
 
-fn read_error(status: StatusCode, error: &str) -> ReadError {
+pub(crate) fn read_error(status: StatusCode, error: &str) -> ReadError {
     (status, Json(json!({ "ok": false, "error": error })))
 }
 
@@ -1505,7 +1560,7 @@ fn invalid_query(error: QueryRejection) -> ReadError {
     read_error(StatusCode::BAD_REQUEST, &error)
 }
 
-fn lookup_failed(error: &anyhow::Error) -> ReadError {
+pub(crate) fn lookup_failed(error: &anyhow::Error) -> ReadError {
     tracing::warn!(%error, "could not read messages");
     read_error(StatusCode::SERVICE_UNAVAILABLE, LOOKUP_FAILED)
 }
@@ -1530,12 +1585,17 @@ fn listed(row: &SessionMessage) -> Value {
     })
 }
 
-/// A short value that differs once the state, the turn or its pending
-/// permissions do.
-fn rev(row: &SessionMessage, permissions: &[PermissionStatus]) -> String {
+/// A short value that differs once the state, the turn, its pending permissions or its
+/// question do.
+fn rev(
+    row: &SessionMessage,
+    permissions: &[PermissionStatus],
+    question: Option<&SessionMessage>,
+) -> String {
     let mut parts: Vec<_> = permissions
         .iter()
         .map(|asked| asked.permission_id.to_string())
+        .chain(question.map(|question| question.id.to_string()))
         .collect();
     parts.sort();
     parts.push(format!("{} {}", row.state.as_str(), row.turn_id));
@@ -1556,10 +1616,13 @@ async fn show(state: &AppState, id: AgentTurnId) -> Result<Value, ReadError> {
         pending = pending_permissions_snapshot(&state.permissions).await;
         pending.retain(|permission| permission.request_id == row.turn_id);
     }
+    let messages = &state.session_messages;
+    let question = messages.with_store(move |store| store.open_question(id.0));
+    let question = question.await.map_err(|error| lookup_failed(&error))?;
     let mut message = listed(&row);
     message["ok"] = json!(true);
-    message["rev"] = json!(rev(&row, &pending));
-    message["question"] = Value::Null;
+    message["rev"] = json!(rev(&row, &pending, question.as_ref()));
+    message["question"] = json!(question.as_ref().map(questions::shown));
     message["permissions"] = json!(pending);
     // A message that waits has only what its last turn said.
     let result = row.result.filter(|_| row.finished_ms.is_some());
@@ -1643,13 +1706,9 @@ pub(crate) async fn cancel(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<RequestId>,
 ) -> Result<Json<Value>, ReadError> {
-    let messages = &state.session_messages;
     let id = AgentTurnId(id);
-    // The row of a turn that is being admitted may not be there yet.
-    let admission = messages.admission(id).await;
-    let stopped = messages.stop(StopMessages::Message(id.0)).await;
-    stopped.map_err(|error| lookup_failed(&error))?;
-    drop(admission);
+    let cancelled = state.session_messages.cancel(id).await;
+    cancelled.map_err(|error| lookup_failed(&error))?;
     show(&state, id).await.map(Json)
 }
 
@@ -2413,7 +2472,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 4);
+        assert_eq!(health().await["session_messages"], 5);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages
@@ -3786,9 +3845,12 @@ mod tests {
             ),
             ("Depth of a chain", helpers::LIMITS.depth.to_string()),
             ("Open tasks of one sender", helpers::LIMITS.open.to_string()),
-            ("Tasks in one chain", helpers::LIMITS.chain.to_string()),
             (
-                "Text of a task from an agent",
+                "Tasks and questions in one chain",
+                helpers::LIMITS.chain.to_string(),
+            ),
+            (
+                "Text of a task, a question or an answer",
                 format!("{} KiB", helpers::TASK_BYTES / 1024),
             ),
             (
@@ -3806,6 +3868,10 @@ mod tests {
             (
                 "Wakes in a row without a message from anybody",
                 crate::wakes::MOST_IN_A_ROW.to_string(),
+            ),
+            (
+                "Time to answer a question",
+                format!("{} h", questions::ANSWER_TIME.as_secs() / 3_600),
             ),
         ];
         assert_eq!(documented, limits);

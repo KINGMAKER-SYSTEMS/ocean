@@ -88,6 +88,8 @@ mod startup;
 mod harness_profile;
 // Work that a chat gives to helpers (sessions of their own), and their results.
 mod helpers;
+// What a helper asks whoever gave it the task, and the answer.
+mod questions;
 
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
@@ -891,6 +893,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/messages", get(session_messages::list))
         .route("/v1/messages/{id}", get(session_messages::get))
         .route("/v1/messages/{id}/cancel", post(session_messages::cancel))
+        .route("/v1/messages/{id}/answer", post(questions::answer))
         .route(
             "/v1/messages/cancel",
             post(session_messages::cancel_session),
@@ -2192,6 +2195,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/messages",
         "GET /v1/messages/{id}",
         "POST /v1/messages/{id}/cancel",
+        "POST /v1/messages/{id}/answer",
         "POST /v1/messages/cancel",
         "GET /v1/jobs",
         "GET /v1/jobs/{n}/output",
@@ -2410,6 +2414,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/messages",
             "GET /v1/messages/{id}",
             "POST /v1/messages/{id}/cancel",
+            "POST /v1/messages/{id}/answer",
             "POST /v1/messages/cancel",
             "GET /v1/jobs",
             "GET /v1/jobs/{n}/output",
@@ -2657,8 +2662,9 @@ struct HealthEnvelope {
     room_maintenance: room_maintenance::RoomMaintenanceReport,
     /// Level of `message_id` support: `1` or more when it is honoured, `2` or
     /// more when `/v1/messages` serves results, `3` or more when `on_restart`
-    /// and `create_if_missing` are honoured too, and `4` or more when a cancel
-    /// reaches everything beneath a message.
+    /// and `create_if_missing` are honoured too, `4` or more when a cancel
+    /// reaches everything beneath a message, and `5` or more when a message can ask
+    /// its sender.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
@@ -3454,7 +3460,7 @@ async fn cancel_request(
             ok: true,
             request_id,
             state: RequestState::Cancelled,
-            message: "cancelled before the turn could resume after a restart".into(),
+            message: "cancelled while no turn of it ran".into(),
         });
     };
     tell_turn_to_stop(&state, request_id, turn_id).await
@@ -8446,7 +8452,8 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let news = (client.person || is_helper).then(|| {
+    let asks = questions::may_ask(client, message.is_some(), own_tools.as_deref());
+    let news = (client.person || is_helper || asks).then(|| {
         state.session_messages.jobs.of_turn(jobs::NewTurn {
             session: core_sid(session_id),
             turn: request_id,
@@ -8458,7 +8465,7 @@ pub(crate) async fn agent_turn_admission(
         })
     });
     let session_tools = match &news {
-        Some(news) if client.helpers || is_helper => {
+        Some(news) => {
             helpers::tools(helpers::SendingTurn {
                 state: state.clone(),
                 session: core_sid(session_id),
@@ -8476,7 +8483,11 @@ pub(crate) async fn agent_turn_admission(
                 }),
                 device: device_id,
                 cwd: cwd.clone(),
+                agent: agent.clone(),
+                require_named_agent,
                 model: model_resolution.announced_model.clone(),
+                sends: client.helpers || is_helper,
+                asks,
                 tools: own_tools,
                 capabilities: own_capabilities,
                 mode: permission_mode,
@@ -8484,7 +8495,7 @@ pub(crate) async fn agent_turn_admission(
             })
             .await
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     let control = control
         .with_steering(steering.inbox())
@@ -35577,7 +35588,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 202 = 158 (through local background Ollama preloading, #1026) plus
+        // 203 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -35585,11 +35596,11 @@ esac
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
-        // two message reads, the two message cancels, the three routes of jobs
-        // and the two undo routes.
+        // two message reads, the two message cancels, the answer to a question,
+        // the three routes of jobs and the two undo routes.
         assert_eq!(
             banner.len(),
-            202,
+            203,
             "route baseline changed; review the manifest"
         );
 

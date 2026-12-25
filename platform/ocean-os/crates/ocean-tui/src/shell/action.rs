@@ -449,6 +449,8 @@ pub enum Action {
     /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
     /// that the chat has, which is what `/stop` means where no turn runs.
     StopJobs(Option<i64>),
+    /// `/stop <name>`: stop the helper of this chat whose line ends in that.
+    StopHelper(String),
     /// `/context`, `/diff`, `/jobs`, `/rules` or `/lsp` — open the read-only panel and
     /// ask the daemon what it shows.
     Inspect(inspect::Topic),

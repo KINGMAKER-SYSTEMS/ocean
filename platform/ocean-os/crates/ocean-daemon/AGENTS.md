@@ -523,8 +523,8 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
-- `helpers.rs` has the tools `session_send` and `session_list` and what sessions read of
-  each other. `ocean-store/src/helpers.rs` has the rules of the rows, and
+- `helpers.rs` has the tools `session_send`, `session_list` and `session_cancel` and what
+  sessions read of each other. `ocean-store/src/helpers.rs` has the rules of the rows, and
   [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#helpers) those for people.
   - `SendingTurn` is what the daemon knows about the turn. No argument of a tool may say
     who sends.
@@ -536,6 +536,17 @@ target.
     resume and a wake alike.
   - Everything that another session wrote goes through `block`.
   Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
+- `questions.rs` lets a task ask whoever gave it: `session_ask`, the answer by
+  `session_send` with `reply_to` or `POST /v1/messages/{id}/answer`, and what both sides
+  read. `ocean-store/src/questions.rs` has the rules of the rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#questions) those for people.
+  - `may_ask` says which turns have the tool: one with a message that no person sent, whose
+    agent lists it. `tools_for` leaves it to a helper whose sender lacks it.
+  - The answer is the result of the question, so tries, wakes and restarts are those of
+    `wakes.rs`. Add no second way to reach a session.
+  - Asking saves the settings of a program's message, which has none before, so that the
+    wake with the answer can go on with it (`begin_task`).
+  Verify with `--bin ocean-daemon questions::`.
 - `wakes.rs` starts a turn in an idle chat when a job or a helper of it has ended.
   `ocean-store/src/wakes.rs` plans the wakes, and
   [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#wakes) has the rules for people.
@@ -550,8 +561,8 @@ target.
     refused admission puts it back (`Outcome::PutBack`). Its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
     Its message starts with `ocean_core::wake::MARKER`, and every screen and every rule
     about what a person typed tells it by that.
-  - A session with a waiting task of another session wakes by `begin_task`, on the saved
-    settings and unattended. What stands in its way ends the task.
+  - A session with a waiting message that has settings of its own wakes by `begin_task`, on
+    those and unattended. What stands in its way ends the task.
   - It has no decision token, like a continuation: its questions wait for the person,
     and `check_explicit` denies.
   Verify with `--bin ocean-daemon wakes::`.

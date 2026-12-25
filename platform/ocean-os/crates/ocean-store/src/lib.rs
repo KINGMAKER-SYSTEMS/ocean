@@ -101,6 +101,7 @@ mod database_version;
 mod helpers;
 mod jobs;
 pub mod places;
+mod questions;
 mod room_connection;
 mod room_mail_drafts;
 mod room_profile;

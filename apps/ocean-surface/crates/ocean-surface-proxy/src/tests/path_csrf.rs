@@ -537,6 +537,7 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
             "/v1/requests?state=running",
             false,
         ),
+        ("GET", "/v1/running", "/v1/running", false),
         (
             "GET",
             "/v1/fs/file?path=README.md",

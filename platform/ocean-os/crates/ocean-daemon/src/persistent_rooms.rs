@@ -16233,6 +16233,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/jobs.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
             include_str!("../../ocean-store/src/places.rs"),
+            include_str!("../../ocean-store/src/questions.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),

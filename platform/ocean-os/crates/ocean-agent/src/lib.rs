@@ -4865,7 +4865,7 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
 }
 
 /// Built-in tools a turn offers only under its client, harness profile or workspace.
-const TURN_GATED_TOOL_NAMES: [&str; 8] = [
+const TURN_GATED_TOOL_NAMES: [&str; 10] = [
     "jobs",
     "lsp",
     "hashline_edit",
@@ -4874,6 +4874,8 @@ const TURN_GATED_TOOL_NAMES: [&str; 8] = [
     "ast_edit_apply",
     "session_send",
     "session_list",
+    "session_cancel",
+    ocean_runtime::reading::ASK,
 ];
 
 /// Refuse a turn whose tool list names anything outside `known`.

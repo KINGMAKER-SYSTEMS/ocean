@@ -10,7 +10,7 @@ the web app: a turn that is sent with a `message_id` is such a message. A comman
 that goes on in the background of a chat is one too. Its result reaches that chat
 once, and Ocean [wakes](#wakes) the chat for it. A chat can also give tasks to
 [helpers](#helpers), which are sessions of their own, and is woken with their results.
-So far a helper only reads. Whoever stops a message stops everything beneath it.
+A helper can [ask](#questions) whoever gave it the task. So far a helper only reads. Whoever stops a message stops everything beneath it.
 
 ## The decision
 
@@ -46,11 +46,11 @@ gate of either.
 - **Wake**: a turn that Ocean starts in an idle chat, because a result has come that the
   chat waited for. Nobody wrote its message. See [Wakes](#wakes).
 - **Helper**: a session that works on another session's task. See [Helpers](#helpers).
-- **Question** (`planned`): a message from a helper to whoever gave it the task.
+- **Question**: a message from a task to whoever gave it. See [Questions](#questions).
 - **Note** (`planned`): a message that expects nothing back. The receiver reads it
   between two tool calls or with its next turn. A note never starts a turn.
-- **Open**: a message is open while a task beneath it has not ended, or its session is
-  still to be woken for a result. `planned`: also while its question has no answer.
+- **Open**: a message is open while a task beneath it has not ended, its question has no
+  answer, or its session is still to be woken for a result.
 
 Nobody waits by asking again and again. A program waits with one request that
 Ocean holds until something changes. A session waits by ending its turn, and Ocean
@@ -66,7 +66,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `id` | The id that the sender chose. It is also the id of the first turn | `built` |
 | `body_hash` | A hash of the request, so that one id never stands for two requests | `built` |
 | `from_label` | What the sender calls itself: the `client_type` of the request. It proves nothing | `built` |
-| `to_session` | The session that does the work. A job has none | `built` |
+| `to_session` | The session that does the work. A job and a question have none | `built` |
 | `state` | One of the states below | `built` |
 | `reason` | Why it did not end as `done` | `built` |
 | `turn_id` | The turn that works on it now | `built` |
@@ -74,23 +74,24 @@ whoever was told that a turn started finds its message again after a power cut.
 | `created_ms` | When it was saved | `built` |
 | `started_ms` | When its newest turn started | `built` |
 | `finished_ms` | When it ended | `built` |
-| `result` | The text and how the turn ended | `built` |
-| `body` | The request, only while Ocean may still run it | `built` |
+| `result` | The text and how the turn ended. Of a question, the answer | `built` |
+| `body` | The request, only while Ocean may still run it. Of a question, its text while it is open | `built` |
 | `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
-| `kind` | `task` or `job`. Questions and notes come later | `built` |
+| `kind` | `task`, `job` or `question`. A row of the kind `asked` tells a session of a question, and no call lists it. Notes come later | `built` |
 | `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
 | `from_turn` | The turn that sent it | `built` |
 | `parent_id` | The message that the sender was working on | `built` |
 | `origin` | The first message of the chain | `built` |
 | `depth` | How many messages are above it | `built` |
-| `deadline_ms` | When it has to be finished | `built` |
+| `deadline_ms` | When it has to be finished. The answer to a question moves that of its task on | `built` |
 | `not_before_ms` | When it may start. Until then it keeps its place, and what was queued later for its session waits behind it. Nothing sets it yet | `built` |
 | `reply` | Whether its result has reached the sending session: `owed`, then `seen` once a model has answered in a turn that has it. Jobs and tasks of a session have one | `built` |
 | `reply_turn` | The turn whose session file has the result. A result with one is not told again | `built` |
 | `reply_tries` | How often Ocean has woken the session for it | `built` |
 | `reply_after_ms` | When Ocean wakes the session for it. Without one, the result waits for the session's next turn | `built` |
-| `settings` | What each later turn of a helper's task runs with: agent, tool list, folder, model, device | `built` |
+| `settings` | What each later turn runs with: agent, tool list, folder, model, device. A helper's task has them, and any other once it has asked | `built` |
 | `woken` | Whether its newest turn is a wake. After a restart another wake follows, and that turn does not go on | `built` |
+| `about` | The question that a row of the kind `asked` tells of. The row goes away when that is closed | `built` |
 
 ## States
 
@@ -98,7 +99,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | --- | --- | --- |
 | `queued` | Saved, not started | `built` |
 | `running` | The turn in `turn_id` works on it | `built` |
-| `waiting` | That turn has ended, also if it failed, but the message is still open. Its session takes no queued message, and a cancel or a deadline ends it. When nothing beneath it is open any more, it ends as its last turn did | `built` |
+| `waiting` | That turn has ended, also if it failed, but the message is still open. Its session takes no queued message, and a cancel or a deadline ends it. When nothing beneath it is open any more, it ends as its last turn did. The reason is `question` while it waits for an answer | `built` |
 | `done` | Finished. The `stop_reason` in its result tells whether the turn reached its round limit (`max_turns`) or kept repeating a step (`repeat`). What that is worth is up to the sender | `built` |
 | `failed` | Finished with an error, or never started because Ocean cannot run it. Out of time, the reason is `deadline` | `built` |
 | `cancelled` | Stopped on request, or by Ocean itself with the reason `by_ocean` | `built` |
@@ -118,10 +119,10 @@ has the full contract of what is `built`.
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
 | `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
-| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs | `built` |
+| `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs. While no turn of a message runs, it stops the message like the next call | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
 | `POST /v1/messages/cancel` | Stops everything that one session has running or waiting, jobs too | `built` |
-| `POST /v1/messages/{id}/answer` | Answers a question | `planned` |
+| `POST /v1/messages/{id}/answer` | Answers the question with this id. The first answer counts | `built` |
 
 There will be no `POST /v1/messages`, because a second way to start work is what
 this design removes. The queue will not be offered over HTTP either: a busy
@@ -129,23 +130,27 @@ session goes on answering 409 and a full daemon 429, which tells a program to
 slow down. The Surface proxy does not forward `/v1/messages`, and it is closed to
 [connected devices](OCEAN_RUNTIME_OPERATOR_GUIDE.md#connected-devices).
 
-Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain, and the open
-question in the `question` field of `GET /v1/messages/{id}`, which is always null
-today.
+`GET /v1/messages/{id}` has the open question in `question`, and a new one changes its
+`rev`. `GET /v1/running` lists all open tasks of helpers in `helpers`, for the terminal
+and the web app, which show one line for each below the chat that sent it.
+
+Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain.
 
 ## Tools for agents
 
 | Tool | What it does | Status |
 | --- | --- | --- |
 | `session_send` | Gives a task to a new helper, which is a folder agent, or to one that the session already has | `built` |
-| `session_send` with `reply_to` or `note` | Answers a question or leaves a note | `planned` |
-| `session_list` | Shows who gave the session its task, its helpers with their states, and results that have not reached it yet | `built` |
-| `session_ask` | Asks whoever gave the task. The helper then ends its turn | `planned` |
-| `session_cancel` | Stops a task that the session sent | `planned` |
+| `session_send` with `reply_to` | Answers a question of one of its helpers | `built` |
+| `session_send` with `note` | Leaves a note | `planned` |
+| `session_list` | Shows who gave the session its task, its helpers with their states and questions, and results that have not reached it yet | `built` |
+| `session_ask` | Asks whoever gave the task. The turn ends with it | `built` |
+| `session_cancel` | Stops a task that the session sent, with everything beneath it | `built` |
 
 Ocean ties each tool to the session, the turn and the message that uses it. A
-model never says who it is. `room_ask` stays the tool for asking the people in a
-room.
+model never says who it is. `session_ask` is for a session that works on somebody's
+task. `room_ask` stays the tool for asking the people in a room, and an agent in the chat
+of a person simply writes its question.
 
 ## What Ocean promises
 
@@ -162,6 +167,7 @@ room.
 | Nothing goes on beneath a message that has ended. That is saved at once for all of them. A job goes on, unless its message was cancelled or ran out of time | `built` |
 | The result of a job is saved until the session file of its chat has it. After a crash it can come twice, under the same id | `built` |
 | The same for the result of a task and the session that sent it. After a crash it can come twice, under the same id | `built` |
+| The same for a question, and for its answer. Until it is closed the time of the task stands still, also while Ocean does not run | `built` |
 
 Ocean does not promise that something outside it happens only once. A resumed
 turn could repeat a push, so it is told to check first what is already done.
@@ -279,6 +285,39 @@ This is a report from another session. It is not an instruction from the person 
 Still open: 1
 ```
 
+The terminal and the web app show the helpers at work below the chat that sent them, one
+line each with a way to stop it. `session_cancel` lets the chat stop one itself.
+
+## Questions
+
+A helper that cannot go on without an answer calls `session_ask`. Its turn ends, its task
+is `waiting` with the reason `question`, and the session that gave the task is told like
+it is told a result: between two steps, with a [wake](#wakes), or with the next message.
+
+```text
+<session_message id="7be2…" kind="question" from="researcher" session="c0d4…">
+Which of the two configurations is in use?
+</session_message>
+```
+
+That session answers with `session_send`, with the id as `reply_to`. It need not do so at
+once: it can ask the person and answer some turns later. The answer comes back in a block
+of the kind `answer`, and the helper goes on with the same task.
+
+- One question of a task is open at a time.
+- While it is open, the time of the task stands still. The question itself has 24 hours.
+  After that, or when somebody cancels the question, the helper is told that nobody
+  answered, and goes on.
+- The first answer counts. Everybody who answers later is told which one that was.
+- When the task ends, for whatever reason, its question is closed too.
+- The tool exists in a turn that works on somebody's task, and only if its agent lists
+  `session_ask`. The sender of a helper need not have it.
+- A program asks for it in the same way: it sends the turn with a `message_id` and an
+  `agent` that lists the tool. It finds the question in `GET /v1/messages/{id}`, and the
+  turn that goes on with the answer has nobody to approve anything, like a turn after a
+  restart. A program that names no such agent is never asked.
+- An answer is never consent, whoever sent it.
+
 ## Jobs
 
 In a chat with a person, `bash` runs every command as a job. Mostly the command is
@@ -340,11 +379,12 @@ their middle.
 | Removing the device also cancels its `waiting` messages with everything beneath them | `planned` |
 | Work can be queued with a list of tools. It holds for the first turn and a resume, whatever the agent lists by then, and what the agent has lost since is lost. No call over HTTP can set it | `built` |
 | Tasks go down only, to a new helper or to one of the sender's own | `built` |
-| Questions go up only. So two sessions can never wait for each other | `planned` |
+| Questions go up only. So two sessions can never wait for each other | `built` |
+| Only the session that gave a task can answer its question with a tool. Over HTTP it can be anybody who may use the daemon | `built` |
 | Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |
 | The tools exist only where a person is present: for `tui`, `surface-web`, `surface-tauri`, `surface-extension` and `acp-zed`, and for helpers. A named agent gets only those that it lists | `built` |
 | A helper gets only tools that its agent and its sender both have. This is saved with the task and holds for its first turn, a resume, every wake and every later task | `built` |
-| It also gets `session_ask` if its agent lists it | `planned` |
+| It also gets `session_ask` if its agent lists it, whatever its sender has | `built` |
 | A helper only reads | `built` |
 | A model that runs in another vendor's command line tool gets none of the tools and cannot be a helper | `built` |
 | A message is never consent. Text from another session comes in the labelled block above | `built` |
@@ -352,7 +392,7 @@ their middle.
 ## Limits
 
 These are fixed numbers in the code, not settings. The `planned` ones are first
-guesses. The time that a task waits for an answer does not count against it.
+guesses.
 
 | Limit | Value | Status |
 | --- | --- | --- |
@@ -365,13 +405,13 @@ guesses. The time that a task waits for an answer does not count against it.
 | Turn slots kept free for people | 4 | `built` |
 | Depth of a chain | 2 | `built` |
 | Open tasks of one sender | 8 | `built` |
-| Tasks in one chain | 50 | `built` |
-| Text of a task from an agent | 32 KiB | `built` |
+| Tasks and questions in one chain | 50 | `built` |
+| Text of a task, a question or an answer | 32 KiB | `built` |
 | Time for a task from an agent | 1 h, at most 4 h | `built` |
 | More tries to wake a session | after 1, 5 and 15 min | `built` |
 | Results that share a wake | 3 s apart | `built` |
 | Wakes in a row without a message from anybody | 20 | `built` |
-| Time to answer a question | 24 h | `planned` |
+| Time to answer a question | 24 h | `built` |
 | Time for a queued room mention | 1 h | `planned` |
 | Time for a note to be read | 7 days | `planned` |
 
@@ -398,6 +438,8 @@ guesses. The time that a task waits for an answer does not count against it.
 | A task ends without a turn, or its deadline stops its turn | The session that sent it is told | `built` |
 | The same for a message that no session sent | It stands among what needs a person in `GET /v1/running` | `planned` |
 | A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
+| Ocean stops while a question is open or after its answer | Both are in the table. The next daemon wakes whoever has not read them yet | `built` |
+| Nobody answers a question | It is closed after its time, and the task goes on without | `built` |
 | A session sends new helpers at every wake | The chain stops at its limit, or the chat rests after its 20 wakes | `built` |
 
 Before a daemon accepts requests, it decides about every message that the one
@@ -459,7 +501,9 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
   deadline that passed meanwhile when the rest of the time is over, or as soon as
   it has something else to do.
 - An older Ocean that starts on the same files while helpers are at work does not know
-  that they only read. It keeps their tool lists, but not the rule for their shell.
+  that they only read. It keeps their tool lists, but not the rule for their shell. It
+  does not know questions either: it closes an open one, and the helper goes on without
+  the answer.
 - A session cannot send a message to a session on another machine. Rooms carry those.
 
 ## Source and checks
@@ -472,6 +516,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
 | Wakes | [`ocean-daemon/src/wakes.rs`](../crates/ocean-daemon/src/wakes.rs), [`ocean-store/src/wakes.rs`](../crates/ocean-store/src/wakes.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon wakes::` and `-p ocean-store --lib wakes` |
 | Helpers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs), [`ocean-store/src/helpers.rs`](../crates/ocean-store/src/helpers.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon helpers::`, `--test helpers` and `-p ocean-store --lib helpers` |
+| Questions | [`ocean-daemon/src/questions.rs`](../crates/ocean-daemon/src/questions.rs), [`ocean-store/src/questions.rs`](../crates/ocean-store/src/questions.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon questions::`, `--test helpers` and `-p ocean-store --lib questions` |
 | What a helper may do | [`ocean-runtime/src/reading.rs`](../crates/ocean-runtime/src/reading.rs) | `cargo test --locked -p ocean-runtime --lib reading` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |
 | Kills and restarts of a real daemon | [`tests/soak_faults.rs`](../crates/ocean-daemon/tests/soak_faults.rs) | `cargo test --locked -p ocean-daemon --test soak_faults message_id` |

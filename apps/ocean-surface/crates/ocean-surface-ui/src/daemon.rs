@@ -2451,6 +2451,8 @@ pub struct Daemon {
     /// after a successful snapshot decode.
     pub request_list: RwSignal<Vec<RequestSnapshot>>,
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
+    /// What chats have given to helpers, of all chats (`helpers.rs`).
+    pub helpers: RwSignal<Vec<crate::helpers::Helper>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
     /// authoritative (last poll settled); `Some(reason)` when the poll failed and
     /// the last-known list may be stale (already-resolved gates could still show).
@@ -3021,6 +3023,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            helpers: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3124,6 +3127,7 @@ impl Daemon {
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            helpers: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),

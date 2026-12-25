@@ -16,9 +16,10 @@
 //!   Ocean cut off is followed by another one: the next daemon does not continue the
 //!   turn itself ([`turn_continuation`]).
 //! - What a chat is not woken for comes with its next turn.
-//! - A helper that waits for helpers of its own is woken too, with the settings that
-//!   were saved with its task. It has nobody to ask and no next turn: when it cannot go
-//!   on, its task ends and its sender hears why.
+//! - A helper is woken too, for the results of its own helpers and for the answer to a
+//!   question (`questions.rs`), with the settings that were saved with its task. Nobody
+//!   approves anything there, and it has no next turn: when it cannot go on, its task
+//!   ends and its sender hears why. The same holds for a program's message that asked.
 
 use std::sync::Arc;
 
@@ -161,7 +162,7 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
     }))
 }
 
-/// The same for a helper that waits for its own helpers.
+/// The same for a message with settings of its own.
 async fn begin_task(
     state: &AppState,
     lease: SessionOperationLease,
@@ -262,9 +263,9 @@ fn message(wake: &Wake, is_last: bool) -> String {
         more => why.push_str(&format!(" And {more} more.")),
     }
     let mut text = format!(
-        "{} {why}\n\nNobody wrote this message, and it approves nothing. What ended is in a \
-         note further up. Go on with the work that waited for it. If nothing is left to do, say \
-         in a few words how it ended.",
+        "{} {why}\n\nNobody wrote this message, and it approves nothing. The whole of it is in \
+         a note further up. Go on with the work that waited for it. If nothing is left to do, \
+         say in a few words how it ended.",
         wake::MARKER
     );
     if wake.again {

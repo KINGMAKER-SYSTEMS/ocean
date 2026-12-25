@@ -659,7 +659,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: a message can ask its sender). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -1008,7 +1008,7 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
-GET    /v1/running                       the turns that run now, and what needs a person (see Running turns below)
+GET    /v1/running                       the turns that run now, what needs a person, and the helpers at work (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
@@ -1018,6 +1018,7 @@ POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_i
 GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
 GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
+POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
 GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
@@ -1347,17 +1348,27 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
     "chat": "5f0c...", "title": "Fix the build", "folder": "/home/ada/app",
     "since_ms": 1798152184000,
     "text": "`bash` is still at work, and nothing came from it since."
+  }],
+  "helpers": [{
+    "id": "c3d1...", "chat": "5f0c...", "session": "0b7a...",
+    "title": "reader: Find who calls it", "doing": "uses grep",
+    "since_ms": 1798152100000
   }]
 }
 ```
 
-Both lists have the newest entry first. All times are milliseconds since 1970.
+The first two lists have the newest entry first. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
 of `GET /v1/requests`. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
 its first words. `wake` is true for a turn that [Ocean started by
 itself](SESSION_MESSAGES.md#wakes); what such a turn needs from a person begins with
 "Ocean woke this chat". A field that is not known is `null`; a title that is not known
 is empty.
+
+`helpers` has every task that a chat has given to a [helper](#helpers) and that has not
+ended, the oldest first. `chat` is the one that sent it, `session` the helper's own, and
+`doing` says in a few words what it does now. `POST /v1/requests/{id}/cancel` with its
+`id` stops it.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
@@ -1427,10 +1438,17 @@ tools = ["read", "ls", "glob", "grep", "bash"]
 
 **A helper only reads**, whatever its agent lists: no tool that writes, sends something
 out or uses the web. It gets `bash` only with `skip-all` permissions, and there only for
-commands that read. It never has a tool that the chat lacks, and nobody is asked anything
-while it works. Each helper is an ordinary use of its model, so it costs like a chat.
+commands that read. It never has a tool that the chat lacks, and nobody is asked for a
+permission while it works. Each helper is an ordinary use of its model, so it costs like a chat.
 
-Stop ends the helpers with the turn, and `/stop` in the terminal ends them when no turn
+With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
+day for the answer. The chat answers itself or asks you first. The time that the helper
+has for its task stands still meanwhile.
+
+The terminal and the web app show each helper at work in one line below the chat, with
+what it does and a way to stop it: a Stop in the web app, `/stop` with the four characters
+at the end of the line in the terminal. The chat can stop one too, with `session_cancel`.
+Stop ends the helpers with the turn, and `/stop` alone ends them when no turn
 runs. `GET /v1/messages` lists their tasks: `parent_id` is the message of the chat, which
 is `waiting` meanwhile, and `session_id` the chat of the helper.
 [Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)

@@ -4,7 +4,8 @@
 //! A message whose turn has ended while something beneath it is open is `waiting`. Open
 //! is a task that has not ended, and a result for which its session is to be woken
 //! (`wakes.rs`). [`SessionMessageStore::due`] ends a message that waits for nothing any
-//! more.
+//! more. What the session asks about its task is open too, until it has the answer
+//! (`questions.rs`).
 
 use ocean_core::{RequestId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -24,14 +25,15 @@ pub struct TaskLimits {
     pub depth: u32,
     /// The tasks of one sender that have not ended.
     pub open: u32,
-    /// All tasks that ever followed from one message.
+    /// All tasks and questions that ever followed from one message.
     pub chain: u32,
 }
 
 /// What a session reads about its helpers.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TaskNews {
-    /// The tasks whose results it has not been told, oldest first.
+    /// What it has not been told, oldest first: the results of its tasks, what they ask,
+    /// and the answers to what its own task asked.
     pub ended: Vec<SessionMessage>,
     /// How many have not ended.
     pub open: u32,
@@ -50,13 +52,13 @@ pub(super) fn is_open_on(conn: &Connection, id: RequestId) -> Result<bool> {
     Ok(conn.query_row(OPEN_BENEATH, [id.to_string()], |row| row.get(0))?)
 }
 
-/// Whether this is a task of another session that waits for nothing any more and never
-/// read one of the results. A chat reads it with its next message.
+/// Whether this is a task with settings of its own that waits for nothing any more and
+/// never read one of the results. A chat reads it with its next message.
 pub(super) fn has_unread_on(conn: &Connection, id: RequestId) -> Result<bool> {
     let sql = "SELECT EXISTS (
         SELECT 1 FROM session_messages AS task
         JOIN session_messages AS beneath ON beneath.parent_id = task.id
-        WHERE task.id = ?1 AND task.from_session IS NOT NULL AND beneath.reply = 'owed'
+        WHERE task.id = ?1 AND task.settings IS NOT NULL AND beneath.reply = 'owed'
           AND beneath.kind <> 'job'
     )";
     Ok(conn.query_row(sql, [id.to_string()], |row| row.get(0))?)
@@ -84,7 +86,7 @@ pub(super) fn owe_on(conn: &Connection, id: RequestId, now: i64) -> Result<()> {
 pub(super) fn end_waiting_on(conn: &Connection, now: i64) -> Result<bool> {
     let waiting = select(
         conn,
-        "finished_ms IS NULL AND state = 'waiting' ORDER BY created_ms, rowid",
+        "finished_ms IS NULL AND state = 'waiting' AND kind <> 'question' ORDER BY created_ms, rowid",
         [],
     )?;
     let mut any = false;
@@ -125,11 +127,21 @@ fn count(conn: &Connection, which: &str, value: String) -> Result<u32> {
 }
 
 /// The tasks that this session has sent and that have not ended.
-const OPEN_OF_SENDER: &str =
-    "from_session IS NOT NULL AND kind <> 'job' AND from_session = ?1 AND finished_ms IS NULL";
+const OPEN_OF_SENDER: &str = "from_session IS NOT NULL AND kind <> 'job' AND kind = 'task'
+     AND from_session = ?1 AND finished_ms IS NULL";
 
 pub(super) fn open_tasks_on(conn: &Connection, session: SessionId) -> Result<u32> {
     count(conn, OPEN_OF_SENDER, session.to_string())
+}
+
+/// Whether as many tasks and questions as allowed have come from the message `origin`.
+pub(super) fn is_chain_full_on(
+    conn: &Connection,
+    origin: RequestId,
+    limits: &TaskLimits,
+) -> Result<bool> {
+    let sent = "from_session IS NOT NULL AND kind <> 'job' AND kind <> 'asked' AND origin = ?1";
+    Ok(count(conn, sent, origin.to_string())? >= limits.chain)
 }
 
 impl SessionMessageStore {
@@ -150,8 +162,7 @@ impl SessionMessageStore {
             if parent.depth >= limits.depth {
                 return Ok(Enqueued::TooDeep);
             }
-            let sent = "from_session IS NOT NULL AND kind <> 'job' AND origin = ?1";
-            if count(&tx, sent, parent.origin.to_string())? >= limits.chain {
+            if is_chain_full_on(&tx, parent.origin, limits)? {
                 return Ok(Enqueued::ChainFull);
             }
         }
@@ -171,9 +182,20 @@ impl SessionMessageStore {
     pub fn tasks_of(&self, session: SessionId, limit: u32) -> Result<Vec<SessionMessage>> {
         select(
             &self.conn,
-            "from_session IS NOT NULL AND kind <> 'job' AND from_session = ?1
+            "from_session IS NOT NULL AND kind <> 'job' AND kind = 'task' AND from_session = ?1
              ORDER BY created_ms DESC, rowid DESC LIMIT ?2",
             params![session.to_string(), limit],
+        )
+    }
+
+    /// Every task that one session has given to another and that has not ended, oldest
+    /// first.
+    pub fn open_tasks(&self) -> Result<Vec<SessionMessage>> {
+        select(
+            &self.conn,
+            "finished_ms IS NULL AND from_session IS NOT NULL AND kind = 'task'
+             ORDER BY created_ms, rowid",
+            [],
         )
     }
 
@@ -185,19 +207,23 @@ impl SessionMessageStore {
     ) -> Result<Option<SessionMessage>> {
         let tasks = select(
             &self.conn,
-            "from_session IS NOT NULL AND kind <> 'job' AND from_session = ?1 AND to_session = ?2
-             ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+            "from_session IS NOT NULL AND kind <> 'job' AND kind = 'task' AND from_session = ?1
+             AND to_session = ?2 ORDER BY created_ms DESC, rowid DESC LIMIT 1",
             params![sender.to_string(), helper.to_string()],
         )?;
         Ok(tasks.into_iter().next())
     }
 
-    /// The task of another session on which this one waits to go on.
+    /// The task with settings of its own that this session can go on with, because
+    /// something that it waited for has come.
     pub fn waiting_task(&self, session: SessionId) -> Result<Option<SessionMessage>> {
         let tasks = select(
             &self.conn,
             "finished_ms IS NULL AND to_session = ?1 AND state = 'waiting'
-             AND from_session IS NOT NULL LIMIT 1",
+             AND settings IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM session_messages AS beneath
+                 WHERE beneath.parent_id = session_messages.id AND beneath.reply = 'owed'
+             ) LIMIT 1",
             [session.to_string()],
         )?;
         Ok(tasks.into_iter().next())
@@ -212,7 +238,7 @@ impl SessionMessageStore {
              AND NOT EXISTS (
                  SELECT 1 FROM session_messages AS task
                  WHERE task.id = session_messages.parent_id AND task.finished_ms IS NULL
-                   AND task.from_session IS NOT NULL AND task.id IS NOT ?2
+                   AND task.settings IS NOT NULL AND task.id IS NOT ?2
              )
              ORDER BY finished_ms, rowid",
             params![session.to_string(), message.map(|id| id.to_string())],

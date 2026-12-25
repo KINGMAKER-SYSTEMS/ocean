@@ -791,6 +791,7 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         )
         .route("/v1/requests", get(proxy_requests))
         .route("/v1/requests/{id}/cancel", post(proxy_cancel))
+        .route("/v1/running", get(proxy_running))
         // The browser pane is same-origin on the PWA: relay its long-lived
         // daemon screencast and bounded input through the existing session
         // auth boundary. Keep these as exact routes; this is not a wildcard
@@ -1947,6 +1948,11 @@ async fn proxy_method_json(
 /// Reverse-proxy GET /v1/requests (daemon-owned request-status snapshot).
 async fn proxy_requests(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/requests", req.uri().query()).await
+}
+
+/// Reverse-proxy GET /v1/running: what runs, with the helpers of each chat.
+async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get_json(&state, "/v1/running", None).await
 }
 
 /// Stream the daemon browser screencast through the authenticated PWA origin.

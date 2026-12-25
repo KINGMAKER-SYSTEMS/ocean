@@ -18,7 +18,8 @@ use rusqlite::{
 };
 
 use super::{
-    apply_durability_pragmas, enforce_owner_only_db_mode, helpers, wakes, Result, RoomStoreError,
+    apply_durability_pragmas, enforce_owner_only_db_mode, helpers, questions, wakes, Result,
+    RoomStoreError,
 };
 
 const SESSION_MESSAGES_DDL: &str = "
@@ -50,7 +51,8 @@ const SESSION_MESSAGES_DDL: &str = "
         reply_tries    INTEGER NOT NULL DEFAULT 0,
         reply_after_ms INTEGER,
         settings       TEXT,
-        woken          INTEGER NOT NULL DEFAULT 0
+        woken          INTEGER NOT NULL DEFAULT 0,
+        about          TEXT
     );
     CREATE INDEX IF NOT EXISTS session_messages_running
         ON session_messages (turn_id) WHERE state = 'running';
@@ -59,7 +61,7 @@ const SESSION_MESSAGES_DDL: &str = "
 ";
 
 /// The columns that the first version of the table did not have.
-const ADDED_COLUMNS: [(&str, &str); 17] = [
+const ADDED_COLUMNS: [(&str, &str); 18] = [
     ("result", "TEXT"),
     ("body", "TEXT"),
     ("cancel_ms", "INTEGER"),
@@ -77,6 +79,7 @@ const ADDED_COLUMNS: [(&str, &str); 17] = [
     ("reply_after_ms", "INTEGER"),
     ("settings", "TEXT"),
     ("woken", "INTEGER NOT NULL DEFAULT 0"),
+    ("about", "TEXT"),
 ];
 
 /// Run once the table has every column. A row of an older version, which knows
@@ -96,14 +99,15 @@ const COMPLETE: &str = "
     UPDATE session_messages SET origin = id WHERE origin IS NULL;
 ";
 
-/// The newest rows, without their requests and results. Jobs have a list of their own.
+/// The newest rows, without their requests and results. Jobs have a list of their own,
+/// and what tells a session of a question is no message to it.
 const LIST: &str = "
     SELECT id, body_hash, from_label, to_session, state, reason, turn_id,
            attempt, created_ms, started_ms, finished_ms, NULL AS result,
            NULL AS body, cancel_ms, kind, from_session, from_turn, parent_id,
-           origin, depth, deadline_ms, not_before_ms, reply, NULL AS settings, woken
+           origin, depth, deadline_ms, not_before_ms, reply, NULL AS settings, woken, about
     FROM session_messages
-    WHERE kind <> 'job' AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
+    WHERE kind NOT IN ('job', 'asked') AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
     ORDER BY created_ms DESC, rowid DESC LIMIT ?3
 ";
 
@@ -235,8 +239,8 @@ pub struct SessionMessage {
     pub body: Option<String>,
     /// When the message was first asked to stop, by somebody or by its deadline.
     pub cancel_ms: Option<i64>,
-    /// What it is: a `task`, or a `job`, which is a command that goes on after its
-    /// call and has no turn.
+    /// What it is: a `task`, a `job`, which is a command that goes on after its call and
+    /// has no turn, or a `question` (`questions.rs`).
     pub kind: String,
     /// The session and the turn that sent it, and the message that this turn
     /// worked on.
@@ -259,6 +263,8 @@ pub struct SessionMessage {
     /// Whether its newest turn is a wake. That is followed by another one after a
     /// restart, never continued.
     pub woken: bool,
+    /// The question of which this row of the kind [`Self::ASKED`] tells a session.
+    pub about: Option<RequestId>,
 }
 
 impl SessionMessage {
@@ -268,8 +274,15 @@ impl SessionMessage {
     pub const DEADLINE: &str = "deadline";
     /// The reason of a task whose session could not be woken for what it waited for.
     pub const WAKE_FAILED: &str = "wake_failed";
+    /// The kind of a message that is work for a session.
+    pub const TASK: &str = "task";
     /// The kind of a message that is a command.
     pub const JOB: &str = "job";
+    /// The kind of a message that a task asks whoever gave it, and the reason of the task
+    /// while it waits for the answer.
+    pub const QUESTION: &str = "question";
+    /// The kind of a row that tells a session of a question.
+    pub const ASKED: &str = "asked";
     pub const OWED: &str = "owed";
     pub const SEEN: &str = "seen";
 
@@ -290,7 +303,7 @@ impl SessionMessage {
             result: None,
             body: None,
             cancel_ms: None,
-            kind: "task".into(),
+            kind: Self::TASK.into(),
             from_session: None,
             from_turn: None,
             parent_id: None,
@@ -301,6 +314,7 @@ impl SessionMessage {
             reply: None,
             settings: None,
             woken: false,
+            about: None,
         }
     }
 
@@ -339,6 +353,8 @@ pub enum Enqueued {
     TooDeep,
     SenderFull,
     ChainFull,
+    /// The task has a question that nobody has answered yet.
+    AlreadyAsked,
 }
 
 /// What there is to do now, and when to look again.
@@ -363,9 +379,9 @@ pub(super) fn insert_on(conn: &Connection, message: &SessionMessage) -> Result<(
              id, body_hash, from_label, to_session, state, reason,
              turn_id, attempt, created_ms, started_ms, finished_ms, result,
              body, cancel_ms, kind, from_session, from_turn, parent_id, origin,
-             depth, deadline_ms, not_before_ms, reply, settings, woken
+             depth, deadline_ms, not_before_ms, reply, settings, woken, about
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                   ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                   ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             message.id.to_string(),
             message.body_hash,
@@ -392,6 +408,7 @@ pub(super) fn insert_on(conn: &Connection, message: &SessionMessage) -> Result<(
             message.reply,
             message.settings,
             message.woken,
+            message.about.map(|id| id.to_string()),
         ],
     )?;
     Ok(())
@@ -462,6 +479,7 @@ fn stop_on(
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .collect::<Result<_>>()?;
+    questions::close_all_on(conn, &mut stopped, now)?;
     for message in &mut stopped {
         message.cancel_ms = Some(now);
         if message.state != SessionMessageState::Running {
@@ -554,6 +572,7 @@ pub(super) fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
         reply: row.get("reply")?,
         settings: row.get("settings")?,
         woken: row.get("woken")?,
+        about: id("about")?,
     })
 }
 
@@ -609,13 +628,13 @@ impl SessionMessageStore {
     /// Stop what is past its deadline, end what waits for nothing any more, and tell what
     /// may start.
     pub fn due(&self, now: i64) -> Result<DueMessages> {
+        let has_deadline = format!(
+            "finished_ms IS NULL AND cancel_ms IS NULL AND NOT {}",
+            questions::PAUSED
+        );
         let deadline = || -> Result<Option<i64>> {
-            Ok(self.conn.query_row(
-                "SELECT min(deadline_ms) FROM session_messages
-                 WHERE finished_ms IS NULL AND cancel_ms IS NULL",
-                [],
-                |row| row.get(0),
-            )?)
+            let sql = format!("SELECT min(deadline_ms) FROM session_messages WHERE {has_deadline}");
+            Ok(self.conn.query_row(&sql, [], |row| row.get(0))?)
         };
         let mut due = DueMessages {
             next_ms: deadline()?,
@@ -623,8 +642,8 @@ impl SessionMessageStore {
         };
         if due.next_ms.is_some_and(|deadline| deadline <= now) {
             let tx = self.write()?;
-            let overdue = "finished_ms IS NULL AND cancel_ms IS NULL AND deadline_ms <= ?1";
-            due.stopped = stop_on(&tx, overdue, ALL, now, now)?;
+            let overdue = format!("{has_deadline} AND deadline_ms <= ?1");
+            due.stopped = stop_on(&tx, &overdue, ALL, now, now)?;
             tx.commit()?;
             due.next_ms = deadline()?;
         }
@@ -759,9 +778,13 @@ impl SessionMessageStore {
         let waits = may_wait
             && helpers::is_open_on(&tx, id)?
             && tx.execute(
-                "UPDATE session_messages
-                 SET state = 'waiting', reason = ?2, result = ?3, body = NULL
-                 WHERE id = ?1 AND state = 'running' AND cancel_ms IS NULL",
+                &format!(
+                    "UPDATE session_messages
+                     SET state = 'waiting', result = ?3, body = NULL,
+                         reason = CASE WHEN ?2 IS NULL AND {} THEN 'question' ELSE ?2 END
+                     WHERE id = ?1 AND state = 'running' AND cancel_ms IS NULL",
+                    questions::PAUSED
+                ),
                 params![id.to_string(), reason, result],
             )? == 1;
         let stopped = if waits {

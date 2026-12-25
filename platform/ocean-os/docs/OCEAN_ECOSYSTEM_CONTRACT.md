@@ -220,7 +220,8 @@ session, but its jobs go on. A message stays `running` until its turn has stoppe
 A turn of the terminal, Zed or the Surface clients can send [helpers](SESSION_MESSAGES.md#helpers).
 Its message is then `waiting`, without a result, until they have reported, and ends with
 the text of its last turn. A turn that was sent without an id gets a message for this,
-under its turn id. Turns of other clients never wait.
+under its turn id. A turn of another client waits only for the answer to a question,
+which comes only from an agent that [may ask](#answering-what-a-message-asks).
 
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
 without the pictures, the `decision_token` and the `client_context`. It never stores
@@ -255,7 +256,7 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
       "parent_id": null,            # the message that its sender worked on
       "deadline_ms": null,          # when it has to be finished
       "cancel_ms": null,            # when it was asked to stop
-      "question": null,             # always null for now
+      "question": null,             # what the turn asks, see below
       "permissions": [],            # this turn's part of GET /v1/permissions
       "result": {                   # null while the turn runs
         "text": "All tests pass now.\n",
@@ -270,7 +271,8 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
 - Without `after` the answer comes at once. With `after=<rev>&wait=<seconds>`
   (at most 55) it comes when the `rev` is another one, and otherwise when the
   time is up. The `rev` changes when the turn ends, is resumed after a restart or
-  asks for a permission, and when a permission is no longer pending. Always send
+  asks for a permission, when a permission is no longer pending, and when a question
+  is asked or closed. Always send
   the `rev` of the last answer, so that a caller who can do nothing about it is
   held again. A daemon that shuts down answers held requests at once.
 - Every state but `queued`, `running` and `waiting` is final. A turn that a program
@@ -299,7 +301,39 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
 first and at most 200, without `rev`, `question`, `permissions` and `result`. It
 shows them as they are saved, so a turn can be final here a moment before its
 session is free.
-All three parameters are optional.
+All three parameters are optional. Questions are in this list too, with the `kind`
+`question` and the id of what asked as `parent_id`.
+
+### Answering what a message asks
+
+A turn that a program sends can stop and ask, if it runs as an `agent` whose
+`agent.toml` lists the tool `session_ask`. Any other never does, so a program that
+cannot answer has nothing to change. Use this when `GET /health` reports
+`session_messages` of `5` or more.
+
+The message is then `waiting` with the reason `question`, and its `question` is no
+longer `null`:
+
+```text
+"question": { "id": "7be2...", "text": "Which configuration is in use?",
+              "asked_ms": 1797940860412, "until_ms": 1798027260412 }
+
+POST /v1/messages/7be2.../answer    { "text": "The second one." }
+
+200 { "ok": true, "id": "7be2...", "answer": "The second one." }
+```
+
+- `POST` takes the id of the question, not that of the message. The first answer
+  counts. Whoever sends another one, or the same one again after a lost reply, gets
+  `200` with the first one.
+- Ocean then goes on with the message in a new turn of the same session. It runs as
+  the same agent on the same model, and nobody can approve anything in it. `result`
+  has the text of the last turn only.
+- Nobody has to answer. After `until_ms`, which is 24 hours later, the agent is told
+  that no answer came, and goes on without. An answer after that gets `409`
+  `question_closed`, and so does one for a message that was cancelled meanwhile.
+- `400` means that `text` is empty or has more than 32 KiB, and `404`
+  `message_not_found` that there is no such question.
 
 ### Events of note
 

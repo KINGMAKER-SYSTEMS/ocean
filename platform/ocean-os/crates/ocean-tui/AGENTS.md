@@ -377,6 +377,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   where no turn runs send `Action::StopJobs`. Esc never stops a job: it can come a
   moment after the turn has ended.
   `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.
+- `helpers.rs` draws the helpers of the open chat between the transcript and the
+  composer, one line each, from `helpers` in `GET /v1/running`. `/stop <name>` with the
+  four characters at the end of a line sends `Action::StopHelper`.
+  `cargo test --locked -p ocean-tui --bin ocean-tui helper`.
 - Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped

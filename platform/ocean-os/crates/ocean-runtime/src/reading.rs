@@ -16,7 +16,7 @@ use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult}
 
 /// The tools that a helper can have: none that writes a file, sends something out or
 /// changes a machine. A request for a page on the web sends something out as well.
-/// What the last two start is a helper too.
+/// The sessions that the last ones reach are helpers too, or the sender of the task.
 pub const TOOLS: &[&str] = &[
     "read",
     "ls",
@@ -26,10 +26,15 @@ pub const TOOLS: &[&str] = &[
     SHELL,
     "session_send",
     "session_list",
+    "session_cancel",
+    ASK,
 ];
 
 /// Among them, the shell. It runs only the commands on Ocean's list of readers.
 pub const SHELL: &str = "bash";
+
+/// The tool with which it asks whoever gave it the task. Only its own agent has to list it.
+pub const ASK: &str = "session_ask";
 
 /// The same for the models that send helpers and that are some.
 pub const RULE: &str = "A helper only reads: it has no tool that changes a file, sends something \

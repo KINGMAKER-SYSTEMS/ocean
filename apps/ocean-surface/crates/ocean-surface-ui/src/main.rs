@@ -22,6 +22,7 @@ mod council;
 mod daemon;
 mod deck;
 mod device;
+mod helpers;
 mod host;
 mod icons;
 mod island;

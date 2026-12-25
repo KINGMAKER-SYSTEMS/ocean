@@ -69,6 +69,14 @@ loaded transcript from the marker of the message; `ocean-core/src/wake.rs`, whic
 crate includes by path, has both. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui a_wake`.
 
+## Helpers below the chat
+
+`helpers.rs` shows one line for each helper that the open chat has sent, with what it does
+now and a Stop, from `helpers` in `GET /v1/running`, which the proxy forwards. It asks only
+while a chat is open. Stop sends the id of the task to `POST /v1/requests/{id}/cancel`,
+which also works while no turn of the helper runs. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui helpers`.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule

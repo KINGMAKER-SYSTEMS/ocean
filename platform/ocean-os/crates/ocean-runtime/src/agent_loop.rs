@@ -131,7 +131,15 @@ fn log_text(error: &AgentError) -> String {
 fn essential_tool(name: &str) -> bool {
     matches!(
         name,
-        "read" | "bash" | "edit" | "write" | "glob" | "grep" | "jobs" | "session_send"
+        "read"
+            | "bash"
+            | "edit"
+            | "write"
+            | "glob"
+            | "grep"
+            | "jobs"
+            | "session_send"
+            | "session_ask"
     )
 }
 
@@ -6130,6 +6138,7 @@ mod tests {
             "grep",
             "jobs",
             "session_send",
+            "session_ask",
         ] {
             assert!(essential_tool(name), "{name} is essential");
         }

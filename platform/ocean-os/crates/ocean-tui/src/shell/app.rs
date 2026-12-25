@@ -65,7 +65,7 @@ use super::{
     },
     daemon_boot, dictation, envelope_matches_session, errfmt,
     event::{Event, EventHandler},
-    git,
+    git, helpers,
     herdr::Reporter as HerdrReporter,
     inspect::{self, Answer, Topic},
     kitty, restart,
@@ -4617,6 +4617,25 @@ impl App {
                     });
                 }
             },
+            Action::StopHelper(name) => {
+                let helpers = self.flow.helpers_of(self.session_id);
+                match helpers::named(&helpers, name) {
+                    None => {
+                        self.set_notice(format!("no helper {name}. /stop alone stops the turn"))
+                    }
+                    Some(helper) => {
+                        let (client, tx) = (self.client.clone(), self.actions_tx.clone());
+                        let id = helper.id;
+                        tokio::spawn(async move {
+                            let said = match client.cancel_request(id).await {
+                                Ok(_) => "the helper has been told to stop".into(),
+                                Err(error) => error,
+                            };
+                            let _ = tx.send(Action::Status(said));
+                        });
+                    }
+                }
+            }
             Action::Mcp(line) => self.run_mcp(line.clone()),
             Action::InspectLoaded { request, answer } => {
                 if let Some(panel) = &mut self.inspect {
@@ -8722,7 +8741,10 @@ impl App {
             splitter(frame, r_split_a, true);
         }
         match self.center {
-            Center::Chat => self.chat.draw(frame, r_center),
+            Center::Chat => {
+                self.chat.helpers = self.flow.helpers_of(self.session_id);
+                self.chat.draw(frame, r_center);
+            }
             Center::Editor => self.editor.draw(frame, r_center),
             Center::Graph => self.graph.draw(frame, r_center),
             Center::WorkflowGraph => self.workflow_graph.draw(frame, r_center),

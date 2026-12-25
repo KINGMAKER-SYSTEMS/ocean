@@ -230,6 +230,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
     let facts = Facts {
         requests: Vec::new(),
         permissions: vec![asked.clone()],
+        tasks: Vec::new(),
         sessions: SessionOverview::default(),
         logins: vec![login],
         now_ms: Utc::now().timestamp_millis(),
@@ -326,6 +327,7 @@ async fn a_turn_that_ocean_started_says_so() {
     let facts = Facts {
         requests: requests_snapshot(&state.requests).await,
         permissions: vec![question(turn), question(RequestId::new_v4())],
+        tasks: Vec::new(),
         sessions: SessionOverview::default(),
         logins: Vec::new(),
         now_ms: 0,
@@ -335,5 +337,34 @@ async fn a_turn_that_ocean_started_says_so() {
     assert_eq!(
         texts(&answer),
         [own, "Ocean woke this chat. It asks to use `bash`."]
+    );
+}
+
+/// Without a session that is known yet, the task itself has a name.
+#[test]
+fn a_helper_says_what_it_does_now() {
+    let settings = json!({
+        "config_dir": "", "request": { "prompt": "", "cwd": "/w", "title": "reader: count" },
+    });
+    let doing = |state, reason: Option<&str>, tool: Option<&str>| {
+        let task = SessionMessage {
+            state,
+            reason: reason.map(str::to_owned),
+            settings: Some(settings.to_string()),
+            ..SessionMessage::new(RequestId::new_v4(), None, 1)
+        };
+        let helper = helper(&task, None, tool.map(str::to_owned));
+        assert_eq!(helper.title, "reader: count");
+        helper.doing
+    };
+    use SessionMessageState::{Queued, Running, Waiting};
+    assert_eq!(doing(Queued, None, None), "waits to start");
+    assert_eq!(doing(Running, None, None), "thinks");
+    assert_eq!(doing(Running, None, Some("grep")), "uses grep");
+    let failed = Some("provider_error");
+    assert_eq!(doing(Waiting, failed, None), "waits for its helpers");
+    assert_eq!(
+        doing(Waiting, Some("question"), None),
+        "waits for an answer"
     );
 }
