@@ -456,6 +456,7 @@ mod tests {
                     reason: "mutating".into(),
                     args: serde_json::json!({}),
                     person_required: false,
+                    can_always_allow: false,
                 },
             ),
             Some(sid),
@@ -505,6 +506,7 @@ mod tests {
                     reason: "mutating".into(),
                     args: serde_json::json!({}),
                     person_required: false,
+                    can_always_allow: false,
                 },
             ),
             Some(sid),
@@ -544,6 +546,8 @@ mod tests {
             args: serde_json::json!({}),
             created_at: Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         };
         reporter.observe(&Action::PendingPermissions(vec![snapshot]), Some(sid));
         assert_eq!(reporter.state, Some(State::Blocked));
@@ -555,6 +559,7 @@ mod tests {
                     reason: "approval required".into(),
                     args: serde_json::json!({}),
                     person_required: false,
+                    can_always_allow: false,
                 },
             ),
             Some(sid),
@@ -579,6 +584,7 @@ mod tests {
                     reason: "mutating".into(),
                     args: serde_json::json!({}),
                     person_required: false,
+                    can_always_allow: false,
                 },
             ),
             Some(sid),

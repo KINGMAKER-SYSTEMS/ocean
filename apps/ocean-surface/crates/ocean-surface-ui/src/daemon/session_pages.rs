@@ -58,6 +58,14 @@ pub(super) async fn fetch_session(
     Ok(detail)
 }
 
+impl Daemon {
+    /// The title of a chat that is not in the list.
+    pub async fn chat_title(&self, id: &str) -> Option<String> {
+        let detail = fetch_session(&self.url.get_untracked(), id, 1, None).await;
+        detail.ok().map(|detail| detail.title)
+    }
+}
+
 /// Load the turns of one run for read-only display (room work cards): `run`
 /// picks them out once their prompt is among the turns read. The session
 /// belongs to this daemon's owner; nothing here crosses federation.
