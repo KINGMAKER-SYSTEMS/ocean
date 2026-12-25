@@ -100,6 +100,9 @@ mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
+#[cfg(any(test, feature = "test-observe"))]
+pub use git_project::dead_disk;
+pub use git_project::Folder;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;

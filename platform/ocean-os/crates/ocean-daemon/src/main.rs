@@ -10146,32 +10146,27 @@ async fn validate_voice_planner_context(
     {
         return Err("workspace_root is too long for planner minting".into());
     }
-    let project_root = std::fs::canonicalize(&project.workspace_root)
-        .map_err(|_| "registered project root is unavailable".to_string())?;
-    if !project_root.is_dir() {
-        return Err("registered project root is not a directory".into());
-    }
-    let requested = std::fs::canonicalize(context.workspace_root.trim())
-        .map_err(|_| "workspace_root is missing or inaccessible".to_string())?;
-    if !requested.is_dir() {
-        return Err("workspace_root is not a directory".into());
-    }
+    let (root, named) = (&project.workspace_root, context.workspace_root.trim());
+    let look = |named| project_registry::folders_now(runtime, named);
+    let mut folders = look(vec![root.clone(), named.to_owned()]).await;
+    let requested = folders
+        .get(named)
+        .map(|folder| folder.path.clone())
+        .ok_or_else(|| "workspace_root is missing or inaccessible".to_string());
+    let folder = folders
+        .remove(root)
+        .ok_or_else(|| "registered project root is unavailable".to_string())?;
+    let (project_root, requested) = (folder.path, requested?);
 
     let mut allowed = vec![project_root.clone()];
-    let (is_git, _) = ocean_agent::git_head_info(&project_root);
-    if is_git {
+    if folder.is_checkout {
         // Failure is acceptable only for the always-allowed registered main
         // root. A non-main request fails closed.
         match discover_project_worktrees(&project_root.to_string_lossy()).await {
             Ok(worktrees) => {
-                for wt in worktrees {
-                    if wt.prunable {
-                        continue;
-                    }
-                    if let Ok(path) = std::fs::canonicalize(&wt.path) {
-                        allowed.push(path);
-                    }
-                }
+                let live = worktrees.into_iter().filter(|wt| !wt.prunable);
+                let live = look(live.map(|wt| wt.path).collect()).await;
+                allowed.extend(live.into_values().map(|folder| folder.path));
             }
             Err(err) if requested != project_root => return Err(err),
             Err(_) => {}

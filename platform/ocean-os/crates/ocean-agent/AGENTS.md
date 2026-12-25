@@ -514,7 +514,10 @@ transcripts by session id.
   thread of its own: what says nothing for 3 seconds is left out until it answers, and
   those that wait behind it get more threads, so a dead disk takes nothing away from the
   others. It still blocks for that long, so call it off the async threads, and never at
-  the start of the daemon. What was not heard of is not gone. A
+  the start of the daemon. What was not heard of is not gone. Whoever else wants to know
+  something about the folder of a chat or a project (whether it is there, its branch) asks
+  `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
+  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
   `ProjectIndex` is made for the folders that somebody asks about and does not look again.
   `delete_project` lets the chats of the folder keep all notes that they could use, when
   another project is registered for the same folder. Extension scope and the folder of a voice

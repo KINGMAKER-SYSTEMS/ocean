@@ -2,11 +2,14 @@
 //! slow Git put another `git` into the PATH of this process, so each test here
 //! holds the lock that they hold.
 
+use std::collections::HashMap;
+
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
 };
 use http_body_util::BodyExt as _;
+use ocean_agent::dead_disk::DeadDisk;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
@@ -173,4 +176,39 @@ async fn a_registered_folder_inside_a_repository_still_owns_its_chats() {
         let scope = crate::resolved_lifecycle_project_id(&state, named, &part);
         assert_eq!(scope, Ok(Some(expected)));
     }
+}
+
+/// Nobody asks Git or the folder itself for the branch of a project whose disk does not
+/// answer: whoever does that waits for ever, and with the daemon's threads the daemon.
+#[tokio::test]
+async fn a_project_on_a_disk_that_does_not_answer_is_listed_without_its_branch() {
+    let _git = process_env_guard_async().await;
+    let temp = tempfile::tempdir().unwrap();
+    let state = crate::tests::fake_convene_state(&temp);
+    let folders = ["app", "silent-app"].map(|name| temp.path().join(name));
+    let [app, silent] = folders.map(|folder| chat_in_repository(&state, &folder));
+    let listed = async || {
+        let (status, page) = send(&state, "GET", "/v1/projects", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let projects = page["projects"].as_array().unwrap().clone().into_iter();
+        let branch = |project: Value| {
+            let folder = project["workspace_root"].as_str().unwrap().to_owned();
+            (folder, project["git_branch"].is_string())
+        };
+        projects.map(branch).collect::<HashMap<_, _>>()
+    };
+    // Both have the same address, so one of them stands for the project.
+    let mut git = std::process::Command::new("git");
+    let git = git.arg("-C").arg(&silent);
+    let status = git.args(["remote", "set-url", "origin", "https://example.com/other"]);
+    assert!(status.status().unwrap().success());
+    let all = [(app.clone(), true), (silent.clone(), true)];
+    assert_eq!(listed().await, HashMap::from(all));
+
+    let disk = DeadDisk::with("/silent-app");
+    let without = HashMap::from([(app, true), (silent, false)]);
+    for _ in 0..2 {
+        assert_eq!(listed().await, without);
+    }
+    assert_eq!(disk.looks().0, 1);
 }
