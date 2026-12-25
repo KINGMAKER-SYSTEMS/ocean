@@ -291,6 +291,8 @@ mod voice_stt_fallback_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/tts_chain.rs"]
 mod voice_tts_chain_tests;
+/// The wall that records what the commands of the factory do.
+mod walls;
 /// Ends a supervised daemon that hangs, so that its supervisor starts a new one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod watchdog;
@@ -1345,6 +1347,7 @@ async fn serve() -> anyhow::Result<()> {
     .await;
     let undo_store = undo::open();
     let usage = usage::Usage::start(&session_config_dir);
+    let walls = walls::Recorder::new(&settings, &session_config_dir, listeners.ports());
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
@@ -1357,7 +1360,8 @@ async fn serve() -> anyhow::Result<()> {
             .with_code_indexes(
                 ocean_providers::default_state_dir()
                     .map(|state| ocean_store::places::code_indexes(&state)),
-            ),
+            )
+            .with_factory_wall(walls.as_ref().map(walls::Recorder::wall)),
     );
     // Reconcile before intake, under listener and session-store custody.
     for error in runtime.interrupt_unfinished_turns() {
@@ -1622,6 +1626,7 @@ async fn serve() -> anyhow::Result<()> {
         undo_store.clone(),
         state.shutdown.clone(),
     ));
+    let recording = walls.map(walls::Recorder::start);
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp
@@ -1884,6 +1889,9 @@ async fn serve() -> anyhow::Result<()> {
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
     usage.finish().await;
+    if let Some(recording) = recording {
+        recording.finish().await;
+    }
     // Last, because the connections to tool servers go on until now.
     ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;

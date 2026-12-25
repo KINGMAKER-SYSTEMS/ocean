@@ -1,6 +1,6 @@
-//! Which folders hold credentials, besides the files that
-//! [`ocean_core::private_files`] knows by their names. The daemon's file routes
-//! refuse them, and the undo record never copies them.
+//! Whether a path leads into one of the private folders that
+//! [`ocean_core::private_files`] names. The daemon's file routes refuse them, and
+//! the undo record never copies them.
 
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -8,23 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use ocean_core::private_files::fold_case;
-
-/// Folders under home whose whole contents are private.
-pub const PRIVATE_FOLDERS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".config/gcloud",
-    ".config/gh",
-    ".config/anthropic",
-    ".codex",
-    ".claude",
-    ".kube",
-    ".docker",
-    ".local/state/ocean",
-    "Library/Keychains",
-];
+use ocean_core::private_files::{fold_case, PRIVATE_FOLDERS};
 
 /// Resolve `path` one component at a time like `canonicalize`, but carry on
 /// past components that are missing, including a dangling symlink's target.

@@ -76,6 +76,11 @@ transcripts by session id.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
   and `cargo test --locked -p ocean-daemon --test settings_problems`.
+- `src/walls.rs` puts the wall that the daemon hands over with `with_factory_wall`
+  around the commands of factory turns, each with the folder of the turn as its
+  project, and has `WallRecord`, which the daemon writes and `ocean doctor walls` reads.
+  `[walls]` offers only `off` and `record`: a wall may block once every start site has
+  one. Verify with `cargo test --locked -p ocean-agent walls`.
 - `src/undo.rs` decides which turns the runtime records for undo: all but factory
   turns, under the session id and the request id. The recorder is also the edit
   tools' `mutation_sink`. `undo_with_lease` takes turns back while no turn can run

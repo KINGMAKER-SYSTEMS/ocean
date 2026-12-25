@@ -30,7 +30,7 @@ use crate::{
         AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
         DeleteGuardSection, GithubSection, McpSection, OffshoreSection, ProjectCompatibility,
         ProjectMcpApproval, StorageSection, TitlesSection, VoiceSection, VoiceSttConfig,
-        VoiceTtsConfig, WebSearchConfig,
+        VoiceTtsConfig, WallsSection, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -38,7 +38,7 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 18] = [
+const SECTIONS: [&str; 19] = [
     "alerts",
     "browser",
     "code",
@@ -56,6 +56,7 @@ const SECTIONS: [&str; 18] = [
     "storage",
     "titles",
     "voice",
+    "walls",
     "web_search",
 ];
 const MCP_SERVER: &str = "mcp.server";
@@ -362,6 +363,9 @@ impl<'d> Reader<'d> {
             alerts: self.table_or_default("alerts", |_: &AlertsSection| Ok(())),
             code: self
                 .table("code", |_: &CodeSection| Ok(()))
+                .unwrap_or_default(),
+            walls: self
+                .table("walls", |_: &WallsSection| Ok(()))
                 .unwrap_or_default(),
             mcp,
             project_compatibility: grants,
@@ -805,6 +809,7 @@ match = ["silent"]
             ("[voice]\nspeech = 1", "voice"),
             ("[offshore]\nssh_host = \"h\"", "offshore"),
             ("[web_search]\nproviders = 1", "web_search"),
+            ("[walls]\nfactory = \"block\"", "walls"),
             ("[[hooks.Stop]]\ncommand = \" \"", "hooks.Stop"),
             ("[[hooks.Stopp]]\ncommand = \"x\"", "hooks"),
             ("[[hooks.Stop]]\ncommand = \"./x\"", "hooks.Stop"),

@@ -376,3 +376,69 @@ async fn the_command_of_a_program_ends_with_its_turn() {
     let jobs = daemon.get("/v1/jobs").await.unwrap();
     assert_eq!(jobs["jobs"], json!([]));
 }
+
+/// Only macOS can record, and the log of the system that this reads is that of a
+/// machine of GitHub.
+#[tokio::test]
+async fn a_wall_that_records_changes_no_command_and_counts_what_it_did() {
+    let records = cfg!(target_os = "macos");
+    if records && std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return;
+    }
+    let fixture = Fixture::new().await;
+    let settings = "[walls]\nfactory = \"record\"\n";
+    std::fs::write(fixture.root.join("config/ocean.toml"), settings).unwrap();
+    let project = fixture.root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let daemon = fixture.daemon().await;
+    let record = || {
+        let walls = folders(&fixture.root.join(".local/state/ocean/walls"), 1);
+        let text = std::fs::read(walls.first()?.join("record.json")).ok()?;
+        serde_json::from_slice::<Value>(&text).ok()
+    };
+    let turn = async |number: usize| {
+        let command = format!(
+            "mkdir -p ../outside && echo $((1000 + {number}))-printed > ../outside/file && \
+             cat ../outside/file; ps -p $$ > /dev/null && echo $((40 + 2))-ps; false | cat"
+        );
+        let body = json!({
+            "prompt": format!("RUN{}END", json!([{ "command": command }])),
+            "cwd": project,
+            "client_type": "factory",
+        });
+        let turn = send(&daemon, "/v1/agent/turns", body).await;
+        wait_until_completed(&daemon, turn["session_id"].as_str().unwrap()).await;
+        let asked = fixture.asked();
+        for part in [&format!("{}-printed", 1000 + number), "42-ps"] {
+            assert!(asked.contains(part), "{part}: {asked}");
+        }
+    };
+    turn(0).await;
+    if !records {
+        let record = wait_for("the record", async || record()).await;
+        assert!(record["problem"].is_string(), "{record}");
+        return;
+    }
+    // `log stream` needs a moment, and the daemon saves twice a minute.
+    for number in 1..60 {
+        turn(number).await;
+        sleep(Duration::from_secs(2)).await;
+        let Some(record) = record() else {
+            continue;
+        };
+        assert_eq!(record["problem"], Value::Null);
+        assert!(record["until"].is_string(), "{record}");
+        let deeds = record["deeds"].as_array().unwrap();
+        let has = |what: &str, whom: &str| {
+            deeds
+                .iter()
+                .any(|deed| deed["what"] == what && deed["whom"] == whom)
+        };
+        if has("write", "~/outside") && has("start", "/bin/ps") {
+            assert!(!has("write", "~/project"), "{record}");
+            assert!(!has("write", "~/.local/state"), "{record}");
+            return;
+        }
+    }
+    panic!("nothing was counted: {:?}", record());
+}

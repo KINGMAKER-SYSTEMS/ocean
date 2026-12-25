@@ -19,15 +19,12 @@ use serde::{Deserialize, Serialize};
 use super::rules::{
     decide, one_file_refusal, rsync_destination, Call, Decision, Program, Protected, Refusal,
 };
+use super::{CLAIMS, GUARDS, RECORD};
 
 /// Names inside a guard folder.
 pub(super) const MARKER: &str = "ocean-delete-guard";
 pub(super) const SETTINGS: &str = "settings.json";
 pub(super) const TEST_FOLDER: &str = "self-test";
-/// Names inside `<state>/ocean`.
-pub(super) const GUARDS: &str = "delete-guard";
-pub(super) const RECORD: &str = "delete-guard.jsonl";
-pub(super) const CLAIMS: &str = "one";
 
 pub(super) const VAR_CALL: &str = "OCEAN_GUARD_CALL";
 pub(super) const VAR_STARTED: &str = "OCEAN_GUARD_STARTED";
