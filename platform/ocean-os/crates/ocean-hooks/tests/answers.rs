@@ -271,8 +271,6 @@ async fn a_stop_hook_keeps_the_model_at_work_with_its_own_words() {
         format!("{}; echo go >&2; exit 2", says(json!({"continue": false}))),
         "exit 2".into(),
         "echo go".into(),
-        // The shell says so, and also ends with 2 where it is dash.
-        "echo 'sh: 0: cannot open x: No such file' >&2; exit 2".into(),
     ] {
         assert_eq!(ask(&script, stop()).await.block, None, "{script}");
     }
@@ -280,6 +278,46 @@ async fn a_stop_hook_keeps_the_model_at_work_with_its_own_words() {
     assert!(long.block.unwrap().ends_with("[cut]"));
     let long = says(json!({"decision": "block", "reason": "x".repeat(9000)}));
     assert_eq!(ask(&long, stop()).await.block.unwrap().len(), 9000);
+}
+
+#[tokio::test]
+async fn a_stop_hook_without_its_script_fails_and_one_that_names_a_missing_file_does_not() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name).display().to_string();
+    let hook = |script: &str, more: &str| HookCommand {
+        args: vec![path(script), more.into()],
+        ..HookCommand::new("/bin/sh")
+    };
+
+    // Not every shell ends with 2 then, so each message also comes from a script.
+    let lost = ask_all(vec![hook("nowhere.sh", "")], stop()).await;
+    assert_eq!((lost.block, lost.runs[0].result), (None, RunResult::Failed));
+    let script = path("check.sh");
+    for message in [
+        format!("sh: 0: cannot open {script}: No such file"),
+        format!("sh: 0: Can't open {script}"),
+        format!("python3: can't open file '{script}': [Errno 2] No such file or directory"),
+        format!("Can't open perl script \"{script}\": No such file or directory"),
+    ] {
+        let text = format!("cat >&2 <<'END'\n{message}\nEND\nexit 2\n");
+        std::fs::write(&script, text).unwrap();
+        let verdict = ask_all(vec![hook("check.sh", "")], stop()).await;
+        assert_eq!(verdict.block, None, "{message}");
+        assert_eq!(verdict.runs[0].result, RunResult::Failed, "{message}");
+    }
+
+    for message in [
+        "1 test failed\nENOENT: no such file or directory, open fixtures/a.json\nFix it first."
+            .to_owned(),
+        "ls: fixtures/a.json: No such file or directory".into(),
+        format!("{script}: 3: cannot open fixtures/a.json: No such file"),
+        format!("1 test failed\ncannot open {script}: No such file"),
+    ] {
+        let text = format!("cat >&2 <<'END'\n{message}\nEND\nexit 2\n");
+        std::fs::write(&script, text).unwrap();
+        let verdict = ask_all(vec![hook("check.sh", "fixtures")], stop()).await;
+        assert_eq!(verdict.block, Some(message));
+    }
 }
 
 /// A test suite may decide whether the turn can end.

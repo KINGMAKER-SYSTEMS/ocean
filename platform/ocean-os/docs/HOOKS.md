@@ -365,6 +365,9 @@ its `additionalContext`.
 `stop_hook_active` is `true` when such a message started the current round, and
 one turn goes on at most four times. An answer without a reason lets the turn end.
 
+Some shells, Python and Perl also end with exit code 2 when they cannot open their script.
+If that is all a `Stop` hook wrote, it has failed, and the turn ends.
+
 `Stop` hooks are older than the others and keep two liberties: they get the daemon's
 whole environment, and a program that they leave running goes on.
 
@@ -385,5 +388,6 @@ that it started is stopped. A daemon that has to end at once stops its hooks as 
   `StopFailure` and `Interrupt`.
 - Output that starts with `{` and does not end with `}` is a failure here, and plain text
   there.
+- A `Stop` hook whose script cannot be opened is a failure here, also with exit code 2.
 - Ocean hides the oldest messages from a model whose window is full, without a summary and
   without `PreCompact`.

@@ -114,10 +114,7 @@ pub(crate) fn read(
             Ok(output.said(event))
         }
         (Some(2), printed) => {
-            // A shell that does not find its script ends with 2 as well.
-            let lost = stderr.to_lowercase();
-            let lost = lost.contains("no such file") || lost.contains("can't open");
-            if event == HookEvent::Stop && stdout.is_empty() && lost {
+            if event == HookEvent::Stop && stdout.is_empty() && lost_its_script(hook, &stderr) {
                 return Err(failure());
             }
             let output = printed.and_then(Result::ok).unwrap_or_default();
@@ -131,6 +128,22 @@ pub(crate) fn read(
         (_, Some(Ok(output))) if hook.on_failure == OnFailure::Continue => Ok(output.said(event)),
         _ => Err(failure()),
     }
+}
+
+/// Whether an interpreter says that it cannot open the script in `args`. Some shells,
+/// Python and Perl end with 2 then, which is no answer. A program that does run can
+/// name other files that are missing, so only this one line about an argument counts.
+fn lost_its_script(hook: &HookCommand, stderr: &str) -> bool {
+    let opened = ["cannot open ", "can't open ", "Can't open "]
+        .iter()
+        .find_map(|says| stderr.split_once(says));
+    let Some((_, opened)) = opened.filter(|_| !stderr.contains('\n')) else {
+        return false;
+    };
+    let (file, _) = opened.split_once(": ").unwrap_or((opened, ""));
+    let file = file.trim_end_matches(['\'', '"']);
+    let mut args = hook.args.iter().filter(|arg| !arg.is_empty());
+    args.any(|arg| file.ends_with(arg.as_str()))
 }
 
 impl Output {
