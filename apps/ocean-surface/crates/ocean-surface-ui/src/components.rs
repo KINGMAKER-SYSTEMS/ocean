@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
-use crate::daemon::{Daemon, PinnedWidget};
+use crate::approvals::{Answer, Approvals};
+use crate::daemon::{Daemon, PendingPermission, PinnedWidget};
+use crate::device::Feature;
 use crate::host::{classify_link_target, LinkTarget};
 
 mod interactive_plot;
@@ -1469,7 +1471,7 @@ fn ConfirmView(component_id: String, kind_props: Value, daemon: Daemon) -> impl 
 fn MapView(component_id: String, kind_props: Value, daemon: Daemon) -> impl IntoView {
     let dom_id = format!("ocean-map-{}", sanitize_id(&component_id));
     let maps_key = daemon.maps_key;
-    let on_device = daemon.on_device;
+    let device = daemon.device;
     let maps_map_id = daemon.maps_map_id;
 
     // Selection callback → component event back to the agent. JS calls it with
@@ -1513,10 +1515,10 @@ fn MapView(component_id: String, kind_props: Value, daemon: Daemon) -> impl Into
                 when=move || !maps_key.get().trim().is_empty()
                 fallback=move || view! {
                     <div class="component-fallback">
-                        {move || if on_device.get() {
-                            "Maps are not available on this device."
-                        } else {
+                        {move || if device.offers(Feature::Maps) {
                             "map unavailable — Maps API key not configured"
+                        } else {
+                            "Maps are not available on this device."
                         }}
                     </div>
                 }
@@ -1785,7 +1787,7 @@ pub fn DeviceNotice(notice: RwSignal<Option<String>>) -> impl IntoView {
 /// (write / edit / bash) BLOCKS until the operator posts a decision. The daemon
 /// emits a `permission_request` on the control stream; `Daemon` collects them in
 /// `pending_permissions`. This renders one prominent card per pending request —
-/// stacked, oldest first — each with Approve / Deny. Clicking POSTs the decision
+/// stacked, oldest first, by [`Approvals`]. Clicking an answer POSTs the decision
 /// and clears the card; a decision made elsewhere (e.g. the TUI) clears it via
 /// the `permission_decision` frame. A pending request blocks the turn, so the
 /// stack is fixed at the bottom of the viewport above the composer and can't be
@@ -1793,6 +1795,9 @@ pub fn DeviceNotice(notice: RwSignal<Option<String>>) -> impl IntoView {
 #[component]
 pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
     let view = daemon.permission_view;
+    let last = daemon.last_answer;
+    let (device, session_id, title) = (daemon.device, daemon.session_id, daemon.session_title);
+    let asks = move |_| device.is_on().then(|| title.get());
     let daemon = StoredValue::new(daemon);
 
     // TASK-69: the "couldn't refresh" affordance. When the snapshot is
@@ -1826,77 +1831,16 @@ pub fn PermissionPrompts(daemon: Daemon) -> impl IntoView {
                 }
             }}
         </Show>
-        <Show when=move || view.with(|v| !v.cards().is_empty())>
-            <div class="ocean-perms" role="region" aria-label="permission requests">
-                <For
-                    each=move || view.with(|v| v.cards().to_vec())
-                    key=|p| p.permission_id.clone()
-                    children=move |p| {
-                        let allow_id = p.permission_id.clone();
-                        let deny_id = p.permission_id.clone();
-                        let deciding = p.deciding;
-                        // A card raised by another surface (no local decision
-                        // token bound to its request) is read-only here: this
-                        // surface can't produce the token the daemon's gate
-                        // requires, so the buttons disable and `decide_permission`
-                        // refuses regardless (TASK-44, finding 4).
-                        let actionable = p.actionable;
-                        view! {
-                            <div
-                                class="ocean-perm"
-                                class:is-deciding=move || deciding
-                                class:is-readonly=move || !actionable
-                                class:needs-person=p.person_required
-                            >
-                                <div class="ocean-perm__head">
-                                    <span class="ocean-perm__badge">"permission"</span>
-                                    <span class="ocean-perm__tool">{p.tool}</span>
-                                </div>
-                                <div class="ocean-perm__reason">{p.reason}</div>
-                                {(!p.details.is_empty()).then(|| view! {
-                                    <div class="ocean-perm__args">{call_details(p.details)}</div>
-                                })}
-                                {(!actionable).then(|| view! {
-                                    <p class="ocean-perm__note">
-                                        "Awaiting a decision from the surface that started this turn."
-                                    </p>
-                                })}
-                                <Show when=move || actionable>
-                                    <div class="ocean-perm__actions">
-                                        <button
-                                            class="ocean-perm__deny"
-                                            type="button"
-                                            disabled=deciding
-                                            on:click={
-                                                let deny_id = deny_id.clone();
-                                                move |_| daemon.with_value(|d| {
-                                                    d.decide_permission(deny_id.clone(), false, false)
-                                                })
-                                            }
-                                        >
-                                            "Deny"
-                                        </button>
-                                        <button
-                                            class="ocean-perm__approve"
-                                            type="button"
-                                            disabled=deciding
-                                            on:click={
-                                                let allow_id = allow_id.clone();
-                                                move |_| daemon.with_value(|d| {
-                                                    d.decide_permission(allow_id.clone(), true, true)
-                                                })
-                                            }
-                                        >
-                                            {move || if deciding { "…" } else { "Approve" }}
-                                        </button>
-                                    </div>
-                                </Show>
-                            </div>
-                        }
-                    }
-                />
-            </div>
-        </Show>
+        <Approvals
+            cards=move || view.with(|v| v.cards().to_vec())
+            last=last
+            place=session_id
+            asks=asks
+            can_answer=move |card| daemon.with_value(|d| d.can_answer(&card))
+            on_answer=move |(card, answer): (PendingPermission, Answer)| daemon.with_value(|d| {
+                d.decide_permission(card.permission_id, answer, true)
+            })
+        />
     }
 }
 
@@ -2026,28 +1970,6 @@ mod tests {
             2,
             "click and keydown both call the row_clicked dispatcher"
         );
-    }
-
-    /// The buttons follow the last line, so no part of a call that needs a person
-    /// is out of sight without a sign, and they come after its text.
-    #[test]
-    fn a_call_that_needs_a_person_is_shown_whole_above_its_buttons() {
-        let source = include_str!("components.rs");
-        let (_, card) = source
-            .split_once("class:needs-person=p.person_required")
-            .unwrap();
-        let (call, buttons) = card.split_once(r#"class="ocean-perm__actions""#).unwrap();
-        assert!(call.contains("{call_details(p.details)}"));
-        assert!(buttons.contains("d.decide_permission(allow_id.clone(), true, true)"));
-
-        let css = include_str!("../../../styles/transcript.css");
-        for (selector, style) in [
-            (".needs-person .ocean-perm__args {", "max-height: none;"),
-            (".needs-person button {", "needs-person-buttons 1s step-end"),
-        ] {
-            let (_, rule) = css.split_once(selector).unwrap();
-            assert!(rule.split_once('}').unwrap().0.contains(style));
-        }
     }
 
     #[test]

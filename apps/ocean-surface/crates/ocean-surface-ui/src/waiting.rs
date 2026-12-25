@@ -1,0 +1,175 @@
+//! "Waiting for you": the questions of every chat and room, on top of the chat
+//! list of a connected device.
+
+use leptos::prelude::*;
+
+use crate::daemon::{Daemon, PermissionSnapshot, SessionSummary};
+use crate::rooms::{Room, Rooms};
+use crate::sessions::fmt_relative_time;
+
+/// Where a question was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedIn {
+    Chat { id: String, title: String },
+    Room { key: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitingRow {
+    permission_id: String,
+    /// None if nothing here can show the question.
+    asked_in: Option<AskedIn>,
+    title: String,
+    tool: String,
+    detail: String,
+    since: String,
+}
+
+/// The questions that wait, the oldest first.
+fn waiting_rows(
+    waiting: &[PermissionSnapshot],
+    sessions: &[SessionSummary],
+    rooms: &[Room],
+) -> Vec<WaitingRow> {
+    let mut rows: Vec<_> = waiting
+        .iter()
+        .map(|one| {
+            let chat = one.session_id.as_ref().map(|id| {
+                let summary = sessions.iter().find(|session| session.id == *id);
+                let title = summary.map(|session| session.title.trim().to_string());
+                AskedIn::Chat {
+                    id: id.clone(),
+                    title: title
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| "Untitled chat".into()),
+                }
+            });
+            let room = one.room.clone().map(|key| AskedIn::Room { key });
+            let asked_in = room.or(chat);
+            let title = match &asked_in {
+                Some(AskedIn::Chat { title, .. }) => title.clone(),
+                Some(AskedIn::Room { key }) => {
+                    let room = rooms.iter().find(|room| room.id == *key);
+                    format!("#{}", room.map_or(key, |room| &room.name))
+                }
+                None => "Unknown chat".into(),
+            };
+            WaitingRow {
+                permission_id: one.permission_id.clone(),
+                asked_in,
+                title,
+                tool: one.tool.clone(),
+                detail: one.details.first().cloned().unwrap_or_default(),
+                since: one.created_at.clone(),
+            }
+        })
+        .collect();
+    rows.sort_by(|one, other| one.since.cmp(&other.since));
+    rows
+}
+
+/// A tap leads to the question itself. A row has no Allow, because it does not
+/// show everything.
+#[component]
+pub fn WaitingForYou(daemon: Daemon, rooms: Rooms, on_open: Callback<AskedIn>) -> impl IntoView {
+    let device = daemon.device;
+    let (waiting, sessions) = (daemon.permission_list, daemon.session_list);
+    let rows = Memo::new(move |_| {
+        if !device.is_on() {
+            return Vec::new();
+        }
+        waiting.with(|waiting| {
+            sessions.with(|sessions| {
+                rooms
+                    .list
+                    .with(|rooms| waiting_rows(waiting, sessions, rooms))
+            })
+        })
+    });
+    // The names of rooms are loaded with the Rooms page, which may be closed.
+    Effect::new(move |_| {
+        let unnamed = rows.with(|rows| {
+            rows.iter()
+                .any(|row| matches!(row.asked_in, Some(AskedIn::Room { .. })))
+        });
+        if unnamed && !rooms.rooms_loaded.get_untracked() {
+            rooms.fetch_rooms_silent();
+        }
+    });
+    view! {
+        <Show when=move || !rows.with(Vec::is_empty)>
+            <section class="waiting" aria-label="Waiting for you">
+                <h3 class="waiting__title">"Waiting for you"</h3>
+                <For
+                    each=move || rows.get()
+                    key=|row| format!("{row:?}")
+                    children=move |row| {
+                        let asked_in = row.asked_in.clone();
+                        view! {
+                            <button
+                                class="waiting__row"
+                                type="button"
+                                disabled=asked_in.is_none()
+                                on:click=move |_| if let Some(asked_in) = asked_in.clone() {
+                                    on_open.run(asked_in);
+                                }
+                            >
+                                <span class="waiting__chat">{row.title}</span>
+                                <span class="waiting__since">{fmt_relative_time(&row.since)}</span>
+                                <span class="waiting__call">
+                                    <span class="waiting__tool">{row.tool}</span>
+                                    {row.detail}
+                                </span>
+                            </button>
+                        }
+                    }
+                />
+            </section>
+        </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn question(id: &str, session: &str, room: Option<&str>, since: &str) -> PermissionSnapshot {
+        serde_json::from_value(json!({
+            "permission_id": id,
+            "session_id": session,
+            "tool": "bash",
+            "args": { "command": "cargo test", "timeout": 60 },
+            "created_at": since,
+            "room": room,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn each_row_names_its_chat_or_room_and_the_oldest_is_first() {
+        let sessions: Vec<SessionSummary> =
+            serde_json::from_value(json!([{ "id": "s1", "title": "Fix the build" }])).unwrap();
+        let rooms: Vec<Room> =
+            serde_json::from_value(json!([{ "id": "k1", "name": "studio" }])).unwrap();
+        let waiting = [
+            question("p3", "s9", None, "2026-12-24T10:03:00Z"),
+            question("p2", "a1", Some("k1"), "2026-12-24T10:02:00Z"),
+            question("p1", "s1", None, "2026-12-24T10:01:00Z"),
+        ];
+        let rows = waiting_rows(&waiting, &sessions, &rooms);
+        let titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, ["Fix the build", "#studio", "Untitled chat"]);
+        assert_eq!(rows[0].detail, "command: cargo test");
+        assert_eq!(rows[1].asked_in, Some(AskedIn::Room { key: "k1".into() }));
+
+        // The next snapshot has one answered and one new.
+        let waiting = [
+            question("p4", "s1", None, "2026-12-24T10:04:00Z"),
+            question("p2", "a1", Some("k1"), "2026-12-24T10:02:00Z"),
+        ];
+        let rows = waiting_rows(&waiting, &sessions, &rooms);
+        let ids: Vec<_> = rows.iter().map(|row| row.permission_id.as_str()).collect();
+        assert_eq!(ids, ["p2", "p4"]);
+    }
+}

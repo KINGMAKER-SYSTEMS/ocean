@@ -1329,6 +1329,11 @@ one-time code and a yes from the owner:
 
 A device that is not connected gets to `/connect` from every page of the app.
 
+On a device the app shows only what the device may do. Tap the middle of the header for
+the chats, with every question that waits for you on top. If Ocean does not answer, what
+is on screen stays, and a line says so until Ocean answers again. "Disconnect this
+device" in the menu ends the connection from the device's side.
+
 Every connected device can read chats, rooms, projects, models, waiting approvals
 and live events, mark a room as read, stop work and answer approvals. It answers
 for work that was started anywhere, room agents included: allow once, always allow

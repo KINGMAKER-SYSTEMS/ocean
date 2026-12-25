@@ -37,7 +37,9 @@ use crate::agent_events_reset::{
     decide_agent_stream_error, describe_reset, reset_frame_data, AgentStreamErrorAction,
     AgentStreamItem, AGENT_EVENTS_RESET_EVENT,
 };
+use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
+use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
@@ -227,12 +229,21 @@ pub(crate) struct ProxyConfig {
     tldraw_sync_uri: String,
     /// Only Ocean's door for connected devices sends this.
     #[serde(default)]
-    device: Option<serde::de::IgnoredAny>,
+    device: Option<ConnectedDevice>,
+    /// The computer that Ocean runs on, beside `device`.
+    #[serde(default)]
+    computer: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ConnectedDevice {
+    name: String,
+    send: bool,
 }
 
 /// Resolved before mounting either native view.
 pub(crate) enum NativeBootstrap {
-    Proxy(ProxyConfig),
+    Proxy(Box<ProxyConfig>),
     Direct(String),
 }
 
@@ -253,7 +264,7 @@ impl NativeBootstrap {
     ) -> Option<Self> {
         // The proxy budget covers both receiving headers and reading the JSON body.
         if let Some(config) = native_endpoint_before_timeout(proxy_config, start_timeout()).await {
-            return Some(Self::Proxy(config));
+            return Some(Self::Proxy(Box::new(config)));
         }
         // Start a fresh budget when we invoke the shell.
         native_endpoint_before_timeout(shell_endpoint, start_timeout())
@@ -276,24 +287,15 @@ async fn fetch_proxy_config() -> Option<ProxyConfig> {
     let response = Request::get("/api/config").send().await.ok()?;
     if response.status() == 401 {
         let refusal: Value = response.json().await.ok()?;
-        let location = web_sys::window()?.location();
-        let here = location.href().ok()?;
-        let here = here.strip_prefix(&location.origin().ok()?)?;
-        location.replace(&connect_page(&refusal, here)?).ok()?;
-        // Nothing here can go on without it.
-        std::future::pending::<()>().await;
+        if leave_if_not_connected(&refusal) {
+            // Nothing here can go on without it.
+            std::future::pending::<()>().await;
+        }
     }
     if !response.ok() {
         return None;
     }
     response.json().await.ok()
-}
-
-/// Where a device that is not connected to Ocean goes from the page `here`, and
-/// comes back from. Other servers refuse with another error.
-fn connect_page(refusal: &Value, here: &str) -> Option<String> {
-    let next = percent_encode_query_component(here);
-    (refusal["error"] == "device_not_connected").then(|| format!("/connect?next={next}"))
 }
 
 /// A component interaction event sent from the client to the daemon.
@@ -1135,13 +1137,12 @@ pub struct RequestSnapshot {
     pub finished_at: Option<String>,
 }
 
-/// Pending cross-session permission metadata from `GET /v1/permissions`.
-/// Deliberately omits the daemon's raw `args` payload: the Island is a compact
-/// read-only signal, while the focused transcript permission card remains the
-/// detail and decision authority.
+/// A question that waits for an answer, from `GET /v1/permissions`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PermissionSnapshot {
     pub permission_id: String,
+    /// Empty from an older daemon.
+    #[serde(default)]
     pub request_id: String,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -1149,8 +1150,74 @@ pub struct PermissionSnapshot {
     pub tool: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, rename = "args", deserialize_with = "read_details")]
+    pub details: Vec<String>,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub person_required: bool,
+    #[serde(default)]
+    pub can_always_allow: bool,
+    /// The key of the room whose agent asks.
+    #[serde(default)]
+    pub room: Option<String>,
+}
+
+fn read_details<'de, D: serde::Deserializer<'de>>(args: D) -> Result<Vec<String>, D::Error> {
+    Value::deserialize(args).map(|args| detail_lines(&args))
+}
+
+impl PermissionSnapshot {
+    pub(crate) fn into_card(self, session_id: &str) -> PendingPermission {
+        PendingPermission {
+            permission_id: self.permission_id,
+            session_id: session_id.to_string(),
+            tool: self.tool,
+            reason: self.reason,
+            details: self.details,
+            person_required: self.person_required,
+            can_always_allow: self.can_always_allow,
+            deciding: false,
+            // Decision authority is resolved per card from the request;
+            // `actionable` is stamped from the local authority map on apply
+            // (TASK-44, finding 4).
+            request_id: Some(self.request_id).filter(|id| !id.is_empty()),
+            actionable: false,
+        }
+    }
+}
+
+/// The questions that wait now, newest first, whoever started the work.
+pub(crate) async fn waiting_permissions(base: &str) -> Result<Vec<PermissionSnapshot>, String> {
+    #[derive(Deserialize)]
+    struct PermissionsResponse {
+        ok: bool,
+        #[serde(default)]
+        permissions: Vec<PermissionSnapshot>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let url = format!("{}/v1/permissions", base.trim_end_matches('/'));
+    let response = in_time(Request::get(&url).send())
+        .await
+        .ok_or("permission snapshot failed: no answer")?;
+    if !response.ok() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "permission snapshot rejected: {}",
+            concise_error(&text)
+        ));
+    }
+    let response: PermissionsResponse = response
+        .json()
+        .await
+        .map_err(|error| format!("permission snapshot decode failed: {error}"))?;
+    if !response.ok {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "permission snapshot failed".into()));
+    }
+    Ok(response.permissions)
 }
 
 /// One bounded transcript-history match from the daemon-owned Recall search.
@@ -1203,6 +1270,8 @@ pub struct PendingPermission {
     pub details: Vec<String>,
     /// Only a person who saw the details may allow this one.
     pub person_required: bool,
+    /// One answer can cover later calls of this tool until the run ends.
+    pub can_always_allow: bool,
     /// True once a decision POST is in flight, so the buttons can disable.
     pub deciding: bool,
     /// The daemon request id that raised this gate. The daemon mints
@@ -1213,10 +1282,10 @@ pub struct PendingPermission {
     /// never be replayed against an earlier turn's gate (TASK-44, finding 4).
     pub request_id: Option<String>,
     /// True when THIS surface holds the decision token bound to `request_id`
-    /// (it submitted the originating turn). A card raised by another surface —
-    /// or one whose request has no local token — is non-actionable: the buttons
-    /// render read-only and `decide_permission` refuses to POST, so no
-    /// wrong/unbound token ever reaches the daemon (TASK-44, finding 4).
+    /// (it submitted the originating turn). Any other card is read-only and
+    /// `decide_permission` refuses to POST, so no wrong/unbound token ever
+    /// reaches the daemon (TASK-44, finding 4). A connected device answers
+    /// without a token: see `Daemon::can_answer`.
     pub actionable: bool,
 }
 
@@ -1448,6 +1517,8 @@ enum ControlEvent {
         args: Value,
         #[serde(default)]
         person_required: bool,
+        #[serde(default)]
+        can_always_allow: bool,
     },
     PermissionDecision {
         #[serde(default)]
@@ -2322,8 +2393,10 @@ pub struct Daemon {
     /// Google Maps JS API key from /api/config, used by the map component to
     /// load the Maps script. Empty until bootstrap (and when no key is set).
     pub maps_key: RwSignal<String>,
-    /// This is a connected device, which has no maps.
-    pub on_device: RwSignal<bool>,
+    /// Set where this app runs on a connected device.
+    pub device: Device,
+    /// How the last question on a connected device ended.
+    pub last_answer: LastAnswer,
     /// Map ID for the map's visual style (from /api/config).
     pub maps_map_id: RwSignal<String>,
     /// Default LiveKit room id for Ocean collaboration surfaces.
@@ -2858,52 +2931,6 @@ enum SteeringOutcomeStatusWire {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct PermissionsResponse {
-    ok: bool,
-    #[serde(default)]
-    permissions: Vec<PermissionStatusWire>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct PermissionStatusWire {
-    permission_id: String,
-    /// Originating request/turn id (`PermissionStatus::request_id`). Required on
-    /// the wire from a current daemon; `Option` + default for older daemons.
-    /// Binds the card to this surface's decision token (TASK-44, finding 4).
-    #[serde(default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<String>,
-    tool: String,
-    reason: String,
-    #[serde(default)]
-    args: Value,
-    #[serde(default)]
-    person_required: bool,
-}
-
-impl PermissionStatusWire {
-    fn into_card(self, session_id: &str) -> PendingPermission {
-        PendingPermission {
-            permission_id: self.permission_id,
-            session_id: session_id.to_string(),
-            tool: self.tool,
-            reason: self.reason,
-            details: detail_lines(&self.args),
-            person_required: self.person_required,
-            deciding: false,
-            // Carry the originating request id so decision authority can
-            // be resolved per card; `actionable` is stamped on apply from
-            // the local authority map (TASK-44, finding 4).
-            request_id: self.request_id,
-            actionable: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct SessionTranscriptEntry {
     role: String,
     #[serde(default)]
@@ -2970,7 +2997,8 @@ impl Daemon {
             cwd: RwSignal::new(default_cwd()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
-            on_device: RwSignal::new(false),
+            device: Device::new(),
+            last_answer: LastAnswer::new(),
             maps_map_id: RwSignal::new(String::new()),
             livekit_room_id: RwSignal::new(String::new()),
             livekit_token_path: RwSignal::new(String::new()),
@@ -3044,7 +3072,7 @@ impl Daemon {
             activity_revision: RwSignal::new(0),
         };
         match native {
-            Some(NativeBootstrap::Proxy(config)) => daemon.finish_endpoint_bootstrap(Some(config)),
+            Some(NativeBootstrap::Proxy(config)) => daemon.finish_endpoint_bootstrap(Some(*config)),
             Some(NativeBootstrap::Direct(url)) => {
                 daemon.url.set(url);
                 daemon.finish_endpoint_bootstrap(None);
@@ -3071,7 +3099,8 @@ impl Daemon {
             cwd: RwSignal::new("/".into()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
-            on_device: RwSignal::new(false),
+            device: Device::new(),
+            last_answer: LastAnswer::new(),
             maps_map_id: RwSignal::new(String::new()),
             livekit_room_id: RwSignal::new(String::new()),
             livekit_token_path: RwSignal::new(String::new()),
@@ -3146,7 +3175,11 @@ impl Daemon {
             // An empty URL routes daemon requests through the page's proxy.
             self.url.set(cfg.daemon_url.trim().to_owned());
             self.maps_key.set(cfg.maps_key.trim().to_owned());
-            self.on_device.set(cfg.device.is_some());
+            self.device.set_mode(cfg.device.map(|device| DeviceMode {
+                name: device.name,
+                send: device.send,
+                computer: cfg.computer,
+            }));
             self.maps_map_id.set(cfg.maps_map_id.trim().to_owned());
             self.livekit_room_id
                 .set(cfg.livekit_room_id.trim().to_owned());
@@ -3204,7 +3237,9 @@ impl Daemon {
                 return;
             }
             if !daemon.endpoint_ready.get_untracked() {
+                daemon.device.resume().await;
                 daemon.finish_endpoint_bootstrap(fetch_proxy_config().await);
+                daemon.fetch_attention();
             }
             // The packaged native shell has no proxy to seed LiveKit settings.
             // Seed its default room so the header can offer "Join room call".
@@ -3404,6 +3439,7 @@ impl Daemon {
                 // atomic commit either way (TASK-44, finding 3, and the 13:45
                 // Tauri/web split it reproduces).
                 if connected_once {
+                    daemon.device.find_computer().await;
                     if let Err(error) = daemon
                         .recover_session_projection(&active_session_id, generation)
                         .await
@@ -3713,7 +3749,11 @@ impl Daemon {
             // The first open is paired with the switch/create commit that already
             // reconciled permissions; only a RE-open needs the gap recovery.
             let mut connected_once = false;
+            let mut again = false;
             loop {
+                if std::mem::replace(&mut again, true) {
+                    daemon.device.find_computer().await;
+                }
                 if sse_generation.get_untracked() != generation {
                     break;
                 }
@@ -3827,6 +3867,7 @@ impl Daemon {
                         continue;
                     }
                     permission_revision.update(|revision| *revision = revision.wrapping_add(1));
+                    daemon.follow_waiting(&evt);
                     let authority = decision_authority.get_untracked();
                     apply_control_event(
                         &evt,
@@ -3854,57 +3895,96 @@ impl Daemon {
         });
     }
 
-    /// Record an allow/deny decision for a pending permission by POSTing
-    /// `/v1/permissions/{id}/decision`. The body matches the daemon's
-    /// `PermissionDecisionRequest`: `{ "permission_id": <id>, "decision":
-    /// "allow" }` or `{ "permission_id": <id>, "decision": "deny" }` (the
-    /// `decision` enum is `#[serde(tag = "decision")]`, flattened into the
-    /// request). Includes `decision_token` (OCEAN-185 / OCEAN-314) — the same
-    /// per-turn secret sent on the originating turn — so the daemon's gate can
-    /// verify the decision comes from this surface and not a sniffed replay.
-    /// On success the entry is removed; the daemon also broadcasts a
-    /// `permission_decision` frame which removes it too (whichever lands first).
+    /// Whether an answer to `card` can come from here: this surface started the
+    /// work, or it is a connected device.
+    pub fn can_answer(&self, card: &PendingPermission) -> bool {
+        card.actionable || self.device.is_on()
+    }
+
+    /// Keep the list of what waits in step with the control stream. The snapshot
+    /// alone knows the room and the time of a new question.
+    fn follow_waiting(&self, event: &ControlEvent) {
+        match event {
+            ControlEvent::PermissionRequest { .. } => self.fetch_attention(),
+            ControlEvent::PermissionDecision {
+                permission_id: Some(id),
+                allowed,
+                reason,
+                device,
+                ..
+            } => {
+                let known = self.permission_list.with_untracked(|waiting| {
+                    let one = waiting.iter().find(|one| one.permission_id == *id)?;
+                    let place = one.room.as_ref().or(one.session_id.as_ref())?;
+                    Some((place.clone(), one.tool.clone()))
+                });
+                let known = known.or_else(|| {
+                    self.permission_view.with_untracked(|view| {
+                        let mut cards = view.cards().iter();
+                        let card = cards.find(|card| card.permission_id == *id)?;
+                        Some((card.session_id.clone(), card.tool.clone()))
+                    })
+                });
+                if let (Some(mine), Some((asked_in, tool))) = (self.device.now(), known) {
+                    let from = device.as_deref().filter(|name| *name != mine.name);
+                    let answer = permission_answer(*allowed, reason.as_deref(), from);
+                    // A denial can also come from a stop or from the time limit.
+                    let there = match device {
+                        None if *allowed => " on your computer",
+                        _ => "",
+                    };
+                    let line = format!("{tool}: {answer}{there}");
+                    self.last_answer.tell(&asked_in, line);
+                }
+                self.forget_waiting(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// The question is answered, so it waits no more.
+    pub(crate) fn forget_waiting(&self, permission_id: &str) {
+        // A list that is on its way still has it.
+        self.permission_revision
+            .update(|revision| *revision = revision.wrapping_add(1));
+        self.permission_list
+            .update(|waiting| waiting.retain(|one| one.permission_id != permission_id));
+    }
+
+    /// Answer a pending question of the open chat, and close its card once the
+    /// answer is recorded or somebody else was faster. The daemon also broadcasts
+    /// a `permission_decision` frame that closes it, whichever lands first.
+    ///
+    /// The answer carries the decision token of the turn that asks (OCEAN-185 /
+    /// OCEAN-314), so the daemon can tell that it comes from the surface that
+    /// started the turn and is not a sniffed replay. A connected device needs none.
     ///
     /// `by_person` belongs only to a click on the card that shows the whole call:
     /// the daemon lets nothing else allow a call that needs a person.
-    pub fn decide_permission(&self, permission_id: String, allow: bool, by_person: bool) {
+    pub fn decide_permission(&self, permission_id: String, answer: Answer, by_person: bool) {
         let url = self.url.get_untracked();
         let status = self.status;
         let pending = self.permission_view;
         let tombstones = self.permission_tombstones;
         let permission_revision = self.permission_revision;
-        // Resolve decision authority for THIS card, not from a session-global
-        // slot (TASK-44, finding 4). Look up the card's originating request id and
-        // resolve the token bound to it. A card this surface never submitted —
-        // remote-origin, or a request with no local grant — has no token and is
-        // non-actionable: refuse the POST outright rather than send a
-        // wrong/unbound token the daemon would 403 (or, worse, one bound to a
-        // DIFFERENT turn).
-        // Capture the token AND the exact card identity (session + request id):
-        // every post-await completion must target THIS card instance, or write
-        // nothing (codex HOLD on 9c584d0).
-        let resolved = pending.with_untracked(|view| {
-            view.cards()
-                .iter()
-                .find(|p| p.permission_id == permission_id)
-                .and_then(|p| {
-                    self.decision_authority.with_untracked(|authority| {
-                        resolve_decision_authority(
-                            p.request_id.as_deref(),
-                            &p.session_id,
-                            authority,
-                        )
-                        .map(|token| {
-                            (
-                                token.to_string(),
-                                p.session_id.clone(),
-                                p.request_id.clone(),
-                            )
-                        })
-                    })
-                })
+        // Decision authority belongs to THIS card's request, not to a
+        // session-global slot (TASK-44, finding 4). The exact card identity
+        // (session + request id) is captured too: a completion after the await
+        // targets THIS card instance or writes nothing (codex HOLD on 9c584d0).
+        let card = pending.with_untracked(|view| {
+            let mut cards = view.cards().iter();
+            cards
+                .find(|card| card.permission_id == permission_id)
+                .cloned()
         });
-        let Some((token, card_session, card_request)) = resolved else {
+        let token = card.as_ref().and_then(|card| {
+            self.decision_authority.with_untracked(|authority| {
+                let request = card.request_id.as_deref();
+                resolve_decision_authority(request, &card.session_id, authority).map(String::from)
+            })
+        });
+        let on_device = self.device.now().is_some();
+        let Some(card) = card.filter(|_| token.is_some() || on_device) else {
             log::warn!(
                 "refusing permission decision for {permission_id}: no local authority (remote-origin card)"
             );
@@ -3916,60 +3996,34 @@ impl Daemon {
         // double-submitted.
         pending.update(|view| view.set_deciding(&permission_id, true));
 
+        let daemon = self.clone();
         spawn_local(async move {
-            let card_request = card_request.as_deref();
-            let complete = |completion: DecisionCompletion| {
-                apply_permission_decision_completion(
-                    pending,
-                    tombstones,
-                    permission_revision,
-                    status,
-                    &permission_id,
-                    &card_session,
-                    card_request,
-                    completion,
-                );
-            };
-            let post_url = format!(
-                "{}/v1/permissions/{permission_id}/decision",
-                url.trim_end_matches('/')
-            );
-            // Replay the request-bound decision token so the daemon's OCEAN-185
-            // gate can verify this decision came from the turn submitter.
-            let body = permission_decision_body(&permission_id, allow, by_person, &token);
-            let res = Request::post(&post_url)
-                .header("content-type", "application/json")
-                .json(&body);
-            let res = match res {
-                Ok(req) => req.send().await,
-                Err(err) => {
-                    let raw = err.to_string();
-                    log::error!("permission encode error: {raw}");
-                    complete(DecisionCompletion::Failed {
-                        message: format!("permission encode error: {}", concise_error(&raw)),
-                    });
-                    return;
-                }
-            };
-            match res {
-                Ok(resp) if resp.ok() => {
-                    complete(DecisionCompletion::Succeeded { allow });
-                }
-                Ok(resp) => {
-                    let text = resp.text().await.unwrap_or_default();
-                    log::error!("permission decision failed: {text}");
-                    complete(DecisionCompletion::Failed {
-                        message: format!("permission decision failed: {}", concise_error(&text)),
-                    });
-                }
-                Err(err) => {
-                    let raw = err.to_string();
-                    log::error!("permission post error: {raw}");
-                    complete(DecisionCompletion::Failed {
-                        message: format!("permission post error: {}", concise_error(&raw)),
-                    });
-                }
+            let device = daemon.device;
+            let token = token.as_deref();
+            let outcome = send_answer(&url, device, &permission_id, answer, by_person, token).await;
+            if on_device {
+                let line = outcome.line(answer, &card.tool);
+                daemon.last_answer.tell(&card.session_id, line);
             }
+            if !matches!(outcome, Outcome::Failed(_)) {
+                daemon.forget_waiting(&permission_id);
+            }
+            apply_permission_decision_completion(
+                pending,
+                tombstones,
+                permission_revision,
+                status,
+                &permission_id,
+                &card.session_id,
+                card.request_id.as_deref(),
+                match outcome {
+                    Outcome::Recorded => DecisionCompletion::Succeeded {
+                        allow: answer.allows(),
+                    },
+                    Outcome::Settled(line) => DecisionCompletion::Settled { line },
+                    Outcome::Failed(message) => DecisionCompletion::Failed { message },
+                },
+            );
         });
     }
 
@@ -4762,6 +4816,10 @@ impl Daemon {
                     return;
                 }
             };
+            if res.as_ref().is_ok_and(|resp| resp.status() == 403) {
+                // This device may have lost the right to send.
+                daemon.device.look_for_computer();
+            }
             match res {
                 Ok(resp) => match resp.json::<AgentTurnResponse>().await {
                     Ok(r) if r.ok => {
@@ -4984,10 +5042,13 @@ impl Daemon {
     /// signal keeps its last good value when its endpoint or decoder fails, so
     /// a transient poll cannot erase real attention from the Island.
     pub fn fetch_attention(&self) {
-        if self.attention_fetching.get_untracked() {
+        if self.attention_fetching.get_untracked() || untrack(|| self.device.is_lost()) {
             return;
         }
         self.attention_fetching.set(true);
+        let daemon = self.clone();
+        let permission_revision = self.permission_revision;
+        let revision = permission_revision.get_untracked();
         let base = self.url.get_untracked().trim_end_matches('/').to_string();
         let request_list = self.request_list;
         let permission_list = self.permission_list;
@@ -5001,20 +5062,17 @@ impl Daemon {
                 #[serde(default)]
                 requests: Vec<RequestSnapshot>,
             }
-            #[derive(Deserialize)]
-            struct PermissionsResponse {
-                ok: bool,
-                #[serde(default)]
-                permissions: Vec<PermissionSnapshot>,
+            let (requests_response, permission_result) = futures_util::join!(
+                in_time(Request::get(&format!("{base}/v1/requests")).send()),
+                waiting_permissions(&base),
+            );
+            attention_fetching.set(false);
+            if permission_result.is_err() {
+                daemon.device.look_for_computer();
             }
 
-            let (requests_response, permissions_response) = futures_util::join!(
-                Request::get(&format!("{base}/v1/requests")).send(),
-                Request::get(&format!("{base}/v1/permissions")).send(),
-            );
-
             match requests_response {
-                Ok(resp) => match resp.json::<RequestsResponse>().await {
+                Some(resp) => match resp.json::<RequestsResponse>().await {
                     Ok(snapshot) if snapshot.ok => {
                         request_cancellations.update(|pending| {
                             pending.retain(|request_id| {
@@ -5033,21 +5091,17 @@ impl Daemon {
                     Ok(_) => log::warn!("attention requests fetch not ok"),
                     Err(err) => log::warn!("attention requests decode error: {err}"),
                 },
-                Err(err) => log::warn!("attention requests fetch error: {err}"),
+                None => log::warn!("attention requests got no answer"),
             }
 
+            if permission_revision.get_untracked() != revision {
+                // Something was asked or answered on the way.
+                daemon.fetch_attention();
+                return;
+            }
             // TASK-69 seam 2: a failed poll no longer silently leaves the stale
             // list as authoritative. Classify the outcome; on error keep the
             // last-known list but publish a stale marker the Island surfaces.
-            let permission_result: Result<Vec<PermissionSnapshot>, String> =
-                match permissions_response {
-                    Ok(resp) => match resp.json::<PermissionsResponse>().await {
-                        Ok(snapshot) if snapshot.ok => Ok(snapshot.permissions),
-                        Ok(_) => Err("attention permissions fetch not ok".into()),
-                        Err(err) => Err(format!("attention permissions decode error: {err}")),
-                    },
-                    Err(err) => Err(format!("attention permissions fetch error: {err}")),
-                };
             match classify_permission_poll(permission_result) {
                 PermissionPollOutcome::Fresh(permissions) => {
                     permission_list.set(permissions);
@@ -5058,7 +5112,6 @@ impl Daemon {
                     permission_list_stale.set(Some(reason));
                 }
             }
-            attention_fetching.set(false);
         });
     }
 
@@ -6027,6 +6080,9 @@ impl Daemon {
     /// agent side, it resolves immediately; otherwise the event is queued for
     /// the next turn.
     pub fn send_component_event(&self, component_id: String, payload: Value) {
+        if !self.device.offers(Feature::Sending) {
+            return;
+        }
         let sid = self.session_id.get_untracked();
         let Some(session_id) = sid else {
             self.status.set("no session — send a prompt first".into());
@@ -7928,33 +7984,11 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
 
     fn fetch<'a>(&'a mut self) -> LocalBoxFuture<'a, Result<Vec<PendingPermission>, String>> {
         async move {
-            let url = self.daemon.url.get_untracked();
-            let get_url = format!("{}/v1/permissions", url.trim_end_matches('/'));
-            let resp = Request::get(&get_url)
-                .send()
-                .await
-                .map_err(|error| format!("permission snapshot failed: {error}"))?;
-            if !resp.ok() {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(format!(
-                    "permission snapshot rejected: {}",
-                    concise_error(&text)
-                ));
-            }
-            let response = resp
-                .json::<PermissionsResponse>()
-                .await
-                .map_err(|error| format!("permission snapshot decode failed: {error}"))?;
-            if !response.ok {
-                return Err(response
-                    .error
-                    .unwrap_or_else(|| "permission snapshot failed".into()));
-            }
+            let waiting = waiting_permissions(&self.daemon.url.get_untracked()).await?;
             if self.daemon.session_id.get_untracked().as_deref() != Some(self.session_id) {
                 return Err("session changed during permission snapshot".into());
             }
-            Ok(response
-                .permissions
+            Ok(waiting
                 .into_iter()
                 .filter(|permission| permission.session_id.as_deref() == Some(self.session_id))
                 .map(|permission| permission.into_card(self.session_id))
@@ -8051,6 +8085,7 @@ fn apply_control_event(
             reason,
             args,
             person_required,
+            can_always_allow,
         } => {
             // Hard session isolation, matching the agent stream: a frame must
             // carry exactly the active session id, else drop it.
@@ -8074,6 +8109,7 @@ fn apply_control_event(
                 reason: reason.clone(),
                 details: detail_lines(args),
                 person_required: *person_required,
+                can_always_allow: *can_always_allow,
                 deciding: false,
                 request_id: request_id.clone(),
                 actionable,
@@ -8142,6 +8178,9 @@ enum DecisionCompletion {
     /// The daemon accepted the decision — remove + tombstone the card, bump the
     /// revision, and report allow/deny.
     Succeeded { allow: bool },
+    /// The question is gone and this answer did not decide it: remove the card
+    /// and say so.
+    Settled { line: &'static str },
     /// The POST could not be encoded / was rejected / errored — re-enable the
     /// card and report the message.
     Failed { message: String },
@@ -8190,6 +8229,11 @@ fn apply_permission_decision_completion(
             } else {
                 "permission denied".into()
             });
+        }
+        DecisionCompletion::Settled { line } => {
+            remove_pending_permission(pending, permission_id);
+            tombstone_permission(tombstones, permission_id);
+            status.set(line.into());
         }
         DecisionCompletion::Failed { message } => {
             status.set(message);
@@ -8277,20 +8321,6 @@ fn summarize_surface_patch(patch: &SurfacePatch) -> String {
             format!("group {} ({} children)", frame_id.as_str(), children.len())
         }
     }
-}
-
-fn permission_decision_body(
-    permission_id: &str,
-    allow: bool,
-    by_person: bool,
-    token: &str,
-) -> Value {
-    json!({
-        "permission_id": permission_id,
-        "decision": if allow { "allow" } else { "deny" },
-        "decision_token": token,
-        "by_person": by_person,
-    })
 }
 
 fn detail_lines(args: &Value) -> Vec<String> {
@@ -8397,7 +8427,7 @@ fn surface_turn_failure(
 /// chip text: (1) extract `error.message` if a JSON object is embedded, else
 /// the first line; (2) collapse whitespace; (3) hard-cap at ~120 chars with a
 /// trailing ellipsis.
-fn concise_error(err: &str) -> String {
+pub(crate) fn concise_error(err: &str) -> String {
     // (1) Lift the provider message out of an embedded JSON object. The blob is
     //     wrapped in prose like `... (status 401): { "error": { ... } }`, so
     //     parse the substring from the first '{' to the last '}' and read
@@ -9001,7 +9031,7 @@ fn session_title_hint(prompt: &str) -> Option<String> {
 const PROJECT_STORAGE_KEY: &str = "ocean.project_id";
 
 /// localStorage handle, if available (it isn't in SSR / some embeddings).
-fn local_storage() -> Option<web_sys::Storage> {
+pub(crate) fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
 }
 
@@ -10653,6 +10683,7 @@ mod tests {
             reason: "run check".into(),
             details: vec![],
             person_required: false,
+            can_always_allow: false,
             deciding: false,
             request_id: request_id.map(str::to_string),
             actionable: false,
@@ -11083,7 +11114,7 @@ mod tests {
 
     #[test]
     fn permission_status_wire_decodes_request_id() {
-        let wire: PermissionStatusWire = serde_json::from_value(serde_json::json!({
+        let wire: PermissionSnapshot = serde_json::from_value(serde_json::json!({
             "permission_id": "permission-1",
             "request_id": "request-1",
             "session_id": "session-a",
@@ -11092,7 +11123,7 @@ mod tests {
             "args": { "cmd": "ls" },
         }))
         .expect("permission status decodes");
-        assert_eq!(wire.request_id.as_deref(), Some("request-1"));
+        assert_eq!(wire.request_id, "request-1");
     }
 
     #[test]
@@ -13100,22 +13131,6 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_is_not_connected_goes_to_the_connect_page_and_back() {
-        let refusal = json!({ "ok": false, "error": "device_not_connected" });
-        assert_eq!(
-            connect_page(&refusal, "/?session=a1&x=b#c").as_deref(),
-            Some("/connect?next=%2F%3Fsession%3Da1%26x%3Db%23c")
-        );
-        for other in [
-            json!({ "error": "unauthorized" }),
-            json!("sign in"),
-            json!({}),
-        ] {
-            assert_eq!(connect_page(&other, "/"), None, "{other}");
-        }
-    }
-
-    #[test]
     fn only_the_door_for_devices_makes_this_a_connected_device() {
         let daemon = Daemon::dummy();
         for (config, on_device) in [
@@ -13127,7 +13142,8 @@ mod tests {
             ),
         ] {
             daemon.finish_endpoint_bootstrap(serde_json::from_str(config).unwrap());
-            assert_eq!(daemon.on_device.get_untracked(), on_device);
+            assert_eq!(daemon.device.now().is_some(), on_device);
+            assert!(daemon.device.offers(Feature::Sending) != on_device);
             assert_eq!(daemon.url.get_untracked(), "");
         }
     }
@@ -13507,6 +13523,7 @@ mod tests {
                     reason: "test".into(),
                     details: vec![],
                     person_required: false,
+                    can_always_allow: false,
                     deciding: false,
                     request_id: None,
                     actionable: false,
@@ -13717,6 +13734,7 @@ mod tests {
             reason: "run".to_string(),
             args: serde_json::Value::Null,
             person_required: false,
+            can_always_allow: false,
         }
     }
 
@@ -13779,12 +13797,117 @@ mod tests {
             live.details,
             ["number: 7", "The agent says: all", "  green"]
         );
-        let reloaded: PermissionStatusWire = serde_json::from_value(call).unwrap();
+        let reloaded: PermissionSnapshot = serde_json::from_value(call).unwrap();
         assert_eq!(reloaded.into_card("s1"), live);
 
-        let body = permission_decision_body("perm-1", true, true, "token");
-        assert_eq!(body["decision"], "allow");
-        assert_eq!(body["by_person"], true);
+        assert!(!live.can_always_allow);
+    }
+
+    /// A question that another screen raised, as the snapshot and the control
+    /// stream carry it.
+    fn asked(id: &str, session: &str, room: Option<&str>) -> Value {
+        serde_json::json!({
+            "type": "permission_request",
+            "permission_id": id,
+            "request_id": "r1",
+            "session_id": session,
+            "tool": "bash",
+            "reason": "permission required for bash",
+            "args": { "command": "cargo test" },
+            "created_at": "2026-12-24T10:00:00Z",
+            "can_always_allow": true,
+            "room": room,
+        })
+    }
+
+    fn on_a_device(daemon: &Daemon) {
+        daemon.device.set_mode(Some(DeviceMode {
+            name: "Ana's phone".into(),
+            send: false,
+            computer: "studio".into(),
+        }));
+    }
+
+    #[test]
+    fn a_connected_device_answers_what_another_screen_started() {
+        let daemon = wrapper_daemon();
+        drive_frame(
+            &daemon,
+            &serde_json::from_value(asked("p1", "s1", None)).unwrap(),
+        );
+        let card = daemon.permission_view.get_untracked().cards()[0].clone();
+        assert!(card.can_always_allow && !card.actionable);
+
+        // Elsewhere the click sends nothing.
+        assert!(!daemon.can_answer(&card));
+        daemon.decide_permission("p1".into(), Answer::Allow, true);
+        assert_eq!(
+            daemon.status.get_untracked(),
+            "permission awaiting the surface that requested it"
+        );
+        assert!(!daemon.permission_view.get_untracked().cards()[0].deciding);
+
+        on_a_device(&daemon);
+        assert!(daemon.can_answer(&card));
+    }
+
+    #[test]
+    fn an_answer_from_elsewhere_leaves_the_list_and_is_told_where_it_was_asked() {
+        let snapshot = |questions: &[Value]| -> Vec<PermissionSnapshot> {
+            serde_json::from_value(questions.into()).unwrap()
+        };
+        let daemon = wrapper_daemon();
+        on_a_device(&daemon);
+        let questions = [asked("p1", "s1", None), asked("p2", "s2", Some("studio"))];
+        daemon.permission_list.set(snapshot(&questions));
+        for (id, allowed, device, told) in [
+            ("p1", true, None, ("s1", "bash: allowed on your computer")),
+            (
+                "p2",
+                true,
+                Some("Tablet"),
+                ("studio", "bash: allowed from Tablet"),
+            ),
+            // This device's own answer, and an end that may have been a stop.
+            ("p1", true, Some("Ana's phone"), ("s1", "bash: allowed")),
+            ("p2", false, None, ("studio", "bash: denied")),
+        ] {
+            daemon.permission_list.set(snapshot(&questions));
+            let frame = serde_json::json!({
+                "type": "permission_decision",
+                "permission_id": id,
+                "allowed": allowed,
+                "device": device,
+            });
+            daemon.follow_waiting(&serde_json::from_value(frame).unwrap());
+            let (place, line) = daemon.last_answer.told().unwrap();
+            assert_eq!((place.as_str(), line.as_str()), told);
+            let waiting = daemon.permission_list.get_untracked();
+            assert!(waiting.len() == 1 && waiting[0].permission_id != id);
+        }
+    }
+
+    #[test]
+    fn an_answer_that_came_too_late_closes_its_card() {
+        let daemon = wrapper_daemon();
+        drive_frame(
+            &daemon,
+            &serde_json::from_value(asked("p1", "s1", None)).unwrap(),
+        );
+        assert!(apply_permission_decision_completion(
+            daemon.permission_view,
+            daemon.permission_tombstones,
+            daemon.permission_revision,
+            daemon.status,
+            "p1",
+            "s1",
+            Some("r1"),
+            DecisionCompletion::Settled {
+                line: "already answered"
+            },
+        ));
+        assert!(daemon.permission_view.get_untracked().cards().is_empty());
+        assert_eq!(daemon.status.get_untracked(), "already answered");
     }
 
     /// Run the real post-fetch commit wrapper with injected fetch results,

@@ -111,6 +111,12 @@ web-sys = { version = "0.3", features = [
   "CanvasGradient",
   "TextMetrics",
   "CssStyleDeclaration",
+  # The sign on an approval card that more of it is below (approvals.rs).
+  "IntersectionObserver",
+  "IntersectionObserverEntry",
+  "IntersectionObserverInit",
+  # A connected device that leaves clears what it saved (device.rs).
+  "CacheStorage",
 ] }
 js-sys = "0.3"
 # Satisfies on_cleanup's Send+Sync bound for the wave-badge rAF Rc state

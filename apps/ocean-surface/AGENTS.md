@@ -21,8 +21,8 @@ collect intent, attach to sessions, and call the daemon.
 Surface advertises structural edit preview support on direct text turns.
 A call that needs a person (`person_required`: these edits, and room tools that
 change something) is allowed only on a card that shows all of it above the
-buttons: the full permission card, or the room's work card. Only those Approve
-clicks send `by_person`. The Island attention row summarizes the call and has no
+buttons: the full permission card, or the room's work card. Only clicks there send
+`by_person`. The Island attention row summarizes the call and has no
 Approve for it. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- permission_actions_require_focused_submitter_authority needs_a_person`.
 
@@ -1897,10 +1897,27 @@ Verify with `cargo test --locked -p ocean-surface-ui` and
 Phones and laptops get this app from the daemon's door for connected devices, not from
 the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
 
-- The door's `/api/config` has a `device`, which sets `Daemon::on_device`. It has no
-  map key and no call settings.
-- A 401 `device_not_connected` from `/api/config` goes to `/connect?next=<this page>`.
-  The page and its script belong to the daemon, and `public/sw.js` leaves both alone.
+- The door's `/api/config` has a `device` and the `computer`, which set `Daemon::device`
+  (`device.rs`). Elsewhere it is off and none of this applies. It has no map key and no
+  call settings.
+- `available_on_device` in `device.rs` is the one list of what a device is offered.
+  Ask `device.offers(Feature::…)` before you draw a control that needs a route. Its test
+  compares the list with the routes in the daemon's `door.rs`, so a new feature needs its
+  routes there.
+- A device answers any approval without a decision token (`Daemon::can_answer`,
+  `approvals.rs`). The questions of a room stand above its message box, from
+  `GET /v1/permissions`: a work card has only a short name for most calls. "Always
+  allow" is offered, on every host, when the question has `can_always_allow`.
+- `approvals::send_answer` never takes a missing reply for a yes. It looks whether the
+  question still waits. A 404 is "already answered".
+- `waiting.rs` is the list on top of the chats. Its rows have no Allow.
+- A stream that ended, a request without an answer and a return to the page all lead to
+  `Device::find_computer`. It asks `GET /v1/devices/self`, takes in the right to send,
+  and waits with growing pauses while nobody answers. Only Ocean's own word that the
+  device is unknown leads to `/connect`.
+- A 401 `device_not_connected` from `/api/config` goes to `/connect?next=<this page>`,
+  and a device that was removed takes `&gone=1` along. The page and its script belong to
+  the daemon, and `public/sw.js` leaves both alone.
 - Every page there has a content security policy. Scripts run only from this app's own
   files and from `index.html` as it was built. Code that loads a script from another
   site must still show something useful when it is blocked, as the TikTok and Instagram

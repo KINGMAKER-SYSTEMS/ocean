@@ -601,6 +601,10 @@ mod tests {
             tool: "bash".into(),
             reason: "Run the requested check".into(),
             created_at: "2026-07-14T12:00:00Z".into(),
+            details: vec![],
+            person_required: false,
+            can_always_allow: false,
+            room: None,
         }
     }
 
@@ -651,6 +655,7 @@ mod tests {
             reason: "run check".into(),
             details: vec![],
             person_required: false,
+            can_always_allow: false,
             deciding: false,
             request_id: Some("request-a".into()),
             actionable: true,

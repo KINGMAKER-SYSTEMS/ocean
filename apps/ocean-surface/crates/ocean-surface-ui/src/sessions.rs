@@ -25,6 +25,9 @@ use wasm_bindgen_futures::spawn_local;
 use crate::daemon::{
     is_path_prefix, Daemon, ProjectInfo, SessionListState, SessionRunState, SessionSummary,
 };
+use crate::device::Feature;
+use crate::rooms::Rooms;
+use crate::waiting::{AskedIn, WaitingForYou};
 use futures_util::future::{abortable, AbortHandle};
 
 // ---------------------------------------------------------------------------
@@ -806,7 +809,14 @@ fn poll_release_in_flight(current_gen: u64, my_gen: u64, in_flight: bool) -> boo
 
 /// Sessions modal — a centered overlay for chat, project creation, and resuming sessions.
 #[component]
-pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
+pub fn SessionsPanel(
+    daemon: Daemon,
+    rooms: Rooms,
+    open: RwSignal<bool>,
+    /// Go to where a question was asked.
+    on_question: Callback<AskedIn>,
+) -> impl IntoView {
+    let device = daemon.device;
     let session_list = daemon.session_list;
     let list_state = daemon.session_list_state;
     let projects = daemon.projects;
@@ -1163,6 +1173,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
 
 
                 <div class="sessions-panel__list">
+                    <WaitingForYou daemon=daemon.get_value() rooms=rooms on_open=on_question />
                     {move || {
                         let count = sections.with(|secs| expanded.with(|keys| hidden_count(secs, keys)));
                         (count > 0).then(|| view! {
@@ -1201,6 +1212,9 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                             let new_session_cwd = sec.new_session_cwd.clone();
                             let can_start_project_session =
                                 s_is_project && new_session_cwd.is_some();
+                            let can_start_project_session = move || {
+                                can_start_project_session && device.offers(Feature::Sending)
+                            };
 
                             let body_id = format!("sessions-group-body-{}", skey);
                             let aria_key = glyph_key.clone();
@@ -1244,7 +1258,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                         </button>
 
                                         // ── Per-project new session (real projects only) ──
-                                        <Show when=move || can_start_project_session>
+                                        <Show when=can_start_project_session>
                                             <button
                                                 class="sessions-group__new-btn"
                                                 type="button"
@@ -1316,11 +1330,16 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </Show>
 
                 <div class="sessions-panel__actions">
-                    <button class="sessions-panel__new-btn" type="button" on:click=start_chat>
-                        "New chat"
-                    </button>
+                    <Show when=move || device.offers(Feature::Sending)>
+                        <button class="sessions-panel__new-btn" type="button" on:click=start_chat>
+                            "New chat"
+                        </button>
+                    </Show>
 
-                    <Show when=move || action_mode.get() == ProjectAction::None>
+                    <Show when=move || {
+                        device.offers(Feature::ManageProjects)
+                            && action_mode.get() == ProjectAction::None
+                    }>
                         <button
                             class="sessions-create__reveal"
                             type="button"

@@ -10,6 +10,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::components::{DeviceNotice, PermissionPrompts, PinnedRail};
 use crate::daemon::{Daemon, ProjectInfo, TokenStats, TurnImage};
+use crate::device::{DisconnectDialog, Feature, LostNotice, ReadOnlyNote};
 use crate::host::DaemonStatus;
 use crate::island_dynamic::{DynamicIsland, IslandMode};
 use crate::model::{Role, Turn};
@@ -30,6 +31,7 @@ use crate::voice::planner::{
     PlannerState, VoicePlannerBrief,
 };
 use crate::voice::VoiceOrb;
+use crate::waiting::AskedIn;
 use crate::workspace::WorkspaceFocus;
 
 const COMPOSER_MIN_HEIGHT_PX: i32 = 32;
@@ -1527,6 +1529,23 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // Prompts typed while a turn runs queue up and are sent when it ends.
     daemon.install_queue_drain();
     let endpoint_ready = daemon.endpoint_ready;
+    let device = daemon.device;
+    let may_send = move || device.offers(Feature::Sending);
+    // Two computers have the same app, so each one's page says its name.
+    Effect::new(move |_| {
+        if let (Some(mode), Some(document)) = (device.mode(), window().document()) {
+            document.set_title(&format!("Ocean {}", mode.computer));
+        }
+    });
+    let back = window_event_listener_untyped("visibilitychange", move |_| {
+        if window()
+            .document()
+            .is_some_and(|document| !document.hidden())
+        {
+            device.person_is_back();
+        }
+    });
+    on_cleanup(move || back.remove());
     let planner_state = RwSignal::new(PlannerState::Idle);
     let planner_project = RwSignal::new(String::new());
     let planner_workspace = RwSignal::new(String::new());
@@ -1701,6 +1720,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         show_rooms.set(opening);
     };
     let rooms = Rooms::new(&daemon);
+    let show_disconnect = RwSignal::new(false);
     // Coding plans (web identity M3): this daemon's Claude/Codex plan
     // logins. Opened from the header overflow and ⌘K.
     let coding_plans = crate::coding_plans::CodingPlansState::new(daemon.url);
@@ -1759,6 +1779,27 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         }
         island_mode.set(next);
     });
+    let on_question = Callback::new({
+        let daemon = daemon.clone();
+        move |asked_in| {
+            show_sessions.set(false);
+            island_mode.set(IslandMode::Closed);
+            match asked_in {
+                AskedIn::Chat { id, title } => {
+                    show_rooms.set(false);
+                    if daemon.session_id.get_untracked().as_ref() != Some(&id) {
+                        daemon.switch_session(id, title);
+                    }
+                }
+                AskedIn::Room { key } => {
+                    show_rooms.set(true);
+                    if rooms.open_key.get_untracked().as_ref() != Some(&key) {
+                        rooms.open_room(key);
+                    }
+                }
+            }
+        }
+    });
     // Preserve mutual exclusion when another entry point (native menu, room
     // navigation, or a future deep link) opens a sibling overlay directly.
     // `open_island` clears those signals before setting the Island, so the
@@ -1815,6 +1856,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // workspace, focus a Preview tab, and consume the one-shot intent.
     Effect::new(move |_| {
         if let Some((path, generation)) = daemon.preview_file_intent.get() {
+            if !device.offers(Feature::Workspace) {
+                return;
+            }
             workspace_open.set(true);
             workspace_focus.set(Some(WorkspaceFocus::Preview { path, generation }));
             daemon.preview_file_intent.set(None);
@@ -1827,6 +1871,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // never self-register.
     let registry = CommandRegistry::new();
     let always = Signal::derive(|| true);
+    let offered = move |feature| Signal::derive(move || device.offers(feature));
     let never = Signal::derive(|| false);
     {
         let daemon_new_session = daemon.clone();
@@ -1836,7 +1881,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("live execution observatory".into()),
             scope: CommandScope::App,
             slash: Some("/floor"),
-            enabled: always,
+            enabled: offered(Feature::Floor),
             run: Callback::new(move |_| show_floor.set(true)),
         });
         registry.register(Command {
@@ -1845,7 +1890,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("every agent's computer".into()),
             scope: CommandScope::App,
             slash: None,
-            enabled: always,
+            enabled: offered(Feature::Computers),
             run: Callback::new(move |_| {
                 show_sessions.set(false);
                 show_rooms.set(false);
@@ -1859,7 +1904,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("reset transcript; created on first prompt".into()),
             scope: CommandScope::Session,
             slash: Some("/new"),
-            enabled: always,
+            enabled: offered(Feature::Sending),
             run: Callback::new(move |_| {
                 show_rooms.set(false);
                 show_sessions.set(false);
@@ -1876,7 +1921,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: None,
             scope: CommandScope::Files,
             slash: Some("/files"),
-            enabled: always,
+            enabled: offered(Feature::Workspace),
             run: Callback::new(move |_| {
                 workspace_open.set(true);
                 workspace_focus.set(Some(WorkspaceFocus::Files));
@@ -1888,7 +1933,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: None,
             scope: CommandScope::Repo,
             slash: Some("/repo"),
-            enabled: always,
+            enabled: offered(Feature::Workspace),
             run: Callback::new(move |_| {
                 workspace_open.set(true);
                 workspace_focus.set(Some(WorkspaceFocus::Repo));
@@ -1900,7 +1945,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: None,
             scope: CommandScope::Browser,
             slash: Some("/browser"),
-            enabled: always,
+            enabled: offered(Feature::Workspace),
             run: Callback::new(move |_| {
                 workspace_open.set(true);
                 workspace_focus.set(Some(WorkspaceFocus::Browser));
@@ -1952,7 +1997,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("Claude and Codex sign-in on this machine".into()),
             scope: CommandScope::App,
             slash: None,
-            enabled: Signal::derive(move || coding_plans_supported),
+            enabled: Signal::derive(move || {
+                coding_plans_supported && device.offers(Feature::ProviderSignIn)
+            }),
             run: Callback::new(move |_| coding_plans.show()),
         });
         registry.register(Command {
@@ -1961,7 +2008,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: None,
             scope: CommandScope::App,
             slash: Some("/council"),
-            enabled: always,
+            enabled: offered(Feature::Council),
             run: open_council,
         });
         // Daemon supervision (Tauri shell only): start/restart the supervised
@@ -2004,7 +2051,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: None,
             scope: CommandScope::App,
             slash: Some("/workspace"),
-            enabled: always,
+            enabled: offered(Feature::Workspace),
             run: Callback::new(move |_| workspace_open.update(|v| *v = !*v)),
         });
         // Composer `/` commands — Session-scoped, wired. The `run` callbacks
@@ -2032,7 +2079,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("/model <id>".into()),
             scope: CommandScope::Session,
             slash: Some("/model"),
-            enabled: always,
+            enabled: offered(Feature::Sending),
             run: Callback::new(move |_| {
                 daemon_model
                     .status
@@ -2046,7 +2093,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             hint: Some("/thinking <level>".into()),
             scope: CommandScope::Session,
             slash: Some("/thinking"),
-            enabled: always,
+            enabled: offered(Feature::Sending),
             run: Callback::new(move |_| {
                 daemon_thinking.status.set(thinking_usage_hint());
             }),
@@ -2152,6 +2199,12 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // `voice::narrator`), and the rest when the turn finishes. Gated by `muted`.
     // We track the previous streaming value to see a turn start and finish.
     let muted = RwSignal::new(false);
+    // Speech needs the right to send too.
+    Effect::new(move |_| {
+        if !may_send() {
+            muted.set(true);
+        }
+    });
     let prev_streaming = RwSignal::new(false);
     let narrator = StoredValue::new(Narrator::default());
     let spoken_reply = StoredValue::new(0);
@@ -2566,9 +2619,6 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         });
     });
 
-    // ModelControl clones its daemon at mount inside the chat-branch fallback;
-    // the component owns persistence for both per-turn choices.
-    let daemon_model_control = daemon.clone();
     // StoredValue is Copy, so the halt button's closure (inside the chat-branch
     // <Show> fallback, which must be Fn) can grab the daemon without the
     // fallback moving a plain clone out of its environment.
@@ -2655,10 +2705,13 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // Clone before the root view! so nested closures / children can each
     // take their own handle without moving the outer registry.
     let registry_for_view = registry.clone();
+    let composer_registry = StoredValue::new(registry);
+    let has_workspace = move || !show_rooms.get() && device.offers(Feature::Workspace);
     view! {
         <main
             class=root_class
-            class:has-workspace-open=move || workspace_open.get() && !show_rooms.get()
+            class:has-workspace-open=move || workspace_open.get() && has_workspace()
+            class:is-read-only=move || !may_send()
             // Desktop-only: the header doubles as the window titlebar (Tauri
             // overlay traffic lights float over it) — pads the brand clear.
             class:is-titlebar=in_tauri
@@ -2678,6 +2731,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         <span class="ocean-brand__word" aria-hidden="true">
                             <crate::icons::OceanWordmark />
                         </span>
+                        {move || device.mode().map(|mode| view! {
+                            <span class="ocean-brand__computer">{mode.computer}</span>
+                        })}
                     </div>
                 </div>
                 // The Island is the one Sessions entry on every host; native
@@ -2685,10 +2741,12 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 // deep-browse fallback.
                 <DynamicIsland
                     daemon=daemon_for_island.get_value()
+                    rooms=rooms
                     in_tauri=in_tauri
                     mode=island_mode
                     focus_request=island_focus_request
                     on_open=open_island
+                    on_question=on_question
                 />
                 <div class="ocean-header__right">
                     // Ambient runtime readouts — token usage, the browser-driving
@@ -2808,57 +2866,65 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     "Join room call"
                                 </button>
                             </Show>
-                            <button
-                                class="ocean-more__item"
-                                type="button"
-                                role="menuitem"
-                                on:click=move |_| {
-                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
-                                    show_livekit_controls.set(false);
-                                    show_phone_dialer.set(true);
-                                }
-                            >
-                                "Dial phone"
-                            </button>
-                            <button
-                                class="ocean-more__item"
-                                type="button"
-                                role="menuitem"
-                                on:click=move |_| {
-                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
-                                    show_sessions.set(false);
-                                    show_rooms.set(false);
-                                    show_computers.set(false);
-                                    show_floor.set(true);
-                                }
-                            >
-                                "Ocean Floor"
-                            </button>
-                            <button
-                                class="ocean-more__item"
-                                type="button"
-                                role="menuitem"
-                                on:click=move |_| {
-                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
-                                    show_sessions.set(false);
-                                    show_rooms.set(false);
-                                    show_floor.set(false);
-                                    show_computers.set(true);
-                                }
-                            >
-                                "Computers"
-                            </button>
-                            <button
-                                class="ocean-more__item"
-                                type="button"
-                                role="menuitem"
-                                on:click=move |_| {
-                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
-                                    open_council.run(());
-                                }
-                            >
-                                "Council deck"
-                            </button>
+                            <Show when=move || device.offers(Feature::Calls)>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        show_livekit_controls.set(false);
+                                        show_phone_dialer.set(true);
+                                    }
+                                >
+                                    "Dial phone"
+                                </button>
+                            </Show>
+                            <Show when=move || device.offers(Feature::Floor)>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        show_sessions.set(false);
+                                        show_rooms.set(false);
+                                        show_computers.set(false);
+                                        show_floor.set(true);
+                                    }
+                                >
+                                    "Ocean Floor"
+                                </button>
+                            </Show>
+                            <Show when=move || device.offers(Feature::Computers)>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        show_sessions.set(false);
+                                        show_rooms.set(false);
+                                        show_floor.set(false);
+                                        show_computers.set(true);
+                                    }
+                                >
+                                    "Computers"
+                                </button>
+                            </Show>
+                            <Show when=move || device.offers(Feature::Council)>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        open_council.run(());
+                                    }
+                                >
+                                    "Council deck"
+                                </button>
+                            </Show>
                             <button
                                 class="ocean-more__item"
                                 type="button"
@@ -2870,18 +2936,20 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                             >
                                 {move || if show_rooms.get() { "Direct messages" } else { "Rooms" }}
                             </button>
-                            <Show when=crate::coding_plans::supported>
-                                <button
-                                    class="ocean-more__item"
-                                    type="button"
-                                    role="menuitem"
-                                    on:click=move |_| {
-                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
-                                        coding_plans.show();
-                                    }
-                                >
-                                    "Coding plans"
-                                </button>
+                            <Show when=move || device.offers(Feature::ProviderSignIn)>
+                                <Show when=crate::coding_plans::supported>
+                                    <button
+                                        class="ocean-more__item"
+                                        type="button"
+                                        role="menuitem"
+                                        on:click=move |_| {
+                                            if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                            coding_plans.show();
+                                        }
+                                    >
+                                        "Coding plans"
+                                    </button>
+                                </Show>
                             </Show>
                             <Show when=crate::daemon::running_as_extension>
                                 <button
@@ -2896,6 +2964,19 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     "Capture tab"
                                 </button>
                             </Show>
+                            <Show when=move || device.is_on()>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        show_disconnect.set(true);
+                                    }
+                                >
+                                    "Disconnect this device"
+                                </button>
+                            </Show>
                         </div>
                     </details>
                     // Workspace pane collapse toggle. Slim chevron at the
@@ -2904,7 +2985,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     // pane slides to: open shows "›" (collapse to the right),
                     // collapsed shows "‹" (reveal from the right). Absent while
                     // Rooms owns the stage, since the pane is not mounted then.
-                    <Show when=move || !show_rooms.get()>
+                    <Show when=has_workspace>
                         <button
                             class="ocean-workspace-toggle"
                             type="button"
@@ -2921,6 +3002,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 </div>
             </header>
 
+            <LostNotice device=device />
             <DeviceNotice notice=device_notice />
 
             <Show when=native_offline>
@@ -2999,6 +3081,25 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         // so a gated mutating turn can't be missed or scrolled past.
                         <PermissionPrompts daemon=daemon_for_perms.get_value() />
 
+                        <Show
+                            when=may_send
+                            fallback=move || view! {
+                                <div class="ocean-composer ocean-composer--read-only">
+                                    <ReadOnlyNote />
+                                    <Show when=move || streaming.get()>
+                                        <button
+                                            class="ocean-composer__halt"
+                                            type="button"
+                                            aria-label="stop"
+                                            title="Stop the running turn"
+                                            on:click=move |_| daemon_halt.with_value(|d| d.halt())
+                                        >
+                                            <crate::icons::Stop />
+                                        </button>
+                                    </Show>
+                                </div>
+                            }
+                        >
                         <form class="ocean-composer ocean-lit" style:position="relative" on:submit=move |ev| submit.with_value(|s| s(ev))>
                             // One real file input serves both the PWA and WKWebView.
                             // The custom button only forwards a user gesture to it;
@@ -3068,10 +3169,10 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                             </Show>
                             // Render voice only when the host offers a usable transport.
                             <Show when=move || voice_ready.get()>
-                                <VoiceOrb on_transcript=on_transcript on_status=on_voice_status on_cancel=on_voice_cancel muted=muted on_dictate=on_dictate on_plan=on_plan />
+                                <VoiceOrb on_transcript=on_transcript on_status=on_voice_status on_cancel=on_voice_cancel muted=muted on_dictate=on_dictate on_plan=on_plan device=device />
                             </Show>
                             <div class="ocean-turn-controls">
-                                <crate::model_control::ModelControl daemon=daemon_model_control.clone() />
+                                <crate::model_control::ModelControl daemon=daemon_halt.get_value() />
                             </div>
                             {move || {
                                 // Reactive (not `<Show>`) so the plain Vec<usize
@@ -3168,8 +3269,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     });
                                 }
                                 on:keydown={
-                                    let daemon = daemon.clone();
-                                    let registry = registry.clone();
+                                    let daemon = daemon_halt.get_value();
+                                    let registry = composer_registry.get_value();
                                     move |ev| {
                                         let key = ev.key();
                                         // IME candidate navigation owns every key
@@ -3284,7 +3385,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                         aria-label="send"
                                         title="Send"
                                         disabled=move || {
-                                            native_offline() || (input.get().trim().is_empty()
+                                            native_offline() || device.is_lost() || (input.get().trim().is_empty()
                                                 && composer_attachments.get().is_empty())
                                         }
                                     >
@@ -3303,6 +3404,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                 </button>
                             </Show>
                         </form>
+                        </Show>
 
             </Show>
 
@@ -3344,7 +3446,10 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     });
                 }) />
             </Show>
-            <SessionsPanel daemon=daemon_for_panel open=show_sessions />
+            <Show when=move || show_disconnect.get()>
+                <DisconnectDialog device=device on_close=Callback::new(move |()| show_disconnect.set(false)) />
+            </Show>
+            <SessionsPanel daemon=daemon_for_panel rooms=rooms open=show_sessions on_question=on_question />
 
             // Coding plans (web identity M3): a self-contained dialog that
             // consumes its own Escape rather than joining the reveal rail's
@@ -3360,7 +3465,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             // of the transcript via the shell's `has-workspace-open` gutter on
             // wide viewports and overlays below 900px. `focus_intent` carries
             // one-shot tab-focus intents from the toggle-* commands.
-            <Show when=move || !show_rooms.get()>
+            <Show when=has_workspace>
                 <Show when=move || workspace_open.get()>
                     <div
                         class="workspace-backdrop"

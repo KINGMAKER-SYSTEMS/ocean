@@ -8,13 +8,16 @@ use leptos::ev::{KeyboardEvent, SubmitEvent};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::approvals::Answer;
 use crate::daemon::{Daemon, HistorySearchHit};
 use crate::island::{
     compact_attention_counts, derive_attention_items, derive_island_sessions,
     filter_sessions_by_project, island_session_projects, permission_action_state, search_island,
     stop_action_state, IslandAttentionItem, IslandResult,
 };
+use crate::rooms::Rooms;
 use crate::sessions::fmt_relative_time;
+use crate::waiting::{AskedIn, WaitingForYou};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IslandMode {
@@ -325,7 +328,7 @@ fn AgentStage(
                                             disabled=move || permission_action.get().unwrap_or(true)
                                             on:click=move |_| {
                                                 if let Some(permission_id) = permission_id.get_value() {
-                                                    daemon.get_value().decide_permission(permission_id, false, false);
+                                                    daemon.get_value().decide_permission(permission_id, Answer::Deny, false);
                                                 }
                                             }
                                         >"Deny"</button>
@@ -335,7 +338,7 @@ fn AgentStage(
                                             disabled=move || permission_action.get().unwrap_or(true)
                                             on:click=move |_| {
                                                 if let Some(permission_id) = permission_id.get_value() {
-                                                    daemon.get_value().decide_permission(permission_id, true, false);
+                                                    daemon.get_value().decide_permission(permission_id, Answer::Allow, false);
                                                 }
                                             }
                                         >
@@ -355,11 +358,15 @@ fn AgentStage(
 #[component]
 pub fn DynamicIsland(
     daemon: Daemon,
+    rooms: Rooms,
     in_tauri: bool,
     mode: RwSignal<IslandMode>,
     focus_request: RwSignal<u64>,
     on_open: Callback<IslandMode>,
+    /// Go to where a question was asked.
+    on_question: Callback<AskedIn>,
 ) -> impl IntoView {
+    let device = daemon.device;
     let session_query = RwSignal::new(String::new());
     // TASK-101: the project the Sessions browse is scoped to (`None` = all). A
     // chip row sets it, so narrowing by project no longer means typing the exact
@@ -634,6 +641,8 @@ pub fn DynamicIsland(
             format!("{needs_human} need you")
         } else if running > 0 {
             format!("{running} running")
+        } else if device.is_lost() {
+            "Offline".to_string()
         } else {
             "Ready".to_string()
         }
@@ -677,10 +686,13 @@ pub fn DynamicIsland(
                 aria-expanded=move || (mode.get() != IslandMode::Closed).to_string()
                 aria-controls="island-stage"
                 on:click=move |_| {
-                    if mode.get_untracked() == IslandMode::Closed {
-                        on_open.run(IslandMode::Agent);
-                    } else {
+                    if mode.get_untracked() != IslandMode::Closed {
                         close.run(());
+                    } else if device.now().is_some() {
+                        // The chat list, with what waits for an answer on top.
+                        on_open.run(IslandMode::Sessions);
+                    } else {
+                        on_open.run(IslandMode::Agent);
                     }
                 }
             >
@@ -754,7 +766,16 @@ pub fn DynamicIsland(
                                 <Show when=move || in_tauri>
                                     <span class="island-stage__hint">"⌘P"</span>
                                 </Show>
+                                // Off a device the Agent stage leads to Recall.
+                                <Show when=move || device.is_on()>
+                                    <div class="island-stage__routes">
+                                        <button type="button" on:click=move |_| switch_mode.run(IslandMode::Recall)>
+                                            "Recall"
+                                        </button>
+                                    </div>
+                                </Show>
                             </header>
+                            <WaitingForYou daemon=daemon_value.get_value() rooms=rooms on_open=on_question />
                             <div class="island-search">
                                 <input
                                     class="island-search__input"
