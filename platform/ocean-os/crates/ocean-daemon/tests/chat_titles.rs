@@ -120,7 +120,7 @@ async fn a_new_title_reaches_every_list_and_no_log() {
     let home = tempfile::tempdir().unwrap();
     let root = fixture_root(&home);
     let hook = format!(
-        "[[hooks.TurnEnd]]\ncommand = \"/bin/sh\"\nargs = ['-c', '(cat; echo) >> \"$0\"', {:?}]\n",
+        "[[hooks.TurnEnd]]\ncommand = \"/bin/sh\"\nargs = ['-c', 'printf \"%s\\n\" \"$(cat)\" >> \"$0\"', {:?}]\n",
         root.join("told")
     );
     std::fs::write(root.join("config/ocean.toml"), hook).unwrap();

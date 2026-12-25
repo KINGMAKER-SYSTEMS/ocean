@@ -26,7 +26,7 @@ impl Fixture {
         let told = self.0.path().join("told");
         format!(
             "[[hooks.{event}]]\ncommand = \"/bin/sh\"\n\
-             args = ['-c', '(cat; echo) >> \"$0\"', {told:?}]\n"
+             args = ['-c', 'printf \"%s\\n\" \"$(cat)\" >> \"$0\"', {told:?}]\n"
         )
     }
 
