@@ -476,8 +476,15 @@ respond(disconnect)
         String::from_utf8(found.stdout).unwrap()
     });
 
-    fn fixture(tmp: &tempfile::TempDir, operation: &str, behavior: &str) -> (AppState, Router) {
+    async fn fixture(
+        tmp: &tempfile::TempDir,
+        operation: &str,
+        behavior: &str,
+    ) -> (AppState, Router) {
+        // Other tests change the environment that says which model to use.
+        let env = crate::tests::process_env_guard_async().await;
         let mut state = crate::tests::fake_convene_state(tmp);
+        drop(env);
         let profiles = json!([{
             "name":"fixture", "adapter_id":"test", "executable":*PYTHON,
             "cwd":tmp.path(), "operation":operation, "args":["-I", "-c", ADAPTER, operation, behavior],
@@ -516,7 +523,7 @@ respond(disconnect)
     #[tokio::test]
     async fn debug_routes_require_operator_and_exact_configured_operation() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut state, app) = fixture(&tmp, "attach", "normal");
+        let (mut state, app) = fixture(&tmp, "attach", "normal").await;
         assert_eq!(
             request(app.clone(), "attach", None, PROFILE).await.1["error"],
             "operator_credential_missing"
@@ -550,7 +557,7 @@ respond(disconnect)
     async fn debug_routes_capture_bounded_separate_output_and_disconnect() {
         for operation in ["launch", "attach"] {
             let tmp = tempfile::tempdir().unwrap();
-            let (_, app) = fixture(&tmp, operation, "normal");
+            let (_, app) = fixture(&tmp, operation, "normal").await;
             let (status, body) = request(app, operation, KEY, PROFILE).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["stack"]["stackFrames"][0]["name"], "fixture");
@@ -578,7 +585,7 @@ respond(disconnect)
     #[tokio::test]
     async fn debug_routes_kill_adapter_group_after_leader_exits() {
         let tmp = tempfile::tempdir().unwrap();
-        let (state, app) = fixture(&tmp, "launch", "exit-with-helper");
+        let (state, app) = fixture(&tmp, "launch", "exit-with-helper").await;
         let (status, body) = request(app, "launch", KEY, PROFILE).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(body["error"], "debug_adapter_ended");
@@ -603,7 +610,7 @@ respond(disconnect)
     #[tokio::test]
     async fn debug_routes_release_slot_after_adapter_exit_or_caller_cancellation() {
         let exited = tempfile::tempdir().unwrap();
-        let (state, app) = fixture(&exited, "launch", "exit");
+        let (state, app) = fixture(&exited, "launch", "exit").await;
         assert_eq!(
             request(app, "launch", KEY, PROFILE).await.1["error"],
             "debug_adapter_ended"
@@ -611,7 +618,7 @@ respond(disconnect)
         assert_eq!(state.debug_adapters.slot.available_permits(), 1);
 
         let stalled = tempfile::tempdir().unwrap();
-        let (state, app) = fixture(&stalled, "attach", "stall");
+        let (state, app) = fixture(&stalled, "attach", "stall").await;
         let driver = app.clone();
         let session = tokio::spawn(request(driver, "attach", KEY, PROFILE));
         timeout(Duration::from_secs(3), async {

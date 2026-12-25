@@ -91,7 +91,8 @@ env = ["GITHUB_TOKEN"]
 enabled = false
 
 # Hooks run a program when something happens in a turn. docs/HOOKS.md has the
-# events, the settings and the JSON that a program gets on stdin.
+# events, the settings and the JSON that a program gets on stdin. `ocean hooks test`
+# tries one, and `ocean hooks log` shows what ran.
 # `ocean hooks add tell-me` writes entries like these for a desktop alert.
 [[hooks.TurnEnd]]
 name = "my-log"
@@ -117,6 +118,12 @@ timeout_secs = 15
 # [provider_round_timeout_secs]
 # glm = 1800
 # "glm/glm-5.4" = 2400
+
+# The GitHub views show public repositories. To also show those that you can see
+# with the GitHub CLI, let them ask `gh` with its login. It only reads, and Ocean
+# holds no token; see "Projects" in docs/OPERATIONS.md.
+# [github]
+# use_gh = true
 
 # A small model of the chat's own provider names the chats that you lead, with two
 # calls per chat at most; see "Chat titles" in docs/OPERATIONS.md. To stop that:

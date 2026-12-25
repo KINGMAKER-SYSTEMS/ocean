@@ -2,6 +2,7 @@ use super::*;
 use crossterm::event::KeyModifiers;
 use ocean_core::{CacheTokens, ContextParts, DiffBase, LineCounts};
 use ratatui::{backend::TestBackend, Terminal};
+use serde_json::{json, Value};
 
 const MINUTE_MS: i64 = 60_000;
 
@@ -9,6 +10,13 @@ fn panel(topic: Topic, answer: Answer) -> Panel {
     let mut panel = Panel::new(topic, 1, PathBuf::from("/home/ada"));
     panel.answered(1, &Ok(Arc::new(answer)));
     panel
+}
+
+fn rules(files: Vec<RulesFile>, untrusted_skills: Option<UntrustedSkills>) -> FolderRules {
+    FolderRules {
+        files,
+        untrusted_skills,
+    }
 }
 
 fn draw(panel: &mut Panel, width: u16, height: u16) -> Terminal<TestBackend> {
@@ -302,7 +310,7 @@ fn rules_come_in_order_with_sizes_and_problems() {
         ),
         file("/srv/private", 0, 0, Some("permission denied")),
     ];
-    let mut open = panel(Topic::Rules, Answer::Rules(files));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(files, None)));
     let rows = screen(&mut open, 100, 40);
     assert_eq!(
         rows[1..rows.len() - 1],
@@ -317,9 +325,64 @@ fn rules_come_in_order_with_sizes_and_problems() {
         ]
     );
 
-    let mut open = panel(Topic::Rules, Answer::Rules(Vec::new()));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(Vec::new(), None)));
     let shown = screen(&mut open, 100, 40).join("\n");
     assert!(shown.contains("No instruction files apply"), "{shown}");
+}
+
+#[test]
+fn rules_say_which_skills_wait_for_trust() {
+    let skills = UntrustedSkills {
+        root: "/home/ada/repo".into(),
+        count: 1,
+        sources: vec!["codex".into(), "opencode".into()],
+    };
+    let answer = Answer::Rules(rules(Vec::new(), Some(skills.clone())));
+    let mut open = panel(Topic::Rules, answer);
+    let rows = screen(&mut open, 100, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " No instruction files apply to this folder.",
+            "",
+            " Trust this project's 1 skill? y",
+            " Then its instructions and commands for Codex and OpenCode count too.",
+        ]
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(open.trusted_by(&key(KeyCode::Enter)), None);
+    assert_eq!(open.trusted_by(&key(KeyCode::Char('y'))), Some(skills));
+    assert_eq!(screen(&mut open, 100, 40)[1], " loading…");
+    assert_eq!(open.trusted_by(&key(KeyCode::Char('y'))), None);
+}
+
+#[test]
+fn jobs_show_what_they_run_and_how_they_ended() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let job = |job, state: &str, background, finished_ms: Option<i64>| Job {
+        job,
+        command: "make all".into(),
+        state: state.into(),
+        exit: finished_ms.map(|_| 2),
+        background,
+        started_ms: now - 5 * MINUTE_MS,
+        finished_ms,
+    };
+    let jobs = vec![
+        job(3, "running", false, None),
+        job(2, "running", true, None),
+        job(1, "ended", true, Some(now - 3 * MINUTE_MS)),
+    ];
+    let mut open = panel(Topic::Jobs, Answer::Jobs(jobs));
+    let rows = screen(&mut open, 130, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " ● 3  make all  started 5m ago, the turn waits for it",
+            " ● 2  make all  started 5m ago",
+            " ○ 1  make all  ended, exit 2, 3m ago",
+        ]
+    );
 }
 
 #[test]
@@ -342,6 +405,115 @@ fn language_servers_show_whether_they_are_ready() {
     );
 }
 
+fn extension(id: &str, trusted: bool, on: bool, service: Option<(&str, &str)>) -> Value {
+    let runtime = service
+        .map(|(state, reason)| json!({"service_id": "main", "state": state, "reason": reason}));
+    json!({
+        "extension": {
+            "id": format!("example.{id}"), "name": id, "version": "1.2.0",
+            "digest": "sha256:ab", "installed": true, "artifact_verified": true,
+            "manifest_valid": true, "compatible": true, "trusted": trusted,
+            "global_enabled": on, "projects": [],
+            "resources": {"services": [{"id": "main"}]},
+        },
+        "runtime": Vec::from_iter(runtime),
+    })
+}
+
+fn extensions(rows: Vec<Value>) -> Panel {
+    let list = serde_json::from_value(Value::Array(rows)).unwrap();
+    panel(Topic::Extensions, Answer::Extensions(list))
+}
+
+#[test]
+fn the_selected_extension_says_why_and_what_comes_next() {
+    let mut open = extensions(vec![
+        extension("Notes", true, true, Some(("healthy", ""))),
+        extension(
+            "Mail",
+            true,
+            true,
+            Some(("circuit_open", "unexpected_exit")),
+        ),
+        extension("Site", false, false, None),
+    ]);
+    let rows = screen(&mut open, 140, 40);
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " ● Notes 1.2.0  healthy  everywhere",
+            "   Service main is running.",
+            "   Turn it off:",
+            "   ocean extension disable example.Notes",
+            " ● Mail 1.2.0  stopped after repeated failures  everywhere",
+            " ○ Site 1.2.0  not trusted  nowhere",
+            "",
+            " Extensions are changed in a terminal on the daemon's machine. Enter copies the command.",
+        ]
+    );
+    press(&mut open, KeyCode::Down);
+    let rows = screen(&mut open, 140, 40);
+    assert_eq!(
+        rows[2..7],
+        [
+            " ● Mail 1.2.0  stopped after repeated failures  everywhere",
+            "   Service main ended by itself. It failed too often, so the daemon no longer starts it.",
+            "   Start it again:",
+            "   ocean extension disable example.Mail && ocean extension enable example.Mail",
+            " ○ Site 1.2.0  not trusted  nowhere",
+        ]
+    );
+
+    press(&mut open, KeyCode::End);
+    press(&mut open, KeyCode::Down);
+    let trust = "ocean extension trust example.Site --digest sha256:ab";
+    assert_eq!(open.command().as_deref(), Some(trust));
+    let shown = screen(&mut open, 140, 40).join("\n");
+    assert!(shown.contains("Nobody has trusted this version yet."));
+    assert!(shown.contains(trust), "{shown}");
+    // The mouse selects too.
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: open.area.x + 5,
+        row: open.area.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!open.mouse(click));
+    assert!(open.command().unwrap().ends_with("enable example.Mail"));
+    press(&mut open, KeyCode::Char('k'));
+    press(&mut open, KeyCode::Char('k'));
+    assert!(open.command().unwrap().ends_with("disable example.Notes"));
+}
+
+#[test]
+fn a_long_list_follows_the_selection() {
+    let rows = (0..30).map(|n| extension(&format!("E{n:02}"), true, false, None));
+    let mut open = extensions(rows.collect());
+    screen(&mut open, 100, 16);
+    for _ in 0..12 {
+        press(&mut open, KeyCode::Down);
+    }
+    let rows = screen(&mut open, 100, 16);
+    assert_eq!(rows[10], "   ocean extension enable example.E12");
+    for _ in 0..8 {
+        press(&mut open, KeyCode::Up);
+    }
+    let rows = screen(&mut open, 100, 16);
+    assert!(rows[1].starts_with(" ○ E04"), "{rows:#?}");
+    press(&mut open, KeyCode::End);
+    let rows = screen(&mut open, 100, 16);
+    assert!(rows[10].starts_with(" Extensions are changed"), "{rows:#?}");
+}
+
+#[test]
+fn no_extensions_come_with_the_command_that_installs_one() {
+    let mut open = extensions(Vec::new());
+    let rows = screen(&mut open, 100, 40);
+    assert_eq!(rows[1], " No extensions installed");
+    assert_eq!(rows[2], " ocean extension install --path DIR");
+    assert_eq!(open.command(), None);
+}
+
 #[test]
 fn a_failed_request_takes_the_place_of_the_loading_line() {
     let mut open = Panel::new(Topic::LanguageServers, 7, PathBuf::new());
@@ -355,7 +527,7 @@ fn a_failed_request_takes_the_place_of_the_loading_line() {
 
 #[test]
 fn it_closes_on_escape_and_on_a_click_beside_it() {
-    let mut open = panel(Topic::Rules, Answer::Rules(Vec::new()));
+    let mut open = panel(Topic::Rules, Answer::Rules(rules(Vec::new(), None)));
     draw(&mut open, 100, 40);
     for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')] {
         assert!(press(&mut open, code), "{code:?}");

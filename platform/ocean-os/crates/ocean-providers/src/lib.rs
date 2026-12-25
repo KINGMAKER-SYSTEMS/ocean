@@ -1342,6 +1342,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit {
             provider: config.selection.provider.as_str().to_string(),
         })
+    } else if native_status == NativeCliStatus::NoAnswer {
+        Some(ProviderConfigError::NativeCliNoAnswer {
+            provider: config.selection.provider.as_str().to_string(),
+        })
     } else if native {
         Some(ProviderConfigError::NativeCliUnavailable {
             provider: config.selection.provider.as_str().to_string(),
@@ -1359,9 +1363,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit { .. }) => {
             UnreadyReason::QuotaExhausted.into()
         }
-        Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
-            UnreadyReason::CliUnavailable.into()
-        }
+        Some(
+            ProviderConfigError::NativeCliUnavailable { .. }
+            | ProviderConfigError::NativeCliNoAnswer { .. },
+        ) => UnreadyReason::CliUnavailable.into(),
         Some(ProviderConfigError::LoginHubUnavailable { .. }) => {
             UnreadyReason::LoginHubUnavailable.into()
         }
@@ -1426,6 +1431,10 @@ pub enum ProviderConfigError {
     NativeCliUnavailable {
         provider: String,
     },
+    /// Its program did not say in time who is signed in, so a turn may try it.
+    NativeCliNoAnswer {
+        provider: String,
+    },
     NativeCliUnauthenticated {
         provider: String,
     },
@@ -1463,6 +1472,12 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::NativeCliUnavailable { provider } => {
                 write!(f, "native {provider} CLI executable is unavailable")
+            }
+            Self::NativeCliNoAnswer { provider } => {
+                write!(
+                    f,
+                    "native {provider} CLI did not say in time who is signed in"
+                )
             }
             Self::NativeCliUnauthenticated { provider } => {
                 write!(f, "native {provider} CLI is not signed in")
@@ -6908,6 +6923,13 @@ mod native_readiness_tests {
             assert_eq!(status.unready, UnreadyReason::Unauthenticated.into());
             let unavailable = provider_readiness(&cfg, NativeCliStatus::Unavailable);
             assert_eq!(unavailable.unready, UnreadyReason::CliUnavailable.into());
+            let silent = provider_readiness(&cfg, NativeCliStatus::NoAnswer);
+            assert!(!silent.ok);
+            assert_eq!(silent.unready, UnreadyReason::CliUnavailable.into());
+            assert!(matches!(
+                silent.error,
+                Some(ProviderConfigError::NativeCliNoAnswer { .. })
+            ));
             let spent = provider_readiness(&cfg, NativeCliStatus::OutOfCredit);
             assert!(!spent.ok);
             assert!(spent

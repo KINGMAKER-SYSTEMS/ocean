@@ -7,7 +7,6 @@ use std::path::Path;
 
 /// How many programs each file starts by itself. The list may only get shorter.
 const BY_ITSELF: &[(&str, usize)] = &[
-    ("ocean-agent/src/lib.rs", 1),
     ("ocean-agent/src/session/mod.rs", 1),
     ("ocean-browser/src/launch.rs", 1),
     ("ocean-cli/src/commands/doctor/jobs.rs", 1),
@@ -26,7 +25,6 @@ const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-daemon/src/startup.rs", 2),
     ("ocean-daemon/src/voice_realtime_codex.rs", 2),
     ("ocean-daemon/src/watchdog.rs", 2),
-    ("ocean-hooks/src/process.rs", 1),
     ("ocean-lsp/src/client.rs", 1),
     ("ocean-mcp/src/transport.rs", 1),
     ("ocean-plugin/src/transport.rs", 1),

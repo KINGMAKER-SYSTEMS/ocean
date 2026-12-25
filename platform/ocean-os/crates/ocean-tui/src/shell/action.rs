@@ -107,6 +107,13 @@ pub struct CompactFailure {
     pub transcript_may_have_changed: bool,
 }
 
+/// What to do with a message that a shared room refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    Retry,
+    Discard,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// Redraw requested (coalesced with the render tick).
@@ -284,7 +291,13 @@ pub enum Action {
         submission_id: u64,
         turn_id: ocean_agent_sdk::AgentTurnId,
     },
-    /// The turn POST was connected but its final response was lost/invalid.
+    /// The answer to the turn POST came late, and the turn has ended already. If a
+    /// restart ended it, no stream will tell, so the session has to be read again.
+    TurnEndedUnheard {
+        submission_id: u64,
+        session_id: AgentSessionId,
+    },
+    /// The turn POST may have reached the daemon, and no try got an answer.
     /// The daemon may already be executing it, so do NOT restore the prompt or
     /// offer an automatic retry that could duplicate side effects.
     TurnOutcomeUnknown {
@@ -368,7 +381,7 @@ pub enum Action {
     NewSessionInProject {
         cwd: PathBuf,
     },
-    /// `/copy` — put the given text (the last reply) on the system clipboard.
+    /// Put the given text on the system clipboard, as `/copy` does the last reply.
     CopyToClipboard(String),
     /// `/model <id>` — optimistically select a model, then persist it through
     /// the daemon's session-config authority when a session is bound.
@@ -446,8 +459,11 @@ pub enum Action {
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/context`, `/diff`, `/spend`, `/rules` or `/lsp` — open the read-only panel and
-    /// ask the daemon what it shows.
+    /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
+    /// that the chat has, which is what `/stop` means where no turn runs.
+    StopJobs(Option<i64>),
+    /// `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/rules` or `/lsp` —
+    /// open the read-only panel and ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what
     /// it says.
@@ -595,23 +611,30 @@ pub enum Action {
     OpenBoard {
         room_key: Option<String>,
     },
-    /// Async board hydrate completed: the full transcript page walk is done.
-    /// `generation` rejects A→B→A board switches; `last_seq` is where the app
-    /// starts the room events SSE tail (strictly after).
+    /// The daemon's board of a room. `generation` rejects A→B→A board switches;
+    /// `last_seq` is where the app starts the room events SSE tail (strictly after).
     BoardHydrated {
         generation: u64,
         room_key: String,
-        /// Retained `(clock, author_id, body)` rows — the component re-folds
-        /// them through `ocean_board::project` on every update so hydrate plus
-        /// live tail equals full replay by construction.
-        rows: Vec<crate::shell::components::board::BoardRow>,
-        last_seq: u64,
+        board: Box<ocean_board::Board>,
+        last_seq: Option<u64>,
     },
-    /// One live room message from the board's SSE tail. The component appends
-    /// it to its retained rows and re-folds — the fold is order-independent.
+    /// One live room message from the board's SSE tail. The component folds it
+    /// into its board — the fold is order-independent.
     BoardRoomMessage {
         generation: u64,
         message: Box<ocean_core::RoomMessage>,
+    },
+    /// The messages of the board's room that the other members do not have yet, or
+    /// will not get.
+    BoardUnsent {
+        generation: u64,
+        items: Vec<ocean_core::RoomOutboxItem>,
+    },
+    /// Send a failed message again, or delete it for good.
+    BoardSettleUnsent {
+        client_event_id: String,
+        settle: Settle,
     },
     /// The board's room SSE stream dropped. The client task reconnects from
     /// the last event id; the component shows a truthful "reconnecting" state

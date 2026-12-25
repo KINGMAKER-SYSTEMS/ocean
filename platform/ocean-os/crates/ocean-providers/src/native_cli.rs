@@ -46,12 +46,20 @@ pub enum NativeCliStatus {
     /// Signed in, but the provider reports its usage balance is spent (HTTP 402).
     /// Top-up is required; re-signing in does not help.
     OutOfCredit,
+    /// The program did not say in time. A busy machine is one reason, so a turn
+    /// tries it if nothing else can answer.
+    NoAnswer,
     Unavailable,
 }
 
 impl NativeCliStatus {
     pub fn is_ready(self) -> bool {
         self == Self::Ready
+    }
+
+    /// Whether the program itself said so.
+    fn is_an_answer(self) -> bool {
+        !matches!(self, Self::NoAnswer | Self::Unavailable)
     }
 }
 
@@ -69,7 +77,7 @@ pub fn native_cli_status(provider: &ProviderId) -> NativeCliStatus {
 /// Discover the signed-in Antigravity CLI's model IDs and display labels.
 pub fn antigravity_models(vars: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let provider = ProviderId::Antigravity;
-    if !native_cli_status_with(&provider, vars).is_ready() {
+    if native_cli_status_with(&provider, vars) != NativeCliStatus::Ready {
         return Vec::new();
     }
     let Some(executable) = native_cli_executable_with(&provider, vars) else {
@@ -94,8 +102,8 @@ pub fn antigravity_models(vars: &BTreeMap<String, String>) -> Vec<(String, Strin
             return models.clone();
         }
     }
-    let models = match bounded_cli_output(&key.0, &["models"]) {
-        Some((true, stdout, _)) => parse_antigravity_models(&String::from_utf8_lossy(&stdout)),
+    let models = match bounded_cli_output(&key.0, &["models"], STATUS_DEADLINE) {
+        Ok((true, stdout, _)) => parse_antigravity_models(&String::from_utf8_lossy(&stdout)),
         _ => Vec::new(),
     };
     cache.insert(key, (Instant::now(), models.clone()));
@@ -178,14 +186,16 @@ pub(crate) fn native_cli_status_with(
     provider: &ProviderId,
     vars: &BTreeMap<String, String>,
 ) -> NativeCliStatus {
-    native_cli_status_within(provider, vars, STATUS_FRESH_FOR)
+    native_cli_status_within(provider, vars, STATUS_FRESH_FOR, STATUS_DEADLINE)
 }
 
-/// [`native_cli_status_with`], reusing a probe no older than `fresh_for`.
+/// [`native_cli_status_with`], reusing a probe no older than `fresh_for`, and
+/// waiting for a new one until `deadline`.
 fn native_cli_status_within(
     provider: &ProviderId,
     vars: &BTreeMap<String, String>,
     fresh_for: Duration,
+    deadline: Duration,
 ) -> NativeCliStatus {
     if !cfg!(unix) {
         return NativeCliStatus::Unavailable;
@@ -219,11 +229,13 @@ fn native_cli_status_within(
     if let Some((_, status)) = last.filter(|(probed_at, _)| probed_at.elapsed() < fresh_for) {
         return status;
     }
-    let status = match bounded_cli_output(&key.1, args) {
-        Some(output) => read_status(provider, output),
+    let status = match (bounded_cli_output(&key.1, args, deadline), last) {
+        (Ok(output), _) => read_status(provider, output),
         // A missed deadline says that this machine is busy, not that the login
-        // is gone.
-        None => last.map_or(NativeCliStatus::Unavailable, |(_, status)| status),
+        // is gone: what the program said before still holds.
+        (Err(_), Some((_, said))) if said.is_an_answer() => said,
+        (Err(Silence::CannotStart), _) => NativeCliStatus::Unavailable,
+        (Err(Silence::TookTooLong), _) => NativeCliStatus::NoAnswer,
     };
     status_cache()
         .lock()
@@ -269,7 +281,17 @@ fn command_name(provider: &ProviderId) -> Option<&'static str> {
     }
 }
 
-fn bounded_cli_output(executable: &Path, args: &[&str]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+/// Why a program said nothing.
+enum Silence {
+    CannotStart,
+    TookTooLong,
+}
+
+fn bounded_cli_output(
+    executable: &Path,
+    args: &[&str],
+    deadline: Duration,
+) -> Result<(bool, Vec<u8>, Vec<u8>), Silence> {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -281,7 +303,7 @@ fn bounded_cli_output(executable: &Path, args: &[&str]) -> Option<(bool, Vec<u8>
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().ok()?;
+    let mut child = command.spawn().map_err(|_| Silence::CannotStart)?;
     struct Group(u32);
     impl Drop for Group {
         fn drop(&mut self) {
@@ -292,8 +314,8 @@ fn bounded_cli_output(executable: &Path, args: &[&str]) -> Option<(bool, Vec<u8>
         }
     }
     let _group = Group(child.id());
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let stdout = child.stdout.take().ok_or(Silence::CannotStart)?;
+    let stderr = child.stderr.take().ok_or(Silence::CannotStart)?;
     let (sender, receiver) = mpsc::sync_channel(2);
     for (index, mut pipe) in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)]
         .into_iter()
@@ -315,25 +337,26 @@ fn bounded_cli_output(executable: &Path, args: &[&str]) -> Option<(bool, Vec<u8>
     let success = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
-            Ok(None) if started.elapsed() < STATUS_DEADLINE => {
+            Ok(None) if started.elapsed() < deadline => {
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(Silence::TookTooLong);
             }
         }
     };
     let mut output = [Vec::new(), Vec::new()];
     for _ in 0..2 {
-        let remaining = STATUS_DEADLINE.checked_sub(started.elapsed())?;
-        let (index, bytes) = receiver.recv_timeout(remaining).ok()?;
+        let remaining = deadline.saturating_sub(started.elapsed());
+        let received = receiver.recv_timeout(remaining);
+        let (index, bytes) = received.map_err(|_| Silence::TookTooLong)?;
         output[index] = bytes;
     }
     let [stdout, mut stderr] = output;
     stderr.truncate(STATUS_OUTPUT_LIMIT as usize - stdout.len());
-    Some((success, stdout, stderr))
+    Ok((success, stdout, stderr))
 }
 
 fn executable_candidate(path: PathBuf) -> Option<PathBuf> {
@@ -530,6 +553,8 @@ mod tests {
                 error.as_deref(),
                 match expected {
                     NativeCliStatus::Ready => None,
+                    NativeCliStatus::NoAnswer =>
+                        Some("native antigravity CLI did not say in time who is signed in"),
                     NativeCliStatus::Unauthenticated =>
                         Some("native antigravity CLI is not signed in"),
                     NativeCliStatus::Unavailable | NativeCliStatus::OutOfCredit =>
@@ -769,7 +794,7 @@ esac"#,
             "echo 'You are not authenticated.' >&2\nexit 1",
         );
         assert_eq!(
-            native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO),
+            native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, STATUS_DEADLINE),
             NativeCliStatus::Unauthenticated,
             "a stale result is probed again"
         );
@@ -787,7 +812,8 @@ esac"#,
         let bin = tempfile::tempdir().unwrap();
         let grok = bin.path().join("grok");
         let vars = BTreeMap::from([("PATH".into(), bin.path().display().to_string())]);
-        let probe = || native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO);
+        let probe =
+            || native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, STATUS_DEADLINE);
         script(&grok, "");
         let starts = fs::read_to_string(&grok).unwrap();
         let cannot_start = starts.replace("/bin/sh", "/no/such/shell");
@@ -799,6 +825,25 @@ esac"#,
             fs::write(&grok, program).unwrap();
             assert_eq!(probe(), status, "{program}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_slow_to_say_who_is_signed_in_is_not_missing() {
+        let _spawn = spawn_lock();
+        let bin = tempfile::tempdir().unwrap();
+        script(&bin.path().join("grok"), "sleep 30");
+        let vars = BTreeMap::from([("PATH".into(), bin.path().display().to_string())]);
+        let deadline = Duration::from_millis(50);
+        let status = native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, deadline);
+        assert_eq!(status, NativeCliStatus::NoAnswer);
+        assert!(!status.is_ready());
+
+        // That was no answer to go by.
+        fs::write(bin.path().join("grok"), "#!/no/such/shell").unwrap();
+        let status =
+            native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, STATUS_DEADLINE);
+        assert_eq!(status, NativeCliStatus::Unavailable);
     }
 
     #[cfg(unix)]

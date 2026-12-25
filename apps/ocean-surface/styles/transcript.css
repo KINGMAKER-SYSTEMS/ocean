@@ -22,6 +22,41 @@
   border-color: var(--warn);
 }
 
+.ocean-device-notice > span {
+  flex: 1;
+}
+
+.ocean-device-notice__do {
+  appearance: none;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font: 500 13px/1 var(--font);
+  cursor: pointer;
+}
+
+.ocean-device-notice__do:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.ocean-device-notice__do:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ocean-device-notice__do:disabled {
+  opacity: 0.5;
+}
+
+@media (pointer: coarse) {
+  .ocean-device-notice__do {
+    min-height: 44px;
+  }
+}
+
 /* In place of a message box on a device that may only read and approve. */
 .ocean-read-only {
   margin: 0;
@@ -579,6 +614,14 @@
   color: var(--fg);
   outline: none;
   box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+/* A line from Ocean itself between the parts of a reply. */
+.block--notice {
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* Below the last message until Ocean answers it. A quick answer comes before

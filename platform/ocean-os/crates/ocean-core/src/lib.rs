@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub mod clients;
+pub mod extensions;
 mod inspect;
 mod permission;
 pub mod speech;
@@ -105,7 +106,7 @@ pub struct PromptImage {
     pub data: String,
 }
 
-/// Payload for `POST /v1/prompt`.
+/// Payload for the deprecated `POST /v1/prompt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptRequest {
     pub prompt: String,
@@ -183,6 +184,10 @@ pub struct Project {
     pub config: ProjectConfig,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Nobody registered it: it is the Git repository of some chats. Registering
+    /// its folder puts a project with an id of its own in its place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
 }
 
 /// Response for `GET /v1/projects`.
@@ -291,6 +296,8 @@ pub struct CompactResponse {
     /// saved. `0` on failure and on the "nothing to compact" no-op.
     #[serde(default)]
     pub elided_messages: u64,
+    /// Why it failed or did nothing. After a summary, a line about each hook that
+    /// failed.
     pub stderr: String,
     /// Authoritative visible transcript captured by the successful/no-op
     /// compaction while the per-session operation lease was still held.
@@ -624,6 +631,10 @@ pub struct SessionTranscriptEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
 }
+
+/// Stands in the `text` of every call that needed an approval and was denied
+/// because Ocean had started the turn by itself, so that a reader can find it.
+pub const NOBODY_CAN_APPROVE: &str = "this needs approval, but nobody can give it";
 
 /// Tool-call or tool-result context derived from persisted transcript messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1085,6 +1096,12 @@ pub struct RoomArtifact {
     pub on_behalf_of: Option<String>,
     /// Monotonic per-artifact. A writer must present the version it read.
     pub version: u64,
+    /// Room agents that read the room find it in their prompt.
+    #[serde(default)]
+    pub pinned: bool,
+    /// The newest message that the room's summary covers; only a summary has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers_seq: Option<u64>,
 }
 
 /// A file attached to a room: the doc, the spec, the screenshot everybody in

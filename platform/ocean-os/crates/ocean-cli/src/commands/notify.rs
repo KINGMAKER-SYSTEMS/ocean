@@ -8,8 +8,8 @@ use std::{
     process::Command,
 };
 
-use anyhow::{ensure, Context};
-use ocean_hooks::turn::{News, Outcome, TurnPayload, Waiting};
+use anyhow::{bail, ensure, Context};
+use ocean_hooks::payload::{News, Outcome, Payload, Waiting};
 
 const MAX_TITLE: usize = 100;
 
@@ -40,11 +40,11 @@ pub(crate) fn run() -> anyhow::Result<()> {
         !stdin.is_terminal(),
         "`ocean notify` reads what a hook is told; add it with `ocean hooks add tell-me`"
     );
-    let payload: TurnPayload =
+    let payload: Payload =
         serde_json::from_reader(stdin.lock()).context("read the hook payload from stdin")?;
     let status = Command::new(PROGRAM)
         .args(ARGUMENTS)
-        .args([title(&payload.session_title), message(&payload)])
+        .args([title(&payload.about.session_title), message(&payload.news)?])
         .status()
         .with_context(|| format!("start {PROGRAM}"))?;
     ensure!(status.success(), "{PROGRAM} ended with {status}");
@@ -82,26 +82,32 @@ fn title(title: &str) -> String {
     }
 }
 
-fn message(payload: &TurnPayload) -> String {
-    let ended = match payload.news {
-        News::TurnEnd { outcome } => match outcome {
-            Outcome::Completed => "Finished",
-            Outcome::Failed => "Failed",
-            Outcome::Cancelled => "Stopped",
-            Outcome::MaxTurns => "Reached its limit of rounds",
-            Outcome::Repeat => "Stopped because it repeated itself",
-            Outcome::Interrupted => return "Interrupted: Ocean was restarted".into(),
-        },
-        News::Notification { notification_type } => {
-            let message = match notification_type {
-                Waiting::PermissionPrompt => "Waits for your permission",
-                Waiting::Question => "Waits for your answer",
-                Waiting::Silent => "Has been silent for a long time",
+fn message(news: &News) -> anyhow::Result<String> {
+    Ok(match news {
+        News::TurnEnd {
+            outcome,
+            duration_ms,
+        } => {
+            let ended = match outcome {
+                Outcome::Completed => "Finished",
+                Outcome::Failed => "Failed",
+                Outcome::Cancelled => "Stopped",
+                Outcome::MaxTurns => "Reached its limit of rounds",
+                Outcome::Repeat => "Stopped because it repeated itself",
+                Outcome::Interrupted => return Ok("Interrupted: Ocean was restarted".into()),
             };
-            return message.into();
+            format!("{ended} after {}", length(*duration_ms))
         }
-    };
-    format!("{ended} after {}", length(payload.duration_ms))
+        News::Notification {
+            notification_type, ..
+        } => match notification_type {
+            Waiting::PermissionPrompt => "Waits for your permission",
+            Waiting::Question => "Waits for your answer",
+            Waiting::Silent => "Has been silent for a long time",
+        }
+        .into(),
+        other => bail!("there is no alert for `{}`", other.event().as_str()),
+    })
 }
 
 fn length(ms: u64) -> String {

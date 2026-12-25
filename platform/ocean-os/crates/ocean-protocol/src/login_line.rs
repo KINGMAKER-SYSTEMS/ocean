@@ -12,8 +12,10 @@
 //!
 //! The request loop in `retry.rs` is the only user. When a request has used up its
 //! attempts at the limit, the programs behind it are refused with it: each of them
-//! would only find out the same, one after the other. A person's request always asks
-//! for itself.
+//! would only find out the same, one after the other. Now and then that is wrong, when
+//! a provider refuses one request for its own size: those behind it then move on to
+//! another login or provider, or wait, although they would have got an answer. A
+//! person's request always asks for itself.
 
 use std::collections::BTreeMap;
 use std::future::Future;

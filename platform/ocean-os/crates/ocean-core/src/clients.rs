@@ -52,6 +52,9 @@ pub struct Client {
     pub harness: HarnessProfile,
     /// `false` when nobody can answer a question the agent asks.
     pub answers: bool,
+    /// Its commands may go on in the background when their call or turn is over.
+    /// Only where a person comes back to the chat and reads how they ended.
+    pub jobs: bool,
     /// Its turns only carry on the chat they arrive in. See [`turn_client`].
     pub wakes: bool,
     /// What the agent is told about it: who reads the chat, on what screen, and
@@ -67,6 +70,7 @@ const PERSON: Client = Client {
     kind: Some(Chat),
     harness: Cli,
     answers: true,
+    jobs: false,
     wakes: false,
     text: "This client is new to Ocean. Use plain text.",
 };
@@ -92,12 +96,12 @@ const UNNAMED: Client = Client {
 /// Every client Ocean knows. A row holds what sets it apart from its group.
 #[rustfmt::skip]
 pub const CLIENTS: &[Client] = &[
-    Client { name: "tui", flag: "TUI", harness: Tui, text: include_str!("clients/tui.md"), ..PERSON },
-    Client { name: "acp-zed", flag: "ACP", harness: Acp, text: include_str!("clients/acp-zed.md"), ..PERSON },
-    Client { name: "agentsworld-chat", harness: Tui, text: include_str!("clients/agentsworld-chat.md"), ..PERSON },
-    Client { name: "surface-web", flag: "WEB", harness: Web, text: include_str!("clients/surface-web.md"), ..PERSON },
-    Client { name: "surface-tauri", flag: "TAURI", harness: Web, text: include_str!("clients/surface-tauri.md"), ..PERSON },
-    Client { name: "surface-extension", flag: "BRWSR", harness: Web, text: include_str!("clients/surface-extension.md"), ..PERSON },
+    Client { name: "tui", flag: "TUI", harness: Tui, jobs: true, text: include_str!("clients/tui.md"), ..PERSON },
+    Client { name: "acp-zed", flag: "ACP", harness: Acp, jobs: true, text: include_str!("clients/acp-zed.md"), ..PERSON },
+    Client { name: "agentsworld-chat", harness: Tui, jobs: true, text: include_str!("clients/agentsworld-chat.md"), ..PERSON },
+    Client { name: "surface-web", flag: "WEB", harness: Web, jobs: true, text: include_str!("clients/surface-web.md"), ..PERSON },
+    Client { name: "surface-tauri", flag: "TAURI", harness: Web, jobs: true, text: include_str!("clients/surface-tauri.md"), ..PERSON },
+    Client { name: "surface-extension", flag: "BRWSR", harness: Web, jobs: true, text: include_str!("clients/surface-extension.md"), ..PERSON },
     Client { name: "surface-mobile", flag: "MOBL", text: include_str!("clients/surface-mobile.md"), ..PERSON },
     Client { name: "surface-canvas", flag: "CNVS", text: include_str!("clients/surface-canvas.md"), ..PERSON },
     Client { name: "surface-slack", flag: "SLACK", text: include_str!("clients/surface-slack.md"), ..PERSON },
@@ -268,6 +272,23 @@ mod tests {
         assert!(wake.wakes && !thread.wakes);
         assert_eq!((before.kind, before.person), (Some(Foreman), false));
         assert!(before.answers, "a person may have typed it");
+    }
+
+    /// A worker or a call has one turn, and nobody would read what comes later.
+    #[test]
+    fn only_the_chats_of_people_keep_commands_in_the_background() {
+        let with_jobs = CLIENTS.iter().filter(|client| client.jobs);
+        let with_jobs: Vec<_> = with_jobs.map(|client| client.name).collect();
+        let expected = [
+            "tui",
+            "acp-zed",
+            "agentsworld-chat",
+            "surface-web",
+            "surface-tauri",
+            "surface-extension",
+        ];
+        assert_eq!(with_jobs, expected);
+        assert!(!client(Some("somebody-else")).jobs && !client(None).jobs);
     }
 
     #[test]

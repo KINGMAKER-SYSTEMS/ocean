@@ -142,6 +142,14 @@ impl ReadTool {
         self
     }
 
+    /// Bind further resolvers beside those that are bound already.
+    pub fn with_more_resources(mut self, more: &ResourceRegistry) -> Self {
+        if !more.kinds().is_empty() {
+            self.resources.get_or_insert_default().extend(more);
+        }
+        self
+    }
+
     /// Classify a model-supplied `path` for resource routing (RS01).
     ///
     /// Resolution of authority happens here, before any I/O:
@@ -155,7 +163,7 @@ impl ReadTool {
     /// artifact scheme, which is an ordinary failing file read; every other
     /// resource-shaped reference is still refused, so an unknown scheme never
     /// falls through to disk or a shell regardless of profile.
-    fn route(&self, raw: &str) -> Result<Option<ResolvedResource>, String> {
+    async fn route(&self, raw: &str) -> Result<Option<ResolvedResource>, String> {
         let reference = classify(raw);
         let (uri, is_artifact) = match reference {
             Reference::Path => return Ok(None),
@@ -165,7 +173,7 @@ impl ReadTool {
                 (uri, artifact)
             }
         };
-        let Some(registry) = &self.resources else {
+        let Some(registry) = self.resources.clone() else {
             if is_artifact {
                 // No store bound: the classic contract treats this as a plain
                 // (and failing) disk read, preserving pre-RS01 behavior.
@@ -173,7 +181,10 @@ impl ReadTool {
             }
             return Err(scheme_not_enabled(uri.kind.scheme()));
         };
-        match registry.resolve(&uri, ResourceOp::Read) {
+        // A resolver can read the disk.
+        let resolved =
+            tokio::task::spawn_blocking(move || registry.resolve(&uri, ResourceOp::Read));
+        match resolved.await.map_err(|error| error.to_string())? {
             Ok(resolved) => Ok(Some(resolved)),
             // An artifact miss keeps its legacy, test-asserted wording; every
             // other failure renders by kind.
@@ -364,7 +375,7 @@ impl AgentTool for ReadTool {
         // Typed resource routing (RS01) precedes any I/O. A resource URI is
         // resolved by its registered authority here; a resource-shaped path is
         // never handed to the filesystem.
-        if let Some(resolved) = self.route(path)? {
+        if let Some(resolved) = self.route(path).await? {
             if (byte_offset.is_some() || byte_limit.is_some())
                 && (offset.is_some() || limit.is_some())
             {

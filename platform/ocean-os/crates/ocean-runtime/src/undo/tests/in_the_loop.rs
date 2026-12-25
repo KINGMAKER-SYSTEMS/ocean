@@ -186,7 +186,10 @@ async fn a_call_through_call_tool_is_recorded_as_the_tool_that_ran() {
 async fn a_turn_that_only_reads_copies_nothing() {
     let world = World::new(&[("a.txt", "one\n")]);
     let replies = vec![
-        vec![call("1", "read", json!({"path": "a.txt"}))],
+        vec![
+            call("1", "read", json!({"path": "a.txt"})),
+            call("2", "bash", json!({"command": "cat a.txt | head"})),
+        ],
         vec![Content::text("done")],
     ];
     let config = world.config(Some(world.turn(Uuid::new_v4())), replies);

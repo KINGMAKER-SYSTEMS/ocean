@@ -3081,9 +3081,22 @@ impl ChatComponent {
         matches.into_iter().map(|(command, _)| command).collect()
     }
 
+    /// Show one line that nobody in the chat has said.
+    pub(crate) fn push_line(&mut self, line: &str) {
+        self.turns.push(Turn::Notice(sanitize_line(line)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_line_for_test(&self) -> Option<&str> {
+        match self.turns.last() {
+            Some(Turn::Notice(line)) => Some(line),
+            _ => None,
+        }
+    }
+
     pub fn set_project_commands(&mut self, catalog: ocean_agent_sdk::ProjectCommandCatalog) {
         for diagnostic in &catalog.diagnostics {
-            self.turns.push(Turn::Notice(sanitize_line(diagnostic)));
+            self.push_line(diagnostic);
         }
         self.project_commands = catalog;
     }
@@ -3473,12 +3486,11 @@ impl ChatComponent {
                 if self.busy {
                     self.pause_queued_prompts_for_interrupt();
                     Some(Action::InterruptTurn)
+                } else if cleared == 0 {
+                    Some(Action::StopJobs(None))
                 } else {
-                    Some(Action::Status(if cleared == 0 {
-                        "nothing is running".into()
-                    } else {
-                        format!("stopped · {cleared} queued message(s) cleared")
-                    }))
+                    let stopped = format!("stopped · {cleared} queued message(s) cleared");
+                    Some(Action::Status(stopped))
                 }
             }
             "/clear" => {
@@ -3573,7 +3585,16 @@ impl ChatComponent {
             "/memory" => Some(Action::OpenMemory),
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
+            "/extensions" => Some(Action::Inspect(Topic::Extensions)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/jobs" => Some(match args.split_whitespace().collect::<Vec<_>>()[..] {
+                [] => Action::Inspect(Topic::Jobs),
+                ["stop", number] => match number.parse() {
+                    Ok(number) => Action::StopJobs(Some(number)),
+                    Err(_) => Action::Status(format!("{number} is no number of a job")),
+                },
+                _ => Action::Status("usage: /jobs or /jobs stop <number>".into()),
+            }),
             "/spend" => Some(Action::Inspect(Topic::Spend)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
@@ -5403,6 +5424,9 @@ impl Component for ChatComponent {
                         severity: "concern".into(),
                         model: effective.clone(),
                     });
+                }
+                AgentTurnEvent::HookRan { message, .. } => {
+                    self.push_line(message);
                 }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
@@ -7958,6 +7982,16 @@ mod tests {
     }
 
     #[test]
+    fn slash_extensions_opens_its_panel() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/extensions", ""),
+            Some(Action::Inspect(Topic::Extensions))
+        ));
+        assert!(chat.turns.is_empty());
+    }
+
+    #[test]
     fn slash_thinking_routes_levels_and_usage() {
         let mut chat = ChatComponent::default();
         match chat.run_slash("/thinking", "high") {
@@ -8366,6 +8400,25 @@ mod tests {
                 "{args:?}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn jobs_are_shown_and_stopped() {
+        let mut chat = ChatComponent::default();
+        let mut run = |name, args| chat.run_slash(name, args);
+        assert!(matches!(
+            run("/jobs", " "),
+            Some(Action::Inspect(Topic::Jobs))
+        ));
+        let stop = run("/jobs", "stop 12");
+        assert!(matches!(stop, Some(Action::StopJobs(Some(12)))));
+        for args in ["stop", "stop it", "12"] {
+            assert!(
+                matches!(run("/jobs", args), Some(Action::Status(_))),
+                "{args}"
+            );
+        }
+        assert!(matches!(run("/stop", ""), Some(Action::StopJobs(None))));
     }
 
     #[test]
@@ -9281,6 +9334,32 @@ mod tests {
             turn_id: AgentTurnId(Uuid::nil()),
             delta: delta.to_string(),
         }))
+    }
+
+    #[test]
+    fn a_hook_that_stopped_something_gets_one_line_beside_the_reply() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&text_delta("Before."));
+        chat.update(&Action::AgentEvent(Box::new(AgentTurnEvent::HookRan {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            hook: "block-rm".into(),
+            event: "PreToolUse".into(),
+            result: "blocked".into(),
+            message: "Hook `block-rm` stopped\nBash".into(),
+        })));
+        chat.update(&text_delta("After."));
+
+        let [Turn::Assistant(before), Turn::Notice(line), Turn::Assistant(after)] = &chat.turns[..]
+        else {
+            panic!("the line stands between two parts of the reply");
+        };
+        assert_eq!((&**before, &**after), ("Before.", "After."));
+        assert!(line.starts_with("Hook `block-rm` stopped"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]

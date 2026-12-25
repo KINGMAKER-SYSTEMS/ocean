@@ -5,6 +5,7 @@ use std::{fmt, time::Duration};
 
 use chrono::{DateTime, Utc};
 use ocean_agent_sdk::AgentSessionId;
+use ocean_core::UntrustedSkills;
 use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -188,6 +189,15 @@ impl DaemonClient {
             (status, "", None) => unclear(status.to_string()),
             (_, code, None) => unclear(code.to_string()),
         })
+    }
+
+    /// Let Ocean use the skills of a project.
+    pub async fn trust_project(&self, skills: &UntrustedSkills) -> Result<(), OwnerError> {
+        let body = Some(json!({ "root": skills.root, "sources": skills.sources }));
+        let path = "/v1/agent/rules/trust";
+        self.ask_owner::<Value>(Method::POST, path, body, LIMIT)
+            .await
+            .map(drop)
     }
 
     pub async fn devices(&self) -> Result<Devices, OwnerError> {

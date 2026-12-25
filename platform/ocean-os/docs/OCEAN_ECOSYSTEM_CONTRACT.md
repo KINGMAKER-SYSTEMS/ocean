@@ -183,6 +183,24 @@ again, also after a daemon restart:
   does not know whether the turn has run. Send the same request with the same id
   again, never under a new one. `status` and `session_id` say nothing here.
 
+This is how Ocean's own clients try again: the web app, the terminal,
+`ocean prompt`, the courier hub and `oceanmesh`. Use the same rules.
+
+- Read `GET /health` before every try. Another Ocean may answer by now, and one that
+  does not know the ids would run a repeat as new work.
+- Send what a person wrote, without `on_restart`, with an id only to an Ocean that
+  reports `5` or more. An older one resumes such a turn only without an id, so there
+  it goes without one, and only once.
+- Wait 15 seconds for an answer, and longer for a request with pictures. Without one,
+  try again after 1, 2, 4 and 8 seconds.
+- Any answer of Ocean but `message_lookup_failed` is final, and so is every other
+  `4xx`. Anything else counts as no answer.
+- After the last try the web app waits until the connection or the person comes back.
+  The others say that nobody can tell whether the turn runs.
+- Once a program has its answer, a lost request for the result costs nothing. It asks
+  again every 8 seconds at most: `ocean prompt` until Ocean has been away for five
+  minutes, the courier hub and `oceanmesh` as long as the turn may take.
+
 ### When the daemon restarts during a turn
 
 A daemon that starts looks at every turn with a `message_id` that the one before
@@ -193,7 +211,8 @@ it, once, only when the caller sent `"on_restart": "resume"`. A program that doe
 not send the field therefore never gets a second turn that it did not start. What a
 person wrote is different: with a `client_type` where a person writes, such as
 `surface-web` or `tui`, a turn without `on_restart` is resumed once as well, as it is
-without a `message_id`:
+without a `message_id`. `GET /health` reports `session_messages` of `5` or more when it
+does; an older Ocean ends such a turn as `interrupted`:
 
 - A resumed turn is one more turn in the same session, with the model, thinking
   level, turn limit and agent of the request. It is told that the daemon
@@ -201,8 +220,9 @@ without a `message_id`:
   message stays `running`, with `attempt` `2` and the `turn_id` of the new turn.
   A turn that had not started yet starts with its own prompt.
 - Nobody is there to answer a turn that was resumed with `resume`, so whatever needs
-  an approval is denied at once. It never waits for a permission. What a person
-  wrote asks that person, as before.
+  an approval is denied at once. It never waits for a permission. `ocean prompt`
+  says on stderr when that happened, and exits with 1 if it was started to allow
+  those calls. What a person wrote asks that person, as before.
 - `interrupted` with the reason `daemon_restarted` means that a restart ended the
   turn: it was not to be resumed, it had been resumed before, or it could not
   be resumed. That includes a request whose pictures had not reached the session
@@ -224,8 +244,9 @@ sessions. `GET /health` reports `session_messages` of `4` or more when it does.
 `GET /v1/messages/{id}`. Repeated, or for a message that has ended, it changes
 nothing. `POST /v1/messages/cancel` with `{"session_id": "<id>"}` stops all that a
 session has running or waiting, and answers with the messages that it stopped, as
-in the list. `POST /v1/requests/{id}/cancel` stops the turn and does the same for
-its session. A message stays `running` until its turn has stopped.
+in the list. That includes its [jobs](SESSION_MESSAGES.md#jobs), whose `kind` is
+`job`. `POST /v1/requests/{id}/cancel` stops the turn and does the same for its
+session, but its jobs go on. A message stays `running` until its turn has stopped.
 
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
 without the pictures, the `decision_token` and the `client_context`. It never stores
@@ -345,18 +366,20 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | --- | --- | --- | --- |
 | `GET` | `/v1/rooms/connection` | Read the operator-owned first team-service selection (configured origin and status; never a credential or token). | `X-Ocean-Operator` |
 | `PUT` | `/v1/rooms/connection` | Set the first team-service origin `{ origin }` exactly once, guarded: refuses an already-configured connection, an existing federation, an invalid origin, and an unavailable service; activation happens at daemon restart, not here. | `X-Ocean-Operator` |
+| `GET` | `/v1/rooms/agents/{package_id}/renewal` | What changed in one agent folder since each room approved it: files by name, tools asked for, grants a renewal keeps or drops, and the agent's `state` per room. | Loopback trust only |
+| `POST` | `/v1/rooms/agents/{package_id}/renewal` | Approve the folder as it is now in those of `room_ids` whose agent stopped because it changed. Each room keeps its rights; a paused or revoked agent stays so, and one room's refusal does not stop the others. | `X-Ocean-Operator` + `expected_definition_digest` (409 `definition_digest_mismatch` when the folder changed again) |
 | `GET` | `/v1/rooms/persistent` | List open rooms as one bounded page (`?limit=&cursor=`, with `next_cursor` and `has_more`), most recently updated first, plus per-room `read_states` and the additive owner-local `muted`. | Loopback trust only; the read-cursor principal is daemon-derived, never caller-supplied |
 | `POST` | `/v1/rooms/persistent` | Create a room from `{ key, name, trigger_policy?, workspace_root? }`; a policy enabling `on_ci_failure` is refused (400 `trigger_policy_unwired`) and a `workspace_root` that does not resolve to an existing absolute directory is 400 `invalid_workspace_root`. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}` | Fetch one OPEN room: one bounded transcript page (from the first row on, or as the query of `/transcript` says) with `has_more`/`next_seq`/`prev_seq`, access projection, retirement aliases and `agent_owners`; a soft-closed room is 404. | Loopback trust only |
 | `PATCH` | `/v1/rooms/persistent/{key}` | Update `{ name?, trigger_policy?, workspace_root? }` on the absent-vs-`null` contract (absent is unchanged, `null` clears the policy or unbinds the workspace); an unknown field is 400 `invalid_request`; open rooms only; create's CI refusal applies. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/inspect` | Bounded identity read: room id and name, `closed`, the local owner member id and the capped alias projection; no transcript, workspace or credential data. | Loopback trust only |
-| `POST` | `/v1/rooms/persistent/{key}/close` | Soft-close the room: append its durable close marker, cancel its active turns and stop its federation task; the frozen room stays readable through `/snapshot` and `/transcript`. | `X-Ocean-Operator` when the header is present (a presented credential is never downgraded to the member lane; refusal is 403, an unconfigured key 503), otherwise roster-asserted `?actor_id=` (400 when absent, 403 `forged_closer` for an Agent or System identity) |
-| `GET` | `/v1/rooms/persistent/{key}/agents` | List the room's durable agent bindings with the owner member and its eligibility. | Loopback trust only |
+| `POST` | `/v1/rooms/persistent/{key}/close` | Soft-close the room: suspend its agents, append its durable close marker, cancel its active turns and stop its federation task; the frozen room stays readable through `/snapshot` and `/transcript`. | `X-Ocean-Operator` when the header is present (a presented credential is never downgraded to the member lane; refusal is 403, an unconfigured key 503), otherwise roster-asserted `?actor_id=` (400 when absent, 403 `forged_closer` for an Agent or System identity) |
+| `GET` | `/v1/rooms/persistent/{key}/agents` | List the room's durable agent bindings with the owner member, its eligibility, and each agent's `state` as it is now (`ready`, `folder_missing`, `folder_unreadable`, `changed`, `model_unavailable`, `suspended`, `revoked`). | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/agents` | Authorize one exact room member / package / digest binding with its activation, context, memory and capability-grant policies. | `X-Ocean-Operator` + `decision_id`; a missing header or unconfigured key is 503 |
 | `POST` | `/v1/rooms/persistent/{key}/agents/bootstrap` | Atomically establish or verify the Local room owner plus the package-derived Agent roster tuple, authorizing no execution. | `X-Ocean-Operator`; a missing header or unconfigured key is 503 |
-| `GET` | `/v1/rooms/persistent/{key}/agents/preview/{package_id}` | Non-authorizing preview of a package's digest, grantable and unavailable capabilities, and any existing member or binding. | Loopback trust only |
+| `GET` | `/v1/rooms/persistent/{key}/agents/preview/{package_id}` | Non-authorizing preview of a package's digest, grantable and unavailable capabilities, any existing member or binding, and the grants that a new approval keeps (`kept_grants`). | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}` | Inspect one binding (404 `agent_binding_not_found`). | Loopback trust only |
-| `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize` | Approve the current full package digest and bump the authority generation; older-generation turns are cancelled. | `X-Ocean-Operator` + `decision_id` |
+| `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize` | Approve the current full package digest and bump the authority generation; older-generation turns are cancelled. A right that the body does not name keeps its value. | `X-Ocean-Operator` + `decision_id` |
 | `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/suspend` | Suspend a binding and cancel its older-generation in-flight turns. | `X-Ocean-Operator` + `decision_id` |
 | `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/resume` | Resume a binding under a new authority generation. | `X-Ocean-Operator` + `decision_id` |
 | `POST` | `/v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke` | Terminally revoke a binding and cancel its in-flight turns. | `X-Ocean-Operator` + `decision_id` |
@@ -377,19 +400,19 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `POST` | `/v1/rooms/persistent/{key}/resources/{resource_id}/resume` | Resume one suspended grant. | `X-Ocean-Operator` + `decision_id` |
 | `POST` | `/v1/rooms/persistent/{key}/resources/{resource_id}/list` | Operator preview: a bounded confined listing through the named agent's current binding and per-call resource authority, audited. | `X-Ocean-Operator`; the body's `agent_member_id` must hold an active binding |
 | `POST` | `/v1/rooms/persistent/{key}/resources/{resource_id}/read` | Operator preview: one bounded UTF-8 chunk through the same admitted read tool and resource authority, audited. | `X-Ocean-Operator`; the body's `agent_member_id` must hold an active binding |
-| `POST` | `/v1/rooms/persistent/{key}/summarize` | Run ONE bounded model turn over the newest transcript rows and fold it into the room's single `room-summary` artifact (create, or compare-and-swap amend in place). | Roster-asserted `requested_by` (403 `forged_artifact_author` for an Agent or System identity, 403 off-roster); 429 `at_capacity` at the turn limit |
+| `POST` | `/v1/rooms/persistent/{key}/summarize` | Write the room's single `room-summary` artifact from the last summary and the chat messages after the one it reaches (`covers_seq`), in ONE bounded model turn. Ocean does the same on its own after 200 new messages in a room with an active `room_history` agent. | Roster-asserted `requested_by` (403 `forged_artifact_author` for an Agent or System identity, 403 off-roster); 429 `at_capacity` at the turn limit |
 | `GET` | `/v1/rooms/persistent/{key}/profile` | Read the references-only room profile and this node's credential-slot status, never a credential value. | Loopback trust only |
 | `PUT` | `/v1/rooms/persistent/{key}/profile` | Replace the room profile references with a replay-safe decision and a content-minimal audit row. | `X-Ocean-Operator` + `decision_id` |
-| `POST` | `/v1/rooms/persistent/{key}/messages` | Append one chat message (`{ author_kind?, author_id?, body, thread_parent_seq? }`), then evaluate the trigger policy against its @-mentions; in a federated room the daemon enqueues the post to its outbox and answers 202. | Roster-asserted author: a `human` post is authored as the daemon owner (who must be on the roster), a `bot` post names `author_id` (403 `author_not_in_roster`); `agent` and `system` are daemon-only kinds (403 `forged_author_kind`); federated posts ride the daemon-held room bearer |
+| `POST` | `/v1/rooms/persistent/{key}/messages` | Append one chat message (`{ author_kind?, author_id?, body, thread_parent_seq?, message_id? }`), then evaluate the trigger policy against its @-mentions; in a federated room the daemon enqueues the post to its outbox and answers 202, with `thread_dropped: true` when it was a reply, because shared rooms have no threads yet, or 413 `message_too_large` when the other members could not read it. | Roster-asserted author: a `human` post is authored as the daemon owner (who must be on the roster), a `bot` post names `author_id` (403 `author_not_in_roster`); `agent` and `system` are daemon-only kinds (403 `forged_author_kind`); federated posts ride the daemon-held room bearer |
 | `POST` | `/v1/rooms/persistent/{key}/invites` | Mint a federated invite `{ recipient_name?, ttl_minutes? }`, registering a Local room with Bedrock first. | Daemon-held room bearer; a Local room without a credential registers with `OCEAN_FEDERATION_OWNER_TOKEN` (503 `federation_unavailable` when unset), which then becomes that room's stored bearer; neither is ever surface-submitted |
 | `POST` | `/v1/rooms/persistent/invites/redeem` | Redeem `{ code }` restart-safely and self-join the room its scope resolves to; raw access projection plus `room_key`. | The invite `code` IS the grant; the minted room bearer stays in the daemon |
 | `POST` | `/v1/rooms/persistent/{key}/members/agents` | Register this daemon's safe local agent descriptors `{ agent_names }` with the room's federation peer. An agent folder that does not load answers 400 `agent_unresolved` with the reason. | Daemon-held room bearer (409 `federation_conflict` for a room without a credential, 403 `federation_forbidden` when revoked) |
-| `GET` | `/v1/rooms/persistent/{key}/board` | Project the room transcript into a card board. | Loopback trust only |
+| `GET` | `/v1/rooms/persistent/{key}/board` | The card board of a room, open or closed, and `last_seq`, the room's newest message, from where `/events?after_seq=` goes on. Reads only the messages that carry a card. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/transcript` | Read one bounded transcript page, ascending: the rows after `?after_seq=N`, the newest ones before `?before_seq=N`, the newest of all with `?tail=true`, or one thread with `?thread=N`; `limit` bounds it, `next_seq` and `prev_seq` lead on and back, and queries that contradict each other are 400. A soft-closed room is served as an audit read. | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/artifacts` | Record what the room produced as a task, decision or note, with a System transcript line in the same transaction. | Roster-asserted `author_id` (403 `forged_artifact_author` for an Agent or System identity, 403 off-roster) |
 | `GET` | `/v1/rooms/persistent/{key}/artifacts` | List the room's artifacts, most recently changed first. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/artifacts/{artifact_id}` | Read one artifact: the cheap half of the compare-and-swap loop (404 `unknown_artifact`). | Loopback trust only |
-| `POST` | `/v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend` | Rewrite one artifact in place under `expected_version` compare-and-swap (409 `artifact_version_conflict`, never a silent merge). | Roster-asserted `author_id` (403 `forged_artifact_author`, 403 off-roster) |
+| `POST` | `/v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend` | Rewrite one artifact in place, or pin it for the room's agents (`pinned`), under `expected_version` compare-and-swap (409 `artifact_version_conflict`, never a silent merge). | Roster-asserted `author_id` (403 `forged_artifact_author`, 403 off-roster) |
 | `GET` | `/v1/rooms/persistent/{key}/snapshot` | Hydrate the room: entity, roster, one bounded transcript page (query as for `/transcript`), `last_seq`/`next_seq`/`prev_seq`/`has_more`, access projection, aliases and `closed`; a soft-closed room is served as an audit read. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/runs` | The room's recent agent work cards, oldest first, bounded. | Loopback trust only |
 | `POST` | `/v1/rooms/persistent/{key}/runs/{run_id}/permission` | The owner's in-room approve or deny for a run's pending tool permission (`{ permission_id, tool?, decision, by_person? }`); anything but the run's current pending request is a 409, and so is an allow without `by_person` for a call that needs a person. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf (`room_operator.rs` module doc) |
@@ -403,6 +426,7 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `GET` | `/v1/rooms/persistent/{key}/read-cursor` | The daemon-owned read-cursor projection for a Local room, or the mirrored upstream cursor for a Live room; other access states are 409 `room_read_cursor_unsupported`. | Loopback trust only; per-reader room state; the Live mirror rides the daemon-held room bearer (403 `membership_revoked` from upstream) |
 | `PATCH` | `/v1/rooms/persistent/{key}/read-cursor` | Advance the read cursor `{ read_seq }` monotonically and publish the `room_read_cursor` wake. | Loopback trust only; per-reader room state — by design no operator gate; same Live-room bearer rule as the read |
 | `POST` | `/v1/rooms/persistent/{key}/outbox/retry` | Durably requeue one locally-authored federated event `{ client_event_id }` still awaiting Bedrock confirmation; 202, and no network call of its own. | Loopback trust only (403 `room_access_revoked` for a revoked room) |
+| `POST` | `/v1/rooms/persistent/{key}/outbox/discard` | Delete one locally-authored federated event `{ client_event_id }` that was refused (`failed`); 200 with the access projection, 409 for a pending one, which may have been sent. | Loopback trust only |
 | `POST` | `/v1/rooms/{room_id}/livekit-token` | Mint a LiveKit join token for web in-room voice and video. A `call:` id must name a server-authored room that still EXISTS and is open (404 otherwise); any other id is admitted with no store check, which is what lets a fresh surface room get a token before it is durable. | Subscribe by default; PUBLISH requires `X-Ocean-Publish-Token` or `Authorization: Bearer` matching `OCEAN_LIVEKIT_PUBLISH_TOKEN`, and fails closed when that secret is unset |
 
 **Transcript** is a flat, append-only event log of `RoomMessage` entries, each
@@ -422,9 +446,11 @@ component-event wiring point.
 
 **Access projection** is a typed, store-owned `RoomAccessProjection` (a struct, not a tagged variant) returned on room detail (`GET /v1/rooms/persistent/{key}`) and snapshot (`GET /v1/rooms/persistent/{key}/snapshot`). Access states are exact `local`, `connecting`, `live`, `recovering`, and `revoked`. `members` and `outbox` are skip-when-empty struct fields, not variant-confined fields. Outbox stays separate and never enters the confirmed transcript before Bedrock confirmation. Rooms without an access row (including the frozen soft-closed fixture) default exact `local`.
 
-**Pending outbox** is durable per-room storage of locally-authored federated events awaiting Bedrock confirmation. `POST /v1/rooms/persistent/{key}/outbox/retry` accepts `{ "client_event_id": "<id>" }` and returns 202 on successful durable requeue, 403 revoked, 404 for an unknown room or item, 409 pending/local, 400 for malformed/non-object body, or sanitized store 500 on internal error. Outbox durability lives in `ocean-store`; the retry route still owns only HTTP validation, store lookup, and wake publication — it performs no network call itself.
+**Pending outbox** is durable per-room storage of locally-authored federated events awaiting Bedrock confirmation. `POST /v1/rooms/persistent/{key}/outbox/retry` accepts `{ "client_event_id": "<id>" }` and returns 202 on successful durable requeue, 403 revoked, 404 for an unknown room or item, 409 pending/local, 400 for malformed/non-object body, or sanitized store 500 on internal error. `POST .../outbox/discard` takes the same body and deletes a `failed` item for good, also in a revoked room; a `pending` one may have been sent and is a 409. Outbox durability lives in `ocean-store`; the routes own only HTTP validation, store lookup, and wake publication — they perform no network call themselves.
 
-**Federation bridge (S2 P2-B/P2-C).** `ocean-daemon::room_federation` owns one AppState-held supervisor with one cancellable task tree per credentialed room. It subscribes to Bedrock's header-bearer room SSE from the store cursor, commits a safe roster before first ingest, maps authenticated message rows through the store's atomic `ingest_confirmed_event`, and publishes transcript/access hints only after commit. A duplicate publishes nothing; non-message rows advance only the access cursor. The sender periodically scans the durable Pending outbox and posts exact one-at-a-time producer tuples; a `201` is only remote-persistence acknowledgement and leaves transcript/outbox unchanged until ordered SSE confirms the full tuple. Transport/429/5xx preserve Pending; row/schema conflicts fail that row; auth/scope failures revoke the room with Pending cleanup before Revoked persists. No store guard crosses network I/O. Missing/invalid `OCEAN_FEDERATION_URL` moves credentialed rooms to Recovering.
+**Post ids.** A post may carry `message_id`, a UUID of the sender's own, when `GET /health` reports `room_messages` of `1` or more; an older daemon refuses the field. The id is unique in its room. The same id with the same text and thread is the same post: the answer has `repeated: true` and the first message (200) or the outbox (202), and nobody is woken again. The same id with anything else is 409 `message_id_conflict`. In a shared room the id becomes the `client_event_id`, and only the text counts.
+
+**Federation bridge (S2 P2-B/P2-C).** `ocean-daemon::room_federation` owns one AppState-held supervisor with one cancellable task tree per credentialed room. It subscribes to Bedrock's header-bearer room SSE from the store cursor, commits a safe roster before first ingest, maps authenticated message rows through the store's atomic `ingest_confirmed_event`, and publishes transcript/access hints only after commit. A duplicate publishes nothing; non-message rows advance only the access cursor. A message that is itself at fault, larger than 64 KB or not readable, becomes one System line ("A message from <time> could not be shown: <reason>.", with the time that the row gives) in the same transaction as the new cursor. That needs a row that names this room and its own number. A failed roster read, a locked database, a lost connection, another room's row or a number that goes back skips nothing: the room tries again, after a wait that grows to five minutes, and `rooms_behind` in `GET /health` lists it with `room`, `reason` (`relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event`, `local_database`) and `since`. The sender periodically scans the durable Pending outbox and posts exact one-at-a-time producer tuples; a `201` is only remote-persistence acknowledgement and leaves transcript/outbox unchanged until ordered SSE confirms the full tuple. Transport/429/5xx preserve Pending, and the sender tries again after a wait of its own that grows to five minutes while the connection stays and the room receives; row/schema conflicts fail that row; auth/scope failures revoke the room with Pending cleanup before Revoked persists. No store guard crosses network I/O. Missing/invalid `OCEAN_FEDERATION_URL` moves credentialed rooms to Recovering.
 
 P2-C splits Local and federated intent authority at credential installation. Local messages retain immediate 201 append/trigger behavior; federated human posts ignore browser identity, and bound-agent replies use the opaque bound member id. Both allocate only a durable Pending outbox row, return/use 202, and await ordered SSE confirmation before transcript append or trigger claim. Mention ids resolve only against the current safe member projection. Confirmed claims require positive current User roster evidence and local mention policy; dispatch then revalidates a current safe locally-owned Agent roster member plus its private binding, while fallback-Human and Agent authors claim nothing. The claim journal commits before an unbounded nonblocking daemon dispatch channel, giving at-most-once local execution without P2-B-era backfill. Federated agent replies re-enter the outbox and local-only audit/failure rows are not appended.
 

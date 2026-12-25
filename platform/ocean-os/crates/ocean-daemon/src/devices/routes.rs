@@ -17,8 +17,8 @@ use crate::{
     AppState,
 };
 
-pub(super) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
-type Reply = Result<Json<Value>, ApiError>;
+pub(crate) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
+pub(super) type Reply = Result<Json<Value>, ApiError>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,14 +185,14 @@ pub(crate) async fn remove(
     Ok(Json(json!({ "ok": true })))
 }
 
-pub(super) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
+pub(crate) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
     match body {
         Ok(Json(body)) => Ok(body.into_inner()),
         Err(_) => Err(ApiError::bad_request("invalid_request")),
     }
 }
 
-/// Everything about a device but the hash of its secret.
+/// Everything about a device but the hash of its secret and where its alerts go.
 fn shown(device: &Device) -> Value {
     json!({
         "id": device.id,

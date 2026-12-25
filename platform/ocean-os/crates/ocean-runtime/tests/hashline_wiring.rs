@@ -49,6 +49,8 @@ async fn hashline_read_then_edit_roundtrip() {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        resources: Default::default(),
+        jobs: None,
     };
 
     // 1. read emits a [path#HASH] tag.
@@ -124,6 +126,8 @@ async fn stale_tag_rejection_hint_reflects_store_recognition() {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        resources: Default::default(),
+        jobs: None,
     };
 
     // Read mints a real tag and records the snapshot the store recognizes.
@@ -210,6 +214,8 @@ async fn repeated_noop_hashline_edit_trips_the_loop_guard() {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        resources: Default::default(),
+        jobs: None,
     };
 
     // Read to record a snapshot + get the live tag.
@@ -290,6 +296,8 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
         command_output_minimization: false,
         context_window: None,
         mutation_sink: None,
+        resources: Default::default(),
+        jobs: None,
     };
 
     let read = tool_named(&provider, &ctx, "read")
