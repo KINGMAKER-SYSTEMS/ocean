@@ -9,9 +9,16 @@ use std::{
 };
 
 use anyhow::{ensure, Context};
-use ocean_hooks::turn::{News, Outcome, TurnPayload, Waiting};
+use ocean_agent::Settings;
+use ocean_core::SessionKind;
+use ocean_hooks::{
+    turn::{News, Outcome, TurnPayload, Waiting},
+    HookCommand,
+};
 
 const MAX_TITLE: usize = 100;
+/// The arguments of a hook that shows an alert.
+pub(crate) const HOOK_ARGS: [&str; 1] = ["notify"];
 
 /// The program that shows an alert.
 #[cfg(target_os = "macos")]
@@ -51,6 +58,48 @@ pub(crate) fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How the terminal calls somebody who looks away from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub bell: bool,
+    /// The text of a desktop alert, on one line.
+    pub desktop: Option<String>,
+}
+
+/// The terminal's call for a tool that waits for a permission, as `[alerts]` in
+/// `ocean.toml` says now.
+///
+/// One question makes one alert. A hook that runs `ocean notify` alerts for every
+/// screen, so there is no call from the terminal when one hears of this question.
+/// `told` is the kind of the chat and for how long its turn has run, in
+/// milliseconds; it is `None` when the alert of a hook would appear on another
+/// computer than the one the person sits at.
+pub fn call_for_permission(
+    config_dir: &Path,
+    title: &str,
+    told: Option<(SessionKind, u64)>,
+) -> Option<Call> {
+    let config = Settings::load(config_dir).config;
+    let news = News::Notification {
+        notification_type: Waiting::PermissionPrompt,
+    };
+    let speaks = |hook: &HookCommand| {
+        hook.args == HOOK_ARGS && told.is_some_and(|(kind, ran_ms)| hook.wants(news, kind, ran_ms))
+    };
+    if config.hooks.notification.iter().any(speaks) {
+        return None;
+    }
+    let alerts = config.alerts?;
+    let desktop = alerts.desktop.then(|| match one_line(title) {
+        title if title.is_empty() => "Ocean needs you".into(),
+        title => format!("Ocean needs you: {title}"),
+    });
+    (alerts.bell || alerts.desktop).then_some(Call {
+        bell: alerts.bell,
+        desktop,
+    })
+}
+
 /// Whether this computer can show an alert.
 pub(crate) fn check() -> anyhow::Result<()> {
     ensure!(
@@ -68,15 +117,21 @@ pub(crate) fn on_path(program: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// One line of ordinary characters.
 fn title(title: &str) -> String {
+    match one_line(title) {
+        line if line.is_empty() => "Ocean".into(),
+        line => line,
+    }
+}
+
+/// One line of ordinary characters.
+fn one_line(title: &str) -> String {
     let words: Vec<_> = title
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect();
     let line = words.join(" ");
     match line.char_indices().nth(MAX_TITLE) {
-        _ if line.is_empty() => "Ocean".into(),
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line,
     }

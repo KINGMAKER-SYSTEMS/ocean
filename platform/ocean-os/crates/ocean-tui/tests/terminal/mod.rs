@@ -5,7 +5,10 @@ use std::{
     net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -48,6 +51,9 @@ fn serve(daemon: &Mutex<impl Daemon>, stream: TcpStream) -> std::io::Result<()> 
 
 pub struct Terminal {
     pub screen: Arc<Mutex<vt100::Parser>>,
+    /// How often the bell rang.
+    #[allow(dead_code, reason = "not every test listens")]
+    pub bells: Arc<AtomicUsize>,
     keys: Box<dyn Write + Send>,
     ocean: Box<dyn portable_pty::Child + Send + Sync>,
     _home: tempfile::TempDir,
@@ -100,16 +106,21 @@ impl Terminal {
         let keys = pair.master.take_writer().unwrap();
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
         let shown = screen.clone();
+        let bells = Arc::new(AtomicUsize::new(0));
+        let rung = bells.clone();
         std::thread::spawn(move || {
             // The other end of the terminal closes when this one is dropped.
             let _master = pair.master;
             let mut bytes = [0; 8192];
             while let Ok(read @ 1..) = output.read(&mut bytes) {
                 shown.lock().unwrap().process(&bytes[..read]);
+                let bells = bytes[..read].iter().filter(|byte| **byte == 7).count();
+                rung.fetch_add(bells, Ordering::Relaxed);
             }
         });
         Self {
             screen,
+            bells,
             keys,
             ocean,
             _home: home,

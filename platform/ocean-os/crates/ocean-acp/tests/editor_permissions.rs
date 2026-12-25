@@ -26,6 +26,7 @@ const SESSION: Uuid = Uuid::from_u128(1);
 const TURN: Uuid = Uuid::from_u128(2);
 const FIRST: Uuid = Uuid::from_u128(3);
 const SECOND: Uuid = Uuid::from_u128(4);
+const THIRD: Uuid = Uuid::from_u128(7);
 
 async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
     timeout(Duration::from_secs(20), what)
@@ -99,14 +100,18 @@ impl Daemon {
     }
 
     fn ask(&self, permission_id: Uuid) {
+        self.ask_about(permission_id, "land_pr", false);
+    }
+
+    fn ask_about(&self, permission_id: Uuid, tool: &str, can_always_allow: bool) {
         self.tell(
             permission_id,
             OceanEvent::PermissionRequest {
-                tool: "land_pr".into(),
-                reason: "permission required for land_pr".into(),
+                tool: tool.into(),
+                reason: format!("permission required for {tool}"),
                 args: json!({ "number": 7 }),
-                person_required: true,
-                can_always_allow: false,
+                person_required: !can_always_allow,
+                can_always_allow,
             },
         );
     }
@@ -157,7 +162,14 @@ impl Editor {
     }
 
     async fn allow(&mut self, question: &Value) {
-        let outcome = json!({ "outcome": "selected", "optionId": "allow" });
+        self.choose(question, "allow_once").await;
+    }
+
+    /// Take the option of this kind, as an editor does.
+    async fn choose(&mut self, question: &Value, kind: &str) {
+        let mut options = question["params"]["options"].as_array().unwrap().iter();
+        let option = options.find(|option| option["kind"] == kind).unwrap();
+        let outcome = json!({ "outcome": "selected", "optionId": option["optionId"] });
         self.send(json!({ "id": question["id"], "result": { "outcome": outcome } }))
             .await;
     }
@@ -258,6 +270,16 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     assert_eq!(decision["decision"], "allow", "{decision}");
     assert_eq!(decision["by_person"], true, "{decision}");
     assert_eq!(decision["decision_token"], turn["decision_token"]);
+
+    daemon.ask_about(THIRD, "bash", true);
+    let third = editor.receive().await;
+    let title = third["params"]["toolCall"]["title"].as_str().unwrap();
+    assert!(title.starts_with("bash: Run in /proj\n"), "{third}");
+    editor.choose(&third, "allow_always").await;
+    let decision = soon(daemon.decisions.recv()).await.unwrap();
+    assert_eq!(decision["permission_id"], THIRD.to_string(), "{decision}");
+    assert_eq!(decision["decision"], "allow_session", "{decision}");
+    assert_eq!(decision["by_person"], true, "{decision}");
 
     let finished = AgentTurnEvent::TurnFinished {
         session_id,

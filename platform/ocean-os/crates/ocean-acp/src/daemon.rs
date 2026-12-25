@@ -352,30 +352,23 @@ impl DaemonClient {
     }
 
     /// Resolve a pending permission by id. Mirrors
-    /// `POST /v1/permissions/{id}/decision`. `allow == true` sends `Allow`,
-    /// otherwise `Deny { reason }`. This releases the daemon-side waiter the
-    /// agent loop is blocked on. The bridge allows nothing by itself: an `Allow`
-    /// is the answer given in the editor, so it says that a person gave it.
+    /// `POST /v1/permissions/{id}/decision`. This releases the daemon-side waiter
+    /// the agent loop is blocked on. The bridge allows nothing by itself: a yes is
+    /// the answer given in the editor, so it says that a person gave it.
     pub async fn decide_permission(
         &self,
         permission_id: uuid::Uuid,
-        allow: bool,
-        reason: Option<String>,
+        decision: PermissionDecision,
         // OCEAN-185: the per-turn secret minted at submit time. Replayed here so
         // the daemon can bind this decision to the turn's submitter; a missing or
         // wrong token is rejected 403.
         decision_token: Option<String>,
     ) -> Result<()> {
-        let decision = if allow {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Deny { reason }
-        };
         let body = PermissionDecisionRequest {
             permission_id,
+            by_person: !matches!(decision, PermissionDecision::Deny { .. }),
             decision,
             decision_token,
-            by_person: allow,
         };
         let url = format!(
             "{}/v1/permissions/{}/decision",

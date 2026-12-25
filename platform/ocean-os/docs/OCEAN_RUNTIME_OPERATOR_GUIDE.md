@@ -112,6 +112,24 @@ Permission decisions remain bound to the submitting turn's `decision_token`
 `skip_all` mode; otherwise the daemon rejects it up front rather than hanging on
 a prompt the spoken interface cannot answer.
 
+#### Answer a question
+
+The card in the terminal says what the call does and shows all of it: the whole
+command, or the change as a diff.
+
+- `Ctrl-Y` allows this one call.
+- `Ctrl-R` allows every call of the tool until the run ends. The card offers it only
+  where it counts: not in `manual` mode, not for the launch of a native CLI and not
+  for [calls that need a person](#calls-that-need-a-person).
+- `Ctrl-N` denies it. You can add a sentence, which the agent reads. `Enter` sends
+  the no, and `Esc` goes back to the question.
+
+A yes first moves through a card that is longer than the window. It counts once all
+of the card has been on screen for a second. Your editor offers the same three
+answers, without the sentence.
+
+While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
+
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
@@ -128,8 +146,6 @@ AgentsWorld work. For such a call:
   `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
 
-In the terminal, `Ctrl-Y` first moves through a card that is longer than the
-window, and allows the call once all of it has been on screen for a second.
 
 A client that does not know this rule yet gets `409` with
 `"error": "needs_person"` for its Allow, and the call keeps waiting. Update or
@@ -376,8 +392,8 @@ effect.
   misspelled event, and for a file that is not TOML and has an `on_failure` that
   the last good copy does not have. Correct the file and restart the daemon.
 
-`TurnEnd` and `Notification` hooks and `[[mcp.server]]` entries are read again
-each time they are needed, so a change to them counts without a restart.
+`TurnEnd` and `Notification` hooks, `[alerts]` and `[[mcp.server]]` entries are read
+again each time they are needed, so a change to them counts without a restart.
 [Hooks](HOOKS.md) and [Tool servers](#tool-servers-mcp) describe them.
 
 ### Browser backend
@@ -931,9 +947,9 @@ Primary controls:
 
 - `Enter` — submit the chat composer or resume the selected session
 - `Ctrl-J` — insert a composer newline
-- `Ctrl-R` — search prompt history
+- `Ctrl-R` — search prompt history; while a question waits, allow the tool until the run ends
 - `Ctrl-O` — expand/collapse tool drawers
-- `Ctrl-Y` / `Ctrl-N` — allow/deny the approval on screen, or scroll to one that waits
+- `Ctrl-Y` / `Ctrl-N` — [allow/deny](#answer-a-question) the approval on screen, or scroll to one that waits
 - `Tab` — complete an active slash/file picker, otherwise cycle focus
 - bottom navigation buttons — sessions, chat, editor, graph, terminal, files
 - `/new` — start a fresh daemon session in the active project

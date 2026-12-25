@@ -19,6 +19,7 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
+mod alerts;
 pub(in crate::shell) mod card;
 pub(in crate::shell) mod connect;
 pub(in crate::shell) mod devices;
@@ -38,8 +39,8 @@ use ocean_agent_sdk::{
     AgentSessionId, AgentTurnEvent, AgentTurnRequest, AgentTurnStatus, ThinkingLevel,
 };
 use ocean_core::{
-    HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
-    SessionGoalUpdate,
+    HandoffFile, PermissionDecision, PermissionId, PermissionMode, PermissionSettingsResponse,
+    RequestId, SessionGoal, SessionGoalUpdate,
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -798,6 +799,9 @@ pub struct App {
     pending_permission_submit: Option<PendingPermissionSubmit>,
     decision_tokens: HashMap<RequestId, String>,
     pending_permissions: HashMap<PermissionId, PendingPermission>,
+    /// Where the last turn runs that this terminal started.
+    turn_folder: String,
+    alerts: alerts::Alerts,
     /// Requests that were already active when this TUI received a daemon-
     /// confirmed effective skip-all save. Only these request ids may bridge
     /// later same-turn prompts; never use a stale global cache to approve a new
@@ -1109,6 +1113,8 @@ impl App {
             pending_permission_submit: None,
             decision_tokens: HashMap::new(),
             pending_permissions: HashMap::new(),
+            turn_folder: String::new(),
+            alerts: alerts::Alerts::new(super::client::config_dir()),
             skip_all_requests: HashSet::new(),
             r_body: Rect::default(),
             r_sessions: Rect::default(),
@@ -1439,6 +1445,9 @@ impl App {
                 }
                 self.dispatch(action);
             }
+            if let Some(call) = self.alerts.take() {
+                kitty::emit(&call);
+            }
             // Close / switch the full-screen image viewer: clear its pixels and
             // force a repaint so the workbench comes back clean.
             if self.image_placed && self.image_view.is_none() {
@@ -1659,6 +1668,10 @@ impl App {
     /// Whoever types or clicks has seen how the chat on screen ended. A terminal
     /// that nobody touches leaves it to the other screens.
     fn on_input(&mut self, evt: CrosstermEvent) {
+        if matches!(evt, CrosstermEvent::FocusGained | CrosstermEvent::FocusLost) {
+            self.alerts.away = evt == CrosstermEvent::FocusLost;
+            return;
+        }
         let by_a_person = !matches!(evt, CrosstermEvent::Resize(..));
         self.on_crossterm(evt);
         if by_a_person {
@@ -4887,9 +4900,13 @@ impl App {
                 }
                 _ => {}
             },
+            Action::CallSomebody {
+                permission_id,
+                call,
+            } => self.ring(*permission_id, call),
             Action::PermissionDecided {
                 permission_id,
-                allow,
+                decision,
                 by_person,
             } => {
                 if *by_person {
@@ -4908,10 +4925,10 @@ impl App {
                 }
                 let client = self.client.clone();
                 let tx = self.actions_tx.clone();
-                let (pid, allow, by_person) = (*permission_id, *allow, *by_person);
+                let (pid, decision, by_person) = (*permission_id, decision.clone(), *by_person);
                 tokio::spawn(async move {
                     if let Err(e) = client
-                        .permission_decision(pid, allow, by_person, token)
+                        .permission_decision(pid, decision, by_person, token)
                         .await
                     {
                         let _ = tx.send(Action::Error(format!("decision: {e}")));
@@ -8421,9 +8438,24 @@ impl App {
         if self.active_request_id == Some(request_id) {
             self.claim_permission_token(request_id);
         }
-        if is_new && self.skip_all_requests.contains(&request_id) {
-            self.skip_permission(permission_id, pending);
+        let here = self.started_here(request_id);
+        self.chat.turn_folder = here.then(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            super::sessions::short_cwd(Path::new(&self.turn_folder), home.as_deref())
+        });
+        if !is_new {
+            return;
         }
+        if self.skip_all_requests.contains(&request_id) && !person_required {
+            self.skip_permission(permission_id, pending);
+        } else {
+            self.call_somebody(permission_id, request_id);
+        }
+    }
+
+    /// Whether this terminal started the turn, so that it can answer for it.
+    fn started_here(&self, request_id: RequestId) -> bool {
+        self.decision_tokens.contains_key(&request_id) || self.pending_permission_submit.is_some()
     }
 
     /// Allow one call because every approval is skipped.
@@ -8431,7 +8463,7 @@ impl App {
         if !pending.person_required {
             let _ = self.actions_tx.send(Action::PermissionDecided {
                 permission_id,
-                allow: true,
+                decision: PermissionDecision::Allow,
                 by_person: false,
             });
         }
@@ -8451,6 +8483,7 @@ impl App {
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         let workspace = self.workspace_root.clone();
+        self.turn_folder.clone_from(&workspace);
         // Hold the exact submitted attachments until admission certainty is
         // known: restore on definite rejection, discard on accept/unknown.
         let images = self.stage_pending_images_for_submit();
@@ -11081,6 +11114,7 @@ mod tests {
         ));
     }
 
+    mod alerts;
     mod connect;
     mod devices;
     mod editor;
@@ -12860,7 +12894,7 @@ mod tests {
             app.actions_rx.try_recv(),
             Ok(Action::PermissionDecided {
                 permission_id,
-                allow: true,
+                decision: PermissionDecision::Allow,
                 by_person: false,
             }) if permission_id == pending
         ));
@@ -12965,8 +12999,11 @@ mod tests {
         )));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id: id, allow: true, by_person: false })
-                if id == permission_id
+            Ok(Action::PermissionDecided {
+                permission_id: id,
+                decision: PermissionDecision::Allow,
+                by_person: false,
+            }) if id == permission_id
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),
@@ -13032,11 +13069,11 @@ mod tests {
                 while let Ok(action) = app.actions_rx.try_recv() {
                     if let Action::PermissionDecided {
                         permission_id,
-                        allow,
+                        decision,
                         by_person,
                     } = action
                     {
-                        assert!(allow && !by_person);
+                        assert!(decision == PermissionDecision::Allow && !by_person);
                         ids.push(permission_id);
                     }
                 }
@@ -13086,8 +13123,13 @@ mod tests {
         app.dispatch(Action::OceanEvent(Box::new(env)));
         let ctrl_y = crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
 
+        let allows = |app: &mut App| {
+            app.chat.reading_time_passes();
+            let action = app.chat.handle_key(ctrl_y);
+            matches!(action, Some(Action::PermissionDecided { .. }))
+        };
         assert!(render_app_to_string(&mut app, 90, 24).contains("number: 7"));
-        assert!(app.chat.handle_key(ctrl_y).is_some());
+        assert!(allows(&mut app));
 
         app.permissions_open = true;
         render_app_to_string(&mut app, 90, 24);
@@ -13103,7 +13145,7 @@ mod tests {
         assert!(app.chat.handle_key(ctrl_y).is_none(), "window too small");
 
         render_app_to_string(&mut app, 90, 24);
-        assert!(app.chat.handle_key(ctrl_y).is_some());
+        assert!(allows(&mut app));
     }
 
     #[test]
@@ -13168,7 +13210,11 @@ mod tests {
         settled.request_id = recovered.request_id;
         let decide = |permission: &PermissionStatus, allow| Action::PermissionDecided {
             permission_id: permission.permission_id,
-            allow,
+            decision: if allow {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny { reason: None }
+            },
             by_person: true,
         };
 
@@ -13231,8 +13277,9 @@ mod tests {
         assert!(!app.decision_tokens.contains_key(&unrelated.request_id));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id, allow, by_person: true })
-                if permission_id == recovered.permission_id && allow == started_first
+            Ok(Action::PermissionDecided { permission_id, decision, by_person: true })
+                if permission_id == recovered.permission_id
+                    && (decision == PermissionDecision::Allow) == started_first
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),

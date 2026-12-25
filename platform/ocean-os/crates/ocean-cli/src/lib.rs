@@ -24,6 +24,8 @@ use commands::{
     agents, doctor, extension, health, hooks, mcp, notify, onboard, prompt, restore, sessions,
 };
 
+pub use notify::{call_for_permission, Call};
+
 mod owner;
 
 #[derive(Debug, clap::Subcommand)]

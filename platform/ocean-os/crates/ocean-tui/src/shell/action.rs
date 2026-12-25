@@ -599,9 +599,14 @@ pub enum Action {
     /// token on the POST (OCEAN-185).
     PermissionDecided {
         permission_id: ocean_core::PermissionId,
-        allow: bool,
-        /// The operator pressed ⌃Y/⌃N on the card. False when skip-all decided.
+        decision: ocean_core::PermissionDecision,
+        /// The operator pressed a key on the card. False when skip-all decided.
         by_person: bool,
+    },
+    /// A question came up while nobody looked. See `app/alerts.rs`.
+    CallSomebody {
+        permission_id: ocean_core::PermissionId,
+        call: ocean_cli::Call,
     },
     /// The operator answered a component card. App posts
     /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].

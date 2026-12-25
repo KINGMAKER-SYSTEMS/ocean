@@ -39,7 +39,7 @@ fn add_tell_me() -> anyhow::Result<()> {
     notify::check()?;
     let waiting = HookCommand {
         name: Some(TELL_ME.into()),
-        args: vec!["notify".into()],
+        args: notify::HOOK_ARGS.map(Into::into).into(),
         kinds: vec![SessionKind::Chat, SessionKind::Foreman],
         ..HookCommand::new(this_program()?)
     };

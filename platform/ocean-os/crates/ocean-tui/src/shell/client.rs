@@ -97,6 +97,11 @@ pub struct DaemonClient {
     permissions_wanted: Arc<Notify>,
 }
 
+/// Where the settings and the owner's key of this account are.
+pub(super) fn config_dir() -> PathBuf {
+    ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"))
+}
+
 impl DaemonClient {
     pub fn new(base_url: &str) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
@@ -120,13 +125,11 @@ impl DaemonClient {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .build()?;
-        let config =
-            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
             direct,
-            owner_key: config.join(ocean_providers::OPERATOR_KEY_FILE),
+            owner_key: config_dir().join(ocean_providers::OPERATOR_KEY_FILE),
             base: base_url.trim_end_matches('/').to_string(),
             permissions_wanted: Arc::default(),
         })
@@ -946,15 +949,10 @@ impl DaemonClient {
     pub async fn permission_decision(
         &self,
         permission_id: PermissionId,
-        allow: bool,
+        decision: PermissionDecision,
         by_person: bool,
         decision_token: Option<String>,
     ) -> Result<(), String> {
-        let decision = if allow {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Deny { reason: None }
-        };
         let body = PermissionDecisionRequest {
             permission_id,
             decision,
@@ -3977,7 +3975,12 @@ pub(crate) mod tests {
 
         let refused = DaemonClient::new(&format!("http://{address}"))
             .unwrap()
-            .permission_decision(permission_id, true, true, Some("token".into()))
+            .permission_decision(
+                permission_id,
+                PermissionDecision::Allow,
+                true,
+                Some("token".into()),
+            )
             .await;
 
         assert_eq!(refused.unwrap_err(), "A person has to answer this.");

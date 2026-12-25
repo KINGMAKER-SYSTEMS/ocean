@@ -118,16 +118,17 @@ pub struct TurnPayload {
 }
 
 impl HookCommand {
-    fn wants(&self, payload: &TurnPayload) -> bool {
-        let subject = payload.news.subject();
+    /// Whether this entry runs for such news of a turn that has lasted
+    /// `duration_ms`.
+    pub fn wants(&self, news: News, kind: SessionKind, duration_ms: u64) -> bool {
+        let subject = news.subject();
         let interrupted = News::TurnEnd {
             outcome: Outcome::Interrupted,
         };
         self.enabled
             && (self.matches.is_empty() || self.matches.iter().any(|name| name == subject))
-            && (self.kinds.is_empty() || self.kinds.contains(&payload.kind))
-            && (payload.news == interrupted
-                || payload.duration_ms >= self.min_secs.saturating_mul(1000))
+            && (self.kinds.is_empty() || self.kinds.contains(&kind))
+            && (news == interrupted || duration_ms >= self.min_secs.saturating_mul(1000))
     }
 }
 
@@ -136,7 +137,8 @@ impl HookCommand {
 pub async fn tell(config: &HooksConfig, payload: &TurnPayload) -> Vec<String> {
     let event = payload.news.event();
     let hooks = config.commands_for(event).iter();
-    let runs = hooks.filter(|hook| hook.wants(payload)).map(|hook| async {
+    let hooks = hooks.filter(|hook| hook.wants(payload.news, payload.kind, payload.duration_ms));
+    let runs = hooks.map(|hook| async {
         let run = process::run(hook, event, &payload.cwd, payload).await;
         let error = run.err()?;
         Some(format!("hook `{}` failed: {error:#}", hook.command))

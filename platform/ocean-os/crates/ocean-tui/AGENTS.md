@@ -621,18 +621,33 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   through the normal token-bound decision POST. Clear that authorization at
   request completion; a stale global display must never approve a new turn, and
   no mode releases a call that needs a person (`person_required`).
-- Approval cards (`shell/components/approval.rs`) show every field of the call,
-  cut to the panel's width so that each row keeps its bar. `Ctrl+Y`/`Ctrl+N` act
-  only on a card that the last frame showed: the first one on screen, marked `❯`
-  when several wait. With none in view the press scrolls to one. A frame that
-  hides or covers the transcript forgets the cards. A call that needs a person is
-  allowed only one second after all of its rows have been on screen: `Ctrl+Y`
-  brings unread rows into view, and a press inside that second starts it again,
-  because terminals send a held key as a run of presses. `press_approval` is the
-  only code that sends `by_person`.
+- Approval cards (`shell/components/approval.rs`) show `ocean_core::permission_card`:
+  what the call does, every field, an edit as a diff, then the answers. Rows are
+  cut to the panel's width so that each keeps its bar. `Ctrl+Y`, `Ctrl+R` (only
+  with `can_always_allow`) and `Ctrl+N` act only on a card that the last frame
+  showed: the first one on screen, marked `❯` when several wait. With none in view
+  the press scrolls to one. A frame that hides or covers the transcript forgets the
+  cards. A call is allowed only one second after all of its rows have been on
+  screen: a yes brings unread rows into view, and a press inside that second starts
+  it again, because terminals send a held key as a run of presses. `Ctrl+N` opens a
+  line for a sentence to the agent (`components/denial.rs`); its text never reaches
+  the composer. `press_approval` and `denial_key` are the only code that sends
+  `by_person`. The folder in the title is known only for a turn that this terminal
+  started.
   A settled card shows `ocean_core::permission_answer`, which names the connected
   device that answered.
-  Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
+  Verify: `cargo test --locked -p ocean-tui -- approval allowed ctrl_ a_no_ a_card`
+  and `cargo test --locked -p ocean-tui --test approval_terminal`, which runs the
+  program in a terminal.
+- `shell/app/alerts.rs` calls somebody for a new question: a bell and, where
+  `TERM_PROGRAM` is known to show OSC 9, a desktop alert. It speaks once per
+  question, only for a turn that this terminal started and only while the terminal
+  reported that its window is not in front. `ocean_cli::call_for_permission` reads
+  `[alerts]` and stays quiet when a hook that runs `ocean notify` hears of the same
+  question on this computer; keep that the only place that decides who speaks. The
+  text is the title of the chat, never the call.
+  Verify: `cargo test --locked -p ocean-tui alerts` and
+  `cargo test --locked -p ocean-cli --test tell_me`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).
 - Keep the launch cwd as the active surface root; resuming a session must not overwrite it with a stored session root.

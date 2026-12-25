@@ -27,7 +27,7 @@ use toml_edit::{
 
 use crate::{
     config::{
-        BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, McpSection,
+        AlertsSection, BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, McpSection,
         OffshoreSection, ProjectCompatibility, ProjectMcpApproval, TitlesSection, VoiceSection,
         VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
     },
@@ -37,7 +37,8 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 14] = [
+const SECTIONS: [&str; 15] = [
+    "alerts",
     "browser",
     "copies",
     "delete_guard",
@@ -343,6 +344,7 @@ impl<'d> Reader<'d> {
             },
             copies: self.table("copies", |_: &CopiesSection| Ok(())),
             titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
+            alerts: self.table_or_default("alerts", |_: &AlertsSection| Ok(())),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -757,6 +759,7 @@ match = ["silent"]
         assert!(settings.config.browser.is_some());
         assert!(settings.config.voice.tts.is_some());
         assert!(settings.config.titles.unwrap().automatic);
+        assert_eq!(settings.config.alerts, Some(AlertsSection::default()));
         assert!(settings.config.hooks.stop.is_empty());
         assert!(settings.config.mcp.server.is_empty());
         assert!(settings.config.web_search.is_none());
@@ -800,6 +803,7 @@ match = ["silent"]
             ),
             ("[copies]\nsecond_disc = '/backup'", "copies"),
             ("[titles]\nautomatic = 'no'", "titles"),
+            ("[alerts]\nbel = false", "alerts"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -814,6 +818,9 @@ match = ["silent"]
 
     #[test]
     fn a_broken_table_is_not_replaced_by_its_default() {
+        let quiet = parsed("[alerts]\nbell = false\n").config.alerts.unwrap();
+        assert_eq!((quiet.bell, quiet.desktop), (false, true));
+        assert_eq!(parsed("[alerts]\nbell = 'no'\n").config.alerts, None);
         let off = parsed("[titles]\nautomatic = false\n");
         assert!(!off.config.titles.unwrap().automatic);
         assert!(parsed("[titles]\nautomatc = false\n")

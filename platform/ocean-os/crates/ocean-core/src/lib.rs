@@ -11,10 +11,12 @@ pub mod clients;
 pub mod extensions;
 mod inspect;
 mod permission;
+mod permission_card;
 pub mod speech;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
+pub use permission_card::{always_allow, permission_card, CardLine, CardLineKind, PermissionCard};
 
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;

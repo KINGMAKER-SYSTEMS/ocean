@@ -39,6 +39,28 @@ args = ["notify"]
 kinds = ["chat", "foreman"]
 ```
 
+### The terminal's own alert
+
+Without the hook, the terminal calls you itself when a tool waits for your
+permission: with the bell and, in iTerm2, WezTerm, Ghostty and Warp, with a desktop
+alert, "Ocean needs you" and the title of the chat. It does so once for a question,
+only in the terminal that started the turn, and only while its window is not in
+front. A terminal that does not report whether it is in front stays silent.
+
+One question makes one alert. With `tell-me` the hook speaks, whether or not you are
+looking, and the terminal is silent. The terminal still speaks where the hook's
+alert would not reach you: in a chat that the hook leaves out, and when you reach
+Ocean over SSH or `--url` from another computer. It cannot know what a program of
+your own does with a `Notification`, so switch it off if that one alerts you too:
+
+```toml
+[alerts]
+bell = false      # both are true without this table
+desktop = false
+```
+
+A change counts from the next question.
+
 ## Events
 
 | Event | When | `match` compares |
