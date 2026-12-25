@@ -42,7 +42,7 @@ impl std::error::Error for SessionGoalError {}
 /// `text` as one JSON string on one visible line. JSON leaves Unicode line
 /// breaks and direction marks as they are, and those could still draw a line
 /// that looks like the end of the block, so they are escaped too.
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     let mut out = String::new();
     for c in serde_json::Value::from(text).to_string().chars() {
         match c {

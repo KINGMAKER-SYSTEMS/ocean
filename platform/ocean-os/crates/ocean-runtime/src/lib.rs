@@ -16,6 +16,7 @@ pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
 mod pictures;
+pub mod private_files;
 pub mod progress;
 mod repeat_guard;
 mod request_measure;
@@ -25,6 +26,7 @@ mod tool_files;
 mod tool_hints;
 pub mod tools;
 pub mod types;
+pub mod undo;
 
 pub use agent_loop::{
     estimate_with_images, image_tokens, run_agent, run_agent_with_history, AgentRun,

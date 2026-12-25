@@ -937,6 +937,9 @@ impl AgentTool for SpillingTool {
     fn concurrency(&self) -> crate::types::Concurrency {
         self.inner.concurrency()
     }
+    fn writes_files(&self) -> bool {
+        self.inner.writes_files()
+    }
     async fn execute(&self, tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
         // Direct callers never see a projection; dropping it releases the pin.
         self.execute_for_run(tool_call_id, args)

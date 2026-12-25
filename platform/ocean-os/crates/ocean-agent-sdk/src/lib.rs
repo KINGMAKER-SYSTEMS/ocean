@@ -71,6 +71,8 @@ impl ContextUsage {
 pub mod buddy;
 
 pub mod live_output;
+/// What turns changed in a project, and how to take it back.
+pub mod undo;
 
 /// Strict authority and wire contracts for shared sessions (OMP MP01).
 pub mod shared_session;
@@ -2162,6 +2164,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/restart",
     "/resume",
     "/sessions",
+    "/rewind",
     "/web",
     "/desk",
     "/beam",

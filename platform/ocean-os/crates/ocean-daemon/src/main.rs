@@ -246,6 +246,9 @@ mod turn_agent;
 mod turn_continuation;
 /// The one log line of a finished turn.
 mod turn_log;
+/// The store where turns record what they change, and the routes that take turns
+/// back.
+mod undo;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -964,6 +967,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
         .route("/v1/sessions/{id}/sync", get(session_sync))
+        .route("/v1/sessions/{id}/changes", get(undo::changes))
+        .route("/v1/sessions/{id}/undo", post(undo::undo))
         .route("/v1/sessions/{id}/diff", get(session_inspect::diff))
         .route(
             "/v1/sessions/{id}/handoff",
@@ -1265,13 +1270,15 @@ async fn main() -> anyhow::Result<()> {
         }
     })
     .await;
+    let undo_store = undo::open();
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::with_settings(session_config_dir, settings)?
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
-            .await,
+            .await
+            .with_undo(undo_store.clone()),
     );
     // Reconcile before intake, under listener and session-store custody.
     for error in runtime.interrupt_unfinished_turns() {
@@ -1410,6 +1417,9 @@ async fn main() -> anyhow::Result<()> {
         let cancel = shutdown.clone();
         tokio::spawn(observatory::run_retention(store.clone(), cancel.clone()));
         tokio::spawn(observatory::run_checkpoints(store, cancel));
+    }
+    if let Some(store) = undo_store.clone() {
+        tokio::spawn(undo::run_upkeep(store, shutdown.clone()));
     }
 
     // Keep the local proxy credential fresh without ever distributing the
@@ -1798,7 +1808,10 @@ async fn main() -> anyhow::Result<()> {
     // turns that have just ended run beside that.
     let release = async {
         let plugins = plugin_shutdown.shutdown_plugins().await;
-        plugin_shutdown.shutdown_browsers().await;
+        tokio::join!(
+            plugin_shutdown.shutdown_browsers(),
+            undo::settle(undo_store)
+        );
         plugins
     };
     let (plugins, ()) = tokio::join!(release, plugin_shutdown.finish_turn_hooks());
@@ -2211,6 +2224,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
         "GET /v1/sessions/{id}/sync",
+        "GET /v1/sessions/{id}/changes",
+        "POST /v1/sessions/{id}/undo",
         "GET /v1/sessions/{id}/diff",
         "POST /v1/sessions/{id}/handoff",
         "GET /v1/agents",
@@ -2411,6 +2426,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
             "GET /v1/sessions/{id}/sync",
+            "GET /v1/sessions/{id}/changes",
+            "POST /v1/sessions/{id}/undo",
             "GET /v1/sessions/{id}/diff",
             "POST /v1/sessions/{id}/handoff",
             "GET /v1/agents",
@@ -35113,16 +35130,16 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 184 = 158 (through local background Ollama preloading, #1026) plus
+        // 186 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
         // devices, the four routes of session_inspect, the tool server list,
-        // GET /v1/host-sessions and the two message reads.
+        // GET /v1/host-sessions, the two message reads and the two undo routes.
         assert_eq!(
             banner.len(),
-            184,
+            186,
             "route baseline changed; review the manifest"
         );
 

@@ -690,6 +690,8 @@ pub struct AgentRuntime {
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
+    /// Where turns record what they change (see [`Self::with_undo`]).
+    undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
     /// capabilities are assembled.
     tool_servers: Option<Arc<ConfiguredServers>>,
@@ -807,6 +809,7 @@ impl AgentRuntime {
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             memory_factory: None,
+            undo: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
@@ -3901,11 +3904,12 @@ impl AgentRuntime {
         // On a detected surface switch (Fix 3), lead with a one-line notice.
         // The session goal follows the flag: it changes between turns, so it
         // belongs in the new message, not in the cached system prompt. A replay
-        // keeps the message, and the goal in it, that was already accepted.
-        let goal_block = if reuse_accepted_user {
+        // keeps the message, and the goal in it, that was already accepted. What
+        // an undo changed since the last turn comes next, once.
+        let notes = if reuse_accepted_user {
             String::new()
         } else {
-            session.next_goal_block()
+            session.next_goal_block() + &session.next_undone_block()
         };
         let user_text = {
             let flag = client.flag;
@@ -3914,7 +3918,7 @@ impl AgentRuntime {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));
-            out.push_str(&goal_block);
+            out.push_str(&notes);
             out.push_str(&req.prompt);
             out
         };
@@ -4062,6 +4066,7 @@ impl AgentRuntime {
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
         // This is the seam that replaced the old hardcoded `default_tools()`.
+        let undo = self.undo_recorder(&session, &req, display_title.as_deref().unwrap_or(""));
         let tool_ctx = SessionContext {
             cwd: PathBuf::from(&req.cwd),
             session_id: Some(session_id.to_string()),
@@ -4071,9 +4076,7 @@ impl AgentRuntime {
             structural_edits,
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
-            // IDE01: deferred LSP diagnostics are not yet bound to a daemon
-            // turn; `None` keeps every code tool's result byte-identical.
-            mutation_sink: None,
+            mutation_sink: undo.clone().map(|undo| undo as _),
         };
         let mut missing_tools = std::collections::BTreeSet::new();
         let mut tools = if tools_disabled {
@@ -4299,6 +4302,7 @@ impl AgentRuntime {
             // Stamp the session onto every runtime AgentEvent so the daemon SSE
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
+        cfg.undo = undo;
         cfg.checkpoint_tools = checkpoint_tools;
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
@@ -6874,6 +6878,7 @@ mod tests {
     mod tool_servers;
     #[cfg(unix)]
     mod turn_hooks;
+    mod undo;
     #[cfg(unix)]
     mod web_search;
 
@@ -12385,6 +12390,7 @@ done
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
             memory_factory: None,
+            undo: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
@@ -17375,6 +17381,7 @@ pub mod project_instruction;
 mod project_mcp;
 mod system_prompt;
 mod tool_servers;
+mod undo;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
 use tool_servers::ConfiguredServers;

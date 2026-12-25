@@ -297,6 +297,10 @@ impl AgentTool for SlackCanvasTool {
          chat messages when the user wants a durable, editable document in Slack."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

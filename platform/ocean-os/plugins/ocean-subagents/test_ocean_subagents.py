@@ -492,10 +492,16 @@ class OceanSubagentTests(unittest.TestCase):
     def test_manifest_and_live_tools_match(self):
         manifest = tomllib.loads((ROOT / "plugin.toml").read_text())
         declared = [
-            (tool["name"], tool["description"], tool["input_schema"]) for tool in manifest["tool"]
+            (tool["name"], tool["description"], tool["input_schema"], tool["writes_files"])
+            for tool in manifest["tool"]
         ]
-        live = [(tool["name"], tool["description"], tool["inputSchema"]) for tool in module.TOOLS]
+        live = [
+            (tool["name"], tool["description"], tool["inputSchema"], tool["writesFiles"])
+            for tool in module.TOOLS
+        ]
         self.assertEqual(declared, live)
+        # The children write under chats of their own.
+        self.assertFalse(any(writes_files for *_, writes_files in live))
 
     def test_spawn_returns_the_local_run_id_not_a_daemon_ack_field(self):
         with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:

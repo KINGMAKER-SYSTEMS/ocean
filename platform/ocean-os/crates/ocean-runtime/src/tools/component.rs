@@ -195,6 +195,10 @@ impl AgentTool for ComponentRenderTool {
          Full reference: docs/AGENT_RENDER_PROTOCOL.md."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -316,6 +320,10 @@ impl AgentTool for ComponentUnmountTool {
          the component and reclaims any resources."
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -432,6 +440,10 @@ impl AgentTool for ComponentWaitTool {
          Returns the interaction event as JSON. Use this to build conversational \
          workflows around live UI: render a form, wait for submit, process the data. \
          The session id is injected automatically — just pass the component `id`."
+    }
+
+    fn writes_files(&self) -> bool {
+        false
     }
 
     fn parameters(&self) -> Value {
