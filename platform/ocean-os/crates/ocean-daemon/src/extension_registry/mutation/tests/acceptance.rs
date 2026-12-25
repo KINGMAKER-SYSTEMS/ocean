@@ -176,6 +176,17 @@ impl Daemon {
         .await;
     }
 
+    /// Waits until the service saved this as its place, the end of `turn`.
+    async fn keeps_its_place(&self, service: &Service, turn: &Value) {
+        self.hears_the_end_of(service, turn).await;
+        let end = self.heard(service, turn).pop().unwrap()["sequence"].clone();
+        let end = format!(" {}\n", end.as_str().unwrap());
+        eventually("the service saves its place", || {
+            fs::read_to_string(self.data("place")).is_ok_and(|place| place.ends_with(&end))
+        })
+        .await;
+    }
+
     /// Why this process was told to forget its place.
     async fn reset(&self, service: &Service) -> Value {
         let reset = || {
@@ -436,21 +447,24 @@ async fn a_project_that_joins_brings_none_of_its_past() {
 
     let (outside, _) = daemon.turn(&folder("two"), &Value::Null).await;
     let (inside, _) = daemon.turn(&folder("one"), &Value::Null).await;
-    daemon.hears_the_end_of(&first, &inside).await;
+    daemon.keeps_its_place(&first, &inside).await;
     assert!(daemon.heard(&first, &outside).is_empty());
 
+    // Without a place it gets everything that this activation may hear of.
+    fs::remove_file(daemon.data("place")).unwrap();
     let enabled = daemon.send(in_project("enable", &two, revision + 1)).await;
     assert_committed(enabled, 200, revision + 2, REAPED);
     let second = daemon.service(ID).await;
     assert_ne!(second.epoch, first.epoch);
-    assert_eq!(daemon.reset(&second).await, "activation_changed");
     let (joined, _) = daemon.turn(&folder("two"), &Value::Null).await;
     daemon.hears_the_end_of(&second, &joined).await;
     assert_eq!(
         daemon.heard(&second, &joined)[0]["scope"]["project_id"],
         two
     );
-    assert!(daemon.heard(&second, &outside).is_empty());
+    for past in [outside, inside] {
+        assert!(daemon.heard(&second, &past).is_empty());
+    }
     daemon.stop().await;
 }
 
@@ -519,16 +533,7 @@ async fn a_service_that_crashed_goes_on_from_its_place_until_ocean_gives_up_on_i
     let folder = daemon.folder();
     let first = daemon.run(RECORDING).await;
     let (done, _) = daemon.turn(folder, &Value::Null).await;
-    daemon.hears_the_end_of(&first, &done).await;
-    let end = daemon.heard(&first, &done).pop().unwrap()["sequence"].clone();
-    eventually("the service saves its place", || {
-        let place = fs::read_to_string(daemon.data("place")).unwrap_or_default();
-        place
-            .trim_end()
-            .ends_with(&format!(" {}", end.as_str().unwrap()))
-    })
-    .await;
-
+    daemon.keeps_its_place(&first, &done).await;
     // From now on its place stays where it is.
     fs::write(daemon.data("freeze"), "").unwrap();
     let (lost, _) = daemon.turn(folder, &Value::Null).await;

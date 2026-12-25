@@ -8,8 +8,8 @@ decision of the operator, after an independent review.
 **Covers:** packages from a local folder. Installs from Git are not in this branch,
 and neither are their tests.
 
-Every test named here runs in the required check, on Linux and on macOS. None is
-ignored and none has to be started by hand. All of them use invented packages in
+Every test named here runs in the required check on Linux, and on macOS too when a
+change can matter there. None is ignored and none has to be started by hand. All of them use invented packages in
 temporary folders and a scripted or fake model. To run them:
 
 ```bash
@@ -79,7 +79,35 @@ Rows with several rules name the test of each part.
 | answers of a change | `mutation::committed_202_is_authoritative_and_a_retry_conflicts_instead_of_recommitting`, `mutation::an_unproven_fact_is_null_and_makes_the_answer_503`, `ocean-cli` `extension_change` |
 | Git sources | open, see below |
 
-RESULTS
+## Runs
+
+Made on 2026-12-25 for this document. No result of an earlier repository is counted.
+
+- **Linux** (hosted, x86-64), after the merge of `main` on that day: all tests of
+  `ocean-daemon`, `ocean-tui`, `ocean-cli` and `ocean-extension` passed, 1,903 of them
+  in the daemon's own suite. The whole daemon suite also passed before that merge,
+  and the tests of this step a third time after a correction.
+- **macOS** (Apple Silicon): the 275 daemon tests about extensions and permissions and
+  the tests of `extension_startup` passed, on a computer that was busy with other
+  builds.
+- **Broken on purpose.** Each of these changes to the code made the named test fail:
+
+| Change | Test that failed |
+| --- | --- |
+| events from before an activation are sent | `a_project_that_joins_brings_none_of_its_past` |
+| events of other projects are sent | `a_project_that_joins_brings_none_of_its_past` |
+| a cancelled tool is told as an error | `a_service_hears_that_a_tool_ran_but_not_what_it_did` |
+| publishing takes time | `a_service_that_stops_reading_holds_up_no_turn` |
+| five healthy minutes forgive nothing; failures count for two minutes | `old_failures_and_a_long_healthy_time_are_forgiven` |
+| a place before the activation is taken | `every_reason_for_a_reset_has_its_own_rule` |
+| a service may ask for more than its manifest says | `a_wrong_introduction_ends_the_service` |
+| a service starts in the folder of the daemon | `a_replaced_package_folder_is_not_where_the_service_runs` |
+| the revision of a change is not compared | `a_change_for_another_revision_writes_nothing` |
+| a wish for folders is not refused | `a_package_that_wants_folders_is_refused_like_one_that_wants_the_network` |
+| hard links are not looked for | `a_payload_file_with_a_second_name_makes_the_package_invalid` |
+| the environment of a service is logged | `a_secret_reaches_its_service_and_no_file_or_log_of_the_daemon` |
+| `daemon_stopping` is never told | `daemon_main_awaits_the_extension_host_before_serving` |
+| the example forgets its place | `the_example_counts_turns_from_its_install_to_its_removal` |
 
 ## Open
 

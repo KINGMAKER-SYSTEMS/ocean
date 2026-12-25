@@ -326,7 +326,11 @@ touch "$HOME/has-the-token"
         }
     });
     let mut daemon = start(&root, |command| {
-        command.env(SOURCE, &secret).env("RUST_LOG", "trace");
+        // `trace` alone leaves Ocean's own crates at `info`.
+        let everything = ["extension_service", "extension_registry", "turn_log"]
+            .map(|module| format!("ocean_daemon::{module}=trace"));
+        let everything = format!("trace,{}", everything.join(","));
+        command.env(SOURCE, &secret).env("RUST_LOG", everything);
     })
     .await;
 
