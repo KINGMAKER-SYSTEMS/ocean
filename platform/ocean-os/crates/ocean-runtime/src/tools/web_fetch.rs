@@ -1347,26 +1347,25 @@ mod tests {
     async fn redirect_chain_uses_one_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/start", listener.local_addr().unwrap());
+        // A deadline that began again at the redirect would be 2 s away there.
         let server = async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             reply(&listener, "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-            let (_socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         };
         let fetch = bounded_fetch(
             &url,
             FetchPolicy::Legacy,
-            Duration::from_secs(1),
             Duration::from_secs(2),
+            Duration::from_secs(4),
             16,
         );
-        let start = Instant::now();
-        tokio::pin!(server);
+        // Only the order of the two timers counts, not how long a busy machine takes.
         tokio::select! {
+            biased;
             result = fetch => assert!(result.is_err()),
-            _ = &mut server => panic!("fetch exceeded its deadline"),
+            _ = server => panic!("fetch exceeded its deadline"),
         }
-        assert!(start.elapsed() < Duration::from_millis(1400));
     }
 
     #[tokio::test]
