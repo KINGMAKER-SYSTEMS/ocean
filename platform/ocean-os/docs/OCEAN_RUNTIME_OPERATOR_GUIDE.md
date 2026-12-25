@@ -700,8 +700,8 @@ launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 A daemon that runs on but no longer answers does not exit, so its supervisor
 does not restart it. The daemon therefore asks itself `/health` every 30
 seconds. After four misses in a row it writes down what each of its threads is
-doing, logs an error, kills the shell commands that its turns wait for, and exits
-with code 75. Its supervisor starts it again.
+doing, logs an error, kills the shell commands that its turns wait for and the
+`git` of the undo record, and exits with code 75. Its supervisor starts it again.
 The report is `~/.local/state/ocean/logs/hang-<UTC time>.txt`. Five are kept.
 
 A round does not count if the computer slept, or if its load is above 8 per
