@@ -754,7 +754,7 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
 
 - `src/account_pool.rs` wraps the HTTP provider route of a turn, and of a
-  `complete_once` call such as a title or the advisor, when
+  `complete_once` call such as the advisor, when
   `ocean_providers::provider_accounts` returns more than one login. A request
   refused before streaming with a rate limit, a spent quota or balance (HTTP
   402 included), a model outside the login's plan, or a rejected credential
@@ -771,8 +771,9 @@ transcripts by session id.
   that is back first, once if a ready one was asked before it. When that one
   refuses too, the refusal of the login that is back first reaches the turn and
   cross-provider failover applies as before, so a turn that waits for a limit to
-  lift waits for the right login. Native CLI routes and single
-  logins are untouched. Verify with
+  lift waits for the right login. The title of a chat asks only the first ready
+  login (`first_ready`). Native CLI routes and single logins are untouched. Verify
+  with
   `cargo test --locked -p ocean-agent --lib account_pool`.
 - Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
   expiry, single-flight, cooldown and compare-before-publish rules.
