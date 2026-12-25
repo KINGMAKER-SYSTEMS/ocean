@@ -47,7 +47,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
@@ -59,7 +59,7 @@ use tokio::time::{error::Elapsed, sleep_until, timeout, Duration, Instant};
 
 use crate::jsonrpc::{parse_frame, Incoming, Notification, Request, JSONRPC_VERSION};
 use crate::result::{token, McpCallResult};
-use crate::transport::{turned_away, SessionEnded, Transport};
+use crate::transport::{turned_away, SessionEnded, SignInNeeded, Transport};
 
 /// The MCP method a server sends to announce its tool list changed. Receiving
 /// this invalidates the provider's cached tool snapshot (OCEAN-32).
@@ -178,6 +178,9 @@ pub struct McpClient {
     closed: watch::Receiver<Option<String>>,
     /// Notified when the server has forgotten the session.
     session_ended: Notify,
+    /// The last tool call was refused for want of a sign-in, whatever the server
+    /// lets everybody do.
+    calls_need_sign_in: AtomicBool,
 }
 
 impl McpClient {
@@ -214,6 +217,7 @@ impl McpClient {
                 tools_changed,
                 closed,
                 session_ended: Notify::new(),
+                calls_need_sign_in: AtomicBool::new(false),
             },
             io,
         )
@@ -222,6 +226,10 @@ impl McpClient {
     /// A handle that fires each time the tools should be listed again.
     pub fn tools_changed_signal(&self) -> Arc<Notify> {
         self.tools_changed.clone()
+    }
+
+    pub(crate) fn calls_need_sign_in(&self) -> bool {
+        self.calls_need_sign_in.load(Ordering::Relaxed)
     }
 
     /// Waits until the connection has ended, and says why it did.
@@ -404,6 +412,12 @@ impl McpClient {
         refused: &mut Vec<String>,
     ) -> Result<Value> {
         let result = self.request_once(method, params, deadline, refused).await;
+        if method == "tools/call" {
+            let refused = matches!(&result, Err(error) if error.is::<SignInNeeded>());
+            if refused || result.is_ok() {
+                self.calls_need_sign_in.store(refused, Ordering::Relaxed);
+            }
+        }
         match &result {
             Err(error) if error.is::<SessionEnded>() => self.session_ended.notify_one(),
             Err(error) if turned_away(error) && method != "tools/list" => {

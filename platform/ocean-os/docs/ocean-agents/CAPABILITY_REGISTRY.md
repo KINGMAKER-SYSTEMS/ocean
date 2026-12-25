@@ -134,6 +134,12 @@ values that are written out. What it leaves out is in `settings_problems` of
 name, `McpServers` also lists that server as down with the reason, and it keeps
 the tools it had.
 
+**A sign-in is not in `ocean.toml`.** A server that answers 401 and has no
+`headers` needs a sign-in in the browser, with `ocean mcp login NAME` or `/mcp login
+NAME`. `ocean-mcp::login` keeps the login in
+`<config_dir>/mcp-logins.json`, renews it and sends it to that one address only. The
+entry can hold `client_id`, `scopes` and `callback_port` for it, none of them secret.
+
 **Changes count from the next turn.** Each turn reads `ocean.toml` and applies
 the entries. A server whose entry is unchanged keeps its connection. A file that
 is not TOML changes nothing. At a start, the last good copy takes its place: the
