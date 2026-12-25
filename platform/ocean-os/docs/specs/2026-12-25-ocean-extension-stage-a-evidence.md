@@ -85,11 +85,12 @@ Made on 2026-12-25 for this document. No result of an earlier repository is coun
 
 - **Linux** (hosted, x86-64), after the merge of `main` on that day: all tests of
   `ocean-daemon`, `ocean-tui`, `ocean-cli` and `ocean-extension` passed, 1,903 of them
-  in the daemon's own suite. The whole daemon suite also passed before that merge,
-  and the tests of this step a third time after a correction.
+  in the daemon's own suite. The whole daemon suite passed three times in all:
+  before that merge, after it, and after the last change to the code.
 - **macOS** (Apple Silicon): the 275 daemon tests about extensions and permissions and
   the tests of `extension_startup` passed, on a computer that was busy with other
-  builds.
+  builds. The acceptance tests, the example and the secret passed again after the
+  last change to the code.
 - **Broken on purpose.** Each of these changes to the code made the named test fail:
 
 | Change | Test that failed |
