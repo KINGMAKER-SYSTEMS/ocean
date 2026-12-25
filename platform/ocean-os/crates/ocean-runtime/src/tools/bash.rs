@@ -15,11 +15,13 @@ use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
+use crate::jobs::{folder::STAGES, Job, JobHost};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
 use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
 
+mod job;
 mod login_path;
 mod readers;
 mod script;
@@ -30,19 +32,23 @@ const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
 /// How much of a long stream a result shows. Of a text that is the first and the
 /// last part, because the end usually says how it went.
-const SHOWN_BYTES: usize = 10_000;
-const SHOWN_HEAD_BYTES: usize = 3_000;
-const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
+pub(crate) const SHOWN_BYTES: usize = 10_000;
+pub(crate) const SHOWN_HEAD_BYTES: usize = 3_000;
+pub(crate) const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
+
+/// The time limit of a call that names none. Some models fill it in, so a call
+/// with exactly this one counts as a call without.
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// How the error of a command that reached its time limit starts.
 pub(crate) const TIMED_OUT: &str = "command timed out after";
 
 /// How long the last output of a stopped command may take to be read.
-const KILL_LIMIT: Duration = Duration::from_millis(200);
+pub(crate) const KILL_LIMIT: Duration = Duration::from_millis(200);
 
 /// How long the output of a command may stay open after the command itself has
 /// ended. What has it open after that is a background process.
-const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
 
 /// The log of a background process starts over when it is longer than this.
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
@@ -62,6 +68,8 @@ pub struct BashTool {
     session: Option<String>,
     /// Used instead of the guard installed for the whole process.
     guard: Option<Arc<DeleteGuard>>,
+    /// Set when commands can outlive their call.
+    jobs: Option<Arc<dyn JobHost>>,
 }
 
 /// Description offered when argv mode is enabled.
@@ -94,6 +102,21 @@ pub fn argv_mode_parameters() -> Value {
             }
         }
     })
+}
+
+/// The schema of a tool with jobs: `parameters` with what a job changes.
+fn with_job_parameters(mut parameters: Value) -> Value {
+    let properties = &mut parameters["properties"];
+    properties["timeout_ms"] = json!({
+        "type": "integer",
+        "description": "The command is killed when it takes longer than this. Give it only when you need the result in this call. Without it, a command that still runs after two minutes goes on in the background as a job, and its result comes to you later."
+    });
+    properties["background"] = json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Return at once and let the command run as a job, for example a server."
+    });
+    parameters
 }
 
 /// Which execution mode a validated argv-mode call selected.
@@ -226,6 +249,7 @@ impl BashTool {
             artifacts: None,
             session: None,
             guard: None,
+            jobs: None,
         }
     }
 
@@ -251,6 +275,13 @@ impl BashTool {
     #[must_use]
     pub fn with_guard(mut self, guard: Arc<DeleteGuard>) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    /// Run every command as a job of `host`, so that it can go on after its call.
+    #[must_use]
+    pub fn with_jobs(mut self, host: Arc<dyn JobHost>) -> Self {
+        self.jobs = Some(host);
         self
     }
 
@@ -432,7 +463,7 @@ impl AgentTool for BashTool {
         Duration::from_millis(
             args.get("timeout_ms")
                 .and_then(Value::as_u64)
-                .unwrap_or(120_000),
+                .unwrap_or(DEFAULT_TIMEOUT_MS),
         )
         .saturating_add(Duration::from_secs(30 + guard_wait))
     }
@@ -457,17 +488,22 @@ impl AgentTool for BashTool {
         }
     }
     fn parameters(&self) -> Value {
-        if self.argv_mode {
-            return argv_mode_parameters();
+        let parameters = if self.argv_mode {
+            argv_mode_parameters()
+        } else {
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_ms": {"type": "integer", "default": DEFAULT_TIMEOUT_MS}
+                },
+                "required": ["command"]
+            })
+        };
+        match self.jobs {
+            Some(_) => with_job_parameters(parameters),
+            None => parameters,
         }
-        json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "timeout_ms": {"type": "integer", "default": 120000}
-            },
-            "required": ["command"]
-        })
     }
     async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
         self.execute_reporting(id, args, ToolProgress::default())
@@ -501,28 +537,51 @@ impl BashTool {
             }
             None => None,
         };
-        let result = self.run(launch.as_ref(), args, progress).await;
+        let result = self.run(launch.as_ref(), id, args, progress).await;
         match launch {
             Some(launch) => launch.finish(result),
             None => result,
         }
     }
 
+    /// Save what the call is about to start, if this tool has jobs.
+    async fn new_job(&self, id: &str, command: &str) -> Result<Option<Box<dyn Job>>, String> {
+        let Some(host) = &self.jobs else {
+            return Ok(None);
+        };
+        let cwd = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        host.create(id, command, &cwd).await
+    }
+
     async fn run(
         &self,
         launch: Option<&Launch>,
+        id: &str,
         args: &Value,
         progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
         let timeout_ms = args
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
-            .unwrap_or(120_000);
-        let (command, stages, execution_timeout_ms) = match self.invocation(args)? {
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        // Removed when this returns. A job has its own.
+        let mut temporary_stages = None;
+        let (command, job, execution_timeout_ms) = match self.invocation(args)? {
             Invocation::Command(cmd) => {
-                let (command, stages) = pipeline_shell(cmd).unzip();
+                let job = self.new_job(id, cmd).await?;
+                let stages = match &job {
+                    Some(job) => Some(job.folder().path().join(STAGES)),
+                    None => {
+                        temporary_stages = stages_file(cmd);
+                        temporary_stages.as_deref().map(Into::into)
+                    }
+                };
+                let command = stages.and_then(|stages| pipeline_shell(cmd, &stages));
                 let command = command.unwrap_or_else(|| shell_command(cmd, Purpose::Shell));
-                (guarded(command, launch), stages, timeout_ms)
+                (guarded(command, launch), job, timeout_ms)
             }
             Invocation::Argv(tokens) => {
                 // Direct execution: no shell, alias, function, expansion,
@@ -550,13 +609,25 @@ impl BashTool {
                 // post-profile PATH. Preserve that environment for
                 // shebangs such as `#!/usr/bin/env node` as well.
                 command.env("PATH", path);
-                (command, None, remaining_ms)
+                let job = self.new_job(id, &shell_words::join(&tokens)).await?;
+                (command, job, remaining_ms)
             }
         };
+        if let (Some(host), Some(job)) = (&self.jobs, job) {
+            let own_limit = timeout_ms != DEFAULT_TIMEOUT_MS;
+            let terms = job::Terms {
+                limit: own_limit.then(|| Duration::from_millis(execution_timeout_ms)),
+                reported_limit_ms: timeout_ms,
+                background: args.get("background").and_then(Value::as_bool) == Some(true),
+            };
+            return self
+                .run_job(host.as_ref(), job, command, terms, progress)
+                .await;
+        }
         self.run_captured(
             command,
             launch,
-            stages.as_deref(),
+            temporary_stages.as_deref(),
             execution_timeout_ms,
             timeout_ms,
             progress,
@@ -583,12 +654,10 @@ pub(super) fn shell_command(cmd: impl AsRef<OsStr>, purpose: Purpose) -> Command
 /// Bash before 5.2 gets no trap. When the shell itself fails there, as `set -u`
 /// makes it do for an unset variable, a trap can turn its exit code into 0, and
 /// the script around a failed pipeline stage goes on.
-fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
+fn pipeline_shell(cmd: &str, stages: &std::path::Path) -> Option<Command> {
     if !cfg!(unix) || !cmd.contains('|') {
         return None;
     }
-    let file = tempfile::Builder::new().prefix("ocean-stages-").tempfile();
-    let stages = file.ok()?.into_temp_path();
     let path = shell_words::quote(stages.to_str()?);
     let action =
         format!(r#"{{ builtin echo "${{PIPESTATUS[@]}}" >|{path}; }} >/dev/null 2>&1 || :"#);
@@ -601,13 +670,22 @@ fn pipeline_shell(cmd: &str) -> Option<(Command, tempfile::TempPath)> {
         "OCEAN_EXIT_TRAP",
         format!("unset OCEAN_EXIT_TRAP; {is_old} || {has_trap} || trap {action} EXIT"),
     );
-    Some((command, stages))
+    Some(command)
+}
+
+/// Where the shell of a `cmd` with a pipeline can write the exit codes.
+fn stages_file(cmd: &str) -> Option<tempfile::TempPath> {
+    if !cfg!(unix) || !cmd.contains('|') {
+        return None;
+    }
+    let file = tempfile::Builder::new().prefix("ocean-stages-").tempfile();
+    Some(file.ok()?.into_temp_path())
 }
 
 /// What to say after the exit code if a stage before the last one failed. 141 is
 /// no failure: that program was stopped because the next one had read enough, as
 /// in `yes | head`.
-fn hidden_failure(stages: &std::path::Path) -> Option<String> {
+pub(crate) fn hidden_failure(stages: &std::path::Path) -> Option<String> {
     let codes = std::fs::read_to_string(stages).ok()?;
     let codes = codes.trim_end();
     let (earlier, _last) = codes.rsplit_once(' ')?;
@@ -736,16 +814,20 @@ impl BashTool {
         if let Ok(Ok(_)) = reaped {
             process_tree.disarm();
         }
-        let mut error = format!("{TIMED_OUT} {reported_timeout_ms}ms");
         let [stdout, stderr] = captured();
+        Err(self.timed_out(stdout, stderr, reported_timeout_ms))
+    }
+
+    fn timed_out(&self, stdout: Capture, stderr: Capture, limit_ms: u64) -> String {
+        let mut error = format!("{TIMED_OUT} {limit_ms}ms");
         if stdout.total > 0 || stderr.total > 0 {
             error.push('\n');
             // Said again at the end, which is all that some clients show.
-            let note = format!("timed out after {reported_timeout_ms}ms");
+            let note = format!("timed out after {limit_ms}ms");
             let result = self.render(stdout, stderr, None, &note);
             error.extend(result.content.iter().filter_map(|part| part.as_text()));
         }
-        Err(error)
+        error
     }
 
     /// The result of a command that ended with the exit code `exit`, or that
@@ -1011,7 +1093,8 @@ mod tests {
     async fn a_trap_of_the_login_files_stays() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join(".bash_profile"), "trap 'echo bye' EXIT").unwrap();
-        let (mut command, stages) = pipeline_shell("false | true").unwrap();
+        let stages = stages_file("false | true").unwrap();
+        let mut command = pipeline_shell("false | true", &stages).unwrap();
         command.env("HOME", home.path());
         let result = BashTool::new()
             .run_captured(

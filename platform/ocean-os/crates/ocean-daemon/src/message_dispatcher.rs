@@ -191,8 +191,11 @@ async fn start(
     }
 }
 
-/// Tell the turn of a message that it stops.
+/// Tell the turn of a message that it stops, or kill the command that a job is.
 async fn stop(state: AppState, id: AgentTurnId) {
+    if state.session_messages.jobs.stop(id.0) {
+        return;
+    }
     if let Some(turn_id) = state.session_messages.turn_to_stop(id).await {
         let _ = tell_turn_to_stop(&state, turn_id, turn_id).await;
     }

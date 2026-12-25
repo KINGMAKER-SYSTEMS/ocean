@@ -41,6 +41,8 @@ pub enum Purpose {
     Probe,
     /// Git for the undo record: it reads a project and writes to Ocean's own data.
     Record,
+    /// Ocean's own program that watches one command, also after Ocean has ended.
+    Watcher,
 }
 
 /// A command that will run `program`. Start it with [`Group::start`].
@@ -134,7 +136,7 @@ impl Group {
         return Ok((command.spawn()?, Self {}));
         #[cfg(unix)]
         {
-            lead_session(command);
+            lead_session(command.as_std_mut());
             {
                 let mut running = running();
                 if running.ending {
@@ -150,6 +152,13 @@ impl Group {
             running.leaders.extend(leader);
             Ok((child, Self { leader }))
         }
+    }
+
+    /// Whether no process of the command is left. A leader that has ended does not
+    /// count.
+    #[cfg(unix)]
+    pub fn is_empty(&self) -> bool {
+        self.leader.is_none_or(|leader| members(leader).is_empty())
     }
 
     /// Let what is left go on. Call this once the program has been reaped,
@@ -233,6 +242,19 @@ impl Group {
     }
 }
 
+/// Start `command` in a Unix session of its own, so that it goes on when this
+/// process ends. Nothing here ever kills it, and neither does
+/// [`kill_running_commands`]. This is for a program of Ocean's own that watches a
+/// command and has another way to be told to stop.
+#[cfg(unix)]
+pub fn start_apart(command: &mut Command) -> std::io::Result<std::process::Child> {
+    if running().ending {
+        return Err(std::io::Error::other("Ocean is ending"));
+    }
+    lead_session(command);
+    command.spawn()
+}
+
 /// Kill every process of the commands with these leaders, as [`Group::kill`] does.
 #[cfg(unix)]
 fn kill_commands(mut leaders: Vec<i32>) {
@@ -300,7 +322,8 @@ impl Drop for Group {
 /// also when the daemon has one, so a password prompt fails instead of waiting for
 /// the time limit.
 #[cfg(unix)]
-fn lead_session(command: &mut tokio::process::Command) {
+fn lead_session(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
     let daemon = std::process::id();
     // SAFETY: both calls are allowed between fork and exec.
     unsafe {

@@ -24,8 +24,8 @@ use crate::request_measure::RequestMeasure;
 use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
 use crate::types::{
-    AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
+    AgentConfig, AgentEvent, AgentTool, AgentToolResult, GoesOn, PermissionDecision,
+    ProviderProjection, RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -125,7 +125,10 @@ fn log_text(error: &AgentError) -> String {
 }
 
 fn essential_tool(name: &str) -> bool {
-    matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
+    matches!(
+        name,
+        "read" | "bash" | "edit" | "write" | "glob" | "grep" | "jobs"
+    )
 }
 
 fn search_tool_def() -> ocean_protocol::Tool {
@@ -898,8 +901,14 @@ pub async fn run_agent_with_history(
         // results, and persist them right away. Never before the first round:
         // a pre-stream failover re-runs this loop from the original history,
         // so a message drained into the failed attempt would be lost.
-        if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
-            round_message_end = messages.len();
+        // The results of jobs that ended meanwhile go before it, in the same way.
+        if turn > 0 {
+            if let Some(jobs) = &config.jobs {
+                messages.extend(jobs.news().await);
+            }
+            if deliver_steering(config, &events, &sid, &mut messages) {
+                round_message_end = messages.len();
+            }
             emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
         }
 
@@ -1749,6 +1758,8 @@ pub async fn run_agent_with_history(
         let tools_started = tokio::time::Instant::now();
         let mut any_terminate = false;
         let mut context_change = None;
+        // Set when a command goes on without having been asked to.
+        let mut cut_off = false;
         let mut i = 0usize;
         while i < gated.len() {
             // Ready slots never execute. Permission denials and synthetic
@@ -1782,6 +1793,17 @@ pub async fn run_agent_with_history(
                     i += 1;
                     continue;
                 }
+                Gated::Run { id, name, .. } if cut_off => {
+                    messages.push(Message::ToolResult(ToolResultMessage {
+                        tool_call_id: id.clone(),
+                        tool_name: name.clone(),
+                        content: vec![Content::text(NOT_STARTED)],
+                        is_error: true,
+                        timestamp: ocean_protocol::now_ms(),
+                    }));
+                    i += 1;
+                    continue;
+                }
                 Gated::Run { id, name, args, .. }
                     if checkpoint_tools
                         && matches!(name.as_str(), CHECKPOINT | REWIND)
@@ -1810,6 +1832,7 @@ pub async fn run_agent_with_history(
                         side_effects: Vec::new(),
                         details: Value::Null,
                         output_meta: None,
+                        goes_on: None,
                         projection: None,
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
@@ -1952,6 +1975,16 @@ pub async fn run_agent_with_history(
                 // sink the moment its tool finishes (completion order), before
                 // its transcript row exists.
                 record_mutations(config, &outcome);
+                if let Some(goes_on) = &outcome.goes_on {
+                    cut_off |= goes_on.cut_off;
+                    // The record of the call ends here, and the command does not.
+                    let running = config.undo.as_ref().and_then(|undo| undo.still_running());
+                    let ended = goes_on.ended.clone();
+                    tokio::spawn(async move {
+                        ended.cancelled().await;
+                        drop(running);
+                    });
+                }
                 drop(recorded);
                 outcomes[k] = Some(outcome);
             }
@@ -2259,6 +2292,8 @@ struct Outcome {
     /// transcript copy only, so the model keeps a continuation or recovery
     /// handle that the transcript cap cannot eat.
     output_meta: Option<OutputMeta>,
+    /// See [`AgentToolResult::goes_on`].
+    goes_on: Option<GoesOn>,
     /// Sealed minimizer M2 provider-only projection, never emitted.
     projection: Option<ProviderProjection>,
 }
@@ -2271,6 +2306,7 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
         side_effects: Vec::new(),
         details: serde_json::json!({ "cancelled": true }),
         output_meta: None,
+        goes_on: None,
         projection: None,
     }
 }
@@ -2328,6 +2364,7 @@ async fn run_one(
                             side_effects,
                             files,
                             output,
+                            goes_on,
                             ..
                         },
                         projection,
@@ -2341,6 +2378,7 @@ async fn run_one(
                         side_effects,
                         details,
                         output_meta: output,
+                        goes_on,
                         projection,
                     }
                 }
@@ -2351,6 +2389,7 @@ async fn run_one(
                     side_effects: Vec::new(),
                     details: Value::Null,
                     output_meta: None,
+                    goes_on: None,
                     projection: None,
                 },
             }
@@ -2362,6 +2401,7 @@ async fn run_one(
             side_effects: Vec::new(),
             details: Value::Null,
             output_meta: None,
+            goes_on: None,
             projection: None,
         },
     }
@@ -2596,6 +2636,11 @@ const MAX_SUMMARY_TOKENS: u32 = 32_768;
 const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget for this turn is \
      exhausted. Do not call tools. Reply to the user in plain prose with what you did, what you \
      found, and what is left to do.";
+
+/// Result recorded for a call that came after a command in the same step, when that
+/// command went on in the background without having been asked to.
+const NOT_STARTED: &str = "not started: the command before it is not done and went on in the \
+     background. If this does not need it, call it again.";
 
 /// Last-resort reply for a turn that used every round and still produced no
 /// summary. A plain sentence: tool output is never echoed into the chat, where
@@ -5251,6 +5296,7 @@ mod tests {
                     "blob": details_blob,
                 }),
                 output_meta: None,
+                goes_on: None,
                 projection: None,
             };
             emit_outcome_events(&events, &sid, &call_id, "stress_tool", &outcome);

@@ -98,7 +98,7 @@ fn with_model(state: &mut AppState, script: &[(&'static str, Value)]) {
 /// Keep the messages in a file, as Ocean does, and see what an earlier one left.
 async fn open_messages(state: &mut AppState, folder: &Path) -> Owed {
     let (file, shutdown) = (folder.join("messages.db"), state.shutdown.clone());
-    let opened = SessionMessages::open(&file, &state.runtime, shutdown).await;
+    let opened = SessionMessages::open(&file, &state.runtime, None, shutdown).await;
     let (messages, owed) = opened.unwrap();
     state.session_messages = messages;
     owed

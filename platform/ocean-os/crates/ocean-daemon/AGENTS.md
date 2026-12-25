@@ -419,7 +419,7 @@ target.
   message startable has to wake it, and a pass that changes nothing must not.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
-  gone. `POST /v1/requests/{id}/cancel` stops the whole session; removing a
+  gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs; removing a
   connected device stops only the message that its running turn works on. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
   routes.
@@ -483,6 +483,25 @@ target.
   command uses a new temporary `HOME` and first checks that it is not the
   account's home. Never name `/`, a parent of the home folder, the real home or
   a mounted disk in a command; test those through `rules::decide`.
+- `jobs.rs` keeps the commands that outlive their calls: `ocean_runtime::jobs` runs
+  them, `ocean-store/src/jobs.rs` has their rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#jobs) says what people are
+  promised. It also has `GET /v1/jobs`, `/v1/jobs/{n}/output` and `/v1/jobs/{n}/stop`,
+  which are closed to devices and which the Surface proxy does not forward. Rules:
+  - `Whose` says who gets the result: the waiting call, the chat or nobody. It changes
+    only under its lock, where the watching thread also looks at it, so an end is seen
+    to exactly once.
+  - A row in `jobs` exists before the command starts. Without one the command runs
+    without a job; it is never refused because a disk is full.
+  - A result of a call goes away only after `JobHost::saved` has seen it in the session
+    file, and an owed one becomes `seen` only there. `Jobs::adopt` settles what a killed
+    daemon left, before intake, and asks the session file whether a call has its result.
+  - Dropping the call kills the command, except while the daemon shuts down.
+  - Which clients have jobs is the field `jobs` in `ocean_core::clients`. A turn that a
+    connected device sent hears of the jobs of its chat and starts none
+    (`JobHost::runs_commands`), so that nothing of it is left when the device is removed.
+  - `main` handles every role of this program before the async runtime starts.
+  Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.

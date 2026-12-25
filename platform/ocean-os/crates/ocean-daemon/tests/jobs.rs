@@ -1,0 +1,355 @@
+//! Commands that outlive the real `ocean-daemon`: killed, stopped and started again
+//! while they run.
+#![cfg(unix)]
+
+mod fixture_daemon;
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::post, Json, Router,
+};
+use fixture_daemon::{fixture_root, start, Daemon};
+use ocean_runtime::jobs::Folder;
+use serde_json::{json, Value};
+use tokio::time::{sleep, timeout};
+
+/// A model that runs the commands which a prompt lists after `RUN`, once, and has
+/// nothing else to say.
+#[derive(Default)]
+struct Model {
+    ran: HashSet<String>,
+    calls: usize,
+    /// The messages of the latest request.
+    asked: Vec<Value>,
+}
+
+type SharedModel = Arc<Mutex<Model>>;
+
+async fn answer(State(model): State<SharedModel>, Json(request): Json<Value>) -> impl IntoResponse {
+    let mut model = model.lock().unwrap();
+    let messages = request["messages"].as_array().unwrap().clone();
+    // Ocean asks for a title too, without tools.
+    let is_turn = request["tools"].is_array();
+    let last = messages.last().unwrap().clone();
+    if is_turn {
+        model.asked = messages;
+    }
+    let text = last["content"].to_string();
+    let commands = text.split_once("RUN").map(|(_, commands)| commands);
+    // The prompt that goes on with a turn after a restart quotes the first one.
+    let is_new = is_turn
+        && last["role"] == "user"
+        && ["[TUI] RUN", "[?] RUN"]
+            .iter()
+            .any(|start| text.contains(start));
+    let commands = commands.filter(|_| is_new).map(|commands| {
+        // The request is JSON in JSON.
+        let end = commands.find("END").unwrap();
+        commands[..end].replace("\\\"", "\"").replace("\\\\", "\\")
+    });
+    let choice = match commands {
+        Some(commands) if model.ran.insert(commands.clone()) => {
+            let commands: Vec<Value> = serde_json::from_str(&commands).unwrap();
+            let calls = commands.into_iter().enumerate().map(|(index, arguments)| {
+                model.calls += 1;
+                let function = json!({"name": "bash", "arguments": arguments.to_string()});
+                let id = format!("call-{}", model.calls);
+                json!({"index": index, "id": id, "type": "function", "function": function})
+            });
+            let calls: Vec<_> = calls.collect();
+            json!({"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"})
+        }
+        _ => json!({"delta": {"content": "done"}, "finish_reason": "stop"}),
+    };
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({ "choices": [choice] })
+    );
+    ([(CONTENT_TYPE, "text/event-stream")], body)
+}
+
+struct Fixture {
+    root: PathBuf,
+    model: SharedModel,
+    upstream: String,
+    _dir: tempfile::TempDir,
+}
+
+/// Whatever a test does, no command outlives it.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for path in folders(&self.root.join(".local/state/ocean/jobs"), 2) {
+            let folder = Folder::at(path);
+            let _ = folder.stop();
+            let _ = folder.wait();
+        }
+    }
+}
+
+fn folders(path: &Path, depth: usize) -> Vec<PathBuf> {
+    if depth == 0 {
+        return vec![path.to_owned()];
+    }
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    entries
+        .flat_map(|entry| folders(&entry.path(), depth - 1))
+        .collect()
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        let model = SharedModel::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v1/chat/completions", post(answer))
+            .with_state(model.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            root,
+            model,
+            upstream,
+            _dir: dir,
+        }
+    }
+
+    async fn daemon(&self) -> Daemon {
+        start(&self.root, |command| {
+            command
+                .env("OCEAN_MODEL", "glm/glm-5.4")
+                .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4")
+                .env("OCEAN_GLM_API_KEY", "fixture-key")
+                .env("OCEAN_GLM_BASE_URL", &self.upstream)
+                .env("OCEAN_YOLO", "1")
+                .env("OCEAN_LONGHOUSE_PREPARE", "0")
+                .env("OCEAN_SHUTDOWN_GRACE_SECS", "1");
+        })
+        .await
+    }
+
+    /// Everything that the model was sent last.
+    fn asked(&self) -> String {
+        Value::from(self.model.lock().unwrap().asked.clone()).to_string()
+    }
+
+    async fn line(&self, file: &str) -> String {
+        let path = self.root.join(file);
+        wait_for("a line", async || {
+            let text = std::fs::read_to_string(&path).ok()?;
+            text.strip_suffix('\n').map(str::to_owned)
+        })
+        .await
+    }
+}
+
+async fn wait_for<T>(what: &str, ask: impl AsyncFn() -> Option<T>) -> T {
+    let answer = async {
+        loop {
+            if let Some(answer) = ask().await {
+                return answer;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let answer = timeout(Duration::from_secs(60), answer).await;
+    answer.unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+fn is_alive(pid: &str) -> bool {
+    // SAFETY: signal 0 is only a question.
+    unsafe { libc::kill(pid.parse().unwrap(), 0) == 0 }
+}
+
+async fn send(daemon: &Daemon, path: &str, body: Value) -> Value {
+    let request = daemon.client.post(format!("{}{path}", daemon.base));
+    let answer = request.json(&body).send().await.unwrap();
+    let answer: Value = answer.json().await.unwrap();
+    assert_eq!(answer["ok"], true, "{path}: {answer}");
+    answer
+}
+
+/// Start a turn of the terminal that runs these commands. Returns its chat and id.
+async fn start_turn(
+    daemon: &Daemon,
+    root: &Path,
+    chat: Option<&str>,
+    commands: Value,
+) -> (String, String) {
+    let turn = json!({
+        "prompt": format!("RUN{commands}END"),
+        "cwd": root,
+        "client_type": "tui",
+        "session_id": chat,
+    });
+    let turn = send(daemon, "/v1/agent/turns", turn).await;
+    let id = |name: &str| turn[name].as_str().unwrap().to_owned();
+    (id("session_id"), id("turn_id"))
+}
+
+async fn status(daemon: &Daemon, chat: &str) -> String {
+    let session = daemon.get(&format!("/v1/sessions/{chat}")).await.unwrap();
+    let status = session["session"]["last_turn_status"].as_str();
+    status.unwrap_or_default().to_owned()
+}
+
+async fn wait_until_completed(daemon: &Daemon, chat: &str) {
+    wait_for("the end of a turn", async || {
+        (status(daemon, chat).await == "completed").then_some(())
+    })
+    .await;
+}
+
+async fn jobs_in(daemon: &Daemon, chat: &str, state: &str) -> usize {
+    let jobs = daemon.get(&format!("/v1/jobs?session_id={chat}")).await;
+    let jobs = jobs.unwrap()["jobs"].as_array().unwrap().clone();
+    jobs.iter().filter(|job| job["state"] == state).count()
+}
+
+#[tokio::test]
+async fn fifty_results_survive_a_kill_and_each_comes_once() {
+    let fixture = Fixture::new().await;
+    let daemon = fixture.daemon().await;
+    // What a command prints is not in its text.
+    let command = |number| format!("sleep 4; echo $((1000 + {number}))-printed");
+    let commands: Vec<_> = (0..50)
+        .map(|number| json!({"command": command(number), "background": true}))
+        .collect();
+    let (chat, _) = start_turn(&daemon, &fixture.root, None, commands.into()).await;
+    wait_until_completed(&daemon, &chat).await;
+    assert!(jobs_in(&daemon, &chat, "running").await > 0);
+    // SIGKILL.
+    drop(daemon);
+
+    let daemon = fixture.daemon().await;
+    wait_for("the end of all jobs", async || {
+        (jobs_in(&daemon, &chat, "ended").await == 50).then_some(())
+    })
+    .await;
+    start_turn(&daemon, &fixture.root, Some(&chat), json!([])).await;
+    wait_until_completed(&daemon, &chat).await;
+    let once = |asked: String| {
+        for number in 0..50 {
+            let printed = format!("{}-printed", 1000 + number);
+            assert_eq!(asked.matches(&printed).count(), 1, "{printed}: {asked}");
+        }
+    };
+    once(fixture.asked());
+
+    // Neither another turn nor another daemon tells them again.
+    drop(daemon);
+    let daemon = fixture.daemon().await;
+    let again = json!([{"command": "true"}]);
+    start_turn(&daemon, &fixture.root, Some(&chat), again).await;
+    wait_until_completed(&daemon, &chat).await;
+    once(fixture.asked());
+}
+
+/// A killed daemon goes on with the turn by itself. Its model must not start the
+/// command a second time beside the first.
+#[tokio::test]
+async fn a_command_that_a_restart_cuts_off_goes_on_and_its_turn_knows() {
+    for kill in [true, false] {
+        let fixture = Fixture::new().await;
+        let mut daemon = fixture.daemon().await;
+        let command =
+            "echo $$ > pid; until [ -e go ]; do sleep 0.1; done; echo $((40 + 2))-printed";
+        let commands = json!([{ "command": command }]);
+        let (chat, _) = start_turn(&daemon, &fixture.root, None, commands).await;
+        let pid = fixture.line("pid").await;
+        if !kill {
+            daemon.stop().await;
+        }
+        drop(daemon);
+        assert!(is_alive(&pid), "kill: {kill}");
+
+        let daemon = fixture.daemon().await;
+        if !kill {
+            // Shutdown has ended the turn, so a person has to go on.
+            start_turn(&daemon, &fixture.root, Some(&chat), json!([])).await;
+        }
+        wait_until_completed(&daemon, &chat).await;
+        let asked = fixture.asked();
+        assert!(asked.contains("do not start them again"), "{asked}");
+        assert!(asked.contains("- job 1: `echo $$ > pid;"), "{asked}");
+        std::fs::write(fixture.root.join("go"), "").unwrap();
+        wait_for("the end of the job", async || {
+            (jobs_in(&daemon, &chat, "ended").await == 1).then_some(())
+        })
+        .await;
+        start_turn(&daemon, &fixture.root, Some(&chat), json!([])).await;
+        wait_until_completed(&daemon, &chat).await;
+        let asked = fixture.asked();
+        assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
+        assert_eq!(asked.matches("do not start them again").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_message_is_read_while_a_command_runs_and_stop_comes_in_two_steps() {
+    let fixture = Fixture::new().await;
+    let daemon = fixture.daemon().await;
+    let commands = json!([{"command": "echo $$ > pid; sleep 60"}]);
+    let (chat, _) = start_turn(&daemon, &fixture.root, None, commands).await;
+    let first = fixture.line("pid").await;
+    let begin = Instant::now();
+    let steer = format!("/v1/agent/sessions/{chat}/steer");
+    send(&daemon, &steer, json!({"text": "how is it going?"})).await;
+    wait_until_completed(&daemon, &chat).await;
+    assert!(fixture.asked().contains("how is it going?"));
+    let took = begin.elapsed();
+    assert!(
+        took < Duration::from_secs(10),
+        "the message waited {took:?}"
+    );
+
+    // The next turn waits for a command of its own.
+    let commands = json!([{"command": "echo $$ > other; sleep 60"}]);
+    let (_, turn) = start_turn(&daemon, &fixture.root, Some(&chat), commands).await;
+    let second = fixture.line("other").await;
+    let running = daemon.get("/v1/running").await.unwrap();
+    assert_eq!(running["running"][0]["tool"], "bash");
+    send(&daemon, &format!("/v1/requests/{turn}/cancel"), Value::Null).await;
+    wait_for("the end of the attached command", async || {
+        (!is_alive(&second)).then_some(())
+    })
+    .await;
+    wait_for("the end of the turn", async || {
+        let running = daemon.get("/v1/running").await?;
+        (running["running"] == json!([])).then_some(())
+    })
+    .await;
+    assert!(is_alive(&first), "the job is not the turn's any more");
+    let chat = json!({ "session_id": chat });
+    let stopped = send(&daemon, "/v1/messages/cancel", chat).await;
+    assert_eq!(stopped["messages"].as_array().unwrap().len(), 1);
+    wait_for("the end of the job", async || {
+        (!is_alive(&first)).then_some(())
+    })
+    .await;
+}
+
+/// A worker has one turn, and nobody would read what comes after it.
+#[tokio::test]
+async fn the_command_of_a_program_ends_with_its_turn() {
+    let fixture = Fixture::new().await;
+    let daemon = fixture.daemon().await;
+    let turn = json!({
+        "prompt": "RUN[{\"command\":\"echo ready\",\"background\":true}]END",
+        "cwd": fixture.root,
+        "client_type": "factory",
+    });
+    let turn = send(&daemon, "/v1/agent/turns", turn).await;
+    let chat = turn["session_id"].as_str().unwrap();
+    wait_until_completed(&daemon, chat).await;
+    assert!(fixture.asked().contains("ready\\n\\n[exit 0]"));
+    let jobs = daemon.get("/v1/jobs").await.unwrap();
+    assert_eq!(jobs["jobs"], json!([]));
+}

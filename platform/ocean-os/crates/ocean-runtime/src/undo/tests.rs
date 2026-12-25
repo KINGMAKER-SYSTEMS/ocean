@@ -872,6 +872,31 @@ async fn commands_of_two_chats_share_what_changed_while_both_ran() {
     assert!(calls_in_mind(&world.store) <= 1);
 }
 
+/// Its call is over and recorded, and the command goes on.
+#[tokio::test]
+async fn what_a_job_of_another_chat_changes_is_shared() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let (with_job, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let recorder = world.turn(with_job);
+    let call = recorder.before("bash", "call").await.unwrap();
+    world.write("before.txt", "x");
+    let job = recorder.still_running().unwrap();
+    drop(call);
+    world.store.settle().await;
+    let call = world.store.calls(with_job).await.unwrap().remove(0);
+    assert_eq!(changed(&call).await, ["before.txt"]);
+
+    let write = || world.write("during.txt", "x");
+    let call = world.call(other, "bash", write).await.unwrap();
+    let shared = BTreeMap::from([("during.txt".to_string(), BTreeSet::from([with_job]))]);
+    assert_eq!(call.record.shared, shared);
+
+    drop(job);
+    let write = || world.write("after.txt", "x");
+    let call = world.call(other, "bash", write).await.unwrap();
+    assert_eq!(call.record.shared, BTreeMap::new());
+}
+
 #[tokio::test]
 async fn what_another_chat_does_without_a_record_is_shared() {
     let mut world = World::new(&[("a.txt", "one\n")]);

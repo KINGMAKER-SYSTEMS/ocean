@@ -595,8 +595,8 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | The approval mode, the last model and what you took off the list of what needs you (`permission_mode_pref`, `yolo_pref`, `last_model`, `needs-you-seen.json`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
-undo record, the log and the reports of the watchdog stay where they are after a
-restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+undo record, the output of jobs, the log and the reports of the watchdog stay where
+they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
 start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
@@ -784,7 +784,11 @@ These are not recorded:
   the daemon's own folders.
 - Projects with more than 50,000 files or 2 GB.
 - Factory turns, because their worktrees are thrown away.
-- What a program that a command left running writes while no tool call runs.
+- What a [job](SESSION_MESSAGES.md#jobs), or a program that a command left running,
+  writes while no tool call runs. The record of a call ends when its command goes on
+  in the background. What the job writes during a later call of the same chat counts as
+  the work of that call. For other chats a file that changes while a job runs in the
+  project is shared, until the daemon restarts.
 - What changes while a tool only waits, for a person or for a helper, or works on
   another machine or device.
 - Anything on Windows, or when the daemon does not know the home folder (`HOME`).

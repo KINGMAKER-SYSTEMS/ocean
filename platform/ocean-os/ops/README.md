@@ -1035,7 +1035,9 @@ executable artifact whose `--version` reports that revision, and `current` must
 be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
 `ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
 checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
-arguments, environment, credentials and permission posture. Migrating an ad-hoc
+arguments, environment, credentials and permission posture. Give the unit
+`KillMode=process`: commands that go on in the background outlive a restart of the
+daemon, and with the default systemd kills them. Migrating an ad-hoc
 unit and its initial artifact is an operator provisioning step; this timer
 installer deliberately refuses to rewrite a daemon unit or restart it.
 Coordinate the existing quiet-intake and durable-schema compatibility checks

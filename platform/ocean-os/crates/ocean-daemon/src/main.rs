@@ -162,6 +162,8 @@ mod host_sessions;
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
+/// Commands that go on in the background: `/v1/jobs`.
+mod jobs;
 /// Model catalog, current-selection, and persisted-selection HTTP adapters.
 mod local_model_discovery;
 /// Real Longhouse convene: ready-model admission, awaited council orchestration,
@@ -881,6 +883,9 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/messages/cancel",
             post(session_messages::cancel_session),
         )
+        .route("/v1/jobs", get(jobs::list))
+        .route("/v1/jobs/{n}/output", get(jobs::output))
+        .route("/v1/jobs/{n}/stop", post(jobs::stop))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
         .route("/v1/ocean-buddy/events", post(ocean_buddy_event))
@@ -1090,11 +1095,14 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/calls/webhook", post(call_webhook))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // The delete guard's programs are this executable under names like `rm`.
     // Started that way it checks one command, and never becomes a daemon.
     ocean_runtime::tools::delete_guard::run_if_guard();
+    // The program that watches one command is this executable too. Like the guard it
+    // comes before the threads of the async runtime, because it runs for each command.
+    #[cfg(unix)]
+    ocean_runtime::jobs::runner::run_if_job(env::args_os().skip(1));
 
     // `--version` prints the build revision and exits before any startup work
     // (no logging, config, stores or listener), so the updater can prove which
@@ -1125,7 +1133,11 @@ async fn main() -> anyhow::Result<()> {
     if copies::requested(env::args_os().skip(1)) {
         return copies::copy_now();
     }
+    serve()
+}
 
+#[tokio::main]
+async fn serve() -> anyhow::Result<()> {
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1319,8 +1331,13 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!(path = %rooms_db_path.display(), "persistent rooms store ready");
     let shutdown = CancellationToken::new();
-    let (session_messages, owed_turns) =
-        session_messages::SessionMessages::open(&rooms_db_path, &runtime, shutdown.clone()).await?;
+    let (session_messages, owed_turns) = session_messages::SessionMessages::open(
+        &rooms_db_path,
+        &runtime,
+        jobs::Place::of_this_daemon(runtime.config_dir()),
+        shutdown.clone(),
+    )
+    .await?;
 
     // Persisted Longhouse title registry (OCEAN-246/272): open the durable escrow
     // store at startup so firekeeper/validator titles survive a daemon restart and
@@ -2141,6 +2158,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/messages/{id}",
         "POST /v1/messages/{id}/cancel",
         "POST /v1/messages/cancel",
+        "GET /v1/jobs",
+        "GET /v1/jobs/{n}/output",
+        "POST /v1/jobs/{n}/stop",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
         "POST /v1/ocean-buddy/events",
@@ -2347,6 +2367,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/messages/{id}",
             "POST /v1/messages/{id}/cancel",
             "POST /v1/messages/cancel",
+            "GET /v1/jobs",
+            "GET /v1/jobs/{n}/output",
+            "POST /v1/jobs/{n}/stop",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
             "POST /v1/ocean-buddy/events",
@@ -7401,6 +7424,10 @@ pub(crate) async fn agent_turn_admission(
     // the turn. Memory is registered globally; stream rules and rich context
     // remain unwired and therefore are not claimed by this effective bundle.
     let harness_profile = clients::client(runs_as).harness;
+    let may_have_jobs = clients::client(runs_as).jobs;
+    // What a connected device started ends with its turn, so that it is gone when the
+    // device is.
+    let from_device = device.is_some();
     let harness_caps = harness_profile::effective_capabilities(harness_profile);
     tracing::debug!(
         client_type = client_type.as_deref().unwrap_or("<none>"),
@@ -8286,6 +8313,13 @@ pub(crate) async fn agent_turn_admission(
     let saved_tools = message
         .as_ref()
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
+    // A named agent has only the tools that it lists, and `jobs` is one of them.
+    let lists_jobs = |tools: &Vec<String>| tools.iter().any(|tool| tool == "jobs");
+    let with_jobs = may_have_jobs
+        && [&agent_tool_allowlist, &saved_tools]
+            .into_iter()
+            .flatten()
+            .all(lists_jobs);
     let control = match (agent_tool_allowlist, saved_tools) {
         // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
         (Some(tools), _) if tools.is_empty() => control.without_tools(),
@@ -8323,7 +8357,20 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let control = control.with_steering(steering.inbox());
+    let jobs = with_jobs.then(|| {
+        let message = message.as_ref().map(|message| message.message_id().0);
+        let jobs = &state.session_messages.jobs;
+        jobs.of_turn(
+            !from_device,
+            core_sid(session_id),
+            request_id,
+            message,
+            steering.inbox(),
+        )
+    });
+    let control = control
+        .with_steering(steering.inbox())
+        .with_jobs(jobs.flatten());
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
     // client correlates the SSE stream (/v1/agent/events) that delivers ALL turn

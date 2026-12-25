@@ -751,7 +751,9 @@ plugins and browsers.
 A second signal while the daemon waits for its turns ends it at once with code 75,
 and so does a stage 2 that takes too long all the same. The daemon first kills the
 shell commands that its turns wait for and the `git` of the undo record, so that
-none of them goes on beside a second try. Every other program goes on until it ends
+none of them goes on beside a second try. A [job](SESSION_MESSAGES.md#jobs) goes on,
+also when a call still waits for it: the next daemon tells the chat that it runs. Every
+other program goes on until it ends
 by itself: what a command had left running in the background, the program of a hook,
 the program of a turn on a native command-line agent, and `git` and `ssh` of the
 offshore and device tools. A private browser goes on until the next start ends it.
@@ -958,7 +960,10 @@ POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_i
 GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
 GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
-POST   /v1/messages/cancel                stop all that a session has running or waiting, and all beneath {session_id}; answers with what it stopped
+POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
+GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=); see Commands in the background below
+GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
+POST   /v1/jobs/{n}/stop                  kill a job; answers with it, unchanged once it has ended
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -1031,7 +1036,7 @@ POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope
 POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
+POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting, except for jobs; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
@@ -1301,6 +1306,38 @@ and Pi on this computer below them. Enter opens a chat, or goes on with the othe
 program's session in the terminal pane, and `x` takes an entry off the list. A
 chat that was opened there counts as seen, and so does the chat on screen at the
 next key or click, but its question stays until somebody answers it.
+
+### Commands in the background
+
+In a chat with a person, a long command does not hold up the turn: after two minutes,
+or as soon as a message waits for the turn, it goes on as a numbered job. The agent
+gets its result between two steps or with the next message of the chat. Ocean does not
+start a turn for it. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a
+job.
+
+In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
+`/stop` kills all of them when no turn runs.
+
+```bash
+curl -sS 'http://127.0.0.1:4780/v1/jobs?session_id=<session-id>'
+curl -sS 'http://127.0.0.1:4780/v1/jobs/12/output?offset=0&wait=30'
+curl -sS -X POST http://127.0.0.1:4780/v1/jobs/12/stop
+```
+
+A job has `job` (its number), `command`, `folder`, `state` (`running`, `ended`,
+`stopped` or `lost`), `exit`, `background`, `started_ms` and `finished_ms`. `background`
+is `false` while a call still waits for the command. A command that ends in its call
+leaves no job. Ask for output again from `next_offset`. When `offset` in the answer is
+higher than what you asked for, the part between is no longer kept.
+
+The output is in `jobs` below the state folder, `~/.local/state/ocean` or
+`$XDG_STATE_HOME/ocean`, and only the owner can read it. Each Ocean has a folder of its
+own there. `out` and `err` have the first 64 MiB, and files such as `out-67108864` the
+last one or two MiB. They are deleted after seven days.
+
+Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
+systemd otherwise kills everything that a service started; launchd leaves them alone.
+A command that is still running when the computer shuts down is `lost`.
 
 ### Permission decision
 

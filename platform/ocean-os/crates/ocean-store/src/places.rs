@@ -56,14 +56,23 @@ impl Places {
     }
 }
 
-/// Each config folder has its own copies, in a folder that is named after its
-/// path without links.
 fn copies(state: &Path, config: &Path) -> Result<PathBuf> {
+    of_one_ocean(state, "copies", config)
+}
+
+/// Where the commands of one Ocean leave their output.
+pub fn jobs(state: &Path, config: &Path) -> Result<PathBuf> {
+    of_one_ocean(state, "jobs", config)
+}
+
+/// Several Oceans share the state folder, so what belongs to one of them is in a
+/// folder that is named after the path of its config folder without links.
+fn of_one_ocean(state: &Path, kind: &str, config: &Path) -> Result<PathBuf> {
     let config = without_links(config)?;
     let name = config.file_name().unwrap_or_default().to_string_lossy();
     let hash = Sha256::digest(config.as_os_str().as_encoded_bytes());
     let hash = format!("{hash:x}");
-    Ok(state.join("copies").join(format!("{name}-{}", &hash[..8])))
+    Ok(state.join(kind).join(format!("{name}-{}", &hash[..8])))
 }
 
 /// Also for a folder that is gone: only the folders above it that are there can be
