@@ -346,6 +346,29 @@ impl SendingTurn {
         found.await.map_err(unreadable)?.ok_or_else(unknown)
     }
 
+    /// The folder that a task runs in: that of its sender, or one inside it.
+    fn folder(&self, cwd: Option<&str>) -> Result<String, String> {
+        let Some(cwd) = cwd else {
+            return Ok(self.cwd.clone());
+        };
+        let named = Path::new(&self.cwd)
+            .join(cwd)
+            .to_string_lossy()
+            .into_owned();
+        let both = vec![self.cwd.clone(), named.clone()];
+        let folders = self.state.runtime.folders(both);
+        let path = |named: &str| Some(&folders.get(named)?.path);
+        match (path(&self.cwd), path(&named)) {
+            (Some(root), Some(folder)) if folder.starts_with(root) => {
+                Ok(folder.to_string_lossy().into_owned())
+            }
+            _ => Err(format!(
+                "`cwd` must be a folder inside {}, and {cwd:?} is none",
+                self.cwd
+            )),
+        }
+    }
+
     fn receiver(
         &self,
         agent: Option<String>,
@@ -401,7 +424,7 @@ impl SendingTurn {
             is_new: earlier.is_none(),
             agent: name,
             tools,
-            cwd: folder(&self.cwd, cwd.as_deref())?,
+            cwd: self.folder(cwd.as_deref())?,
             model: own_model.is_none().then(|| self.model.clone()),
         })
     }
@@ -598,20 +621,6 @@ pub(crate) fn refusal(code: &'static str) -> String {
         }
         "parent_ended" => "this turn has been told to stop".into(),
         _ => "Ocean could not save it, so nothing was sent".into(),
-    }
-}
-
-/// The folder that a task runs in: that of its sender, or one inside it.
-fn folder(workspace: &str, cwd: Option<&str>) -> Result<String, String> {
-    let Some(cwd) = cwd else {
-        return Ok(workspace.to_owned());
-    };
-    let refused = || format!("`cwd` must be a folder inside {workspace}, and {cwd:?} is none");
-    let root = Path::new(workspace).canonicalize().map_err(|_| refused())?;
-    let folder = root.join(cwd).canonicalize().map_err(|_| refused())?;
-    match folder.is_dir() && folder.starts_with(&root) {
-        true => Ok(folder.to_string_lossy().into_owned()),
-        false => Err(refused()),
     }
 }
 

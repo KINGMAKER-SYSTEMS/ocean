@@ -312,7 +312,7 @@ own, not as a message of the person, and it never becomes a title. The event
 says "Ocean woke this chat". Stop ends a wake like any turn.
 
 Nobody wrote its message, so a wake runs no `UserPromptSubmit` hook, asks no model for a
-title and gets no saved notes or skills that fit the words of the message. The other
+title and gets no saved notes, skills or code that fit the words of the message. The other
 hooks run as in any turn ([`HOOKS.md`](HOOKS.md)). What a wake costs counts for the chat
 in `/spend`.
 

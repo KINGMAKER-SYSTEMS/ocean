@@ -5321,7 +5321,7 @@ impl PromptControl {
 
     /// Whether Ocean wrote the message of this turn itself, for something that the chat
     /// waited for. Nobody asks anything in it, so no `UserPromptSubmit` hook reads it, and
-    /// it brings no hint about skills or saved notes.
+    /// it brings no hint about skills or saved notes and no code.
     pub fn as_wake(mut self, is_wake: bool) -> Self {
         self.is_wake = is_wake;
         self

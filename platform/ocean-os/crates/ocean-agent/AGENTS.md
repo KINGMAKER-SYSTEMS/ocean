@@ -43,7 +43,7 @@ transcripts by session id.
   `open_turn` runs once before the first attempt, the runtime tells every tool call
   through `ToolHooks`, and `Stop` runs after the last. A wake (`PromptControl::as_wake`)
   submits no message, because nobody wrote one: it opens the turn without
-  `UserPromptSubmit`, and gets no title, notes or skill hints either. Never run one in
+  `UserPromptSubmit`, and gets no title, notes, skill hints or starting pack either. Never run one in
   `dispatch_turn` or `run_prompt`, which can run several times for a turn. A stopped turn
   ends its hook. A hook can stop or ask, but nothing may let it allow. What it tells
   the model goes through `turn_notes::hook_context`, which keeps it in its frame and out
@@ -384,8 +384,8 @@ transcripts by session id.
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
 - `src/starting_pack.rs` puts the code that a task names in front of the first message
   of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
-  message: only a chat without messages gets one, a turn that goes on (`carried`) none,
-  and it never changes. The work runs in a thread of its own and goes on when the
+  message: only a chat without messages gets one, a turn that goes on (`carried`) and a
+  wake none, and it never changes. The work runs in a thread of its own and goes on when the
   message stops waiting, so a slow repository is ready for the next chat. A request that
   a summary repeats is without it, and it does not count where a trim asks how long the
   request is. The trial goes by the last digit of the chat's id, which
