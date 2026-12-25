@@ -1403,23 +1403,18 @@ target.
 - Deferred: Room metrics/sampler, attachment context/maintenance,
   profile/resource writes,
   retirement/summary/maintenance/workspace bridge, client onboarding/UI, extension
-- `room_summary.rs` owns the bounded summarize candidate: one timed, permit-
-  limited provider call, no tools/session creation, then post-commit artifact
-  wake publication. Prefer explicit `summarize`, then `fast` roles; otherwise
-  preserve the bound provider/model pair through qualified runtime resolution,
-  including fake and custom endpoint models. Capture artifact absence/version
-  before the provider and preserve that expectation through store CAS,
-  including unchanged results.
-  Reject unknown/agent/system requesters before provider work. Reclassify the
-  current requester after provider completion under the same store guard as
-  create/amend/no-op handling, using the shared client-artifact author gate;
-  leave/rejoin as Agent or System must refuse without an artifact or marker
-  change. Preserve the artifact expectation captured before the provider.
-  Identical model
-  and prose in an exact generated header preserve the stored artifact and its
-  original coverage/timestamp; a no-op does not claim newly read coverage.
-  `has_more` and the partial-window warning report omitted rows on either side.
-  This repair does not lift independent acceptance or live-migration holds.
+- `room_summary.rs` owns the one summary of a room. A pass reads the last summary
+  and the messages after `covers_seq`, makes one timed, permit-limited provider call
+  without tools or a session, and saves the words and the new reach in one
+  transaction (`write_room_summary`). It runs from `POST .../summarize`, and on its
+  own (`run_summaries`, woken by the room wake bus) after 200 new messages in a room
+  with an active `room_history` agent. A pass that fails leaves the old summary and
+  is not repeated on its own for 15 minutes. Prefer explicit `summarize`, then `fast`
+  roles; otherwise preserve the bound provider/model pair.
+  Reject unknown/agent/system requesters before provider work, and reclassify the
+  requester after it under the store guard of the write. Only a first summary may
+  leave messages out, and it and every later one say so. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon room_summary`.
 - Deferred: Room metrics/sampler, attachments/context,
   retirement/maintenance/workspace bridge, client onboarding/UI, extension
   scheduling, Unknown build execution and CI orchestration. Keep #22/#48 holds.
@@ -1446,7 +1441,9 @@ target.
 ### Room retention and orphan maintenance
 
 - `room_maintenance.rs` owns the configured background sweep, operator-only
-  `POST /v1/rooms/maintenance/run`, and bounded health/report errors. Retention
+  `POST /v1/rooms/maintenance/run`, and bounded health/report errors. At startup and
+  in every sweep it counts the attached files that are gone from disk
+  (`room_maintenance.attachments_missing` in `/health`); it changes no row. Retention
   defaults off and cuts closed-room rows before reclaiming captured blob bytes.
 - Uploads hold shared daemon-local publication custody from before temporary
   creation through SQL commit or rollback cleanup. Retention/GC acquire exclusive
@@ -1659,9 +1656,31 @@ target.
   confirmed global frontier. Transcript pagination/SSE and read cursor PATCH still
   use the full durable sequence. Deploy with Surface's matching attention filter.
 
+## Room agent prompt and state
+
+- `room_prompt.rs` alone decides what a woken agent reads. `invocation_only` gets the
+  message that woke it and the one it answers. `room_recent` adds pinned notes, file
+  names and sizes, the thread and the newest messages, within 24,000 characters
+  around the message that asks, which is never cut. Only `room_history` gets the
+  summary, because it covers messages the others may not read; pinning the summary
+  does not change that. What seldom changes stands first and the run number last,
+  because providers cache the beginning. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon room_prompt`.
+- `room_agent_authority/states.rs` works out the `state` of an agent on every read of
+  its binding (folder missing, unreadable or changed, model unavailable, suspended,
+  revoked); nothing stores it. Admission refuses with the same rules, and each
+  refusal leaves one line in the room. A scheduled wake that needs a person first
+  (`TickSkip::Missing`, `Refused`) is tried again one cadence later, not every pass.
+- `room_agent_authority/renewal.rs` approves a changed folder again, for one room
+  (`.../reauthorize`) or for all that wait (`/v1/rooms/agents/{package_id}/renewal`).
+  Rights that a request does not name stay; it never adds one, and a paused or
+  revoked agent does not come back this way. The daemon keeps the names and hashes of
+  the files behind an approval, never their words. Verify with `cargo test --locked
+  -p ocean-daemon --bin ocean-daemon room_agent_authority`.
+
 ## Scheduled wake prompts
 
-`RoomAgentAdmission.trigger` carries the admitted trigger into `build_room_prompt`.
+`RoomAgentAdmission.trigger` carries the admitted trigger into `room_prompt::compose`.
 Scheduled turns follow standing room instructions, use transcript rows only as
 context, and never mark the durable transcript anchor as a mention. Mention
 prompts retain their existing behavior. Both prompt kinds include a `Room agent run: <run_id>`

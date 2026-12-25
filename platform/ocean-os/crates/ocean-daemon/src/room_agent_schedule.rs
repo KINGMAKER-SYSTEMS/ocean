@@ -42,8 +42,13 @@ pub(super) const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub(super) enum TickSkip {
     /// Not due yet at the pass's clock.
     NotDue,
-    /// The agent already has a live turn in this room.
+    /// The agent already has a live turn in this room, or the daemon has as many
+    /// turns as it may.
     AgentBusy,
+    /// The agent is not in the room any more, or its folder does not load.
+    Missing,
+    /// The agent may not or cannot answer. The room says why.
+    Refused,
     /// The agent has used every wake allowed for the current UTC day.
     DailyCapReached,
     /// The pass's clock is inside the schedule's quiet hours.
@@ -56,8 +61,8 @@ pub(super) enum TickOutcome {
     /// The binding should wake: its turn is queued by [`fire`].
     Woken,
     /// Not woken. Once initialized, its stored position is unchanged, so a
-    /// deferred wake is never silently dropped. Only a wake whose agent folder
-    /// does not load moves on, and the room says why.
+    /// deferred wake is never silently dropped. Only one that needs a person first
+    /// (`Missing`, `Refused`) moves on, and the room says why.
     Skipped(TickSkip),
 }
 
@@ -182,10 +187,9 @@ pub(super) async fn agent_is_busy(state: &AppState, room: &RoomKey, agent_member
 /// turn for each due wake and persist its next position.
 ///
 /// New positions are persisted before evaluation; existing positions advance
-/// once the turn was handed off, and the daily cap counts wakes that ran. A
-/// refused wake, for example on a full daemon, is retried on the next pass. An
-/// agent folder that does not load needs a repair first, so it is next tried
-/// one cadence later: each try adds a refusal row to the room.
+/// once the turn was handed off, and the daily cap counts wakes that ran. A wake
+/// on a full daemon is retried on the next pass. One that needs a person first is
+/// next tried one cadence later: each try adds a line to the room.
 pub(super) async fn run_pass(
     state: &AppState,
     now: DateTime<Utc>,
@@ -232,7 +236,7 @@ async fn wake(
     let Some((package_id, roster_agent)) =
         resolve_wake_agent(state, &agent.room_id, &agent.agent_member_id)
     else {
-        return TickOutcome::Skipped(TickSkip::AgentBusy);
+        return TickOutcome::Skipped(TickSkip::Missing);
     };
     let (admission, turn_permit) = match room_agent_authority::admit_room_agent(
         state,
@@ -247,15 +251,21 @@ async fn wake(
         Err(error) => {
             tracing::info!(room = %agent.room_id, agent = %agent.agent_member_id,
                 reason = error.code(), "scheduled room-agent admission refused");
-            // Refused until somebody repairs the folder, whatever the next passes do.
-            if room_agent_authority::resolve_package(&package_id).is_err() {
-                let after = SchedulePosition {
-                    next_due_at: now + cadence(&agent.schedule),
-                    ..position.clone()
-                };
-                store_position(state, agent, &after);
+            if error.passes_by_itself() {
+                return TickOutcome::Skipped(TickSkip::AgentBusy);
             }
-            return TickOutcome::Skipped(TickSkip::AgentBusy);
+            let missing = room_agent_authority::resolve_package(&package_id).is_err();
+            return needs_a_person(
+                state,
+                agent,
+                position,
+                now,
+                if missing {
+                    TickSkip::Missing
+                } else {
+                    TickSkip::Refused
+                },
+            );
         }
     };
     if admission.settings_snapshot.schedule.as_ref() != Some(&agent.schedule) {
@@ -274,11 +284,33 @@ async fn wake(
     {
         tracing::info!(room = %agent.room_id, agent = %agent.agent_member_id, reason = code,
             "scheduled room-agent turn refused before runtime dispatch");
-        return TickOutcome::Skipped(TickSkip::AgentBusy);
+        // Everything else means that the approval changed under the wake.
+        return match code {
+            "workspace_unavailable" => {
+                needs_a_person(state, agent, position, now, TickSkip::Refused)
+            }
+            _ => TickOutcome::Skipped(TickSkip::AgentBusy),
+        };
     }
     let after = position_after_wake(&agent.schedule, now, position);
     store_position(state, agent, &after);
     TickOutcome::Woken
+}
+
+/// A wake that the next passes cannot do either: it is tried again one cadence on.
+fn needs_a_person(
+    state: &AppState,
+    agent: &ScheduledRoomAgent,
+    position: &SchedulePosition,
+    now: DateTime<Utc>,
+    skip: TickSkip,
+) -> TickOutcome {
+    let after = SchedulePosition {
+        next_due_at: now + cadence(&agent.schedule),
+        ..position.clone()
+    };
+    store_position(state, agent, &after);
+    TickOutcome::Skipped(skip)
 }
 
 /// Persist where the schedule stands after a wake. A schedule or binding that
@@ -528,12 +560,64 @@ mod tests {
         }
         assert_eq!(pass(start + hour * 2).await, (2, start + hour * 3, 0));
 
+        std::fs::remove_dir_all(agents.join("helper")).unwrap();
+        let missed = run_pass(&state, start + hour * 3).await.remove(0).2;
+        assert_eq!(missed, TickOutcome::Skipped(TickSkip::Missing));
+        assert_eq!(pass(start + hour * 3).await, (3, start + hour * 4, 0));
+
         // A full daemon has room again soon, so this wake stays due.
         write_agent_fixture(&agents, "helper", "", None);
         let turns = state.turn_limiter.clone();
         let every = turns.available_permits() as u32;
         let _full = turns.acquire_many_owned(every).await.unwrap();
-        assert_eq!(pass(start + hour * 3).await, (3, start + hour * 3, 0));
+        assert_eq!(pass(start + hour * 4).await, (4, start + hour * 4, 0));
+    }
+
+    /// Nobody chose a folder for the room, so no later pass can wake the agent.
+    #[tokio::test]
+    async fn a_wake_that_is_refused_says_so_once_per_planned_wake() {
+        use crate::tests::{
+            authorize_room_agent_fixture, isolated_room_fixture_state, process_env_guard_async,
+            write_agent_fixture, TestEnvRestore,
+        };
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let agents = tmp.path().join("agents");
+        std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+        write_agent_fixture(&agents, "helper", "", None);
+        let start = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let hour = chrono::Duration::hours(1);
+        let room =
+            persistent_rooms::with_rooms(&state, |store| seed_schedule(store, start)).room_id;
+        authorize_room_agent_fixture(
+            &state,
+            &room,
+            "helper",
+            ActivationPolicy::Mention,
+            ContextPolicy::InvocationOnly,
+        );
+
+        run_pass(&state, start).await;
+        let outcome = |passed: Vec<(RoomKey, String, TickOutcome)>| passed[0].2;
+        let refused = outcome(run_pass(&state, start + hour).await);
+        assert_eq!(refused, TickOutcome::Skipped(TickSkip::Refused));
+        let next = outcome(run_pass(&state, start + hour).await);
+        assert_eq!(next, TickOutcome::Skipped(TickSkip::NotDue));
+        let reasons = persistent_rooms::with_rooms(&state, |store| {
+            let rows = store.transcript(&room, None).unwrap().into_iter();
+            rows.filter(|row| row.body.contains("workspace_unavailable"))
+                .count()
+        });
+        assert_eq!(reasons, 1);
     }
 
     #[test]

@@ -49,6 +49,8 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+pub(crate) mod renewal;
+
 use crate::daemon_transport::{
     encode_segment, require_main_window, DaemonRequest, DaemonTransport, Method, Reply, SendError,
 };
@@ -140,6 +142,9 @@ pub(crate) struct ConsentPreview {
     #[serde(default)]
     pub(crate) grantable_capabilities: Vec<String>,
     pub(crate) device_action_grants: Vec<String>,
+    /// The grants that the agent holds in this room and may keep: what the page
+    /// ticks at first, and what stays when it names none.
+    pub(crate) held_grants: Vec<String>,
     pub(crate) mode: ConsentMode,
     pub(crate) binding_status: Option<String>,
     /// The activation the decision will carry unless the page chooses
@@ -207,8 +212,9 @@ pub(crate) struct Frozen {
     requested: Vec<String>,
     grantable_capabilities: Vec<String>,
     device_action_grants: Vec<String>,
-    /// The page's chosen `room_capability_grants`, adopted at `begin_confirm`
-    /// only after every entry is checked against the frozen grantable set.
+    /// The grants that the decision will carry: the ones the agent holds, or the
+    /// page's choice, adopted at `begin_confirm` only after every entry is checked
+    /// against the frozen grantable set.
     room_capability_grants: Vec<String>,
     mode: ConsentMode,
     binding_status: Option<String>,
@@ -301,6 +307,7 @@ impl Frozen {
             requested_capabilities: self.requested.clone(),
             grantable_capabilities: self.grantable_capabilities.clone(),
             device_action_grants: self.device_action_grants.clone(),
+            held_grants: self.room_capability_grants.clone(),
             mode: self.mode,
             binding_status: self.binding_status.clone(),
             activation_policy: self.activation_policy,
@@ -662,6 +669,22 @@ fn freeze_preview(
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err(BAD),
     };
+    // Approving an agent again keeps what it may do here, unless the page says
+    // otherwise. A grant that the changed folder may not hold any more is left out.
+    let mut room_capability_grants: Vec<String> = binding
+        .and_then(|b| b.get("room_capability_grants"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|held| {
+            let mut may_hold = grantable_capabilities.iter().chain(&device_action_grants);
+            may_hold.any(|grant| grant == held)
+        })
+        .map(str::to_string)
+        .collect();
+    room_capability_grants.sort();
+    room_capability_grants.dedup();
     Ok(Frozen {
         room: room.to_string(),
         package_id: package_id.to_string(),
@@ -673,9 +696,7 @@ fn freeze_preview(
         requested,
         grantable_capabilities,
         device_action_grants,
-        // A frozen preview starts with no grants; the page chooses at
-        // `begin_confirm` from the frozen grantable set.
-        room_capability_grants: Vec::new(),
+        room_capability_grants,
         mode: if binding.is_some() {
             ConsentMode::Reauthorize
         } else {
@@ -1806,6 +1827,37 @@ mod tests {
             .unwrap();
         assert_eq!(second.room_capability_grants, ["file_issue"]);
         assert_eq!(first.decision_id, second.decision_id);
+    }
+
+    /// #1798: approving an agent again took away every grant that the person did not
+    /// tick again.
+    #[test]
+    fn an_agent_keeps_the_grants_it_holds_unless_the_page_names_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let binding = json!({
+            "agent_member_id": "agent-scout-1", "status": "stale",
+            "activation_policy": "mention", "context_policy": "room_history",
+            "memory_scope": "none",
+            "room_capability_grants": ["room_post", "gone", "file_issue"],
+        });
+        let grantable = json!(["file_issue", "room_post", "web_fetch"]);
+        let (port, daemon) = fake_daemon(vec![
+            Some(http("200 OK", &preview_body_with(grantable, Some(binding)))),
+            Some(http("200 OK", r#"{"ok":true,"binding":{}}"#)),
+        ]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        assert_eq!(preview.held_grants, ["file_issue", "room_post"]);
+        broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
+        broker.finish_confirm(&preview.consent_id, true).unwrap();
+        broker.send_decision(&preview.consent_id);
+        assert_eq!(
+            json_body(&daemon.join().unwrap()[1])["room_capability_grants"],
+            json!(["file_issue", "room_post"])
+        );
     }
 
     #[test]

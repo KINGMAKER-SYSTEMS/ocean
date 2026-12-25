@@ -2619,6 +2619,61 @@
   padding: 7px 2px 0;
 }
 
+/* The summary and the pinned notes of the room details, and the card that shows
+   what changed in an agent. */
+.rooms-workspace__notes,
+.rooms-workspace__renewal {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 2px 8px 8px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.rooms-workspace__renewal {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.rooms-workspace__note {
+  width: 100%;
+}
+
+.rooms-workspace__note > summary {
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.rooms-workspace__note-body {
+  max-height: 320px;
+  margin-bottom: 6px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+
+.rooms-workspace__note-field {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  color: var(--fg);
+  font: inherit;
+  resize: vertical;
+}
+
+.rooms-workspace__note > summary:focus-visible,
+.rooms-workspace__note-field:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
 .rooms-workspace__files-list {
   display: flex;
   flex-direction: column;

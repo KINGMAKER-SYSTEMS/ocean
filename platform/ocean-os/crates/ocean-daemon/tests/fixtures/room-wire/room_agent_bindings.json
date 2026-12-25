@@ -36,6 +36,7 @@
         "room.read"
       ],
       "room_id": "wire-room",
+      "state": "folder_unreadable",
       "status": "active"
     }
   ],

@@ -41,6 +41,16 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
 - `src/room_damage.rs` owns `step_past_damaged_event`: the System line for a confirmed
   message that cannot be shown and the new cursor, both or neither. Verify with
   `cargo test --locked -p ocean-store --lib room_damage`.
+- `src/room_context.rs` owns what a room agent reads besides the newest messages: the
+  end of a thread, and the summary with `covers_seq`, the newest message it covers.
+  `write_room_summary` moves the words and the number in one transaction. It adds
+  `pinned` and `covers_seq` to `room_artifacts` with ALTER; an older Ocean keeps
+  reading and writing the table. Verify with `cargo test --locked -p ocean-store
+  --lib room_context`.
+- `src/agent_definitions.rs` owns `agent_definitions` (the file names and hashes
+  behind an approved digest, kept while a binding names it), the list of rooms that
+  approved one agent folder, and the suspension of a room's agents when it closes.
+  Verify with `cargo test --locked -p ocean-store --lib agent_definitions`.
 - `src/room_message_ids.rs` owns ids that senders give their posts: `room_message_ids`
   for local rooms, and `client_event_id` within one producer's stream for shared ones.
   The same id with another text is `MessageIdTaken`. Verify with `cargo test --locked

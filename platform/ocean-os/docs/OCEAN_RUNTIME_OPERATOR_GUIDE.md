@@ -1074,6 +1074,8 @@ GET    /v1/me                             daemon owner identity { participant_id
 PUT    /v1/me                             rename the owner { display_name } (1-64 chars); requires X-Ocean-Operator; id is stable; renames the owner's Human roster rows
 GET    /v1/rooms/connection                            operator-owned first team-service selection (configured origin + status; no credentials)
 PUT    /v1/rooms/connection                            set the first team-service origin {origin} once; refuses already-configured/existing federation; requires X-Ocean-Operator; activates at restart
+GET    /v1/rooms/agents/{package_id}/renewal           what changed in an agent folder since each room approved it, and what a renewal keeps
+POST   /v1/rooms/agents/{package_id}/renewal           approve the folder { expected_definition_digest, room_ids } where the agent stopped because it changed; operator header required
 GET    /v1/rooms/persistent               list persistent rooms (each room carries additive owner-local "muted")
 POST   /v1/rooms/persistent               create a room { key, name, trigger_policy?, workspace_root? }
 GET    /v1/rooms/persistent/{key}         room + one page of its transcript (query as for /transcript)
@@ -1084,7 +1086,7 @@ POST   /v1/rooms/persistent/{key}/agents  authorize existing owned agent; operat
 POST   /v1/rooms/persistent/{key}/agents/bootstrap  bootstrap Local owned agent, without executable authority; operator header required
 GET    /v1/rooms/persistent/{key}/agents/preview/{package_id}  read captured package preview; no operator key required
 GET    /v1/rooms/persistent/{key}/agents/{agent_member_id}  read one binding; no operator key required
-POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize  replace authorization and generation; operator header required
+POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize  replace authorization and generation, rights not named stay; operator header required
 POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/suspend  suspend and cancel prior-generation requests; operator header required
 POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/resume  resume with a new generation; operator header required
 POST   /v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke  revoke and cancel prior-generation requests; operator header required
@@ -1105,7 +1107,7 @@ POST   /v1/rooms/persistent/{key}/resources/{resource_id}/suspend  suspend a gra
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/resume  resume a suspended grant
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/list  operator preview: confined listing
 POST   /v1/rooms/persistent/{key}/resources/{resource_id}/read  operator preview: confined file read
-POST   /v1/rooms/persistent/{key}/summarize      one bounded model turn folded into the room's summary artifact (amends in place)
+POST   /v1/rooms/persistent/{key}/summarize      write the room's summary from the last one and the newer messages { requested_by }; one bounded model turn
 GET    /v1/rooms/persistent/{key}/profile        room profile and credential-slot status (never a value)
 PUT    /v1/rooms/persistent/{key}/profile        replace the room profile (operator decision, replay-safe)
 POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq?, message_id? }; a human post is always authored by the daemon owner (author_id ignored)
@@ -1114,7 +1116,7 @@ GET    /v1/rooms/persistent/{key}/transcript              read one page, oldest 
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first
 GET    /v1/rooms/persistent/{key}/artifacts/{artifact_id}  read one artifact; the cheap half of the CAS loop (409 -> re-read -> retry in one round trip); 404 unknown
-POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in place under compare-and-swap { expected_version, title?, body?, state?, author_id }; 200 { artifact }, 409 { code: artifact_version_conflict, expected_version, actual_version } when the artifact moved on — re-read and retry, never a silent merge; 404 unknown artifact
+POST   /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend   rewrite in place under compare-and-swap { expected_version, title?, body?, state?, pinned?, author_id }; 200 { artifact }, 409 { code: artifact_version_conflict, expected_version, actual_version } when the artifact moved on — re-read and retry, never a silent merge; 404 unknown artifact
 GET    /v1/rooms/persistent/{key}/snapshot                hydrate: room+participants+transcript+last_seq+next_seq+prev_seq+has_more (query as for /transcript)
 GET    /v1/rooms/persistent/{key}/inspect                 bounded read-only room identity + local owner + aliases (no transcript/workspace data)
 GET    /v1/rooms/persistent/{key}/runs                    recent agent work cards (RoomAgentRun, oldest first, max 50); live updates arrive as room_agent_run SSE frames

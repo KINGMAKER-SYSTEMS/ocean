@@ -231,6 +231,8 @@ mod room_mail_dispatch;
 mod room_maintenance;
 mod room_operator;
 mod room_profile;
+/// What a room agent reads of its room when it wakes.
+mod room_prompt;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
 mod room_retirement;
@@ -1586,6 +1588,11 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    tokio::spawn(room_summary::run_summaries(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
+
     tokio::spawn(state.session_messages.clone().clean_up_daily());
 
     // Mesh peers' readiness counts from their last answer: re-list them on a
@@ -2196,6 +2203,8 @@ fn banner_routes() -> &'static [&'static str] {
         "PUT /v1/me",
         "GET /v1/rooms/connection",
         "PUT /v1/rooms/connection",
+        "GET /v1/rooms/agents/{package_id}/renewal",
+        "POST /v1/rooms/agents/{package_id}/renewal",
         "GET /v1/rooms/persistent",
         "POST /v1/rooms/persistent",
         "GET /v1/rooms/persistent/{key}",
@@ -2405,6 +2414,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PUT /v1/me",
             "GET /v1/rooms/connection",
             "PUT /v1/rooms/connection",
+            "GET /v1/rooms/agents/{package_id}/renewal",
+            "POST /v1/rooms/agents/{package_id}/renewal",
             "GET /v1/rooms/persistent",
             "POST /v1/rooms/persistent",
             "GET /v1/rooms/persistent/{key}",
@@ -4385,6 +4396,13 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/connection",
             get(room_connection::get).put(room_connection::put),
+        )
+        // One agent folder and all the rooms that approved it. Outside
+        // `/v1/rooms/persistent/{key}`, so that it never shadows a room.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(room_agent_authority::room_agent_renewal)
+                .post(room_agent_authority::room_agent_renew),
         )
         .route(
             "/v1/rooms/persistent",
@@ -35394,18 +35412,18 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 193 = 158 (through local background Ollama preloading, #1026) plus
+        // 195 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
         // seven owner routes for connected devices, the four routes of
         // session_inspect, the tool server list, GET /v1/host-sessions, the list of
         // running turns with the route that takes an entry off it, the two message
-        // reads, the two message cancels, the two undo routes and the one that
-        // discards a refused room message.
+        // reads, the two message cancels, the two undo routes, the one that
+        // discards a refused room message and the two of an agent's renewal.
         assert_eq!(
             banner.len(),
-            193,
+            195,
             "route baseline changed; review the manifest"
         );
 

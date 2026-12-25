@@ -4610,6 +4610,10 @@ pub struct RoomAgentBinding {
     #[serde(default)]
     pub owner_member_id: String,
     pub status: String,
+    /// Whether the agent can answer now, as the daemon worked it out for this read.
+    /// Empty from a daemon that only knows `status`.
+    #[serde(default)]
+    pub state: String,
     #[serde(default)]
     pub generation: String,
     #[serde(default)]
@@ -4724,7 +4728,8 @@ pub struct RoomConsentDraft {
     /// (`preview.activation_policy`: the daemon default for a new binding,
     /// the current policy for a reauthorization).
     pub activation: ConsentActivation,
-    /// Checked capability grants (default empty; bounded by the dialog budget).
+    /// Checked capability grants: at first the ones that the agent holds here.
+    /// Bounded by the dialog budget.
     pub capability_grants: BTreeSet<String>,
     /// Set once a decision reached the daemon with an unknown outcome: the
     /// shell replays that decision id only with the same body, so the sheet
@@ -4741,12 +4746,13 @@ impl RoomConsentDraft {
             .as_deref()
             .and_then(ConsentActivation::parse)
             .unwrap_or_default();
+        let capability_grants = preview.held_grants.iter().cloned().collect();
         Self {
             preview,
             room_generation,
             busy: false,
             activation,
-            capability_grants: BTreeSet::new(),
+            capability_grants,
             activation_locked: false,
             consumed_reason: None,
         }
@@ -5249,6 +5255,7 @@ pub(crate) fn consent_error_text(code: &str) -> String {
         }
         "invalid_capability" => "One of the selected capabilities is invalid.",
         "consent_expired" | "consent_invalidated" => "This review expired.",
+        "nothing_to_renew" => "No room is waiting for this agent any more.",
         "daemon_unreachable" => "Ocean could not reach the daemon.",
         "consent_unavailable" => "Agent authorization is unavailable here.",
         code if code.starts_with("operator_") => "The operator credential is unavailable.",
@@ -7679,6 +7686,7 @@ mod tests {
             display_name: "Scout".into(),
             owner_member_id: "human-a".into(),
             status: status.into(),
+            state: String::new(),
             generation: "1".into(),
             owner_eligible: true,
         }]
@@ -9037,6 +9045,7 @@ mod tests {
             definition_digest: "sha256:00".into(),
             definition_revision: None,
             requested_capabilities: vec![],
+            held_grants: Vec::new(),
             package_preview: RoomAgentPackagePreview::default(),
             mode: "authorize".into(),
             binding_status: None,
@@ -9120,6 +9129,11 @@ mod tests {
         d.busy = false;
         d.lock_activation();
         assert!(!d.toggle_capability_grant("device:studio:restart"));
+
+        // An agent that is approved again starts with what it holds.
+        let mut held = d.preview.clone();
+        held.held_grants = vec!["room_post".into()];
+        assert_eq!(grants(&RoomConsentDraft::new(held, 7)), ["room_post"]);
 
         let big: Vec<String> = (0..42)
             .map(|i| format!("device:studio:status_{i:02}"))
