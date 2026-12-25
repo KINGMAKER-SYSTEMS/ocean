@@ -1710,6 +1710,14 @@ async fn manual_policy_can_check_every_tool_call() {
 }
 
 // ===========================================================================
+/// An OpenAI route, where the next round lists what a search found until
+/// `call_tool` is turned on there.
+fn listed_config(provider: Arc<MockProvider>) -> AgentConfig {
+    let mut config = base_config(provider);
+    config.model = Model::codex("gpt-6.2", 272_000, 128_000);
+    config
+}
+
 fn search_call(id: &str, query: &str) -> Content {
     tool_call(id, "search_tools", serde_json::json!({ "query": query }))
 }
@@ -1732,7 +1740,7 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
     let eager = Arc::new(MockProvider::new(vec![done_round.clone()]));
     let prompt = Message::user_text("find an Ocean tool");
     ocean_runtime::run_agent(
-        &base_config(eager.clone())
+        &listed_config(eager.clone())
             .with_tools(tools.clone())
             .with_tool_discovery(true)
             .with_max_turns(2),
@@ -1774,7 +1782,7 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
     let (policy, checks) = ScriptedPolicy::new(PermissionDecision::Deny {
         reason: "fixture".into(),
     });
-    let config = base_config(provider.clone())
+    let config = listed_config(provider.clone())
         .with_tools(tools)
         .with_tool_discovery(true)
         .with_max_turns(4)
@@ -1897,7 +1905,7 @@ async fn a_search_with_a_full_tool_list_keeps_the_tool_called_beside_it() {
         )],
         vec![done(vec![Content::text("done")], StopReason::Stop)],
     ]));
-    let config = base_config(provider.clone())
+    let config = listed_config(provider.clone())
         .with_tools(tools)
         .with_tool_discovery(true)
         .with_max_turns(5);
@@ -1930,7 +1938,7 @@ async fn a_blank_tool_search_activates_the_tool_the_user_named() {
         )],
         vec![done(vec![Content::text("done")], StopReason::Stop)],
     ]));
-    let config = base_config(provider.clone())
+    let config = listed_config(provider.clone())
         .with_tools(tools)
         .with_tool_discovery(true)
         .with_max_turns(4);
@@ -1992,7 +2000,7 @@ async fn tool_discovery_rebuilds_schema_metadata_on_same_session_after_upgrade()
             )],
             vec![done(vec![Content::text("done")], StopReason::Stop)],
         ]));
-        let cfg = base_config(provider.clone())
+        let cfg = listed_config(provider.clone())
             .with_tools(tools.clone())
             .with_tool_discovery(true);
         history = ocean_runtime::run_agent_with_history(&cfg, history, None)
@@ -2755,6 +2763,70 @@ async fn an_instruction_past_the_trimming_margin_is_not_brought_back() {
     let prompt = format!("Read with bulk three times. {}", "context ".repeat(300));
     let contexts = tight_window_requests(&prompt, 12_000).await;
     assert!(user_texts(contexts.last().unwrap()).is_empty());
+}
+
+/// The folder is only in the message that began the turn, so its line comes back when
+/// the trim drops that message: for a steered turn and for a request that is too long
+/// to come back itself.
+#[tokio::test]
+async fn a_tight_window_never_costs_the_turn_its_workspace_line() {
+    let folder = std::path::Path::new("/work/ocean");
+    let line = ocean_agent_sdk::turn_notes::workspace_line(folder, folder, Some("main"), None);
+    let steer = "also run the tests";
+    for (request, steered) in [
+        ("Read with bulk.".to_owned(), None),
+        ("Read with bulk.".to_owned(), Some(steer)),
+        ("context ".repeat(300), None),
+        ("context ".repeat(300), Some(steer)),
+    ] {
+        const WINDOW: u32 = 8_000;
+        const REPLY: u32 = 1_000;
+        let inbox = Arc::new(ocean_runtime::SteeringInbox::new());
+        if let Some(text) = steered {
+            let message = ocean_runtime::SteeringMessage {
+                id: "s1".into(),
+                text: text.into(),
+            };
+            // Delivered after the first round.
+            inbox.push(message).unwrap();
+        }
+        // Different arguments, or the loop takes the rounds for repeats.
+        let mut rounds = Vec::from_iter((0..6).map(|i| {
+            let call = tool_call(&format!("bulk-{i}"), "bulk", serde_json::json!({"part": i}));
+            vec![done(vec![call], StopReason::ToolUse)]
+        }));
+        rounds.push(vec![done(vec![Content::text("done")], StopReason::Stop)]);
+        let provider = Arc::new(MockProvider::new(rounds));
+        let mut model = Model::anthropic_claude_sonnet_4_6();
+        (model.context_window, model.max_tokens) = (WINDOW, REPLY);
+        let cfg = AgentConfig::new(model, "test system")
+            .with_provider(provider.clone())
+            .with_steering(inbox)
+            .with_tools(vec![Arc::new(BulkTool { bytes: 9_000 })]);
+        let prompt = format!("[TUI] {line}{request}");
+        let run = ocean_runtime::run_agent(&cfg, user(&prompt), None)
+            .await
+            .expect("agent run succeeds");
+        // The transcript keeps what was said, and no more.
+        let saved = serde_json::to_string(&run.messages).unwrap();
+        assert_eq!(saved.matches("[workspace: ").count(), 1);
+
+        let contexts = provider.contexts();
+        let last = contexts.last().unwrap();
+        assert!(tool_results(last) < 6, "something was trimmed");
+        let first = &user_texts(last)[0];
+        match steered {
+            Some(text) => assert_eq!(*first, format!("{line}{text}")),
+            None if request.len() > 100 => assert_eq!(*first, line),
+            None => assert_eq!(*first, prompt),
+        }
+        for context in &contexts {
+            let sent = user_texts(context).concat();
+            assert_eq!(sent.matches(&line).count(), 1, "{sent}");
+            let size: usize = context.messages.iter().map(estimated_tokens).sum();
+            assert!(size <= (WINDOW - REPLY - WINDOW / 20) as usize, "{size}");
+        }
+    }
 }
 
 /// The longest goal ocean-agent accepts, on a local model's default window: the
@@ -3967,12 +4039,25 @@ fn calls(round: usize, tool: &str, args: Value) -> AssistantMessageEvent {
     done(vec![call], StopReason::ToolUse)
 }
 
+/// A call of a tool that a search found, the way the route takes it.
+fn call_found(id: &str, context: &Context, tool: &str, args: Value) -> Content {
+    if context.tools.iter().any(|tool| tool.name == "call_tool") {
+        let args = serde_json::json!({"name": tool, "arguments": args});
+        return tool_call(id, "call_tool", args);
+    }
+    tool_call(id, tool, args)
+}
+
 /// Searches for a tool, calls it once a round and answers in the last one.
-fn uses_a_found_tool(round: usize, _: &Context) -> AssistantMessageEvent {
+fn uses_a_found_tool(round: usize, context: &Context) -> AssistantMessageEvent {
     match round {
         1 => calls(round, "search_tools", serde_json::json!({"query": "echo"})),
         STEP_LIMIT => done(vec![Content::text("done")], StopReason::Stop),
-        _ => calls(round, "echo", serde_json::json!({"round": round})),
+        _ => {
+            let args = serde_json::json!({"round": round});
+            let call = call_found(&format!("call-{round}"), context, "echo", args);
+            done(vec![call], StopReason::ToolUse)
+        }
     }
 }
 
@@ -4013,16 +4098,40 @@ fn rows(messages: &[Message]) -> Vec<String> {
     rows.collect()
 }
 
+/// A route that lists what a search found in the next round.
+fn listed_model() -> Model {
+    Model::codex("gpt-6.2", 272_000, 128_000)
+}
+
+/// What a session has saved of a turn whose provider refuses a round.
+async fn saved_until_refused(config: &AgentConfig, request: Vec<Message>) -> Vec<Message> {
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent_with_history(config, request.clone(), Some(sink)).await;
+    assert!(run.is_err());
+    let mut saved = request;
+    for event in collect_events(&mut events) {
+        if let AgentEvent::TurnCheckpoint { messages, .. } = event {
+            saved.extend(messages);
+        }
+    }
+    saved
+}
+
 /// Whichever round is refused, the turn ends with the rows, the notes, the tools
 /// and the round count of one that nothing stopped, and no tool runs again.
-async fn assert_goes_on_as_if_nothing_stopped(script: Script, rounds: usize, runs: usize) {
+async fn assert_goes_on_as_if_nothing_stopped(
+    model: Model,
+    script: Script,
+    rounds: usize,
+    runs: usize,
+) {
     let ran = Arc::new(AtomicUsize::new(0));
     let config = |worker: Arc<Worker>| {
         let mut tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(EchoTool { ran: ran.clone() })];
         for index in 0..12 {
             tools.push(Arc::new(NamedTool(format!("other_{index}"))));
         }
-        let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test system")
+        let mut config = AgentConfig::new(model.clone(), "test system")
             .with_provider(worker)
             .with_tools(tools)
             .with_tool_discovery(true)
@@ -4043,17 +4152,8 @@ async fn assert_goes_on_as_if_nothing_stopped(script: Script, rounds: usize, run
     assert_eq!(notes, 2, "one warning and the last call to answer");
 
     for refused in 2..=rounds {
-        let (sink, mut events) = mpsc::unbounded_channel();
         let first = config(Worker::new(script, 1, Some(refused)));
-        let error = ocean_runtime::run_agent_with_history(&first, request(), Some(sink)).await;
-        assert!(error.is_err());
-        let mut saved = request();
-        for event in collect_events(&mut events) {
-            if let AgentEvent::TurnCheckpoint { messages, .. } = event {
-                saved.extend(messages);
-            }
-        }
-
+        let saved = saved_until_refused(&first, request()).await;
         let next = Worker::new(script, refused, None);
         let mut goes_on = config(next.clone());
         goes_on.rounds_done = refused as u32 - 1;
@@ -4073,11 +4173,75 @@ async fn assert_goes_on_as_if_nothing_stopped(script: Script, rounds: usize, run
 #[tokio::test]
 async fn a_turn_that_goes_on_elsewhere_equals_one_that_nothing_stopped() {
     let runs = STEP_LIMIT - 2;
-    assert_goes_on_as_if_nothing_stopped(uses_a_found_tool, STEP_LIMIT, runs).await;
+    for model in [listed_model(), Model::anthropic_claude_sonnet_4_6()] {
+        assert_goes_on_as_if_nothing_stopped(model, uses_a_found_tool, STEP_LIMIT, runs).await;
+    }
 }
 
 /// Rounds 5 to 10 are the same, and the two after them run no tool.
 #[tokio::test]
 async fn a_turn_that_goes_on_keeps_its_checkpoint_and_its_repeats() {
-    assert_goes_on_as_if_nothing_stopped(explores_and_repeats, 12, 1 + 6).await;
+    let model = listed_model();
+    assert_goes_on_as_if_nothing_stopped(model, explores_and_repeats, 12, 1 + 6).await;
+}
+
+/// The first route runs found tools through `call_tool`, without a limit, and the
+/// second one lists them, up to 16. It lists what the turn used, though an earlier
+/// turn found it, and what its last search found.
+#[tokio::test]
+async fn a_turn_that_goes_on_lists_what_was_found_for_call_tool() {
+    fn script(round: usize, context: &Context) -> AssistantMessageEvent {
+        let found = |id: &str, tool: &str| call_found(id, context, tool, serde_json::json!({}));
+        let content = match round {
+            1 => vec![search_call("a", "old")],
+            2 => return done(vec![Content::text("found it")], StopReason::Stop),
+            3 => vec![search_call("a", "alpha")],
+            4 => vec![search_call("a", "beta")],
+            5 => vec![found("a", "old_0"), found("b", "alpha_3")],
+            6 => vec![search_call("a", "gamma")],
+            7 => vec![found("a", "old_0"), found("b", "gamma_7")],
+            _ => return done(vec![Content::text("done")], StopReason::Stop),
+        };
+        done(content, StopReason::ToolUse)
+    }
+    let names = |group: &str| -> Vec<_> { (0..8).map(|i| format!("{group}_{i}")).collect() };
+    let config = |model: Model, worker: Arc<Worker>| {
+        let groups = ["alpha", "beta", "gamma"].into_iter().flat_map(names);
+        let tools = groups.chain(["old_0".to_string()]);
+        let tools = tools.map(|name| Arc::new(NamedTool(name)) as Arc<dyn AgentTool>);
+        AgentConfig::new(model, "test system")
+            .with_provider(worker)
+            .with_tools(tools.collect())
+            .with_tool_discovery(true)
+            .with_max_turns(STEP_LIMIT as u32)
+    };
+
+    let claude = Model::anthropic_claude_sonnet_4_6();
+    let first = config(claude, Worker::new(script, 1, Some(7)));
+    let earlier = ocean_runtime::run_agent(&first, user("find it"), None)
+        .await
+        .unwrap();
+    let mut history = earlier.messages;
+    history.push(user("work"));
+    let saved = saved_until_refused(&first, history).await;
+
+    let next = Worker::new(script, 7, None);
+    let mut goes_on = config(listed_model(), next.clone());
+    goes_on.rounds_done = 4;
+    let run = ocean_runtime::run_agent_with_history(&goes_on, saved, None)
+        .await
+        .unwrap();
+
+    let failed = run.messages.iter().find(|message| match message {
+        Message::ToolResult(result) => result.is_error,
+        _ => false,
+    });
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(last_assistant_text(&run.messages), "done");
+    let offered = next.offered.lock().unwrap();
+    assert_eq!(offered[0].len(), 1 + 16, "{:?}", offered[0]);
+    let kept = ["old_0", "alpha_3"].map(String::from);
+    for name in names("gamma").iter().chain(&kept) {
+        assert!(offered[0].contains(name), "{name}: {:?}", offered[0]);
+    }
 }

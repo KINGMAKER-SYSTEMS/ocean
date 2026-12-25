@@ -118,6 +118,12 @@ fn confirmed(ready: &Ready) -> anyhow::Result<bool> {
     if !ready.stays.is_empty() {
         println!("Not in the copy, so it stays: {}", ready.stays.join(", "));
     }
+    if !ready.unknown.is_empty() {
+        println!(
+            "From a newer Ocean, so it stays in the copy: {}",
+            ready.unknown.join(", ")
+        );
+    }
     println!(
         "The present data moves to {}. Nothing is deleted.",
         ready.replaced().display()

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use ocean_protocol::{Content, Message, Model, Provider, StreamOptions, ThinkingLevel, Tool};
 use serde_json::Value;
 
+use crate::artifacts::SharedArtifacts;
 use crate::progress::ToolProgress;
 use crate::tool_files::ToolFile;
 
@@ -596,6 +597,10 @@ pub struct AgentConfig {
     ///
     /// [`SessionContext::mutation_sink`]: crate::SessionContext::mutation_sink
     pub undo: Option<Arc<crate::undo::Recorder>>,
+    /// Keeps what a tool result loses when it is cut to fit the transcript, and
+    /// the files a tool returned beside it. Set it only when the run's `read`
+    /// resolves `artifact://` against this store: the result links to it.
+    pub artifacts: Option<SharedArtifacts>,
 }
 
 impl AgentConfig {
@@ -624,6 +629,7 @@ impl AgentConfig {
             steering: None,
             mutation_sink: None,
             undo: None,
+            artifacts: None,
         }
     }
 
@@ -1239,10 +1245,7 @@ mod tests {
 
     /// Builds a projected result whose lease pins `raw_text` in a fresh store.
     /// The store is returned so the pinned artifact outlives the assertions.
-    fn projected(
-        raw_text: &str,
-        projected_text: &str,
-    ) -> (ToolExecutionResult, crate::artifacts::SharedArtifacts) {
+    fn projected(raw_text: &str, projected_text: &str) -> (ToolExecutionResult, SharedArtifacts) {
         let store = crate::artifacts::new_shared();
         let lease = crate::artifacts::PinBudget::default()
             .pin(&store, "bash", raw_text.to_string())

@@ -127,7 +127,7 @@ async fn a_turn_records_what_filled_the_window_at_its_last_answer() {
     // 60,000 bytes of rules against 20,000 bytes read by a tool.
     let parts = &record.parts;
     assert!(parts.rules > parts.tool_use * 5 / 2, "{record:?}");
-    assert!(parts.tool_use > parts.conversation * 100, "{record:?}");
+    assert!(parts.tool_use > parts.conversation * 5, "{record:?}");
     assert!(parts.system > 0 && parts.tools > 0, "{record:?}");
 
     // It is on the stored session, so another daemon process answers the same.
@@ -252,7 +252,7 @@ fn an_unreadable_record_is_dropped() {
     assert_eq!((detail.context, detail.turns), (None, 1));
 }
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(args)

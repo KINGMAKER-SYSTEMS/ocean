@@ -16,6 +16,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::call_tool::CALL_TOOL;
 use crate::error::{Error, Result};
 use crate::failure::{in_stream_error, refuses_request, states_nothing};
 use crate::providers::{effort_name, stable_session_id, thinking_level, Provider};
@@ -365,12 +366,18 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
             .tools
             .iter()
             .map(|t| {
-                json!({
+                let mut tool = json!({
                     "type": "function",
                     "name": t.name,
                     "description": t.description,
                     "parameters": t.parameters,
-                })
+                });
+                // Without the field, OpenAI makes a schema strict where it can, and
+                // a strict object without listed properties can only be `{}`.
+                if t.name == CALL_TOOL {
+                    tool["strict"] = json!(false);
+                }
+                tool
             })
             .collect();
         body["tools"] = json!(tools);
@@ -2002,6 +2009,37 @@ mod tests {
         assert_eq!(allowed["tool_choice"], "auto");
         allowed["tool_choice"] = json!("none");
         assert_eq!(forbidden, allowed, "nothing else may change");
+    }
+
+    #[test]
+    fn only_call_tool_is_declared_not_strict() {
+        let tool = |name: &str| Tool {
+            name: name.into(),
+            description: "d".into(),
+            parameters: json!({"type": "object"}),
+        };
+        let context = Context {
+            tools: vec![
+                tool("search_tools"),
+                crate::call_tool::definition(false),
+                tool("read"),
+            ],
+            ..Context::default()
+        };
+        for api in ["codex-responses", "openai-responses"] {
+            let model = Model {
+                api: api.into(),
+                ..codex_model()
+            };
+            let body = build_body(&model, &context, &StreamOptions::default());
+            let strict: Vec<_> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool.get("strict"))
+                .collect();
+            assert_eq!(strict, [None, Some(&json!(false)), None], "{api}");
+        }
     }
 
     // OCEAN-176 (Codex P2 on #111): `response.incomplete` with reason

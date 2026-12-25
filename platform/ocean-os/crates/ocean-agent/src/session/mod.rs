@@ -1,6 +1,8 @@
 use super::*;
+use ocean_agent_sdk::turn_notes;
 use ocean_core::{clients::ClientProfile, ContextBreakdown, SessionGoal, SessionId};
 use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
+use ocean_protocol::call_tool::with_targets;
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 use std::io::{Read, Write};
 
@@ -427,6 +429,25 @@ impl Session {
         let (branch, commit) = probe_git(cwd);
         self.git_branch = branch;
         self.git_commit = commit;
+    }
+
+    /// The line that tells the model where this turn works, or an empty string.
+    /// Git is asked each time: another branch or commit in the same workspace
+    /// does not change the record.
+    pub(crate) fn workspace_line(&self) -> String {
+        let (Some(cwd), Some(root)) = (&self.cwd, &self.workspace_root) else {
+            return String::new();
+        };
+        if cwd.is_empty() {
+            return String::new();
+        }
+        let (branch, commit) = probe_git(Path::new(cwd));
+        turn_notes::workspace_line(
+            Path::new(cwd),
+            Path::new(root),
+            branch.as_deref(),
+            commit.as_deref(),
+        )
     }
 
     /// The latest admitted turn's request is among `messages`. A turn is accepted
@@ -1286,11 +1307,10 @@ fn strip_surface_switch_notice(text: &str) -> &str {
 /// the daemon prepended plus the user's words — but a product transcript must
 /// render the user's own words, not the injected preamble. Reuses the same
 /// marker-anchored primitives the session-label derivation uses
-/// ([`strip_surface_flag`], [`goal::strip_goal_block`],
-/// [`strip_browser_context_block`],
+/// ([`strip_surface_flag`], [`turn_notes::strip`], [`strip_browser_context_block`],
 /// [`strip_longhouse_block`], [`strip_folder_agent_block`],
 /// [`strip_operator_guidance_block`]) so each marker has a single source of
-/// truth. The daemon STACKS layers (`[FLAG] {goal}{browser}\n\n{longhouse}\n\n
+/// truth. The daemon STACKS layers (`[FLAG] {notes}{browser}\n\n{longhouse}\n\n
 /// {folder-agent}\n\n{guidance}\n\n{prompt}`), so this peels in a loop: each pass
 /// removes at most one leading layer and repeats until the front no longer
 /// matches a known marker. The loop is order-tolerant — every optional layer may
@@ -1316,8 +1336,8 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
         let peeled = strip_operator_guidance_block(strip_folder_agent_block(
-            strip_longhouse_block(strip_browser_context_block(undone::strip_undone_block(
-                goal::strip_goal_block(strip_surface_flag(strip_surface_switch_notice(cur))),
+            strip_longhouse_block(strip_browser_context_block(turn_notes::strip(
+                strip_surface_flag(strip_surface_switch_notice(cur)),
             ))),
         ));
         if peeled.len() == cur.len() {
@@ -1463,10 +1483,12 @@ pub(crate) fn session_display_title(session: &Session) -> String {
 }
 
 pub(crate) fn session_detail(session: Session) -> SessionDetail {
-    let messages = session.messages.iter();
-    let transcript = messages.clone().map(transcript_entry).collect();
-    let tool_context = messages.clone().flat_map(tool_context_entries).collect();
-    let messages = messages
+    let shown = with_targets(&session.messages);
+    let transcript = shown.iter().map(transcript_entry).collect();
+    let tool_context = shown.iter().flat_map(tool_context_entries).collect();
+    let messages = session
+        .messages
+        .iter()
         .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
         .collect();
     SessionDetail {
@@ -1571,15 +1593,15 @@ pub(crate) fn session_sync_snapshot(session: &Session) -> ocean_core::SessionSyn
             ),
             Message::ToolResult(_) => unreachable!("tool rows filtered above"),
         };
-        let (mut text, omitted) = visible_text_tail(content, remaining);
         // The compaction/refresh sync transcript is a visible transcript clients
         // replace from, so it gets the same TASK-50 display strip as the detail
-        // projection. Only the leading (front) prefix carries the injected block;
-        // a row truncated from the front no longer opens with a marker, so the
-        // strip is a byte-for-byte no-op there.
-        if role == "user" {
-            text = strip_injected_turn_prep(&text).to_string();
-        }
+        // projection, before a long row is cut at its front.
+        let whole = text_from_content(content);
+        let shown = match role {
+            "user" => strip_injected_turn_prep(&whole),
+            _ => &whole,
+        };
+        let (mut text, omitted) = visible_text_tail(shown, remaining);
         if text.is_empty()
             && content
                 .iter()
@@ -1619,37 +1641,12 @@ pub(crate) fn session_sync_snapshot(session: &Session) -> ocean_core::SessionSyn
     }
 }
 
-fn visible_text_tail(content: &[Content], max_bytes: usize) -> (String, usize) {
-    let total = content.iter().fold(0usize, |total, block| match block {
-        Content::Text { text } => total.saturating_add(text.len()),
-        _ => total,
-    });
-    let mut skip = total.saturating_sub(max_bytes);
-    let mut output = String::with_capacity(total.min(max_bytes));
-    for block in content {
-        let Content::Text { text } = block else {
-            continue;
-        };
-        if skip >= text.len() {
-            skip -= text.len();
-            continue;
-        }
-        let mut start = skip;
-        while start < text.len() && !text.is_char_boundary(start) {
-            start += 1;
-        }
-        skip = 0;
-        output.push_str(&text[start..]);
+fn visible_text_tail(text: &str, max_bytes: usize) -> (String, usize) {
+    let mut omitted = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(omitted) {
+        omitted += 1;
     }
-    if output.len() > max_bytes {
-        let mut start = output.len() - max_bytes;
-        while start < output.len() && !output.is_char_boundary(start) {
-            start += 1;
-        }
-        output = output[start..].to_string();
-    }
-    let omitted = total.saturating_sub(output.len());
-    (output, omitted)
+    (text[omitted..].to_owned(), omitted)
 }
 
 pub(super) fn transcript_entry(message: &Message) -> SessionTranscriptEntry {
