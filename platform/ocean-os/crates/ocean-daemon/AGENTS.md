@@ -1355,8 +1355,9 @@ target.
   operator's own credential. The Chrome extension cannot make these calls
   safely yet (no key access, no proxy session, and its origin is refused by
   design) and keeps the authority error; the TUI makes none of these calls.
-  On the same terms the web proxy sends the key with `POST /v1/agent/turns`, where
-  it is no authority and only shows that a person waits (`people.rs`).
+  On the same terms, and only to a daemon on its own computer, the web proxy sends the
+  key with `POST /v1/agent/turns`, where it is no authority and only shows that a
+  person waits (`people.rs`).
   A connected device from the device list may answer room approvals through the
   device door, "always allow" included (the operator's decision, 2026-12-23), with
   `POST /v1/permissions/{id}/decision` and never with this key.

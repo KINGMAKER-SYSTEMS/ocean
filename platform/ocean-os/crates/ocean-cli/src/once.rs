@@ -126,7 +126,11 @@ async fn send_with_pauses(
     let mut sent = false;
     let mut next_pause = pauses.iter().enumerate();
     loop {
-        let begun = post.try_clone().expect("nothing has been written into it");
+        let Some(begun) = post.try_clone() else {
+            // It has no body yet, so its address cannot be used.
+            let why = post.build().err().map(|error| error.to_string());
+            return Err(SendError::Unsent(why.unwrap_or_default()));
+        };
         let why = match try_once(http, base, begun, request, &mut sent).await {
             Ok(turn) => return Ok(turn),
             Err(Failure::Final(error)) => return Err(error),
@@ -464,5 +468,9 @@ mod tests {
         let (sent, tries) = send_to("http://127.0.0.1:1").await;
         assert!(matches!(sent, Err(SendError::Unsent(_))));
         assert_eq!(tries, 3);
+        // An address without `http://` gets no better by waiting.
+        let (sent, tries) = send_to("localhost:4780").await;
+        assert!(matches!(sent, Err(SendError::Unsent(why)) if !why.is_empty()));
+        assert_eq!(tries, 1);
     }
 }
