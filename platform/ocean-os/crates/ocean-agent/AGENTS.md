@@ -76,6 +76,11 @@ transcripts by session id.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
   and `cargo test --locked -p ocean-daemon --test settings_problems`.
+- `src/walls.rs` puts the wall that the daemon hands over with `with_factory_wall`
+  around the commands of factory turns, each with the folder of the turn as its
+  project, and has `WallRecord`, which the daemon writes and `ocean doctor walls` reads.
+  `[walls]` offers only `off` and `record`: a wall may block once every start site has
+  one. Verify with `cargo test --locked -p ocean-agent walls`.
 - `src/undo.rs` decides which turns the runtime records for undo: all but factory
   turns, under the session id and the request id. The recorder is also the edit
   tools' `mutation_sink`. `undo_with_lease` takes turns back while no turn can run
@@ -522,10 +527,15 @@ transcripts by session id.
   whole of it. `upsert_project` lets the chats below a newly registered folder keep the
   notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
   before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
-  can be on a disk that does not answer. So only `GitProjects::read` looks at one, on a
+  can be on a disk that does not answer. So only `GitProjects::ask` asks about one, on a
   thread of its own: what says nothing for 3 seconds is left out until it answers, and
-  one that has never answered beside one that hangs is not asked. It still blocks for that
-  long, so call it off the async threads, and never at the start of the daemon. A
+  those that wait behind it get more threads, so a dead disk takes nothing away from the
+  others. It still blocks for that long, so call it off the async threads, never at
+  the start of the daemon, and never while you hold the store of notes: all chats use that
+  one. What was not heard of is not gone. Whoever else wants to know
+  something about the folder of a chat or a project (whether it is there, its branch) asks
+  `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
+  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
   `ProjectIndex` is made for the folders that somebody asks about and does not look again.
   `delete_project` lets the chats of the folder keep all notes that they could use, when
   another project is registered for the same folder. Extension scope and the folder of a voice

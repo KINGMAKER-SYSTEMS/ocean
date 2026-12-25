@@ -392,7 +392,9 @@ target.
 - `saved_notes.rs` serves `GET /v1/memory?q=`, which needs no key, and `POST /v1/memory`
   and `POST /v1/memory/{id}/forget`, which need the owner's. A store that cannot be read
   is a 500, never an empty list. A `cwd` that is no folder is refused, because its note
-  would count in every project. `POST /v1/memory/outcome` needs the owner's key as well:
+  would count in every project, and one whose disk does not answer with a 503.
+  `save_memory` looks at it, never the route itself: an async thread that waits for a dead
+  disk is lost. `POST /v1/memory/outcome` needs the owner's key as well:
   it alone lets others have what a job learned, so a job must not be able to send it. It
   answers 409 `session_busy` and changes nothing while the job's chat works, and the same
   outcome again changes nothing. Connected devices get none of the four. Validate with
@@ -539,7 +541,7 @@ target.
   identifiers; never log callback descriptions or arbitrary error chains.
 
 - An implicit project (`ocean_agent::git_project`) is listed after the registered ones and never starts Git: `git_dirty` stays null and `worktrees` empty. It has no extension scope, `PATCH` refuses it with 409, and a turn that names it is scoped by its folder alone. So is a turn with an id that no registered project has: the id of an implicit project changes with its `origin`, and clients keep the old one.
-- Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
+- Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. A folder whose disk does not answer (`folders_now`) gets no git call at all: starting one there never comes back, and takes a thread of the daemon with it. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
 - Startup resolves `OCEAN_BIND`, one address or several with commas, once to parsed socket addresses before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes them without re-reading or re-parsing the environment. `listeners.rs` takes them before any store opens and serves them, with `[::1]` beside `127.0.0.1`. Only the first has to be there; a later one that this computer does not have yet is looked for every five seconds. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon listeners` and `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`. Its `clients` is
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
@@ -585,6 +587,14 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
+- `walls.rs` makes the recording wall of the factory's commands when `[walls]` asks for
+  it, and counts what it saw from the one `log stream` of this daemon into
+  `walls/<config folder>/record.json` in the state folder. The guard's folder and what
+  its programs write stay open (`delete_guard::needs`). It stops only after the drain,
+  because turns still run commands then. Time counts as recorded once the stream has
+  lived for a while, and never while it fails. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon walls::` and `--test jobs a_wall`;
+  the macOS half of that one needs a machine of GitHub.
 - `undo.rs` opens the undo store in `undo` below the state folder, ends the calls
   that a stopped daemon left open, cleans the store once a day and gives the last
   calls time to be written at shutdown. Without a store, turns run unrecorded.
@@ -1577,7 +1587,9 @@ target.
   profile/resource writes,
   retirement/summary/maintenance/workspace bridge, client onboarding/UI, extension
 - `local_only.rs` holds the one sentence that the owner gets when a chat begins or stops
-  to stay on their own computers, as the event `ocean.local_only`. The rule is in
+  to stay on their own computers, as the event `ocean.local_only`, and the refusal of a
+  voice conversation about such a chat (`no_voice`, 409): its model is told the chat. Both
+  realtime routes ask for it before they look for a login. The rule is in
   `ocean-agent`. The daemon passes on the mark of the agent, of
   the room (`local_only` in its prefs) and of the chat that sent a message
   (`SavedRequest::local_only`). Verify with `cargo test --locked -p ocean-daemon --test

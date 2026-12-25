@@ -4,12 +4,12 @@
 use std::path::Path;
 
 use ocean_core::SessionId;
-use ocean_memory::{NoteReach, NoteSource};
+use ocean_memory::{lessons_in, NoteReach, NoteSource};
 use ocean_protocol::{Content, Message, RUNTIME_NOTE_PREFIX};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    notes::{named_files, unix_secs},
+    notes::{unix_secs, Files},
     session::{self, Session},
     undo::is_factory,
     AgentRuntime, SessionOperationLease,
@@ -96,23 +96,31 @@ impl AgentRuntime {
         let (Some(root), true) = (session.workspace_root.clone(), is_factory(session, cwd)) else {
             return;
         };
-        let Some(said) = crate::last_assistant_text(&session.messages) else {
+        let said = crate::last_assistant_text(&session.messages).unwrap_or_default();
+        let lessons: Vec<_> = lessons_in(&said).map(str::to_owned).collect();
+        if lessons.is_empty() {
             return;
-        };
+        }
         let Some(reach) = reach else {
-            if said.to_lowercase().contains("lesson:") {
-                tracing::warn!(session_id = %session.id, "the lessons of a job are lost, because it had no saved notes");
-            }
+            tracing::warn!(session_id = %session.id, "the lessons of a job are lost, because it had no saved notes");
             return;
         };
         let source = NoteSource {
             client: session.client_type.clone(),
             ..session.id.into()
         };
-        let kept = store.with_store(move |store| {
-            let files = |text: &str| named_files(text, Path::new(&root));
-            store.keep_lessons(&reach, &said, &source, files, unix_secs())
-        });
+        // The disk of the job may not answer, so ask it before the store is taken.
+        let (texts, disk) = (lessons.clone(), self.git_projects.clone());
+        let look = move |root: &Path| -> Vec<_> {
+            let files = Files::of(root);
+            texts.iter().map(|text| files.named_in(text)).collect()
+        };
+        let files = tokio::task::spawn_blocking(move || disk.ask_one(&root, look)).await;
+        let files = files.ok().flatten();
+        let files = files.unwrap_or_else(|| vec![Vec::new(); lessons.len()]);
+        let lessons = lessons.into_iter().zip(files).collect();
+        let kept = store
+            .with_store(move |store| store.keep_lessons(&reach, lessons, &source, unix_secs()));
         if let Err(error) = kept.await {
             tracing::warn!(session_id = %session.id, %error, "the lessons of a job are lost");
         }

@@ -51,7 +51,7 @@ mod account_pool;
 mod config;
 pub use config::{
     DaemonConfig, DeleteGuardSection, GithubSection, McpSection, OffshoreSection, SearchAdapter,
-    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
+    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, Walls, WebSearchConfig,
 };
 mod settings;
 mod shaped_answer;
@@ -90,6 +90,7 @@ mod own_notes;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
+pub mod walls;
 mod web_search;
 use local_window::WatchedWindow;
 pub use memory_tools::{AdmittedRoomMemory, RoomMemoryAuthority, RoomMemoryAuthorityError};
@@ -101,6 +102,9 @@ mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
+#[cfg(any(test, feature = "test-observe"))]
+pub use git_project::dead_disk;
+pub use git_project::{Folder, FolderError};
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -717,6 +721,8 @@ pub struct AgentRuntime {
     undo: Option<Arc<ocean_runtime::undo::UndoStore>>,
     /// See [`Self::with_code_indexes`].
     code_indexes: Option<starting_pack::Indexes>,
+    /// See [`Self::with_factory_wall`].
+    factory_wall: Option<Arc<ocean_spawn::walls::Wall>>,
     /// See [`Self::with_meter`].
     meter: Option<ocean_protocol::MeterSink>,
     /// The configured MCP servers (see [`Self::tool_servers`]). `None` until
@@ -831,6 +837,7 @@ impl AgentRuntime {
             memory_factory: None,
             undo: None,
             code_indexes: None,
+            factory_wall: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3642,10 +3649,15 @@ impl AgentRuntime {
         } else {
             None
         };
+        let note_chat = notes::NoteChat {
+            session_id,
+            client: req.client_type.clone(),
+            root: session.workspace_root.clone(),
+            disk: self.git_projects.clone(),
+        };
         let note_hint = match (&saved_notes, &self.memory_factory) {
             (Some(reach), Some(store)) if session.messages.is_empty() && control.may_recall() => {
-                let (root, client) = (session.workspace_root.clone(), req.client_type.as_deref());
-                notes::tell(store, reach, root, client, asked).await
+                notes::tell(store, reach, &note_chat, asked).await
             }
             _ => None,
         };
@@ -3887,11 +3899,6 @@ impl AgentRuntime {
                 tools.push(tool);
             }
         }
-        let note_chat = notes::NoteChat {
-            session_id,
-            client: req.client_type.clone(),
-            root: session.workspace_root.clone(),
-        };
         let has_notes = saved_notes.is_some();
         let is_job = undo::is_factory(&session, &req.cwd);
         if let (Some(store), PromptMemory::Operator) = (&self.memory_factory, &memory) {
@@ -4215,6 +4222,7 @@ impl AgentRuntime {
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
         let cfg_cloned = cfg.clone();
+        let wall = self.wall_of(&session, &req.cwd);
         // The agent loop runs on its own task, so the turn's span context does NOT
         // propagate automatically — a freshly spawned task starts with no parent
         // span. Re-attach the current `runtime.prompt` span (OCEAN-274) so the
@@ -4227,6 +4235,7 @@ impl AgentRuntime {
         let handle = AbortOnDropJoinHandle::new(tokio::spawn(
             async move {
                 let turn = run_agent_with_history(&cfg_cloned, history, Some(tx));
+                let turn = ocean_spawn::walls::behind(wall, turn);
                 ocean_spawn::giving_way(!for_person, turn).await
             }
             .instrument(tracing::Span::current()),
@@ -6723,6 +6732,8 @@ mod tests {
     #[cfg(unix)]
     mod turn_hooks;
     mod undo;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod walls;
     #[cfg(unix)]
     mod web_search;
 
@@ -12257,6 +12268,7 @@ done
             memory_factory: None,
             undo: None,
             code_indexes: None,
+            factory_wall: None,
             meter: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),

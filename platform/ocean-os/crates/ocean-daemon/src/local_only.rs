@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 
 const STAYS: &str = "This chat stays on your own computers.";
 const MAY_LEAVE: &str = "This chat no longer stays on your own computers.";
-const NO_VOICE: &str = "This chat stays on your own computers, and the model of a voice chat \
-                        runs elsewhere. Choose a hosted model to let the chat leave.";
+/// Short enough for the web app, which shows 120 characters of an error.
+const NO_VOICE: &str = "This chat stays on your own computers, and a voice chat would leave them. \
+                        Choose a hosted model to let it.";
 
 /// Refuses a voice conversation about this chat, because its model would be told what the
 /// chat says.

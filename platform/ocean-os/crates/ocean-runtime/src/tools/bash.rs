@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use futures::future::maybe_done;
-use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
+use ocean_spawn::{command, stay_if_the_process_ends, walls::may_write, Group, Purpose};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
@@ -590,7 +590,9 @@ impl BashTool {
                         temporary_stages.as_deref().map(Into::into)
                     }
                 };
-                let command = stages.as_deref().and_then(|file| pipeline_shell(cmd, file));
+                let command = stages
+                    .as_deref()
+                    .and_then(|file| may_write(file, || pipeline_shell(cmd, file)));
                 let command = command.unwrap_or_else(|| shell_command(cmd, Purpose::Shell));
                 (guarded(command, launch), job, timeout_ms)
             }

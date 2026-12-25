@@ -22,12 +22,21 @@ use crate::{ago, Daemon};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod jobs;
+mod walls;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Print JSON.
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
+    #[command(subcommand)]
+    topic: Option<Topic>,
+}
+
+#[derive(Debug, Clone, Copy, clap::Subcommand)]
+enum Topic {
+    /// Show what walls around the factory's commands would have blocked.
+    Walls,
 }
 
 /// Also the exit code.
@@ -77,6 +86,9 @@ pub(crate) async fn run(
     revision: Option<&'static str>,
     args: Args,
 ) -> Result<ExitCode> {
+    if let Some(Topic::Walls) = args.topic {
+        return walls::show(args.json);
+    }
     let health = health(daemon).await;
     let mut findings = vec![answers(daemon.base, &health)];
     let running = health.as_ref().ok().and_then(|health| {

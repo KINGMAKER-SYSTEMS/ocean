@@ -104,6 +104,10 @@ jobs:
         with:
           workspaces: platform/ocean-os -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # What the tests of ocean-spawn's walls build a sandbox with.
+      - &sandbox
+        name: Bubblewrap
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet bubblewrap
       # By name, because `--workspace` joins the features of all packages and
       # can hide a program that does not build alone.
       - name: Build the five programs
@@ -137,6 +141,7 @@ jobs:
       - *checkout
       - *rust
       - *platform-cache
+      - *sandbox
       - name: Test
         run: cargo test --locked --no-fail-fast --workspace --exclude ocean-daemon
 

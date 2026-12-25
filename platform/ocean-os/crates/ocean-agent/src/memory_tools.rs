@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use ocean_memory::{
-    MemoryEdit, MemoryError, MemoryId, MemoryKind, NoteQuery, NoteReach, Retained,
+    FoundNote, MemoryEdit, MemoryError, MemoryId, MemoryKind, NoteQuery, NoteReach, Retained,
     RoomMemoryAdmission, SessionMemoryScope, SqliteMemoryStore,
 };
 use ocean_runtime::capability::SharedTool;
@@ -43,12 +43,18 @@ impl MemoryToolsFactory {
         })
     }
 
-    /// Wait for the store and hold it. Only for a thread that may wait.
+    /// Wait for the store and hold it. Only for a thread that may wait. Never ask about the
+    /// folder of a chat meanwhile: its disk may not answer, and all chats use this store.
     pub(crate) fn lock(&self) -> MutexGuard<'_, SqliteMemoryStore> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Use the store on a thread that may wait for it and for the disk.
+    #[cfg(test)]
+    pub(crate) fn is_free(&self) -> bool {
+        self.store.try_lock().is_ok()
+    }
+
+    /// Use the store as with [`Self::lock`], on a thread that may wait.
     pub(crate) async fn with_store<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut SqliteMemoryStore) -> ocean_memory::Result<T> + Send + 'static,
@@ -75,7 +81,7 @@ impl MemoryToolsFactory {
         self.local(reach, chat).tools(&[MemoryVerb::Recall])
     }
 
-    fn local(&self, reach: NoteReach, chat: NoteChat) -> MemoryToolContext {
+    pub(crate) fn local(&self, reach: NoteReach, chat: NoteChat) -> MemoryToolContext {
         MemoryToolContext {
             store: self.store.clone(),
             reach,
@@ -160,7 +166,7 @@ pub(crate) fn is_memory_tool(name: &str) -> bool {
     matches!(name, "retain" | "recall" | "memory_edit")
 }
 
-struct MemoryToolContext {
+pub(crate) struct MemoryToolContext {
     store: SharedStore,
     reach: NoteReach,
     chat: NoteChat,
@@ -303,6 +309,16 @@ impl AgentTool for MemoryTool {
 }
 
 impl MemoryToolContext {
+    /// The notes that fit best. While the disk is asked for the files that they name, the
+    /// store is free: all chats use it, and the disk of this one may not answer.
+    pub(crate) fn find(&self, query: &NoteQuery<'_>, now: i64) -> Result<Vec<FoundNote>, String> {
+        let found = self.lock()?.find_notes(&self.reach, query, now);
+        let found = Arc::new(found.map_err(memory_error)?);
+        let gone = self.chat.gone(&found);
+        let taken = self.lock()?.take_notes(&found, &gone, now);
+        taken.map_err(memory_error)
+    }
+
     fn retain(&self, args: &Value) -> Result<AgentToolResult, String> {
         let text = args["text"].as_str().ok_or("missing 'text'")?;
         let kind = match args["kind"].as_str() {
@@ -349,11 +365,9 @@ impl MemoryToolContext {
             words: &words,
             limit,
             only_fitting: false,
-            root: self.chat.root.as_deref().map(std::path::Path::new),
         };
         let now = unix_secs();
-        let found = self.lock()?.find_notes(&self.reach, &query, now);
-        let found = found.map_err(memory_error)?;
+        let found = self.find(&query, now)?;
         if found.is_empty() {
             return Ok(AgentToolResult::text(match words.is_empty() {
                 true => "(no memories retained yet)",
@@ -438,7 +452,10 @@ fn memory_error(error: MemoryError) -> String {
         MemoryError::Credential => "memory_credential_refused".into(),
         MemoryError::Disabled => "memory_disabled".into(),
         MemoryError::BadInput(message) => message,
-        MemoryError::Db(_) | MemoryError::Encode(_) => "memory_storage_unavailable".into(),
+        MemoryError::Db(_) | MemoryError::Encode(_) => {
+            tracing::warn!(%error, "the saved notes cannot be used");
+            "memory_storage_unavailable".into()
+        }
     }
 }
 
@@ -452,6 +469,7 @@ mod tests {
             session_id: Uuid::new_v4(),
             client: None,
             root: None,
+            disk: Default::default(),
         }
     }
 
@@ -816,7 +834,8 @@ mod tests {
                 "room_memory_authority_changed"
             );
         }
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
+        // Two for `retain` and three for `recall`, which takes the store twice.
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 5 + tools.len());
         // The unguarded opaque partition-only handle can inspect the synthetic
         // fixture after refusal; no refused retain row was added.
         let check = factory
@@ -840,7 +859,7 @@ mod tests {
             .unwrap()
             .contains("operator fact"));
         assert!(!recalled.content[0].as_text().unwrap().contains("room fact"));
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 5 + tools.len());
     }
 
     struct LockWaitAuthority {

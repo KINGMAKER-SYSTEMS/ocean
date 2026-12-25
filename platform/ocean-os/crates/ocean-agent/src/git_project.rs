@@ -4,7 +4,7 @@
 //! chats must not start a program for each folder.
 //!
 //! A folder can be on a disk that does not answer, and then whoever asks waits for
-//! ever. So only [`GitProjects::read`] looks at one, and it leaves out what hangs.
+//! ever. So only [`GitProjects::ask`] does, and it leaves out what hangs.
 
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
@@ -19,17 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context as _;
 use ocean_core::{Project, ProjectConfig, ProjectId};
 use ocean_memory::{NoteReach, SqliteMemoryStore};
 use uuid::Uuid;
 
-use crate::{paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page};
+use crate::{
+    git_head_info, paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page,
+};
+
+#[cfg(any(test, feature = "test-observe"))]
+pub mod dead_disk;
 
 /// A folder that has said nothing for so long does not answer.
 const PATIENCE: Duration = Duration::from_secs(3);
-/// The same for all folders of one question.
-const LIMIT: Duration = Duration::from_secs(20);
+/// After so long, the folders that still wait for their turn get as many threads again.
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// Far above any `.git/config`, so that no other file fills the memory.
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -166,37 +170,70 @@ fn address(url: &str) -> Option<String> {
 
 /// A folder, as it was when somebody looked.
 #[derive(Debug, Clone)]
-pub(crate) struct Place {
+struct Place {
     /// Without links. As it was named when it does not exist.
     real: PathBuf,
     /// None when it is in no repository.
     checkout: Option<Checkout>,
+    /// None when it does not exist.
+    folder: Option<Folder>,
 }
 
 impl Place {
-    pub(crate) fn look_at(folder: &str) -> Self {
-        let real = Path::new(folder).canonicalize();
-        let checkout = real.as_ref().ok();
+    fn look_at(named: &str) -> Self {
+        let real = Path::new(named).canonicalize();
+        let Some(real) = real.ok().filter(|real| real.is_dir()) else {
+            return Self {
+                real: named.into(),
+                checkout: None,
+                folder: None,
+            };
+        };
+        let (is_checkout, branch) = git_head_info(&real);
         Self {
-            checkout: checkout.and_then(|real| real.ancestors().find_map(Checkout::at)),
-            real: real.unwrap_or_else(|_| folder.into()),
+            checkout: real.ancestors().find_map(Checkout::at),
+            folder: Some(Folder {
+                path: real.clone(),
+                is_checkout,
+                branch,
+            }),
+            real,
         }
     }
 }
 
-/// What is known about the folders of the chats and of the projects.
-#[derive(Debug, Clone)]
-pub(crate) struct GitProjects {
-    known: Arc<Mutex<Known>>,
-    /// [`Place::look_at`], except in a test.
-    look_at: fn(&str) -> Place,
+/// Why Ocean cannot use a folder that somebody names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderError {
+    NotFound,
+    NoAnswer,
 }
 
-impl Default for GitProjects {
-    fn default() -> Self {
-        Self::with(Place::look_at)
+impl std::fmt::Display for FolderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "Ocean does not find this folder on its computer",
+            Self::NoAnswer => "the disk with this folder does not answer",
+        })
     }
 }
+
+impl std::error::Error for FolderError {}
+
+/// See [`AgentRuntime::folders`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// Without links.
+    pub path: PathBuf,
+    /// Whether it is the top folder of a working copy.
+    pub is_checkout: bool,
+    /// What is checked out there: see [`git_head_info`].
+    pub branch: Option<String>,
+}
+
+/// What is known about the folders of the chats and of the projects.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GitProjects(Arc<Mutex<Known>>);
 
 #[derive(Debug, Default)]
 struct Known {
@@ -205,108 +242,159 @@ struct Known {
     places: HashMap<String, Place>,
     /// What [`AgentRuntime::unregistered_projects`] found last.
     projects: HashMap<ProjectId, Project>,
-    /// The folders that threads look at now, since when, and a number for each look.
-    looks: Vec<(u64, String, Instant)>,
+    /// The looks that have not ended, by a number of their own.
+    looks: HashMap<u64, Look>,
     last_look: u64,
 }
 
-impl Known {
-    /// Whether it is of use to look at `folder`. Not while an earlier look at it hangs,
-    /// nor at one that has never answered beside one that hangs: many chats can have a
-    /// folder of their own on one disk.
-    fn may_answer(&self, folder: &str) -> bool {
-        let is_known = self.places.contains_key(folder);
-        let above = Path::new(folder).parent();
-        let hang = |(_, other, since): &(u64, String, Instant)| {
-            since.elapsed() >= PATIENCE
-                && (other == folder || !is_known && Path::new(other).parent() == above)
-        };
-        !self.looks.iter().any(hang)
-    }
+/// A thread looks at this folder.
+#[derive(Debug)]
+struct Look {
+    folder: String,
+    /// It has said nothing for too long, and nobody waits for it any more.
+    hangs: bool,
 }
 
-/// A thread looks at a folder, until this is dropped.
-struct Look {
+/// The number of a [`Look`], which ends with this.
+struct Looking {
     git: GitProjects,
     number: u64,
 }
 
-impl Drop for Look {
+impl Drop for Looking {
     fn drop(&mut self) {
-        let mut known = self.git.known();
-        known.looks.retain(|(number, ..)| *number != self.number);
+        self.git.known().looks.remove(&self.number);
     }
 }
 
 impl GitProjects {
-    pub(crate) fn with(look_at: fn(&str) -> Place) -> Self {
-        Self {
-            known: Arc::default(),
-            look_at,
-        }
-    }
-
     /// Never hold this while the disk is asked: one that does not answer would
     /// stop everybody.
     fn known(&self) -> MutexGuard<'_, Known> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
-    /// Look at these folders now, one after the other. One that does not answer is left
-    /// out, now and until it does. Blocks, but not for ever.
+    /// Look at these folders now, as [`Self::ask`] does.
     fn read(&self, folders: Vec<String>) -> HashMap<String, Place> {
-        let mut found = HashMap::new();
-        let end = Instant::now() + LIMIT;
-        let mut open = VecDeque::from(folders);
-        while Instant::now() < end {
-            open.retain(|folder| self.known().may_answer(folder));
-            if open.is_empty() {
-                break;
-            }
-            let (tell, told) = mpsc::channel();
-            let (git, folders) = (self.clone(), open.clone());
-            let look = move || {
-                for folder in folders {
-                    let place = git.look(&folder);
-                    if tell.send((folder, place)).is_err() {
-                        return;
-                    }
-                }
+        let git = self.clone();
+        self.ask(folders, move |folder| {
+            let place = Place::look_at(folder);
+            git.known().places.insert(folder.into(), place.clone());
+            place
+        })
+    }
+
+    /// Ask the disk the same about each of these folders. One that does not answer is left
+    /// out, now and until it does, and holds up no other. Blocks, but not for ever: never
+    /// call this while you hold what others wait for, such as the store of notes.
+    fn ask<T: Send + 'static>(
+        &self,
+        mut folders: Vec<String>,
+        question: impl Fn(&str) -> T + Send + Sync + 'static,
+    ) -> HashMap<String, T> {
+        {
+            let known = self.known();
+            let hangs = |folder: &String| {
+                let mut looks = known.looks.values();
+                looks.any(|look| look.hangs && look.folder == *folder)
             };
-            let thread = thread::Builder::new().name("ocean-folders".into());
-            if let Err(error) = thread.spawn(look) {
-                tracing::warn!(%error, "nobody can look at the folders of the projects");
-                break;
-            }
-            while let Ok((folder, place)) = told.recv_timeout(PATIENCE) {
-                open.pop_front();
-                found.insert(folder, place);
-                if Instant::now() >= end {
-                    return found;
+            folders.retain(|folder| !hangs(folder));
+        }
+        let mut found = HashMap::new();
+        let question = Arc::new(question);
+        let mut open: HashSet<String> = folders.iter().cloned().collect();
+        let waiting = Arc::new(Mutex::new(VecDeque::from(folders)));
+        let (tell, told) = mpsc::channel();
+        let mut threads = 0;
+        let mut heard = Instant::now();
+        let mut help_at = heard;
+        while !open.is_empty() && heard.elapsed() < PATIENCE {
+            let now = Instant::now();
+            if now >= help_at {
+                help_at = now + PAUSE;
+                let more = lock(&waiting).len().min(threads.max(1));
+                let start = |_: &usize| self.start_asking(&waiting, &question, &tell);
+                let started = (0..more).take_while(start);
+                let started = started.count();
+                threads += started;
+                if started > 0 {
+                    heard = now;
+                }
+                if threads == 0 {
+                    break;
                 }
             }
-            if let Some(folder) = open.pop_front() {
-                tracing::warn!(folder, "the disk with this folder does not answer");
+            if let Ok((folder, answer)) =
+                told.recv_timeout(help_at.saturating_duration_since(Instant::now()))
+            {
+                open.remove(&folder);
+                found.insert(folder, answer);
+                heard = Instant::now();
+            }
+        }
+        // Nobody asks for these any more, should a thread come back.
+        lock(&waiting).clear();
+        for look in self.known().looks.values_mut() {
+            if open.contains(&look.folder) && !look.hangs {
+                look.hangs = true;
+                tracing::warn!(look.folder, "the disk with this folder does not answer");
             }
         }
         found
     }
 
-    fn look(&self, folder: &str) -> Place {
-        let look = {
+    /// [`Self::ask`] about one folder. None when its disk does not answer.
+    pub(crate) fn ask_one<T: Send + 'static>(
+        &self,
+        folder: &str,
+        question: impl Fn(&Path) -> T + Send + Sync + 'static,
+    ) -> Option<T> {
+        let question = move |folder: &str| question(Path::new(folder));
+        self.ask(vec![folder.into()], question).remove(folder)
+    }
+
+    /// Ask about one waiting folder after the other, on a new thread. False when there is
+    /// none to be had.
+    fn start_asking<T: Send + 'static>(
+        &self,
+        waiting: &Arc<Mutex<VecDeque<String>>>,
+        question: &Arc<impl Fn(&str) -> T + Send + Sync + 'static>,
+        tell: &mpsc::Sender<(String, T)>,
+    ) -> bool {
+        let (git, waiting, tell) = (self.clone(), waiting.clone(), tell.clone());
+        let question = question.clone();
+        let ask = move || loop {
+            let Some(folder) = lock(&waiting).pop_front() else {
+                return;
+            };
+            let answer = git.look(&folder, &*question);
+            let _ = tell.send((folder, answer));
+        };
+        let thread = thread::Builder::new().name("ocean-folders".into());
+        let started = thread.spawn(ask);
+        started
+            .inspect_err(|error| tracing::warn!(%error, "no thread to look at folders with"))
+            .is_ok()
+    }
+
+    fn look<T>(&self, folder: &str, question: impl Fn(&str) -> T) -> T {
+        let _looking = {
             let mut known = self.known();
             known.last_look += 1;
             let number = known.last_look;
-            known.looks.push((number, folder.into(), Instant::now()));
-            Look {
+            let look = Look {
+                folder: folder.into(),
+                hangs: false,
+            };
+            known.looks.insert(number, look);
+            Looking {
                 git: self.clone(),
                 number,
             }
         };
-        let place = (self.look_at)(folder);
-        drop(look);
-        self.known().places.insert(folder.into(), place.clone());
-        place
+        #[cfg(any(test, feature = "test-observe"))]
+        dead_disk::wait_for(folder);
+        question(folder)
     }
 
     /// The repositories of all folders that somebody asked about, also those that no
@@ -326,6 +414,10 @@ impl GitProjects {
         kept.map(|(folder, place)| (folder.clone(), place.clone()))
             .collect()
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whose notes a chat uses.
@@ -385,7 +477,7 @@ impl ProjectIndex {
 
     /// With the folder that it is registered for.
     fn registered_for<'p>(&self, place: &'p Place) -> Option<(&'p Path, &Project)> {
-        let Place { real, checkout } = place;
+        let Place { real, checkout, .. } = place;
         let is_inside = |folder: &&Path| {
             let checkout = checkout.as_ref();
             checkout.is_some_and(|checkout| folder.starts_with(&checkout.top))
@@ -470,6 +562,22 @@ impl ProjectIndex {
 }
 
 impl AgentRuntime {
+    /// These folders at this moment, by the names that were asked for. One that is not
+    /// there or whose disk does not answer is missing. Blocks, but not for ever: whoever
+    /// looks at the folder of a chat or a project in another way may wait for ever.
+    pub fn folders(&self, named: Vec<String>) -> HashMap<String, Folder> {
+        let places = self.git_projects.read(named).into_iter();
+        let there = places.filter_map(|(name, place)| Some((name, place.folder?)));
+        there.collect()
+    }
+
+    /// One of [`Self::folders`], and why it is missing.
+    pub(crate) fn folder(&self, named: &str) -> Result<Folder, FolderError> {
+        let place = self.git_projects.read(vec![named.into()]).remove(named);
+        let place = place.ok_or(FolderError::NoAnswer)?;
+        place.folder.ok_or(FolderError::NotFound)
+    }
+
     /// Which project each of these folders belongs to. A folder is looked at once and
     /// then kept, so that a list of chats does not wait for the disk.
     pub fn project_index(&self, folders: Vec<String>) -> anyhow::Result<ProjectIndex> {
@@ -530,10 +638,7 @@ impl AgentRuntime {
     /// repository uses those of the registered one. An error when nobody can tell.
     pub(crate) fn project_of_notes(&self, folder: &str) -> anyhow::Result<Option<NoteProject>> {
         let index = self.new_index(vec![folder.into()])?;
-        anyhow::ensure!(
-            index.places.contains_key(folder),
-            "the disk with the folder of this chat does not answer"
-        );
+        anyhow::ensure!(index.places.contains_key(folder), FolderError::NoAnswer);
         Ok(index.notes_of(folder))
     }
 
@@ -620,8 +725,7 @@ impl AgentRuntime {
         let chats = self.list_sessions(None)?.into_iter();
         let folders = chats.filter_map(|chat| chat.cwd.or(chat.workspace_root));
         let index = self.new_index(std::iter::once(root.clone()).chain(folders).collect())?;
-        let root = index.places.get(root);
-        let root = root.context("the disk with the folder of the project does not answer")?;
+        let root = index.places.get(root).ok_or(FolderError::NoAnswer)?;
         let below = index.places.iter();
         let below = below.filter(|(_, place)| place.real.starts_with(&root.real));
         Ok(below
@@ -676,10 +780,7 @@ impl AgentRuntime {
         }
         let kept = self.git_projects.known().projects.get(&id).cloned();
         if let Some(project) = kept {
-            if self
-                .are_there([&project].into_iter())
-                .contains(&project.workspace_root)
-            {
+            if self.gone([&project].into_iter()).is_empty() {
                 return Ok(Some(project));
             }
         }
@@ -687,12 +788,13 @@ impl AgentRuntime {
         Ok(projects.find(|project| project.id == id))
     }
 
-    /// The folders of those of these repositories that are still there.
-    fn are_there<'a>(&self, projects: impl Iterator<Item = &'a Project>) -> HashSet<String> {
+    /// The folders of those of these repositories that are gone. One whose disk does not
+    /// answer may still be there.
+    fn gone<'a>(&self, projects: impl Iterator<Item = &'a Project>) -> HashSet<String> {
         let folders: HashSet<_> = projects.map(|it| it.workspace_root.clone()).collect();
         let places = self.git_projects.read(folders.into_iter().collect());
-        let there = places.into_iter().filter(|(_, it)| it.checkout.is_some());
-        there.map(|(folder, _)| folder).collect()
+        let gone = places.into_iter().filter(|(_, it)| it.checkout.is_none());
+        gone.map(|(folder, _)| folder).collect()
     }
 
     /// The repositories of the chats that nobody registered, newest first. Of several
@@ -713,13 +815,13 @@ impl AgentRuntime {
             })
             .filter(|(project, _)| project.implicit)
             .collect();
-        let there = self.are_there(used.iter().map(|(project, _)| project));
+        let gone = self.gone(used.iter().map(|(project, _)| project));
         let mut found: HashMap<ProjectId, Project> = HashMap::new();
         for (project, used_ms) in used {
             match found.entry(project.id) {
                 Entry::Occupied(mut newer) => newer.get_mut().created_ms = used_ms,
                 Entry::Vacant(place) => {
-                    if there.contains(&project.workspace_root) {
+                    if !gone.contains(&project.workspace_root) {
                         place.insert(Project {
                             created_ms: used_ms,
                             updated_ms: used_ms,

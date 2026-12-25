@@ -226,16 +226,14 @@ pub fn voice_menu_realtime_entry(
 
 /// Map a raw realtime error to a user-facing message, hiding credential
 /// leak details. Errors containing "no OpenAI credential configured" get
-/// the exact text "Voice chat needs an OpenAI API key."; of an answer of the
-/// daemon only its words are kept.
+/// the exact text "Voice chat needs an OpenAI API key."; all other messages
+/// are kept concise and unchanged.
 pub fn user_facing_realtime_error(raw: &str) -> String {
     if raw.contains("no OpenAI credential configured") {
-        return "Voice chat needs an OpenAI API key.".to_string();
+        "Voice chat needs an OpenAI API key.".to_string()
+    } else {
+        raw.to_string()
     }
-    let answer = raw.find('{').map(|start| &raw[start..]);
-    let answer = answer.and_then(|answer| serde_json::from_str::<Value>(answer).ok());
-    let words = answer.as_ref().and_then(|answer| answer["error"].as_str());
-    words.unwrap_or(raw).to_string()
 }
 
 /// Install the daemon handle once from the application shell. Process-wide
@@ -1604,16 +1602,16 @@ mod tests {
             super::user_facing_realtime_error(raw_secret_mint_error),
             "Voice chat needs an OpenAI API key."
         );
-        for (raw, shown) in [
-            (
-                r#"realtime session failed: {"error":"This chat stays."}"#,
-                "This chat stays.",
-            ),
-            ("no microphone", "no microphone"),
-            ("odd {", "odd {"),
-        ] {
-            assert_eq!(super::user_facing_realtime_error(raw), shown);
-        }
+    }
+
+    /// The daemon's words for a chat that stays on its owner's own computers.
+    #[test]
+    fn a_refused_voice_chat_says_why_and_what_to_do() {
+        let why = "This chat stays on your own computers, and a voice chat would leave them. \
+                   Choose a hosted model to let it.";
+        let answer = json!({ "error": why }).to_string();
+        let shown = crate::daemon::concise_error(&answer);
+        assert_eq!(super::user_facing_realtime_error(&shown), why);
     }
 
     #[test]

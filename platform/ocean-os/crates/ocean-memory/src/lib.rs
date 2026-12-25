@@ -25,7 +25,10 @@ mod lifecycle;
 mod notes;
 mod text_index;
 pub use lifecycle::{MemoryEdit, NoteSource, RetainedFact, MAX_FACT_CHARS, MAX_FACT_ID_BYTES};
-pub use notes::{Doubt, FoundNote, ListedNote, NoteQuery, NoteReach, Retained, MAX_WORDS};
+pub use notes::{
+    is_in_folder, lessons_in, Candidates, Doubt, FoundNote, ListedNote, NoteQuery, NoteReach,
+    Retained, MAX_WORDS,
+};
 use std::path::Path;
 
 use ocean_context::{ClaimEvent, ClaimStatus, Provenance};

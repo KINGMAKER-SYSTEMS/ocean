@@ -105,6 +105,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
   | `surface` | macOS | Surface | web bundle, proxy and desktop app |
   | `build-ocean`, `build-surface` | Linux | always | the required checks `Build Ocean` and `Build Surface` |
 
+- `daemon` and `packages` install `bubblewrap`: the tests of ocean-spawn's walls build
+  real sandboxes. Their attacks run only where `GITHUB_ACTIONS` is set.
 - GitHub runs five Mac jobs at a time for the whole organization, and this one
   takes about 17 minutes. So `scope` asks for it only when a change touches the
   Swift integrations, ocean-hands, ocean-spawn, ocean-walker or the workspace's

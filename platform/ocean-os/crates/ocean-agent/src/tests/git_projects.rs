@@ -1,8 +1,8 @@
 //! A Git repository in which somebody chats is a project.
 
 use super::*;
-use crate::git_project::{GitProjects, Place};
-use std::{fs, sync::Mutex, time::Duration};
+use crate::dead_disk::DeadDisk;
+use std::{fs, time::Duration};
 
 pub(super) struct Fixture {
     pub(super) temp: tempfile::TempDir,
@@ -304,70 +304,75 @@ fn a_list_looks_at_a_folder_once_and_one_chat_looks_again() {
     assert_eq!(in_a_list().unwrap(), moved);
 }
 
-static DISK: Mutex<()> = Mutex::new(());
-
-/// A folder on a disk that does not answer while somebody holds [`DISK`].
-fn look_at(folder: &str) -> Place {
-    if folder.contains("/dead") {
-        drop(DISK.lock());
-    }
-    Place::look_at(folder)
-}
-
-/// Whoever is the first to ask waits a few seconds, and nobody loses a project that is on
-/// another disk. The one that is there can be removed.
+/// Only the first to ask wait for a disk that does not answer, and nobody loses a project
+/// that is on another one, not even in the folder beside. The one that is there can be
+/// removed.
 #[tokio::test]
 async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
     let mut fixture = super::saved_notes::with_store();
     fixture.repository("app", Some("https://example.com/team/app"));
     fixture.worktree("app", "linked");
-    fixture.repository("dead", None);
-    for folder in ["dead/one", "dead/two", "dead/three"] {
-        fs::create_dir(fixture.path(folder)).unwrap();
+    for name in ["other", "dead", "dead-1", "dead-2", "dead-3", "fresh"] {
+        fixture.repository(name, None);
+    }
+    for folder in ["linked", "other", "dead-1", "dead-2", "dead-3"] {
         fixture.chat(folder, 1);
     }
-    fixture.chat("linked", 2);
     let app = fixture.register("app");
     let dead = fixture.register("dead");
-    fixture.runtime.git_projects = GitProjects::with(look_at);
+    // As after a start, when nobody has looked at anything.
+    fixture.runtime.git_projects = Default::default();
     let runtime = &fixture.runtime;
-    assert!(runtime.notes_in(&fixture.path("dead")).await.is_some());
-    let does_not_answer = DISK.lock().unwrap();
-    let in_time = |limit: u64, begun: std::time::Instant| {
-        let took = begun.elapsed();
-        assert!(took < Duration::from_secs(limit), "{took:?}");
-    };
+    assert_eq!(fixture.listed().len(), 6);
 
-    let begun = std::time::Instant::now();
+    let disk = DeadDisk::with("/dead");
+    let looks = || disk.looks().0;
     let linked = fixture.path("linked");
-    assert_eq!(runtime.owning_project_for_root(&linked), Some(app.clone()));
-    in_time(6, begun);
-    // From now on nobody waits for this folder.
-    let begun = std::time::Instant::now();
+    let owner = runtime.owning_project_for_root(&linked);
+    assert_eq!(owner, Some(app.clone()));
+    assert_eq!(looks(), 1, "only the registered one is of interest");
     assert!(runtime.notes_in(&linked).await.is_some());
+    assert!(runtime.notes_in(&fixture.path("fresh")).await.is_some());
     assert!(runtime.notes_in(&fixture.path("dead")).await.is_none());
     fixture.belongs_to("app", &app);
-    in_time(3, begun);
+    assert_eq!(looks(), 1, "nobody waits for it again");
 
-    // Of several folders beside one that hangs only one is asked.
-    let begun = std::time::Instant::now();
-    let listed = fixture.listed();
-    assert_eq!(listed.len(), 2, "{listed:?}");
-    in_time(6, begun);
-    let begun = std::time::Instant::now();
-    assert!(runtime.notes_in(&fixture.path("dead/two")).await.is_none());
-    let note = runtime.save_memory("Lemons.", Some(Path::new(&fixture.path("dead/two"))));
+    // Nobody knows that the others there are gone.
+    for _ in 0..2 {
+        assert_eq!(fixture.listed().len(), 6);
+        assert_eq!(looks(), 4);
+    }
+    let folder = fixture.path("dead");
+    let note = runtime.save_memory("Lemons.", Some(Path::new(&folder)));
     assert!(note.unwrap_err().to_string().contains("does not answer"));
     assert!(runtime.delete_project(dead.id).unwrap());
     assert_eq!(runtime.list_projects().unwrap(), [app]);
-    in_time(3, begun);
+    assert_eq!(looks(), 4);
 
-    drop(does_not_answer);
+    drop(disk);
     let is_back = async || {
-        while runtime.notes_in(&fixture.path("dead/one")).await.is_none() {
+        while runtime.notes_in(&folder).await.is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let is_back = tokio::time::timeout(Duration::from_secs(20), is_back());
+    let is_back = tokio::time::timeout(Duration::from_secs(60), is_back());
     is_back.await.expect("the disk answers again");
+}
+
+/// Each folder of a slow disk answers before anybody would lose patience with it.
+#[test]
+fn many_folders_of_a_slow_disk_are_looked_at_side_by_side() {
+    let fixture = Fixture::new();
+    let names: Vec<_> = (0..40)
+        .map(|n| fixture.path(&format!("slow-{n}")))
+        .collect();
+    for name in &names {
+        fs::create_dir(name).unwrap();
+    }
+    let disk = DeadDisk::slow("/slow-", Duration::from_millis(50));
+    let found = fixture.runtime.folders(names.clone());
+    assert_eq!(found.len(), names.len());
+    let (looks, at_once) = disk.looks();
+    assert_eq!(looks, names.len());
+    assert!(at_once > 1, "one after the other");
 }
