@@ -11,6 +11,8 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
+mod owner;
+
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -34,6 +36,7 @@ use ocean_observatory::{
 };
 use tokio::sync::mpsc;
 
+pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
@@ -43,6 +46,9 @@ pub(super) struct DaemonHealth {
     _health: HealthResponse,
     pub revision: Option<String>,
     pub release: Option<String>,
+    /// Whether it has the web app that a connected device opens.
+    #[serde(default)]
+    pub web_app: bool,
 }
 
 /// Submission certainty matters because a turn may contain side-effecting
@@ -75,6 +81,9 @@ pub struct DaemonClient {
     /// a wedged daemon, but normal turns return as soon as they are accepted and
     /// continue over SSE.
     turn_http: reqwest::Client,
+    /// Follows no proxy and no redirect, for what carries the owner's key.
+    pub(super) direct: reqwest::Client,
+    pub(super) owner_key: PathBuf,
     base: String,
 }
 
@@ -95,9 +104,18 @@ impl DaemonClient {
             .timeout(Duration::from_secs(1800))
             .pool_max_idle_per_host(0)
             .build()?;
+        let direct = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .build()?;
+        let config =
+            ocean_providers::default_config_dir().unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
+            direct,
+            owner_key: config.join(ocean_providers::OPERATOR_KEY_FILE),
             base: base_url.trim_end_matches('/').to_string(),
         })
     }
@@ -1786,50 +1804,18 @@ impl DaemonClient {
             .map_err(|_| "The daemon returned invalid download progress.".to_owned())
     }
 
-    /// Preloading uses the local daemon's operator key, kept off proxies and redirects.
+    /// Preloading uses the owner's key.
     pub async fn load_model(&self, route: &str) -> Result<(), String> {
-        let dir = ocean_providers::default_config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from(".ocean-rs"));
-        self.load_model_with_key_file(route, dir.join(ocean_providers::OPERATOR_KEY_FILE))
+        let body = serde_json::json!({ "route": route });
+        let limit = Duration::from_secs(20);
+        let response = self
+            .owner(reqwest::Method::POST, "/v1/models/load", Some(&body), limit)
             .await
-    }
-
-    async fn load_model_with_key_file(
-        &self,
-        route: &str,
-        key_file: std::path::PathBuf,
-    ) -> Result<(), String> {
-        let url = reqwest::Url::parse(&format!("{}/v1/models/load", self.base))
-            .map_err(|_| "Invalid daemon address.".to_owned())?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        if !loopback || !matches!(url.scheme(), "http" | "https") {
-            return Err("Loading requires a local Ocean daemon.".into());
-        }
-        let key =
-            tokio::task::spawn_blocking(move || ocean_providers::read_operator_key(&key_file))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or("Could not read the local Ocean operator key.")?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| "Could not create the model load request.")?;
-        let response = client
-            .post(url)
-            .header("x-ocean-operator", key)
-            .json(&serde_json::json!({ "route": route }))
-            .send()
-            .await
-            .map_err(|_| "Could not reach the daemon to load the model.")?;
+            .map_err(|error| match error {
+                OwnerError::Elsewhere => "Loading requires a local Ocean daemon.",
+                OwnerError::NoKey => "Could not read the local Ocean operator key.",
+                _ => "Could not reach the daemon to load the model.",
+            })?;
 
         use reqwest::StatusCode;
         // The conflict body can include endpoint-controlled names. Map status
@@ -3072,8 +3058,9 @@ pub(crate) mod tests {
         let key = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(key.path(), "test-operator-key").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
+        let mut client =
             DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        client.owner_key = key.path().to_owned();
         let route = "mesh/glm-4.7-flash@studio";
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -3112,10 +3099,7 @@ pub(crate) mod tests {
                 .unwrap();
         });
 
-        client
-            .load_model_with_key_file(route, key.path().to_owned())
-            .await
-            .unwrap();
+        client.load_model(route).await.unwrap();
         server.await.unwrap();
     }
 

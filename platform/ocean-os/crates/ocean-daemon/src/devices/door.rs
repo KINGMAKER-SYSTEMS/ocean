@@ -205,6 +205,18 @@ impl Door {
         })
     }
 
+    /// This computer as Tailscale names it now, and whether the door is open under
+    /// that name.
+    pub(super) async fn look(&self) -> Result<Value, ApiError> {
+        let computer = self.tailnet.computer().await?;
+        let open = &self.now().open;
+        Ok(json!({
+            "on": open.as_ref().is_some_and(|open| open.computer == computer),
+            "address": computer.address,
+            "sign_in": computer.sign_in,
+        }))
+    }
+
     /// Open the door if it was open when Ocean stopped.
     pub(crate) async fn reopen(&self, state: &AppState) {
         let _change = self.change.lock().await;

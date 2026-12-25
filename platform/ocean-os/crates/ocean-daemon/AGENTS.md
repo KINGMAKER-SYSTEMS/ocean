@@ -110,6 +110,10 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `Devices::remove` first takes the entry out of the list and then cancels the
   device's token. It holds the lock that `Devices::check` takes, so no request
   can get a token in between.
+- `GET /v1/devices/access` shows the name that opening the door makes public, before
+  the owner agrees to it. It must not change anything.
+- A refusal that the owner reads has a sentence (`ApiError::saying`), which the
+  terminal shows as it is.
 - The door is a listener of its own on `127.0.0.1:4783`. Only the owner opens it,
   with `POST /v1/devices/access`. A start opens it again only if
   `device-door.json` in the config directory says that it was open. That file is

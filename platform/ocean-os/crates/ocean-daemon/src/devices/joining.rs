@@ -9,6 +9,7 @@ use std::{
 };
 
 use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::sha256;
@@ -36,6 +37,8 @@ struct Attempt {
     /// The chat the device opens once it is in.
     open: Option<Uuid>,
     ends: Instant,
+    /// The same moment for a person. It also tells this code from any other.
+    ends_at: DateTime<Utc>,
     /// The device that used the code up.
     request: Option<Request>,
 }
@@ -86,6 +89,7 @@ impl Joining {
                 code,
                 open,
                 ends: now + LIFETIME,
+                ends_at: Utc::now() + LIFETIME,
                 request: None,
             }),
             wrong: Vec::new(),
@@ -145,6 +149,14 @@ impl Joining {
             .open
     }
 
+    /// When the code ends that a device can still use, or that has a device
+    /// waiting.
+    pub(super) fn ends_at(&mut self, now: Instant) -> Option<DateTime<Utc>> {
+        let attempt = self.current(now)?;
+        let answered = attempt.request.as_ref().and_then(|request| request.answer);
+        answered.is_none().then_some(attempt.ends_at)
+    }
+
     /// The device that waits for the owner's answer.
     pub(super) fn waiting(&mut self, now: Instant) -> Option<&Request> {
         let request = self.current(now)?.request.as_ref()?;
@@ -181,7 +193,8 @@ impl Joining {
         let request = self.unanswered(id, now)?;
         if request.number != number {
             request.answer = Some(Answer::Refused);
-            return Err(ApiError::forbidden("wrong_number"));
+            return Err(ApiError::forbidden("wrong_number")
+                .saying("That was not the number, so the request is closed."));
         }
         let saved = save(request)?;
         request.answer = Some(Answer::Connected);
@@ -193,8 +206,9 @@ impl Joining {
         let request = attempt.and_then(|attempt| attempt.request.as_mut());
         match request.filter(|request| request.id == id) {
             Some(request) if request.answer.is_none() => Ok(request),
-            Some(_) => Err(ApiError::conflict("already_answered")),
-            None => Err(ApiError::not_found("request_ended")),
+            Some(_) => Err(ApiError::conflict("already_answered")
+                .saying("This device has already got its answer.")),
+            None => Err(ApiError::not_found("request_ended").saying("The device no longer waits.")),
         }
     }
 

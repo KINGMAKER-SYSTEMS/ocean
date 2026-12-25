@@ -1047,7 +1047,10 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route("/v1/devices", get(devices::routes::list))
-        .route("/v1/devices/access", post(devices::routes::access))
+        .route(
+            "/v1/devices/access",
+            get(devices::routes::look).post(devices::routes::access),
+        )
         .route(
             "/v1/devices/codes",
             post(devices::routes::make_code).delete(devices::routes::cancel_code),
@@ -2270,6 +2273,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/mcp/servers",
         "POST /v1/debug/{operation}",
         "GET /v1/devices",
+        "GET /v1/devices/access",
         "POST /v1/devices/access",
         "POST /v1/devices/codes",
         "DELETE /v1/devices/codes",
@@ -2472,6 +2476,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/mcp/servers",
             "POST /v1/debug/{operation}",
             "GET /v1/devices",
+            "GET /v1/devices/access",
             "POST /v1/devices/access",
             "POST /v1/devices/codes",
             "DELETE /v1/devices/codes",

@@ -1126,6 +1126,7 @@ POST   /v1/hub/model-stream           relay one model stream through this daemon
 
 # Connected devices (X-Ocean-Operator)
 GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+GET    /v1/devices/access                 the name this computer has for devices, or what is in the way; changes nothing
 POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
 POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
 DELETE /v1/devices/codes                  end the code or the waiting request
@@ -1269,6 +1270,45 @@ Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the opera
 
 ### Connected devices
 
+#### Connect a phone or laptop
+
+You can use Ocean on this computer from your phone or from another laptop. Both
+need [Tailscale](https://tailscale.com/download), a private network between your own
+devices, signed in with the same account as on this computer.
+
+1. Type `/connect` in the terminal of the computer Ocean runs on, also over ssh. The
+   first time Ocean asks whether it may turn phone access on. The computer's name in
+   Tailscale then appears in a public list of certificates. If you do not want that
+   name there, say no and rename the computer in Tailscale first.
+2. Scan the QR code with the phone's camera. On a laptop open the address and type the
+   code. A code works once, for ten minutes, and a new one ends it. A small window has
+   no room for the QR code; make it taller or type the address.
+3. The device shows a number. Type it on the computer, choose what the device may do
+   and give it a name. The device then opens the chat that you typed `/connect` in.
+
+There are two choices. With "read and approve" the device sees all chats and rooms,
+answers approvals and can stop work. With "read, approve and send" it can also write to
+agents, and whoever can do that can have any command run on this computer. Give that
+only to a device that nobody else uses.
+
+`/devices` shows every connected device, what it may do, its last use and its end.
+There you let one send or stop it from sending, remove it, or turn phone access off for
+all. Turning access off keeps the list, so the devices work again after the next
+`/connect`.
+
+If you lose a device, remove it in `/devices`. It is cut off at once, and the chat turns
+that it started stop. Then remove it from your network in Tailscale as well, which you
+can do in any browser. Removing it does not take back what it approved or wrote before.
+[Below](#what-ends-with-a-device) is exactly what stops and what goes on.
+
+The computer has to be on, with Ocean and Tailscale running. If nothing starts Ocean
+after a restart of the computer, open it once; `/connect` says so when that is the case.
+
+`/beam` opens `/connect`. If `OCEAN_SURFACE_URL` names a web proxy that you publish
+yourself, it copies the chat's address there and shows its QR code instead.
+
+#### The door
+
 Connected devices reach Ocean through a door of their own: port 4783 of this
 computer, over your private Tailscale network. The door is closed until you open
 it.
@@ -1323,8 +1363,14 @@ address of this computer. Therefore a TikTok or Instagram card is only a link on
 connected device, YouTube offers a link in place of its player, and there are no maps
 or calls.
 
+`GET /v1/devices/access` answers with the address and the sign-in that opening the door
+would give, or with what is in the way, and changes nothing. Its `on` is true only if the
+door is open under that name.
+
+#### Joining
+
 Ocean keeps a list of the devices that may come in. A device joins with a
-one-time code and a yes from the owner:
+one-time code and a yes from the owner. `/connect` does this for you:
 
 1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
    ten minutes. A new code ends the one before it.
@@ -1334,6 +1380,9 @@ one-time code and a yes from the owner:
    first, as the page says: the app there does not share Safari's sign-in.
 3. The owner types the number that the device shows in
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
+
+`code_ends_at` in `GET /v1/devices` belongs to the code that is open or has a device
+waiting. It is a different one for each code, so a window sees when its own is over.
 
 A device that is not connected gets to `/connect` from every page of the app.
 
@@ -1352,6 +1401,8 @@ change a chat's model, title or goal, upload files to rooms and use speech
 run on this computer. A device without `send` gets `403` with
 `"error": "device_may_not_send"`, and the reason it gives with a deny does not
 reach the agent. Everything else is refused, the owner's routes above all.
+
+#### What ends with a device
 
 A device ends 90 days after it joined, or after 30 days without use.
 `DELETE /v1/devices/{device}` ends it at once:
