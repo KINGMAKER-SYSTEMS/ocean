@@ -1241,6 +1241,23 @@ class OceanSubagentTests(unittest.TestCase):
             )
             self.assertIn("elapsed-time ceiling", manager.store.get(run["run_id"])["error"])
 
+    def test_a_poll_that_read_before_a_cancellation_does_not_undo_it(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            manager = self.manager(root, daemon)
+            run = self.unwatched_run(manager, root)
+            read = module.DaemonClient.request_status
+
+            def read_then_cancel(client, request_id):
+                request = read(client, request_id)
+                manager.cancel({"run_id": run["run_id"]})
+                return request
+
+            with mock.patch.object(manager, "_start_watchdog"), mock.patch.object(
+                module.DaemonClient, "request_status", read_then_cancel
+            ):
+                self.assertEqual(manager.refresh(run["run_id"])["status"], "cancelling")
+            self.assertEqual(manager.store.get(run["run_id"])["status"], "cancelling")
+
     def test_cancel_acknowledgement_over_real_stdio(self):
         with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
             manager = self.manager(root, daemon)
