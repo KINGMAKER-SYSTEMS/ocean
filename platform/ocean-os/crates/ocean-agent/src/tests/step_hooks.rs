@@ -333,7 +333,13 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
     let settings = "[[hooks.Stop]]\ncommand = '/bin/sh'\n\
                     args = ['-c', 'cat >> stops; echo test it >&2; exit 2']\n";
     let fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);
-    let response = fixture.prompt("go", None).await;
+    let mut request = fixture.request("go", None);
+    request.images = Some(vec![ocean_core::PromptImage {
+        mime_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    }]);
+    let turn = fixture.runtime.prompt(request, PromptControl::yolo(true));
+    let response = turn.await;
     assert!(response.ok, "{}", response.stderr);
     assert_eq!(response.model_rounds, 5);
     let wants = "because a hook of the owner says:\ntest it\n[end hook context]";
@@ -370,6 +376,8 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
         .iter()
         .filter(|message| session::is_request(message));
     assert_eq!(requests.count(), 1);
+    let pictures = serde_json::to_string(&messages).unwrap();
+    assert_eq!(pictures.matches("iVBORw0KGgo=").count(), 1);
 }
 
 #[tokio::test]
