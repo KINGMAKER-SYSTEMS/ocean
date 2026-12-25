@@ -896,7 +896,7 @@ scope stays inert until a separate enable ([operator ruling of 2026-12-15](2026-
 ## 15. Exact HTTP and CLI contract
 
 All JSON request types deny unknown fields. Mutations include
-`expected_state_revision`; the CLI obtains it from list/inspect and never
+`expected_state_revision`; the CLI obtains it from list and never
 silently retries a conflict. Errors use
 `{"ok":false,"mutation":{"operation_id":"<uuid>","committed":false,"state_revision":N},"error":{"code":"<closed-code>","message":"<fixed-safe-text>"}}`
 and never include secret values or raw Git/stderr output. `"retryable":true` in
@@ -953,8 +953,10 @@ Every applied mutation returns the same post-commit envelope:
 
 HTTP `200` means reconciliation required by the operation is complete. HTTP
 `202` means a coherent registry commit succeeded but startup reconciliation or
-reap remains `pending|blocked`; it is never encoded as a pre-commit error and the
-committed revision is immediately authoritative. If the irreversible commit
+reap remains `pending|blocked`; it is never encoded as a pre-commit error and
+the committed revision is immediately authoritative. A removal whose files could
+not all be deleted answers `202` with `reap:"pending"`; the next recovery
+retries them. If the irreversible commit
 point was crossed but journal-proven roll-forward cannot restore a coherent
 four-file generation, HTTP `500` uses
 `{"ok":false,"mutation":{"operation_id":"<uuid>","committed":true,"state_revision":9},"error":{"code":"registry_recovery_required","message":"extension registry recovery is required"}}`.
@@ -1098,10 +1100,11 @@ those tests. A later slice may not be smuggled into an earlier review boundary.
 **Canonical monorepo status (2026-12-23):** A1–A2b are accepted here. A3a
 implementation is present in public source, but its slice remains unaccepted;
 A3a is the next acceptance gate. Of A3b, startup recovery, the list and status
-reads, revision-serialized reconciliation, and the install, trust, enable and
-disable routes are present; the update and remove routes and the CLI mutations
-are not. A3b–A5 remain unaccepted and require their own public implementation,
-review, checks, and operator acceptance.
+reads, revision-serialized reconciliation, and the routes and CLI commands of
+all six local changes are present. The local part of the A5 gate runs in the
+required checks, and [its evidence](2026-12-25-ocean-extension-stage-a-evidence.md)
+names the test for each rule of §19 and each step of §20. A3b–A5 remain unaccepted
+and require their own public implementation, review, checks, and operator acceptance.
 
 ## 19. Acceptance matrix and precise test gates
 

@@ -912,14 +912,15 @@ target.
   by package. Only list answers a registry held by a writer with 503
   `extension_state_busy` and `retryable: true`; inspect and doctor keep their
   accepted error answers.
-- `POST /v1/extensions/install` and `POST /v1/extensions/{id}/trust`, `/enable`
-  and `/disable` are the only routes that change extensions, and only a terminal
-  on this machine may use them: they need the operator key, a loopback peer, a
-  loopback `Host` and no mark of a relaying proxy. A plain TCP forward leaves none,
-  so behind one only the key decides. `main` serves the router with
-  `into_make_service_with_connect_info` for that; without a known peer they
-  refuse. After a commit the answer waits for the supervisor: 200 when its
-  services are as committed, otherwise 202. `AppState::extension_changes` tracks
+- `POST /v1/extensions/install`, `POST /v1/extensions/{id}/trust`, `/enable`,
+  `/disable` and `/update`, and `DELETE /v1/extensions/{id}` are the only routes
+  that change extensions, and only a terminal on this machine may use them: they
+  need the operator key, a loopback peer, a loopback `Host` and no mark of a
+  relaying proxy. A plain TCP forward leaves none, so behind one only the key
+  decides. `main` serves the router with `into_make_service_with_connect_info`
+  for that; without a known peer they refuse. After a commit the answer waits
+  for the supervisor: 200 when its services are as committed and a removed
+  package's files are gone, otherwise 202. `AppState::extension_changes` tracks
   every change. A client that hangs up does not end one, and
   `stop_extension_host` waits up to 10 s for them while it stops the services.
 - Recursive package hashing keeps its 64 KiB read buffer on the heap. Preserve

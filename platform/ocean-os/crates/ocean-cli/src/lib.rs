@@ -38,7 +38,7 @@ pub enum Command {
     Sessions,
     /// Print one session as JSON.
     Session { id: SessionId },
-    /// Author subprocess tool plugins or inspect daemon-owned extension state.
+    /// Author subprocess tool plugins, or show and change the daemon's extensions.
     Extension {
         #[command(subcommand)]
         subcmd: extension::ExtensionCmd,
@@ -101,6 +101,7 @@ pub fn run(
         match command {
             Command::Doctor(args) => return doctor::run(&daemon, revision, args).await,
             Command::Agents { subcmd } => return agents::run(subcmd),
+            Command::Extension { subcmd } => return extension::run(&daemon, subcmd).await,
             Command::Restore(args) => restore::run(args),
             Command::Hooks { command } => hooks::run(command),
             Command::Mcp { command } => mcp::run(&daemon, command).await,
@@ -109,7 +110,6 @@ pub fn run(
             Command::Prompt(args) => prompt::run(&daemon, args).await,
             Command::Sessions => sessions::list(&daemon).await,
             Command::Session { id } => sessions::show(&daemon, id).await,
-            Command::Extension { subcmd } => extension::run(&daemon, subcmd).await,
             Command::Onboard(args) => onboard::run(&daemon, args).await,
         }
         .map(|()| ExitCode::SUCCESS)
