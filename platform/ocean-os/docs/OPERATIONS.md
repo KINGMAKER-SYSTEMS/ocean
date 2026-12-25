@@ -865,14 +865,18 @@ These kinds are deleted by Ocean itself:
 | Downloads of private browsers | after 7 days |
 | Private browsers | when they close, or at the next start after a crash |
 | Long results of tools (`artifacts`) | after a day |
-| Programs of the updater | by the updater, all but the newest four |
-| Source and build of the updater (`~/.local/share/ocean-daemon`) | the build, when the limit is reached |
+| Programs of the updater, and their source (`~/.local/share/ocean-daemon`) | by the updater, all but the newest four programs |
+| Build of the updater (the `target` folders in that source) | when the limit is reached |
 | Logs | beyond 120 MB |
 
 Together they may take up 10 GB. When they need more, the daemon deletes the build of
-the updater, unless an update runs; the next one starts from the source. If that is
-not enough, everything older than 7 days goes, then 3 days, one day, 6 hours and one
-hour, and it stops as soon as the rest fits. What was written to the undo record less
+the updater; the next update starts from the source. If that is not enough, everything
+older than 7 days goes, then 3 days, one day, 6 hours and one hour, and it stops as
+soon as the rest fits. The build stays while an update runs. Nothing else goes for it
+then: `problems` has `storage-limit` until a later look deletes it. If the code stays
+although no update runs, a power failure can have left the updater's lock behind, which
+also stops all updates; delete the empty folder
+`~/.local/libexec/ocean-daemon/update/.lock`. What was written to the undo record less
 than an hour ago gives its space back an hour later. Another limit, in GB, goes into
 `<config_dir>/ocean.toml` and counts from the next start:
 

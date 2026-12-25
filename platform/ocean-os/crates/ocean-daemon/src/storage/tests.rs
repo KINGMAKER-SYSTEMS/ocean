@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use ocean_core::{RequestId, SessionId};
@@ -122,24 +122,43 @@ impl Ocean {
         self.keeper.places.state.join("undo/project.git")
     }
 
+    /// Git in the undo record.
+    fn git(&self, arguments: &[&str], input: Stdio) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(self.undo_repository())
+            .args(arguments)
+            .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "Ocean")))
+            .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_EMAIL"), "ocean")))
+            .stdin(input)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Adds a call to the undo record that wrote so many small files.
+    fn record_small_files(&self, files: usize) {
+        let began = Utc::now().timestamp_millis();
+        let mut call = format!("commit refs/undo/a/b/{began}\ncommitter Ocean <ocean> 0 +0000\n");
+        call += "data 2\n{}\n";
+        for number in 0..files {
+            call += &format!("M 100644 inline {number}\ndata 6\n{number:06}\n");
+        }
+        let file = self.folder.path().join("call");
+        fs::write(&file, call).unwrap();
+        let input = fs::File::open(&file).unwrap();
+        self.git(&["fast-import", "--quiet"], input.into());
+        fs::remove_file(file).unwrap();
+    }
+
     /// Gives it an undo record with calls that wrote so many files of [`FILE`] bytes, so
     /// long ago.
     fn record_undo(&mut self, calls: &[(usize, Duration)]) {
         let folder = self.keeper.places.state.join("undo");
         self.keeper.undo = Some(UndoStore::open(&folder, self.folder.path(), &[]).unwrap());
         let repository = self.undo_repository();
-        let git = |arguments: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .args([&repository])
-                .args(arguments)
-                .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "Ocean")))
-                .envs(["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_EMAIL"), "ocean")))
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{arguments:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
+        let git = |arguments: &[&str]| self.git(arguments, Stdio::null());
         fs::create_dir_all(&repository).unwrap();
         git(&["init", "-q", "--bare"]);
         let file = self.folder.path().join("noise");
@@ -299,6 +318,25 @@ async fn what_the_undo_record_can_free_saves_younger_data() {
     assert!(!ocean.is_over());
 }
 
+/// Git keeps an index beside its packs, which is large when the files are small.
+#[tokio::test]
+async fn a_packed_undo_record_has_nothing_to_free() {
+    let mut ocean = Ocean::new(temporary(), u64::MAX);
+    ocean.record_undo(&[(1, HOUR * 2)]);
+    ocean.record_small_files(10_000);
+    let undo = ocean.keeper.undo.as_ref().unwrap();
+    undo.pack().await.unwrap();
+    ocean.keeper.look().await;
+    ocean.keeper.limit = Some(ocean.limited() - FILE / 2);
+    let build = ["CACHEDIR.TAG", "build-of-the-updater"];
+    assert_eq!(ocean.deleted().await, build);
+
+    ocean.keeper.limit = Some(ocean.limited() - 1);
+    assert_eq!(ocean.deleted().await, ["copy-1.gz"]);
+    assert!(!ocean.is_over());
+    assert_eq!(ocean.deleted().await, [""; 0]);
+}
+
 /// Git needs room to pack, and may have none.
 #[tokio::test]
 async fn an_undo_record_that_cannot_be_packed_leaves_it_to_the_others() {
@@ -361,6 +399,28 @@ async fn nothing_that_is_protected_goes_however_low_the_limit() {
     assert!(ocean.is_over());
     let problems = ocean.keeper.report.problems();
     assert!(problems.contains(&"storage-limit"), "{problems:?}");
+}
+
+#[tokio::test]
+async fn nothing_goes_for_a_build_that_an_update_still_uses() {
+    let mut ocean = Ocean::new(temporary(), u64::MAX);
+    ocean.keeper.look().await;
+    let all = ocean.limited();
+    let lock = ocean.folder.path().join(PROGRAMS).join("update/.lock");
+    fs::create_dir(&lock).unwrap();
+
+    ocean.keeper.limit = Some(all - FILE / 2);
+    assert_eq!(ocean.deleted().await, [""; 0]);
+    assert!(ocean.is_over());
+    // Without the build there is still too much, but the copy of ten days ago is enough.
+    ocean.keeper.limit = Some(all - 4 * FILE - FILE / 2);
+    assert_eq!(ocean.deleted().await, ["copy-1.gz"]);
+    assert!(ocean.is_over());
+
+    fs::remove_dir(&lock).unwrap();
+    let build = ["CACHEDIR.TAG", "build-of-the-updater"];
+    assert_eq!(ocean.deleted().await, build);
+    assert!(!ocean.is_over());
 }
 
 #[test]

@@ -559,9 +559,10 @@ target.
   step by step. It deletes only through the clean-up of each part (`Jobs::clean_up_read`,
   `UndoStore::shorten`, `snapshot::remove_before`, ...), which knows what may never
   go; a new part needs such a function. The undo record is packed once at the end of a
-  look, because Git frees nothing that an earlier pack has just written. The build of the updater goes first, under the
-  updater's own lock and only with Cargo's `CACHEDIR.TAG`. Without a usable `[storage]`
-  nothing is deleted. `status::problems` is the one list of codes, for `/health` too.
+  look, because Git frees nothing that an earlier pack has just written. The build of
+  the updater goes first, under the updater's own lock and only with Cargo's
+  `CACHEDIR.TAG`. While an update holds that lock, the build counts as free, so that
+  nothing else goes for it. Without a usable `[storage]` nothing is deleted. `status::problems` is the one list of codes, for `/health` too.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon storage` and
   `--test status`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.

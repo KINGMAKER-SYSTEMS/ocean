@@ -18,6 +18,11 @@ pub const LOW_DISK: u64 = 5 * GB;
 /// builds them.
 pub const PROGRAMS: &str = ".local/libexec/ocean-daemon";
 pub const BUILD: &str = ".local/share/ocean-daemon";
+/// Below [`BUILD`]: where Cargo builds, and what the daemon calls it while it deletes it.
+pub const TARGETS: [(&str, &str); 2] = [
+    ("src/platform/ocean-os/target", "old-build-daemon"),
+    ("src/apps/ocean-surface/target", "old-build-web"),
+];
 /// Below the home folder: what the installers of the browser pool and of the Whisper
 /// server download and make.
 const INSTALLED: &str = ".local/share/ocean";
@@ -96,12 +101,12 @@ impl Part {
             ),
             Self::ToolResults => ("long results of tools", "Ocean, after a day", true),
             Self::Programs => (
-                "Ocean's programs",
-                "the updater, all but the newest four",
+                "Ocean's programs and their source",
+                "the updater, all but the newest four programs",
                 true,
             ),
             Self::Build => (
-                "the source and the build of the updater",
+                "the build of the updater",
                 "Ocean, when the limit is reached",
                 true,
             ),
@@ -265,7 +270,6 @@ fn parts(places: &Places, home: Option<&Path>) -> Vec<(Part, PathBuf)> {
         (Part::Undo, state.join("undo")),
         (Part::Downloads, state.join("browser-files")),
         (Part::Logs, state.join("logs")),
-        (Part::Programs, state.join("delete-guard")),
     ];
     parts.extend(places::jobs(state, config).map(|jobs| (Part::Jobs, jobs)));
     for (part, database) in [
@@ -284,12 +288,20 @@ fn parts(places: &Places, home: Option<&Path>) -> Vec<(Part, PathBuf)> {
     if let Some(home) = home {
         parts.push((Part::Programs, home.join(PROGRAMS)));
         parts.push((Part::Programs, home.join(".local/libexec/ocean-tui")));
-        parts.push((Part::Build, home.join(BUILD)));
+        let build = home.join(BUILD);
+        for (target, old) in TARGETS.map(|(target, old)| (build.join(target), build.join(old))) {
+            if is_from_cargo(&target) {
+                parts.push((Part::Build, target));
+            }
+            parts.push((Part::Build, old));
+        }
+        parts.push((Part::Programs, build));
         let installed = home.join(INSTALLED);
         parts.push((Part::BrowserPool, installed.join("colima")));
         parts.push((Part::BrowserPool, installed.join("browser-pool")));
         parts.push((Part::Speech, installed.join("whisper")));
     }
+    parts.push((Part::Programs, state.join("delete-guard")));
     let restored = |name: &str| name.starts_with("replaced-") || name.starts_with("restored-");
     let browser = |name: &str| name.starts_with(PRIVATE_BROWSER);
     parts.extend(named(state, restored).map(|path| (Part::Restored, path)));
@@ -299,6 +311,14 @@ fn parts(places: &Places, home: Option<&Path>) -> Vec<(Part, PathBuf)> {
     parts.push((Part::Other, config.clone()));
     parts.push((Part::Other, state.clone()));
     parts
+}
+
+/// Whether Cargo made this folder, and no link leads to it.
+pub fn is_from_cargo(target: &Path) -> bool {
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+    let is_folder = target.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    let tag = fs::read_to_string(target.join("CACHEDIR.TAG"));
+    is_folder && tag.is_ok_and(|tag| tag.starts_with(TAG))
 }
 
 fn named(folder: &Path, wanted: impl Fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
@@ -369,10 +389,17 @@ mod tests {
         }
         write(&places::jobs(&state, &config).unwrap(), "1-0a1b2c3d/out");
         write(home, ".local/libexec/ocean-daemon/ocean-daemon-1");
-        write(
-            home,
-            ".local/share/ocean-daemon/src/platform/ocean-os/target/x",
-        );
+        for name in [
+            "src/README.md",
+            "src/platform/ocean-os/target/x",
+            "src/apps/ocean-surface/target/not-from-cargo",
+            "old-build-web/x",
+        ] {
+            write(&home.join(BUILD), name);
+        }
+        let target = home.join(BUILD).join(TARGETS[0].0);
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+        fs::write(target.join("CACHEDIR.TAG"), tag).unwrap();
         for name in [
             "colima/_lima/_disks/ocean-browsers/datadisk",
             "browser-pool/seeds/a/Cookies",
@@ -389,7 +416,7 @@ mod tests {
         let expected = [
             (Part::Agents, 1),
             (Part::BrowserPool, 2),
-            (Part::Build, 1),
+            (Part::Build, 2),
             (Part::Chats, 2),
             (Part::Copies, if cfg!(unix) { 1 } else { 2 }),
             (Part::Downloads, 1),
@@ -400,7 +427,7 @@ mod tests {
             (Part::Other, 2),
             (Part::OtherOceans, 2),
             (Part::PrivateBrowsers, 1),
-            (Part::Programs, 2),
+            (Part::Programs, 4),
             (Part::Restored, 1),
             (Part::Rooms, 3),
             (Part::SharedBrowser, 1),
@@ -410,9 +437,13 @@ mod tests {
         ];
         assert_eq!(files(&spaces), expected);
         assert!(spaces.is_sorted_by(|a, b| a.bytes >= b.bytes));
-        let chats = spaces.iter().find(|space| space.part == Part::Chats);
-        let sessions = config.join("sessions").canonicalize().unwrap();
-        assert_eq!(chats.unwrap().place, sessions);
+        for (part, main) in [
+            (Part::Chats, config.join("sessions")),
+            (Part::Programs, home.join(PROGRAMS)),
+        ] {
+            let space = spaces.iter().find(|space| space.part == part);
+            assert_eq!(space.unwrap().place, main.canonicalize().unwrap());
+        }
         // What a person made or installed is never part of the limit.
         for part in [Part::Chats, Part::BrowserPool, Part::Speech] {
             let space = spaces.iter().find(|space| space.part == part);

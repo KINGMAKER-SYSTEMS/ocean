@@ -232,7 +232,7 @@ async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<Rest
     let needed = repository.git().args(["rev-list", "--objects", "--all"]);
     let needed = needed.args(["--disk-usage"]).line().await?;
     let objects = repository.path.join("objects");
-    let stored = tokio::task::spawn_blocking(move || size_of(&objects)).await??;
+    let stored = tokio::task::spawn_blocking(move || size_of_objects(&objects)).await??;
     let needed = needed.parse().unwrap_or(stored);
     let unused = stored.saturating_sub(needed);
     Ok(Rest { needed, unused })
@@ -274,6 +274,18 @@ async fn tree_of(repository: &Repository, index: &Path) -> Result<String, UndoEr
 fn changed(path: &Path) -> SystemTime {
     let changed = path.metadata().and_then(|meta| meta.modified());
     changed.unwrap_or_else(|_| SystemTime::now())
+}
+
+/// Without the indexes that Git keeps beside its packs: packing only writes them again.
+fn size_of_objects(objects: &Path) -> std::io::Result<u64> {
+    let entries = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let is_loose = |name: &str| name.len() == 2;
+    // A pack without a finished name may be one that Git writes now.
+    let is_pack = |name: &str| name.starts_with("pack-") && name.ends_with(".pack");
+    let loose = entries(objects).filter(|entry| entry.file_name().to_str().is_some_and(is_loose));
+    let packs = entries(&objects.join("pack"));
+    let packs = packs.filter(|entry| entry.file_name().to_str().is_some_and(is_pack));
+    loose.chain(packs).map(|entry| size_of(&entry.path())).sum()
 }
 
 /// Skips what disappears meanwhile.
