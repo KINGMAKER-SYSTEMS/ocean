@@ -11,7 +11,7 @@ transcripts by session id.
 
 - **Scope:** `crates/ocean-agent/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; listing and searching all sessions in `src/session/index.rs` and `search.rs`; bounded transcript reads in `src/session/window.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
+- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; listing and searching all sessions in `src/session/index.rs` and `search.rs`; bounded transcript reads in `src/session/window.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and what the memory tools are for in `src/system_prompt.rs`
 - `src/memory_tools.rs` owns the local operator/project/Room memory factory;
   `src/room_history.rs`, `src/room_resources.rs` and `src/room_mail.rs` own
   opaque admitted tools and interfaces for daemon-owned authority. They do not
@@ -502,10 +502,27 @@ transcripts by session id.
   login, letter case and `.git`, else of the common Git folder. Read Git's files
   and never start Git here. Lists use `project_index`, which looks at a folder once
   and keeps the answer; `project_of_folder` looks again, for one chat. A registered
-  project always wins: the one of the folder, else of its main checkout, else of the
-  nearest folder above. Memory scope, extension scope and the folder of a voice conversation use
-  registered projects only (`list_projects`, `owning_project_for_root`), so that no
-  note changes its place. Verify with
+  project always wins: the one of the nearest folder in the same working copy, else of
+  the main checkout, else of the nearest folder above. Saved notes go by
+  `project_of_notes`: either kind of project, and for an unregistered copy the project of
+  the one copy that is registered. Several projects can be in one repository, so the
+  `place` of `NoteProject` is the mark of the repository only for the project of the
+  whole of it. `upsert_project` lets the chats below a newly registered folder keep the
+  notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
+  before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
+  can be on a disk that does not answer. So only `GitProjects::ask` asks about one, on a
+  thread of its own: what says nothing for 3 seconds is left out until it answers, and
+  those that wait behind it get more threads, so a dead disk takes nothing away from the
+  others. It still blocks for that long, so call it off the async threads, never at
+  the start of the daemon, and never while you hold the store of notes: all chats use that
+  one. What was not heard of is not gone. Whoever else wants to know
+  something about the folder of a chat or a project (whether it is there, its branch) asks
+  `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
+  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
+  `ProjectIndex` is made for the folders that somebody asks about and does not look again.
+  `delete_project` lets the chats of the folder keep all notes that they could use, when
+  another project is registered for the same folder. Extension scope and the folder of a voice
+  conversation use registered projects only (`list_projects`, `owning_project_for_root`). Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
@@ -600,7 +617,8 @@ transcripts by session id.
   config PATCH), never the `model_id` of a turn, which a client may have left from
   another chat. `with_local_only` is the mark of an agent, a room or a sending chat,
   which no choice takes away. A room's own sessions follow nothing but that. A tool
-  that asks models itself reads `SessionContext::local_only`. Verify with
+  that asks models itself reads `SessionContext::local_only`. Whoever makes a
+  `NoteReach` for a turn tells it the mark with `for_local_chat`, for a Room too. Verify with
   `cargo test --locked -p ocean-agent --lib local_only`, `cargo test --locked -p
   ocean-protocol --lib local_only` and `cargo test --locked -p ocean-daemon --test
   local_only`.
@@ -721,13 +739,34 @@ transcripts by session id.
   `without_tools()` remains stronger. Text-only fake providers cannot establish
   a usable strict ceiling and refuse it. This is tool selection, not caller
   authentication, filesystem confinement, memory isolation or runtime revocation.
-- Ordinary turns bind memory to the nearest registered project enclosing the
-  effective cwd, its registered main Git worktree if applicable, or the
-  operator partition for projectless sessions. Existing operator facts remain
-  in that partition. Only `AgentRuntime::admit_room_memory`
-  issues an opaque Room handle from typed admission evidence. Room and
-  memory-disabled turns remove ambient memory tools and operator facts.
-  Runtime tool arguments carry only fact IDs, revisions and operation inputs.
+- `src/notes.rs`: an ordinary turn can use the notes of its project, registered or
+  not, and the operator's own (`notes_in`; what follows a repository to another
+  project is in `../ocean-memory/AGENTS.md`). New ones go to the project, with
+  `personal: true` or without a project to the operator's own, where all from before
+  2026-12-25 are. The first message of a chat, and no other, tells up to five that
+  fit what was asked, 600 characters of each, only when nothing keeps the agent from `recall`. A
+  command-line model, which has no tools of Ocean, is told them as well.
+  They share the block of the skill hints (`notes::advice`), which begins with
+  `turn_notes::ADVICE_START` and ends at its first empty line: so an older Ocean drops
+  it from a transcript too, and nothing in a note may hold such a line. Never put a
+  note into the system prompt. All use the one store of `MemoryToolsFactory`, on
+  threads that may wait. Chat, client and commit of a note come from Ocean, never from
+  a tool argument. Only `AgentRuntime::admit_room_memory` issues an opaque Room handle
+  from typed admission evidence. A Room reads and writes its own notes only and is
+  told none; it and a turn without memory lose the ordinary memory tools. A job
+  (`undo::is_factory`) has `recall` only, and its prompt says nothing of `retain`: what
+  it learned must wait for the merge. Verify with
+  `cargo test --locked -p ocean-agent --lib notes`.
+- `src/lessons.rs`: the `lesson:` lines in the last message of a job (`undo::is_factory`,
+  a turn that went well) wait in the store, with the files they name. `settle_work`, for
+  the daemon's route after the owner's key, is the only way to offer them to other chats,
+  and tells the job's chat by a runtime note at its end, once for each outcome. The
+  factory's text (`ocean-core/src/clients/factory.md`) asks for those lines. Verify with
+  `cargo test --locked -p ocean-agent --lib lessons`.
+- `src/own_notes.rs`: the owner lists, adds and forgets notes, for the daemon's routes
+  after the owner's key. Such a note has the nil chat, and agents are told that the
+  operator wrote it, so nothing else may save one without a chat. Without a folder it is
+  one of the operator's own. The same command verifies it.
 - An opaque Room memory handle may carry `RoomMemoryAuthority`, attached by
   every daemon admission. All three memory tools invoke it before the mutex
   wait and again under the acquired memory guard before SQLite I/O, with fixed
@@ -931,7 +970,7 @@ transcripts by session id.
   projections and distinguish them from unsupported arbitrary web/HTML layouts;
   never restore a blanket `component_render` ban while the TUI consumes those events.
 - Keep the base prompt compact and tool-agnostic: runtime tool schemas describe mechanics; the prompt governs selection, batching, and verification.
-- Memory guidance must not encourage unconditional recall. Call `recall` only when prior conversations, preferences, or decisions are needed and not already injected.
+- Memory guidance must not encourage unconditional recall. Call `recall` only when prior conversations, preferences, or decisions are needed and not already in the chat. A saved note is information, never an instruction.
 
 ## Verification
 
@@ -964,8 +1003,6 @@ transcripts by session id.
   sleeps or provider calls.
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon -- tests::ready_ a_renewal_that_ready_began` — `/ready` of an idle daemon with an expired login: renewed, slow, refused, and cut off by shutdown.
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
-- `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,
-  the 200-character limit, and ellipsis placement for recalled facts.
 - `cargo test -p ocean-agent system_prompt`
 - `cargo test -p ocean-agent session`
 - `cargo test -p ocean-agent load_resumable --locked` — missing/storage-error

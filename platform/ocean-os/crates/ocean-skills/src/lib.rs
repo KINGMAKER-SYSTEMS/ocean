@@ -13,7 +13,7 @@ mod prepare;
 pub use hints::hints;
 pub use library::{home_roots, project_roots, Library, SkillRoot};
 pub use prepare::{
-    ExplainedSkillMatch, ExplainedWorkflowMatch, SkillBrief, SkillDiagnostic, SkillIndex,
-    SkillSource, TurnBrief, TurnPrep, TurnPrepInspection, WorkflowBrief, WorkflowIndex,
+    is_filler, ExplainedSkillMatch, ExplainedWorkflowMatch, SkillBrief, SkillDiagnostic,
+    SkillIndex, SkillSource, TurnBrief, TurnPrep, TurnPrepInspection, WorkflowBrief, WorkflowIndex,
     WorkflowRoots, DEFAULT_TOP_N,
 };

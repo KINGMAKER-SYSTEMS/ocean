@@ -45,7 +45,7 @@ use super::{
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
     app::{
-        connect::ConnectAction, devices::DevicesAction, logout::LogoutAction,
+        connect::ConnectAction, devices::DevicesAction, logout::LogoutAction, memory::MemoryAction,
         provider_wait::WaitAction, rewind::RewindAction,
     },
     client::SteerError,
@@ -3672,7 +3672,12 @@ impl ChatComponent {
             },
             "/models" => Some(Action::OpenModels),
             "/advisor" => Some(Action::OpenAdvisor),
-            "/memory" => Some(Action::OpenMemory),
+            "/memory" => {
+                if !args.is_empty() {
+                    self.keep_in_history(name, args);
+                }
+                Some(Action::Memory(MemoryAction::Typed(args.to_owned())))
+            }
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
             "/extensions" => Some(Action::Inspect(Topic::Extensions)),

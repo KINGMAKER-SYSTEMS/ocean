@@ -201,8 +201,8 @@ over before they have done anything, but never take one.
 
 A chat that starts on a local model stays on your own computers, and the client says
 so: "This chat stays on your own computers." No request of it goes to a hosted model:
-not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
-gives to another chat. A turn, a role or an agent that names a hosted model for it fails
+not a turn, a stand-in, its title, its summary, a council, its advisor, a voice chat about
+it or work that it gives to another chat. A turn, a role or an agent that names a hosted model for it fails
 with that reason. The chat may leave again when you choose a hosted model for it, with
 `/model`, in the web app or in the editor, and the client says that too. The web app
 keeps its model when you open another chat, which is no choice for that chat. It then
@@ -221,7 +221,9 @@ An agent and a room can have the same mark:
   `[roles]`.
 
 Nobody can choose these away in a chat. The mark is about requests to models. Tools
-still do what you allow them to, such as a web search, and so does speech.
+still do what you allow them to, such as a web search, and so do dictation and reading
+aloud. A note that such a chat or agent saves is told only to those that stay on your own
+computers too, also in a room.
 
 ### Backup accounts for one provider
 
@@ -1210,6 +1212,78 @@ Remove a source or its entire entry to revoke it for subsequent turns,
 including resumed sessions. Invalid daemon configuration disables
 compatibility imports while native guidance remains available. Project-local
 settings and project registration do not grant compatibility trust.
+
+## Saved notes
+
+An agent saves what later chats should know with `retain` and looks for it with
+`recall`. A note belongs to the project of the chat, and every working copy of a
+repository is the same project, by the address of its `origin`. When you have registered
+one copy, the others use its notes too, and when you have registered several, each has its
+own. A folder of the repository or a worktree that you register is a project by itself,
+and its notes stay apart from those of the rest. With `personal: true`,
+or from a folder that belongs to no project, it is one of your own and counts in every
+project. The notes of a room stay in the room.
+
+The first message of a chat tells the agent up to five notes that fit your question,
+with their chat, client, commit and age, as information and not as orders. A note that
+nobody used for half a year, or that names a file that is gone, comes last and says
+"check this".
+
+What a chat that stays on your own computers saves or changes, only other chats that stay
+there find, and so it is with the lessons of a job on a local model. `/memory` says so
+beside such a note.
+
+`/memory` in the terminal lists your own notes and those of all projects, and searches
+them while you type. After ↑ or ↓, `x` forgets the chosen note once you say yes: no chat
+is told of it again, but old chats and backups still have its text. `/memory add <note>`
+saves one for the project of the terminal's folder, and `/memory add --personal <note>`
+for every project. When a note says nearly the same already, nothing is saved and that
+one is shown. Adding and forgetting need the owner's key, so they work only in a terminal
+on the computer that Ocean runs on. Connected devices neither see nor change the list.
+
+A job of AgentsWorld can look for notes but not save or change any, because nobody has
+looked at its work yet. It may end its last message with up to three lines that begin with
+`lesson:`. They wait where nobody finds them, `/memory` included, until AgentsWorld says
+what became of the work (`POST /v1/memory/outcome`). When it was merged, they are notes of
+the project like others and say so, unless one says nearly the same already. When it was
+dropped, or taken back after the merge, no chat is told of them, or no longer. The job's
+own chat hears of it too, in case somebody goes on there. Without that word from
+AgentsWorld a lesson waits forever.
+
+A repository keeps its notes when you register it as a project, give it another
+`origin` or move it on the same disk. Notes from then on belong to the new project. The
+same holds for a folder that you register: its chats keep the notes that they could use
+until then.
+Another copy with the new address does not get the older ones, because Ocean cannot
+tell a renamed repository from a new one that began as a copy. Neither does a copy that
+you make by hand or restore from a backup after the change, nor a repository on
+Windows. If you remove the project of a folder that is not a whole repository, its chats
+lose the notes of that project too, unless another project is registered for the same
+folder: then they keep what they could use. `/memory` still has them all, as notes of "an
+earlier project" when nothing else tells its name.
+
+A repository without an address is known by its folder, for notes as for projects. So
+another one without an address in the same folder has the same notes.
+
+For some folders an Ocean from before 2026-12-26 took another project: the newest one when
+several are registered for the same folder, and that of a folder above a linked worktree
+before that of its main checkout. The chats in these folders still find what those projects
+had when a newer Ocean first opened the file, as long as the projects are registered.
+
+To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
+projects. One that says nothing for 3 seconds, because its disk does not answer, is left
+out until it does. Only the first to ask wait for it, projects on other disks lose
+nothing, and you can remove the one there. A turn that you start in such a folder has no
+saved notes, and it only goes on once the disk answers: stop it, or work in another folder.
+When the disk stops answering during a turn, its agent still finds notes, but none says
+that a file is gone, and a note or a lesson that is saved then does not remember its
+files. If you register or remove a project meanwhile, its chats may not keep the notes
+that they could use.
+
+An older Ocean opens the file, and what it saves or changes is found later, unless it is
+in one of these folders. It shows a chat only your own notes and those of registered
+projects, and it does not know which ones are only for chats that stay on your own
+computers.
 
 ## Skills
 

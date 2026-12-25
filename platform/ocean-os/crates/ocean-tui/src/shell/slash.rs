@@ -247,7 +247,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     // ── agent ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/memory",
-        desc: "browse + search long-term memories (what the agent retained)",
+        desc: "saved notes: search, forget, or /memory add [--personal] <note>",
         group: "agent",
     },
     SlashCommand {

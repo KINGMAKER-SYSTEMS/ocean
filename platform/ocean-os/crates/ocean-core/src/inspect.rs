@@ -101,6 +101,44 @@ pub struct UntrustedSkills {
     pub sources: Vec<String>,
 }
 
+/// A saved note, for its owner to read (`GET /v1/memory`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedNote {
+    pub id: String,
+    /// `POST /v1/memory/{id}/forget` names it, so that nobody forgets a text that
+    /// they have not seen.
+    pub revision: u64,
+    /// `fact`, `preference`, `relationship`, `event`, `skill`.
+    pub kind: String,
+    pub text: String,
+    /// In Unix seconds.
+    pub updated_at: i64,
+    /// The name of the project it belongs to. None for one of the owner's own, which
+    /// count in every project.
+    pub project: Option<String>,
+    /// It comes from a chat that stays on its owner's own computers, and only such chats
+    /// are told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+}
+
+/// What `POST /v1/memory` did, and the note that is there now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAnswer {
+    pub result: NoteResult,
+    pub memory: SavedNote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteResult {
+    Saved,
+    /// This note says the same already.
+    Known,
+    /// Nothing is saved, because this note says nearly the same.
+    Similar,
+}
+
 /// What a session changed in its folder (`GET /v1/sessions/{id}/diff`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDiff {

@@ -76,28 +76,33 @@ mod handoff;
 mod hook_log;
 mod lend;
 pub use lend::lend;
+mod lessons;
 mod local_only;
 mod local_window;
 pub use handoff::HandoffError;
 pub use hook_log::{Hooks, NotedRun};
+pub use lessons::{Settled, WorkOutcome, WorkResult};
 mod memory_tools;
 mod meter;
+mod notes;
+mod own_notes;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
 mod web_search;
 use local_window::WatchedWindow;
-pub use memory_tools::{
-    list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
-};
+pub use memory_tools::{AdmittedRoomMemory, RoomMemoryAuthority, RoomMemoryAuthorityError};
 pub use ocean_hooks::payload::Outcome as TurnEnding;
-pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
+pub use ocean_memory::{MemoryError, RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
 mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
+#[cfg(any(test, feature = "test-observe"))]
+pub use git_project::dead_disk;
+pub use git_project::{Folder, FolderError};
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -695,7 +700,7 @@ pub struct AgentRuntime {
     config_dir: PathBuf,
     /// Answers for the whole session store without reading every file.
     session_index: Arc<session::SessionIndex>,
-    git_projects: Arc<git_project::GitProjects>,
+    git_projects: git_project::GitProjects,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -816,7 +821,7 @@ impl AgentRuntime {
         let runtime = Self {
             config_dir: config_dir.clone(),
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
-            git_projects: Arc::default(),
+            git_projects: Default::default(),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
@@ -2215,78 +2220,6 @@ impl AgentRuntime {
         project::find_by_workspace(&self.config_dir, workspace_root)
     }
 
-    /// Resolve the registered project that owns a session's workspace, following git
-    /// worktrees back to their main checkout. First tries an exact stored-root
-    /// match, then compares canonical roots (so macOS `/var` ↔ `/private/var`
-    /// aliases do not lose ownership), and finally resolves the git common-dir's
-    /// main worktree and canonically matches THAT. None on any git/lookup failure.
-    pub fn owning_project_for_root(&self, workspace_root: &str) -> Option<Project> {
-        Self::resolve_owning_project(workspace_root, &self.list_projects().ok()?, false)
-    }
-
-    fn resolve_owning_project(
-        workspace_root: &str,
-        projects: &[Project],
-        include_ancestors: bool,
-    ) -> Option<Project> {
-        let exact_owner = |root: &str| projects.iter().find(|p| p.workspace_root == root).cloned();
-        if let Some(project) = exact_owner(workspace_root) {
-            return Some(project);
-        }
-        if projects.is_empty() {
-            return None;
-        }
-        let workspace_canonical = std::fs::canonicalize(workspace_root).ok()?;
-        let canonical_owner = |candidate: &Path| {
-            projects.iter().find_map(|project| {
-                let project_root = std::fs::canonicalize(&project.workspace_root).ok()?;
-                (project_root == candidate).then(|| project.clone())
-            })
-        };
-        if let Some(project) = canonical_owner(&workspace_canonical) {
-            return Some(project);
-        }
-        if include_ancestors {
-            let nearest = projects
-                .iter()
-                .filter_map(|project| {
-                    let root = std::fs::canonicalize(&project.workspace_root).ok()?;
-                    workspace_canonical
-                        .starts_with(&root)
-                        .then_some((root.components().count(), project))
-                })
-                .min_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-            if let Some((_, project)) = nearest {
-                return Some(project.clone());
-            }
-        }
-
-        let checkout = git_project::Checkout::of(&workspace_canonical)?;
-        let mut homes = checkout.homes().into_iter();
-        homes.find_map(canonical_owner)
-    }
-
-    fn local_memory_scope(&self, cwd: &str) -> ocean_memory::SessionMemoryScope {
-        use ocean_memory::SessionMemoryScope;
-        let Ok(projects) = self.list_projects() else {
-            return SessionMemoryScope::Disabled;
-        };
-        Self::resolve_owning_project(cwd, &projects, true)
-            .map_or(SessionMemoryScope::Operator, |project| {
-                SessionMemoryScope::for_project(project.id)
-            })
-    }
-
-    /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`.
-    pub fn upsert_project(&self, p: Project, now_ms: i64) -> anyhow::Result<Project> {
-        project::upsert(&self.config_dir, p, now_ms)
-    }
-
-    /// Remove a project. `false` if it didn't exist. Sessions are untouched.
-    pub fn delete_project(&self, id: ProjectId) -> anyhow::Result<bool> {
-        project::delete(&self.config_dir, id)
-    }
-
     /// Resolve the working directory for a turn given an optional `project_id`
     /// and the client-supplied `cwd`. This is the fix for the "everything
     /// reverts to the daemon's launch dir" bug: the daemon no longer falls back
@@ -3671,6 +3604,12 @@ impl AgentRuntime {
             && matches!(client.harness, HarnessProfile::Tui | HarnessProfile::Acp)
             && checkpoint_tools_allowed(&control);
 
+        let saved_notes = match control.uses_saved_notes() {
+            true => self.notes_in(&req.cwd).await,
+            false => None,
+        };
+        let saved_notes = saved_notes.map(|reach| reach.for_local_chat(control.local_only));
+
         // Per-turn surface flag (Fix 2): every user turn is prefixed with a
         // canonical `[FLAG]` so the agent always knows which surface this turn
         // arrived on — robust to session reuse across surfaces (the system
@@ -3689,13 +3628,25 @@ impl AgentRuntime {
                 + &hook_context_of(&control)
                 + &session.workspace_line()
         };
+        let asked = display_title.as_deref().unwrap_or(&req.prompt);
         let is_asked = carried.is_none() && !req.prompt.is_empty();
         let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
-            let asked = display_title.as_deref().unwrap_or(&req.prompt);
             skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
         } else {
             None
+        };
+        let note_chat = notes::NoteChat {
+            session_id,
+            client: req.client_type.clone(),
+            root: session.workspace_root.clone(),
+            disk: self.git_projects.clone(),
+        };
+        let note_hint = match (&saved_notes, &self.memory_factory) {
+            (Some(reach), Some(store)) if session.messages.is_empty() && control.may_recall() => {
+                notes::tell(store, reach, &note_chat, asked).await
+            }
+            _ => None,
         };
         let user_text = {
             let flag = client.flag;
@@ -3705,10 +3656,7 @@ impl AgentRuntime {
             }
             out.push_str(&format!("[{flag}] "));
             out.push_str(&notes);
-            if let Some(hint) = skill_hint {
-                out.push_str(&hint);
-                out.push_str("\n\n");
-            }
+            out.push_str(&notes::advice(skill_hint, note_hint));
             out.push_str(&req.prompt);
             out
         };
@@ -3938,19 +3886,17 @@ impl AgentRuntime {
                 tools.push(tool);
             }
         }
-        let local_memory = if matches!(memory, PromptMemory::Operator) && !tools_disabled {
-            self.memory_factory.as_ref().and_then(|factory| {
-                let scope = self.local_memory_scope(&req.cwd);
-                tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
-                if scope == ocean_memory::SessionMemoryScope::Disabled {
-                    return None;
-                }
-                tools.extend(factory.local_tools(scope.clone(), session_id));
-                Some(scope)
-            })
-        } else {
-            None
-        };
+        let has_notes = saved_notes.is_some();
+        let is_job = undo::is_factory(&session, &req.cwd);
+        if let (Some(store), PromptMemory::Operator) = (&self.memory_factory, &memory) {
+            tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
+            let own = saved_notes.clone();
+            let own = own.map(|reach| match is_job {
+                true => store.job_tools(reach, note_chat.clone()),
+                false => store.local_tools(reach, note_chat.clone()),
+            });
+            tools.extend(own.into_iter().flatten());
+        }
         // Every name this turn assembles, collected before anything narrows it:
         // an allowlisted name absent from all of them refuses the turn.
         let mut known_tools: std::collections::HashSet<String> =
@@ -4038,7 +3984,7 @@ impl AgentRuntime {
         );
         if let PromptMemory::Room(room) = &memory {
             if !tools_disabled {
-                tools.extend(room.tools(session_id));
+                tools.extend(room.tools(note_chat, control.local_only));
             }
         }
         // Behind the others, so that they stay as they were.
@@ -4088,15 +4034,10 @@ impl AgentRuntime {
 
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
-            PromptMemory::Operator => match local_memory {
-                Some(ocean_memory::SessionMemoryScope::Operator) => {
-                    PromptMemoryContext::Operator(self.config_dir.join("memory.sqlite"))
-                }
-                Some(_) => PromptMemoryContext::Project,
-                None => PromptMemoryContext::None,
-            },
+            PromptMemory::Operator if has_notes && is_job => PromptMemoryContext::Job,
+            PromptMemory::Operator if has_notes => PromptMemoryContext::Local,
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
-            PromptMemory::Room(_) | PromptMemory::Disabled => PromptMemoryContext::None,
+            _ => PromptMemoryContext::None,
         };
         let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
             &req.cwd,
@@ -4499,6 +4440,7 @@ impl AgentRuntime {
         // turn leaks in) after the final round was checkpointed.
         let activity = advisor_activity::advisor_activity_view(&session.messages[turn_start..]);
         debug_assert_eq!(completed_model_rounds, run.model_rounds);
+        self.keep_lessons(&session, &req.cwd, saved_notes).await;
         Ok((
             session.id,
             stdout,
@@ -5028,10 +4970,14 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
     tools
 }
 
-/// Built-in tools a turn offers only under its harness profile or workspace, or
-/// only when the owner has machines.
-const TURN_GATED_TOOL_NAMES: [&str; 7] = [
+/// Built-in tools a turn offers only under its harness profile or workspace, only when
+/// the owner has machines, only outside of a job, or only when it is known whose notes
+/// its chat uses.
+const TURN_GATED_TOOL_NAMES: [&str; 10] = [
     DEVICE_ACTION_TOOL,
+    "recall",
+    "retain",
+    "memory_edit",
     "jobs",
     "lsp",
     "hashline_edit",
@@ -5568,6 +5514,20 @@ impl PromptControl {
         self.skill_hints
             && !self.tools_disabled
             && named.all(|names| names.iter().any(|name| name == "read"))
+    }
+
+    /// Whether this turn is about the operator's work and not a Room's.
+    fn uses_saved_notes(&self) -> bool {
+        matches!(self.memory, PromptMemory::Operator) && !self.tools_disabled
+    }
+
+    /// Whether nothing keeps this turn's agent from looking for notes itself.
+    fn may_recall(&self) -> bool {
+        let named = [&self.tool_allowlist, &self.strict_tool_allowlist];
+        let mut named = named.into_iter().flatten();
+        let limit = self.authorized_capabilities.as_deref();
+        named.all(|names| names.iter().any(|name| name == "recall"))
+            && limit.is_none_or(|limit| capability_authorizes_tool(limit, "recall"))
     }
 
     /// Deliver a folder-as-agent's instructions as system-level context for
@@ -6725,10 +6685,12 @@ mod tests {
     mod failover;
     mod folder_rules;
     mod git_projects;
+    mod lessons;
     mod local_only;
     mod logins;
     mod meter;
     mod saved_history;
+    mod saved_notes;
     #[cfg(unix)]
     mod search_engine;
     mod session_goal;
@@ -8177,8 +8139,7 @@ mod tests {
     }
 
     #[test]
-    fn local_memory_uses_resolved_project_or_operator_scope() {
-        use ocean_memory::SessionMemoryScope;
+    fn notes_belong_to_the_nearest_project_or_to_the_operator() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         let subdir = root.join("src");
@@ -8197,22 +8158,29 @@ mod tests {
             updated_ms: 0,
             implicit: false,
         };
-        assert_eq!(
-            runtime.local_memory_scope(workspace_root),
-            SessionMemoryScope::Operator
-        );
+        assert_eq!(runtime.project_of_notes(workspace_root).unwrap(), None);
         project::save_all(temp.path(), std::slice::from_ref(&project)).unwrap();
         assert_eq!(
-            runtime.local_memory_scope(workspace_root),
-            SessionMemoryScope::for_project(project.id)
+            runtime
+                .project_of_notes(workspace_root)
+                .unwrap()
+                .unwrap()
+                .id,
+            project.id
         );
         assert_eq!(
-            runtime.local_memory_scope(temp.path().to_str().unwrap()),
-            SessionMemoryScope::Operator
+            runtime
+                .project_of_notes(temp.path().to_str().unwrap())
+                .unwrap(),
+            None
         );
         assert_eq!(
-            runtime.local_memory_scope(subdir.to_str().unwrap()),
-            SessionMemoryScope::for_project(project.id)
+            runtime
+                .project_of_notes(subdir.to_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .id,
+            project.id
         );
         let nested = Project {
             id: uuid::Uuid::new_v4(),
@@ -8223,14 +8191,15 @@ mod tests {
         std::fs::create_dir(&child).unwrap();
         project::save_all(temp.path(), &[project, nested.clone()]).unwrap();
         assert_eq!(
-            runtime.local_memory_scope(child.to_str().unwrap()),
-            SessionMemoryScope::for_project(nested.id)
+            runtime
+                .project_of_notes(child.to_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .id,
+            nested.id
         );
         std::fs::write(temp.path().join("projects.json"), "{").unwrap();
-        assert_eq!(
-            runtime.local_memory_scope(workspace_root),
-            SessionMemoryScope::Disabled
-        );
+        assert!(runtime.project_of_notes(workspace_root).is_err());
     }
 
     #[test]
@@ -12259,7 +12228,7 @@ done
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
-            git_projects: Arc::default(),
+            git_projects: Default::default(),
             turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -14976,7 +14945,7 @@ done
             .upsert_project(mk(second_id, "second", shared_root, 200), 200)
             .unwrap();
 
-        let index = runtime.project_index().unwrap();
+        let index = runtime.project_index(vec![shared_root.into()]).unwrap();
         let indexed = index.project_of(shared_root).unwrap();
         assert_eq!(
             indexed.id, first_id,
@@ -15035,7 +15004,9 @@ done
             )
             .unwrap();
 
-        let index = runtime.project_index().unwrap();
+        let folders = ["", "/srv/claimed", "/srv/nobody-claims-this"];
+        let index = runtime.project_index(folders.map(str::to_owned).to_vec());
+        let index = index.unwrap();
         assert!(index.project_of("").is_none(), "an empty root owns nothing");
         assert_eq!(
             index.project_of("/srv/claimed").map(|p| p.id),

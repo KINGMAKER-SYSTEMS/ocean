@@ -500,7 +500,7 @@ Six SQLite databases and the files of rooms live beside the sessions:
 - `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
-- `memory.sqlite` — what agents remember.
+- `memory.sqlite` — what agents remember; see [Saved notes](OPERATIONS.md#saved-notes).
 - `observatory.db` — the recorded events behind the Observatory.
 - `usage.db` — what each request to a model used and cost; see [What requests use](OPERATIONS.md#what-requests-use).
 - `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
@@ -1305,7 +1305,10 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 DELETE /v1/models/pull/{id}                stop an Ollama download, or take it out of the line
 
 # Memory and workspace intelligence
-GET    /v1/memory                         list retained long-term memories
+GET    /v1/memory                         search saved notes, yours and those of all projects (?q=; without it the newest)
+POST   /v1/memory                         owner key: save a note { text, cwd } for the project of a folder, or without cwd for all
+POST   /v1/memory/{id}/forget             owner key: forget a note { revision }; 409 if its text has changed since
+POST   /v1/memory/outcome                 owner key: what became of a job's work { session_id, result: merged | dropped | reverted, url, commit }; other chats get its lessons only when merged; 409 session_busy while its chat works
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools

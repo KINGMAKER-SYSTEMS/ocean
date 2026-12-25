@@ -452,9 +452,8 @@ pub enum Action {
     /// override, toggling the second-opinion reviewer without editing
     /// `ocean.toml`.
     OpenAdvisor,
-    /// `/memory` — open the retained-memory browser (fetched from the daemon's
-    /// long-term store). Read/search view of what the agent has remembered.
-    OpenMemory,
+    /// `/memory` — look through the saved notes, add one, forget one.
+    Memory(super::app::memory::MemoryAction),
     /// `/rewind` — take back what a turn changed in the project.
     Rewind(super::app::rewind::RewindAction),
     /// A chat that waits until a provider can serve it.
@@ -467,10 +466,6 @@ pub enum Action {
     Logout(super::app::logout::LogoutAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
-    /// The async `GET /v1/memory` fetch for the browser came back.
-    MemoryLoaded {
-        entries: Vec<crate::shell::client::MemoryEntry>,
-    },
     /// `/jobs stop <number>`: stop one command in the background. `None`: stop all
     /// that the chat has, which is what `/stop` means where no turn runs.
     StopJobs(Option<i64>),

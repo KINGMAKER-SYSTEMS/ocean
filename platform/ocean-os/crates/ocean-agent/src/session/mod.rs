@@ -684,8 +684,11 @@ pub fn workspace_slug(root: &Path) -> String {
 
 pub(crate) fn probe_git(cwd: &Path) -> (Option<String>, Option<String>) {
     let branch = git_output(cwd, &["--abbrev-ref", "HEAD"]).filter(|s| s != "HEAD");
-    let commit = git_output(cwd, &["--short", "HEAD"]);
-    (branch, commit)
+    (branch, probe_commit(cwd))
+}
+
+pub(crate) fn probe_commit(cwd: &Path) -> Option<String> {
+    git_output(cwd, &["--short", "HEAD"])
 }
 
 pub fn sessions_dir(config_dir: &Path) -> PathBuf {
@@ -1218,7 +1221,7 @@ fn strip_surface_flag(text: &str) -> &str {
 /// line is followed by the next layer the daemon stacks after Longhouse (the
 /// folder-agent frame or operator guidance), the block is taken to end there.
 fn strip_longhouse_block(text: &str) -> &str {
-    const MARKER: &str = "Longhouse consult (advisory";
+    const MARKER: &str = turn_notes::ADVICE_START;
     const NEXT_LAYERS: &[&str] = &[
         "\n\n[folder-agent instructions]\n",
         "\n\nOperator guidance for this turn:",

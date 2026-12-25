@@ -21,6 +21,11 @@ impl Panel {
         }
     }
 
+    /// So many extensions or notes there are to choose from.
+    pub(super) fn entries(&self) -> usize {
+        self.extensions().len() + self.notes().len()
+    }
+
     /// The command that the panel shows for the selected extension.
     pub fn command(&self) -> Option<String> {
         let selected = self.extensions().get(self.selected)?;
@@ -29,7 +34,7 @@ impl Panel {
 
     /// Moves the selection, and returns whether there is one to move.
     pub(super) fn select(&mut self, code: KeyCode) -> bool {
-        let Some(last) = self.extensions().len().checked_sub(1) else {
+        let Some(last) = self.entries().checked_sub(1) else {
             return false;
         };
         let selected = match code {
@@ -39,31 +44,32 @@ impl Panel {
             KeyCode::End | KeyCode::PageDown => last,
             _ => return true,
         };
-        self.show_extension(selected.min(last));
+        self.show(selected.min(last));
         true
     }
 
-    /// Selects the extension at a row of the page.
+    /// Selects what is at a row of the page.
     pub(super) fn select_at(&mut self, row: usize) {
-        let mut extensions = self.page.extensions.iter();
-        if let Some(clicked) = extensions.position(|rows| rows.contains(&row)) {
-            self.show_extension(clicked);
+        let mut entries = self.page.entries.iter();
+        if let Some(clicked) = entries.position(|rows| rows.contains(&row)) {
+            self.show(clicked);
         }
     }
 
-    fn show_extension(&mut self, selected: usize) {
+    fn show(&mut self, selected: usize) {
         self.selected = selected;
+        self.search.chosen = true;
         self.page = Page::default();
     }
 
-    /// The first row to show, so that all of the selected extension is seen, and
+    /// The first row to show, so that all of the selected entry is seen, and
     /// below the last one the remark too.
     pub(super) fn row_of_selection(&self) -> usize {
-        let extensions = &self.page.extensions;
-        let Some(rows) = extensions.get(self.selected) else {
+        let entries = &self.page.entries;
+        let Some(rows) = entries.get(self.selected) else {
             return self.scroll;
         };
-        let end = match extensions.get(self.selected + 1) {
+        let end = match entries.get(self.selected + 1) {
             Some(_) => rows.end,
             None => self.page.rows.len(),
         };
@@ -105,7 +111,7 @@ impl Page {
                     row.style = Style::default().bg(theme::BG_HL);
                 }
             }
-            self.extensions.push(start..self.rows.len());
+            self.entries.push(start..self.rows.len());
         }
         self.blank();
         let mut remark = CHANGED_IN_TERMINAL.to_string();

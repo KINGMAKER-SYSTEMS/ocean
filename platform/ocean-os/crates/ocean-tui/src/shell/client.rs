@@ -12,6 +12,7 @@
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
 mod logins;
+mod notes;
 mod owner;
 
 use std::{
@@ -1646,20 +1647,6 @@ struct SessionTitlePatch<'a> {
 const SESSION_ACTIVE_OPERATION: &str = "session has an active operation; try again shortly";
 const SESSION_MODEL_RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
 
-/// One retained memory from `GET /v1/memory`, for the `/memory` browser.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct MemoryEntry {
-    pub kind: String,
-    pub text: String,
-}
-
-/// Response shape of `GET /v1/memory`.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct MemoryResponse {
-    #[serde(default)]
-    pub memories: Vec<MemoryEntry>,
-}
-
 impl DaemonClient {
     /// Fetch trusted command metadata for the daemon-resolved project root.
     pub async fn project_commands(
@@ -2169,19 +2156,6 @@ impl DaemonClient {
                 result => return result,
             }
         }
-    }
-
-    /// `GET /v1/memory` — the operator's retained memories, for `/memory`.
-    pub async fn memory(&self) -> Result<MemoryResponse, String> {
-        self.http
-            .get(format!("{}/v1/memory", self.base))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| e.to_string())?
-            .json::<MemoryResponse>()
-            .await
-            .map_err(|e| e.to_string())
     }
 
     /// `POST /v1/voice/stt` — daemon-owned xAI batch transcription. The TUI

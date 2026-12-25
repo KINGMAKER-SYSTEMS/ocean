@@ -249,6 +249,8 @@ mod room_summary;
 mod room_tools;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
+/// The routes of the saved notes.
+mod saved_notes;
 #[cfg(test)]
 mod scripted_model;
 mod session_diff;
@@ -1094,7 +1096,9 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/auth/providers/{provider}/logout",
             post(provider_auth::logout),
         )
-        .route("/v1/memory", get(memory_list))
+        .route("/v1/memory", get(saved_notes::list).post(saved_notes::save))
+        .route("/v1/memory/{id}/forget", post(saved_notes::forget))
+        .route("/v1/memory/outcome", post(saved_notes::outcome))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
@@ -2342,6 +2346,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "DELETE /v1/models/pull/{id}",
         "GET /v1/memory",
+        "POST /v1/memory",
+        "POST /v1/memory/{id}/forget",
+        "POST /v1/memory/outcome",
         "GET /v1/lsp",
         "GET /v1/hooks",
         "GET /v1/mcp/servers",
@@ -2570,6 +2577,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "DELETE /v1/models/pull/{id}",
             "GET /v1/memory",
+            "POST /v1/memory",
+            "POST /v1/memory/{id}/forget",
+            "POST /v1/memory/outcome",
             "GET /v1/lsp",
             "GET /v1/hooks",
             "GET /v1/mcp/servers",
@@ -3130,7 +3140,7 @@ async fn prompt(
         }
     };
 
-    req.cwd = match state.runtime.resolve_cwd_for_turn(req.project_id, &req.cwd) {
+    req.cwd = match cwd_for_turn(&state.runtime, req.project_id, &req.cwd).await {
         Ok(cwd) => cwd,
         Err(error) => {
             return (
@@ -3317,7 +3327,7 @@ async fn create_request(
         }
     };
 
-    req.cwd = match state.runtime.resolve_cwd_for_turn(req.project_id, &req.cwd) {
+    req.cwd = match cwd_for_turn(&state.runtime, req.project_id, &req.cwd).await {
         Ok(cwd) => cwd,
         Err(error) => {
             return Json(RequestCreateResponse {
@@ -4371,20 +4381,6 @@ async fn sessions(
         Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
         Err(_) => Json(json!({"ok": false, "error": "session list task failed"})),
     }
-}
-
-/// `GET /v1/memory` — the operator's retained long-term memories (from the
-/// `retain` tool), newest first, for the TUI `/memory` picker. Read-only;
-/// SQLite reads ride `spawn_blocking`. A missing store yields an empty list.
-async fn memory_list() -> Json<serde_json::Value> {
-    const CAP: usize = 500;
-    let memories = tokio::task::spawn_blocking(|| {
-        let path = ocean_agent::config_dir_from_env().join("memory.sqlite");
-        ocean_agent::list_memories(&path, CAP)
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "ok": true, "memories": memories }))
 }
 
 #[derive(serde::Deserialize)]
@@ -5734,6 +5730,7 @@ async fn session(
 }
 
 async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
+    session.owning_project = project_of_chat(state, session.workspace_root.clone()).await;
     let requests = state.requests.read().await;
     let mut matching = requests
         .values()
@@ -5806,24 +5803,25 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
             session.last_turn_error = Some("daemon_restarted".into());
         }
     }
+}
 
-    // Session→project binding (OCEAN-228): map the session's bound
-    // `workspace_root` back to the project that claims that directory or its main
-    // checkout, or else to its repository, so a client viewing this session sees
-    // the project it belongs to. Resolving it on read (rather than storing a
-    // project id on the session) means a renamed/rebound project is always
-    // reflected without rewriting session files. A folder in no repository simply
-    // leaves this `None`; a lookup error is logged and treated as "no project" so
-    // it can never fail a session read.
-    session.owning_project = session.workspace_root.as_deref().and_then(|root| {
-        match state.runtime.project_of_folder(root) {
-            Ok(found) => found.map(ProjectRef::from),
-            Err(error) => {
-                tracing::warn!(%error, workspace_root = root, "owning-project lookup failed");
-                None
-            }
-        }
+/// Session→project binding (OCEAN-228): map the session's bound `workspace_root` back to
+/// the project that claims that directory or its main checkout, or else to its
+/// repository, so a client viewing this session sees the project it belongs to.
+/// Resolving it on read (rather than storing a project id on the session) means a
+/// renamed/rebound project is always reflected without rewriting session files. A folder
+/// in no repository has none; a lookup error is logged and treated as "no project" so it
+/// can never fail a session read.
+async fn project_of_chat(state: &AppState, folder: Option<String>) -> Option<ProjectRef> {
+    let (runtime, folder) = (state.runtime.clone(), folder?);
+    let look = tokio::task::spawn_blocking(move || {
+        let found = runtime.project_of_folder(&folder);
+        let warn = |error: &anyhow::Error| {
+            tracing::warn!(%error, workspace_root = folder, "owning-project lookup failed");
+        };
+        found.inspect_err(warn).ok()?
     });
+    look.await.ok()?.map(ProjectRef::from)
 }
 
 /// `POST /v1/sessions/{id}/compact` — one-shot no-tools model-summary
@@ -9018,7 +9016,8 @@ async fn agent_sessions(
         let page = q.page(q.choose(sessions));
         // One index for the whole page: it reads `projects.json` once and looks at
         // each folder once, not for every row and every list.
-        let index = runtime.project_index().ok();
+        let folders = page.items.iter().filter_map(|it| it.workspace_root.clone());
+        let index = runtime.project_index(folders.collect()).ok();
         let project = |session: &ocean_core::SessionSummary| {
             let project = index
                 .as_ref()?
@@ -9182,10 +9181,7 @@ async fn agent_sessions_create(
     // Resolve the working directory with the same precedence the turn path uses:
     // a non-empty workspace_root wins; else the project's workspace_root; else an
     // explicit error — never the daemon's own launch dir.
-    let cwd = match state
-        .runtime
-        .resolve_cwd_for_turn(project_id, &workspace_root)
-    {
+    let cwd = match cwd_for_turn(&state.runtime, project_id, &workspace_root).await {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(%error, "agent_sessions_create: cwd resolution failed");
@@ -9202,7 +9198,14 @@ async fn agent_sessions_create(
         }
     };
 
-    let lifecycle_project_id = match resolved_lifecycle_project_id(&state, project_id, &cwd) {
+    let (admission, folder) = (state.clone(), cwd.clone());
+    let owner = tokio::task::spawn_blocking(move || {
+        resolved_lifecycle_project_id(&admission, project_id, &folder)
+    });
+    let owner = owner
+        .await
+        .unwrap_or_else(|_| Err("project resolution failed".into()));
+    let lifecycle_project_id = match owner {
         Ok(project_id) => project_id,
         Err(error) => {
             tracing::warn!(%error, "agent_sessions_create: project/workspace mismatch");
@@ -10126,8 +10129,10 @@ async fn validate_voice_planner_context(
     runtime: &AgentRuntime,
     context: &voice_realtime::VoicePlannerContext,
 ) -> Result<ValidatedPlannerContext, String> {
-    let project = runtime
-        .find_project(context.project_id)
+    let (projects, id) = (runtime.clone(), context.project_id);
+    let found = tokio::task::spawn_blocking(move || projects.find_project(id)).await;
+    let project = found
+        .unwrap_or_else(|error| Err(error.into()))
         .map_err(|e| format!("project lookup failed: {e}"))?
         .ok_or_else(|| "unknown project_id".to_string())?;
     if context.workspace_root.trim().is_empty() {
@@ -10141,32 +10146,27 @@ async fn validate_voice_planner_context(
     {
         return Err("workspace_root is too long for planner minting".into());
     }
-    let project_root = std::fs::canonicalize(&project.workspace_root)
-        .map_err(|_| "registered project root is unavailable".to_string())?;
-    if !project_root.is_dir() {
-        return Err("registered project root is not a directory".into());
-    }
-    let requested = std::fs::canonicalize(context.workspace_root.trim())
-        .map_err(|_| "workspace_root is missing or inaccessible".to_string())?;
-    if !requested.is_dir() {
-        return Err("workspace_root is not a directory".into());
-    }
+    let (root, named) = (&project.workspace_root, context.workspace_root.trim());
+    let look = |named| project_registry::folders_now(runtime, named);
+    let mut folders = look(vec![root.clone(), named.to_owned()]).await;
+    let requested = folders
+        .get(named)
+        .map(|folder| folder.path.clone())
+        .ok_or_else(|| "workspace_root is missing or inaccessible".to_string());
+    let folder = folders
+        .remove(root)
+        .ok_or_else(|| "registered project root is unavailable".to_string())?;
+    let (project_root, requested) = (folder.path, requested?);
 
     let mut allowed = vec![project_root.clone()];
-    let (is_git, _) = ocean_agent::git_head_info(&project_root);
-    if is_git {
+    if folder.is_checkout {
         // Failure is acceptable only for the always-allowed registered main
         // root. A non-main request fails closed.
         match discover_project_worktrees(&project_root.to_string_lossy()).await {
             Ok(worktrees) => {
-                for wt in worktrees {
-                    if wt.prunable {
-                        continue;
-                    }
-                    if let Ok(path) = std::fs::canonicalize(&wt.path) {
-                        allowed.push(path);
-                    }
-                }
+                let live = worktrees.into_iter().filter(|wt| !wt.prunable);
+                let live = look(live.map(|wt| wt.path).collect()).await;
+                allowed.extend(live.into_values().map(|folder| folder.path));
             }
             Err(err) if requested != project_root => return Err(err),
             Err(_) => {}
@@ -10210,7 +10210,9 @@ async fn validated_conversation_workspace(
     if root.chars().count() > voice_realtime::PLANNER_WORKSPACE_ROOT_MAX_CHARS {
         return None;
     }
-    let project = runtime.owning_project_for_root(root)?;
+    let (owners, folder) = (runtime.clone(), root.to_owned());
+    let owner = tokio::task::spawn_blocking(move || owners.owning_project_for_root(&folder));
+    let project = owner.await.ok()??;
     validate_voice_planner_context(
         runtime,
         &voice_realtime::VoicePlannerContext {
@@ -10235,6 +10237,9 @@ async fn voice_realtime_client_secret(
         .as_deref()
         .and_then(|raw| raw.parse::<SessionId>().ok())
         .and_then(|id| state.runtime.session_detail(id).ok());
+    if let Some(refusal) = local_only::no_voice(&state.runtime, session_detail.as_ref()) {
+        return refusal;
+    }
 
     // Validate planner mode/context before credential resolution. Conversation
     // mode never accepts a browser-supplied workspace; it derives a registered
@@ -10474,6 +10479,9 @@ async fn voice_realtime_session(
         .as_deref()
         .and_then(|raw| raw.parse::<SessionId>().ok())
         .and_then(|id| state.runtime.session_detail(id).ok());
+    if let Some(refusal) = local_only::no_voice(&state.runtime, session_detail.as_ref()) {
+        return refusal;
+    }
 
     let planner = match req.purpose {
         voice_realtime::RealtimePurpose::Conversation => {
@@ -10932,6 +10940,19 @@ async fn voice_tts_inner(
 // Conversion helpers — bridge between core SessionId/Uuid and SDK wrappers
 // ---------------------------------------------------------------------------
 
+/// [`AgentRuntime::resolve_cwd_for_turn`], which can wait for a disk.
+async fn cwd_for_turn(
+    runtime: &AgentRuntime,
+    project: Option<Uuid>,
+    named: &str,
+) -> anyhow::Result<String> {
+    let (runtime, named) = (runtime.clone(), named.to_owned());
+    let resolve = move || runtime.resolve_cwd_for_turn(project, &named);
+    let resolved = tokio::task::spawn_blocking(resolve).await;
+    resolved.unwrap_or_else(|error| Err(error.into()))
+}
+
+/// Waits for the disk, so not for an async thread.
 fn resolved_lifecycle_project_id(
     state: &AppState,
     explicit: Option<Uuid>,
@@ -10940,10 +10961,11 @@ fn resolved_lifecycle_project_id(
     let workspace_root = state
         .runtime
         .workspace_root_for(std::path::Path::new(workspace));
+    let below = Some(workspace).filter(|it| workspace_root != std::path::Path::new(it));
     let authoritative = workspace_root
         .to_str()
         .and_then(|root| state.runtime.owning_project_for_root(root))
-        .or_else(|| state.runtime.owning_project_for_root(workspace));
+        .or_else(|| state.runtime.owning_project_for_root(below?));
 
     let registered = match explicit {
         Some(id) => state
@@ -34302,7 +34324,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 212 = 158 (through local background Ollama preloading, #1026) plus
+        // 215 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34314,10 +34336,11 @@ esac
         // the two undo routes, the one that discards a refused room message, the
         // two of an agent's renewal, the list of hooks, the usage of the models
         // with what is left of the limits, the one that starts a waiting turn, the
-        // one that stops a model download and GET /v1/status.
+        // one that stops a model download, GET /v1/status, the two that change
+        // saved notes and the one that says what became of a job's work.
         assert_eq!(
             banner.len(),
-            212,
+            215,
             "route baseline changed; review the manifest"
         );
 
