@@ -257,6 +257,9 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
         });
     };
 
+    // `RoomApprovals` asks on a connected device: this route is the owner's.
+    let device = daemon.with_value(|daemon| daemon.device);
+
     view! {
         {move || run.get().map(|r| {
             let agent = crate::rooms::author_display_name(
@@ -274,7 +277,8 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
             let summary = r.summary.clone();
             let awaiting_permission = matches!(r.state, RoomAgentRunState::AwaitingPermission);
             let draft = awaiting_permission.then_some(r.pending_mail_draft).flatten();
-            let pending = awaiting_permission.then_some(r.pending_permission).flatten();
+            let decides_here = awaiting_permission && !device.is_on();
+            let pending = decides_here.then_some(r.pending_permission).flatten();
             view! {
                 <section
                     class="room-card"

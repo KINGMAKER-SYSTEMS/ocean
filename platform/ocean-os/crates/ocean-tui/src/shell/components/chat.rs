@@ -5304,6 +5304,7 @@ impl Component for ChatComponent {
                     reason,
                     args,
                     person_required,
+                    ..
                 } => {
                     if let Some(pid) = env.permission_id {
                         self.show_permission(
@@ -7191,6 +7192,7 @@ mod tests {
                 reason: "permission required for land_pr".into(),
                 args,
                 person_required,
+                can_always_allow: false,
             },
         )
     }
@@ -7295,6 +7297,8 @@ mod tests {
             args: args.clone(),
             created_at: chrono::Utc::now(),
             person_required: true,
+            can_always_allow: false,
+            room: None,
         };
         for action in [
             asks(PermissionId::new_v4(), args, true),

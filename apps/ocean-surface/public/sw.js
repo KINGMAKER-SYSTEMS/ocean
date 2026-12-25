@@ -230,8 +230,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
   // Bypass the SW entirely for live endpoints — let them hit the network
-  // directly so SSE streaming and POSTs are never intercepted or cached.
-  if (url.pathname.startsWith('/v1/') || url.pathname.startsWith('/api/')) {
+  // directly so SSE streaming and POSTs are never intercepted or cached. An old
+  // /health would speak for an Ocean that no longer runs.
+  if (/^\/(v1\/|api\/|health$)/.test(url.pathname)) {
     return;
   }
 

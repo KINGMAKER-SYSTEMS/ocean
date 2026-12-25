@@ -799,7 +799,13 @@ struct DaemonPermissionPolicy {
 }
 
 /// See [`DaemonPermissionPolicy::wait_hook`].
-type PermissionWaitHook = Arc<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
+struct PermissionWaitHook {
+    /// The key of the room whose agent this turn is. None for a chat.
+    room: Option<String>,
+    tell: TellWait,
+}
+
+type TellWait = Box<dyn Fn(Option<&PermissionStatus>) + Send + Sync>;
 
 /// How long a call that needs a person waits for one before it is denied.
 const PERSON_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -3828,6 +3834,7 @@ impl DaemonPermissionPolicy {
         // shown it as answered would not ask.
         let permission_id = PermissionId::new_v4();
         let reason = format!("permission required for {tool_name}");
+        let can_always_allow = self.always_counts(tool_name, person_required);
         let status = PermissionStatus {
             permission_id,
             request_id: self.request_id,
@@ -3837,6 +3844,8 @@ impl DaemonPermissionPolicy {
             args: args.clone(),
             created_at: Utc::now(),
             person_required,
+            can_always_allow,
+            room: self.wait_hook.as_ref().and_then(|hook| hook.room.clone()),
         };
         let (tx, rx) = oneshot::channel();
 
@@ -3862,9 +3871,7 @@ impl DaemonPermissionPolicy {
                     // verify) or be rejected 403. NOT placed in `status`, so it
                     // never reaches the public /v1/events SSE below.
                     decision_token: self.decision_token.clone(),
-                    always_allowed: self
-                        .always_counts(tool_name, person_required)
-                        .then(|| self.always_allowed.clone()),
+                    always_allowed: can_always_allow.then(|| self.always_allowed.clone()),
                 },
             );
         }
@@ -3902,10 +3909,11 @@ impl DaemonPermissionPolicy {
                 reason,
                 args: status.args.clone(),
                 person_required,
+                can_always_allow,
             },
         );
         if let Some(hook) = &self.wait_hook {
-            hook(Some(&status));
+            (hook.tell)(Some(&status));
         }
         let _asking = self.notices.as_ref().map(|turn| turn.ask_permission());
 
@@ -3973,7 +3981,7 @@ impl DaemonPermissionPolicy {
             permissions.remove(&permission_id);
         }
         if let Some(hook) = &self.wait_hook {
-            hook(None);
+            (hook.tell)(None);
         }
 
         if matches!(decision, AgentPermissionDecision::Deny { .. }) && self.cancel.is_cancelled() {
@@ -4054,6 +4062,10 @@ struct SessionListQuery {
     /// Return only human-facing sessions.
     #[serde(default)]
     interactive: Option<bool>,
+    /// The session with the latest change first, whichever workspace it belongs
+    /// to. Otherwise the sessions of one workspace stand together.
+    #[serde(default)]
+    newest_first: Option<bool>,
 }
 
 impl SessionListQuery {
@@ -4090,6 +4102,29 @@ impl SessionListQuery {
             });
         }
         Ok((scope, sessions))
+    }
+
+    /// Those of `sessions` that the caller asks for, in the order it asks for.
+    fn choose(
+        &self,
+        mut sessions: Vec<ocean_core::SessionSummary>,
+    ) -> Vec<ocean_core::SessionSummary> {
+        if self.interactive == Some(true) {
+            // The summary carries every field the rule needs. Never load the
+            // session again here: that rereads the file and searches every
+            // workspace folder, once per session.
+            sessions.retain(|summary| {
+                is_interactive_session(
+                    summary.client_type.as_deref(),
+                    summary.user_messages.unwrap_or(0),
+                    summary.cwd.as_deref().unwrap_or_default(),
+                )
+            });
+        }
+        if self.newest_first == Some(true) {
+            sessions.sort_by_key(|summary| std::cmp::Reverse((summary.updated_ms, summary.id)));
+        }
+        sessions
     }
 
     fn page(
@@ -4225,21 +4260,8 @@ async fn sessions(
         // store is still walked exactly once per request.
         q.sessions(&runtime).map(|(scope, all)| {
             let hidden = hidden_session_counts(&all);
-            let page = if q.interactive == Some(true) {
-                // The summary carries every field the rule needs. Never load the
-                // session again here: that rereads the file and searches every
-                // workspace folder, once per session.
-                let mut sessions = all;
-                sessions.retain(|summary| {
-                    is_interactive_session(
-                        summary.client_type.as_deref(),
-                        summary.user_messages.unwrap_or(0),
-                        summary.cwd.as_deref().unwrap_or_default(),
-                    )
-                });
-                q.page(sessions)
-            } else {
-                let mut page = q.page(all);
+            let mut page = q.page(q.choose(all));
+            if q.interactive != Some(true) {
                 // The summary list is computed from the same persisted records
                 // the detail path reads, so `client_type` is already present;
                 // keep the field explicit even when a legacy record omits it
@@ -4249,8 +4271,7 @@ async fn sessions(
                         summary.user_messages.get_or_insert(0);
                     }
                 });
-                page
-            };
+            }
             (scope, hidden, page)
         })
     });
@@ -8262,7 +8283,7 @@ pub(crate) async fn agent_turn_admission(
         permission_mode,
         cancel,
         decision_token,
-        message.is_some() && ocean_starts_it,
+        message.as_ref().is_some_and(|message| message.unattended()),
         lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,
@@ -9098,7 +9119,8 @@ async fn agent_sessions(
 ) -> Json<AgentSessionsResponse> {
     let runtime = state.runtime.clone();
     let page = tokio::task::spawn_blocking(move || {
-        q.sessions(&runtime).map(|(_, sessions)| q.page(sessions))
+        q.sessions(&runtime)
+            .map(|(_, sessions)| q.page(q.choose(sessions)))
     })
     .await
     .ok()
@@ -12403,6 +12425,8 @@ mod tests {
                 args: json!({"path": "src/lib.rs"}),
                 created_at,
                 person_required: false,
+                can_always_allow: false,
+                room: None,
             },
             sender: None,
             decision_token: None,
@@ -12420,6 +12444,8 @@ mod tests {
             args: json!({"path": "src/lib.rs"}),
             created_at: Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         }
     }
 
@@ -14847,6 +14873,7 @@ mod tests {
                 reason: "permission required for write".into(),
                 args: json!({"path": "src/lib.rs"}),
                 person_required: false,
+                can_always_allow: false,
             },
         );
         emit(
@@ -21852,6 +21879,8 @@ esac
                     args: json!({"path": "src/lib.rs"}),
                     created_at: Utc::now(),
                     person_required: false,
+                    can_always_allow: false,
+                    room: None,
                 },
                 sender: Some(tx),
                 decision_token: token,
@@ -22077,7 +22106,7 @@ esac
 
         let check = ask();
         let first = asked(&state).await;
-        assert!(first.person_required);
+        assert!(first.person_required && !first.can_always_allow);
         for (decision, by_person) in [
             (PermissionDecisionBody::Allow, false),
             (PermissionDecisionBody::AllowSession, false),
@@ -30122,6 +30151,36 @@ esac
         assert!(page.has_more);
     }
 
+    /// A phone reads one short page, so that page has to hold what a person used
+    /// last. The ordinary order would fill it with the first workspace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_page_can_hold_the_newest_chats_of_every_workspace() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let mut ids = Vec::new();
+        for (cwd, client) in [
+            ("/w/a", Some("surface-web")),
+            ("/w/z", Some("tui")),
+            ("/w/a", Some("heartbeat")),
+            ("/w/m", Some("surface-web")),
+        ] {
+            let (id, _, _) = state
+                .runtime
+                .create_session(cwd, client.map(str::to_owned))
+                .unwrap();
+            ids.push(id.to_string());
+            // Times are kept in whole milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let query = "newest_first=true&interactive=true&limit=2";
+        let query = Query::<SessionListQuery>::try_from_uri(&format!("/?{query}").parse().unwrap());
+        let Json(page) = agent_sessions(State(state), query.unwrap()).await;
+        let listed: Vec<_> = page.sessions.iter().map(|one| one.id.to_string()).collect();
+        assert_eq!(listed, [ids[3].clone(), ids[1].clone()]);
+        assert!(page.has_more);
+    }
+
     // ---- Tool-result metadata forwarding (OCEAN-203) -----------------------
 
     /// A runtime tool result carrying structured `details` must round-trip into
@@ -30232,6 +30291,8 @@ esac
                         args: json!({"path": "src/lib.rs"}),
                         created_at: old,
                         person_required: false,
+                        can_always_allow: false,
+                        room: None,
                     },
                     sender: {
                         let (tx, _rx) = oneshot::channel();

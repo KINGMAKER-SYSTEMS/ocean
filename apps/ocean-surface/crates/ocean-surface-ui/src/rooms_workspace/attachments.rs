@@ -53,6 +53,7 @@ use serde::Deserialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::device::Feature;
 use crate::rooms::{encode, Rooms};
 
 /// Hard ceiling on one attachment, mirroring the daemon's
@@ -637,6 +638,7 @@ pub(super) fn FilesPanel(
                 </span>
                 // Forwards the user gesture to the mounted input; see
                 // `AttachmentInput`.
+                <Show when=move || rooms.device.offers(Feature::Sending)>
                 <button
                     class="rooms-workspace__files-add"
                     type="button"
@@ -652,6 +654,7 @@ pub(super) fn FilesPanel(
                         }
                     }}
                 </button>
+                </Show>
             </div>
             {move || {
                 state.error.get().map(|error| view! {
