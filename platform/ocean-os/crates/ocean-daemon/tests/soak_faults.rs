@@ -401,6 +401,62 @@ async fn message_id_of_a_turn_that_is_cut_off_runs_once_more_or_not_at_all() {
     }
 }
 
+/// The terminal, `ocean prompt` and other programs send a turn and wait for it
+/// with this code. A restart costs them neither the turn nor its answer.
+#[tokio::test]
+async fn message_id_of_a_turn_that_a_program_waits_for_gets_its_answer_across_a_restart() {
+    use ocean_agent_sdk::{AgentSessionId, AgentTurnId, AgentTurnRequest, OnRestart};
+    use ocean_cli::once;
+
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    env.stub.set(StubMode::Paused);
+    let id = AgentTurnId::new_v4();
+    let request = AgentTurnRequest {
+        session_id: Some(AgentSessionId::new_v4()),
+        create_if_missing: true,
+        message_id: Some(id),
+        on_restart: Some(OnRestart::Resume),
+        prompt: "soak-turn-1".into(),
+        cwd: harness.root.to_string_lossy().into_owned(),
+        client_type: Some("cli".into()),
+        ..Default::default()
+    };
+    let (http, base) = (reqwest::Client::new(), harness.base.as_str());
+    let first = once::send(&http, base, &request, |_, _| {}).await.unwrap();
+    env.stub.wait_hits(1).await;
+    let running = once::news(&http, base, id, None).await.unwrap();
+    assert!(!running.has_ended(), "{running:?}");
+
+    let program = async {
+        let mut message = running;
+        while !message.has_ended() {
+            let news = once::news(&http, base, id, Some(&message.rev)).await;
+            message = news.unwrap();
+        }
+        message
+    };
+    let restart = async {
+        env.daemon.kill();
+        env.stub.set(StubMode::Normal);
+        // Long enough for the program to ask a daemon that is not there.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        env.daemon.respawn().await;
+        // The answer to the request got lost with the daemon, so it goes again.
+        once::send(&http, base, &request, |_, _| {}).await.unwrap()
+    };
+    let both = async { tokio::join!(program, restart) };
+    let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+    let (message, repeat) = both.expect("the program got no answer");
+    assert_eq!(message.state, "done", "{message:?}");
+    assert_eq!(message.result.unwrap().text, "reply:soak-turn-1\n");
+    assert!(repeat.repeated);
+    assert_eq!(repeat.session_id, first.session_id);
+    assert_eq!(env.stub.hits(), 2, "one turn, resumed once");
+    let health = env.daemon.health().await;
+    assert_eq!(health["legacy_prompt_calls_total"], 0);
+}
+
 /// A shutdown stops many turns at once, each somewhere between two answers of
 /// the model. Wherever that was, the next daemon resumes every one of them.
 #[cfg(unix)]

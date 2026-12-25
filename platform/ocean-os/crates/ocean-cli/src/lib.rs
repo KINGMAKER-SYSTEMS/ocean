@@ -5,6 +5,8 @@ use std::process::ExitCode;
 use chrono::{DateTime, Utc};
 use ocean_core::SessionId;
 
+pub mod once;
+
 mod commands {
     pub(crate) mod agents;
     pub(crate) mod doctor;
