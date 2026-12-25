@@ -32,7 +32,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/stop",
-        desc: "stop the active turn and clear queued follow-ups",
+        desc: "stop the active turn and clear queued follow-ups, or one helper (/stop <name>)",
         group: "session",
     },
     SlashCommand {

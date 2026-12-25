@@ -40,7 +40,7 @@ impl Session {
         said.extend(undone.map(|files| notices::undone(&files)));
         if let Some(Message::User { content, .. }) = message {
             let note = content.first().and_then(Content::as_text);
-            said.extend(note.map(notices::jobs).unwrap_or_default());
+            said.extend(note.map(notices::results).unwrap_or_default());
         }
         said.into_iter().map(entry).collect()
     }

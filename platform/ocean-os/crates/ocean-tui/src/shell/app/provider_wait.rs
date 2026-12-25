@@ -42,6 +42,10 @@ impl App {
         let Some(message) = self.chat.waits_for().map(|wait| wait.message) else {
             return self.set_notice("this chat waits for nothing".into());
         };
+        let cancelled = match self.flow.helpers_of(self.session_id).is_empty() {
+            true => "cancelled · the finished work stays in the chat",
+            false => "cancelled · its helpers go on, and /stop stops them",
+        };
         let (client, tx) = (self.client.clone(), self.actions_tx.clone());
         tokio::spawn(async move {
             let answer = match start {
@@ -49,7 +53,7 @@ impl App {
                 None => client
                     .cancel_request(message)
                     .await
-                    .map(|_| "cancelled · the finished work stays in the chat".into()),
+                    .map(|_| cancelled.into()),
             };
             let notice = answer.unwrap_or_else(|error| format!("that did not work · {error}"));
             let _ = tx.send(Action::ProviderWait(WaitAction::Answered(notice)));

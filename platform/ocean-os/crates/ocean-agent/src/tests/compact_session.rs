@@ -90,11 +90,7 @@ async fn compact_session_hides_older_rows_behind_a_summary_and_keeps_them_all() 
         RequestId::new_v4(),
         "Port the parser.",
         None,
-        None,
-        false,
-        None,
-        None,
-        None,
+        Default::default(),
     );
     marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(220);
     session::save(&rt.config_dir, &marked).unwrap();
@@ -283,11 +279,7 @@ async fn compact_session_starts_a_history_that_only_grows() {
         request_id,
         "cut short",
         None,
-        None,
-        false,
-        None,
-        None,
-        None,
+        Default::default(),
     );
     session::save(&rt.config_dir, &running).unwrap();
     let rt = open("");

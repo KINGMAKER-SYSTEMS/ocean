@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use ocean_agent_sdk::ToolCallId;
 use ocean_core::{
-    SessionDetail, SessionRunState, SessionToolContext, SessionTranscriptEntry, TranscriptCursor,
-    NOTICE_ROLE,
+    wake, SessionDetail, SessionRunState, SessionToolContext, SessionTranscriptEntry,
+    TranscriptCursor, NOTICE_ROLE,
 };
 use ratatui::{
     style::Style,
@@ -68,7 +68,7 @@ impl From<Vec<HistoryMsg>> for Story {
     fn from(messages: Vec<HistoryMsg>) -> Self {
         let turns = messages.into_iter().map(|message| {
             if message.role == "user" {
-                Turn::User(message.text)
+                begun_with(message.text)
             } else {
                 Turn::Assistant(message.text)
             }
@@ -191,6 +191,15 @@ pub(super) fn failed(error: Option<&str>) -> Turn {
     }
 }
 
+/// The message that began a turn. Not every one is from a person.
+fn begun_with(message: String) -> Turn {
+    match (wake::why(&message), wake::task(&message)) {
+        (Some(why), _) => Turn::Woken(why.to_owned()),
+        (_, Some(task)) => Turn::Task(task.to_owned()),
+        (None, None) => Turn::User(message),
+    }
+}
+
 fn said(entry: &SessionTranscriptEntry) -> Option<Turn> {
     let mut text = entry.text.clone();
     if text.trim().is_empty() {
@@ -200,7 +209,7 @@ fn said(entry: &SessionTranscriptEntry) -> Option<Turn> {
         text = "[image attachment]".into();
     }
     match entry.role.as_str() {
-        "user" => Some(Turn::User(text)),
+        "user" => Some(begun_with(text)),
         "assistant" => Some(Turn::Assistant(text)),
         NOTICE_ROLE => Some(Turn::Aside(text)),
         _ => None,

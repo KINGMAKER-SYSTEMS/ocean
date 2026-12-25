@@ -1,15 +1,15 @@
 //! The one task that acts on saved messages (`session_messages.rs`).
 //!
-//! It starts the oldest queued message of each session that has nothing else to
-//! do, on the way of any other turn ([`agent_turn_admission`]). It tells the turns
-//! of messages that were stopped, and it ends messages that are past their
-//! deadline. A message that waits for a provider goes on when `provider_wait.rs` says
-//! so.
+//! It lets a message go on that waited for a provider, when `provider_wait.rs` says so.
+//! It wakes each idle chat that is owed results (`wakes.rs`). It starts the oldest
+//! queued message of each session that has nothing else to do. All three go the way of
+//! any other turn ([`agent_turn_admission`]). It tells the turns of messages that were
+//! stopped, and it ends messages that are past their deadline.
 //!
-//! It never looks around on a timer, unless a message waits for a provider. It
-//! sleeps until a message was queued, was stopped or has ended, until the time of the
-//! nearest deadline or start, and, while a message waits for one, until a session or
-//! a turn slot is free.
+//! It never looks around on a timer, unless a message waits for a provider: then it
+//! reads the clock every 30 seconds. It sleeps until a message was queued, was
+//! stopped or has ended, until the time of the nearest deadline, start or wake, and,
+//! while one of them waits for it, until a session or a turn slot is free.
 //!
 //! What it does follows from the table alone, so a restart loses nothing. A person
 //! who is faster takes the session, and the message goes on waiting. When
@@ -23,6 +23,7 @@ use chrono::Utc;
 use ocean_agent::SessionOperationLease;
 use ocean_agent_sdk::AgentTurnId;
 use ocean_core::{RequestId, SessionId};
+use ocean_store::DueMessages;
 use tokio::{
     task::JoinSet,
     time::{sleep, sleep_until, Instant},
@@ -33,17 +34,17 @@ use super::{
     session_messages::{Outcome, SavedRequest, FIRST_RETRY, LAST_RETRY, LOOKUP_FAILED, NOT_SAVED},
     tell_turn_to_stop, turn_continuation,
     turn_limiter::TurnPermit,
-    AppState,
+    wakes, AppState,
 };
 
-/// What the messages that could not start wait for.
+/// What the turns that could not start wait for.
 #[derive(Default)]
 struct Blocked {
     slot: bool,
     session: bool,
 }
 
-/// Keeps messages from starting for a while after the table could not be used,
+/// Keeps turns from starting for a while after the table could not be used,
 /// longer each time.
 struct Pause {
     until: Option<Instant>,
@@ -111,9 +112,7 @@ async fn dispatch(state: AppState) {
             )) => {
                 next_ms = queued.next_ms.into_iter().chain(next).min();
                 if pause.is_over() {
-                    let queued = queued.ready.into_iter().map(|it| (it, false));
-                    let ready = ready.into_iter().chain(queued);
-                    blocked = start_ready(&state, ready, &mut starts);
+                    blocked = start_ready(&state, ready, queued, &mut starts);
                 }
             }
             Err(error) => {
@@ -144,36 +143,59 @@ async fn until(ms: Option<i64>) {
     sleep(Duration::from_millis(left.try_into().unwrap_or(0))).await;
 }
 
+impl Blocked {
+    /// A turn slot and the session, if both are free and the session is not to go on
+    /// first with the turn that a restart cut off. The lease goes with the start, so
+    /// nothing starts twice. `for_person` can have a slot that programs leave to people.
+    fn seat(
+        &mut self,
+        state: &AppState,
+        session_id: SessionId,
+        for_person: bool,
+    ) -> Option<(TurnPermit, SessionOperationLease)> {
+        if state.session_messages.is_interrupted(session_id) {
+            return None;
+        }
+        // Asked first. A slot that is given back wakes the dispatcher again at once, while
+        // something else waits for one.
+        if state.runtime.is_in_use(session_id) {
+            self.session = true;
+            return None;
+        }
+        let Ok(permit) = state.turn_limiter.try_acquire_for(for_person) else {
+            self.slot = true;
+            return None;
+        };
+        let lease = state.runtime.try_session_operation(session_id);
+        self.session |= lease.is_err();
+        Some((permit, lease.ok()?))
+    }
+}
+
 /// Start what has a free session and a free slot, each on a task of its own, so
-/// that a slow start holds nothing up. It comes with whether it takes the slot of a
-/// person.
+/// that a slow start holds nothing up. A chat that `waited` comes first, with whether a
+/// person waits for it, because that person was told the time. A result goes before new
+/// work, and nobody sits in front of either, so both leave the slots of people alone.
 fn start_ready(
     state: &AppState,
-    ready: impl Iterator<Item = ((RequestId, SessionId), bool)>,
+    waited: Vec<((RequestId, SessionId), bool)>,
+    queued: DueMessages,
     starts: &mut JoinSet<bool>,
 ) -> Blocked {
     let mut blocked = Blocked::default();
-    for ((id, session_id), for_person) in ready {
-        if state.session_messages.is_interrupted(session_id) {
-            continue;
+    for ((id, session_id), for_person) in waited {
+        if let Some((permit, lease)) = blocked.seat(state, session_id, for_person) {
+            starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
         }
-        // Asked first. A slot that is given back wakes this again at once, while another
-        // message waits for one.
-        if state.runtime.is_in_use(session_id) {
-            blocked.session = true;
-            continue;
+    }
+    for session_id in queued.wakes {
+        if let Some((permit, lease)) = blocked.seat(state, session_id, false) {
+            starts.spawn(wakes::wake(state.clone(), permit, lease));
         }
-        // Nobody waits in front of a queued message, whoever sent it.
-        let Ok(permit) = state.turn_limiter.try_acquire_for(for_person) else {
-            blocked.slot = true;
-            continue;
-        };
-        // The lease goes with the start, so nothing starts twice.
-        match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => {
-                starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
-            }
-            Err(_) => blocked.session = true,
+    }
+    for (id, session_id) in queued.ready {
+        if let Some((permit, lease)) = blocked.seat(state, session_id, false) {
+            starts.spawn(start(state.clone(), AgentTurnId(id), permit, lease));
         }
     }
     blocked
@@ -199,13 +221,19 @@ async fn start(
     let SavedRequest {
         request, device, ..
     } = saved;
+    let has_waited = claim.has_waited();
     let claim = Some(claim);
     match turn_continuation::admit(&state, request, permit, lease, claim, device).await {
         Ok(_) => true,
         Err(refusal) if [NOT_SAVED, LOOKUP_FAILED].contains(&refusal.as_str()) => false,
         Err(refusal) => {
             tracing::warn!(message_id = %id, refusal, "a message cannot start");
-            messages.end(id, Outcome::not_admitted(&refusal)).await;
+            let mut outcome = Outcome::not_admitted(&refusal);
+            if has_waited {
+                // It can have been settled already, and then it waits for what it has sent.
+                outcome = outcome.after_a_turn();
+            }
+            messages.end(id, outcome).await;
             messages.is_saved(id)
         }
     }

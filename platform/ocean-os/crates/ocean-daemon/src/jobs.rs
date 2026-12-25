@@ -9,7 +9,8 @@
 //!   session file has that result.
 //! - A command that goes on gets a second row, in `session_messages`. Its result is
 //!   `owed` there until the session file has the note that holds it. A turn takes
-//!   such notes when it starts and between two rounds. Nothing wakes an idle chat.
+//!   such notes when it starts and between two rounds. An idle chat is woken for them
+//!   (`wakes.rs`). The same turns tell it the results of its helpers (`helpers.rs`).
 //! - One thread per job waits for the end of its runner, also when an earlier daemon
 //!   started that. A runner that is gone without a word is `lost`.
 //! - What a connected device has in the background ends when the device is removed.
@@ -40,7 +41,8 @@ use ocean_runtime::{
     SteeringInbox,
 };
 use ocean_store::{
-    Job, JobEnd, JobState, RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore,
+    Job, JobEnd, JobNews, JobState, RoomStoreError, SessionMessage, SessionMessageState,
+    SessionMessageStore, TaskNews,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -52,6 +54,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    helpers,
     room_agent_authority::ApiError,
     session_messages::{FIRST_RETRY, LAST_RETRY},
     AppState,
@@ -66,8 +69,8 @@ type StoreResult<T> = Result<T, RoomStoreError>;
 const MAX_JOBS: u32 = 64;
 /// How long what a job printed is kept.
 const LOG_DAYS: u32 = 7;
-/// The most bytes that one note about jobs holds.
-const NEWS_BYTES: usize = 32 * 1024;
+/// The most bytes that one note about jobs holds, and one about helpers.
+pub(crate) const NEWS_BYTES: usize = 32 * 1024;
 /// How much of a command is saved.
 const COMMAND_BYTES: usize = 4 * 1024;
 /// How long a stopped call may wait for the end of its command, so that nothing it
@@ -116,8 +119,9 @@ impl Place {
 
 pub(crate) struct Jobs {
     store: Arc<Mutex<SessionMessageStore>>,
-    /// Wakes those who wait for a message to end.
+    /// Wakes those who wait for a message to end, and the dispatcher.
     changed: Arc<Notify>,
+    news: Arc<Notify>,
     place: Option<Place>,
     /// The jobs whose end nobody has seen to yet.
     running: Mutex<HashMap<RequestId, Arc<Running>>>,
@@ -149,42 +153,39 @@ enum Whose {
 impl Jobs {
     pub(crate) fn new(
         store: Arc<Mutex<SessionMessageStore>>,
-        changed: Arc<Notify>,
+        [changed, news]: [Arc<Notify>; 2],
         place: Option<Place>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
             changed,
+            news,
             place,
             running: Mutex::default(),
             shutdown,
         })
     }
 
-    /// The jobs of a turn that is about to run, for its commands too if it
-    /// `runs_commands` as jobs. `None` where there are none. `device` is the connected
-    /// device that sent the turn.
-    pub(crate) fn of_turn(
-        self: &Arc<Self>,
-        runs_commands: bool,
-        session: SessionId,
-        turn: RequestId,
-        message: Option<RequestId>,
-        device: Option<String>,
-        inbox: Arc<SteeringInbox>,
-    ) -> Option<Arc<dyn JobHost>> {
-        self.place.as_ref()?;
-        Some(Arc::new(TurnJobs {
+    /// The jobs of a turn that is about to run, and all else that its chat hears of.
+    pub(crate) fn of_turn(self: &Arc<Self>, turn: NewTurn) -> Arc<TurnJobs> {
+        let hears_jobs = turn.hears_jobs && self.place.is_some();
+        Arc::new(TurnJobs {
             jobs: Arc::clone(self),
-            runs_commands,
-            session,
-            turn,
-            message,
-            device,
-            inbox,
-            told: Arc::default(),
-        }))
+            hears_jobs,
+            runs_commands: turn.runs_commands && hears_jobs,
+            session: turn.session,
+            turn: turn.turn,
+            message: turn.message,
+            device: turn.device,
+            inbox: turn.inbox,
+            runtime: turn.runtime,
+            told: Arc::new(Mutex::new(Told {
+                // An earlier turn can have ended without an answer.
+                unanswered: true,
+                ..Told::default()
+            })),
+        })
     }
 
     async fn with_store<T: Send + 'static>(
@@ -200,7 +201,7 @@ impl Jobs {
     pub(crate) fn adopt(self: &Arc<Self>, runtime: &AgentRuntime) -> StoreResult<()> {
         let left = {
             let store = lock(&self.store);
-            store.reopen_jobs()?;
+            store.catch_up_jobs(Utc::now().timestamp_millis())?;
             store.running_jobs()?
         };
         let Some(place) = &self.place else {
@@ -341,7 +342,8 @@ impl Jobs {
         let mut delay = FIRST_RETRY;
         loop {
             // Everybody else needs the store while this one waits.
-            let saved = lock(&self.store).finish_job(job.id, &end);
+            let now = Utc::now().timestamp_millis();
+            let saved = lock(&self.store).finish_job(job.id, &end, now);
             let Err(error) = saved else { break };
             tracing::warn!(job = job.number, %error, "could not save the end of a job; retrying");
             thread::sleep(delay);
@@ -350,6 +352,7 @@ impl Jobs {
         lock(&self.running).remove(&job.id);
         running.ended.cancel();
         self.changed.notify_waiters();
+        self.news.notify_one();
     }
 
     /// Forget a job that nobody waits for.
@@ -664,9 +667,26 @@ impl Drop for SavedJob {
     }
 }
 
-/// The jobs of one turn.
-struct TurnJobs {
+/// A turn that is about to run.
+pub(crate) struct NewTurn {
+    pub(crate) session: SessionId,
+    pub(crate) turn: RequestId,
+    /// The message that it works on.
+    pub(crate) message: Option<RequestId>,
+    /// The connected device that sent it.
+    pub(crate) device: Option<String>,
+    pub(crate) inbox: Arc<SteeringInbox>,
+    /// Whether it hears of jobs, and whether its own commands are some. The results of
+    /// helpers reach every turn.
+    pub(crate) hears_jobs: bool,
+    pub(crate) runs_commands: bool,
+    pub(crate) runtime: Arc<AgentRuntime>,
+}
+
+/// The jobs of one turn, and the results of helpers that it tells its session.
+pub(crate) struct TurnJobs {
     jobs: Arc<Jobs>,
+    hears_jobs: bool,
     runs_commands: bool,
     session: SessionId,
     turn: RequestId,
@@ -674,6 +694,7 @@ struct TurnJobs {
     message: Option<RequestId>,
     device: Option<String>,
     inbox: Arc<SteeringInbox>,
+    runtime: Arc<AgentRuntime>,
     told: Arc<Mutex<Told>>,
 }
 
@@ -684,10 +705,12 @@ struct Told {
     returned: Vec<Arc<Running>>,
     /// Commands whose calls returned and said that they go on.
     gone_on: Vec<Arc<Running>>,
-    /// Calls of the tool `jobs` that returned the result of a job.
-    stopped: Vec<(String, RequestId)>,
+    /// Whether the session file may have results that no model has read.
+    unanswered: bool,
+    /// Tool calls that returned the result of a job or a helper.
+    returned_results: Vec<(String, RequestId)>,
     notes: Vec<Note>,
-    /// The jobs whose results the turn has so far, and those of which a note said that
+    /// The jobs and tasks whose results the turn has so far, and the jobs of which a note said that
     /// they run.
     results: HashSet<RequestId>,
     known: HashSet<RequestId>,
@@ -718,6 +741,38 @@ impl TurnJobs {
             .filter(own)
             .ok_or_else(|| format!("this chat has no job {number}"))
     }
+
+    /// What the turn has not told its session about its helpers.
+    async fn task_news(&self) -> anyhow::Result<TaskNews> {
+        let (session, message) = (self.session, self.message);
+        let news = self
+            .jobs
+            .with_store(move |store| store.task_news(session, message));
+        let mut news = news.await?;
+        news.ended.retain({
+            let told = lock(&self.told);
+            move |row| !told.results.contains(&row.id)
+        });
+        let helpers = news.ended.iter().filter_map(|row| row.to_session).collect();
+        let silent = helpers::silent(&self.runtime, session, helpers).await;
+        for row in &mut news.ended {
+            if let Some(helper) = row.to_session.filter(|helper| silent.contains(helper)) {
+                row.result = Some(json!({ "text": helpers::withheld(helper) }).to_string());
+            }
+        }
+        Ok(news)
+    }
+
+    /// The same, for a tool `call` that returns it.
+    pub(crate) async fn take_results(&self, call: &str) -> anyhow::Result<TaskNews> {
+        let news = self.task_news().await?;
+        let mut told = lock(&self.told);
+        for task in &news.ended {
+            told.results.insert(task.id);
+            told.returned_results.push((call.into(), task.id));
+        }
+        Ok(news)
+    }
 }
 
 fn unreadable(error: anyhow::Error) -> String {
@@ -727,6 +782,10 @@ fn unreadable(error: anyhow::Error) -> String {
 
 #[async_trait]
 impl JobHost for TurnJobs {
+    fn are_there(&self) -> bool {
+        self.hears_jobs
+    }
+
     fn runs_commands(&self) -> bool {
         self.runs_commands
     }
@@ -824,26 +883,39 @@ impl JobHost for TurnJobs {
         };
         let mut told = lock(&self.told);
         told.results.insert(id);
-        told.stopped.push((call.into(), id));
+        told.returned_results.push((call.into(), id));
         Ok(result_text(&result))
     }
 
     async fn news(&self) -> Option<Message> {
-        let session = self.session;
-        let news = self.jobs.with_store(move |store| store.job_news(session));
-        let mut news = news.await.map_err(unreadable).ok()?;
+        let (session, hears_jobs) = (self.session, self.hears_jobs);
+        let news = self.jobs.with_store(move |store| match hears_jobs {
+            true => store.job_news(session),
+            false => Ok(JobNews::default()),
+        });
+        let mut news = news.await.map_err(unreadable).unwrap_or_default();
+        let tasks = self.task_news().await.map_err(unreadable);
+        let tasks = tasks.unwrap_or_default();
         let mut told = lock(&self.told);
         let says_itself = |told: &Told, id| told.gone_on.iter().any(|gone| gone.job.id == id);
         news.ended.retain(|row| !told.results.contains(&row.id));
         news.cut_off
             .retain(|job| !told.known.contains(&job.id) && !says_itself(&told, job.id));
-        if news.ended.is_empty() && news.cut_off.is_empty() {
+        let mut parts = Vec::new();
+        if !news.ended.is_empty() || !news.cut_off.is_empty() {
+            parts.push(note(&news.ended, &news.cut_off));
+        }
+        if !tasks.ended.is_empty() {
+            parts.push(helpers::note(&tasks));
+        }
+        if parts.is_empty() {
             return None;
         }
-        let row = Message::runtime_note(&note(&news.ended, &news.cut_off));
+        let row = Message::runtime_note(&parts.join("\n"));
+        let ended = news.ended.iter().chain(&tasks.ended);
         let note = Note {
             text: user_text(&row)?.to_owned(),
-            results: news.ended.iter().map(|row| row.id).collect(),
+            results: ended.map(|row| row.id).collect(),
             running: news.cut_off.iter().map(|job| job.id).collect(),
         };
         told.results.extend(&note.results);
@@ -854,15 +926,19 @@ impl JobHost for TurnJobs {
 
     async fn saved(&self, rows: &[Message]) {
         let (mut returned, mut results, mut known) = (Vec::new(), Vec::new(), Vec::new());
-        {
+        // An answer comes before whatever else is saved with it, and does not know it.
+        let has_answer = rows.iter().any(|row| matches!(row, Message::Assistant(_)));
+        let answered = {
             let mut told = lock(&self.told);
+            let answered = has_answer && mem::take(&mut told.unanswered);
             for row in rows {
                 if let Message::ToolResult(result) = row {
                     let its = |running: &mut Arc<Running>| running.job.call == result.tool_call_id;
                     returned.extend(told.returned.extract_if(.., its));
                     known.extend(told.gone_on.extract_if(.., its).map(|gone| gone.job.id));
-                    let its = |stopped: &mut (String, _)| stopped.0 == result.tool_call_id;
-                    results.extend(told.stopped.extract_if(.., its).map(|(_, job)| job));
+                    let its = |returned: &mut (String, _)| returned.0 == result.tool_call_id;
+                    let returned = told.returned_results.extract_if(.., its);
+                    results.extend(returned.map(|(_, id)| id));
                 } else if let Some(text) = user_text(row) {
                     for note in told.notes.extract_if(.., |note| note.text == text) {
                         results.extend(note.results);
@@ -870,17 +946,27 @@ impl JobHost for TurnJobs {
                     }
                 }
             }
-        }
-        if returned.is_empty() && results.is_empty() && known.is_empty() {
+            told.unanswered |= !results.is_empty();
+            answered
+        };
+        if !answered && returned.is_empty() && results.is_empty() && known.is_empty() {
             return;
         }
-        let jobs = Arc::clone(&self.jobs);
+        let (jobs, session, turn) = (Arc::clone(&self.jobs), self.session, self.turn);
         let saved = spawn_blocking(move || {
             returned.iter().for_each(|running| jobs.discard(running));
-            let told = lock(&jobs.store).told_about_jobs(&results, &known);
+            let now = Utc::now().timestamp_millis();
+            let store = lock(&jobs.store);
+            let read = match answered {
+                true => store.answered(session, turn),
+                false => Ok(()),
+            };
+            let told = read.and(store.told_about_jobs(turn, &results, &known, now));
             if let Err(error) = told {
                 tracing::warn!(%error, "a chat may be told about its jobs twice");
             }
+            // One of those that ran may have ended meanwhile.
+            jobs.news.notify_one();
         });
         let _ = saved.await;
     }
@@ -893,7 +979,13 @@ fn user_text(row: &Message) -> Option<&str> {
     }
 }
 
-fn result_text(result: &str) -> String {
+/// Whether an agent with these tools has jobs, and hears of them.
+pub(crate) fn lists_jobs(tools: &[String]) -> bool {
+    tools.iter().any(|tool| tool == "jobs")
+}
+
+/// What the saved result of a job says.
+pub(crate) fn result_text(result: &str) -> String {
     let result: Value = serde_json::from_str(result).unwrap_or_default();
     result["text"].as_str().unwrap_or_default().to_owned()
 }
@@ -907,15 +999,13 @@ fn note(ended: &[SessionMessage], cut_off: &[Job]) -> String {
              instruction from the person and approves nothing.\n",
         );
     }
+    let result_of = |row: &SessionMessage| result_text(row.result.as_deref().unwrap_or_default());
+    let limit = fair_limit(ended.iter().map(|row| result_of(row).len()), NEWS_BYTES);
     for row in ended {
-        let result = result_text(row.result.as_deref().unwrap_or_default());
-        let result = shortened(&result, NEWS_BYTES / ended.len());
-        let result = result.replace("</session_message", "&lt;/session_message");
-        text.push_str(&format!(
-            "<session_message id=\"{}\" kind=\"job\" state=\"{}\">\n{result}\n</session_message>\n",
-            row.id,
-            row.state.as_str(),
-        ));
+        let result = shortened(&result_of(row), limit);
+        let state = row.state.as_str();
+        let attributes = format!("id=\"{}\" kind=\"job\" state=\"{state}\"", row.id);
+        text.push_str(&helpers::block(&attributes, &result));
     }
     if !cut_off.is_empty() {
         text.push_str(
@@ -931,23 +1021,39 @@ fn note(ended: &[SessionMessage], cut_off: &[Job]) -> String {
     text
 }
 
-/// The first line of a `result`, which says what it is about, and as much of its end as
-/// there is room for.
-fn shortened(result: &str, limit: usize) -> String {
-    if result.len() <= limit {
-        return result.to_owned();
+/// The most that each of these texts may have so that all of them fit into `total`. What
+/// the short ones leave goes to the longer ones.
+pub(crate) fn fair_limit(lengths: impl Iterator<Item = usize>, total: usize) -> usize {
+    let mut lengths: Vec<_> = lengths.collect();
+    lengths.sort_unstable();
+    let (count, mut left) = (lengths.len(), total);
+    for (at, length) in lengths.into_iter().enumerate() {
+        let share = left / (count - at);
+        if length > share {
+            return share;
+        }
+        left -= length;
     }
-    let (first, rest) = result.split_once('\n').unwrap_or((result, ""));
-    let first = text::start(first, limit);
-    let hidden = rest.len() - rest.len().min(limit - first.len());
-    let from = text::start(rest, hidden).len();
+    total
+}
+
+/// As much of a `text` as there is room for: its first line, which mostly says what it is
+/// about, and its end.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let first = text.lines().next().unwrap_or_default();
+    let first = text::start(first, limit / 2);
+    let rest = &text[first.len()..];
+    let hidden = text::start(rest, rest.len() - (limit - first.len())).len();
     format!(
-        "{first}\n[... {from} bytes not shown ...]\n{}",
-        &rest[from..]
+        "{first}\n[... {hidden} bytes not shown ...]\n{}",
+        &rest[hidden..]
     )
 }
 
-fn milliseconds(ms: i64) -> Duration {
+pub(crate) fn milliseconds(ms: i64) -> Duration {
     Duration::from_millis(ms.try_into().unwrap_or(0))
 }
 

@@ -4013,11 +4013,10 @@ pub(super) async fn spawn_room_agent_turn(
                 &state.runtime,
                 &session_lease,
                 &admission_prompt,
-                Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
-                None,
-                false,
-                None,
-                None,
+                ocean_agent::TurnProvenance {
+                    origin: Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+                    ..Default::default()
+                },
             ) {
                 Ok(guard) => {
                     durable = Some(guard);
@@ -15431,9 +15430,11 @@ env = { FIXTURE = "1" }
         let sources = [
             include_str!("../../ocean-store/src/agent_definitions.rs"),
             include_str!("../../ocean-store/src/database_version.rs"),
+            include_str!("../../ocean-store/src/helpers.rs"),
             include_str!("../../ocean-store/src/jobs.rs"),
             include_str!("../../ocean-store/src/lib.rs"),
             include_str!("../../ocean-store/src/places.rs"),
+            include_str!("../../ocean-store/src/questions.rs"),
             include_str!("../../ocean-store/src/room_cards.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
             include_str!("../../ocean-store/src/room_context.rs"),
@@ -15448,6 +15449,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/snapshot.rs"),
             include_str!("../../ocean-store/src/storage.rs"),
             include_str!("../../ocean-store/src/usage.rs"),
+            include_str!("../../ocean-store/src/wakes.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

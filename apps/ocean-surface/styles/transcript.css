@@ -616,7 +616,13 @@
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
-/* A line from Ocean itself between the parts of a reply. */
+.turn--ocean {
+  margin: 0;
+}
+
+/* A line from Ocean itself: between the parts of a reply, and where a message of the
+   person would be when it went on by itself. */
+.turn--ocean,
 .block--notice {
   color: var(--fg-3);
   font-size: 13px;
@@ -665,6 +671,59 @@
   from {
     visibility: hidden;
   }
+}
+
+/* The helpers of the chat, one quiet line each. */
+.helpers {
+  flex: none;
+  max-height: 25dvh;
+  margin: 0;
+  padding: 4px 18px 0;
+  overflow-y: auto;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.4;
+  list-style: none;
+}
+
+.helpers__one {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.helpers__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.helpers__doing {
+  flex: none;
+}
+
+.helpers button {
+  appearance: none;
+  margin-left: auto;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.helpers button:disabled {
+  color: var(--fg-3);
+  cursor: default;
+}
+
+.helpers button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 .turn--assistant .turn__body {

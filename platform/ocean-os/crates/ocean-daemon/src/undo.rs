@@ -101,7 +101,7 @@ pub(crate) async fn undo(
         let done = state.runtime.undo_with_lease(&lease, &request).await;
         if request.digest.is_some() && matches!(done, Ok(Some(_))) {
             // What the person took back must not go on by itself.
-            state.session_messages.replace_wait(session).await;
+            state.session_messages.rest(session).await;
         }
         done
     });
