@@ -31,6 +31,10 @@ async fn provider(
     Path(name): Path<String>,
     Json(request): Json<Value>,
 ) -> Response {
+    if request["tools"].is_null() {
+        // The title of the chat.
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let messages = request["messages"].as_array().unwrap();
     let results = messages.iter().filter(|it| it["role"] == "tool").count();
     asked.lock().unwrap().push((name.clone(), results));

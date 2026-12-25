@@ -92,6 +92,8 @@ pub struct RefusalObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub reason: UnreadyReason,
+    /// When the rest began for this reason, in Unix seconds.
+    pub since: i64,
     /// End of the rest in Unix seconds.
     pub ready_again_at: i64,
     /// Refusals in a row. One that arrives during the rest is not another one:
@@ -116,6 +118,9 @@ impl Refusal {
         };
         let next = Self {
             reason: seen.reason,
+            since: resting
+                .filter(|resting| resting.reason == seen.reason)
+                .map_or(now, |resting| resting.since),
             ready_again_at: until.min(now + LONGEST_REST),
             failures,
         };
@@ -321,6 +326,7 @@ impl HealthStore {
                 if old.ready_again_at > now {
                     slot.get_or_insert(Refusal {
                         reason: old.reason,
+                        since: now,
                         ready_again_at: old.ready_again_at,
                         failures: 1,
                     });
@@ -411,6 +417,12 @@ impl HealthTable {
     /// success since then has removed it.
     pub fn login_refusal(&self, login: &LoginKey) -> Option<&Refusal> {
         self.logins.get(&login.0)?.refusal.as_ref()
+    }
+
+    /// Whether anything rests now. Without it there is no need to read the logins.
+    pub fn any_rests(&self) -> bool {
+        let mut refusals = self.logins.values().flat_map(LoginHealth::refusals);
+        refusals.any(|refusal| self.now < refusal.ready_again_at)
     }
 
     /// How long a refusal still rests. Zero when it is over.
@@ -505,13 +517,7 @@ impl HealthTable {
         models: &mut [ReadyModel],
         routes: &mut [ModelRoute],
     ) {
-        let rests = |refusal: &Refusal| self.now < refusal.ready_again_at;
-        if !self
-            .logins
-            .values()
-            .flat_map(LoginHealth::refusals)
-            .any(rests)
-        {
+        if !self.any_rests() {
             return;
         }
         let mut probe = env.clone();
@@ -739,6 +745,25 @@ mod tests {
         assert_eq!(earlier.ready_again_at, NOW + 90);
     }
 
+    /// What a person has seen is known by the start of the rest.
+    #[test]
+    fn a_used_up_plan_keeps_its_start_when_it_is_asked_again() {
+        let fixture = Fixture::new();
+        let since = |reason, now| {
+            let refusal = fixture.refuse(&login("a"), None, reason, Some(now + 60), now);
+            refusal.since - NOW
+        };
+        assert_eq!(since(QuotaExhausted, NOW), 0);
+        assert_eq!(since(QuotaExhausted, NOW + 30), 0);
+        assert_eq!(
+            since(QuotaExhausted, NOW + 200),
+            200,
+            "back, and used up again"
+        );
+        assert_eq!(since(RateLimited, NOW + 300), 300);
+        assert_eq!(since(QuotaExhausted, NOW + 301), 301);
+    }
+
     #[test]
     fn another_credential_or_provider_never_inherits_a_refusal() {
         let fixture = Fixture::new();
@@ -833,6 +858,7 @@ mod tests {
                             MODEL: {
                                 "refusal": {
                                     "reason": "quota_exhausted",
+                                    "since": NOW,
                                     "ready_again_at": NOW + 60,
                                     "failures": 1
                                 },

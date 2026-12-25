@@ -1,6 +1,6 @@
 //! PtyComponent — hosts the workbench's embedded project terminal.
-//! Wraps `shell::pty::TermPane` and renders it with tui-term. Session resume is
-//! native to chat; this pane is only for operator shell commands.
+//! Wraps `shell::pty::TermPane` and renders it with tui-term. Ocean's sessions
+//! are resumed in chat; those of other programs run here.
 
 use std::path::Path;
 
@@ -12,28 +12,25 @@ use crate::shell::{action::Action, component::Component, panel, pty::TermPane, t
 
 #[derive(Default)]
 pub struct PtyComponent {
-    term: Option<TermPane>,
+    /// The open shells; the last one is on screen. Another program's session
+    /// gets a shell of its own, and when that ends the one beneath is back.
+    terms: Vec<TermPane>,
     last_area: Rect,
     pub focused: bool,
 }
 
 impl PtyComponent {
     pub fn is_active(&self) -> bool {
-        self.term.is_some()
+        !self.terms.is_empty()
     }
 
     /// Spawn a shell in `cwd`, size it to the last drawn area, and type `line`.
-    pub fn open(&mut self, cwd: &Path, line: &str) {
+    pub fn open(&mut self, cwd: &Path, line: &str) -> anyhow::Result<()> {
         let (rows, cols) = self.body_size();
-        match TermPane::new(cwd, rows, cols) {
-            Ok(mut t) => {
-                t.send(line.as_bytes());
-                self.term = Some(t);
-            }
-            Err(_) => {
-                self.term = None;
-            }
-        }
+        let mut term = TermPane::new(cwd, rows, cols)?;
+        term.send(line.as_bytes());
+        self.terms.push(term);
+        Ok(())
     }
 
     fn body_size(&self) -> (u16, u16) {
@@ -49,7 +46,7 @@ impl Component for PtyComponent {
         if !self.focused {
             return None;
         }
-        if let Some(t) = self.term.as_mut() {
+        if let Some(t) = self.terms.last_mut() {
             t.send_key(key);
         }
         None
@@ -61,19 +58,22 @@ impl Component for PtyComponent {
         if !self.focused {
             return None;
         }
-        if let Some(t) = self.term.as_mut() {
+        if let Some(t) = self.terms.last_mut() {
             t.paste(text);
         }
         None
     }
 
     fn tick(&mut self) -> Option<Action> {
-        if let Some(t) = self.term.as_mut() {
-            if t.pump() {
-                return Some(Action::Render);
-            }
+        // The covered shells are pumped too, or their output would pile up. Only
+        // the last one is on screen.
+        let mut printed = false;
+        for term in &mut self.terms {
+            printed = term.pump();
         }
-        None
+        let open = self.terms.len();
+        self.terms.retain_mut(|term| !term.has_ended());
+        (printed || self.terms.len() < open).then_some(Action::Render)
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
@@ -88,12 +88,17 @@ impl Component for PtyComponent {
             body,
         );
 
-        if let Some(t) = self.term.as_mut() {
+        if let Some(t) = self.terms.last_mut() {
             t.resize(body.height.max(2), body.width.max(8));
             frame.render_widget(PseudoTerminal::new(t.parser.screen()), body);
         }
-        // Reserved footer row stays for stable panel geometry; nothing to say.
-        panel::footer(frame, area, "");
+        // The footer row stays for stable panel geometry.
+        let hint = if self.terms.len() > 1 {
+            "exit goes back to the shell before"
+        } else {
+            ""
+        };
+        panel::footer(frame, area, hint);
     }
 }
 
@@ -104,6 +109,23 @@ mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_ends_gives_way_to_the_one_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut pty = PtyComponent::default();
+        pty.open(folder.path(), "").unwrap();
+        pty.open(folder.path(), "exit\r").unwrap();
+        assert_eq!(pty.terms.len(), 2);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while pty.terms.len() > 1 && std::time::Instant::now() < end {
+            pty.tick();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(pty.terms.len(), 1, "only the shell that ended is gone");
+        assert!(pty.is_active());
     }
 
     fn with_area(width: u16, height: u16) -> PtyComponent {

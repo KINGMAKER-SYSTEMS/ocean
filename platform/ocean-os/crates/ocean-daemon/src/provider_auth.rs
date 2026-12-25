@@ -304,6 +304,44 @@ pub(crate) fn provider_account_statuses(
         .collect()
 }
 
+/// A login whose plan or balance is used up, by its label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpentLogin {
+    pub(crate) provider: String,
+    pub(crate) account: String,
+    pub(crate) since_ms: i64,
+    pub(crate) until_ms: i64,
+}
+
+/// The logins that rest because their plan is used up. One that was only asked too
+/// often is not among them.
+pub(crate) fn spent_logins(env: &ProviderEnv) -> Vec<SpentLogin> {
+    let health = HealthStore::for_env(env).table();
+    let mut spent = Vec::new();
+    if !health.any_rests() {
+        return spent;
+    }
+    for provider in &CREDENTIALED_PROVIDERS {
+        for account in ocean_providers::provider_accounts(env, provider) {
+            let login = LoginKey::new(provider, &account.credential.secret);
+            let refusal = health.login_refusal(&login).filter(|refusal| {
+                let reason = refusal.reason;
+                matches!(
+                    reason,
+                    UnreadyReason::QuotaExhausted | UnreadyReason::NoBalance
+                ) && !health.left(refusal).is_zero()
+            });
+            spent.extend(refusal.map(|refusal| SpentLogin {
+                provider: provider.as_str().into(),
+                account: account.label,
+                since_ms: refusal.since * 1_000,
+                until_ms: refusal.ready_again_at * 1_000,
+            }));
+        }
+    }
+    spent
+}
+
 /// Stored OAuth facts and effective runtime credentials are independent. Use
 /// the runtime resolver even with an expired/present/unreadable Ocean block.
 fn provider_status(logins: &ProviderLogins, provider: OAuthProvider, now_ms: i64) -> Value {
@@ -854,7 +892,8 @@ mod tests {
         let (dir, logins) = logins(Some(
             r#"{"openai-codex":{"type":"oauth","access":"main-secret","accountId":"acct-main"},
                 "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"},
-                "openai-codex#3":{"type":"oauth","access":"dead-secret"}}"#,
+                "openai-codex#3":{"type":"oauth","access":"dead-secret"},
+                "openai-codex#4":{"type":"oauth","access":"busy-secret"}}"#,
         ));
         let mut env = logins.provider_env();
         let config_dir = dir.path().display().to_string();
@@ -869,6 +908,7 @@ mod tests {
                 60,
                 now - 9_000,
             ),
+            ("busy-secret", UnreadyReason::RateLimited, 90, now),
         ] {
             let login = LoginKey::new(&ProviderId::OpenAiCodex, &SecretString::new(token).unwrap());
             let seen = RefusalObservation {
@@ -881,16 +921,26 @@ mod tests {
         }
 
         let mut statuses = provider_account_statuses(&env);
-        let resets_in = statuses.get_mut("openai-codex").unwrap()[0]["resets_in_secs"].take();
+        let accounts = statuses.get_mut("openai-codex").unwrap();
+        accounts[3]["resets_in_secs"].take();
+        let resets_in = accounts[0]["resets_in_secs"].take();
         assert!((30..=42).contains(&resets_in.as_u64().unwrap()));
         assert_eq!(
             json!(statuses["openai-codex"]),
             json!([
                 {"account":"main", "status":"resting", "resets_in_secs":null},
                 {"account":"2", "status":"ready", "resets_in_secs":null},
-                {"account":"3", "status":"rejected", "resets_in_secs":null}
+                {"account":"3", "status":"rejected", "resets_in_secs":null},
+                {"account":"4", "status":"resting", "resets_in_secs":null}
             ])
         );
+        let spent = SpentLogin {
+            provider: "openai-codex".into(),
+            account: "main".into(),
+            since_ms: now * 1_000,
+            until_ms: (now + 42) * 1_000,
+        };
+        assert_eq!(spent_logins(&env), [spent], "one is used up, one only busy");
         let serialized = serde_json::to_string(&statuses).unwrap();
         for secret in ["main-secret", "backup-secret", "acct-main", "acct-two"] {
             assert!(!serialized.contains(secret));

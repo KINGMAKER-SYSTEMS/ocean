@@ -123,6 +123,17 @@ impl AccountPoolProvider {
         self
     }
 
+    /// Keeps only the first login that can answer with `model`, for a request that
+    /// must not move on to another one. `None` when all of them rest.
+    pub(crate) fn first_ready(mut self, model: &str) -> Option<Self> {
+        let health = self.health.at((self.now)());
+        self.accounts
+            .retain(|account| health.resting(&account.login, model).is_none());
+        self.accounts.truncate(1);
+        self.start_index = 0;
+        (!self.accounts.is_empty()).then_some(self)
+    }
+
     #[cfg(test)]
     fn with_clock(mut self, now: fn() -> i64) -> Self {
         self.now = now;
@@ -1105,6 +1116,22 @@ mod tests {
             .is_ok());
         assert_eq!(take_seen()[0].0, "two-token");
         test_stub::set(None);
+    }
+
+    #[test]
+    fn a_request_of_its_own_gets_the_first_ready_login() {
+        let memory = Memory::new();
+        let ready = || {
+            let (pool, _rx, _tx) = pool(&memory);
+            let ready = pool.first_ready("gpt-test")?;
+            assert_eq!(ready.accounts.len(), 1);
+            Some(ready.accounts[0].secret.clone())
+        };
+        assert_eq!(ready().as_deref(), Some("main-token"));
+        memory.limit("main-token", 9_000);
+        assert_eq!(ready().as_deref(), Some("two-token"));
+        memory.limit("two-token", 9_000);
+        assert_eq!(ready(), None);
     }
 
     #[test]

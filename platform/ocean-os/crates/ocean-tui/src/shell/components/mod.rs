@@ -3,6 +3,7 @@ pub mod board;
 pub mod chat;
 pub mod editor;
 pub mod file_tree;
+pub mod flow;
 pub mod graph;
 pub mod pty_pane;
 pub mod session_rail;

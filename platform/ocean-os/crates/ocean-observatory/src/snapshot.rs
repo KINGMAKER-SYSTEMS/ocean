@@ -166,7 +166,8 @@ pub struct AttentionItem {
 
     /// Human-readable reason code from a fixed set of enum values.
     /// Examples: "permission_waiting", "execution_error", "execution_timeout",
-    /// "model_reroute", "topology_rejection", "gap_interruption", "stream_reset".
+    /// "execution_silent", "model_reroute", "topology_rejection",
+    /// "gap_interruption", "stream_reset".
     pub reason: String,
 
     /// UTC timestamp when this condition was first observed (RFC 3339).

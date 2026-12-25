@@ -1,28 +1,15 @@
-//! Readable text body for the compact FLOW rail.
-//!
-//! Display only. Agent rows are reduced from the same Observatory projection
-//! the expanded graph draws; the host card comes from the daemon's
-//! `GET /v1/host`, so a remote TUI reports the box the work runs on; the
-//! factory line is an optional read of an AgentsWorld control API and is
-//! hidden whenever that API does not answer.
+//! The cards below the list in the FLOW rail: the machine the daemon runs on,
+//! from its `GET /v1/host`, and what an AgentsWorld control API counts. The
+//! second one is hidden whenever that API does not answer.
 
-use std::collections::{HashMap, HashSet};
-
-use chrono::{DateTime, Utc};
-use ocean_observatory::ExecutionPhase;
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use serde::Deserialize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::shell::{components::chat::sanitize_line, panel, theme, workflow_graph::WorkflowNode};
-
-/// A finished execution stays listed this long after its last activity.
-const FINISHED_TTL_SECS: i64 = 600;
-/// Indent stops growing past this depth so deep trees stay inside the rail.
-const MAX_INDENT_DEPTH: usize = 3;
+use crate::shell::{components::chat::sanitize_line, panel, theme};
 
 /// One sample of the daemon machine, as `GET /v1/host` answers it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -71,211 +58,6 @@ impl FactoryCounts {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowStatus {
-    Queued,
-    Running,
-    Permission,
-    Done,
-    Failed,
-    Cancelled,
-    TimedOut,
-}
-
-impl RowStatus {
-    fn of(node: &WorkflowNode) -> Self {
-        match node.phase {
-            ExecutionPhase::Finished => Self::Done,
-            ExecutionPhase::Error => Self::Failed,
-            ExecutionPhase::Canceled => Self::Cancelled,
-            ExecutionPhase::TimedOut => Self::TimedOut,
-            _ if node.waiting_permission => Self::Permission,
-            ExecutionPhase::Admitted => Self::Queued,
-            ExecutionPhase::Running => Self::Running,
-        }
-    }
-
-    const fn glyph(self) -> &'static str {
-        match self {
-            Self::Queued => "○",
-            Self::Running => "●",
-            Self::Permission => "◆",
-            Self::Done => "✓",
-            Self::Failed => "✗",
-            Self::Cancelled => "⊘",
-            Self::TimedOut => "◷",
-        }
-    }
-
-    const fn color(self) -> Color {
-        match self {
-            Self::Queued => theme::COMMENT,
-            Self::Running => theme::BLUE,
-            Self::Permission => theme::YELLOW,
-            Self::Done => theme::GREEN,
-            Self::Failed => theme::RED,
-            Self::Cancelled => theme::COMMENT,
-            Self::TimedOut => theme::MAGENTA,
-        }
-    }
-
-    const fn word(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "working",
-            Self::Permission => "needs permission",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed out",
-        }
-    }
-
-    const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Done | Self::Failed | Self::Cancelled | Self::TimedOut
-        )
-    }
-}
-
-/// One execution, ready to draw.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentRow {
-    pub depth: usize,
-    pub status: RowStatus,
-    pub name: String,
-    pub model: Option<String>,
-    /// The running tool, or the status in words when no tool is known.
-    pub doing: String,
-    pub elapsed_secs: Option<u64>,
-}
-
-/// Rows in parent/child order: trees with live work first, then by newest
-/// activity. A finished execution is listed for `FINISHED_TTL_SECS` after its
-/// last activity, or for as long as something under it is still listed.
-pub fn agent_rows(nodes: &[WorkflowNode], now: DateTime<Utc>) -> Vec<AgentRow> {
-    let index: HashMap<&str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(position, node)| (node.execution_id.as_str(), position))
-        .collect();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    let mut roots = Vec::new();
-    for (position, node) in nodes.iter().enumerate() {
-        match node
-            .parent_execution_id
-            .as_deref()
-            .and_then(|parent| index.get(parent).copied())
-            .filter(|parent| *parent != position)
-        {
-            Some(parent) => children[parent].push(position),
-            None => roots.push(position),
-        }
-    }
-
-    // (listed, has live work, newest activity) for each subtree.
-    let mut summary: Vec<Option<(bool, bool, i64)>> = vec![None; nodes.len()];
-    let mut visiting = HashSet::new();
-    for root in &roots {
-        summarize(*root, nodes, &children, now, &mut summary, &mut visiting);
-    }
-
-    let mut rows = Vec::new();
-    let mut order = roots;
-    sort_by_summary(&mut order, nodes, &summary);
-    let mut stack: Vec<(usize, usize)> = order.into_iter().rev().map(|root| (root, 0)).collect();
-    while let Some((position, depth)) = stack.pop() {
-        let Some((true, _, _)) = summary[position] else {
-            continue;
-        };
-        rows.push(row(&nodes[position], depth, now));
-        let mut kids = children[position].clone();
-        sort_by_summary(&mut kids, nodes, &summary);
-        stack.extend(kids.into_iter().rev().map(|kid| (kid, depth + 1)));
-    }
-    rows
-}
-
-fn summarize(
-    position: usize,
-    nodes: &[WorkflowNode],
-    children: &[Vec<usize>],
-    now: DateTime<Utc>,
-    summary: &mut Vec<Option<(bool, bool, i64)>>,
-    visiting: &mut HashSet<usize>,
-) -> (bool, bool, i64) {
-    if let Some(done) = summary[position] {
-        return done;
-    }
-    if !visiting.insert(position) {
-        return (false, false, i64::MIN);
-    }
-    let node = &nodes[position];
-    let newest = node
-        .last_activity_at
-        .or(node.started_at)
-        .map(|at| at.timestamp());
-    let live = node.is_active();
-    // An execution with no readable timestamp is kept: hiding it would be a guess.
-    let fresh = newest.is_none_or(|at| now.timestamp() - at <= FINISHED_TTL_SECS);
-    let mut result = (live || fresh, live, newest.unwrap_or(i64::MIN));
-    for child in &children[position] {
-        let (listed, child_live, child_newest) =
-            summarize(*child, nodes, children, now, summary, visiting);
-        result.0 |= listed;
-        result.1 |= child_live;
-        result.2 = result.2.max(child_newest);
-    }
-    summary[position] = Some(result);
-    result
-}
-
-fn sort_by_summary(
-    order: &mut [usize],
-    nodes: &[WorkflowNode],
-    summary: &[Option<(bool, bool, i64)>],
-) {
-    order.sort_by(|left, right| {
-        let (_, left_live, left_newest) = summary[*left].unwrap_or((false, false, i64::MIN));
-        let (_, right_live, right_newest) = summary[*right].unwrap_or((false, false, i64::MIN));
-        right_live
-            .cmp(&left_live)
-            .then_with(|| right_newest.cmp(&left_newest))
-            .then_with(|| nodes[*left].execution_id.cmp(&nodes[*right].execution_id))
-    });
-}
-
-fn row(node: &WorkflowNode, depth: usize, now: DateTime<Utc>) -> AgentRow {
-    let status = RowStatus::of(node);
-    let name = node
-        .labels
-        .first()
-        .map(|label| label.trim())
-        .filter(|label| !label.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(node.producer.id.trim().to_string()).filter(|id| !id.is_empty()))
-        .unwrap_or_else(|| node.execution_id.chars().take(8).collect());
-    let elapsed_secs = if status.is_terminal() {
-        node.duration_millis.map(|millis| millis / 1000)
-    } else {
-        node.started_at
-            .map(|at| (now - at).num_seconds().max(0) as u64)
-    };
-    let doing = match (&node.tool, status) {
-        (Some(tool), RowStatus::Running | RowStatus::Queued) => tool.clone(),
-        _ => status.word().to_string(),
-    };
-    AgentRow {
-        depth,
-        status,
-        name: sanitize_line(&name),
-        model: node.model.as_deref().map(sanitize_line),
-        doing: sanitize_line(&doing),
-        elapsed_secs,
-    }
-}
-
 /// `42s`, `2m05`, `1h02`: at most five cells.
 pub fn elapsed_label(secs: u64) -> String {
     match secs {
@@ -285,65 +67,15 @@ pub fn elapsed_label(secs: u64) -> String {
     }
 }
 
-fn dim() -> Style {
+pub fn dim() -> Style {
     Style::default().fg(theme::COMMENT)
 }
 
-fn heading(text: &str) -> Line<'static> {
+pub fn heading(text: &str) -> Line<'static> {
     Line::from(Span::styled(
         text.to_string(),
         dim().add_modifier(Modifier::BOLD),
     ))
-}
-
-fn agent_lines(row: &AgentRow, width: usize) -> [Line<'static>; 2] {
-    let indent = " ".repeat(row.depth.min(MAX_INDENT_DEPTH) * 2);
-    let finished = row.status.is_terminal();
-    let name_style = if finished {
-        dim()
-    } else {
-        Style::default().fg(theme::FG)
-    };
-    let elapsed = row.elapsed_secs.map(elapsed_label).unwrap_or_default();
-    let used = indent.width()
-        + 2
-        + if elapsed.is_empty() {
-            0
-        } else {
-            elapsed.width() + 1
-        };
-    let name = panel::fit_cells(&row.name, width.saturating_sub(used));
-    let gap = width.saturating_sub(used + name.width());
-    let mut first = vec![
-        Span::raw(indent.clone()),
-        Span::styled(
-            format!("{} ", row.status.glyph()),
-            Style::default().fg(row.status.color()),
-        ),
-        Span::styled(name, name_style),
-    ];
-    if !elapsed.is_empty() {
-        first.push(Span::raw(" ".repeat(gap + 1)));
-        first.push(Span::styled(elapsed, dim()));
-    }
-
-    let detail = match &row.model {
-        Some(model) => format!("{model} · {}", row.doing),
-        None => row.doing.clone(),
-    };
-    let detail_width = width.saturating_sub(indent.width() + 2);
-    let detail_style = if row.status == RowStatus::Permission {
-        Style::default().fg(theme::YELLOW)
-    } else if row.status == RowStatus::Failed {
-        Style::default().fg(theme::RED)
-    } else {
-        dim()
-    };
-    let second = Line::from(vec![
-        Span::raw(format!("{indent}  ")),
-        Span::styled(panel::fit_cells(&detail, detail_width), detail_style),
-    ]);
-    [Line::from(first), second]
 }
 
 fn gib(kb: u64) -> String {
@@ -457,94 +189,31 @@ fn factory_text(counts: FactoryCounts, width: usize) -> String {
         .unwrap_or_else(|| panel::fit_cells(&variants[3], width))
 }
 
-/// The whole compact body: agents on top, host and factory pinned below.
-pub fn lines(
-    rows: &[AgentRow],
+/// Both cards, each under its heading.
+pub fn cards(
     host: Option<&HostStatus>,
     factory: Option<FactoryCounts>,
     width: usize,
-    height: usize,
 ) -> Vec<Line<'static>> {
-    let mut status = host_lines(host, width);
+    let mut lines = host_lines(host, width);
     if let Some(counts) = factory {
-        status.push(heading("FACTORY"));
-        let style = if counts.needs_you > 0 {
-            Style::default().fg(theme::YELLOW)
+        lines.push(heading("FACTORY"));
+        let color = if counts.needs_you > 0 {
+            theme::YELLOW
         } else {
-            Style::default().fg(theme::FG)
+            theme::FG
         };
-        status.push(Line::from(Span::styled(factory_text(counts, width), style)));
-    }
-
-    let mut out = vec![heading("AGENTS")];
-    // One blank line separates the agents from the pinned status block.
-    let budget = height.saturating_sub(status.len() + 2);
-    if rows.is_empty() {
-        out.push(Line::from(Span::styled(
-            panel::fit_cells("none running", width),
-            dim(),
+        lines.push(Line::from(Span::styled(
+            factory_text(counts, width),
+            Style::default().fg(color),
         )));
-    } else {
-        let fit = (budget / 2).max(1);
-        let shown = if rows.len() > fit {
-            fit.saturating_sub(1).max(1)
-        } else {
-            rows.len()
-        };
-        for row in &rows[..shown.min(rows.len())] {
-            out.extend(agent_lines(row, width));
-        }
-        if rows.len() > shown {
-            out.push(Line::from(Span::styled(
-                panel::fit_cells(
-                    &format!("+{} more · enter graph", rows.len() - shown),
-                    width,
-                ),
-                dim(),
-            )));
-        }
     }
-    let filler = height.saturating_sub(out.len() + status.len());
-    out.extend(std::iter::repeat_with(Line::default).take(filler));
-    out.extend(status);
-    out.truncate(height.max(1));
-    out
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_observatory::{Producer, ProducerKind, TruthProvenance};
-
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + secs, 0).expect("timestamp")
-    }
-
-    fn node(id: &str, parent: Option<&str>, phase: ExecutionPhase, last: i64) -> WorkflowNode {
-        WorkflowNode {
-            execution_id: id.into(),
-            parent_execution_id: parent.map(str::to_string),
-            phase,
-            producer: Producer {
-                kind: ProducerKind::Extension,
-                id: "crew".into(),
-            },
-            truth: TruthProvenance::ExtensionAttested,
-            labels: vec![id.to_string()],
-            duration_millis: None,
-            model: None,
-            tool: None,
-            outstanding_tools: HashMap::new(),
-            legacy_tool: None,
-            tool_sequence: 0,
-            waiting_permission: false,
-            started_at: Some(at(0)),
-            last_activity_at: Some(at(last)),
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        }
-    }
 
     fn text(lines: &[Line<'_>]) -> Vec<String> {
         lines
@@ -556,117 +225,6 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
-    }
-
-    #[test]
-    fn rows_follow_the_tree_with_live_and_newest_work_first() {
-        let nodes = vec![
-            node("old-done", None, ExecutionPhase::Finished, 10),
-            node("lead", None, ExecutionPhase::Running, 20),
-            node("worker-b", Some("lead"), ExecutionPhase::Running, 90),
-            node("worker-a", Some("lead"), ExecutionPhase::Finished, 50),
-        ];
-        let rows = agent_rows(&nodes, at(100));
-        let order: Vec<(&str, usize)> = rows
-            .iter()
-            .map(|row| (row.name.as_str(), row.depth))
-            .collect();
-        assert_eq!(
-            order,
-            vec![
-                ("lead", 0),
-                ("worker-b", 1),
-                ("worker-a", 1),
-                ("old-done", 0)
-            ]
-        );
-    }
-
-    #[test]
-    fn finished_rows_age_out_unless_something_under_them_is_listed() {
-        let nodes = vec![
-            node("stale", None, ExecutionPhase::Finished, 0),
-            node("parent", None, ExecutionPhase::Finished, 0),
-            node("child", Some("parent"), ExecutionPhase::Running, 0),
-        ];
-        let rows = agent_rows(&nodes, at(FINISHED_TTL_SECS + 60));
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, vec!["parent", "child"]);
-    }
-
-    #[test]
-    fn a_row_says_what_the_execution_is_doing() {
-        let mut running = node("build", None, ExecutionPhase::Running, 5);
-        running.tool = Some("bash".into());
-        running.model = Some("opus".into());
-        let mut waiting = node("ask", None, ExecutionPhase::Running, 4);
-        waiting.tool = Some("write".into());
-        waiting.waiting_permission = true;
-        let mut failed = node("broke", None, ExecutionPhase::Error, 3);
-        failed.duration_millis = Some(65_000);
-        let rows = agent_rows(&[running, waiting, failed], at(125));
-
-        assert_eq!(rows[0].status, RowStatus::Running);
-        assert_eq!(rows[0].doing, "bash");
-        assert_eq!(rows[0].elapsed_secs, Some(125));
-        assert_eq!(rows[1].status, RowStatus::Permission);
-        assert_eq!(rows[1].doing, "needs permission");
-        assert_eq!(rows[2].status, RowStatus::Failed);
-        assert_eq!(rows[2].elapsed_secs, Some(65));
-
-        let drawn = text(&agent_lines(&rows[0], 26));
-        assert_eq!(drawn[0], "● build               2m05");
-        assert_eq!(drawn[1], "  opus · bash");
-    }
-
-    #[test]
-    fn every_line_fits_a_twenty_eight_column_rail() {
-        // A 28-column rail leaves 26 cells inside the panel inset.
-        let width = 26;
-        let mut deep = node(
-            "a-very-long-subagent-role-name",
-            None,
-            ExecutionPhase::Running,
-            5,
-        );
-        deep.model = Some("a-long-model-alias-name".into());
-        deep.tool = Some("a_long_tool_name_here".into());
-        let mut child = node(
-            "child-of-the-long-one",
-            Some(&deep.execution_id),
-            ExecutionPhase::Running,
-            6,
-        );
-        child.started_at = Some(at(-40_000));
-        let host = HostStatus {
-            available: true,
-            hostname: Some("a-box-with-a-very-long-hostname".into()),
-            cores: Some(4),
-            load1: Some(19.92),
-            mem_total_kb: Some(7_900_000),
-            mem_available_kb: Some(600_000),
-            swap_total_kb: Some(4_194_304),
-            swap_free_kb: Some(1_048_576),
-        };
-        let factory = FactoryCounts {
-            working: 16,
-            ci_wait: 56,
-            queued: 44,
-            needs_you: 350,
-        };
-        let rows = agent_rows(&[deep, child], at(10));
-        let drawn = lines(&rows, Some(&host), Some(factory), width, 20);
-        assert_eq!(drawn.len(), 20);
-        for line in text(&drawn) {
-            assert!(line.width() <= width, "{line:?} is wider than the rail");
-        }
-        let joined = text(&drawn).join("\n");
-        assert!(joined.contains("load 19.9/4"), "{joined}");
-        assert!(joined.contains("mem 7.0/7.5G"), "{joined}");
-        assert!(joined.contains("swap 3.0/4.0G"), "{joined}");
-        // 26 cells takes the third wording; the terse one is for narrower rails.
-        assert!(joined.contains("16 work 56 ci 44 q 350 you"), "{joined}");
-        assert_eq!(factory_text(factory, 20), "16w 56ci 44q 350you");
     }
 
     #[test]
@@ -697,36 +255,35 @@ mod tests {
     }
 
     #[test]
-    fn the_empty_panel_shows_the_host_and_hides_an_unreachable_factory() {
+    fn every_card_line_fits_a_narrow_rail() {
         let host = HostStatus {
             available: true,
-            hostname: Some("box".into()),
-            cores: Some(8),
-            load1: Some(0.4),
-            mem_total_kb: Some(16_777_216),
-            mem_available_kb: Some(8_388_608),
-            swap_total_kb: None,
-            swap_free_kb: None,
+            hostname: Some("a-box-with-a-very-long-hostname".into()),
+            cores: Some(4),
+            load1: Some(19.92),
+            mem_total_kb: Some(7_900_000),
+            mem_available_kb: Some(600_000),
+            swap_total_kb: Some(4_194_304),
+            swap_free_kb: Some(1_048_576),
         };
-        let drawn = text(&lines(&[], Some(&host), None, 26, 8));
-        assert_eq!(drawn[0], "AGENTS");
-        assert_eq!(drawn[1], "none running");
-        assert_eq!(drawn[6], "HOST box");
-        assert_eq!(drawn[7], "load 0.4/8  mem 8.0/16.0G");
-        assert!(!drawn.iter().any(|line| line.contains("FACTORY")));
-    }
-
-    #[test]
-    fn overflowing_rows_are_counted_instead_of_cut_silently() {
-        let nodes: Vec<WorkflowNode> = (0..6)
-            .map(|n| node(&format!("w{n}"), None, ExecutionPhase::Running, n))
-            .collect();
-        let rows = agent_rows(&nodes, at(10));
-        let drawn = text(&lines(&rows, None, None, 26, 10));
-        assert!(
-            drawn.iter().any(|line| line.starts_with("+4 more")),
-            "{drawn:?}"
-        );
+        let factory = FactoryCounts {
+            working: 16,
+            ci_wait: 56,
+            queued: 44,
+            needs_you: 350,
+        };
+        let drawn = text(&cards(Some(&host), Some(factory), 26));
+        for line in &drawn {
+            assert!(line.width() <= 26, "{line:?} is wider than the rail");
+        }
+        let joined = drawn.join("\n");
+        assert!(joined.contains("load 19.9/4"), "{joined}");
+        assert!(joined.contains("mem 7.0/7.5G"), "{joined}");
+        assert!(joined.contains("swap 3.0/4.0G"), "{joined}");
+        // 26 cells takes the third wording; the terse one is for narrower rails.
+        assert!(joined.contains("16 work 56 ci 44 q 350 you"), "{joined}");
+        assert_eq!(factory_text(factory, 20), "16w 56ci 44q 350you");
+        assert!(!text(&cards(Some(&host), None, 26)).contains(&"FACTORY".to_string()));
     }
 
     #[test]
@@ -757,56 +314,6 @@ mod tests {
         assert_eq!(elapsed_label(42), "42s");
         assert_eq!(elapsed_label(125), "2m05");
         assert_eq!(elapsed_label(3_720), "1h02");
-    }
-
-    #[test]
-    fn sort_by_summary_orders_live_then_newest_then_execution_id() {
-        let nodes = vec![
-            node("b-idle-new", None, ExecutionPhase::Finished, 50),
-            node("a-idle-new", None, ExecutionPhase::Finished, 50),
-            node("c-idle-old", None, ExecutionPhase::Finished, 10),
-            node("d-live-old", None, ExecutionPhase::Running, 5),
-            node("e-live-new", None, ExecutionPhase::Running, 40),
-        ];
-        let summary = vec![
-            Some((true, false, 50)),
-            Some((true, false, 50)),
-            Some((true, false, 10)),
-            Some((true, true, 5)),
-            Some((true, true, 40)),
-        ];
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        sort_by_summary(&mut order, &nodes, &summary);
-        let ids: Vec<&str> = order
-            .iter()
-            .map(|i| nodes[*i].execution_id.as_str())
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "e-live-new",
-                "d-live-old",
-                "a-idle-new",
-                "b-idle-new",
-                "c-idle-old"
-            ]
-        );
-    }
-
-    #[test]
-    fn sort_by_summary_treats_missing_summaries_as_idle_and_oldest() {
-        let nodes = vec![
-            node("missing", None, ExecutionPhase::Finished, 0),
-            node("known", None, ExecutionPhase::Finished, -100),
-        ];
-        let summary = vec![None, Some((false, false, -100))];
-        let mut order = vec![0, 1];
-        sort_by_summary(&mut order, &nodes, &summary);
-        assert_eq!(order, vec![1, 0]);
-
-        let mut empty: Vec<usize> = Vec::new();
-        sort_by_summary(&mut empty, &nodes, &summary);
-        assert!(empty.is_empty());
     }
 
     #[test]

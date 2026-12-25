@@ -4,16 +4,19 @@ use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 use std::io::{Read, Write};
 
+mod autotitle;
 mod edits;
 mod goal;
 mod index;
 mod search;
 mod undone;
 mod window;
+pub(crate) use autotitle::{TitleCall, Titles};
 pub(crate) use edits::EditRecord;
 pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
+pub use index::{BadEnding, SessionOverview};
 pub(crate) use undone::undone_files_in;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
@@ -89,6 +92,9 @@ pub struct Session {
     /// has no title yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_source: Option<TitleSource>,
+    /// How many of its two title calls this chat has had.
+    #[serde(default)]
+    pub(crate) title_calls: u8,
     /// The model the operator originally requested when selection-time or
     /// pre-stream failover rerouted the turn to an alternate. `None` when the
     /// turn ran on the requested model. `model`/`provider` remain the session's
@@ -189,6 +195,8 @@ struct SessionWire {
     title: Option<String>,
     #[serde(default)]
     title_source: Option<TitleSource>,
+    #[serde(default)]
+    title_calls: u8,
     #[serde(default)]
     requested_model: Option<String>,
     #[serde(default)]
@@ -304,6 +312,7 @@ impl From<SessionWire> for Session {
             client_profile: raw.client_profile,
             title: raw.title,
             title_source,
+            title_calls: raw.title_calls,
             requested_model: raw.requested_model,
             reroute_reason: raw.reroute_reason,
             effective_model: raw.effective_model,
@@ -374,6 +383,7 @@ impl Session {
             client_profile: None,
             title: None,
             title_source: None,
+            title_calls: 0,
             requested_model: None,
             reroute_reason: None,
             effective_model: None,
@@ -504,6 +514,7 @@ impl Session {
                         truncate_title(cleaned)
                     });
                     self.title_source = parent.title_source.or(Some(TitleSource::User));
+                    self.title_calls = parent.title_calls;
                     return;
                 }
             }
@@ -1080,11 +1091,16 @@ pub(crate) fn is_request(message: &Message) -> bool {
         && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
 }
 
-/// Count user messages carrying real operator text: non-empty after the surface
-/// flag and injected turn-prep are peeled off, and not agent-injected context or
-/// the daemon's own continuation of a turn.
-/// Feeds the message rule of `ocean_core::is_interactive_session`.
+/// How many messages carry what a person or a program typed. Feeds the message
+/// rule of `ocean_core::is_interactive_session`.
 pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
+    messages.iter().filter_map(real_user_text).count()
+}
+
+/// What was typed in a user message, without the surface flag and the injected
+/// turn-prep. `None` when that is nothing, agent-injected context or the daemon's
+/// own continuation of a turn.
+fn real_user_text(message: &Message) -> Option<String> {
     const NOISE: [&str; 7] = [
         "<environment_context",
         "<user_instructions",
@@ -1094,22 +1110,19 @@ pub(crate) fn count_real_user_messages(messages: &[Message]) -> usize {
         "Caveat:",
         CONTINUATION_MARKER,
     ];
-    messages
+    let Message::User { content, .. } = message else {
+        return None;
+    };
+    if message.is_runtime_note() {
+        return None;
+    }
+    let text = content
         .iter()
-        .filter(|message| match message {
-            Message::User { content, .. } if !message.is_runtime_note() => {
-                let text = content
-                    .iter()
-                    .filter_map(|c| c.as_text())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let text = strip_injected_turn_prep(strip_surface_flag(text.trim_start()));
-                let text = text.trim_start();
-                !text.is_empty() && !NOISE.iter().any(|n| text.starts_with(n))
-            }
-            _ => false,
-        })
-        .count()
+        .filter_map(|c| c.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = strip_injected_turn_prep(strip_surface_flag(text.trim_start())).trim_start();
+    (!text.is_empty() && !NOISE.iter().any(|n| text.starts_with(n))).then(|| text.to_owned())
 }
 
 /// Untruncated text of the first user message, if any. The display-title
@@ -1416,7 +1429,8 @@ pub fn strip_continuation_preamble(text: &str) -> &str {
 /// The switcher/label title for a session: the explicit [`Session::title`]
 /// captured from the original prompt when present (with any legacy continuation
 /// preamble stripped), otherwise the first user message with injected turn-prep
-/// layers and continuation preambles stripped, then truncated.
+/// layers and continuation preambles stripped, then truncated. A first message
+/// that is not saved yet is taken from its turn.
 pub(crate) fn session_display_title(session: &Session) -> String {
     if let Some(title) = session.title.as_deref() {
         let trimmed = title.trim();
@@ -1431,7 +1445,8 @@ pub(crate) fn session_display_title(session: &Session) -> String {
             }
         }
     }
-    match first_user_raw(&session.messages) {
+    let unsaved = || Some(session.durable_turn.as_ref()?.prompt.clone());
+    match first_user_raw(&session.messages).or_else(unsaved) {
         Some(raw) => {
             let mut cur = raw.as_str();
             loop {
@@ -1818,6 +1833,7 @@ mod history_search_tests {
             client_profile: None,
             title: None,
             title_source: None,
+            title_calls: 0,
             requested_model: None,
             reroute_reason: None,
             effective_model: None,
@@ -2061,9 +2077,6 @@ mod history_search_tests {
         assert_eq!(loaded.messages.len(), session.messages.len());
     }
 }
-
-#[cfg(test)]
-mod autotitle;
 
 #[cfg(test)]
 mod title_tests {

@@ -66,6 +66,23 @@ pub struct DaemonConfig {
     pub delete_guard: DeleteGuardSection,
     /// `None` → the copies of the data stay on one disk.
     pub copies: Option<CopiesSection>,
+    /// `None` → no model names a chat. A file without the table gets the default
+    /// one, which lets it.
+    pub titles: Option<TitlesSection>,
+}
+
+/// The `[titles]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TitlesSection {
+    /// Whether a small model names the chats that a person leads.
+    pub automatic: bool,
+}
+
+impl Default for TitlesSection {
+    fn default() -> Self {
+        Self { automatic: true }
+    }
 }
 
 /// The `[copies]` table.
