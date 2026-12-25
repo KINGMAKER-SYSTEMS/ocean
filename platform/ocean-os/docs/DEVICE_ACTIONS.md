@@ -40,7 +40,7 @@ Nothing is set up by default. Ocean's computer needs macOS or Linux and OpenSSH
 4. Copy [devices.toml.example](devices.toml.example) to `devices.toml` in Ocean's
    config folder and fill in the machine. That folder is `$OCEAN_CONFIG_DIR`, else
    `$XDG_CONFIG_HOME/ocean-rs`, else `~/.config/ocean-rs`. An edit counts from the
-   next request or room turn.
+   next message, request or room turn.
 
 5. Try it with your operator key. No room is needed:
 
@@ -75,8 +75,8 @@ can say that it is the terminal, and then it is offered them too.
 
 - The terminal, the web app, the desktop app and the browser extension have the
   machines, also when you use the web app from a phone that may send. Nothing else
-  has: not `ocean-rs`, factory workers, chat adapters, voice, timers or helper agents,
-  and not a turn that Ocean takes up again by itself after a restart. A chat asks the
+  has: not `ocean-rs`, editors, factory workers, chat adapters, voice, timers or helper
+  agents, and not a turn that Ocean starts or resumes by itself. A chat asks the
   machine for its helpers.
 - An agent with a `tools` list of its own has them only if the list names
   `device_action`. The same goes for `capabilities`.
@@ -88,7 +88,7 @@ can say that it is the terminal, and then it is offered them too.
 ## Changes
 
 An action with `writes = true` asks a person every time, in every approval mode.
-"Always allow" does not cover it, and neither a program nor a parent agent can answer
+"Always allow" does not cover it, and `ocean-rs` or a parent agent cannot answer it
 for you. The question names the machine, the action, every argument, what is left of
 the daily limit, and the agent's reason. Nobody is asked about a change that the limits
 forbid. Where nobody can answer, a change is refused at once.
