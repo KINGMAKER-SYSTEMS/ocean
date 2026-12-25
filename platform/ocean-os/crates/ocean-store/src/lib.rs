@@ -124,7 +124,9 @@ pub use room_resources::{
 pub use room_retirement::{
     ParticipantAlias, ParticipantAliasPage, RetireParticipantInput, RetiredParticipant,
 };
-pub use session_messages::{SessionMessage, SessionMessageState, SessionMessageStore};
+pub use session_messages::{
+    DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
+};
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///
