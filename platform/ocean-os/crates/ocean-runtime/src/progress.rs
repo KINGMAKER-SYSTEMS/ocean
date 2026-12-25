@@ -79,7 +79,7 @@ impl ToolProgress {
 
     /// Report a file as soon as it is written. The listeners have heard of it when
     /// this returns, whether the call then succeeds, fails or is stopped. A file that is
-    /// as before is not reported.
+    /// as before is not reported. A file that gets another name is reported with both.
     pub fn wrote(&self, path: &Path) {
         for listener in &self.shared.listeners {
             listener.wrote(path);

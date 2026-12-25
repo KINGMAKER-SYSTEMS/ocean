@@ -14,6 +14,7 @@ use super::*;
 use crate::artifacts::new_shared;
 use crate::capability::SpillingTool;
 use crate::tools::component::{ComponentWaitTool, COMPONENT_WAIT_REGISTRY};
+use crate::tools::save::{save_all_and_move, Move};
 use crate::tools::{
     bash::BashTool, default_tools, edit::EditTool, read::ReadTool, write::WriteTool,
 };
@@ -326,6 +327,66 @@ async fn the_loop_passes_on_which_files_an_edit_tool_wrote_even_if_it_then_fails
         let expected = recorded(&[("1", tool, &["named.txt"])]);
         assert_eq!(world.recorded(chat).await, expected);
     }
+}
+
+/// Gives `a.txt` the name `sub/b.txt` as the language server's tool does.
+struct Mover(PathBuf);
+
+#[async_trait]
+impl AgentTool for Mover {
+    fn name(&self) -> &str {
+        "lsp"
+    }
+
+    fn description(&self) -> &str {
+        ""
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
+        unreachable!("the loop calls `execute_reporting`")
+    }
+
+    async fn execute_reporting(
+        &self,
+        _: &str,
+        _: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        let [from, to] = ["a.txt", "sub/b.txt"].map(|name| self.0.join(name));
+        let moved = Move::new(&from, &to).await?;
+        save_all_and_move(Vec::new(), Some(moved), &progress).await?;
+        Ok(ToolExecutionResult::plain(AgentToolResult::text("moved")))
+    }
+}
+
+/// Without its old name in the record, taking the turn back would lose the file.
+#[tokio::test]
+async fn a_file_that_got_another_name_gets_the_old_one_back() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let chat = Uuid::new_v4();
+    let replies = vec![
+        vec![call("1", "lsp", json!({}))],
+        vec![Content::text("done")],
+    ];
+    let config = world
+        .config(Some(world.turn(chat)), replies)
+        .with_tools(vec![Arc::new(Mover(world.project.clone()))]);
+    run_agent(&config, Message::user_text("go"), None)
+        .await
+        .unwrap();
+    let expected = recorded(&[("1", "lsp", &["a.txt", "sub/b.txt"])]);
+    assert_eq!(world.recorded(chat).await, expected);
+    assert!(!world.project.join("a.txt").exists());
+
+    let calls = world.store.calls(chat).await.unwrap();
+    world.undo(&calls.iter().collect::<Vec<_>>()).await;
+    let text = std::fs::read_to_string(world.project.join("a.txt")).unwrap();
+    assert_eq!(text, "one\n");
+    assert!(!world.project.join("sub/b.txt").exists());
 }
 
 #[tokio::test]

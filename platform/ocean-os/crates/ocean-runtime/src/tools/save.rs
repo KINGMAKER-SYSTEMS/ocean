@@ -4,7 +4,8 @@
 //! The new text is written to a file beside the target, which then changes places with
 //! it in one step. So the old file is still there: it is compared once more with what
 //! the tool had read, and it goes back when it was changed in the last moment or when a
-//! later file of the same call fails.
+//! later file of the same call fails. A file that gets another name in the same call
+//! ([`Move`]) gets it last, when all texts are in their places.
 //!
 //! Where no other file can stand in for the target, the target is written in place, and
 //! only a crash can then leave a part of the new text: in a folder that takes no new
@@ -31,11 +32,14 @@ use crate::private_files::resolve_lossy;
 use crate::progress::ToolProgress;
 
 mod folder;
+mod moving;
 #[cfg(all(test, unix))]
 mod tests;
 
 use folder::{is_gone, Folder};
 pub(crate) use folder::{is_unfinished, remove_if_left_behind};
+pub use moving::Move;
+use moving::Moving;
 
 /// How long the look for new syntax errors may take, for all files of a call.
 const SYNTAX_TIME: Duration = Duration::from_millis(200);
@@ -124,9 +128,19 @@ pub async fn save_all(
     files: Vec<(Found, String)>,
     progress: &ToolProgress,
 ) -> Result<Vec<String>, SaveError> {
+    save_all_and_move(files, None, progress).await
+}
+
+/// [`save_all`], and then the file of `moved` gets its new name. If it cannot, no text is
+/// saved either.
+pub async fn save_all_and_move(
+    files: Vec<(Found, String)>,
+    moved: Option<Move>,
+    progress: &ToolProgress,
+) -> Result<Vec<String>, SaveError> {
     let call = Call::default();
     let (is_over, progress) = (call.0.clone(), progress.clone());
-    in_background(move || save(&files, &progress, &is_over, &mut |_| {}))
+    in_background(move || save(&files, moved.as_ref(), &progress, &is_over, &mut |_| {}))
         .await
         .unwrap_or_else(|error| Err(SaveError::Failed(error.to_string())))
 }
@@ -173,16 +187,22 @@ enum Step {
 
 fn save(
     files: &[(Found, String)],
+    moved: Option<&Move>,
     progress: &ToolProgress,
     is_over: &Mutex<bool>,
     before: &mut dyn FnMut(Step),
 ) -> Result<Vec<String>, SaveError> {
-    let alone = alone_with(files);
+    let names = moved.into_iter().flat_map(Move::names);
+    let alone = alone_with(files.iter().map(|(found, _)| found).chain(names));
     let mut places = Vec::new();
+    let mut moving = None;
     let mut ready = || {
         for (found, text) in files {
             places.push(Place::prepare(found, text)?);
         }
+        moving = moved
+            .map(|moved| Moving::prepare(moved, files))
+            .transpose()?;
         before(Step::Check);
         let is_over = lock(is_over);
         if *is_over {
@@ -191,20 +211,29 @@ fn save(
         for place in &places {
             place.check()?;
         }
+        if let Some(moving) = &moving {
+            moving.check()?;
+        }
         before(Step::Rename);
         Ok(is_over)
     };
     let ready = ready();
     let saved = match &ready {
-        Ok(_not_over) => put_all(&mut places),
+        Ok(_not_over) => put_all(&mut places, moving.as_mut()),
         Err(why) => Err(why.clone()),
     };
     for place in places.iter().filter(|place| place.is_written) {
         progress.wrote(&place.found.path);
     }
+    if let Some(moving) = moving.as_ref().filter(|moving| moving.is_done) {
+        for name in moving.what.names() {
+            progress.wrote(&name.path);
+        }
+    }
     drop(ready);
     if let Err(why) = saved {
-        let left: Vec<_> = places.iter().filter_map(|p| p.left.clone()).collect();
+        let left = places.iter().filter_map(|place| place.left.clone());
+        let left: Vec<_> = left.chain(moving.and_then(|moving| moving.left)).collect();
         return Err(match (why, left.is_empty()) {
             (SaveError::Failed(why), true) => {
                 SaveError::Failed(format!("{why}; nothing was written"))
@@ -244,17 +273,21 @@ fn save(
     Ok(notes)
 }
 
-/// Puts all new texts in their places, or puts back what was there.
-fn put_all(places: &mut [Place<'_>]) -> Result<(), SaveError> {
-    for n in 0..places.len() {
-        if let Err(why) = places[n].put() {
-            for place in places[..n].iter_mut().rev() {
-                place.put_back();
-            }
-            return Err(why);
+/// Puts all new texts in their places and moves the file, or puts back what was there.
+fn put_all(places: &mut [Place<'_>], moving: Option<&mut Moving<'_>>) -> Result<(), SaveError> {
+    let mut done = 0;
+    let put = places.iter_mut().try_for_each(|place| {
+        place.put()?;
+        done += 1;
+        Ok(())
+    });
+    let put = put.and_then(|()| moving.map_or(Ok(()), Moving::put));
+    if put.is_err() {
+        for place in places[..done].iter_mut().rev() {
+            place.put_back();
         }
     }
-    Ok(())
+    put
 }
 
 /// The line of the first syntax error of a file that had none.
@@ -274,13 +307,13 @@ fn newly_broken(found: &Found, text: &str, until: Instant) -> Option<usize> {
 }
 
 /// Always takes the locks in the same order, so that two saves cannot wait for each other.
-fn alone_with(files: &[(Found, String)]) -> Vec<MutexGuard<'static, ()>> {
-    let number = |(found, _): &(Found, String)| {
+fn alone_with<'a>(files: impl Iterator<Item = &'a Found>) -> Vec<MutexGuard<'static, ()>> {
+    let number = |found: &Found| {
         let mut hasher = DefaultHasher::new();
         found.path.hash(&mut hasher);
         hasher.finish() as usize % LOCKS.len()
     };
-    let mut numbers: Vec<_> = files.iter().map(number).collect();
+    let mut numbers: Vec<_> = files.map(number).collect();
     numbers.sort_unstable();
     numbers.dedup();
     numbers.into_iter().map(|n| lock(&LOCKS[n])).collect()
@@ -377,16 +410,8 @@ impl<'a> Place<'a> {
         let Some(before) = &self.found.bytes else {
             return Ok(false);
         };
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.len() != before.len() as u64
-            || Some(meta.permissions()) != self.permissions
-        {
-            return Ok(false);
-        }
-        let mut now = Vec::with_capacity(before.len());
-        file.read_to_end(&mut now)?;
-        Ok(now == *before)
+        let is_allowed_the_same = Some(file.metadata()?.permissions()) == self.permissions;
+        Ok(is_allowed_the_same && holds(&mut file, before)?)
     }
 
     fn put(&mut self) -> Result<(), SaveError> {
@@ -394,7 +419,7 @@ impl<'a> Place<'a> {
             return self.put_in_place();
         };
         if self.found.bytes.is_none() {
-            match self.folder.add(beside, self.name) {
+            match self.folder.give(beside, &self.folder, self.name) {
                 Ok(()) => self.beside = None,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(SaveError::Changed(self.found.shown.clone()));
@@ -493,6 +518,17 @@ impl Drop for Place<'_> {
     fn drop(&mut self) {
         self.remove_beside();
     }
+}
+
+/// Whether the file is a regular one with these bytes.
+fn holds(file: &mut File, bytes: &[u8]) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut now = Vec::with_capacity(bytes.len());
+    file.read_to_end(&mut now)?;
+    Ok(now == bytes)
 }
 
 fn failed(found: &Found, error: io::Error) -> SaveError {

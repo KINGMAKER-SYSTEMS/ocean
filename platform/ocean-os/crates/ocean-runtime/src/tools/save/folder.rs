@@ -116,7 +116,7 @@ impl Folder {
                 self.write_beside(&bytes, Some(&file))?
             }
         };
-        if let Err(error) = self.rename(new, name) {
+        if let Err(error) = self.rename(new, self, name) {
             let _ = self.remove(&old);
             return Err(error);
         }
@@ -256,21 +256,31 @@ mod unix {
             Ok(linkat(&self.opened, name, &self.opened, other, flags)?)
         }
 
-        pub(super) fn rename(&self, from: &OsStr, to: &OsStr) -> Result<()> {
-            Ok(renameat(&self.opened, from, &self.opened, to)?)
+        pub(in super::super) fn rename(&self, old: &OsStr, to: &Self, new: &OsStr) -> Result<()> {
+            Ok(renameat(&self.opened, old, &to.opened, new)?)
         }
 
-        /// Gives the file `new` the name `name`, which no other may have.
-        pub(in super::super) fn add(&self, new: &OsStr, name: &OsStr) -> Result<()> {
-            match self.link(new, name) {
-                Ok(()) => {
-                    // The file is in its place. The other name goes with a later save.
-                    let _ = self.remove(new);
-                    Ok(())
+        /// Gives the file `old` the name `new` in the folder `to`. No other file may have
+        /// that name.
+        pub(in super::super) fn give(&self, old: &OsStr, to: &Self, new: &OsStr) -> Result<()> {
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            {
+                use rustix::fs::{renameat_with, RenameFlags};
+                let flags = RenameFlags::NOREPLACE;
+                match renameat_with(&self.opened, old, &to.opened, new, flags) {
+                    Ok(()) => return Ok(()),
+                    Err(Errno::EXIST) => return Err(ErrorKind::AlreadyExists.into()),
+                    // Some disks cannot do this in one step.
+                    Err(_) => {}
                 }
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
+            }
+            match linkat(&self.opened, old, &to.opened, new, AtFlags::empty()) {
+                Ok(()) => self.remove(old).inspect_err(|_| {
+                    let _ = to.remove(new);
+                }),
+                Err(Errno::EXIST) => Err(ErrorKind::AlreadyExists.into()),
                 // Some disks know no links.
-                Err(_) => self.rename(new, name),
+                Err(_) => self.rename(old, to, new),
             }
         }
 
@@ -403,14 +413,14 @@ mod other {
             std::fs::hard_link(self.path.join(name), self.path.join(other))
         }
 
-        pub(super) fn rename(&self, from: &OsStr, to: &OsStr) -> Result<()> {
-            std::fs::rename(self.path.join(from), self.path.join(to))
+        pub(in super::super) fn rename(&self, old: &OsStr, to: &Self, new: &OsStr) -> Result<()> {
+            std::fs::rename(self.path.join(old), to.path.join(new))
         }
 
-        pub(in super::super) fn add(&self, new: &OsStr, name: &OsStr) -> Result<()> {
-            match self.path.join(name).symlink_metadata() {
+        pub(in super::super) fn give(&self, old: &OsStr, to: &Self, new: &OsStr) -> Result<()> {
+            match to.path.join(new).symlink_metadata() {
                 Ok(_) => Err(ErrorKind::AlreadyExists.into()),
-                Err(_) => self.rename(new, name),
+                Err(_) => self.rename(old, to, new),
             }
         }
 

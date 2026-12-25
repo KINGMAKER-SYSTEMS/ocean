@@ -144,7 +144,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   another one must forward both. Verify with
   `cargo test --locked -p ocean-lsp --test servers a_yes_to_a_start`.
 - `src/tools/save.rs` is the only way in which a tool writes files of a project:
-  `edit`, `write`, `hashline_edit`, `ast_edit_apply` and the rename of `lsp`. A new
+  `edit`, `write`, `hashline_edit`, `ast_edit_apply` and the changes of `lsp`. A new
   tool that writes them uses it too. `Found::at` follows links once and reads the file,
   and `save_all` saves the new text of all files of the call, or of none, while each
   file is still as it was found. Rules:
@@ -157,6 +157,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     attributes. Where it cannot, or where the folder takes no new file, the target is
     written in place, with a copy of the old text in the temporary folder. Never fail
     for a right that writing the file itself does not need.
+  - `save_all_and_move` also gives one file another name (`save/moving.rs`), last, by a
+    rename that replaces nothing. When it fails, all texts go back. Both names are
+    reported to `ToolProgress::wrote`; without the old one an undo would lose the file.
   - A dropped call waits for renames that have begun, and nothing is written after it.
     Files that were put back are not reported to `ToolProgress::wrote`.
   - A file that a crash left goes after ten minutes: with the next save in its folder,

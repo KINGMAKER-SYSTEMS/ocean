@@ -9,6 +9,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::round_listener::Written;
 
+mod moving;
+
 const OLD: &str = "old text\n";
 const NEW: &str = "a new and longer text\n";
 
@@ -73,7 +75,7 @@ impl Project {
         interfere: &mut dyn FnMut(Step),
     ) -> Result<Vec<String>, SaveError> {
         let progress = ToolProgress::heard_by(vec![self.written.clone()]);
-        save(files, &progress, &Mutex::new(false), interfere)
+        save(files, None, &progress, &Mutex::new(false), interfere)
     }
 
     fn reported(&self) -> Vec<PathBuf> {
@@ -385,7 +387,7 @@ async fn an_edit_is_tried_again_on_the_text_of_somebody_else() {
     use crate::tools::edit::EditTool;
     use crate::types::AgentTool;
     let project = Project::new();
-    let alone = alone_with(&[(project.found("a.txt"), String::new())]);
+    let alone = alone_with([&project.found("a.txt")].into_iter());
     let tool = EditTool::for_cwd(project.root.join("src"));
     let args = serde_json::json!({
         "path": "a.txt", "old_string": "old", "new_string": "my old",
@@ -479,7 +481,7 @@ fn a_save_that_has_begun_ends_before_its_call_does() {
     std::thread::scope(|scope| {
         let mut call = Some(call);
         let progress = ToolProgress::heard_by(vec![project.written.clone()]);
-        let saved = save(&files, &progress, &is_over, &mut |step| {
+        let saved = save(&files, None, &progress, &is_over, &mut |step| {
             if step == Step::Rename {
                 let (call, project) = (call.take(), &project);
                 scope.spawn(move || {
@@ -495,7 +497,13 @@ fn a_save_that_has_begun_ends_before_its_call_does() {
     });
 
     let files = [(project.found("b.txt"), NEW.to_owned())];
-    let saved = save(&files, &ToolProgress::default(), &is_over, &mut |_| {});
+    let saved = save(
+        &files,
+        None,
+        &ToolProgress::default(),
+        &is_over,
+        &mut |_| {},
+    );
     let error = saved.unwrap_err().to_string();
     assert_eq!(error, "the call was stopped; nothing was written");
     assert_eq!(project.read("b.txt"), OLD);

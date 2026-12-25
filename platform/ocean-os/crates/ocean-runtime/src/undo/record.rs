@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::folder::{name_in, Copy, Folder, Shared};
 use super::repository::Repository;
 use super::{lock, Change, LeftOut, Snapshot, UndoError, UndoStore, Why};
+use crate::private_files::resolve_lossy;
 use crate::round_listener::RoundListener;
 
 /// How long a tool waits for the copy before it.
@@ -260,9 +261,10 @@ impl Recorder {
 
 impl RoundListener for Recorder {
     fn wrote(&self, path: &Path) {
-        let Ok(path) = path.canonicalize() else {
-            return;
-        };
+        // One that got another name is no longer there.
+        let path = path
+            .canonicalize()
+            .unwrap_or_else(|_| resolve_lossy(path, |_| {}));
         let own = self.folder.get().map(|folder| &folder.root);
         self.report(own.and_then(|root| name_in(root, &path)));
         // Calls that run in another project folder must not take the file for theirs.
