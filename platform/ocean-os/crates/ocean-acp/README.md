@@ -161,7 +161,7 @@ The request offers these options:
 | Option id | Kind | Meaning |
 |---|---|---|
 | `allow` | `allow_once` | This call may run |
-| `allow_always` | `allow_always` | This call may run, and later calls of the same tool until the run ends |
+| `allow_always` | `allow_always` | This call may run, and later calls of the same tool, or of the same kind if the request names one such as `lsp rename`, until the run ends |
 | `deny` | `reject_once` | This call may not run |
 
 `allow_always` is missing where such an answer would not count: for a call that

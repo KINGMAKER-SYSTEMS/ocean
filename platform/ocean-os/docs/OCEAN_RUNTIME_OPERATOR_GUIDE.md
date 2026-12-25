@@ -133,6 +133,19 @@ answers, without the sentence.
 
 While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
 
+#### Language servers
+
+The tool `lsp` asks a language server such as rust-analyzer about the code. Starting one
+needs approval, because it can run build scripts of the project, and so does everything
+that writes: a new name for a symbol, a new name for a file together with the imports that
+name it, and one of the numbered changes that a server offers, such as a repair, a missing
+import or formatting. Each is made in all its files or in none, only inside the project,
+and only while the files are as the agent saw them. Ocean never runs a command that a
+server offers. Questions to a running server need no approval. All chats share the servers. Two
+run at once, one that has nothing to do for ten minutes is closed, and one that ended by
+itself gets three more tries within ten minutes. While a server runs, an agent is told
+the errors that its changes brought.
+
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
@@ -1551,7 +1564,7 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
 
-`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it. With `"can_always_allow": true` the decision `allow_session` also covers later calls of the tool until the run ends; without it that decision counts for the one call. `"room"` is the key of the room whose agent asks.
+`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it. `"tool"` is the name of the tool, or one kind of its calls, such as `lsp rename` or `lsp start gopls`. With `"can_always_allow": true` the decision `allow_session` also covers later calls of what `"tool"` names until the run ends; without it that decision counts for the one call. `"room"` is the key of the room whose agent asks.
 
 ### Connected devices
 
@@ -1716,7 +1729,8 @@ and live events, mark a room as read, get alerts, stop work and answer approvals
 for work that was started anywhere, room agents included: allow once, always allow
 or deny, with `POST /v1/permissions/{id}/decision` and no `decision_token`. "Always
 allow" (`allow_session`) covers that tool until the run ends or the device is
-removed. In `manual` mode, and for each launch of a native command-line agent, it
+removed. The tool `lsp` asks for each kind of its calls: a yes to starting a language
+server is no yes to a rename or to a repair. In `manual` mode, and for each launch of a native command-line agent, it
 counts once, on every screen. A [call that needs a person](#calls-that-need-a-person)
 has no "always". The other screens show which device answered.
 

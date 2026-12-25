@@ -14,6 +14,7 @@ use std::{
 use ocean_agent::{FileEdits, SessionWork};
 use ocean_core::private_files::is_private_path;
 use ocean_core::{DiffBase, DiffFile, FileChange, LineCounts, SessionDiff};
+use ocean_runtime::tools::save::is_unfinished;
 use tokio::time::{timeout_at, Instant};
 
 use crate::project_registry::bounded_git_output;
@@ -337,8 +338,11 @@ impl Git {
     async fn untracked(&self) -> Result<Vec<DiffFile>, String> {
         let args = ["ls-files", "--others", "--exclude-standard", "-z"];
         let names = names(&run(&self.root, &args).await?);
+        // What a crash left of a save is no work of anybody.
+        let unfinished = |name: &&String| Path::new(name).file_name().is_some_and(is_unfinished);
         Ok(names
             .iter()
+            .filter(|name| !unfinished(name))
             .map(|name| listed(name, FileChange::Added))
             .collect())
     }

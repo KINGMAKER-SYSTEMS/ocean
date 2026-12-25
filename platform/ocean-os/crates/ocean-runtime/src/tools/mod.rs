@@ -24,6 +24,7 @@ pub mod path;
 pub mod read;
 pub mod resource_uri;
 mod result_window;
+pub mod save;
 pub mod slack_canvas;
 pub mod surface;
 pub mod todo;

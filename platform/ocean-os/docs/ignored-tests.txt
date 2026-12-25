@@ -31,6 +31,7 @@ crates/ocean-browser/tests/whole_page.rs::two_tabs_are_used_side_by_side Starts 
 crates/ocean-daemon/tests/soak_faults.rs::long_soak Runs for 8 hours or more.
 crates/ocean-hands/tests/gate_backtracking.rs::every_deny_pattern_stays_linear_on_adversarial_repeats Times every pattern for up to ten minutes; needs a release build.
 crates/ocean-hands/tests/macos_e2e.rs::how_long_a_step_takes Prints times and checks nothing; takes over the mouse of a Mac.
+crates/ocean-lsp/tests/lsp_e2e.rs::real_rust_analyzer_changes Needs rust-analyzer, which the pinned toolchain does not install.
 crates/ocean-lsp/tests/lsp_e2e.rs::real_rust_analyzer_smoke Needs rust-analyzer, which the pinned toolchain does not install.
 crates/ocean-protocol/tests/local_timing_probe.rs::probe_real_local_model Times a real local model server, on a computer that does nothing else.
 crates/ocean-runtime/src/tools/browser/contract_cases.rs::every_browser_answers_alike Starts real, visible Chromes.
