@@ -3896,7 +3896,7 @@ impl ChatComponent {
                     props,
                     resolved: None,
                 } if ANSWERABLE_KINDS.contains(&kind.as_str())
-                    && only.map_or(true, |only| only == kind) =>
+                    && only.is_none_or(|only| only == kind) =>
                 {
                     Some((
                         (self.answer_mounts.get(id).copied(), pos),

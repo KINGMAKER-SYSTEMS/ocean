@@ -71,7 +71,7 @@ fn agent(t: &str) -> bool {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "timing: make ci-rust and test-gate-parity run it with --release"
+    ignore = "times every pattern for up to ten minutes: run it with --release"
 )]
 fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/backtracking.json");

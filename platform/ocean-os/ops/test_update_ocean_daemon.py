@@ -30,7 +30,8 @@ def check(name, conclusion="success", status="completed"):
 
 BUILD_SCOPE = check("Build scope")
 BUILD_OCEAN = check("Build Ocean")
-BUILD_SURFACE = check("Build Surface", "skipped")
+BUILD_SURFACE = check("Build Surface")
+SKIPPED_JOB = check("Desktop app on macOS", "skipped")
 
 MOCK = r"""
 import json
@@ -420,17 +421,17 @@ class UpdaterFixture(Fixture):
                 self.assertFalse(any(call[0] in ("cargo", "launchctl") for call in self.calls))
 
     def test_unsuccessful_required_checks_prevent_build(self):
-        for conclusion in ("failure", "cancelled", "neutral"):
+        for conclusion in ("failure", "cancelled", "neutral", "skipped"):
             with self.subTest(conclusion=conclusion):
                 result = self.run_update([BUILD_OCEAN, check("Build Surface", conclusion)])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.status["reason"], "checks-failed")
                 self.assertFalse(any(call[0] in ("cargo", "launchctl") for call in self.calls))
 
-    def test_successful_and_skipped_required_checks_allow_promotion(self):
+    def test_successful_required_checks_beside_a_skipped_job_allow_promotion(self):
         for unload, override in (("absent", "absent"), ("unloading", "false")):
             with self.subTest(unload=unload):
-                result = self.run_update([BUILD_SCOPE, BUILD_OCEAN, BUILD_SURFACE],
+                result = self.run_update([BUILD_SCOPE, SKIPPED_JOB, BUILD_OCEAN, BUILD_SURFACE],
                                          unload=unload, override=override, repo_mode=unload == "unloading")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.status["result"], "installed")

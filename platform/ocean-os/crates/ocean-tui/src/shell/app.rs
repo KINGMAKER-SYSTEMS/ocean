@@ -2342,9 +2342,9 @@ impl App {
             if self.tree.rescan() {
                 dirty = true;
             }
-            // Elapsed labels count seconds, then minutes after an hour, and
-            // finished rows age out: check once a second whether the text
-            // would differ rather than repainting on a fixed cadence.
+            // Elapsed labels count seconds, then minutes after an hour: check once
+            // a second whether the text would differ rather than repainting on a
+            // fixed cadence.
             let now_ms = u64::try_from(wall.timestamp_millis()).unwrap_or_default();
             if self.chat.clock_moved(now_ms)
                 || (self.flow_rail_visible() && self.flow.clock_moved(wall))

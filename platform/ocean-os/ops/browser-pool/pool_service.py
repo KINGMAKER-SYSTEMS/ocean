@@ -15,6 +15,7 @@ box's CDP and noVNC without publishing them beyond the pool host's loopback.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -1999,6 +2000,9 @@ def main(argv=None):
         return serve(server, gateway=gateway)
     finally:
         for canary in canaries:
+            # Linux keeps listening while a thread waits in accept(); this wakes it. macOS refuses it and needs no help.
+            with contextlib.suppress(OSError):
+                canary.shutdown(socket.SHUT_RDWR)
             canary.close()
 
 

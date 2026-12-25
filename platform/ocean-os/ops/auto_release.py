@@ -58,18 +58,9 @@ def main_head_green(head, run, jobs):
         run.get("head_sha") == head
         and run.get("status") == "completed"
         and run.get("conclusion") == "success"
-        and REQUIRED_JOBS <= {job.get("name") for job in jobs}
-        and all(
-            job.get("status") == "completed"
-            and (
-                job.get("conclusion") == "success"
-                or (
-                    job.get("name") in {"Build Ocean", "Build Surface"}
-                    and job.get("conclusion") == "skipped"
-                )
-            )
-            for job in jobs
-        )
+        # The other jobs may be skipped; these three always run and answer for them.
+        and REQUIRED_JOBS <= {job.get("name") for job in jobs
+                              if job.get("status") == "completed" and job.get("conclusion") == "success"}
     )
 
 

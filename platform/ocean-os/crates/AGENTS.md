@@ -128,7 +128,7 @@ The workspace currently contains 34 Rust packages.
 - `ocean-walker` is built transitively through `ocean-search`, its only user. Its own test suite stays outside `default-members` like `ocean-ast`; run it with `cargo test -p ocean-walker` or through `--workspace`.
 - `ocean-search` is built transitively through `ocean-runtime` for the `native` engine of `grep`. Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less strict than the grep it replaces. Path authorization for all file tools is separate work. Its own test suite stays outside `default-members` like `ocean-ast`; run it with `cargo test -p ocean-search` or through `--workspace`, and the comparison with `cargo test -p ocean-runtime --test search_parity`.
 - `ocean-hands` holds computer-control parts that nothing in Ocean calls yet, so it stays outside `default-members`. Validate it with `cargo test --locked -p ocean-hands`.
-- `xtask` is a developer task runner, not a product binary. Invoke it explicitly with `cargo xtask <command>`; `cargo xtask ci` owns the optional broad local verification manifest while workspace commands still build/test xtask through `--workspace`. Automatic monorepo CI stays owned by root `.github/` with two build jobs.
+- `xtask` is a developer task runner, not a product binary. Invoke it explicitly with `cargo xtask <command>`; `cargo xtask ci` owns the optional broad local verification manifest while workspace commands still build/test xtask through `--workspace`. Automatic monorepo CI is owned by root `.github/`; it tests every workspace member, so a new package needs no entry there.
 
 ## Cross-crate Change Impact
 

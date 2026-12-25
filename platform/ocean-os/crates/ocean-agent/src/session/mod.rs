@@ -17,6 +17,7 @@ pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub use index::{BadEnding, SessionOverview};
+pub(crate) use undone::undone_files_in;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
 
@@ -2406,7 +2407,7 @@ mod title_tests {
         parent.client_type = Some("tui".into());
         let id = SessionId::new_v4();
         let child = Session::new_continuation_with_route(
-            id.clone(),
+            id,
             "route-model".into(),
             "route-provider".into(),
             &parent,

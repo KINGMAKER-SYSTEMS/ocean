@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::ignored_tests;
 use crate::paths::workspace_root;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub struct CheckStats {
     pub packages: usize,
     pub markdown_files: usize,
     pub local_links: usize,
+    pub ignored_tests: usize,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -23,8 +25,8 @@ pub fn run(args: &[String]) -> ExitCode {
     match check_repo(&workspace_root()) {
         Ok(stats) => {
             println!(
-                "docs-check: PASS ({} packages, {} active Markdown files, {} local links)",
-                stats.packages, stats.markdown_files, stats.local_links
+                "docs-check: PASS ({} packages, {} active Markdown files, {} local links, {} ignored tests)",
+                stats.packages, stats.markdown_files, stats.local_links, stats.ignored_tests
             );
             ExitCode::SUCCESS
         }
@@ -75,8 +77,20 @@ pub fn check_repo(root: &Path) -> Result<CheckStats, Vec<String>> {
         errors.push("root AGENTS.md does not point to crates/AGENTS.md".into());
     }
 
+    let mut sources = Vec::new();
+    collect_files(root, root, "rs", &mut sources, &mut errors);
+    let mut ignored = BTreeSet::new();
+    for path in &sources {
+        let source = read(path, &mut errors);
+        let names = ignored_tests::ignored_in(&source).into_iter();
+        ignored.extend(names.map(|name| format!("{}::{name}", display(root, path))));
+    }
+    let list = read(&root.join(ignored_tests::LIST), &mut errors);
+    ignored_tests::check(&list, &ignored, &mut errors);
+
     let mut markdown = Vec::new();
-    collect_markdown(root, root, &mut markdown, &mut errors);
+    collect_files(root, root, "md", &mut markdown, &mut errors);
+    markdown.retain(|path| !path.ends_with("events.md"));
     let mut local_links = 0;
     for path in &markdown {
         let text = read(path, &mut errors);
@@ -113,6 +127,7 @@ pub fn check_repo(root: &Path) -> Result<CheckStats, Vec<String>> {
         packages: package_names.len(),
         markdown_files: markdown.len(),
         local_links,
+        ignored_tests: ignored.len(),
     };
     if errors.is_empty() {
         Ok(stats)
@@ -271,7 +286,7 @@ fn parse_index_packages(index: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn compare_sets(
+pub fn compare_sets(
     label: &str,
     expected: &BTreeSet<String>,
     actual: &BTreeSet<String>,
@@ -296,7 +311,13 @@ fn section<'a>(input: &'a str, heading: &str) -> &'a str {
     &tail[..end]
 }
 
-fn collect_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    extension: &str,
+    out: &mut Vec<PathBuf>,
+    errors: &mut Vec<String>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         errors.push(format!("could not list {}", display(root, dir)));
         return;
@@ -308,10 +329,8 @@ fn collect_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, errors: &mu
             if excluded_dir(relative) {
                 continue;
             }
-            collect_markdown(root, &path, out, errors);
-        } else if path.extension().and_then(|value| value.to_str()) == Some("md")
-            && path.file_name().and_then(|value| value.to_str()) != Some("events.md")
-        {
+            collect_files(root, &path, extension, out, errors);
+        } else if path.extension().is_some_and(|value| value == extension) {
             out.push(path);
         }
     }
@@ -547,6 +566,16 @@ rust-version = "1.88"
         )
         .expect("write root contract");
         fs::write(root.join("docs/guide.md"), "See [root](../AGENTS.md).\n").expect("write guide");
+        fs::write(
+            root.join("crates/alpha/src/lib.rs"),
+            "#[test]\n#[ignore]\nfn on_a_real_screen() {}\n",
+        )
+        .expect("write source");
+        fs::write(
+            root.join(ignored_tests::LIST),
+            "crates/alpha/src/lib.rs::on_a_real_screen Needs a screen.\n",
+        )
+        .expect("write ignored tests");
         root
     }
 
@@ -557,11 +586,12 @@ rust-version = "1.88"
         assert_eq!(stats.packages, 1);
         assert_eq!(stats.markdown_files, 3);
         assert_eq!(stats.local_links, 2);
+        assert_eq!(stats.ignored_tests, 1);
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]
-    fn repository_check_reports_index_link_and_archive_drift() {
+    fn repository_check_reports_index_link_archive_and_ignored_test_drift() {
         let root = sample_repo("fail");
         fs::write(
             root.join("crates/AGENTS.md"),
@@ -573,12 +603,15 @@ rust-version = "1.88"
             "[missing][m] [archive][a]\n[m]: missing.md\n[a]: ../docs/.agentarchive/old.md\n",
         )
         .expect("replace guide");
+        fs::write(root.join(ignored_tests::LIST), "").expect("empty the ignored tests");
 
         let errors = check_repo(&root).expect_err("drift must fail").join("\n");
         assert!(errors.contains("workspace package index missing: alpha"));
         assert!(errors.contains("workspace package index has unknown entries: beta"));
         assert!(errors.contains("broken local link `missing.md`"));
         assert!(errors.contains("links into opt-in .agentarchive"));
+        assert!(errors
+            .contains("docs/ignored-tests.txt missing: crates/alpha/src/lib.rs::on_a_real_screen"));
         fs::remove_dir_all(root).expect("remove fixture");
     }
 }

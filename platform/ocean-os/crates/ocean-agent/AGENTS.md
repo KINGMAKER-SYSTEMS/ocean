@@ -231,6 +231,12 @@ transcripts by session id.
 - Provider-owned catalog requests may call `ensure_oauth_provider_fresh` for
   only the provider block they need; this uses the same expiry checks,
   singleflight, cooldown and compare-before-publish refresh path as turns.
+- `/ready` calls `AgentRuntime::renew_login_for_readiness`: a selected model
+  without a credential gets its own provider's login renewed through the same
+  paths as a turn, then its snapshot is resolved again. It does nothing while
+  the model has a credential. The renewal is one shared task, so a caller that
+  stops waiting never loses a rotated refresh token; the daemon calls
+  `finish_login_renewal` at shutdown for the same reason.
 - `openai-chatgpt` refresh uses the issued `client_id` in its OAuth block and a
   form-encoded grant with `resource=https://api.openai.com/v1`; it preserves
   account metadata and persists rotated access/refresh/id tokens under the
@@ -338,8 +344,9 @@ transcripts by session id.
   may have a gap.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
-  call: the user's requests word for word, the last answer, open tasks, the goal
-  and the changed files, each with a size limit. A request without a row yet is
+  call: the user's requests word for word, the last answer, open tasks, the goal,
+  the changed files and those that an undo changed since that answer, each with a
+  size limit. A request without a row yet is
   taken from `durable_turn`, and only a real compaction counts as a summary of
   the earlier part. A runtime note and the daemon's continuation of a turn are
   no requests. A room session is refused, because a Room's words stay in the
@@ -824,6 +831,7 @@ transcripts by session id.
   alternate 401/403 sequences, later availability failures, exact expiry,
   successful recovery and runtime isolation without sleeps or provider calls.
 - `cargo test -p ocean-agent oauth_refresh --locked -- --test-threads=1`
+- `cargo test --locked -p ocean-daemon --bin ocean-daemon -- tests::ready_ a_renewal_that_ready_began` — `/ready` of an idle daemon with an expired login: renewed, slow, refused, and cut off by shutdown.
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
 - `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,
   the 200-character limit, and ellipsis placement for recalled facts.

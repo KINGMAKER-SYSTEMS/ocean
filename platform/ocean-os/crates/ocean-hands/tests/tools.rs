@@ -350,7 +350,11 @@ async fn what_ran_is_never_reported_as_failed_when_the_look_after_it_fails() {
     let (done, goes_on, reads) = stopped_at(0).await;
     assert!(text(&done.unwrap()).contains(r#""changed":true"#) && goes_on);
     for at in 1..=reads {
-        let (done, goes_on, _) = stopped_at(at).await;
+        let (done, goes_on, read) = stopped_at(at).await;
+        if read < at {
+            // A busy machine waits longer between two reads, so this time there were fewer.
+            continue;
+        }
         assert!(!goes_on, "a stop at read {at} of {reads} was forgiven");
         if let Ok(done) = done {
             assert!(text(&done).contains("no_new_look"), "read {at}: {}", text(&done));

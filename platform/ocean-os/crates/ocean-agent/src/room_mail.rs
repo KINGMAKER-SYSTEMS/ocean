@@ -748,8 +748,8 @@ mod tests {
                         message.subject.to_ascii_lowercase().contains(&query)
                             || message.body.to_ascii_lowercase().contains(&query)
                     })
-                    .cloned()
                     .take(request.limit())
+                    .cloned()
                     .collect(),
                 has_more: false,
             })
@@ -1102,7 +1102,7 @@ mod tests {
             // it in a message. Ocean never appends one.
             assert!(!result.details.to_string().contains(SECRET));
             assert!(result.side_effects.is_empty());
-            assert!(result.terminate == false);
+            assert!(!result.terminate);
         }
     }
 

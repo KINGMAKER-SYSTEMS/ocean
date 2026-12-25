@@ -8,6 +8,8 @@
 //! anything in `delete_guard/rules_tests.rs` of `ocean-runtime`.
 #![cfg(unix)]
 
+mod loopback;
+
 use axum::{
     response::{IntoResponse, Response},
     routing::post,
@@ -1741,9 +1743,7 @@ impl Daemon {
         let provider = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
 
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
+        let address = loopback::free_address();
         let member = format!("fixture-{}", uuid::Uuid::new_v4());
         let mut process = daemon_command(root);
         process

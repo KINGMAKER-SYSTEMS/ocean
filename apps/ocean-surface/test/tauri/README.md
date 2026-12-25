@@ -74,9 +74,9 @@ builds run offline and locked).
 ```
 
 Static/config checks only — never starts a daemon or a GUI. Root CI does not
-run it (the monorepo keeps CI to the scope job plus the two build jobs; see
-`.github/AGENTS.md`), so run it locally after touching any harness piece,
-together with the two resolve-only dependency-graph checks:
+run it (`.github/run-script-tests.py` lists `test-tauri-rooms.sh` as one that
+runs elsewhere), so run it locally after touching any harness piece, together
+with the two resolve-only dependency-graph checks:
 
 ```sh
 # default graph must NOT contain the WebDriver plugin (expect a non-zero exit
@@ -86,8 +86,8 @@ cargo tree --locked --manifest-path crates/ocean-tauri/Cargo.toml -i tauri-plugi
 cargo tree --locked --manifest-path crates/ocean-tauri/Cargo.toml --features rooms-acceptance -i tauri-plugin-wdio-webdriver
 ```
 
-Build Surface still compiles the default `ocean-tauri` build on every PR
-that touches Surface.
+Root CI builds and tests the default `ocean-tauri` on every PR that touches
+Surface.
 
 ## Exact pass/fail output
 

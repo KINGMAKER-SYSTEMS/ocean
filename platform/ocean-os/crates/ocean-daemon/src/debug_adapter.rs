@@ -466,10 +466,20 @@ pathlib.Path('disconnected').touch()
 respond(disconnect)
 "#;
 
+    /// The interpreter itself. On macOS `/usr/bin/python3` only looks it up,
+    /// and the first time that can take longer than a debug request may.
+    static PYTHON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let found = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", "import sys; print(sys.executable, end='')"])
+            .output()
+            .unwrap();
+        String::from_utf8(found.stdout).unwrap()
+    });
+
     fn fixture(tmp: &tempfile::TempDir, operation: &str, behavior: &str) -> (AppState, Router) {
         let mut state = crate::tests::fake_convene_state(tmp);
         let profiles = json!([{
-            "name":"fixture", "adapter_id":"test", "executable":"/usr/bin/python3",
+            "name":"fixture", "adapter_id":"test", "executable":*PYTHON,
             "cwd":tmp.path(), "operation":operation, "args":["-I", "-c", ADAPTER, operation, behavior],
             "target":{"fixtureTarget":"owned"}
         }]);
