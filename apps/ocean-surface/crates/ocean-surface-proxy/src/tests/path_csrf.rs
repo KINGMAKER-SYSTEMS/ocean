@@ -505,6 +505,12 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
         ),
         ("GET", "/v1/running", "/v1/running", false),
         (
+            "GET",
+            "/v1/agent/sessions/s%2F1/config",
+            "/v1/agent/sessions/s%2F1/config",
+            false,
+        ),
+        (
             "PATCH",
             "/v1/agent/sessions/s%2F1/config",
             "/v1/agent/sessions/s%2F1/config",
@@ -689,6 +695,7 @@ async fn a_captured_dot_segment_is_refused_on_every_id_family() {
         ("DELETE", "/v1/projects/%2e%2e"),
         ("POST", "/v1/agent/sessions/%2e%2e/messages"),
         ("POST", "/v1/agent/sessions/%2e%2e/steer"),
+        ("GET", "/v1/agent/sessions/%2e%2e/config"),
         ("PATCH", "/v1/agent/sessions/%2e%2e/config"),
         ("POST", "/v1/permissions/../decision"),
         ("POST", "/v1/requests/%2e%2e/cancel"),

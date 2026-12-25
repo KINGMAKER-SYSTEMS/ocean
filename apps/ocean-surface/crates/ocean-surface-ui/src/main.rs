@@ -15,6 +15,7 @@ mod app;
 mod approvals;
 mod call;
 mod canvas;
+mod chat_model;
 mod coding_plans;
 mod components;
 mod computers;

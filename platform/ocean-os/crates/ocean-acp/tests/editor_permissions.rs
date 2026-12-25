@@ -1,9 +1,18 @@
-//! What the editor sees of a permission question and what the daemon hears back,
-//! with the real `ocean-acp` between them over stdio.
+//! What the editor sees of a permission question, and what the daemon hears back and
+//! hears of a chosen model, with the real `ocean-acp` between them over stdio.
 
-use std::{convert::Infallible, process::Stdio, time::Duration};
+use std::{
+    convert::Infallible,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
+    http::StatusCode,
     response::sse::{Event, Sse},
     routing::{get, post},
     Json, Router,
@@ -39,6 +48,8 @@ struct Daemon {
     control: broadcast::Sender<String>,
     turns: mpsc::UnboundedReceiver<Value>,
     decisions: mpsc::UnboundedReceiver<Value>,
+    /// The models that were chosen for the chat.
+    chosen: mpsc::UnboundedReceiver<Value>,
 }
 
 impl Daemon {
@@ -47,6 +58,16 @@ impl Daemon {
         let (control, _) = broadcast::channel(16);
         let (turn_tx, turns) = mpsc::unbounded_channel();
         let (decision_tx, decisions) = mpsc::unbounded_channel();
+        let (chosen_tx, chosen) = mpsc::unbounded_channel();
+        let busy = Arc::new(AtomicBool::new(true));
+        // The last turn has not quite left the chat.
+        let choose = move |Json(choice): Json<Value>| async move {
+            if busy.swap(false, Ordering::SeqCst) {
+                return StatusCode::CONFLICT;
+            }
+            chosen_tx.send(choice).unwrap();
+            StatusCode::OK
+        };
         let feed = |events: &broadcast::Sender<String>| {
             let events = events.clone();
             get(move || async move {
@@ -61,6 +82,10 @@ impl Daemon {
             .route(
                 "/v1/agent/sessions",
                 post(|| async { Json(json!({ "session_id": SESSION, "cwd": "/proj" })) }),
+            )
+            .route(
+                "/v1/agent/sessions/{id}/config",
+                get(|| async { Json(json!({ "local_only": true })) }).patch(choose),
             )
             .route(
                 "/v1/agent/turns",
@@ -86,6 +111,7 @@ impl Daemon {
             control,
             turns,
             decisions,
+            chosen,
         }
     }
 
@@ -156,6 +182,21 @@ impl Editor {
         answer["result"].clone()
     }
 
+    /// Open a chat, and return its id.
+    async fn open(&mut self) -> Value {
+        let client = json!({ "protocolVersion": 1, "clientCapabilities": {} });
+        self.call(1, "initialize", client).await;
+        let chat = json!({ "cwd": "/proj", "mcpServers": [] });
+        self.call(2, "session/new", chat).await["sessionId"].clone()
+    }
+
+    async fn prompt(&mut self, session: &Value) {
+        let prompt = [json!({ "type": "text", "text": "land it" })];
+        let params = json!({ "sessionId": session, "prompt": prompt });
+        self.send(json!({ "id": 3, "method": "session/prompt", "params": params }))
+            .await;
+    }
+
     async fn allow(&mut self, question: &Value) {
         let outcome = json!({ "outcome": "selected", "optionId": "allow" });
         self.send(json!({ "id": question["id"], "result": { "outcome": outcome } }))
@@ -163,31 +204,30 @@ impl Editor {
     }
 }
 
+/// A chat that stays on local models may leave them once its model was chosen, and the
+/// daemon takes a choice only between two turns.
+#[tokio::test]
+async fn a_chosen_model_reaches_the_daemon_before_the_next_turn() {
+    let mut daemon = Daemon::start().await;
+    let mut editor = Editor::start(&daemon.url);
+    let session = editor.open().await;
+    let mode = json!({ "sessionId": session, "modeId": "xai/grok-4.7" });
+    editor
+        .send(json!({ "id": 9, "method": "session/set_mode", "params": mode }))
+        .await;
+    editor.prompt(&session).await;
+    let turn = soon(daemon.turns.recv()).await.unwrap();
+    assert_eq!(turn["model_id"], "xai/grok-4.7", "{turn}");
+    let chosen = daemon.chosen.try_recv().expect("the turn came first");
+    assert_eq!(chosen, json!({ "model": "xai/grok-4.7" }));
+}
+
 #[tokio::test]
 async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     let mut daemon = Daemon::start().await;
     let mut editor = Editor::start(&daemon.url);
-    editor
-        .call(
-            1,
-            "initialize",
-            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
-        )
-        .await;
-    let session = editor
-        .call(
-            2,
-            "session/new",
-            json!({ "cwd": "/proj", "mcpServers": [] }),
-        )
-        .await["sessionId"]
-        .clone();
-    editor
-        .send(json!({ "id": 3, "method": "session/prompt", "params": {
-            "sessionId": session,
-            "prompt": [{ "type": "text", "text": "land it" }],
-        }}))
-        .await;
+    let session = editor.open().await;
+    editor.prompt(&session).await;
     let turn = soon(daemon.turns.recv()).await.unwrap();
     let (session_id, turn_id) = (AgentSessionId(SESSION), AgentTurnId(TURN));
     // The stream starts with a command of a turn that somebody else began.

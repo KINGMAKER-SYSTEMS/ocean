@@ -560,6 +560,10 @@ impl Daemon {
     }
 
     async fn deliver(&self, id: &str, round: u32) {
+        let chat = self.outbox.change(id, |message| message.session_id.clone());
+        if let Some(chat) = chat {
+            self.save_chosen_model(&chat).await;
+        }
         match self.outbox.deliver(self, id, round).await {
             Some(answer) => self.answered(id, answer),
             None => {

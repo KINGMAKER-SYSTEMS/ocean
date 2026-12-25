@@ -29,7 +29,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, patch, post},
+    routing::{get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -833,7 +833,7 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         .route("/v1/agent/sessions/{id}/steer", post(proxy_session_steer))
         .route(
             "/v1/agent/sessions/{id}/config",
-            patch(proxy_session_config),
+            get(proxy_session_config).patch(proxy_session_config_change),
         )
         // Longhouse council CONTROL endpoints (convene / demo) reach the daemon
         // through this origin, so the native in-app council surface can drive a
@@ -1902,8 +1902,19 @@ async fn proxy_session_steer(
     proxy_post_json(&state, &path, body).await
 }
 
-/// Reverse-proxy PATCH /v1/agent/sessions/{id}/config (the model of a chat).
+/// Reverse-proxy GET /v1/agent/sessions/{id}/config (the model of a chat).
 async fn proxy_session_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(path) = daemon_path_with_segment("/v1/agent/sessions/", &id, "/config") else {
+        return invalid_path();
+    };
+    proxy_get_json(&state, &path, None).await
+}
+
+/// Reverse-proxy PATCH /v1/agent/sessions/{id}/config.
+async fn proxy_session_config_change(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Bytes,

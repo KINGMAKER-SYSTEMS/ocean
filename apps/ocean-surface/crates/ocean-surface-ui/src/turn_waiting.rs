@@ -1,6 +1,8 @@
 //! A chat that waits until a provider can serve it: until when, above the composer,
 //! with what a person can do about it. The daemon lets it go on by itself.
 
+use std::future::Future;
+
 use chrono::NaiveDateTime;
 use gloo_net::http::Request;
 use leptos::prelude::*;
@@ -126,24 +128,35 @@ impl Daemon {
         event
     }
 
-    /// Ask once, for a chat that was opened after it began to wait. An older daemon
-    /// does not say.
-    pub(crate) fn fetch_turn_waiting(&self, chat: &str) {
+    /// The person opens another chat.
+    pub(crate) fn leave_turn_waiting(&self) {
         self.turn_waiting.update(|state| state.set(None));
-        let revision = self.turn_waiting.get_untracked().revision;
-        let (state, url) = (self.turn_waiting, self.running_url());
-        let chat = chat.to_owned();
+    }
+
+    /// Ask once, for a chat that was opened after it began to wait, or whose events
+    /// did not come for a while. What is known holds until the answer is there, so
+    /// that no queued message goes out meanwhile. An older daemon does not say.
+    pub(crate) fn fetch_turn_waiting(&self, chat: &str) {
+        let (daemon, chat) = (self.clone(), chat.to_owned());
         spawn_local(async move {
-            let Some(answer) = in_time(Request::get(&url)).await.filter(|it| it.ok()) else {
-                return;
+            let url = daemon.running_url();
+            let answer = async {
+                let answer = in_time(Request::get(&url)).await.filter(|it| it.ok())?;
+                answer.json().await.ok()
             };
-            let Ok(answer) = answer.json::<Value>().await else {
-                return;
-            };
-            if state.get_untracked().revision == revision {
-                state.update(|state| state.set(listed(&answer, &chat)));
-            }
+            daemon.take_turn_waiting(&chat, answer).await;
         });
+    }
+
+    async fn take_turn_waiting(&self, chat: &str, answer: impl Future<Output = Option<Value>>) {
+        let state = self.turn_waiting;
+        let revision = state.get_untracked().revision;
+        let Some(answer) = answer.await else {
+            return;
+        };
+        if state.get_untracked().revision == revision {
+            state.update(|state| state.set(listed(&answer, chat)));
+        }
     }
 
     fn running_url(&self) -> String {
@@ -286,6 +299,35 @@ mod tests {
         assert_eq!(listed(&answer, "s1").unwrap().provider, "Claude");
         assert_eq!(listed(&answer, "s2"), None);
         assert_eq!(listed(&json!({ "ok": false }), "s1"), None);
+    }
+
+    /// The queue goes out as soon as nothing waits, so a stream that comes back must
+    /// not make the wait look over.
+    #[test]
+    fn a_wait_holds_until_the_daemon_says_that_it_is_over() {
+        use futures_util::{future::pending, FutureExt as _};
+
+        let daemon = Daemon::dummy();
+        let waits = || daemon.turn_waiting.get_untracked().is_on();
+        let running = json!([{ "chat": "s1", "waiting": waiting() }]);
+        let asks = |answer| {
+            let answer = std::future::ready(answer);
+            let taken = daemon.take_turn_waiting("s1", answer).now_or_never();
+            taken.expect("the answer is there");
+        };
+        asks(Some(json!({ "running": running })));
+        assert!(waits());
+
+        let asked = daemon.take_turn_waiting("s1", pending());
+        assert!(asked.now_or_never().is_none() && waits());
+        asks(None);
+        assert!(waits());
+        asks(Some(json!({ "running": [] })));
+        assert!(!waits());
+
+        asks(Some(json!({ "running": running })));
+        daemon.leave_turn_waiting();
+        assert!(!waits());
     }
 
     #[test]

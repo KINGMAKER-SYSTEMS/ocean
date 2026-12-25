@@ -39,6 +39,7 @@ use crate::agent_events_reset::{
 };
 use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
+use crate::chat_model::ChatModel;
 use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
@@ -819,6 +820,8 @@ pub enum AgentEvent {
         total_tokens: Option<u64>,
         #[serde(default)]
         tokens_per_second: Option<f64>,
+        #[serde(default)]
+        stop_reason: Option<String>,
     },
     /// The agent wants to mount or update an interactive component.
     ComponentRender {
@@ -2504,6 +2507,8 @@ pub struct Daemon {
     pub provider_wait: RwSignal<Option<(String, u64)>>,
     /// What the open chat waits for while no provider can serve it.
     pub turn_waiting: RwSignal<TurnWaiting>,
+    /// What the daemon is still to hear about the model of the open chat.
+    pub chat_model: RwSignal<ChatModel>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -3045,6 +3050,7 @@ impl Daemon {
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
             turn_waiting: RwSignal::default(),
+            chat_model: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3147,6 +3153,7 @@ impl Daemon {
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
             turn_waiting: RwSignal::default(),
+            chat_model: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3667,6 +3674,7 @@ impl Daemon {
                             .set(Some((turn_id.clone(), *elapsed_s)));
                     }
                     let evt = daemon.hear_turn_waiting(evt);
+                    daemon.hear_chat_model(&evt);
                     if let AgentEvent::TurnStarted { turn_id, .. } = &evt {
                         daemon.hears_of(std::slice::from_ref(turn_id), true);
                     }
@@ -5118,47 +5126,21 @@ impl Daemon {
         }
     }
 
-    /// Set the per-turn model override (OCEAN-79). Unlike [`set_model`] (a
-    /// global `POST /v1/model` swap), this only sets the next turn's `model_id`
-    /// and never mutates the daemon's global model. Pass `None` to clear and use
+    /// Set the model of the composer (OCEAN-79). Unlike [`set_model`] (a global
+    /// `POST /v1/model` swap), it goes along with each message as `model_id` and
+    /// never mutates the daemon's global model. `chat_model.rs` tells the daemon
+    /// when the open chat itself needs the choice. Pass `None` to clear and use
     /// the daemon default. Persisted so the choice survives reload.
     pub fn set_model_override(&self, id: Option<String>) {
         self.model_override.set(id.clone());
+        self.chat_model.set(ChatModel::chosen());
         match id {
             Some(id) => {
                 persist_model_override(&id);
                 self.go_on(Some(&id));
-                self.choose_for_chat(&id);
             }
             None => clear_persisted_model_override(),
         }
-    }
-
-    /// Choose the model for the open chat too. The composer keeps its model when another
-    /// chat is opened, so a turn that names one says nothing about the chat, and one
-    /// that stays on its owner's own computers may leave them only after this. A chat
-    /// without a turn is unknown to the daemon and needs no choice.
-    fn choose_for_chat(&self, model: &str) {
-        let Some(chat) = self.session_id.get_untracked() else {
-            return;
-        };
-        if !untrack(|| self.device.offers(Feature::Sending)) {
-            return;
-        }
-        let url = self.url.get_untracked();
-        let url = format!(
-            "{}/v1/agent/sessions/{chat}/config",
-            url.trim_end_matches('/')
-        );
-        let body = serde_json::json!({ "model": model });
-        spawn_local(async move {
-            let Ok(request) = Request::patch(&url).json(&body) else {
-                return;
-            };
-            if let Err(error) = request.send().await {
-                log::warn!("the chat did not get its model: {error}");
-            }
-        });
     }
 
     /// Select the per-turn folder-as-agent (OCEAN-378). Purely client-side: the
@@ -5355,7 +5337,7 @@ impl Daemon {
         }
     }
 
-    fn select_session_state(&self, id: &str, title: String) {
+    pub(crate) fn select_session_state(&self, id: &str, title: String) {
         self.clear_transcript();
         self.turns
             .update(|turns| turns.extend(self.outbox.display(id).map(Turn::user)));
@@ -5367,6 +5349,8 @@ impl Daemon {
         self.pinned_widgets.set(Vec::new());
         self.pending_images.set(Vec::new());
         self.clear_queued_prompts();
+        self.leave_turn_waiting();
+        self.chat_model.set(ChatModel::default());
         // TASK-69: clear permission cards/tombstones and advance the epoch so an
         // in-flight publisher for the session we're leaving is superseded (shared
         // with new-session + strict-resume via one helper — codex HOLD on af82ee8).
@@ -5758,6 +5742,8 @@ impl Daemon {
         self.pinned_widgets.set(Vec::new());
         self.pending_images.set(Vec::new());
         self.clear_queued_prompts();
+        self.leave_turn_waiting();
+        self.chat_model.set(ChatModel::default());
         // TASK-69: clear permission cards/tombstones and advance the epoch so an
         // in-flight publisher for the session we're leaving is superseded (shared
         // with new-session + strict-resume via one helper — codex HOLD on af82ee8).
@@ -9672,6 +9658,7 @@ mod tests {
                 cache_write_tokens: Some(512),
                 total_tokens: Some(862),
                 tokens_per_second: Some(500.0),
+                stop_reason: None,
             },
         );
         assert_eq!(
@@ -9700,6 +9687,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: Some(1_530),
                 tokens_per_second: Some(300.0),
+                stop_reason: None,
             },
         );
 
@@ -9729,6 +9717,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: Some(40.0),
+                stop_reason: None,
             },
         );
         assert_eq!(
@@ -9842,6 +9831,7 @@ mod tests {
             cache_write_tokens: None,
             total_tokens: None,
             tokens_per_second: None,
+            stop_reason: None,
         }
     }
 
@@ -10042,6 +10032,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
     }
@@ -10332,6 +10323,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
     }
@@ -15702,6 +15694,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
 

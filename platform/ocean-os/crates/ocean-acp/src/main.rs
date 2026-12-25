@@ -95,6 +95,8 @@ struct SessionState {
     /// windows can each pin a different model without racing each other through
     /// the daemon's global model swap. `None` uses the daemon's global default.
     model_id: Option<String>,
+    /// The daemon has not heard for the chat itself that this model was chosen.
+    model_is_new: bool,
 }
 
 impl Sessions {
@@ -122,6 +124,7 @@ impl Sessions {
                 daemon_id,
                 active_request_id: None,
                 model_id: None,
+                model_is_new: false,
             },
         );
     }
@@ -213,10 +216,24 @@ impl Sessions {
             .get_mut(acp_session_id)
         {
             Some(state) => {
-                state.model_id = Some(model_id);
+                (state.model_id, state.model_is_new) = (Some(model_id), true);
                 true
             }
             None => false,
+        }
+    }
+
+    /// The model that was chosen and that the daemon has not heard of.
+    fn new_model(&self, acp_session_id: &str) -> Option<String> {
+        let sessions = self.inner.lock().expect("sessions mutex poisoned");
+        let state = sessions.get(acp_session_id)?;
+        state.model_id.clone().filter(|_| state.model_is_new)
+    }
+
+    fn daemon_heard_of(&self, acp_session_id: &str, model: &str) {
+        let mut sessions = self.inner.lock().expect("sessions mutex poisoned");
+        if let Some(state) = sessions.get_mut(acp_session_id) {
+            state.model_is_new &= state.model_id.as_deref() != Some(model);
         }
     }
 
@@ -476,7 +493,6 @@ async fn main() -> AcpResult<()> {
         .on_receive_request(
             {
                 let sessions = sessions.clone();
-                let client = client.clone();
                 async move |req: SetSessionModeRequest, responder, conn: ConnectionTo<Client>| {
                     // ACP mode id == Ocean model id. OCEAN-36: store the choice
                     // on THIS session and ride it on each turn as `model_id`,
@@ -494,16 +510,6 @@ async fn main() -> AcpResult<()> {
                         tracing::warn!(%model_id, "set_mode for unknown session; ack without pinning");
                     } else {
                         tracing::info!(%model_id, "model pinned for session (per-turn override)");
-                        // It is a choice for the chat too, which may stay on local models
-                        // until then. The editor does not wait for it.
-                        let chat = sessions.daemon_id(acp_session.0.as_ref());
-                        let chat = chat.unwrap_or_else(|| acp_session.0.to_string());
-                        let (client, model) = (client.clone(), model_id.clone());
-                        tokio::spawn(async move {
-                            if let Err(error) = client.choose_model(&chat, &model).await {
-                                tracing::warn!(%error, "the daemon did not take the model for the chat");
-                            }
-                        });
                     }
                     // Confirm the selection back to Zed regardless.
                     let _ = conn.send_notification(SessionNotification::new(
@@ -597,14 +603,7 @@ async fn main() -> AcpResult<()> {
                                     // Surface the failure to the editor as a
                                     // message, then end the turn so the UI isn't
                                     // left spinning.
-                                    let _ = conn.send_notification(SessionNotification::new(
-                                        SessionId::new(session_id.clone()),
-                                        SessionUpdate::AgentMessageChunk(
-                                            agent_client_protocol::schema::ContentChunk::new(
-                                                text_block(format!("⚠️ ocean-acp: {err:#}")),
-                                            ),
-                                        ),
-                                    ));
+                                    warn_in_chat(&conn, &session_id, &err);
                                     StopReason::Refusal
                                 }
                             };
@@ -689,6 +688,16 @@ async fn main() -> AcpResult<()> {
         .await
 }
 
+/// Show the person what went wrong as a message in the chat.
+fn warn_in_chat(conn: &ConnectionTo<Client>, acp_session_id: &str, error: &anyhow::Error) {
+    let text = text_block(format!("⚠️ ocean-acp: {error:#}"));
+    let chunk = agent_client_protocol::schema::ContentChunk::new(text);
+    let _ = conn.send_notification(SessionNotification::new(
+        SessionId::new(acp_session_id.to_string()),
+        SessionUpdate::AgentMessageChunk(chunk),
+    ));
+}
+
 /// Run one turn end-to-end: subscribe to daemon events, submit the turn, pump
 /// matching events to the editor as `session/update`s until the turn finishes.
 ///
@@ -748,6 +757,15 @@ async fn run_turn(
     // session/set_mode, ride it on the turn so the daemon drives just this turn
     // with it — no global swap, no cross-window race.
     let model_id = sessions.model_id(acp_session_id);
+    // A chat that stays on local models may leave them only when somebody chooses
+    // another one for the chat. The daemon saves that only while no turn runs in it.
+    let new_model = sessions.new_model(acp_session_id);
+    if let Some((chat, model)) = known_daemon_id.as_ref().zip(new_model) {
+        match client.choose_model(chat, &model).await {
+            Ok(()) => sessions.daemon_heard_of(acp_session_id, &model),
+            Err(error) => warn_in_chat(conn, acp_session_id, &error),
+        }
+    }
 
     // Subscribe to the agent event stream BEFORE submitting so we can't miss
     // early deltas (the daemon stream is live; there's no replay).
