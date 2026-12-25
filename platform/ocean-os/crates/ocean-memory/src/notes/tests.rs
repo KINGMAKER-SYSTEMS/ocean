@@ -35,8 +35,8 @@ fn search(
     query: &NoteQuery<'_>,
     now: i64,
 ) -> Vec<FoundNote> {
-    let found = store.find_notes(reach, query).unwrap();
-    store.take_notes(found, &HashSet::new(), now).unwrap()
+    let found = store.find_notes(reach, query, now).unwrap();
+    store.take_notes(&found, &HashSet::new(), now).unwrap()
 }
 
 /// The texts that a question finds, the best first.
@@ -377,11 +377,13 @@ fn a_note_that_may_be_wrong_comes_last() {
             limit: 25,
             ..NoteQuery::default()
         };
-        let found = store.find_notes(&project, &query).unwrap();
-        // Nobody can tell where another one would be.
-        assert_eq!(found.files(), ["src/parser.rs"]);
-        let gone = gone.iter().map(|file| file.to_string()).collect();
-        store.take_notes(found, &gone, now).unwrap()
+        let found = store.find_notes(&project, &query, now).unwrap();
+        let gone = found.gone(|file| {
+            // Nobody can tell where another one would be.
+            assert_eq!(file, "src/parser.rs");
+            gone.contains(&file)
+        });
+        store.take_notes(&found, &gone, now).unwrap()
     };
 
     let found = find(&[], NOW);
@@ -403,6 +405,43 @@ fn a_note_that_may_be_wrong_comes_last() {
     assert_eq!(found[2].doubt.as_ref(), Some(&gone));
 }
 
+/// Each question can take long on a slow disk.
+#[test]
+fn only_files_that_matter_are_looked_for() {
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let project = store.project_reach(Uuid::new_v4(), None).unwrap();
+    for n in 0..30 {
+        let source = NoteSource {
+            files: vec!["src/lib.rs".into(), format!("src/f{n}.rs")],
+            ..NoteSource::default()
+        };
+        let text = format!("Lemon number{n} has{n} words{n} of{n} its{n} own{n}.");
+        store
+            .retain_note(&project, false, &text, MemoryKind::Fact, source, NOW)
+            .unwrap();
+    }
+    let query = NoteQuery {
+        words: &words("lemon"),
+        limit: 5,
+        ..NoteQuery::default()
+    };
+    let found = store.find_notes(&project, &query, NOW).unwrap();
+    assert_eq!(found.notes.len(), 30);
+    // Which one is gone, by the order of the questions, and how many there are.
+    for (gone, questions) in [(None, 6), (Some(1), 7), (Some(0), 1)] {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lost = found.gone(|file| {
+            let mut asked = asked.borrow_mut();
+            asked.push(file.to_owned());
+            gone == Some(asked.len() - 1)
+        });
+        let asked = asked.into_inner();
+        assert_eq!(asked.len(), questions, "{asked:?}");
+        assert_eq!(asked[0], "src/lib.rs");
+        assert_eq!(lost, gone.map(|at| asked[at].clone()).into_iter().collect());
+    }
+}
+
 /// The agents of a Room work in different folders.
 #[test]
 fn a_room_does_not_miss_the_files_of_one_agent() {
@@ -420,8 +459,8 @@ fn a_room_does_not_miss_the_files_of_one_agent() {
         limit: 5,
         ..NoteQuery::default()
     };
-    let found = store.find_notes(&room, &query).unwrap();
-    assert_eq!((found.notes.len(), found.files().len()), (1, 0));
+    let found = store.find_notes(&room, &query, NOW).unwrap();
+    assert_eq!((found.notes.len(), found.name_files()), (1, false));
 }
 
 /// The version before knows the table of notes only.
