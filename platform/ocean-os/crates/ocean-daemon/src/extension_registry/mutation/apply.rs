@@ -27,10 +27,10 @@ use uuid::Uuid;
 use super::{authorize, Refusal};
 use crate::{
     extension_registry::transaction::{
-        EnablementScope, MutationError, MutationOutcome, RegistryWriter, ServiceActivity as _,
-        TrustRequest, TrustResult,
+        ActivitySnapshot, EnablementScope, MutationError, MutationOutcome, RegistryWriter,
+        ServiceActivity, TrustRequest, TrustResult,
     },
-    extension_service::{ActivationReset, SupervisorReconcile},
+    extension_service::{ActivationReset, ExtensionSupervisor, SupervisorReconcile},
     AppState,
 };
 
@@ -39,9 +39,10 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 type ExtensionPath = Result<Path<String>, PathRejection>;
 
+/// What install and update ask for.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InstallRequest {
+struct SourceRequest {
     expected_state_revision: u64,
     source: Source,
 }
@@ -66,6 +67,15 @@ struct ScopeRequest {
     scope: Scope,
 }
 
+/// `purge_state` has no default: whoever removes a package says what happens to
+/// its data.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveRequest {
+    expected_state_revision: u64,
+    purge_state: bool,
+}
+
 /// `Global` has braces because serde lets a unit variant have unknown fields.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -80,6 +90,19 @@ impl From<Scope> for EnablementScope {
             Scope::Global {} => Self::Global,
             Scope::Project { project_id } => Self::Project(project_id),
         }
+    }
+}
+
+/// Without a supervisor nothing can prove that a package is stopped.
+impl ServiceActivity for Option<Arc<ExtensionSupervisor>> {
+    fn snapshot(&self, package_id: &str) -> ActivitySnapshot {
+        self.as_ref().map_or(
+            ActivitySnapshot {
+                stopped: false,
+                reconciling: false,
+            },
+            |supervisor| supervisor.snapshot(package_id),
+        )
     }
 }
 
@@ -110,22 +133,48 @@ pub(crate) async fn install(
     request: Request,
 ) -> Result<Response, Refusal> {
     authorize(&state, &request)?;
-    let InstallRequest {
+    let request = read_body(request).await?;
+    from_source(state, None, request).await
+}
+
+/// Replaces a package that is off everywhere. The new version is untrusted, and
+/// the old one stays as it was if anything fails before the commit.
+pub(crate) async fn update(
+    State(state): State<AppState>,
+    path: ExtensionPath,
+    request: Request,
+) -> Result<Response, Refusal> {
+    authorize(&state, &request)?;
+    let id = extension_id(path)?;
+    let request = read_body(request).await?;
+    from_source(state, Some(id), request).await
+}
+
+/// Copies the source, then installs it, or updates the package `replaced`.
+async fn from_source(
+    state: AppState,
+    replaced: Option<String>,
+    request: SourceRequest,
+) -> Result<Response, Refusal> {
+    let SourceRequest {
         expected_state_revision,
         source,
-    } = read_body(request).await?;
+    } = request;
     let Source::LocalPath { path } = source else {
         return Err(Refusal::before("git_connection_pinning_unavailable"));
     };
     let changes = state.extension_changes.clone();
     tracked(&changes, async move {
         let package = on_writer(&state, move |writer| writer.acquire_local(&path)).await?;
-        let id = package.id().to_owned();
-        let outcome = write(&state, &id, None, move |writer| {
-            writer.install(expected_state_revision, package)
+        let id = replaced.clone().unwrap_or_else(|| package.id().to_owned());
+        let reset = replaced.is_some().then_some(ActivationReset::Reconfigured);
+        let supervisor = state.extension_supervisor.clone();
+        let outcome = write(&state, &id, reset, move |writer| match replaced {
+            Some(id) => writer.update(&id, expected_state_revision, package, &supervisor),
+            None => writer.install(expected_state_revision, package),
         })
         .await?;
-        Ok(committed(&state, outcome, None).await)
+        Ok(committed(&state, outcome, reset).await)
     })
     .await
 }
@@ -244,6 +293,33 @@ async fn change_scope(
     .await
 }
 
+/// Takes a package that is off everywhere out of the registry and deletes its
+/// files, its data only with `purge_state`.
+pub(crate) async fn remove(
+    State(state): State<AppState>,
+    path: ExtensionPath,
+    request: Request,
+) -> Result<Response, Refusal> {
+    authorize(&state, &request)?;
+    let id = extension_id(path)?;
+    let RemoveRequest {
+        expected_state_revision,
+        purge_state,
+    } = read_body(request).await?;
+    let changes = state.extension_changes.clone();
+    tracked(&changes, async move {
+        let reset = Some(ActivationReset::Disabled);
+        let supervisor = state.extension_supervisor.clone();
+        let target = id.clone();
+        let outcome = write(&state, &id, reset, move |writer| {
+            writer.remove(&target, expected_state_revision, purge_state, &supervisor)
+        })
+        .await?;
+        Ok(committed(&state, outcome, reset).await)
+    })
+    .await
+}
+
 fn extension_id(path: ExtensionPath) -> Result<String, Refusal> {
     path.ok()
         .map(|Path(id)| id)
@@ -335,7 +411,8 @@ async fn committed(
         }
         None => SupervisorReconcile::Blocked { owned: false },
     };
-    let (status, reconciliation, reap) = progress(followed, reset.is_some());
+    let (status, reconciliation, reap) =
+        progress(followed, reset.is_some(), outcome.retention_cleanup_pending);
     (
         status,
         Json(json!({
@@ -357,9 +434,12 @@ async fn committed(
 
 /// The status, `reconciliation` and `reap` of a commit. `ended` says that the
 /// change ended the package's activation, so a process it still has must go.
+/// `files_left` says that a removal could not delete every file; the writer
+/// tries again before the next change and at the next start.
 pub(super) fn progress(
     followed: SupervisorReconcile,
     ended: bool,
+    files_left: bool,
 ) -> (StatusCode, &'static str, &'static str) {
     let left = |owned: bool| {
         if owned && ended {
@@ -368,7 +448,7 @@ pub(super) fn progress(
             "not_required"
         }
     };
-    match followed {
+    let (status, reconciliation, reap) = match followed {
         SupervisorReconcile::Complete { reaped: true } => (StatusCode::OK, "complete", "complete"),
         SupervisorReconcile::Complete { reaped: false } => {
             (StatusCode::OK, "complete", "not_required")
@@ -376,5 +456,10 @@ pub(super) fn progress(
         SupervisorReconcile::CleanupIncomplete => (StatusCode::ACCEPTED, "pending", "pending"),
         SupervisorReconcile::Pending { owned } => (StatusCode::ACCEPTED, "pending", left(owned)),
         SupervisorReconcile::Blocked { owned } => (StatusCode::ACCEPTED, "blocked", left(owned)),
+    };
+    if files_left {
+        (StatusCode::ACCEPTED, reconciliation, "pending")
+    } else {
+        (status, reconciliation, reap)
     }
 }

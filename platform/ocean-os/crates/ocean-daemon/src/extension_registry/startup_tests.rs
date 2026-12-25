@@ -171,6 +171,19 @@ fn daemon_main_awaits_the_extension_host_before_serving() {
     assert!(!body[..call].contains("ExtensionSupervisor::new_with_lifecycle("));
     assert!(call < body.find("axum::serve(").expect("router is served"));
 
+    // Ocean says that it started before it starts a service, and that it stops only
+    // after it served its last request, so not when it crashed.
+    let main = &body[..body.find("\n}\n").unwrap()];
+    let only = |text: &str| {
+        let found: Vec<_> = main.match_indices(text).map(|(at, _)| at).collect();
+        assert_eq!(found.len(), 1, "{text}");
+        found[0]
+    };
+    assert!(only("LifecycleSource::DaemonStarted") < call);
+    let stopping = only(".stop_publication()");
+    assert!(main.rfind("axum::serve(").unwrap() < stopping);
+    assert!(stopping < only(" stop_extension_host(&"));
+
     let host = &source[source.find("async fn start_extension_host(").unwrap()..];
     let host = &host[..host.find("\n}\n").unwrap()];
     let recover = host.find("recover_at_startup(").expect("host recovers");

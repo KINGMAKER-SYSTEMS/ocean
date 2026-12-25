@@ -119,16 +119,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     tx.execute_batch(COMPLETE)?;
     tx.commit()?;
-    // An older Ocean ends a message without looking at what is beneath it. If this
-    // fails, nothing of it stays and the store opens all the same.
+    // If this fails, nothing of it stays, the store opens all the same, and the
+    // next one that opens it tries again.
+    let _ = stop_what_was_left_open(conn);
+    Ok(())
+}
+
+/// An older Ocean ends a message without looking at what is beneath it.
+fn stop_what_was_left_open(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let left_open = "?1 AND parent_id IN (
         SELECT id FROM session_messages
         WHERE state IN ('cancelled', 'interrupted') OR (state = 'failed' AND reason = 'deadline')
     )";
-    if stop_on(&tx, left_open, true, chrono::Utc::now().timestamp_millis()).is_ok() {
-        tx.commit()?;
-    }
+    stop_on(&tx, left_open, true, chrono::Utc::now().timestamp_millis())?;
+    tx.commit()?;
     Ok(())
 }
 

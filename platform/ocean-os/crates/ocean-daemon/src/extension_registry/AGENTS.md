@@ -15,13 +15,20 @@ digest and descriptor authority.
   status and fixed text. `mutation/apply.rs` owns the work: request bodies, the
   writer call, the supervisor's part and the answer. `mutation/tests.rs` drives
   both through the daemon's router.
+- `mutation/tests/acceptance.rs` runs ordinary turns beside a service that keeps
+  every frame it gets (`tests/fixtures/extension-registry/recording-service.sh`).
+  `crate::scripted_model` makes the tool calls of those turns. With the modules
+  `acceptance` of the reader, the writer and `../extension_service.rs` it covers what
+  the acceptance matrix asks for and no other test shows. The
+  [evidence](../../../../docs/specs/2026-12-25-ocean-extension-stage-a-evidence.md)
+  names the test for each rule: change it with the test.
 - `startup_tests.rs` covers `recover_at_startup` in the parent reader and
   `start_extension_host` in `main.rs`; `test_fixture.rs` holds the config folder,
   the canary package and the service script that tests outside `transaction.rs`
   share.
 - Parent contracts are `../../AGENTS.md` and the root-to-crate devlog chain.
-- No CLI, Git acquisition, package execution or new dependency belongs here.
-  The writer never starts or stops a service. It reads the live supervisor in
+- No CLI, Git acquisition, package execution or new dependency belongs here. The
+  commands are in `ocean-cli/src/commands/extension/change.rs`. The writer never starts or stops a service. It reads the live supervisor in
   `../extension_service.rs` through `ServiceActivity`, and `mutation/apply.rs`
   calls that supervisor after a commit.
 
@@ -29,7 +36,7 @@ digest and descriptor authority.
 
 - The accepted Stage A manifest sections 5, 6, 10.1, 12, 13.1, 14–18, 19.4 and
   21 govern this module, with the operator rulings of 2026-12-15 that they carry.
-  The writer's source input is the bounded earlier A3a `7804b39f`; A4 and A5
+  The writer's source input is the bounded earlier A3a `7804b39f`; A4
   behavior is excluded.
 - Only a terminal on the daemon's own machine may change extensions. `authorize`
   checks a loopback peer, at least one `Host` and only loopback ones, that no
@@ -49,6 +56,13 @@ digest and descriptor authority.
   has read, because the writer first finishes what an earlier change left behind.
   The answer stays the refusal. A disable that leaves another scope on is a
   `Narrowed` reset, not a `Disabled` one.
+- `reap` is also `pending`, with 202, when a removal could not delete every file.
+  Its journal stays, and every recovery tries again until the package is installed
+  again.
+- A delete never leaves the package's own folders. It goes through descriptors and
+  never follows a link: a link is deleted, and what it names is not. A folder that
+  cannot be opened is left for the retry, so a removal without `purge_state` cannot
+  delete data.
 - Only a project scope reads the project list. The global scope, above all the
   global disable, has to work while `projects.json` is damaged.
 - A change is a task in `AppState::extension_changes` that its handler only waits
@@ -70,6 +84,8 @@ digest and descriptor authority.
   All publication/recovery holds the existing 250 ms exclusive file lock and
   uses descriptor-relative, no-follow custody. The first state rename commits;
   recovery then rolls forward verified bytes, never guesses an old revision.
+  Recovery resolves the change that was cut off before any pending cleanup, which
+  needs four files of one generation.
 - A marker is published only with a complete journaled generation or one atomic
   absent-root publication. Strict journals bind operation, checked next revision,
   exact lowercase hashes and staged names. Missing/corrupt evidence remains a
@@ -86,7 +102,9 @@ digest and descriptor authority.
   service grants. Update/remove require fully disabled state, a stopped package
   and no running supervisor pass. Ask for the last two once, as one
   `ServiceActivity` snapshot under the exclusive lock; two readings could miss a
-  pass that starts the package in between. Implement every section 12.4 retention
+  pass that starts the package in between. The supervisor alone decides whether the
+  package runs: a temp folder left by a killed daemon proves no process, and the
+  removal deletes it. Implement every section 12.4 retention
   transition; delayed removal cleanup never deletes a subsequent install's state.
 - Confirmation binds id, digest, current revision, canonical added/removed grants
   and the exact native authority notice. References only, never secret values.
@@ -100,12 +118,16 @@ digest and descriptor authority.
   root, so other config folders never gain the acquisition lock file. Only a
   real directory counts as such a root; a file or link by that name stays. A busy or
   failed recovery is logged by code and left to the next change or start.
+- A test here runs in the required check beside every other one. Let it wait for
+  what has to happen, with a limit only against hanging, and never measure how long
+  something took. Rules about time are tested with a paused clock or, like the waits
+  after a failure, as a function of given moments. A package whose service has to run
+  is written with `Fixture::package_with`, which restarts it.
 - A test that installs a package holds `TEST_GATE_LOCK`, and takes it before the
   environment lock when it needs both.
 
 ## Work Guidance
 
-- The writer's `update` and `remove` are complete, but no route calls them yet.
 - Preserve all existing reader fixtures and the 22 original A3a fixture groups.
   Add process-wide/canonical-alias capacity, strict journal and truthful
   committed-recovery assertions using disposable files and no-execution canaries.
@@ -122,9 +144,12 @@ digest and descriptor authority.
 - `cargo test -p ocean-daemon extension_registry:: --locked -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon extension_registry::mutation:: --locked` covers the
   change routes with a real supervisor and real child processes.
+- `cargo test -p ocean-daemon --bin ocean-daemon acceptance --locked` runs the four
+  modules of that name.
 - `cargo test -p ocean-daemon --test extension_startup --locked` starts the real
-  daemon with a malformed journal, without any extension, and for a complete
-  local install.
+  daemon with a malformed journal and without any extension, takes the example in
+  `docs/examples/extensions/turn-counter/` from its install to its removal with the
+  commands of `ocean-cli`, and looks for a bound secret in every file and log.
 - Daemon all-target Clippy, test linking, workspace test compilation and the
   existing actual-source Windows reader check remain parent-owned checks.
 

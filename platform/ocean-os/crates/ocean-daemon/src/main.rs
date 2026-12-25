@@ -239,6 +239,8 @@ mod room_summary;
 mod room_tools;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
+#[cfg(test)]
+mod scripted_model;
 mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
@@ -922,6 +924,14 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/extensions/{id}/disable",
             post(extension_registry::mutation::disable),
         )
+        .route(
+            "/v1/extensions/{id}/update",
+            post(extension_registry::mutation::update),
+        )
+        .route(
+            "/v1/extensions/{id}",
+            axum::routing::delete(extension_registry::mutation::remove),
+        )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
         // the live Slack Canvas API; a `GET` queries the stored fulfillment per
@@ -1063,7 +1073,10 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route("/v1/devices", get(devices::routes::list))
-        .route("/v1/devices/access", post(devices::routes::access))
+        .route(
+            "/v1/devices/access",
+            get(devices::routes::look).post(devices::routes::access),
+        )
         .route(
             "/v1/devices/codes",
             post(devices::routes::make_code).delete(devices::routes::cancel_code),
@@ -2161,6 +2174,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/extensions/{id}/trust",
         "POST /v1/extensions/{id}/enable",
         "POST /v1/extensions/{id}/disable",
+        "POST /v1/extensions/{id}/update",
+        "DELETE /v1/extensions/{id}",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2293,6 +2308,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/mcp/servers",
         "POST /v1/debug/{operation}",
         "GET /v1/devices",
+        "GET /v1/devices/access",
         "POST /v1/devices/access",
         "POST /v1/devices/codes",
         "DELETE /v1/devices/codes",
@@ -2367,6 +2383,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/extensions/{id}/trust",
             "POST /v1/extensions/{id}/enable",
             "POST /v1/extensions/{id}/disable",
+            "POST /v1/extensions/{id}/update",
+            "DELETE /v1/extensions/{id}",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -2499,6 +2517,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/mcp/servers",
             "POST /v1/debug/{operation}",
             "GET /v1/devices",
+            "GET /v1/devices/access",
             "POST /v1/devices/access",
             "POST /v1/devices/codes",
             "DELETE /v1/devices/codes",
@@ -2613,6 +2632,9 @@ struct HealthEnvelope {
     /// it names a section and a line, never what the file says.
     #[serde(default)]
     settings_problems: Vec<ocean_agent::SettingsProblem>,
+    /// Whether this Ocean has the web app for connected devices. Additive.
+    #[serde(default)]
+    web_app: bool,
 }
 
 /// The additive `tts` object of `GET /health`. `provider` is the first usable
@@ -2718,6 +2740,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
         problems: copies::problems(),
         settings_problems: state.runtime.settings_problems(),
+        web_app: state.door.has_app(),
     })
 }
 
@@ -18218,6 +18241,18 @@ mod tests {
 
     #[tokio::test]
     async fn permission_policy_publishes_waiting_then_exactly_one_resolution_without_payloads() {
+        use AgentPermissionDecision::{Allow, AllowSession, Deny};
+        let reason = "must-not-serialize".to_owned();
+        for (decision, outcome) in [
+            (Allow, "allowed"),
+            (AllowSession, "allowed"),
+            (Deny { reason }, "denied"),
+        ] {
+            permission_is_told_as(decision, outcome).await;
+        }
+    }
+
+    async fn permission_is_told_as(decision: AgentPermissionDecision, outcome: &str) {
         use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind;
         use std::time::Duration;
 
@@ -18252,13 +18287,10 @@ mod tests {
             .get_mut(&permission_id)
             .and_then(|waiter| waiter.sender.take())
             .expect("waiter sender");
-        sender
-            .send(AgentPermissionDecision::Allow)
-            .expect("decision");
-        assert!(matches!(
-            check.await.expect("check task"),
-            AgentPermissionDecision::Allow
-        ));
+        sender.send(decision).expect("decision");
+        let checked = check.await.expect("check task");
+        let refused = matches!(checked, AgentPermissionDecision::Deny { .. });
+        assert_eq!(refused, outcome == "denied");
 
         let retained = dispatcher.attach().retained;
         assert_eq!(
@@ -18273,10 +18305,9 @@ mod tests {
             .map(ocean_agent_sdk::extension_lifecycle::encode_frame)
             .collect::<Result<Vec<_>, _>>()
             .expect("encode");
-        assert!(!wire
-            .concat()
-            .windows("must-not-serialize".len())
-            .any(|window| { window == "must-not-serialize".as_bytes() }));
+        let wire = String::from_utf8(wire.concat()).unwrap();
+        assert!(!wire.contains("must-not-serialize"), "{wire}");
+        assert!(wire.contains(&format!("\"{outcome}\"")), "{wire}");
     }
 
     #[tokio::test]
@@ -35414,18 +35445,17 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 190 = 158 (through local background Ollama preloading, #1026) plus
+        // 193 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
-        // status reads, installing, trusting, enabling and disabling one, the
-        // owner's device action, the seven owner routes for connected
-        // devices, the four routes of session_inspect, the tool server list,
-        // GET /v1/host-sessions, the list of running turns with the route that
-        // takes an entry off it, the two message reads, the two message cancels
-        // and the two undo routes.
+        // status reads, the six changes of one, the owner's device action, the
+        // eight owner routes for connected devices, the four routes of
+        // session_inspect, the tool server list, GET /v1/host-sessions, the list of
+        // running turns with the route that takes an entry off it, the two message
+        // reads, the two message cancels and the two undo routes.
         assert_eq!(
             banner.len(),
-            190,
+            193,
             "route baseline changed; review the manifest"
         );
 

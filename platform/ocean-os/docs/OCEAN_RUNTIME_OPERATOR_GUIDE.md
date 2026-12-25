@@ -574,12 +574,15 @@ ocean prompt [--yolo] [--max-turns N] <prompt...>
 ocean sessions
 ocean extension list [--project-id UUID]
 ocean extension status ID
+ocean extension install|trust|enable|disable|update|remove ...
+ocean extension init|validate|inspect|doctor ...
 ocean hooks add tell-me
 ocean hooks remove <name>
 ```
 
 See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
-[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`,
+[Changing extensions](#changing-extensions) for the commands that change one, and
 [Hooks](HOOKS.md) for `hooks`.
 
 When running from Cargo, include the Cargo separator before CLI args:
@@ -640,6 +643,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
+- `web_app` is true if this Ocean has the web app for connected devices.
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 
@@ -786,14 +790,13 @@ curl http://127.0.0.1:4780/v1/sessions
 
 ### Changing extensions
 
-Only a terminal on the daemon's own machine can install, trust, enable or disable
-an extension. A change has to reach the daemon at its loopback address, name that
-address in `Host`, and carry the key from `operator.key`. The web client and other
-machines are refused. So is a front on this machine that keeps the name its caller
-used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header; an HTTPS
-`tailscale serve` does. A daemon that listens only on another address therefore
-takes no changes. There is no `ocean-rs` command for changes yet, and no way to
-update or remove an extension.
+Only a terminal on the daemon's own machine can install, trust, enable, disable,
+update or remove an extension. A change has to reach the daemon at its loopback
+address, name that address in `Host`, and carry the key from `operator.key`. The web
+client and other machines are refused. So is a front on this machine that keeps the
+name its caller used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header;
+an HTTPS `tailscale serve` does. A daemon that listens only on another address
+therefore takes no changes.
 
 The daemon cannot tell a front from a local terminal when it forwards plain TCP,
 such as `socat`, or when it sends a loopback `Host` and none of those headers, such
@@ -802,45 +805,77 @@ other machines out. Do not put one before a daemon whose operator key other
 machines have, such as a [login hub](OPERATIONS.md#login-hub).
 
 ```bash
-KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
-change() {
-  curl -s -X POST "http://127.0.0.1:4780/v1/extensions/$1" \
-    -H "X-Ocean-Operator: $KEY" -H 'content-type: application/json' -d "$2"
-}
-
 # Copy a folder and record it. This grants nothing and runs nothing.
-change install '{"expected_state_revision":0,"source":{"kind":"local-path","path":"/absolute/folder"}}'
+ocean extension install --path ./noop
 
 # Show what a grant would change, and save nothing. The digest is in the answer
 # to the install.
-change example.noop/trust '{"expected_state_revision":1,"digest":"sha256:<hex>","service_grants":[{"service_id":"lifecycle","native_process_ack":true,"secret_bindings":[]}]}'
-# To grant it, send the same body with "confirm_grant_diff":"<preview.confirmation>".
+ocean extension trust example.noop --digest sha256:<hex> --ack-native-process lifecycle
+# To save it, add --confirm-grant-diff with the confirmation of that answer.
 
-# Run it everywhere, or in one project with {"kind":"project","project_id":"<uuid>"}.
-change example.noop/enable '{"expected_state_revision":2,"scope":{"kind":"global"}}'
-change example.noop/disable '{"expected_state_revision":3,"scope":{"kind":"global"}}'
+# Run it everywhere, or in one project with --project-id.
+ocean extension enable example.noop
+ocean extension disable example.noop
+
+# Replace it with another folder. The new version has to be trusted and enabled again.
+ocean extension update example.noop --path ./noop-2
+
+# Remove it. Its data stays for a later install, unless you add --purge-state.
+ocean extension remove example.noop
 ```
+
+[`examples/extensions/turn-counter`](examples/extensions/turn-counter/README.md) is a
+small package to try this with.
+
+`trust` also takes `--grant-env NAME`, `--grant-secret REF` and
+`--bind-secret SERVICE:TARGET=REF`. `ocean extension inspect` shows what a package
+asks for.
 
 A service that you acknowledge runs with every right of the daemon's user; what
 its package declares does not confine it. Where the package is already enabled, a
 confirmed trust takes effect at once: services start, restart or stop.
 
-Each change names the `state_revision` it expects, from the previous answer or
-from `GET /v1/extensions`. After any other change it is refused with
-`state_revision_conflict`. The answer says what became of it:
+Disable a package in every scope before you update or remove it. Until its processes
+are gone both are refused with `extension_active`, and while the daemon is still
+starting or stopping services with `reconciliation_in_progress`, which only needs
+another try. After the daemon was killed, or its watchdog restarted it, a service
+that does not end with its input can still run. Ocean does not know it any more and
+starts a second one, so end the old one by hand. An update that fails before it is
+saved (`mutation.committed` is `false`) leaves the old version installed and
+trusted, with its data; enable it to go on with it. An update that was saved is
+never undone by itself. If the new version does not run, disable it, update to the
+old folder, then trust and enable that.
 
-- `200`: it is saved, and a service that you disabled is gone. After an enable or a
-  confirmed trust the service was only handed over to be started:
-  `GET /v1/extensions/{id}/status` shows whether it became healthy.
-- `202`: it is saved, but a service still has to start or stop. Do not send it
-  again; `GET /v1/extensions/{id}/status` shows the rest.
-- An error: `mutation.committed` is `false` if nothing was saved, and `true` if a
-  change was saved but not finished (`registry_recovery_required`). That can be an
-  earlier change, because the daemon finishes that one first: the change that you
-  just sent may then not be saved. The next change or start of the daemon tries
-  again. If the same error comes back, the registry files in
-  `~/.config/ocean-rs/extensions` need repair. `null` means that this is not known,
-  also for `mutation.state_revision`. Read `GET /v1/extensions` before you go on.
+Each command reads the present `state_revision` with `GET /v1/extensions`, names it
+in the change and sends that once; it never tries again by itself. After any other
+change in between, it is refused with `state_revision_conflict`. The JSON on stdout
+is the answer of the daemon. What it proves is on stderr, with `unknown` for the
+rest, and in the exit code:
+
+- `0` (HTTP 200): it is saved, and a service that you disabled is gone. After an
+  enable or a confirmed trust the service was only handed over to be started:
+  `ocean extension status` shows whether it became healthy. Showing a grant is `0`
+  too, and saves nothing.
+- `1`: it was refused or could not be sent, and nothing was saved.
+- `3` (HTTP 202): it is saved, but a service still has to start or stop. Do not send
+  it again; `ocean extension list` shows the rest. After a removal,
+  `mutation.reap` is `pending` when some of its files could not be deleted. The
+  next change or start of the daemon tries again. If the package was installed
+  again by then, its data stays.
+- `4` (`registry_recovery_required`): a change was saved but not finished. That can
+  be an earlier change, because the daemon finishes that one first: the change that
+  you just sent may then not be saved. Restart the daemon, which tries again. If the
+  same error comes back, the registry files in `~/.config/ocean-rs/extensions` need
+  repair.
+- `5`: the answer was lost, or it does not prove whether something was saved or which
+  revision is there now. Look at `ocean extension list` before you go on.
+  `committed=false` on stderr means that your change was not saved, such as for a
+  folder that is not a valid package.
+
+Another program on this machine can use the routes themselves. They are in the
+[quick reference](#http-api-quick-reference), and the
+[Stage A manifest](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md#15-exact-http-and-cli-contract)
+has their bodies and answers.
 
 ### TUI steering client
 
@@ -1020,7 +1055,7 @@ GET    /v1/observatory/snapshot           consistent projection at a watermark c
 GET    /v1/observatory/events             SSE live tail with durable resume (Last-Event-ID or ?after=), reset/gap frames, 3s keepalive
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
-# Extensions (`runtime` and `services` are the supervisor's cached status; a POST needs the operator key and the loopback address, see "Changing extensions")
+# Extensions (`runtime` and `services` are the supervisor's cached status; a POST or DELETE needs the operator key and the loopback address, see "Changing extensions")
 GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
 GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
@@ -1029,6 +1064,8 @@ POST   /v1/extensions/install             copy a local folder and record it {exp
 POST   /v1/extensions/{id}/trust          show what a grant changes, or apply it with the confirm_grant_diff of that preview
 POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope:{kind:"global"} or {kind:"project", project_id}}
 POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
+POST   /v1/extensions/{id}/update         replace a disabled package, same body as install; the new version is untrusted
+DELETE /v1/extensions/{id}                remove a disabled package {expected_state_revision, purge_state}; its data stays unless purge_state is true
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
@@ -1129,9 +1166,10 @@ POST   /v1/hub/model-stream           relay one model stream through this daemon
 
 # Connected devices (X-Ocean-Operator)
 GET    /v1/devices                        list connected devices, the one that waits for a yes, and access
+GET    /v1/devices/access                 the name this computer has for devices, or what is in the way; changes nothing
 POST   /v1/devices/access                 open the door for devices { on: true } or close it { on: false }
 POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
-DELETE /v1/devices/codes                  end the code or the waiting request
+DELETE /v1/devices/codes                  end your code { ends_at } or its waiting request, not a newer one
 POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
 PATCH  /v1/devices/{device}               change { send?, name? }
 DELETE /v1/devices/{device}               remove a device
@@ -1318,6 +1356,45 @@ Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the opera
 
 ### Connected devices
 
+#### Connect a phone or laptop
+
+You can use Ocean on this computer from your phone or from another laptop. Both
+need [Tailscale](https://tailscale.com/download), a private network between your own
+devices, signed in with the same account as on this computer.
+
+1. Type `/connect` in the terminal of the computer Ocean runs on, also over ssh. The
+   first time Ocean asks whether it may turn phone access on. The computer's name in
+   Tailscale then appears in a public list of certificates. If you do not want that
+   name there, say no and rename the computer in Tailscale first.
+2. Scan the QR code with the phone's camera. On a laptop open the address and type the
+   code. A code works once, for ten minutes, and a new one ends it. A small window has
+   no room for the QR code; make it taller or type the address.
+3. The device shows a number. Type it on the computer, choose what the device may do
+   and give it a name. The device then opens the chat that you typed `/connect` in.
+
+There are two choices. With "read and approve" the device sees all chats and rooms,
+answers approvals and can stop work. With "read, approve and send" it can also write to
+agents, and whoever can do that can have any command run on this computer. Give that
+only to a device that nobody else uses.
+
+`/devices` shows every connected device, what it may do, its last use and its end.
+There you let one send or stop it from sending, remove it, or turn phone access off for
+all. Turning access off keeps the list, so the devices work again after the next
+`/connect`.
+
+If you lose a device, remove it in `/devices`. It is cut off at once, and the chat turns
+that it started stop. Then remove it from your network in Tailscale as well, which you
+can do in any browser. Removing it does not take back what it approved or wrote before.
+[Below](#what-ends-with-a-device) is exactly what stops and what goes on.
+
+The computer has to be on, with Ocean and Tailscale running. If nothing starts Ocean
+after a restart of the computer, open it once; `/connect` says so when that is the case.
+
+`/beam` opens `/connect`. If `OCEAN_SURFACE_URL` names a web proxy that you publish
+yourself, it copies the chat's address there and shows its QR code instead.
+
+#### The door
+
 Connected devices reach Ocean through a door of their own: port 4783 of this
 computer, over your private Tailscale network. The door is closed until you open
 it.
@@ -1355,11 +1432,17 @@ If the computer is signed in by tag, everyone in the network may try a code, and
 you see who asks. The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
-The door serves the Ocean web app itself, at `https://<address>:4783/`. So far Ocean
-does not come with the app's files. `OCEAN_WEB_DIR` names the folder that
-`trunk build --release` makes in `apps/ocean-surface` (`dist`). Ocean reads it when the
-door opens, so after a new build turn access off and on again. Without the files
-`web_app` is false: devices can connect, but there is no app to open.
+The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
+inside the program `ocean-daemon`, so both always have the same version. `web_app` in
+`GET /health` says whether it is there. The npm package has it, and an Ocean that was
+built from source if the computer had Trunk
+([how](../ops/README.md#the-web-app-inside-the-daemon)). The daemon inside the desktop
+app does not have it yet. Without it devices can connect, but there is no app to open.
+
+To work on the app, let `OCEAN_WEB_DIR` name the folder that `trunk build --release`
+makes in `apps/ocean-surface` (`dist`). Ocean then takes that one. It reads the folder
+when the door opens, so after a new build turn access off and on again. If anything in
+the folder does not belong to an app, Ocean serves none of it and its log says why.
 
 These files are public code, and everyone who gets to the door gets them, connected
 or not. The browser runs only Ocean's own scripts in them, and tells no other site the
@@ -1367,8 +1450,14 @@ address of this computer. Therefore a TikTok or Instagram card is only a link on
 connected device, YouTube offers a link in place of its player, and there are no maps
 or calls.
 
+`GET /v1/devices/access` answers with the address and the sign-in that opening the door
+would give, or with what is in the way, and changes nothing. Its `on` is true only if the
+door is open under that name.
+
+#### Joining
+
 Ocean keeps a list of the devices that may come in. A device joins with a
-one-time code and a yes from the owner:
+one-time code and a yes from the owner. `/connect` does this for you:
 
 1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
    ten minutes. A new code ends the one before it.
@@ -1378,6 +1467,10 @@ one-time code and a yes from the owner:
    first, as the page says: the app there does not share Safari's sign-in.
 3. The owner types the number that the device shows in
    `POST /v1/devices/{device}/decision`. A wrong number ends the request.
+
+`code_ends_at` in `GET /v1/devices` belongs to the code that is open or has a device
+waiting. It is a different one for each code, so a window sees when its own is over, and
+`DELETE /v1/devices/codes` ends only the code that has the `ends_at` in the request.
 
 A device that is not connected gets to `/connect` from every page of the app.
 
@@ -1401,6 +1494,8 @@ change a chat's model, title or goal, upload files to rooms and use speech
 run on this computer. A device without `send` gets `403` with
 `"error": "device_may_not_send"`, and the reason it gives with a deny does not
 reach the agent. Everything else is refused, the owner's routes above all.
+
+#### What ends with a device
 
 A device ends 90 days after it joined, or after 30 days without use.
 `DELETE /v1/devices/{device}` ends it at once:

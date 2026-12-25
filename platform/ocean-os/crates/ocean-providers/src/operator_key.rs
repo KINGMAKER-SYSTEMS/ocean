@@ -6,6 +6,19 @@ use std::path::Path;
 
 pub const OPERATOR_KEY_FILE: &str = "operator.key";
 
+/// Whether `url` is on this machine. A client sends the operator key nowhere else.
+pub fn is_loopback_url(url: &reqwest::Url) -> bool {
+    // The parser has already normalised numeric spellings; brackets remain on IPv6.
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    loopback && matches!(url.scheme(), "http" | "https")
+}
+
 /// Open and validate the named key itself. On Unix `O_NOFOLLOW` closes the
 /// check/open race for symlinks; metadata comes from the opened descriptor so
 /// a rename between path inspection and read cannot substitute another file.
@@ -72,7 +85,9 @@ pub fn read_operator_key(_path: &Path) -> std::io::Result<String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{read_operator_key, validate_operator_key_file, OPERATOR_KEY_FILE};
+    use super::{
+        is_loopback_url, read_operator_key, validate_operator_key_file, OPERATOR_KEY_FILE,
+    };
     use std::fs::{self, File, Permissions};
     use std::io::ErrorKind;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -83,6 +98,30 @@ mod tests {
         fs::write(&path, contents).unwrap();
         fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
         path
+    }
+
+    #[test]
+    fn operator_key_is_only_sent_to_loopback_daemons() {
+        let is_loopback = |url: &str| is_loopback_url(&reqwest::Url::parse(url).unwrap());
+        for url in [
+            "http://127.0.0.1:4780/v1/extensions/install",
+            "http://LOCALHOST:4780/v1/models/load",
+            "http://[::1]:4780/",
+            "https://127.9.9.9/",
+        ] {
+            assert!(is_loopback(url), "{url}");
+        }
+        for url in [
+            "http://192.0.2.1:4780/v1/extensions/install",
+            "https://daemon.example.com/",
+            "http://localhost.example.com/",
+            "http://127.0.0.1.example.com/",
+            "http://127.0.0.1@example.com/",
+            "http://0.0.0.0:4780/",
+            "ftp://127.0.0.1/",
+        ] {
+            assert!(!is_loopback(url), "{url}");
+        }
     }
 
     #[test]

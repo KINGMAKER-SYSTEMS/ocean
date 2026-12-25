@@ -35,7 +35,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
-    app::rewind::RewindAction,
+    app::{connect::ConnectAction, devices::DevicesAction, rewind::RewindAction},
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
@@ -3639,6 +3639,8 @@ impl ChatComponent {
             // Cross-device handoff — the app resolves+copies the URL; the
             // BeamReady follow-up comes back here for the QR render.
             "/beam" => Some(Action::BeamSession),
+            "/connect" => Some(Action::Connect(ConnectAction::Open)),
+            "/devices" => Some(Action::Devices(DevicesAction::Open)),
             "/files" => Some(Action::Navigate(Nav::Files)),
             "/flow" => Some(Action::Navigate(Nav::Flow)),
             "/graph" => Some(Action::Navigate(Nav::Graph)),
@@ -5346,8 +5348,12 @@ impl Component for ChatComponent {
                         DeviceChangeKind::Connected => "Device connected",
                         DeviceChangeKind::Removed => "Device removed",
                     };
+                    let answer = match what {
+                        DeviceChangeKind::Waiting => ". Answer it with /connect",
+                        DeviceChangeKind::Connected | DeviceChangeKind::Removed => "",
+                    };
                     self.turns.push(Turn::Notice(sanitize_line(&format!(
-                        "{happened}: {name}, signed in as {sign_in}"
+                        "{happened}: {name}, signed in as {sign_in}{answer}"
                     ))));
                 }
                 _ => {}
@@ -7440,7 +7446,8 @@ mod tests {
         for (what, line) in [
             (
                 DeviceChangeKind::Waiting,
-                "A device asks to connect: iPhone, signed in as ana_b@example.com",
+                "A device asks to connect: iPhone, signed in as ana_b@example.com. Answer it with \
+                 /connect",
             ),
             (
                 DeviceChangeKind::Connected,
@@ -8031,6 +8038,14 @@ mod tests {
         assert!(matches!(
             chat.run_slash("/beam", ""),
             Some(Action::BeamSession)
+        ));
+        assert!(matches!(
+            chat.run_slash("/connect", ""),
+            Some(Action::Connect(ConnectAction::Open))
+        ));
+        assert!(matches!(
+            chat.run_slash("/devices", ""),
+            Some(Action::Devices(DevicesAction::Open))
         ));
     }
 

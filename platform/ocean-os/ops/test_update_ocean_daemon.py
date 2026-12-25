@@ -68,7 +68,10 @@ if name == "git":
 elif name == "cargo":
     dest = Path(args[args.index("--target-dir") + 1]) / "release/ocean-daemon"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("#!/bin/sh\necho " + os.environ["OCEAN_BUILD_REVISION"][:12] + "\n")
+    app = os.environ.get("OCEAN_WEB_BUNDLE")
+    if app and not Path(app, "index.html").is_file():
+        sys.exit(101)
+    dest.write_text("#!/bin/sh\necho " + os.environ["OCEAN_BUILD_REVISION"][:12] + ("\n# app" if app else "") + "\n")
     dest.chmod(0o755)
 elif name == "df":
     print("Filesystem 1024-blocks Used Available Capacity Mounted on")
@@ -615,6 +618,67 @@ class UpdaterFixture(Fixture):
                 self.assertEqual(self.status["reason"], "updated-recently")
                 self.assertEqual(self.builds(), 1)
                 self.assertFalse(pending.exists())
+
+    def test_a_build_that_waited_too_long_is_not_built_a_second_time(self):
+        # A second build may differ, for example in the web app, and cannot replace the first.
+        with self.updater([BUILD_OCEAN, BUILD_SURFACE]) as (home, libexec, command, env):
+            busy = home / "busy"
+            busy.touch()
+            self.write_web_build(home, "mkdir -p $1; touch $1/index.html")
+            self.run_once(home, libexec, command,
+                          {**env, "FIXTURE_BUSY_FILE": str(busy), "OCEAN_UPDATE_IDLE_MAX_WAIT": "0"})
+            self.assertEqual(self.status["reason"], "busy-after-wait")
+            os.utime(libexec / "update/pending", (time.time() - 25 * 60 * 60,) * 2)
+            self.write_web_build(home, "exit 3")
+            result = self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["result"], "installed", result.stderr)
+            self.assertEqual(self.builds(), 1)
+            self.assertTrue(self.status["web_app"])
+
+    def write_web_build(self, home, commands):
+        script = home / ".local/share/ocean-daemon/src/platform/ocean-os/packaging/build-web-bundle.sh"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text(f'#!/bin/bash\necho "$1" > "{home}/web-folder"\n{commands}\n')
+        script.chmod(0o755)
+
+    def test_the_web_app_goes_into_the_daemon(self):
+        with self.updater([BUILD_OCEAN, BUILD_SURFACE]) as (home, libexec, command, env):
+            self.write_web_build(home, "mkdir -p $1; touch $1/index.html")
+            result = self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["result"], "installed", result.stderr)
+            self.assertIs(self.status["web_app"], True)
+            self.assertIn("# app", (libexec / "current").read_text())
+            self.assertEqual(self.builds(), 1)
+            folder = Path((home / "web-folder").read_text().strip())
+            self.assertFalse(folder.is_relative_to(home / ".local/share/ocean-daemon/src"))
+            self.assertFalse(folder.exists())
+            (home / "origin-main").write_text(NEXT)
+            self.run_once(home, libexec, command, env)
+            self.assertEqual(self.status["reason"], "updated-recently")
+            self.assertIs(self.status["web_app"], True)
+
+    def test_a_broken_web_app_does_not_keep_a_daemon_away(self):
+        for commands, builds, message in (
+            ("exit 3", 1, "without the web app: trunk or its Rust target is missing"),
+            ("mkdir -p $1; touch $1/half; exit 1", 1, "without the web app: the build of the app failed (1)"),
+            (None, 1, "without the web app: the build of the app failed"),
+            ("mkdir -p $1; touch $1/refused", 2, "again without the web app"),
+        ):
+            with self.subTest(commands=commands), self.updater(
+                [BUILD_OCEAN, BUILD_SURFACE]
+            ) as (home, libexec, command, env):
+                if commands:
+                    self.write_web_build(home, commands)
+                result = self.run_once(home, libexec, command, env)
+                self.assertEqual(self.status["result"], "installed", result.stderr)
+                self.assertIs(self.status["web_app"], False)
+                self.assertFalse(self.rejected)
+                self.assertEqual(self.running, TARGET[:12])
+                self.assertNotIn("# app", (libexec / "current").read_text())
+                self.assertEqual(self.builds(), builds)
+                log = (libexec / "update/log").read_text()
+                self.assertEqual(sum(message in line for line in log.splitlines()), 1, log)
+                self.assertFalse((libexec / "update/web-app").exists())
 
     def test_waiting_build_is_dropped_when_it_may_not_be_installed(self):
         day = 24 * 60 * 60

@@ -2849,10 +2849,14 @@ pub(crate) mod mutation {
     pub(crate) async fn trust() {}
     pub(crate) async fn enable() {}
     pub(crate) async fn disable() {}
+    pub(crate) async fn update() {}
+    pub(crate) async fn remove() {}
 }
 
 #[cfg(test)]
 mod tests {
+    mod acceptance;
+
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;

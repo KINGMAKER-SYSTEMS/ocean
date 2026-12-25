@@ -13,6 +13,8 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 - `about.toml`, `about.hbs`, and `generate-license-inventory.sh` — pinned,
   fail-closed generation of the full-text dependency-license inventory shipped
   in both release formats.
+- `build-web-bundle.sh` — the web app that goes inside `ocean-daemon`, for the
+  release and for both source installers.
 
 ## Local Contracts
 
@@ -45,6 +47,13 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   `update-guard-rejected` beside the update lock. The schedule's `PATH` leaves
   out a delete guard's folder, which an Ocean shell puts first. Release staging
   changes are handed off in `patches/1010-release-stage-helper.patch`.
+- `npm/ocean-daemon-update-common.sh` also has `build_daemon`, which only the source
+  installers use. It builds the web app with `build-web-bundle.sh` and then the
+  daemon with the app inside. Whatever is wrong with the app, the daemon is built
+  without it; only the release fails then.
+- `build-web-bundle.sh` writes to an empty folder outside the checkout, removes the
+  folders of the computer from the app, and exits 3 when a tool is missing. Its Trunk
+  version is the one in `ci.yml` and `release.yml`; its test compares them.
 - The release workflow must consume the exact `rust-toolchain.toml` pin, build
   with the lockfile, and fail closed unless both the runner and built binaries
   are macOS arm64.
@@ -55,7 +64,9 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   license texts and applicable upstream NOTICE files; do not restore the
   pre-license five-file/binary-only payloads.
 - The dependency inventory is generated separately for the `ocean-tui` and
-  `ocean-daemon` normal/build/transitive graphs, excluding dev-only dependencies.
+  `ocean-daemon` normal/build/transitive graphs, excluding dev-only dependencies,
+  and for `ocean-surface-ui` on `wasm32-unknown-unknown`, the web app inside the
+  daemon, with the notices of its fonts and images.
   For both text and JSON renders, a temporary copy of the shared license policy
   selects `OCEAN_LICENSE_TARGET` (default `aarch64-apple-darwin`, Linux leg
   `x86_64-unknown-linux-gnu`); the same target labels the inventory. Cargo-about
@@ -104,7 +115,9 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 - `bash -n packaging/generate-license-inventory.sh packaging/npm/test-package.sh`
 - `bash -n packaging/npm/ocean-update.sh` and `bash -n packaging/npm/ocean-daemon-update-common.sh`
 - `python3 -B ops/test_ocean_update.py` and `python3 -B ops/test_update_ocean_daemon.py`
-- `python3 -B packaging/test_license_inventory.py` checks all four cargo-about
+- `python3 -B packaging/test_build_web_bundle.py` runs the script with a stand-in
+  for Trunk.
+- `python3 -B packaging/test_license_inventory.py` checks all six cargo-about
   invocations for default and Linux targets with an executable fixture (Python
   3.11+), including
   the unchanged license policy and fail-closed behavior. Real release artifact
