@@ -19,9 +19,12 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
-mod card;
+mod alerts;
+pub(in crate::shell) mod card;
 pub(in crate::shell) mod connect;
 pub(in crate::shell) mod devices;
+pub(in crate::shell) mod logout;
+mod open_chat;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,8 +39,8 @@ use ocean_agent_sdk::{
     AgentSessionId, AgentTurnEvent, AgentTurnRequest, AgentTurnStatus, ThinkingLevel,
 };
 use ocean_core::{
-    HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
-    SessionGoalUpdate,
+    HandoffFile, PermissionDecision, PermissionId, PermissionMode, PermissionSettingsResponse,
+    RequestId, SessionGoal, SessionGoalUpdate, UntrustedSkills,
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -48,13 +51,15 @@ use ratatui::{
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use open_chat::Opening;
+
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
     client::{DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
-        chat::{sanitize_line, ChatComponent},
+        chat::{sanitize_line, ChatComponent, Story},
         editor::EditorComponent,
         file_tree::FileTreeComponent,
         flow::FlowComponent,
@@ -69,7 +74,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    inspect::{self, Answer, Topic},
+    inspect::{self, spend, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
     running::{self, FlowPoll},
@@ -626,6 +631,8 @@ struct PendingInterruptSend {
 
 struct PendingPermissionSubmit {
     token: String,
+    /// Where the turn runs, as its cards name it.
+    folder: String,
     /// Each one is an [`Action::PermissionDecided`].
     decisions: HashMap<PermissionId, Action>,
 }
@@ -753,6 +760,7 @@ pub struct App {
     /// could not be refreshed. New turns for this session are rejected so the
     /// local transcript cannot race or lie about the daemon's replacement.
     compacting_session: Option<AgentSessionId>,
+    opening: Opening,
     /// The request is no longer in flight, but the matching authoritative
     /// transcript still must be reloaded before that session may submit.
     compact_refresh_required: bool,
@@ -762,6 +770,9 @@ pub struct App {
     /// A replay reset or session-changed event arrived while compact held the
     /// daemon lease; follow the compact response with refresh-only sync.
     compact_invalidation_pending: bool,
+    /// What the hooks have to say about the summary, a line each. The chat shows it
+    /// once no further sync replaces what is there.
+    compact_notices: String,
     /// Binding generation captured by the active compact/sync operation.
     compact_binding_generation: u64,
     /// Monotonic identity for compact/sync completions within one binding.
@@ -793,6 +804,7 @@ pub struct App {
     pending_permission_submit: Option<PendingPermissionSubmit>,
     decision_tokens: HashMap<RequestId, String>,
     pending_permissions: HashMap<PermissionId, PendingPermission>,
+    alerts: alerts::Alerts,
     /// Requests that were already active when this TUI received a daemon-
     /// confirmed effective skip-all save. Only these request ids may bridge
     /// later same-turn prompts; never use a stale global cache to approve a new
@@ -865,6 +877,7 @@ pub struct App {
     rewind: Option<rewind::Rewind>,
     connect: Option<connect::Connect>,
     devices: Option<devices::DevicesView>,
+    logout: Option<logout::LogoutView>,
     memory_loading: bool,
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
@@ -1080,9 +1093,11 @@ impl App {
             installed_update_notice: None,
             login_in_flight: false,
             compacting_session: None,
+            opening: Opening::default(),
             compact_refresh_required: false,
             compact_request_in_flight: false,
             compact_invalidation_pending: false,
+            compact_notices: String::new(),
             compact_binding_generation: 0,
             compact_operation_generation: 0,
             sessions_requiring_sync: HashSet::new(),
@@ -1102,6 +1117,7 @@ impl App {
             pending_permission_submit: None,
             decision_tokens: HashMap::new(),
             pending_permissions: HashMap::new(),
+            alerts: alerts::Alerts::new(super::client::config_dir()),
             skip_all_requests: HashSet::new(),
             r_body: Rect::default(),
             r_sessions: Rect::default(),
@@ -1148,6 +1164,7 @@ impl App {
             rewind: None,
             connect: None,
             devices: None,
+            logout: None,
             memory_loading: false,
             memory_entries: Vec::new(),
             memory_query: String::new(),
@@ -1250,17 +1267,6 @@ impl App {
         self.rail.live_id = Some(session.id);
         self.launch_open = false;
         Ok(())
-    }
-
-    /// Load what session `id` holds and follow it from there. Without its file
-    /// on this machine, the daemon replays the events it still has.
-    fn show_session(&mut self, id: AgentSessionId) {
-        let file = crate::shell::sessions::find_session_path(&id.to_string());
-        let history = file.as_deref().map(crate::shell::sessions::load_transcript);
-        self.chat.load_history(history.unwrap_or_default());
-        self.bind_session_with(id, file.is_none());
-        self.client.refresh_permissions();
-        self.see_chat(id);
     }
 
     /// Somebody looked at this chat, so its failure needs nobody any more.
@@ -1441,6 +1447,9 @@ impl App {
                     dirty = true;
                 }
                 self.dispatch(action);
+            }
+            if let Some(call) = self.alerts.take() {
+                kitty::emit(&call);
             }
             // Close / switch the full-screen image viewer: clear its pixels and
             // force a repaint so the workbench comes back clean.
@@ -1662,6 +1671,10 @@ impl App {
     /// Whoever types or clicks has seen how the chat on screen ended. A terminal
     /// that nobody touches leaves it to the other screens.
     fn on_input(&mut self, evt: CrosstermEvent) {
+        if matches!(evt, CrosstermEvent::FocusGained | CrosstermEvent::FocusLost) {
+            self.alerts.away = evt == CrosstermEvent::FocusLost;
+            return;
+        }
         let by_a_person = !matches!(evt, CrosstermEvent::Resize(..));
         self.on_crossterm(evt);
         if by_a_person {
@@ -1762,6 +1775,14 @@ impl App {
         // The panel of `inspect.rs` is modal and has no text sink, so a paste must
         // not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
+            let trusted = match &evt {
+                CrosstermEvent::Key(key) => panel.trusted_by(key),
+                _ => None,
+            };
+            if let Some(skills) = trusted {
+                self.trust_project(skills);
+                return;
+            }
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
                 CrosstermEvent::Mouse(mouse) => panel.mouse(mouse),
@@ -1803,6 +1824,10 @@ impl App {
             self.devices_event(&evt);
             return;
         }
+        if self.logout.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.logout_event(&evt);
+            return;
+        }
         // The `/advisor` picker is modal, same as `/models`.
         if self.advisor_open {
             match evt {
@@ -1818,8 +1843,8 @@ impl App {
                 _ => {}
             }
         }
-        // The startup chooser is modal and owns input until the operator selects
-        // a destination. Resume is its nested modal.
+        // The startup chooser is modal until the operator selects a destination or
+        // begins to type. Resume is its nested modal.
         if self.resume_open {
             match evt {
                 CrosstermEvent::Key(k) => self.resume_key(k),
@@ -1838,11 +1863,17 @@ impl App {
         }
         if self.launch_open {
             match evt {
-                CrosstermEvent::Key(k) => self.launch_key(k),
-                CrosstermEvent::Mouse(m) => self.launch_mouse(m),
-                _ => {}
+                // Whoever types or pastes here writes a message.
+                CrosstermEvent::Paste(_) => self.launch_open = false,
+                CrosstermEvent::Key(k) if quits(&k) => {
+                    self.should_quit = true;
+                    return;
+                }
+                CrosstermEvent::Key(k) if starts_a_message(&k) => self.launch_open = false,
+                CrosstermEvent::Key(k) => return self.launch_key(k),
+                CrosstermEvent::Mouse(m) => return self.launch_mouse(m),
+                _ => return,
             }
-            return;
         }
         // `/permissions` is a daemon-owned modal picker. No input leaks to the
         // composer while the current mode is loading or a selection is saving.
@@ -2129,7 +2160,7 @@ impl App {
                     return;
                 }
             }
-            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+            if quits(&k) {
                 self.should_quit = true;
                 return;
             }
@@ -2228,6 +2259,9 @@ impl App {
                     // escape hatch below like every other center surface.
                     Focus::Center
                         if self.center == Center::Board && self.board.has_open_input() => {}
+                    // So does the editor's question about a changed file.
+                    Focus::Center
+                        if self.center == Center::Editor && self.editor.question().is_some() => {}
                     // Editor/graph and the side rails → straight back to chat.
                     // While a turn runs, the same Esc also stops it: Esc means
                     // "stop" wherever the keyboard happens to be.
@@ -2789,8 +2823,9 @@ impl App {
             }
             Action::HealthRecovered(source) => {
                 self.health.recover(*source);
-                if *source == HealthSource::Daemon {
-                    self.request_project_commands();
+                match source {
+                    HealthSource::Daemon => self.request_project_commands(),
+                    HealthSource::Sse => self.ask_again(),
                 }
             }
             Action::ObservatorySnapshot(snapshot) => {
@@ -3110,8 +3145,11 @@ impl App {
                     && self.compacting_session != Some(*session_id)
                     && !self.sessions_requiring_sync.contains(session_id)
                 {
+                    if result.is_err() {
+                        self.settle_opening();
+                    }
                     match result {
-                        Ok(sync) => {
+                        Ok(sync) if sync.ok => {
                             let (installed, model_follow_up) =
                                 match sync.snapshot.as_ref().zip(sync.fence.as_ref()) {
                                     Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3119,10 +3157,12 @@ impl App {
                                         *binding_generation,
                                         snapshot,
                                         fence,
+                                        sync.window.as_deref(),
                                         true,
                                     ),
                                     None => (false, None),
                                 };
+                            self.settle_opening();
                             if installed {
                                 settle_interrupt_send_after_update = true;
                                 self.herdr.resolve_activity();
@@ -3137,17 +3177,13 @@ impl App {
                                 });
                             }
                         }
+                        Ok(running) => {
+                            self.install_running_session(running);
+                            self.settle_opening();
+                            self.wait_for_running_session(*session_id, *after_busy_rejection);
+                        }
                         Err(error) if error.message.contains("session has an active operation") => {
-                            self.chat.adopt_active_turn();
-                            self.herdr.adopt_activity();
-                            self.set_notice("session is still working — input locked".into());
-                            self.spawn_session_activity_probe(
-                                *session_id,
-                                *binding_generation,
-                                1_000,
-                                *after_busy_rejection,
-                                true,
-                            );
+                            self.wait_for_running_session(*session_id, *after_busy_rejection);
                         }
                         Err(_) if *active_was_observed => {
                             // Once activity was authoritatively observed, keep
@@ -3276,6 +3312,12 @@ impl App {
                 note,
                 result,
             } => follow_up = self.handed_over(*session_id, note, result),
+            Action::LoadOlder(before) => self.load_older(*before),
+            Action::OlderLoaded {
+                session_id,
+                before,
+                result,
+            } => self.older_loaded(*session_id, *before, result),
             Action::CompactSession => {
                 let recovery = self.compacting_session.filter(|session_id| {
                     self.compact_refresh_required
@@ -3292,6 +3334,9 @@ impl App {
                     );
                 } else if self.chat.is_busy() {
                     self.set_notice("wait for the active turn to finish before compacting".into());
+                } else if self.opening == Opening::Asked {
+                    // It would drop the answer that the opening waits for.
+                    self.set_notice("wait for the chat to open before compacting".into());
                 } else if self.compacting_session.is_some() {
                     self.set_notice("session compaction already in progress".into());
                 } else if let Some(session_id) = self.session_id {
@@ -3349,6 +3394,10 @@ impl App {
                 self.compact_request_in_flight = false;
                 match result {
                     Ok(response) => {
+                        // Without a summary this only says that there was nothing to do.
+                        if response.elided_messages > 0 {
+                            self.compact_notices.clone_from(&response.stderr);
+                        }
                         let (installed, model_follow_up) =
                             match response.sync.as_ref().zip(response.fence.as_ref()) {
                                 Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3356,6 +3405,7 @@ impl App {
                                     *binding_generation,
                                     snapshot,
                                     fence,
+                                    None,
                                     !follow_with_sync,
                                 ),
                                 None => (false, None),
@@ -3367,7 +3417,7 @@ impl App {
                                 "compact committed · reconciling post-fence invalidation…",
                             );
                         } else if installed {
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             if response.elided_messages == 0 {
@@ -3445,13 +3495,15 @@ impl App {
                                     *binding_generation,
                                     snapshot,
                                     fence,
+                                    sync.window.as_deref(),
                                     true,
                                 ),
                                 None => (false, None),
                             };
+                        self.settle_opening();
                         if installed {
                             settle_interrupt_send_after_update = true;
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             self.set_notice("synchronized session context reloaded".into());
@@ -3464,6 +3516,7 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        self.settle_opening();
                         self.compact_refresh_required = true;
                         let message = errfmt::humanize(&error.message);
                         self.set_notice(format!(
@@ -3567,7 +3620,7 @@ impl App {
                 }
                 // Failover honesty (OCEAN-275): the daemon announces a reroute
                 // on the stream; paint it in the status line too (the chat
-                // renders the full concern card in the transcript).
+                // says it in the transcript).
                 if let AgentTurnEvent::ModelRerouted {
                     requested,
                     effective,
@@ -3822,6 +3875,7 @@ impl App {
             } => {
                 let synchronization_pending = self.session_id.is_some_and(|session_id| {
                     self.compacting_session == Some(session_id)
+                        || self.opening == Opening::Asked
                         || self.sessions_requiring_sync.contains(&session_id)
                         || self
                             .sessions_with_unknown_turn_outcome
@@ -3997,6 +4051,7 @@ impl App {
                 self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
                 self.stream_generation = self.stream_generation.wrapping_add(1);
                 self.session_id = None;
+                self.opening = Opening::Done;
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
                 self.interrupt_pending = false;
@@ -4154,6 +4209,7 @@ impl App {
                 self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
                 self.stream_generation = self.stream_generation.wrapping_add(1);
                 self.session_id = None;
+                self.opening = Opening::Done;
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
                 self.interrupt_pending = false;
@@ -4563,6 +4619,7 @@ impl App {
             Action::Rewind(action) => self.rewind_action(action),
             Action::Connect(action) => self.connect_action(action),
             Action::Devices(action) => self.devices_action(action),
+            Action::Logout(action) => self.logout_action(action),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -4856,6 +4913,7 @@ impl App {
                     if let Some(request_id) = env.request_id {
                         self.skip_all_requests.remove(&request_id);
                         self.decision_tokens.remove(&request_id);
+                        self.chat.turn_folders.remove(&request_id);
                         self.pending_permissions
                             .retain(|_, pending| pending.request_id != request_id);
                         self.prune_deferred_permission_decisions();
@@ -4867,9 +4925,13 @@ impl App {
                 }
                 _ => {}
             },
+            Action::CallSomebody {
+                permission_id,
+                call,
+            } => self.ring(*permission_id, call),
             Action::PermissionDecided {
                 permission_id,
-                allow,
+                decision,
                 by_person,
             } => {
                 if *by_person {
@@ -4888,10 +4950,10 @@ impl App {
                 }
                 let client = self.client.clone();
                 let tx = self.actions_tx.clone();
-                let (pid, allow, by_person) = (*permission_id, *allow, *by_person);
+                let (pid, decision, by_person) = (*permission_id, decision.clone(), *by_person);
                 tokio::spawn(async move {
                     if let Err(e) = client
-                        .permission_decision(pid, allow, by_person, token)
+                        .permission_decision(pid, decision, by_person, token)
                         .await
                     {
                         let _ = tx.send(Action::Error(format!("decision: {e}")));
@@ -5794,11 +5856,9 @@ impl App {
 
     fn launch_key(&mut self, k: crossterm::event::KeyEvent) {
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.launch_open = false,
-            KeyCode::Up | KeyCode::Char('k') => self.launch_sel = self.launch_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1)
-            }
+            KeyCode::Esc => self.launch_open = false,
+            KeyCode::Up => self.launch_sel = self.launch_sel.saturating_sub(1),
+            KeyCode::Down => self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1),
             KeyCode::Enter | KeyCode::Char(' ') => self.launch_apply(),
             _ => {}
         }
@@ -6724,8 +6784,13 @@ impl App {
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
+            let show = |answer: Result<Answer, String>| {
+                let answer = answer.map(Arc::new);
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
             let answer = match (topic, session_id) {
                 (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
+                (Topic::Spend, _) => return spend::ask(&client, session_id, show).await,
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -6738,7 +6803,23 @@ impl App {
                     return
                 }
             };
-            let answer = answer.map(Arc::new);
+            show(answer);
+        });
+    }
+
+    /// Trust the project that the open `/rules` panel shows, then show its rules
+    /// again.
+    fn trust_project(&mut self, skills: UntrustedSkills) {
+        let request = self.inspect_request;
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let cwd = self.workspace_root.clone();
+        tokio::spawn(async move {
+            let answer = match client.trust_project(&skills).await {
+                Ok(()) => client.rules(&cwd).await,
+                Err(error) => Err(error.to_string()),
+            };
+            let answer = answer.map(|rules| Arc::new(Answer::Rules(rules)));
             let _ = tx.send(Action::InspectLoaded { request, answer });
         });
     }
@@ -8163,6 +8244,15 @@ impl App {
         self.compact_refresh_required = false;
         self.compact_request_in_flight = false;
         self.compact_invalidation_pending = false;
+        self.compact_notices.clear();
+    }
+
+    /// The chat shows what the daemon has now.
+    fn end_compact(&mut self) {
+        for line in self.compact_notices.lines() {
+            self.chat.push_line(line);
+        }
+        self.clear_compact_hold();
     }
 
     fn compact_completion_matches(
@@ -8263,6 +8353,7 @@ impl App {
         binding_generation: u64,
         snapshot: &ocean_core::SessionSyncSnapshot,
         fence: &ocean_core::SessionEventFence,
+        window: Option<&ocean_core::SessionDetail>,
         retire_model_pin: bool,
     ) -> (bool, Option<Action>) {
         if self.session_id != Some(session_id)
@@ -8275,7 +8366,6 @@ impl App {
             return (false, None);
         };
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        let stream_generation = self.stream_generation;
         if let Some(task) = self.stream_task.take() {
             task.abort();
         }
@@ -8283,6 +8373,7 @@ impl App {
         let Ok(history) = crate::shell::sessions::history_from_sync_snapshot(snapshot) else {
             return (false, None);
         };
+        let story = window.map_or_else(|| history.into(), Story::of_session);
         let route = crate::shell::client::model_route_id(&snapshot.model, Some(&snapshot.provider));
         let authority_applied =
             self.apply_authoritative_session_model(session_id, &route, snapshot.config_revision);
@@ -8296,18 +8387,12 @@ impl App {
         self.active_request_id = None;
         self.pending_permission_submit = None;
         self.interrupt_pending = false;
-        self.chat.load_synchronized_history(history);
+        self.chat.load_synchronized_history(story);
+        self.opening = Opening::Done;
         self.chat.resolve_interrupt_after_idle_sync();
         let model_follow_up = model_release_generation
             .and_then(|generation| self.chat.release_model_queued_prompt(generation));
-        self.stream_task = Some(self.client.spawn_event_stream(
-            session_id,
-            self.actions_tx.clone(),
-            false,
-            Some(event_id.to_string()),
-            binding_generation,
-            stream_generation,
-        ));
+        self.follow_after(session_id, event_id);
         self.sessions_requiring_sync.remove(&session_id);
         self.sessions_with_unknown_turn_outcome.remove(&session_id);
         (true, model_follow_up)
@@ -8326,13 +8411,18 @@ impl App {
         let probe_generation = self.session_activity_probe_generation;
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
+        let opening = self.opening == Opening::Asked;
         tokio::spawn(async move {
             if delay_ms > 0 {
                 // Let a concurrently queued TurnFinished win before asking for
                 // an authoritative post-turn snapshot.
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            let result = client.refresh_compacted_session(session_id).await;
+            let result = if opening {
+                client.open_session(session_id).await
+            } else {
+                client.refresh_compacted_session(session_id).await
+            };
             let _ = tx.send(Action::SessionActivityProbeFinished {
                 session_id,
                 binding_generation,
@@ -8355,6 +8445,7 @@ impl App {
         {
             if let Some(submit) = self.pending_permission_submit.take() {
                 slot.insert(submit.token);
+                self.chat.turn_folders.insert(request_id, submit.folder);
                 for (permission_id, decision) in submit.decisions {
                     if self
                         .pending_permissions
@@ -8401,9 +8492,19 @@ impl App {
         if self.active_request_id == Some(request_id) {
             self.claim_permission_token(request_id);
         }
-        if is_new && self.skip_all_requests.contains(&request_id) {
-            self.skip_permission(permission_id, pending);
+        if !is_new {
+            return;
         }
+        if self.skip_all_requests.contains(&request_id) && !person_required {
+            self.skip_permission(permission_id, pending);
+        } else {
+            self.call_somebody(permission_id, request_id);
+        }
+    }
+
+    /// Whether this terminal started the turn, so that it can answer for it.
+    fn started_here(&self, request_id: RequestId) -> bool {
+        self.decision_tokens.contains_key(&request_id) || self.pending_permission_submit.is_some()
     }
 
     /// Allow one call because every approval is skipped.
@@ -8411,7 +8512,7 @@ impl App {
         if !pending.person_required {
             let _ = self.actions_tx.send(Action::PermissionDecided {
                 permission_id,
-                allow: true,
+                decision: PermissionDecision::Allow,
                 by_person: false,
             });
         }
@@ -8442,8 +8543,10 @@ impl App {
         // OCEAN-185: mint the per-turn permission secret before admission
         // assigns the daemon request id.
         let decision_token = ocean_core::mint_decision_token();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         self.pending_permission_submit = Some(PendingPermissionSubmit {
             token: decision_token.clone(),
+            folder: super::sessions::short_cwd(Path::new(&workspace), home.as_deref()),
             decisions: HashMap::new(),
         });
         // Offshore mode (flag file ~/.config/offshore/mode, shared with the
@@ -8585,9 +8688,7 @@ impl App {
         self.dragging_tree = false;
         self.dragging_term = false;
         self.chat.forget_shown_approvals();
-        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
-        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
-        connect.chain(devices).for_each(|card| card.shown = false);
+        self.attentions().for_each(|card| card.shown = false);
     }
 
     fn modal_open(&self) -> bool {
@@ -8601,6 +8702,7 @@ impl App {
             || self.rewind.is_some()
             || self.connect.is_some()
             || self.devices.is_some()
+            || self.logout.is_some()
             || self.inspect.is_some()
             || self.providers_open
     }
@@ -8857,6 +8959,9 @@ impl App {
         if let Some(view) = &mut self.devices {
             view.draw(frame);
         }
+        if let Some(view) = &mut self.logout {
+            view.draw(frame);
+        }
         if let Some(panel) = &mut self.inspect {
             panel.draw(frame);
         }
@@ -9048,6 +9153,17 @@ fn truncate_cells(raw: &str, max_width: usize) -> String {
     }
     out.push_str(suffix);
     out
+}
+
+fn quits(key: &crossterm::event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q')
+}
+
+/// Whether this key on the start card is the beginning of a message. A space is not: it
+/// opens the chosen line.
+fn starts_a_message(key: &crossterm::event::KeyEvent) -> bool {
+    let shortcut = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+    matches!(key.code, KeyCode::Char(c) if c != ' ') && !key.modifiers.intersects(shortcut)
 }
 
 /// Does `pos` (col, row) fall inside `r`?
@@ -11059,12 +11175,16 @@ mod tests {
         ));
     }
 
+    mod alerts;
     mod connect;
     mod devices;
+    mod editor;
     mod flow;
     mod goal;
     mod inspect;
+    mod logout;
     mod model_pull;
+    mod open_chat;
     mod rename;
     mod rewind;
 
@@ -12173,6 +12293,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
+    #[tokio::test]
+    async fn whoever_types_on_the_start_card_writes_a_message() {
+        let mut typed = launch_app();
+        for ch in "just /go".chars() {
+            typed.on_crossterm(key_event(KeyCode::Char(ch)));
+        }
+        assert!(!typed.launch_open);
+        assert_eq!(typed.chat.composer_text(), "just /go");
+
+        let mut pasted = launch_app();
+        pasted.on_crossterm(CrosstermEvent::Paste("a pasted line".into()));
+        assert!(!pasted.launch_open);
+        assert_eq!(pasted.chat.composer_text(), "a pasted line");
+
+        let mut chosen = launch_app();
+        chosen.on_crossterm(key_event(KeyCode::Down));
+        chosen.on_crossterm(key_event(KeyCode::Char(' ')));
+        assert!(chosen.resume_open, "a space opens the chosen line");
+        assert_eq!(chosen.chat.composer_text(), "");
+
+        let mut left = launch_app();
+        left.on_crossterm(CrosstermEvent::Key(key_with_modifiers(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(left.should_quit);
+    }
+
     #[test]
     fn launch_keyboard_routes_editor_graph_and_new_session() {
         let mut editor = launch_app();
@@ -12835,7 +12983,7 @@ mod tests {
             app.actions_rx.try_recv(),
             Ok(Action::PermissionDecided {
                 permission_id,
-                allow: true,
+                decision: PermissionDecision::Allow,
                 by_person: false,
             }) if permission_id == pending
         ));
@@ -12881,6 +13029,7 @@ mod tests {
         let session = AgentSessionId::new_v4();
         app.pending_permission_submit = Some(PendingPermissionSubmit {
             token: "submit-token".into(),
+            folder: String::new(),
             decisions: HashMap::new(),
         });
         let request = |event_session, request_id, permission_id| {
@@ -12940,8 +13089,11 @@ mod tests {
         )));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id: id, allow: true, by_person: false })
-                if id == permission_id
+            Ok(Action::PermissionDecided {
+                permission_id: id,
+                decision: PermissionDecision::Allow,
+                by_person: false,
+            }) if id == permission_id
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),
@@ -13007,11 +13159,11 @@ mod tests {
                 while let Ok(action) = app.actions_rx.try_recv() {
                     if let Action::PermissionDecided {
                         permission_id,
-                        allow,
+                        decision,
                         by_person,
                     } = action
                     {
-                        assert!(allow && !by_person);
+                        assert!(decision == PermissionDecision::Allow && !by_person);
                         ids.push(permission_id);
                     }
                 }
@@ -13061,8 +13213,13 @@ mod tests {
         app.dispatch(Action::OceanEvent(Box::new(env)));
         let ctrl_y = crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
 
+        let allows = |app: &mut App| {
+            app.chat.reading_time_passes();
+            let action = app.chat.handle_key(ctrl_y);
+            matches!(action, Some(Action::PermissionDecided { .. }))
+        };
         assert!(render_app_to_string(&mut app, 90, 24).contains("number: 7"));
-        assert!(app.chat.handle_key(ctrl_y).is_some());
+        assert!(allows(&mut app));
 
         app.permissions_open = true;
         render_app_to_string(&mut app, 90, 24);
@@ -13078,7 +13235,7 @@ mod tests {
         assert!(app.chat.handle_key(ctrl_y).is_none(), "window too small");
 
         render_app_to_string(&mut app, 90, 24);
-        assert!(app.chat.handle_key(ctrl_y).is_some());
+        assert!(allows(&mut app));
     }
 
     #[test]
@@ -13100,6 +13257,7 @@ mod tests {
         app.chat.seed_pending_submission_for_test(1);
         app.pending_permission_submit = Some(PendingPermissionSubmit {
             token: "submit-token".into(),
+            folder: String::new(),
             decisions: HashMap::new(),
         });
 
@@ -13143,7 +13301,11 @@ mod tests {
         settled.request_id = recovered.request_id;
         let decide = |permission: &PermissionStatus, allow| Action::PermissionDecided {
             permission_id: permission.permission_id,
-            allow,
+            decision: if allow {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny { reason: None }
+            },
             by_person: true,
         };
 
@@ -13206,8 +13368,9 @@ mod tests {
         assert!(!app.decision_tokens.contains_key(&unrelated.request_id));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id, allow, by_person: true })
-                if permission_id == recovered.permission_id && allow == started_first
+            Ok(Action::PermissionDecided { permission_id, decision, by_person: true })
+                if permission_id == recovered.permission_id
+                    && (decision == PermissionDecision::Allow) == started_first
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),
@@ -15178,7 +15341,7 @@ mod tests {
         };
 
         let (installed, follow_up) =
-            app.install_synchronized_session(current, 3, &snapshot, &fence, true);
+            app.install_synchronized_session(current, 3, &snapshot, &fence, None, true);
 
         assert!(installed);
         assert!(app.pending_model_pin.is_none());
@@ -15601,6 +15764,7 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 is_error: None,
+                call: None,
             }],
             truncated_messages: 0,
             truncated_text_bytes: 0,
@@ -15640,6 +15804,7 @@ mod tests {
             session_id: session_id.0,
             snapshot: Some(synchronized_snapshot(session_id, text)),
             fence: Some(synchronized_fence(fence_index)),
+            window: None,
             error: None,
         }
     }
@@ -16149,12 +16314,10 @@ mod tests {
             session_id,
             binding_generation,
             operation_generation,
-            result: Ok(compact_success(
-                session_id,
-                "compacted before follow-up sync",
-                4,
-                5007,
-            )),
+            result: Ok(ocean_core::CompactResponse {
+                stderr: "Hook `keep` for PreCompact failed: it did not start".into(),
+                ..compact_success(session_id, "compacted before follow-up sync", 4, 5007)
+            }),
         });
 
         assert_eq!(
@@ -16174,6 +16337,11 @@ mod tests {
             result: Ok(sync_success(session_id, "post-compact authority", 5008)),
         });
         assert_eq!(app.compacting_session, None);
+        // The follow-up sync does not take it away.
+        assert_eq!(
+            app.chat.last_line_for_test(),
+            Some("Hook `keep` for PreCompact failed: it did not start")
+        );
         assert!(!app.sessions_requiring_sync.contains(&session_id));
         assert_eq!(
             app.chat.last_reply_for_test().as_deref(),

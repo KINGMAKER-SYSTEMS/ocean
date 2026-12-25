@@ -1,6 +1,8 @@
-//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/rules`, `/lsp` and
-//! `/mcp`: what the daemon knows about the session, its folder, the tool servers or
-//! itself, to read and scroll through.
+//! The panel of `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/rules`,
+//! `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the use of
+//! the models, the tool servers or itself, to read and scroll through.
+
+pub mod spend;
 
 use std::{
     ops::Range,
@@ -10,7 +12,8 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ocean_core::{
-    extensions::ListedExtension, ContextBreakdown, DiffFile, FileChange, RulesFile, SessionDiff,
+    extensions::ListedExtension, ContextBreakdown, DiffFile, FileChange, FolderRules, RulesFile,
+    SessionDiff, UntrustedSkills,
 };
 use ratatui::{
     layout::Rect,
@@ -44,6 +47,7 @@ pub enum Topic {
     Context,
     Extensions,
     Changes,
+    Spend,
     Jobs,
     Rules,
     LanguageServers,
@@ -56,6 +60,7 @@ impl Topic {
             Self::Context => "CONTEXT",
             Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
+            Self::Spend => "SPEND",
             Self::Jobs => "JOBS",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
@@ -78,8 +83,9 @@ pub enum Answer {
     Context(Option<ContextBreakdown>),
     Extensions(Vec<ListedExtension>),
     Changes(Changes),
+    Spend(Box<spend::Spend>),
     Jobs(Vec<Job>),
-    Rules(Vec<RulesFile>),
+    Rules(FolderRules),
     LanguageServers(Vec<LspServer>),
     /// What `ocean mcp` says.
     ToolServers(String),
@@ -136,6 +142,21 @@ impl Panel {
             self.answer = Some(answer.clone());
             self.page = Page::default();
         }
+    }
+
+    /// The project that `key` says yes to. The panel waits for a new answer then.
+    pub fn trusted_by(&mut self, key: &KeyEvent) -> Option<UntrustedSkills> {
+        let Some(Ok(answer)) = &self.answer else {
+            return None;
+        };
+        let Answer::Rules(rules) = &**answer else {
+            return None;
+        };
+        let skills = rules.untrusted_skills.clone();
+        let skills = skills.filter(|_| key.code == KeyCode::Char('y'))?;
+        self.answer = None;
+        self.page = Page::default();
+        Some(skills)
     }
 
     /// Handles a key, and returns whether it closes the panel.
@@ -261,8 +282,9 @@ impl Panel {
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Spend(spend) => page.spend(spend),
                 Answer::Jobs(jobs) => page.jobs(jobs),
-                Answer::Rules(files) => page.rules(files, &self.home),
+                Answer::Rules(rules) => page.rules(rules, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
                 Answer::ToolServers(said) => {
                     said.lines().for_each(|line| page.say(line, theme::FG));
@@ -545,11 +567,29 @@ impl Page {
         }
     }
 
-    fn rules(&mut self, files: &[RulesFile], home: &Path) {
-        if files.is_empty() {
+    fn rules(&mut self, rules: &FolderRules, home: &Path) {
+        if rules.files.is_empty() {
             self.say("No instruction files apply to this folder.", theme::COMMENT);
-            return;
+        } else {
+            self.rules_files(&rules.files, home);
         }
+        if let Some(skills) = &rules.untrusted_skills {
+            self.blank();
+            let ask = format!("Trust this project's {}? y", count(skills.count, "skill"));
+            self.say(&ask, theme::YELLOW);
+            let names = skills.sources.iter().map(|source| match source.as_str() {
+                "codex" => "Codex",
+                "claude" => "Claude",
+                "opencode" => "OpenCode",
+                other => other,
+            });
+            let names = names.collect::<Vec<_>>().join(" and ");
+            let more = format!("Then its instructions and commands for {names} count too.");
+            self.say(&more, theme::COMMENT);
+        }
+    }
+
+    fn rules_files(&mut self, files: &[RulesFile], home: &Path) {
         let loaded = files.iter().map(|file| file.loaded_bytes).sum();
         let about = format!(
             "{}, {} loaded at every turn{}",

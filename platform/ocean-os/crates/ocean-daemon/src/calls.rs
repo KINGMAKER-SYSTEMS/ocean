@@ -279,6 +279,8 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             None,
         )
         .without_tools()
+        // Ocean itself hears whoever is on the line, so this needs no other proof.
+        .with_person(true)
         // A voice model that names nothing leaves the call on the global one.
         .with_agent_model(
             voice_default_model(Some("call-voice"), &self.state.roles)
@@ -322,7 +324,8 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
         if res.ok {
             Ok(ocean_core::speech::speakable(&res.stdout))
         } else {
-            anyhow::bail!("agent turn failed: {}", res.stderr)
+            // The call lane logs this, and `stderr` can quote a hook or a provider.
+            anyhow::bail!("agent turn failed: {}", res.stop_reason)
         }
     }
 }
@@ -965,11 +968,38 @@ fn call_voice_muted() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{call_room_token_allowed, webhook_action_to_event};
+    use super::{call_room_token_allowed, webhook_action_to_event, DaemonTurnRunner};
+    use crate::tests::{isolated_room_fixture_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
     use chrono::Utc;
-    use ocean_call::WebhookAction;
+    use ocean_call::{TurnRunner as _, WebhookAction};
     use ocean_core::{OceanEvent, RoomKey};
     use ocean_store::{RoomStore, SqliteRoomStore};
+
+    /// The call lane writes the error into the log.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_call_turn_does_not_say_what_a_hook_printed() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let hook = |status| {
+            format!(
+                "[[hooks.UserPromptSubmit]]\ncommand = '/bin/sh'\n\
+                 args = ['-c', 'echo canary >&2; exit {status}']\n"
+            )
+        };
+        std::fs::write(tmp.path().join("ocean.toml"), hook(1) + &hook(2)).unwrap();
+        let mut runner = DaemonTurnRunner::new(state, "call:example".into());
+        let error = runner.run("hello").await.unwrap_err();
+        assert_eq!(format!("{error:?}"), "agent turn failed: hook_blocked");
+    }
 
     #[test]
     fn webhook_join_call_starts_call_for_room() {

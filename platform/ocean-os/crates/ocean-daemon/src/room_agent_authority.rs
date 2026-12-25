@@ -102,7 +102,7 @@ const MAX_SKILLS_TOTAL_CHARS: usize = 24_000;
 /// grant is then grantable and no device action is available, which is the
 /// closed state.
 fn live_device_registry(state: &AppState) -> DeviceRegistry {
-    DeviceRegistry::load(state.runtime.config_dir()).unwrap_or_else(|error| {
+    DeviceRegistry::of(state).unwrap_or_else(|error| {
         tracing::warn!(%error, "devices.toml refused; no device authority is grantable");
         DeviceRegistry::default()
     })
@@ -3212,7 +3212,8 @@ mod tests {
             crate::device_actions::test_devices(),
         )
         .unwrap();
-        let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
+        let registry =
+            crate::device_actions::DeviceRegistry::load(config.path(), Some(&[])).unwrap();
         let mut package = ResolvedPackage {
             package_id: "builder".into(),
             display_name: "Builder".into(),

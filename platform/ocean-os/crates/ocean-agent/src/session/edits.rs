@@ -90,7 +90,7 @@ impl SessionWork {
 }
 
 /// `path` without symbolic links, as far as it exists.
-fn settled(path: &Path) -> PathBuf {
+pub(super) fn settled(path: &Path) -> PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
     }
@@ -103,21 +103,29 @@ fn settled(path: &Path) -> PathBuf {
 /// The successful edits in `rows`: the file as the tool named it, and the change
 /// as lines of a diff.
 fn edits_in(rows: &[Message]) -> Vec<(String, String)> {
+    let calls = successful_calls(rows).into_iter();
+    calls
+        .flat_map(|(call, result)| written_by(&call, &result))
+        .collect()
+}
+
+/// Each call in `rows` that succeeded, with what its tool said.
+pub(crate) fn successful_calls(rows: &[Message]) -> Vec<(SessionToolContext, String)> {
     let mut unanswered: HashMap<String, VecDeque<SessionToolContext>> = HashMap::new();
-    let mut edits = Vec::new();
+    let mut answered = Vec::new();
     for row in with_targets(rows).iter().flat_map(tool_context_entries) {
         let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
         if row.kind == "call" {
             calls.push_back(row);
         } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
-            edits.extend(written_by(&call, &row.text));
+            answered.push((call, row.text));
         }
     }
-    edits
+    answered
 }
 
 /// The files a successful call wrote, each with the change as lines of a diff.
-fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String, String)> {
+pub(crate) fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String, String)> {
     let argument = |name: &str| {
         let value = call.arguments.as_ref().and_then(|args| args[name].as_str());
         value.unwrap_or_default().to_string()
@@ -171,6 +179,7 @@ fn signed(sigil: char, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_agent_sdk::turn_notes::hook_context;
     use serde_json::json;
 
     fn call(id: &str, tool: &str, arguments: Value) -> Message {
@@ -252,7 +261,12 @@ mod tests {
                 "rename preview → old\n/w/no.rs: 2 edit(s) applied\n",
             ),
         ] {
-            rows.extend([call("c", tool, arguments), result("c", false, text)]);
+            let mut result = result("c", false, text);
+            if let Message::ToolResult(result) = &mut result {
+                let hook = hook_context(&["hook `check`: not formatted".into()]);
+                result.content.push(Content::text(hook));
+            }
+            rows.extend([call("c", tool, arguments), result]);
         }
         let expected = [
             ("a.rs", " SWAP 2.=3:\n+new\n+\n"),

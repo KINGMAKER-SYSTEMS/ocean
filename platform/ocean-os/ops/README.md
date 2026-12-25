@@ -149,6 +149,18 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
   python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
 ```
 
+## Counting missed rules
+
+`rule_count.py` compares the 14 days before a day with the 14 days after it: in
+how many chats an agent changed a folder without having its `AGENTS.md`, and how
+often eight rules that a program can check were broken. It reads the saved chats
+and Git, changes nothing, and prints numbers only.
+
+```sh
+python3 -B ops/rule_count.py --sessions <config folder>/sessions --repo . --day 2026-12-25
+python3 -B -m unittest discover -s ops -p test_rule_count.py
+```
+
 ## Browser pool
 
 `ops/browser-pool/pool_service.py` holds the runtime abstraction, the

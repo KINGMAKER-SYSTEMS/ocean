@@ -8,6 +8,9 @@
 //! Only then does a handler see it, without the headers that mean something on the
 //! owner's port.
 //!
+//! The script that connects a machine has routes of its own ([`machine`]). A
+//! server need not be signed in as a person, so Tailscale is asked who it is.
+//!
 //! A program on this computer can call this port too and write any header. It
 //! can also use the owner's port, so the door does not try to stop it.
 
@@ -17,7 +20,7 @@ pub(super) mod tests;
 use std::{
     future::IntoFuture as _,
     io,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -27,7 +30,7 @@ use axum::{
     body::{Body, HttpBody as _},
     extract::{MatchedPath, Query, Request, State},
     http::{header, HeaderMap, HeaderName, Method},
-    middleware::{from_fn_with_state, Next},
+    middleware::{from_fn, from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
@@ -40,8 +43,9 @@ use tokio_util::sync::CancellationToken;
 use super::{
     alerts,
     list::{write_private, LIFE},
+    machine::routes::{self as machine, AtTheDoor, Said},
     routes::fields,
-    tailnet::{Computer, Problem, Tailnet},
+    tailnet::{Computer, Peer, Problem, Tailnet},
     web::{self, Web},
     DeviceCaller, Devices, Standing,
 };
@@ -155,6 +159,8 @@ pub(crate) struct Door {
     tailnet: Arc<dyn Tailnet>,
     /// Held while the door is opened or closed, so one change follows another.
     change: tokio::sync::Mutex<()>,
+    /// Held while Tailscale is asked who wants to connect a machine.
+    asking: tokio::sync::Mutex<()>,
     now: Mutex<Now>,
 }
 
@@ -193,6 +199,7 @@ impl Door {
                 .map(PathBuf::from),
             tailnet,
             change: tokio::sync::Mutex::default(),
+            asking: tokio::sync::Mutex::default(),
             now: Mutex::default(),
         }
     }
@@ -229,6 +236,43 @@ impl Door {
             "address": computer.address,
             "sign_in": computer.sign_in,
         }))
+    }
+
+    /// Where a machine sees Ocean's calls come from.
+    pub(super) async fn addresses(&self) -> Result<Vec<IpAddr>, ApiError> {
+        Ok(self.tailnet.addresses().await?)
+    }
+
+    /// Who asks from this address to be connected as a machine. Tailscale is asked
+    /// about one at a time, and only while there is a code to try, so that others in
+    /// the network cannot keep it busy.
+    pub(super) async fn who(
+        &self,
+        devices: &Devices,
+        address: IpAddr,
+        door: &AtTheDoor,
+    ) -> Result<Peer, ApiError> {
+        let _one = self.asking.lock().await;
+        devices.may_knock(address)?;
+        if self.tailnet.addresses().await?.contains(&address) {
+            return Err(ApiError::bad_request("own_address").saying(
+                "This is the computer that Ocean runs on. Paste the line on another machine.",
+            ));
+        }
+        let peer = self.tailnet.whois(address).await?;
+        let allowed = match (&peer.person, &door.sign_in) {
+            (Some(person), Some(own)) => person == own,
+            (Some(_), None) => true,
+            (None, _) => !peer.tags.is_empty(),
+        };
+        if !allowed {
+            devices.count_wrong(address);
+            return Err(ApiError::forbidden("other_sign_in").saying(
+                "This machine is signed in to Tailscale as someone else. Use the same account as \
+                 on the computer that Ocean runs on, or a tag.",
+            ));
+        }
+        Ok(peer)
     }
 
     /// Open the door if it was open when Ocean stopped.
@@ -384,14 +428,44 @@ struct SignIn(String);
 
 /// The daemon's `routes` behind the second check, beside the door's own.
 fn router(routes: Router<AppState>, checks: Checks) -> Router<AppState> {
-    Router::new()
+    let people = Router::new()
         .route("/v1/devices/knock", post(knock))
         .route("/v1/devices/self", get(standing).delete(leave))
         .route("/api/config", get(config))
         .merge(routes.layer(from_fn_with_state(checks.clone(), connected)))
         .layer(from_fn_with_state(checks.clone(), from_own_page))
         .layer(from_fn_with_state(checks.clone(), pages))
-        .layer(from_fn_with_state(checks, from_this_person))
+        .layer(from_fn_with_state(checks.clone(), from_this_person));
+    let machines = machine::routes()
+        .layer(from_fn(machine::from_no_page))
+        .layer(from_fn_with_state(checks, from_the_network));
+    // The page for an unknown address is the last one's, so that comes after the checks.
+    machines.merge(people)
+}
+
+/// The script on a machine: only the network counts here, and whoever is not the
+/// owner is refused once Tailscale has said who it is.
+async fn from_the_network(
+    State(checks): State<Checks>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Said> {
+    over_the_private_network(&checks, request.headers())?;
+    let Checks { host, sign_in, .. } = checks;
+    request.extensions_mut().insert(AtTheDoor { host, sign_in });
+    Ok(next.run(request).await)
+}
+
+fn over_the_private_network(checks: &Checks, headers: &HeaderMap) -> Result<(), ApiError> {
+    if text(headers, "host") != Some(checks.host.as_str()) {
+        return Err(ApiError::forbidden("wrong_address")
+            .saying("Use the address that Ocean shows on the computer."));
+    }
+    if headers.contains_key("tailscale-funnel-request") {
+        return Err(ApiError::forbidden("not_private")
+            .saying("Ocean answers only on your private Tailscale network."));
+    }
+    Ok(())
 }
 
 /// First check: the request came over the private network from the owner's
@@ -402,14 +476,7 @@ async fn from_this_person(
     next: Next,
 ) -> Result<Response, ApiError> {
     let headers = request.headers();
-    if text(headers, "host") != Some(checks.host.as_str()) {
-        return Err(ApiError::forbidden("wrong_address")
-            .saying("Use the address that Ocean shows on the computer."));
-    }
-    if headers.contains_key("tailscale-funnel-request") {
-        return Err(ApiError::forbidden("not_private")
-            .saying("Ocean answers only on your private Tailscale network."));
-    }
+    over_the_private_network(&checks, headers)?;
     let Some(sign_in) = text(headers, "tailscale-user-login").filter(|name| !name.is_empty())
     else {
         return Err(ApiError::forbidden("no_sign_in").saying(
@@ -534,8 +601,7 @@ async fn knock(
     body: super::routes::Body<Code>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Code { code } = fields(body)?;
-    let address = text(&headers, "x-forwarded-for").and_then(|address| address.parse().ok());
-    let address = address.ok_or_else(|| ApiError::bad_request("invalid_request"))?;
+    let address = caller_address(&headers)?;
     let agent = text(&headers, "user-agent").unwrap_or_default();
     let label = ["iPhone", "iPad", "Android", "Mac", "Windows", "Linux"]
         .into_iter()
@@ -646,6 +712,12 @@ fn cookie(secret: &str, seconds: i64) -> String {
 /// What the owner calls the computer: `studio` of `studio.example.ts.net`.
 fn short(address: &str) -> &str {
     address.split('.').next().unwrap_or(address)
+}
+
+/// Where a request came from, as Tailscale says.
+pub(super) fn caller_address(headers: &HeaderMap) -> Result<IpAddr, ApiError> {
+    let address = text(headers, "x-forwarded-for").and_then(|address| address.parse().ok());
+    address.ok_or(ApiError::bad_request("invalid_request"))
 }
 
 fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-const ADDRESS: &str = "studio.example.ts.net";
+pub(in crate::devices) const ADDRESS: &str = "studio.example.ts.net";
 const BOB: &str = "bob@example.com";
 /// Long enough for a busy machine, and shorter than `LOOK_AGAIN`.
 const SOON: Duration = Duration::from_secs(5);
@@ -39,9 +39,11 @@ const OFF: [&str; 2] = ["serve status --json", "serve --https=P off"];
 
 /// A `tailscale` that changes nothing but its own settings.
 #[derive(Default)]
-struct Fake {
+pub(in crate::devices) struct Fake {
     status: Mutex<Value>,
     serve: Mutex<Value>,
+    /// What it says about whoever asks.
+    pub(in crate::devices) whois: Mutex<Value>,
     /// Calls that start like this change nothing and end like that.
     broken: Mutex<Option<(&'static str, Result<(), Problem>)>>,
     calls: Mutex<Vec<String>>,
@@ -62,6 +64,7 @@ impl Tailnet for Fake {
         let port = |option: &str| option.strip_prefix("--https=").unwrap().to_string();
         let printed = match arguments {
             ["status", "--json"] => self.status.lock().unwrap().to_string(),
+            ["whois", "--json", _] => self.whois.lock().unwrap().to_string(),
             ["serve", "status", "--json"] => serve.to_string(),
             ["serve", "--bg", "--yes", https, target] => {
                 let port = port(https);
@@ -86,7 +89,11 @@ impl Tailnet for Fake {
 fn signed_in_as(person: &str) -> Value {
     json!({
         "BackendState": "Running",
-        "Self": { "DNSName": format!("{ADDRESS}."), "UserID": 4711 },
+        "Self": {
+            "DNSName": format!("{ADDRESS}."),
+            "UserID": 4711,
+            "TailscaleIPs": ["192.0.2.10", "2001:db8::10"],
+        },
         "User": { "4711": { "LoginName": person } },
         "CertDomains": [ADDRESS],
     })
@@ -130,8 +137,8 @@ async fn take(port: u16) -> TcpListener {
 /// An Ocean whose door uses a free port and the fake `tailscale`.
 pub(in crate::devices) struct Ocean {
     pub(in crate::devices) state: AppState,
-    tailnet: Arc<Fake>,
-    port: u16,
+    pub(in crate::devices) tailnet: Arc<Fake>,
+    pub(in crate::devices) port: u16,
     pub(in crate::devices) folder: TempDir,
     client: reqwest::Client,
 }

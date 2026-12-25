@@ -11,13 +11,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{list::Device, Overview};
+use super::{
+    list::{Device, Machine},
+    Overview,
+};
 use crate::{
     room_agent_authority::{operator, ApiError, MapOnly},
     AppState,
 };
 
-pub(super) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
+pub(crate) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
 pub(super) type Reply = Result<Json<Value>, ApiError>;
 
 #[derive(Deserialize)]
@@ -30,6 +33,9 @@ pub(crate) struct Access {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NewCode {
     open: Option<Uuid>,
+    /// For a machine that Ocean may ask, not for a device that uses Ocean.
+    #[serde(default)]
+    machine: bool,
 }
 
 /// The code that the window made or shows. Another window's stays open.
@@ -39,7 +45,8 @@ pub(crate) struct OwnCode {
     ends_at: DateTime<Utc>,
 }
 
-/// Either `{number, send, name}` or `{refuse: true}`.
+/// `{number, send, name}` for a phone or laptop, `{number, name}` for a machine, or
+/// `{refuse: true}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
@@ -61,6 +68,8 @@ pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> R
     operator(&state, &headers)?;
     let Overview {
         devices,
+        machines,
+        joining,
         waiting,
         code_ends_at,
     } = state.devices.overview()?;
@@ -68,10 +77,17 @@ pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> R
         "ok": true,
         "access": state.door.shown(),
         "devices": devices.iter().map(shown).collect::<Vec<_>>(),
+        "machines": machines.iter().map(machine_shown).collect::<Vec<_>>(),
+        "joining": joining,
         "waiting": waiting.map(|request| json!({
             "id": request.id,
             "sign_in": request.sign_in,
             "label": request.label,
+            "machine": request.machine.map(|machine| json!({
+                "name": state.devices.name_for(&machine, &request.label),
+                "user": machine.user,
+                "port": machine.port,
+            })),
         })),
         "code_ends_at": code_ends_at,
     })))
@@ -117,7 +133,17 @@ pub(crate) async fn make_code(
     body: Body<NewCode>,
 ) -> Reply {
     operator(&state, &headers)?;
-    let (code, ends_at) = state.devices.make_code(fields(body)?.open)?;
+    let (code, ends_at) = match fields(body)? {
+        NewCode {
+            open,
+            machine: false,
+        } => state.devices.make_code(open)?,
+        NewCode {
+            open: None,
+            machine: true,
+        } => state.devices.make_machine_code()?,
+        _ => return Err(ApiError::bad_request("invalid_request")),
+    };
     Ok(Json(
         json!({ "ok": true, "code": code, "ends_at": ends_at }),
     ))
@@ -151,6 +177,20 @@ pub(crate) async fn decide(
             Ok(Json(json!({ "ok": true, "device": shown(&device) })))
         }
         Decision {
+            number: Some(number),
+            send: None,
+            name: Some(name),
+            refuse: false,
+        } => {
+            let from = state.door.addresses().await?;
+            let config_dir = state.runtime.config_dir();
+            let accepted = state
+                .devices
+                .accept_machine(&id, number, &name, from, config_dir);
+            accepted.await?;
+            Ok(Json(json!({ "ok": true })))
+        }
+        Decision {
             number: None,
             send: None,
             name: None,
@@ -181,15 +221,40 @@ pub(crate) async fn remove(
     Path(id): Path<String>,
 ) -> Reply {
     operator(&state, &headers)?;
-    state.devices.remove(&id)?;
-    Ok(Json(json!({ "ok": true })))
+    let Some(machine) = state.devices.machine(&id) else {
+        state.devices.remove(&id)?;
+        return Ok(Json(json!({ "ok": true })));
+    };
+    // In a task of its own: if the one who asked hangs up, it goes on.
+    let removal = tokio::spawn(async move {
+        let config_dir = state.runtime.config_dir();
+        state.devices.remove_machine(&machine, config_dir).await
+    });
+    let to_do = removal
+        .await
+        .map_err(|_| ApiError::internal("machine_not_removed"))??;
+    Ok(Json(json!({ "ok": true, "message": to_do })))
 }
 
-pub(super) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
+pub(crate) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
     match body {
         Ok(Json(body)) => Ok(body.into_inner()),
         Err(_) => Err(ApiError::bad_request("invalid_request")),
     }
+}
+
+/// Everything about a machine but its host key and the hash of its secret.
+fn machine_shown(machine: &Machine) -> Value {
+    json!({
+        "id": machine.id,
+        "name": machine.name,
+        "user": machine.user,
+        "host": machine.host,
+        "port": machine.port,
+        "sign_in": machine.sign_in,
+        "created_at": machine.created_at,
+        "last_seen_at": machine.last_seen_at,
+    })
 }
 
 /// Everything about a device but the hash of its secret and where its alerts go.

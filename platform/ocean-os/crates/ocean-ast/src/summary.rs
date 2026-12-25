@@ -207,7 +207,7 @@ pub fn summarize_code(source: &str, lang: Lang, opts: &SummaryOptions) -> Summar
     }
 }
 
-fn parse(source: &str, lang: Lang) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse(source: &str, lang: Lang) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.ts_language()).ok()?;
     parser.parse(source, None)
