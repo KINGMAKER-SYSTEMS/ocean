@@ -220,7 +220,7 @@ fn cut(text: &str) -> (String, String) {
 async fn a_reply_that_breaks_off_for_good_stays_in_the_chat() {
     let half = || {
         vec![
-            thinks("private"),
+            thinks("unspoken"),
             shows("The first "),
             shows("half"),
             breaks_off(),
@@ -248,7 +248,7 @@ async fn a_reply_that_breaks_off_for_good_stays_in_the_chat() {
     let (roles, words) = chat.asked();
     assert_eq!(roles, ["user", "assistant", "user"]);
     assert_eq!(words.matches("The first half").count(), 1);
-    assert!(!words.contains("private"));
+    assert!(!words.contains("unspoken"));
 }
 
 /// The text of the first attempt is all that the person saw.
@@ -620,11 +620,11 @@ async fn no_model_gets_a_message_that_had_to_stay_here() {
     let hosted = provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", true);
     let chat = Chat::on(hosted, Vec::new());
     let control = PromptControl::yolo(true).with_local_only(true);
-    let refused = chat.send(chat.request("private"), control).await;
+    let refused = chat.send(chat.request("my diary"), control).await;
     assert_eq!(refused.stop_reason, "local_only");
-    assert_eq!(chat.shown(), [row("user", "private")]);
+    assert_eq!(chat.shown(), [row("user", "my diary")]);
     assert!(chat.say("two").await.ok);
-    assert!(!chat.asked().1.contains("private"));
+    assert!(!chat.asked().1.contains("my diary"));
 }
 
 #[tokio::test]
