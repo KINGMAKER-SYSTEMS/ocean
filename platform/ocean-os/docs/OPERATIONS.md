@@ -118,6 +118,14 @@ a restart. The file knows accounts only by a hash of their credential. Delete it
 to forget every rest; the next requests fill it again. Ocean takes over what an
 older `provider-refusals.json` still holds when it starts, and deletes that file.
 
+When the selected model has no credential because its login expired, `/ready`
+renews the login with its refresh token, as a turn would. This covers logins
+in Ocean's own auth file and in Claude Code's `.credentials.json`; Ocean only
+reads the macOS keychain and Codex's own file. A request waits for at most two
+seconds; a slower renewal goes on, and a later request shows the result. A
+refused renewal is tried again after a minute. If `/ready` keeps reporting
+`no_credential`, sign in again with `/login` in the TUI.
+
 ### Local model first token
 
 A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on your

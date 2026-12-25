@@ -623,6 +623,8 @@ impl OwnedPlugins {
     }
 }
 
+type LoginRenewal = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
@@ -670,6 +672,9 @@ pub struct AgentRuntime {
     /// cost, zero behavior change.
     settings: Arc<Settings>,
     turn_hooks: TurnHooks,
+    /// The latest login renewal that a readiness check began (see
+    /// [`Self::renew_login_for_readiness`]).
+    login_renewal: Arc<std::sync::Mutex<Option<LoginRenewal>>>,
     /// Test-only override for the per-turn environment snapshot used by provider
     /// failover (OCEAN-275). Production always reads the real process env via
     /// [`AgentRuntime::turn_env`]; tests inject a deterministic [`ProviderEnv`]
@@ -765,6 +770,7 @@ impl AgentRuntime {
             steering: SteeringRegistry::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
+            login_renewal: Arc::default(),
             #[cfg(test)]
             test_env: None,
             #[cfg(test)]
@@ -1152,6 +1158,74 @@ impl AgentRuntime {
         snapshot
             .provider_config
             .readiness_with_health(&env, &health)
+    }
+
+    /// Renew the expired login of the current model, so that readiness does not
+    /// wait for a turn to do it. A daemon that starts on an expired login and
+    /// gets no turn would otherwise report a missing credential for ever, and
+    /// the updater would refuse every new version.
+    ///
+    /// Does nothing while the model has a credential, when a login hub serves
+    /// it, or when its provider has no login to renew. Requests share one
+    /// renewal and wait for at most `wait`; a longer one goes on, because
+    /// dropping it after the issuer has answered would lose a rotated refresh
+    /// token.
+    pub async fn renew_login_for_readiness(&self, wait: std::time::Duration) {
+        use futures::FutureExt;
+        let config = self.snapshot().provider_config;
+        if config.hub.is_some() || config.readiness().ok {
+            return;
+        }
+        let provider = config.selection.provider;
+        let blocks = oauth_refresh::login_blocks(&provider);
+        if blocks.is_empty() {
+            return;
+        }
+        let renewal = {
+            let mut latest = self.login_renewal.lock().unwrap_or_else(|e| e.into_inner());
+            match latest.as_ref().filter(|renewal| renewal.peek().is_none()) {
+                Some(running) => running.clone(),
+                None => {
+                    let renewal = tokio::spawn(self.clone().renew_login(provider, blocks))
+                        .map(|_| ())
+                        .boxed()
+                        .shared();
+                    *latest = Some(renewal.clone());
+                    renewal
+                }
+            }
+        };
+        let _ = tokio::time::timeout(wait, renewal).await;
+    }
+
+    async fn renew_login(self, provider: ProviderId, blocks: &'static [&'static str]) {
+        let env = self.turn_env();
+        for block in blocks {
+            oauth_refresh::ensure_provider_fresh(&env, block).await;
+        }
+        if provider == ProviderId::ClaudeCode {
+            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
+        }
+        // Reads the auth file and the keychain.
+        let _ = tokio::task::spawn_blocking(move || {
+            self.refreshed_global_snapshot(&env);
+        })
+        .await;
+    }
+
+    /// At shutdown, let a login renewal that is under way save its result, for
+    /// at most `wait`.
+    pub async fn finish_login_renewal(&self, wait: std::time::Duration) {
+        let latest = self
+            .login_renewal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(renewal) = latest {
+            if tokio::time::timeout(wait, renewal).await.is_err() {
+                tracing::warn!("exiting while a login renewal still runs");
+            }
+        }
     }
 
     /// The ordered list of **ready fallback providers** for the current model
@@ -11911,6 +11985,7 @@ done
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             settings,
+            login_renewal: Arc::default(),
             test_env,
             test_compact_provider: None,
             test_turn_provider: None,
