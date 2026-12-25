@@ -2001,3 +2001,37 @@
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   }
 }
+
+/* ── Extensions: the dialog and rows of the coding plans, with details ── */
+
+.extensions__item > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.extensions__item > summary::-webkit-details-marker {
+  display: none;
+}
+
+.extensions__item > :not(summary) {
+  margin-top: 6px;
+}
+
+.extensions__command {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+@media (pointer: coarse) {
+  .extensions__item > summary {
+    min-height: 44px;
+  }
+}

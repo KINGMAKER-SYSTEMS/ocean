@@ -55,7 +55,10 @@ impl fmt::Display for OwnerError {
                 "Ocean did not accept the owner's key of this account. Run this command on the \
                  computer Ocean runs on, as the user who started it."
             }
-            Self::TooOld => "Update Ocean first with ocean-update.",
+            Self::TooOld => {
+                "This Ocean is too old for that. Update it with ocean-update, or with \
+                 ops/install-ocean-daemon.sh if you built it yourself."
+            }
             Self::NoAnswer => "Ocean does not answer.",
             Self::Refused { message, .. } => message,
         })
@@ -327,11 +330,15 @@ mod tests {
     async fn every_refusal_says_what_to_do() {
         let key = key();
         for (status, body, expected) in [
-            ("404 Not Found", "", "Update Ocean first with ocean-update."),
+            (
+                "404 Not Found",
+                "",
+                "Update it with ocean-update, or with ops/",
+            ),
             (
                 "405 Method Not Allowed",
                 "",
-                "Update Ocean first with ocean-update.",
+                "This Ocean is too old for that.",
             ),
             (
                 "403 Forbidden",

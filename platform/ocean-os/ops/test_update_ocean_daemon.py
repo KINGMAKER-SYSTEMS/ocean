@@ -270,6 +270,8 @@ elif name == "curl":
         if mode == "stale-" + endpoint:
             rev = "3" * 12
         body = {"ok": mode != endpoint, "rev": rev}
+        if mode == "resting" and endpoint == "ready":
+            body.update(ok=False, unready_reason="quota_exhausted", ready_again_at=1_900_000_000)
         guard = fixture["guard"]
         if endpoint == "health" and guard:
             # One state per answer; the last one stays.
@@ -901,6 +903,13 @@ class UpdaterFixture(Fixture):
                                   ("ready", "health-check-failed")):
             with self.subTest(promotion=promotion):
                 self.assert_rollback(promotion, "success", reason, verified=True)
+
+    def test_a_login_at_its_limit_does_not_reject_a_new_version(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], promotion="resting")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["result"], "installed")
+        self.assertEqual(self.selected, f"ocean-daemon-{TARGET}")
+        self.assertFalse(self.rejected)
 
     def test_failed_rollback_is_reported_for_both_promotion_failures(self):
         for promotion, recovery, reason in (

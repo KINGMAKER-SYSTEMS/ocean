@@ -70,6 +70,7 @@ async fn truncated_replies_fail_on_every_buffered_forwarding_lane() {
         ("GET", "/v1/rooms/persistent"),
         ("GET", "/v1/rooms/persistent/room/attachments/file"),
         ("GET", "/v1/auth/providers"),
+        ("GET", "/v1/extensions"),
     ] {
         let response = forward(method, path, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=partial\r\nConnection: close\r\n\r\n{\"partial\":").await;
         assert_unreachable(response).await;

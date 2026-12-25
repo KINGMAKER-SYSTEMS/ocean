@@ -3081,9 +3081,22 @@ impl ChatComponent {
         matches.into_iter().map(|(command, _)| command).collect()
     }
 
+    /// Show one line that nobody in the chat has said.
+    pub(crate) fn push_line(&mut self, line: &str) {
+        self.turns.push(Turn::Notice(sanitize_line(line)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_line_for_test(&self) -> Option<&str> {
+        match self.turns.last() {
+            Some(Turn::Notice(line)) => Some(line),
+            _ => None,
+        }
+    }
+
     pub fn set_project_commands(&mut self, catalog: ocean_agent_sdk::ProjectCommandCatalog) {
         for diagnostic in &catalog.diagnostics {
-            self.turns.push(Turn::Notice(sanitize_line(diagnostic)));
+            self.push_line(diagnostic);
         }
         self.project_commands = catalog;
     }
@@ -3382,7 +3395,7 @@ impl ChatComponent {
         match provider.as_str() {
             "claude" | "claude-code" | "anthropic" => Ok(LoginTarget::Claude(account)),
             "codex" | "openai-codex" | "openai" => Ok(LoginTarget::Codex(account)),
-            "chatgpt" | "openai-chatgpt" if account.is_none() => Ok(LoginTarget::ChatGptPlan),
+            "chatgpt" | "openai-chatgpt" => Ok(LoginTarget::ChatGptPlan(account)),
             _ => Err(USAGE.into()),
         }
     }
@@ -3473,12 +3486,11 @@ impl ChatComponent {
                 if self.busy {
                     self.pause_queued_prompts_for_interrupt();
                     Some(Action::InterruptTurn)
+                } else if cleared == 0 {
+                    Some(Action::StopJobs(None))
                 } else {
-                    Some(Action::Status(if cleared == 0 {
-                        "nothing is running".into()
-                    } else {
-                        format!("stopped · {cleared} queued message(s) cleared")
-                    }))
+                    let stopped = format!("stopped · {cleared} queued message(s) cleared");
+                    Some(Action::Status(stopped))
                 }
             }
             "/clear" => {
@@ -3573,9 +3585,19 @@ impl ChatComponent {
             "/memory" => Some(Action::OpenMemory),
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
+            "/extensions" => Some(Action::Inspect(Topic::Extensions)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/jobs" => Some(match args.split_whitespace().collect::<Vec<_>>()[..] {
+                [] => Action::Inspect(Topic::Jobs),
+                ["stop", number] => match number.parse() {
+                    Ok(number) => Action::StopJobs(Some(number)),
+                    Err(_) => Action::Status(format!("{number} is no number of a job")),
+                },
+                _ => Action::Status("usage: /jobs or /jobs stop <number>".into()),
+            }),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
+            "/mcp" => Some(Action::Mcp(args.to_string())),
             "/image" => {
                 let path = if args.trim().is_empty() {
                     self.latest_image()
@@ -5401,6 +5423,9 @@ impl Component for ChatComponent {
                         severity: "concern".into(),
                         model: effective.clone(),
                     });
+                }
+                AgentTurnEvent::HookRan { message, .. } => {
+                    self.push_line(message);
                 }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
@@ -7929,6 +7954,15 @@ mod tests {
     }
 
     #[test]
+    fn slash_mcp_hands_over_the_whole_line() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/mcp", "test notes"),
+            Some(Action::Mcp(line)) if line == "test notes"
+        ));
+    }
+
+    #[test]
     fn slash_model_routes_arg_and_usage() {
         let mut chat = ChatComponent::default();
         match chat.run_slash("/model", "anthropic/claude-opus-4-8") {
@@ -7944,6 +7978,16 @@ mod tests {
             chat.run_slash("/models", ""),
             Some(Action::OpenModels)
         ));
+    }
+
+    #[test]
+    fn slash_extensions_opens_its_panel() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/extensions", ""),
+            Some(Action::Inspect(Topic::Extensions))
+        ));
+        assert!(chat.turns.is_empty());
     }
 
     #[test]
@@ -8358,6 +8402,25 @@ mod tests {
     }
 
     #[test]
+    fn jobs_are_shown_and_stopped() {
+        let mut chat = ChatComponent::default();
+        let mut run = |name, args| chat.run_slash(name, args);
+        assert!(matches!(
+            run("/jobs", " "),
+            Some(Action::Inspect(Topic::Jobs))
+        ));
+        let stop = run("/jobs", "stop 12");
+        assert!(matches!(stop, Some(Action::StopJobs(Some(12)))));
+        for args in ["stop", "stop it", "12"] {
+            assert!(
+                matches!(run("/jobs", args), Some(Action::Status(_))),
+                "{args}"
+            );
+        }
+        assert!(matches!(run("/stop", ""), Some(Action::StopJobs(None))));
+    }
+
+    #[test]
     fn every_listed_command_does_something() {
         for command in slash::COMMANDS {
             let action = ChatComponent::default().run_slash(command.name, "");
@@ -8508,6 +8571,13 @@ mod tests {
             claude_action,
             Some(Action::Login(LoginTarget::Claude(Some(label)))) if label == "work"
         ));
+
+        let mut plan = chat_with("/login chatgpt work");
+        let plan_action = plan.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            plan_action,
+            Some(Action::Login(LoginTarget::ChatGptPlan(Some(label)))) if label == "work"
+        ));
     }
 
     #[test]
@@ -8524,23 +8594,15 @@ mod tests {
     }
 
     #[test]
-    fn typed_login_rejects_chatgpt_backup_label() {
-        let mut chat = chat_with("/login chatgpt work");
-        let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            act,
-            Some(Action::Status(message))
-                if message == "usage: /login [claude|codex|chatgpt] [label]"
-        ));
-    }
-
-    #[test]
     fn typed_login_chatgpt_routes_to_plan_oauth_not_codex() {
         let mut chat = chat_with("/login chatgpt");
 
         let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(matches!(act, Some(Action::Login(LoginTarget::ChatGptPlan))));
+        assert!(matches!(
+            act,
+            Some(Action::Login(LoginTarget::ChatGptPlan(None)))
+        ));
         assert!(chat.turns.is_empty());
     }
 
@@ -9271,6 +9333,32 @@ mod tests {
             turn_id: AgentTurnId(Uuid::nil()),
             delta: delta.to_string(),
         }))
+    }
+
+    #[test]
+    fn a_hook_that_stopped_something_gets_one_line_beside_the_reply() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&text_delta("Before."));
+        chat.update(&Action::AgentEvent(Box::new(AgentTurnEvent::HookRan {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            hook: "block-rm".into(),
+            event: "PreToolUse".into(),
+            result: "blocked".into(),
+            message: "Hook `block-rm` stopped\nBash".into(),
+        })));
+        chat.update(&text_delta("After."));
+
+        let [Turn::Assistant(before), Turn::Notice(line), Turn::Assistant(after)] = &chat.turns[..]
+        else {
+            panic!("the line stands between two parts of the reply");
+        };
+        assert_eq!((&**before, &**after), ("Before.", "After."));
+        assert!(line.starts_with("Hook `block-rm` stopped"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]

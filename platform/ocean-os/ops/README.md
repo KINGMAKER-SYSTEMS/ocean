@@ -1008,7 +1008,9 @@ guard failed.
 A failed promotion rejects the candidate and restores the prior selection
 even if the restart fails. Recovery is verified only after successful
 supervision restart and both `/health` and `/ready` confirm the prior revision;
-otherwise the log and status report unproven recovery.
+otherwise the log and status report unproven recovery. In all of these checks a
+`/ready` that is not ok only because the login is at a provider's limit
+(`ready_again_at` is set) counts as ready: no other version could end that.
 
 | Thing | Value |
 |---|---|
@@ -1077,7 +1079,9 @@ executable artifact whose `--version` reports that revision, and `current` must
 be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
 `ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
 checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
-arguments, environment, credentials and permission posture. Migrating an ad-hoc
+arguments, environment, credentials and permission posture. Give the unit
+`KillMode=process`: commands that go on in the background outlive a restart of the
+daemon, and with the default systemd kills them. Migrating an ad-hoc
 unit and its initial artifact is an operator provisioning step; this timer
 installer deliberately refuses to rewrite a daemon unit or restart it.
 Coordinate the existing quiet-intake and durable-schema compatibility checks

@@ -4,7 +4,7 @@ use ocean_protocol::{
     StreamOptions,
 };
 use ocean_providers::{
-    account_key, ProviderId, RefusalObservation, RefusalStore, SecretString, UnreadyReason,
+    HealthStore, LoginKey, ProviderId, RefusalObservation, SecretString, UnreadyReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -56,35 +56,40 @@ async fn turn(status: u16, body: &str, credential: &str, observer: ReadinessObse
     server.await.unwrap();
 }
 
-fn observer(path: std::path::PathBuf) -> ReadinessObserver {
+fn login(credential: &str) -> LoginKey {
+    LoginKey::new(
+        &ProviderId::DeepSeek,
+        &SecretString::new(credential).unwrap(),
+    )
+}
+
+fn observer(store: HealthStore) -> ReadinessObserver {
     ReadinessObserver::new(move |credential, model, observation| {
-        let credential = SecretString::new(credential).unwrap();
-        let account = account_key(&ProviderId::DeepSeek, Some(&credential));
-        let (scope, refusal) = match observation {
-            Some(ReadinessObservation {
-                reason,
-                model_scoped,
-                ready_again_at,
-            }) => {
-                let reason = match reason {
-                    ReadinessReason::Unauthenticated => UnreadyReason::Unauthenticated,
-                    ReadinessReason::NoBalance => UnreadyReason::NoBalance,
-                    ReadinessReason::NoSubscription => UnreadyReason::NoSubscription,
-                    ReadinessReason::QuotaExhausted => UnreadyReason::QuotaExhausted,
-                    ReadinessReason::RateLimited => UnreadyReason::RateLimited,
-                };
-                (
-                    model_scoped.then_some(model),
-                    Some(RefusalObservation {
-                        reason,
-                        ready_again_at,
-                    }),
-                )
-            }
-            None => (Some(model), None),
+        let login = login(credential);
+        let Some(ReadinessObservation {
+            reason,
+            model_scoped,
+            ready_again_at,
+        }) = observation
+        else {
+            return store
+                .succeeded(&login, model, 1_000)
+                .map_err(std::io::Error::other);
         };
-        RefusalStore::at(path.clone())
-            .record(&account, scope, refusal, 1_000)
+        let reason = match reason {
+            ReadinessReason::Unauthenticated => UnreadyReason::Unauthenticated,
+            ReadinessReason::NoBalance => UnreadyReason::NoBalance,
+            ReadinessReason::NoSubscription => UnreadyReason::NoSubscription,
+            ReadinessReason::QuotaExhausted => UnreadyReason::QuotaExhausted,
+            ReadinessReason::RateLimited => UnreadyReason::RateLimited,
+        };
+        let seen = RefusalObservation {
+            reason,
+            ready_again_at,
+        };
+        store
+            .refused(&login, model_scoped.then_some(model), seen, 1_000)
+            .map(drop)
             .map_err(std::io::Error::other)
     })
 }
@@ -92,16 +97,13 @@ fn observer(path: std::path::PathBuf) -> ReadinessObserver {
 #[tokio::test]
 async fn real_turns_persist_clear_and_scope_account_refusals() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("provider-refusals.json");
-    let observe = || observer(path.clone());
-    let key = |credential: &str| {
-        account_key(
-            &ProviderId::DeepSeek,
-            Some(&SecretString::new(credential).unwrap()),
-        )
-    };
+    let store = HealthStore::in_config_dir(dir.path());
+    let observe = || observer(store.clone());
     let available = |credential: &str, model: &str| {
-        RefusalStore::at(path.clone()).availability(&key(credential), model, 1_000)
+        let table = store.at(1_000);
+        table
+            .resting(&login(credential), model)
+            .map(|refusal| refusal.reason)
     };
 
     turn(

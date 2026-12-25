@@ -16,6 +16,7 @@ pub mod capability;
 pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
+pub mod jobs;
 mod pictures;
 pub mod private_files;
 pub mod progress;
@@ -26,6 +27,7 @@ mod round_retry;
 mod step_warnings;
 mod tool_files;
 mod tool_hints;
+mod tool_hooks;
 pub mod tools;
 pub mod types;
 pub mod undo;
@@ -49,8 +51,11 @@ pub use progress::ToolProgress;
 pub use request_measure::{MessageSizes, RequestMeasure, BYTES_PER_TOKEN};
 pub use tool_files::ToolFile;
 pub use tool_hints::closest_names;
+pub use tool_hooks::{
+    claude_code_inputs, claude_code_name, BeforeTool, HookedCall, HookedResult, ToolHooks,
+};
 pub use types::{
     default_tool_timeout, tool_def, AgentConfig, AgentEvent, AgentTool, AgentToolResult,
-    AllowAllPolicy, Concurrency, PermissionDecision, PermissionPolicy, SteerRefusal, SteeringInbox,
-    SteeringMessage,
+    AllowAllPolicy, Concurrency, GoesOn, PermissionDecision, PermissionPolicy, SteerRefusal,
+    SteeringInbox, SteeringMessage,
 };

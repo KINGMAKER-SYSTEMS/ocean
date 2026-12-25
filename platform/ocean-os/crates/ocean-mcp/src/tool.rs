@@ -16,7 +16,7 @@ use crate::servers::{send, State, ToolList};
 
 /// What a server said about one of its tools. It outlives the connection: a
 /// server that is down keeps its tools.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ToolSpec {
     server: String,
     name: String,

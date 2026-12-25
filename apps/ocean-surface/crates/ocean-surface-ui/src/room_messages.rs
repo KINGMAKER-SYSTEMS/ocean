@@ -145,6 +145,12 @@ pub(crate) fn conversation_body(msg: &RoomMessage) -> String {
             "stale" => "needs its access reviewed before it can reply.",
             "workspace_unavailable" => "needs a project before it can reply.",
             "credential_slot_missing" => "needs a connection before it can reply.",
+            "model_unavailable" => "has no model it may use here.",
+            "binding_missing" => "is not approved to reply in this room yet.",
+            "owner_ineligible" => "has no owner in this room who can speak for it.",
+            "activation_policy_refused" => "is not set to answer this in this room.",
+            "room_turn_capacity" => "could not reply because Ocean is busy. Ask again.",
+            "room_memory_unavailable" => "could not open its memory of this room.",
             "agent_package_not_found" => "has no agent folder on this Ocean.",
             code if code.starts_with("agent_package_") => {
                 "could not be loaded from its agent folder."

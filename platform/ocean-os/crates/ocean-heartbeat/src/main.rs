@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -506,6 +507,9 @@ struct ModelCatalog {
     models: Vec<ModelCatalogEntry>,
     #[serde(default)]
     routes: Vec<ModelCatalogEntry>,
+    /// What each provider that is a program says about its login.
+    #[serde(default)]
+    native_cli_status: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -515,6 +519,9 @@ struct ModelCatalogEntry {
     aliases: Vec<String>,
     #[serde(default)]
     ready: bool,
+    /// The end of a provider's limit. The turn can go on with another login or model.
+    #[serde(default)]
+    ready_again_at: Option<i64>,
 }
 
 async fn preflight_model(client: &reqwest::Client, base: &str, model: &str) -> Result<String> {
@@ -540,7 +547,14 @@ fn ready_model_route(catalog: &ModelCatalog, model: &str) -> Result<String> {
             .find(|entry| entry.aliases.iter().any(|alias| alias == model))
     });
     if let Some(entry) = matched {
-        if entry.ready {
+        // The daemon tries a program that is slow to answer if nothing else is ready.
+        let provider = entry
+            .id
+            .split_once('/')
+            .map_or("", |(provider, _)| provider);
+        let status = catalog.native_cli_status.get(provider);
+        let slow = status.is_some_and(|status| status == "no answer");
+        if entry.ready || entry.ready_again_at.is_some() || slow {
             return Ok(entry.id.clone());
         }
         let ready: Vec<_> = choices
@@ -1204,6 +1218,30 @@ mod tests {
             ready_model_route(&legacy, "legacy-only").unwrap(),
             "legacy-only"
         );
+    }
+
+    /// A weekly limit lasts for days, and the turn can run elsewhere meanwhile.
+    #[test]
+    fn preflight_leaves_a_model_at_its_limit_to_the_turn() {
+        let catalog: ModelCatalog = serde_json::from_value(json!({"routes": [{
+            "id": "openai/example",
+            "ready": false,
+            "unready_reason": "quota_exhausted",
+            "ready_again_at": 1_900_000_000,
+        }]}))
+        .unwrap();
+        let route = ready_model_route(&catalog, "openai/example").unwrap();
+        assert_eq!(route, "openai/example");
+
+        let catalog = |status: &str| {
+            let catalog = json!({
+                "routes": [{"id": "grok/example", "ready": false}],
+                "native_cli_status": {"grok": status},
+            });
+            serde_json::from_value::<ModelCatalog>(catalog).unwrap()
+        };
+        assert!(ready_model_route(&catalog("no answer"), "grok/example").is_ok());
+        assert!(ready_model_route(&catalog("not signed in"), "grok/example").is_err());
     }
 
     /// Answer these requests in order: request line, status, content type, body.

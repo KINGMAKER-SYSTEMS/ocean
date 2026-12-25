@@ -34,6 +34,7 @@ use ocean_core::{
     RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
     RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
     SessionKind, SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
+    NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
@@ -152,6 +153,7 @@ mod filesystem;
 mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
+mod hooks;
 /// Daemon-wide Host allowlist against DNS rebinding.
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
@@ -162,6 +164,8 @@ mod host_sessions;
 mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
+/// Commands that go on in the background: `/v1/jobs`.
+mod jobs;
 /// Model catalog, current-selection, and persisted-selection HTTP adapters.
 mod local_model_discovery;
 /// Real Longhouse convene: ready-model admission, awaited council orchestration,
@@ -229,6 +233,8 @@ mod room_mail_dispatch;
 mod room_maintenance;
 mod room_operator;
 mod room_profile;
+/// What a room agent reads of its room when it wakes.
+mod room_prompt;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
 mod room_retirement;
@@ -323,10 +329,10 @@ use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
-    me_get, me_put, room_create, room_create_invite, room_db_path, room_events, room_get,
-    room_get_read_cursor, room_inspect, room_join, room_leave, room_patch_read_cursor,
-    room_post_message_route, room_redeem_invite, room_register_agents, room_retry_outbox,
-    room_snapshot, room_transcript, room_update, rooms_list_persistent,
+    me_get, me_put, room_create, room_create_invite, room_db_path, room_discard_outbox,
+    room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
+    room_patch_read_cursor, room_post_message_route, room_redeem_invite, room_register_agents,
+    room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
     run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
     RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
 };
@@ -884,6 +890,9 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
             "/v1/messages/cancel",
             post(session_messages::cancel_session),
         )
+        .route("/v1/jobs", get(jobs::list))
+        .route("/v1/jobs/{n}/output", get(jobs::output))
+        .route("/v1/jobs/{n}/stop", post(jobs::stop))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
         .route("/v1/ocean-buddy/events", post(ocean_buddy_event))
@@ -1066,7 +1075,17 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
+        .route("/v1/mcp/reload", post(tool_servers::reload))
+        .route("/v1/mcp/servers/{name}/test", post(tool_servers::test))
+        .route(
+            "/v1/mcp/servers/{name}/login",
+            get(tool_servers::login)
+                .post(tool_servers::begin_login)
+                .put(tool_servers::paste),
+        )
+        .route("/v1/mcp/servers/{name}/logout", post(tool_servers::logout))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route("/v1/devices", get(devices::routes::list))
         .route(
@@ -1105,11 +1124,14 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/calls/webhook", post(call_webhook))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // The delete guard's programs are this executable under names like `rm`.
     // Started that way it checks one command, and never becomes a daemon.
     ocean_runtime::tools::delete_guard::run_if_guard();
+    // The program that watches one command is this executable too. Like the guard it
+    // comes before the threads of the async runtime, because it runs for each command.
+    #[cfg(unix)]
+    ocean_runtime::jobs::runner::run_if_job(env::args_os().skip(1));
 
     // `--version` prints the build revision and exits before any startup work
     // (no logging, config, stores or listener), so the updater can prove which
@@ -1140,7 +1162,11 @@ async fn main() -> anyhow::Result<()> {
     if copies::requested(env::args_os().skip(1)) {
         return copies::copy_now();
     }
+    serve()
+}
 
+#[tokio::main]
+async fn serve() -> anyhow::Result<()> {
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1335,8 +1361,13 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!(path = %rooms_db_path.display(), "persistent rooms store ready");
     let shutdown = CancellationToken::new();
-    let (session_messages, owed_turns) =
-        session_messages::SessionMessages::open(&rooms_db_path, &runtime, shutdown.clone()).await?;
+    let (session_messages, owed_turns) = session_messages::SessionMessages::open(
+        &rooms_db_path,
+        &runtime,
+        jobs::Place::of_this_daemon(runtime.config_dir()),
+        shutdown.clone(),
+    )
+    .await?;
 
     // Persisted Longhouse title registry (OCEAN-246/272): open the durable escrow
     // store at startup so firekeeper/validator titles survive a daemon restart and
@@ -1592,6 +1623,11 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    tokio::spawn(room_summary::run_summaries(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
+
     tokio::spawn(state.session_messages.clone().clean_up_daily());
 
     // Mesh peers' readiness counts from their last answer: re-list them on a
@@ -1619,6 +1655,7 @@ async fn main() -> anyhow::Result<()> {
     // continuation queues on the turn limiter.
     tokio::spawn(turn_continuation::take_up(state.clone(), owed_turns));
     tokio::spawn(message_dispatcher::run(state.clone()));
+    tokio::spawn(jobs::end_with_devices(state.clone()));
 
     // Background GC: the request/permission/canvas-fulfillment registries are
     // otherwise unbounded and accrete one entry per turn/permission/fulfilled
@@ -1838,8 +1875,8 @@ async fn main() -> anyhow::Result<()> {
     // manager's exit window. Then close every per-session browser and give
     // leased browser computers back to the pool (bounded; see
     // `shutdown_browsers`), so nothing outlives the daemon. The hooks of the
-    // turns that have just ended run beside that, and so does a login renewal
-    // that a readiness check began.
+    // turns that have just ended run beside that, and so do the login renewals
+    // under way.
     let release = async {
         let plugins = plugin_shutdown.shutdown_plugins().await;
         tokio::join!(
@@ -1851,8 +1888,10 @@ async fn main() -> anyhow::Result<()> {
     let (plugins, (), ()) = tokio::join!(
         release,
         plugin_shutdown.finish_turn_hooks(),
-        plugin_shutdown.finish_login_renewal(SHUTDOWN_LOGIN_WAIT)
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
+    // Last, because the connections to tool servers go on until now.
+    ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
     Ok(())
 }
@@ -2161,6 +2200,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/messages/{id}",
         "POST /v1/messages/{id}/cancel",
         "POST /v1/messages/cancel",
+        "GET /v1/jobs",
+        "GET /v1/jobs/{n}/output",
+        "POST /v1/jobs/{n}/stop",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
         "POST /v1/ocean-buddy/events",
@@ -2207,6 +2249,8 @@ fn banner_routes() -> &'static [&'static str] {
         "PUT /v1/me",
         "GET /v1/rooms/connection",
         "PUT /v1/rooms/connection",
+        "GET /v1/rooms/agents/{package_id}/renewal",
+        "POST /v1/rooms/agents/{package_id}/renewal",
         "GET /v1/rooms/persistent",
         "POST /v1/rooms/persistent",
         "GET /v1/rooms/persistent/{key}",
@@ -2265,6 +2309,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/rooms/persistent/{key}/read-cursor",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "POST /v1/rooms/persistent/{key}/outbox/discard",
         "GET /v1/sessions",
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
@@ -2307,7 +2352,14 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/hooks",
         "GET /v1/mcp/servers",
+        "POST /v1/mcp/reload",
+        "POST /v1/mcp/servers/{name}/test",
+        "POST /v1/mcp/servers/{name}/login",
+        "GET /v1/mcp/servers/{name}/login",
+        "PUT /v1/mcp/servers/{name}/login",
+        "POST /v1/mcp/servers/{name}/logout",
         "POST /v1/debug/{operation}",
         "GET /v1/devices",
         "GET /v1/devices/access",
@@ -2371,6 +2423,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/messages/{id}",
             "POST /v1/messages/{id}/cancel",
             "POST /v1/messages/cancel",
+            "GET /v1/jobs",
+            "GET /v1/jobs/{n}/output",
+            "POST /v1/jobs/{n}/stop",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
             "POST /v1/ocean-buddy/events",
@@ -2417,6 +2472,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "PUT /v1/me",
             "GET /v1/rooms/connection",
             "PUT /v1/rooms/connection",
+            "GET /v1/rooms/agents/{package_id}/renewal",
+            "POST /v1/rooms/agents/{package_id}/renewal",
             "GET /v1/rooms/persistent",
             "POST /v1/rooms/persistent",
             "GET /v1/rooms/persistent/{key}",
@@ -2475,6 +2532,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/rooms/persistent/{key}/read-cursor",
             "PATCH /v1/rooms/persistent/{key}/read-cursor",
             "POST /v1/rooms/persistent/{key}/outbox/retry",
+            "POST /v1/rooms/persistent/{key}/outbox/discard",
             "GET /v1/sessions",
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
@@ -2517,7 +2575,14 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/hooks",
             "GET /v1/mcp/servers",
+            "POST /v1/mcp/reload",
+            "POST /v1/mcp/servers/{name}/test",
+            "POST /v1/mcp/servers/{name}/login",
+            "GET /v1/mcp/servers/{name}/login",
+            "PUT /v1/mcp/servers/{name}/login",
+            "POST /v1/mcp/servers/{name}/logout",
             "POST /v1/debug/{operation}",
             "GET /v1/devices",
             "GET /v1/devices/access",
@@ -2609,11 +2674,21 @@ struct HealthEnvelope {
     room_maintenance: room_maintenance::RoomMaintenanceReport,
     /// Level of `message_id` support: `1` or more when it is honoured, `2` or
     /// more when `/v1/messages` serves results, `3` or more when `on_restart`
-    /// and `create_if_missing` are honoured too, and `4` or more when a cancel
-    /// reaches everything beneath a message.
+    /// and `create_if_missing` are honoured too, `4` or more when a cancel
+    /// reaches everything beneath a message, and `5` or more when what a person
+    /// wrote goes on after a restart.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
+    /// Calls to `POST /v1/prompt` and `POST /v1/requests` since the daemon
+    /// started. Both go once nobody calls them any more.
+    legacy_prompt_calls_total: u64,
+    /// Level of what a post in a room may carry: `1` or more when `message_id` is
+    /// honoured there too.
+    room_messages: u32,
+    /// The shared rooms that do not have their newest messages, and why. Additive.
+    #[serde(default)]
+    rooms_behind: Vec<room_federation::RoomBehind>,
     /// Level of client names this daemon knows (`ocean_core::clients`).
     clients: u32,
     /// Speech-to-text readiness (issue #1717), additive so existing
@@ -2719,6 +2794,9 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
         session_messages: session_messages::VERSION,
         message_writes_pending: state.session_messages.writes_pending(),
+        legacy_prompt_calls_total: state.session_messages.legacy_calls(),
+        room_messages: persistent_rooms::ROOM_MESSAGES,
+        rooms_behind: state.room_federation.rooms_behind(),
         clients: clients::VERSION,
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
@@ -3011,6 +3089,7 @@ async fn prompt(
     State(state): State<AppState>,
     PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> (StatusCode, Json<ocean_core::PromptResponse>) {
+    state.session_messages.count_legacy_call();
     // OCEAN-304: backpressure. The legacy synchronous path runs its turn inline
     // (it `.await`s `runtime.prompt` directly), so without this gate it would
     // bypass the concurrency cap entirely and fan out unbounded provider calls.
@@ -3208,6 +3287,7 @@ async fn create_request(
     State(state): State<AppState>,
     PlainTurn(mut req): PlainTurn<PromptRequest>,
 ) -> Json<RequestCreateResponse> {
+    state.session_messages.count_legacy_call();
     // OCEAN-304: backpressure. Take a turn permit BEFORE registering the request
     // or spawning anything, so a rejected request never pollutes the registry or
     // emits a user message. At capacity we reject immediately with `ok:false`
@@ -3746,6 +3826,7 @@ fn build_prompt_control_inner(
     PromptControl::new(control)
         .with_cancel(cancel)
         .with_notices(notices)
+        .with_permission_mode(mode)
 }
 
 #[async_trait]
@@ -3768,11 +3849,7 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
         if self.unattended {
-            return AgentPermissionDecision::Deny {
-                reason: "this needs approval, but nobody can give it: Ocean continues this turn \
-                         by itself after a restart. Do what needs no approval and say what is left"
-                    .into(),
-            };
+            return nobody_can_approve();
         }
         if self.always_allowed.covers(tool_name) {
             return AgentPermissionDecision::Allow;
@@ -3782,12 +3859,24 @@ impl PermissionPolicy for DaemonPermissionPolicy {
     }
 
     async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
+        if self.unattended {
+            return nobody_can_approve();
+        }
         if self.decision_token.is_none() {
             return AgentPermissionDecision::Deny {
                 reason: "explicit approval requires a submitter decision token".into(),
             };
         }
         self.request_permission(tool_name, preview, true).await
+    }
+}
+
+fn nobody_can_approve() -> AgentPermissionDecision {
+    AgentPermissionDecision::Deny {
+        reason: format!(
+            "{NOBODY_CAN_APPROVE}: Ocean continues this turn by itself after a restart. \
+             Do what needs no approval and say what is left"
+        ),
     }
 }
 
@@ -4381,6 +4470,13 @@ fn room_routes() -> Router<AppState> {
             "/v1/rooms/connection",
             get(room_connection::get).put(room_connection::put),
         )
+        // One agent folder and all the rooms that approved it. Outside
+        // `/v1/rooms/persistent/{key}`, so that it never shadows a room.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(room_agent_authority::room_agent_renewal)
+                .post(room_agent_authority::room_agent_renew),
+        )
         .route(
             "/v1/rooms/persistent",
             get(rooms_list_persistent).post(room_create),
@@ -4577,6 +4673,10 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/persistent/{key}/outbox/retry",
             post(room_retry_outbox),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/outbox/discard",
+            post(room_discard_outbox),
         )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
@@ -7230,7 +7330,8 @@ pub(crate) async fn agent_turn_admission(
     // W0 / M2c — resolve the effective per-surface harness behaviors applied to
     // the turn. Memory is registered globally; stream rules and rich context
     // remain unwired and therefore are not claimed by this effective bundle.
-    let harness_profile = clients::client(runs_as).harness;
+    let client = clients::client(runs_as);
+    let harness_profile = client.harness;
     let harness_caps = harness_profile::effective_capabilities(harness_profile);
     tracing::debug!(
         client_type = client_type.as_deref().unwrap_or("<none>"),
@@ -7281,11 +7382,12 @@ pub(crate) async fn agent_turn_admission(
     // logged and announced global while executing the pin).
     //
     // A spoken turn that nothing else picks a model for uses `[roles] voice`. It
-    // travels as an agent model, so one that can't run falls back to the global
-    // model instead of leaving the speaker with an error.
+    // travels as an agent model. One that names nothing is left out, so that the
+    // speaker gets the global model instead of an error.
     let agent_model = agent_model.or_else(|| {
         voice_default_model(runs_as, &state.roles)
             .filter(|_| session_model.is_none())
+            .filter(|model| state.runtime.model_is_routable(model))
             .map(str::to_string)
     });
     let model_resolution = resolve_turn_model(
@@ -7433,7 +7535,7 @@ pub(crate) async fn agent_turn_admission(
         agent.clone(),
         require_named_agent,
         exact_route,
-        device_id,
+        device_id.clone(),
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -7717,6 +7819,22 @@ pub(crate) async fn agent_turn_admission(
                         phase: phase.as_str().to_string(),
                         elapsed_s,
                         ahead,
+                    });
+                }
+                AgentEvent::HookRan {
+                    hook,
+                    event,
+                    result,
+                    message,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::HookRan {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        hook,
+                        event,
+                        result,
+                        message,
                     });
                 }
                 AgentEvent::ThinkingDelta { delta, .. } => {
@@ -8103,6 +8221,13 @@ pub(crate) async fn agent_turn_admission(
     let saved_tools = message
         .as_ref()
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
+    // A named agent has only the tools that it lists, and `jobs` is one of them.
+    let lists_jobs = |tools: &Vec<String>| tools.iter().any(|tool| tool == "jobs");
+    let with_jobs = client.person
+        && [&agent_tool_allowlist, &saved_tools]
+            .into_iter()
+            .flatten()
+            .all(lists_jobs);
     let control = match (agent_tool_allowlist, saved_tools) {
         // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
         (Some(tools), _) if tools.is_empty() => control.without_tools(),
@@ -8140,7 +8265,21 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let control = control.with_steering(steering.inbox());
+    let jobs = with_jobs.then(|| {
+        let message = message.as_ref().map(|message| message.message_id().0);
+        let jobs = &state.session_messages.jobs;
+        jobs.of_turn(
+            client.jobs,
+            core_sid(session_id),
+            request_id,
+            message,
+            device_id,
+            steering.inbox(),
+        )
+    });
+    let control = control
+        .with_steering(steering.inbox())
+        .with_jobs(jobs.flatten());
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
     // client correlates the SSE stream (/v1/agent/events) that delivers ALL turn
@@ -11696,6 +11835,7 @@ mod tests {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }
@@ -17917,6 +18057,12 @@ mod tests {
                 allowed,
                 "{mode:?}"
             );
+            // A call that needs a person has none in any mode.
+            let explicit = policy.check_explicit("land_pr", &args).await;
+            assert!(matches!(
+                explicit,
+                AgentPermissionDecision::Deny { reason } if reason.starts_with(NOBODY_CAN_APPROVE)
+            ));
             assert!(policy.permissions.read().await.is_empty());
         }
     }
@@ -18147,17 +18293,34 @@ mod tests {
         LifecycleDispatcher::new(Uuid::new_v4(), HashSet::new())
     }
 
+    /// A runtime on the fake model, with `dir` as its config folder. The folder
+    /// names the model too: another test may take the variable away again
+    /// before the runtime reads it.
+    fn fake_runtime(dir: &std::path::Path) -> Arc<AgentRuntime> {
+        std::env::set_var("OCEAN_MODEL", "fake-ok");
+        std::fs::write(dir.join("last_model"), "fake-ok").expect("name the fake model");
+        Arc::new(AgentRuntime::with_config_dir(dir.to_path_buf()).expect("fake runtime"))
+    }
+
+    #[tokio::test]
+    async fn a_fake_runtime_keeps_its_model_without_the_environment() {
+        let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let model = fake_runtime(tmp.path()).current_model();
+        std::env::remove_var("OCEAN_MODEL");
+        let rebuilt = AgentRuntime::with_config_dir(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(rebuilt.current_model(), model);
+    }
+
     /// Build a minimal AppState carrying real `requests`/`permissions`/`events`
     /// registries for direct handler-level tests. No runtime turn is run.
     pub(super) fn permission_test_state() -> AppState {
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         // Inject this helper's on-disk root directly. Mutating the process-wide
         // config-dir variable made unrelated parallel policy tests read this
         // helper's transient directory despite their own environment locks.
-        let runtime = Arc::new(
-            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake runtime"),
-        );
+        let runtime = fake_runtime(tmp.path());
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -18330,7 +18493,7 @@ mod tests {
             .expect("Antigravity CLI status");
         assert!(matches!(
             status,
-            "signed in" | "not signed in" | "CLI unavailable"
+            "signed in" | "not signed in" | "no answer" | "CLI unavailable"
         ));
         assert_eq!(antigravity["ready"], status == "signed in");
         let Json(selected) = model_set(
@@ -18346,10 +18509,10 @@ mod tests {
                 json!({"ok": true, "provider": "antigravity", "model": "auto"})
             ),
             _ => {
-                let message = if status == "not signed in" {
-                    "native antigravity CLI is not signed in"
-                } else {
-                    "native antigravity CLI executable is unavailable"
+                let message = match status {
+                    "not signed in" => "native antigravity CLI is not signed in",
+                    "no answer" => "native antigravity CLI did not say in time who is signed in",
+                    _ => "native antigravity CLI executable is unavailable",
                 };
                 assert_eq!(selected, json!({"ok": false, "error": message}));
                 assert_eq!(state.runtime.current_model(), (provider, model));
@@ -18737,7 +18900,7 @@ mod tests {
             .renew_login_for_readiness(std::time::Duration::from_millis(50))
             .await;
         assert_eq!(saved_logins()["claude-code"]["refresh"], "valid-refresh");
-        runtime.finish_login_renewal(SHUTDOWN_LOGIN_WAIT).await;
+        ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
         assert_eq!(saved_logins()["claude-code"]["refresh"], "rotated");
         assert_eq!(issuer.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -22707,23 +22870,20 @@ esac
 
     pub(super) fn fake_convene_state(tmp: &tempfile::TempDir) -> AppState {
         // OCEAN_MODEL / OCEAN_YOLO stay as process-env writes: they are the same
-        // constant for every caller (idempotent under parallel runs), and other
-        // daemon subsystems that read them at request time (yolo_settings) rely on
-        // the process env being set. OCEAN_CONFIG_DIR is also still exported for
-        // subsystems that resolve it live (rooms.db / titles.db / browser_stream),
-        // but the RUNTIME's config dir — which owns the on-disk project/session
-        // store — is injected directly below so parallel tests never build a
-        // runtime pointing at another test's (or a clobbered) config dir. That
-        // process-global read was the source of the github::tests rename races and
-        // cross-test 404s (TASK-58).
+        // constant for every caller, and other daemon subsystems that read them
+        // at request time (yolo_settings) rely on the process env being set.
+        // OCEAN_CONFIG_DIR is also still exported for subsystems that resolve it
+        // live (rooms.db / titles.db / browser_stream), but the RUNTIME's config
+        // dir — which owns the on-disk project/session store — is injected
+        // directly below so parallel tests never build a runtime pointing at
+        // another test's (or a clobbered) config dir. That process-global read was
+        // the source of the github::tests rename races and cross-test 404s
+        // (TASK-58).
         std::env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         // YOLO so the fake turn never blocks on a permission prompt (the fake
         // provider does no tool calls, but keep the gate out of the path).
         std::env::set_var("OCEAN_YOLO", "1");
-        let runtime = Arc::new(
-            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake runtime"),
-        );
+        let runtime = fake_runtime(tmp.path());
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -24083,9 +24243,8 @@ esac
         tmp: &tempfile::TempDir,
     ) -> (AppState, std::path::PathBuf) {
         std::env::set_var("OCEAN_CONFIG_DIR", tmp.path());
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
         std::env::set_var("OCEAN_YOLO", "1");
-        let runtime = Arc::new(AgentRuntime::from_env().expect("fake runtime"));
+        let runtime = fake_runtime(tmp.path());
         let db_path = tmp.path().join("rooms.db");
         let store = ocean_store::SqliteRoomStore::open(&db_path).expect("file-backed store");
         let rooms = Arc::new(Mutex::new(store));
@@ -24341,6 +24500,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper can you summarize the plan?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -24597,6 +24757,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper status?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -24717,6 +24878,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper status?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -26355,8 +26517,7 @@ esac
     /// `titles.db` under `dir` (so a reopen test can prove durability), with an
     /// in-memory rooms store and fake runtime. Returns the state.
     fn escrow_state_with_titles_db(dir: &std::path::Path) -> AppState {
-        std::env::set_var("OCEAN_MODEL", "fake-ok");
-        let runtime = Arc::new(AgentRuntime::from_env().expect("fake runtime"));
+        let runtime = fake_runtime(dir);
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         // Team-platform P2: every local human join/post is authored as the
         // daemon owner. Fixtures speak as "john" unless a test re-seeds it.
@@ -28718,6 +28879,7 @@ esac
                 author_kind: RoomParticipantKind::Human,
                 body: "@dana what did you think?".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -28899,6 +29061,7 @@ esac
             persistent_rooms::room_board(State(state.clone()), Path("board-fixture".into())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["board"]["cards"]["card-1"]["title"], "Ship the fix");
+        assert_eq!(value["last_seq"], 1);
         let (status, _) = persistent_rooms::room_board(State(state), Path("absent".into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -34130,17 +34293,20 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 194 = 158 (through local background Ollama preloading, #1026) plus
+        // 207 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
         // eight owner routes for connected devices, the five routes of
-        // session_inspect, the tool server list, GET /v1/host-sessions, the list of
-        // running turns with the route that takes an entry off it, the two message
-        // reads, the two message cancels and the two undo routes.
+        // session_inspect, the tool server list with the six routes that
+        // reload, test and sign in to tool servers, GET /v1/host-sessions, the
+        // list of running turns with the route that takes an entry off it, the
+        // two message reads, the two message cancels, the three routes of jobs,
+        // the two undo routes, the one that discards a refused room message, the
+        // two of an agent's renewal and the list of hooks.
         assert_eq!(
             banner.len(),
-            194,
+            207,
             "route baseline changed; review the manifest"
         );
 
@@ -34318,6 +34484,7 @@ esac
         "PUT /v1/rooms/persistent/{key}/prefs",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "POST /v1/rooms/persistent/{key}/outbox/discard",
         "POST /v1/rooms/{room_id}/livekit-token",
     ];
 

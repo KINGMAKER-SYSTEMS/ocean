@@ -83,9 +83,14 @@ pub struct SettingsProblem {
 }
 
 impl SettingsProblem {
-    /// These count from the next turn, all other settings from the next start.
+    /// These count from the next turn, as hooks do, and all other settings from the
+    /// next start.
     pub fn is_about_tool_servers(&self) -> bool {
         ["mcp", MCP_SERVER].contains(&self.section.as_str())
+    }
+
+    pub(crate) fn is_about_hooks(&self) -> bool {
+        self.section == "hooks" || self.section.starts_with("hooks.")
     }
 }
 
@@ -168,7 +173,7 @@ impl Settings {
         let problem = self.problems.iter().find(|problem| problem.refuses_turns)?;
         Some(format!(
             "No turn starts, because a hook that must be able to stop one is not in effect. \
-             {problem}. Correct ocean.toml and restart Ocean."
+             {problem}. Correct ocean.toml."
         ))
     }
 
@@ -181,10 +186,9 @@ impl Settings {
 
     /// What keeps an entry of `[hooks]`, or all of them under a misspelled name,
     /// from doing what the owner wrote.
-    pub(crate) fn hook_problems(&self) -> Vec<SettingsProblem> {
+    pub fn hook_problems(&self) -> Vec<SettingsProblem> {
         let about_hooks = |problem: &&SettingsProblem| {
-            let section = problem.section.as_str();
-            [FILE, TOP_LEVEL, "hooks"].contains(&section) || section.starts_with("hooks.")
+            [FILE, TOP_LEVEL].contains(&problem.section.as_str()) || problem.is_about_hooks()
         };
         self.problems.iter().filter(about_hooks).cloned().collect()
     }
@@ -278,7 +282,7 @@ impl<'d> Reader<'d> {
         let servers = self.occurrences(MCP_SERVER, ["name"]);
         let mcp = self.servers(&servers);
         let roots = self.occurrences(PROJECT_COMPATIBILITY, ["root"]);
-        let grants = self.list(PROJECT_COMPATIBILITY, |_, grant: &ProjectCompatibility| {
+        let grants = self.list(PROJECT_COMPATIBILITY, |grant: &ProjectCompatibility| {
             grant.validate()?;
             ensure!(
                 roots.get(&[grant.root.to_str()]) == Some(&1),
@@ -288,7 +292,7 @@ impl<'d> Reader<'d> {
         });
         let approvals = self.occurrences(PROJECT_MCP, ["root", "name"]);
         let mut per_root = HashMap::new();
-        let project_mcp = self.list(PROJECT_MCP, |_, approval: &ProjectMcpApproval| {
+        let project_mcp = self.list(PROJECT_MCP, |approval: &ProjectMcpApproval| {
             approval.validate()?;
             let name = Some(approval.name.as_str());
             ensure!(
@@ -316,7 +320,7 @@ impl<'d> Reader<'d> {
             Ok(())
         });
 
-        let guarded = |_: &Item, path: &String| {
+        let guarded = |path: &String| {
             ensure!(
                 Path::new(path).is_absolute() || path.starts_with("~/"),
                 "must be an absolute or ~/ path"
@@ -324,11 +328,7 @@ impl<'d> Reader<'d> {
             Ok(())
         };
         DaemonConfig {
-            hooks: HooksConfig {
-                stop: self.hooks(HookEvent::Stop),
-                turn_end: self.hooks(HookEvent::TurnEnd),
-                notification: self.hooks(HookEvent::Notification),
-            },
+            hooks: HooksConfig::from(HookEvent::ALL.map(|event| (event, self.hooks(event)))),
             voice: self.voice(),
             roles: self.map("roles"),
             provider_round_timeout_secs: self.map("provider_round_timeout_secs"),
@@ -386,13 +386,7 @@ impl<'d> Reader<'d> {
                 self.check_table(&section, entry, &HookCommand::SETTINGS);
             }
         }
-        self.list(&section, |entry, hook: &HookCommand| {
-            ensure!(
-                !has_rule("", entry),
-                "this Ocean cannot enforce `{ON_FAILURE}`"
-            );
-            hook.validate(event)
-        })
+        self.list(&section, |hook: &HookCommand| hook.validate(event))
     }
 
     fn voice(&mut self) -> VoiceSection {
@@ -486,10 +480,10 @@ impl<'d> Reader<'d> {
     fn list<T: DeserializeOwned>(
         &mut self,
         section: &str,
-        mut check: impl FnMut(&Item, &T) -> Result<()>,
+        mut check: impl FnMut(&T) -> Result<()>,
     ) -> Vec<T> {
         self.items(section)
-            .filter_map(|entry| self.read(section, entry, |value| check(entry, value)))
+            .filter_map(|entry| self.read(section, entry, &mut check))
             .collect()
     }
 
@@ -618,6 +612,7 @@ fn plain(message: &str) -> String {
     let expected = match expected {
         "a sequence" => "a list",
         "u64" | "usize" => "a whole number",
+        "a nonzero u16" => "a whole number from 1 to 65535",
         "a nonzero u32" => "a whole number above 0",
         table if table.starts_with("struct ") => "a table",
         expected => expected,
@@ -656,7 +651,10 @@ protect = ["/srv/data"]
     /// The settings of [`GOOD`] are in effect.
     fn assert_good(settings: &Settings) {
         let config = &settings.config;
-        assert_eq!(config.hooks.stop[0].command, "/opt/tell");
+        assert_eq!(
+            config.hooks.commands_for(HookEvent::Stop)[0].command,
+            "/opt/tell"
+        );
         assert_eq!(config.mcp.server[0].name, "notes");
         assert_eq!(config.role_model("fast"), Some("deepseek/deepseek-chat"));
         assert_eq!(config.delete_guard.protect, ["/srv/data"]);
@@ -728,19 +726,25 @@ match = ["silent"]
 "#,
         );
         assert_eq!(settings.problems, []);
-        let end = &settings.config.hooks.turn_end[0];
+        let end = &settings.config.hooks.commands_for(HookEvent::TurnEnd)[0];
         assert_eq!(end.name.as_deref(), Some("tell-me"));
         assert_eq!(end.matches, ["failed", "completed"]);
         assert_eq!(end.kinds.len(), 2);
         assert_eq!((end.min_secs, end.timeout_secs), (60, 60));
         assert_eq!(end.env, ["TOKEN"]);
-        assert_eq!(settings.config.hooks.notification[0].matches, ["silent"]);
+        assert_eq!(
+            settings.config.hooks.commands_for(HookEvent::Notification)[0].matches,
+            ["silent"]
+        );
     }
 
     #[test]
     fn a_misspelled_hook_setting_is_shown_and_the_hook_still_runs() {
         let settings = parsed("[[hooks.TurnEnd]]\ncommand = \"tell\"\nmin_sec = 60\n");
-        assert_eq!(settings.config.hooks.turn_end.len(), 1);
+        assert_eq!(
+            settings.config.hooks.commands_for(HookEvent::TurnEnd).len(),
+            1
+        );
         let [problem] = &settings.problems[..] else {
             panic!("{:?}", settings.problems);
         };
@@ -760,7 +764,11 @@ match = ["silent"]
         assert!(settings.config.browser.is_some());
         assert!(settings.config.voice.tts.is_some());
         assert!(settings.config.titles.unwrap().automatic);
-        assert!(settings.config.hooks.stop.is_empty());
+        assert!(settings
+            .config
+            .hooks
+            .commands_for(HookEvent::Stop)
+            .is_empty());
         assert!(settings.config.mcp.server.is_empty());
         assert!(settings.config.web_search.is_none());
     }
@@ -996,7 +1004,11 @@ server = "typed"
 
         let settings = folders.start_with("[roles]\nfast = 'other'");
         assert_eq!(settings.problems, []);
-        assert!(settings.config.hooks.stop.is_empty());
+        assert!(settings
+            .config
+            .hooks
+            .commands_for(HookEvent::Stop)
+            .is_empty());
         // A file that is gone is not a broken one.
         fs::remove_file(folders.config().join(FILE)).unwrap();
         assert!(folders.start().config.roles.is_empty());
@@ -1019,7 +1031,11 @@ server = "typed"
         fs::create_dir(&other).unwrap();
         fs::write(other.join(FILE), "[roles").unwrap();
         let settings = Settings::load_and_keep(&other, Some(&state));
-        assert!(settings.config.hooks.stop.is_empty());
+        assert!(settings
+            .config
+            .hooks
+            .commands_for(HookEvent::Stop)
+            .is_empty());
     }
 
     #[test]

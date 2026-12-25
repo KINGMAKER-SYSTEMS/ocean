@@ -262,6 +262,9 @@ pub struct SessionContext {
     pub mutation_sink: Option<crate::types::SharedMutationSink>,
     /// What `read` can open by an address besides artifacts, such as `skill://`.
     pub resources: crate::tools::resource_uri::ResourceRegistry,
+    /// Set when this chat can have jobs. `jobs` is offered then, and `bash` runs its
+    /// commands as jobs if this turn may have some.
+    pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
 }
 
 impl std::fmt::Debug for SessionContext {
@@ -279,6 +282,7 @@ impl std::fmt::Debug for SessionContext {
             .field("context_window", &self.context_window)
             .field("mutation_sink", &self.mutation_sink.is_some())
             .field("resources", &self.resources)
+            .field("jobs", &self.jobs.is_some())
             .finish()
     }
 }
@@ -311,6 +315,7 @@ impl Default for SessionContext {
             context_window: None,
             mutation_sink: None,
             resources: Default::default(),
+            jobs: None,
         }
     }
 }
@@ -537,6 +542,9 @@ impl CapabilityProvider for BuiltinProvider {
                         if ctx.artifacts {
                             bash = bash.with_artifacts(self.artifacts_for(session_id));
                         }
+                        if let Some(jobs) = ctx.jobs.as_ref().filter(|jobs| jobs.runs_commands()) {
+                            bash = bash.with_jobs(jobs.clone());
+                        }
                         // Minimizer M2: the additive argv mode is offered only
                         // under the default-off minimization gate, so every
                         // other turn keeps the exact legacy schema.
@@ -624,6 +632,9 @@ impl CapabilityProvider for BuiltinProvider {
                     }
                     _ => {}
                 }
+            }
+            if let Some(jobs) = &ctx.jobs {
+                tools.push(Arc::new(crate::tools::jobs::JobsTool::new(jobs.clone())));
             }
             // Hashline profile: offer the content-anchored edit tool, sharing the
             // same session snapshot store `read` records into.
@@ -941,6 +952,9 @@ impl AgentTool for SpillingTool {
     fn concurrency(&self) -> crate::types::Concurrency {
         self.inner.concurrency()
     }
+    fn concurrency_for(&self, args: &Value) -> crate::types::Concurrency {
+        self.inner.concurrency_for(args)
+    }
     fn writes_files(&self) -> bool {
         self.inner.writes_files()
     }
@@ -980,10 +994,10 @@ impl AgentTool for SpillingTool {
         // Minimizer M2 identity comes only from the already-authorized direct
         // argv or a strictly tokenized simple single-command string, derived
         // before the single inner execution without altering how bash runs.
-        let invocation = self
+        let filter = self
             .minimization
             .as_ref()
-            .and_then(|_| crate::output_economy::invocation_for_args(&args));
+            .map(|budget| (budget, crate::output_economy::Filter::for_args(&args)));
         let mut result = self
             .inner
             .execute_reporting(tool_call_id, args, progress)
@@ -1010,9 +1024,9 @@ impl AgentTool for SpillingTool {
             .iter()
             .any(|c| matches!(c, Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES));
         if !oversized {
-            if let (Some(budget), Some(invocation)) = (&self.minimization, &invocation) {
+            if let Some((budget, filter)) = &filter {
                 if let Some(projection) =
-                    crate::output_economy::project(invocation, &result, &self.store, budget)
+                    crate::output_economy::project(filter, &result, &self.store, budget)
                 {
                     return Ok(ToolExecutionResult::with_projection(result, projection));
                 }
@@ -1122,6 +1136,7 @@ mod tests {
             context_window: None,
             mutation_sink: None,
             resources: Default::default(),
+            jobs: None,
         }
     }
 
@@ -1620,6 +1635,7 @@ mod tests {
             context_window: None,
             mutation_sink: None,
             resources: Default::default(),
+            jobs: None,
         };
         let got = provider.tools(&no_sess).await;
         let wait = got
@@ -1685,6 +1701,7 @@ mod tests {
             context_window: None,
             mutation_sink: None,
             resources: Default::default(),
+            jobs: None,
         };
         let got = provider.tools(&no_sess).await;
         let tool = got
