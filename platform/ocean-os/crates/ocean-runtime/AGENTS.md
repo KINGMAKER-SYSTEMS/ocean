@@ -214,8 +214,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
   byte paging through `read artifact://<id>` recovers the exact original
-  traversal without rerunning it. Preview rows are bounded separately from
-  capture (grep recovery keeps unclipped rows). Only complete captures within
+  traversal without rerunning it. A pattern can match millions of lines, so
+  render no record that is neither shown nor captured; it is only counted.
+  Preview rows are bounded separately from capture (grep recovery keeps
+  unclipped rows). Only complete captures within
   the artifact quota receive a full-output link. Walk failures and exhausted
   sorting/capture quotas report incomplete output; grep's original ignored,
   binary and oversized-file exclusions still define its search scope.
@@ -647,8 +649,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
-  `real_folder` test replays a private list of searches; keep that list out of
-  the repository.
+  `real_folder` test replays a private list of searches and gives a cause for
+  every line that only one engine finds; keep that list out of the repository.
+  To measure speed, use a release build and repeat a search in the list: the
+  first run fills the file cache.
 
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
