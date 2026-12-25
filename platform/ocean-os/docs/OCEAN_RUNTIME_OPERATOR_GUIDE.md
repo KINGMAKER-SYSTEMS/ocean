@@ -358,7 +358,8 @@ curl -s http://127.0.0.1:4780/health | jq .settings_problems
 ```
 
 The list never quotes the file. It is from the last start, except that problems
-with `mcp.server` and `hooks` are those the last turn found. `[]` means that everything
+with `mcp.server` are those the last turn found, and problems with `hooks` those that
+the last turn or the last `GET /v1/hooks` found. `[]` means that everything
 is in effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
@@ -596,8 +597,10 @@ ocean extension list [--project-id UUID]
 ocean extension status ID
 ocean extension install|trust|enable|disable|update|remove ...
 ocean extension init|validate|inspect|doctor ...
+ocean hooks list|log
 ocean hooks add tell-me
 ocean hooks remove <name>
+ocean hooks test <name> [--with JSON]
 ```
 
 See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
@@ -1236,6 +1239,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
+GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
 POST   /v1/mcp/reload                     read ocean.toml, try the servers that are not ready, answer the list (X-Ocean-Operator)
 POST   /v1/mcp/servers/{name}/test        have a tool server list its tools now (X-Ocean-Operator)

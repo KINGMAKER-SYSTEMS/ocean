@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context};
@@ -19,10 +20,12 @@ mod answer;
 mod matching;
 pub mod payload;
 mod process;
+mod record;
 
 pub use answer::cut;
-use answer::Said;
 use payload::{EndReason, Outcome, Payload, Source, Trigger, Waiting};
+pub use process::Finished;
+pub use record::{Failure, HookRun, RunResult};
 
 /// Default timeout for one hook command.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
@@ -128,6 +131,17 @@ pub struct HooksConfig(BTreeMap<HookEvent, Vec<HookCommand>>);
 impl HooksConfig {
     pub fn commands_for(&self, event: HookEvent) -> &[HookCommand] {
         self.0.get(&event).map_or(&[], Vec::as_slice)
+    }
+
+    /// The hooks of an event, each with what a message calls it. A hook without a name
+    /// has its place in the list, because everybody who follows the chat can read a
+    /// message and the command is not for them.
+    pub fn labelled(&self, event: HookEvent) -> impl Iterator<Item = (String, &HookCommand)> {
+        let hooks = (1..).zip(self.commands_for(event));
+        hooks.map(move |(place, hook)| {
+            let place = || format!("{}#{place}", event.as_str());
+            (hook.name.clone().unwrap_or_else(place), hook)
+        })
     }
 }
 
@@ -286,11 +300,6 @@ impl HookCommand {
         Ok(())
     }
 
-    /// What a message calls the hook.
-    pub fn label(&self) -> &str {
-        self.name.as_deref().unwrap_or(&self.command)
-    }
-
     /// The file to start. A path that depends on the working directory could
     /// start a file of the project.
     fn program(&self) -> anyhow::Result<PathBuf> {
@@ -342,20 +351,27 @@ pub struct Verdict {
     pub ask: Option<String>,
     /// What the model should know.
     pub context: Vec<String>,
-    /// What went wrong or has no effect.
+    /// What went wrong or has no effect. This can quote what a program printed, so it is
+    /// for the owner; a [`HookRun`] is for everybody.
     pub reports: Vec<String>,
+    /// Every hook that ran, in the order of the file.
+    pub runs: Vec<HookRun>,
 }
 
 impl Verdict {
-    fn add(&mut self, hook: &HookCommand, event: HookEvent, said: anyhow::Result<Said>) {
-        let label = hook.label();
-        let said = said.unwrap_or_else(|error| {
-            let report = format!("hook `{label}` failed: {error:#}");
-            self.reports.push(report.clone());
-            if hook.on_failure == OnFailure::Block {
-                self.block.get_or_insert(report);
-            }
-            Said::default()
+    /// Take in what came of one hook.
+    fn add(&mut self, label: String, hook: &HookCommand, payload: &Payload, trial: &Trial) {
+        let event = payload.news.event();
+        let said = match &trial.finished {
+            Ok(finished) => answer::read(hook, event, finished),
+            Err(failure) => Err(failure.clone()),
+        };
+        let mut failure = None;
+        let mut said = said.unwrap_or_else(|failed| {
+            self.reports
+                .push(format!("hook `{label}` failed: {failed}"));
+            failure = Some(failed.what);
+            answer::Said::default()
         });
         // The model takes the words of a `Stop` hook for its next task.
         let explained = |reason: String| match reason.as_str() {
@@ -363,46 +379,86 @@ impl Verdict {
             "" => format!("hook `{label}` gave no reason"),
             _ => format!("hook `{label}`: {reason}"),
         };
-        let stops = said.block.filter(|reason| {
+        let stops = said.block.take().filter(|reason| {
             // Without words there is nothing to go on with.
             event != HookEvent::Stop || !reason.is_empty()
         });
-        if self.block.is_none() {
-            self.block = stops.map(explained);
+        if stops.is_some() && event == HookEvent::SessionStart {
+            said.ignored.push("the chat not to start".into());
         }
-        if self.ask.is_none() {
-            self.ask = said.ask.map(explained);
-        }
+        let block = match &failure {
+            Some(failure) if hook.on_failure == OnFailure::Block => {
+                Some(format!("hook `{label}` failed: {failure}"))
+            }
+            _ => stops.map(explained),
+        };
+        let ask = said.ask.map(explained);
+        let prevents = event.can_block() || event == HookEvent::Stop;
+        let result = match (&block, &ask, &failure) {
+            (Some(_), ..) if prevents => RunResult::Blocked,
+            (_, Some(_), _) => RunResult::Asked,
+            (_, _, Some(_)) => RunResult::Failed,
+            _ => RunResult::Passed,
+        };
+        self.block = self.block.take().or(block);
+        self.ask = self.ask.take().or(ask);
         self.context.extend(said.context);
-        let ignored = said.ignored.into_iter();
+        let ignored = said.ignored.iter();
         self.reports.extend(
             ignored.map(|what| format!("hook `{label}` asks for {what}: this has no effect")),
         );
+        let subject = payload.news.subjects()[0];
+        self.runs.push(HookRun {
+            hook: label,
+            event,
+            subject: (!subject.is_empty()).then(|| subject.to_owned()),
+            result,
+            failure,
+            ignored: said.ignored,
+            took_ms: u64::try_from(trial.took.as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+}
+
+/// How the program of a hook did.
+struct Trial {
+    finished: Result<Finished, Failure>,
+    took: Duration,
+}
+
+async fn start(hook: &HookCommand, payload: &Payload) -> Trial {
+    let json = serde_json::to_vec(payload).expect("a payload has only text for keys");
+    let started = Instant::now();
+    let finished = process::run(hook, payload.news.event(), &payload.about.cwd, &json).await;
+    Trial {
+        finished,
+        took: started.elapsed(),
     }
 }
 
 /// Run the hooks that are for this, side by side.
 pub async fn run(config: &HooksConfig, payload: &Payload) -> Verdict {
-    let event = payload.news.event();
     let mut verdict = Verdict::default();
-    let hooks = config.commands_for(event).iter();
-    let hooks: Vec<_> = hooks.filter(|hook| hook.wants(payload)).collect();
-    if hooks.is_empty() {
-        return verdict;
-    }
-    let json = serde_json::to_vec(payload).expect("a payload has only text for keys");
-    let runs = hooks.into_iter().map(|hook| {
-        let json = &json;
-        async move {
-            let finished = process::run(hook, event, &payload.about.cwd, json).await;
-            let said = finished.and_then(|finished| answer::read(hook, event, finished));
-            (hook, said)
-        }
-    });
-    for (hook, said) in join_all(runs).await {
-        verdict.add(hook, event, said);
+    let hooks = config.labelled(payload.news.event());
+    let runs = hooks.filter(|(_, hook)| hook.wants(payload));
+    let runs = runs.map(|(label, hook)| async move { (label, hook, start(hook, payload).await) });
+    for (label, hook, trial) in join_all(runs).await {
+        verdict.add(label, hook, payload, &trial);
     }
     verdict
+}
+
+/// Run one hook for this, whatever its filters say, to see what comes of it: how its
+/// program ended, if it did, and what Ocean would do.
+pub async fn try_out(
+    label: String,
+    hook: &HookCommand,
+    payload: &Payload,
+) -> (Option<Finished>, Verdict) {
+    let trial = start(hook, payload).await;
+    let mut verdict = Verdict::default();
+    verdict.add(label, hook, payload, &trial);
+    (trial.finished.ok(), verdict)
 }
 
 #[cfg(test)]

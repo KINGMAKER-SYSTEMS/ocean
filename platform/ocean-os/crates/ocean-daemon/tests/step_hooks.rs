@@ -6,6 +6,7 @@ mod fixture_daemon;
 use std::{path::Path, time::Duration};
 
 use fixture_daemon::{fixture_root, start, Daemon};
+use futures::StreamExt as _;
 use serde_json::{json, Value};
 
 /// A daemon that skips every approval. Its fake model writes one file.
@@ -121,4 +122,91 @@ async fn a_hook_refuses_a_tool_or_has_a_person_asked_when_nothing_else_would() {
     assert_eq!(session["last_turn_status"], "failed");
     let why = session["last_turn_error"].as_str().unwrap();
     assert!(why.contains("hook `check`: not today"), "{why}");
+}
+
+#[tokio::test]
+async fn followers_see_that_a_hook_failed_and_not_what_it_runs_or_prints() {
+    let home = tempfile::tempdir().unwrap();
+    let root = &fixture_root(&home);
+    let settings = "[[hooks.PreToolUse]]\ncommand = '/bin/sh'\n\
+                    args = ['-c', 'echo canary >&2; exit 3']\non_failure = 'block'\n\
+                    [[hooks.Stop]]\ncommand = '/opt/canary'\n";
+    let daemon = start_that_skips(root, settings).await;
+    let listed = daemon.get("/v1/hooks").await.unwrap();
+    assert_eq!(
+        listed,
+        json!({
+            "hooks": [
+                {
+                    "event": "PreToolUse", "name": "PreToolUse#1", "match": [],
+                    "on_failure": "block", "enabled": true,
+                },
+                {
+                    "event": "Stop", "name": "Stop#1", "match": [],
+                    "on_failure": "continue", "enabled": true,
+                },
+            ],
+            "settings_problems": [],
+            "runs": [],
+        })
+    );
+
+    let url = format!("{}/v1/agent/events?all=1", daemon.base);
+    let stream = daemon.client.get(url).send().await.unwrap();
+    let mut stream = stream.error_for_status().unwrap().bytes_stream();
+    let turn = start_turn(&daemon, root).await;
+    let mut events = String::new();
+    let read = async {
+        while !events.contains("event: turn_finished") && !events.contains("event:turn_finished") {
+            let piece = stream.next().await.expect("the stream goes on").unwrap();
+            events += &String::from_utf8_lossy(&piece);
+        }
+    };
+    let limit = Duration::from_secs(25);
+    let read = tokio::time::timeout(limit, read).await;
+    assert!(read.is_ok(), "{events}");
+    let shown = events.lines().filter_map(|line| {
+        let event: Value = serde_json::from_str(line.strip_prefix("data:")?).ok()?;
+        (event["type"] == "hook_ran").then_some(event)
+    });
+    let shown: Vec<_> = shown.collect();
+    let event = |hook: &str, event: &str, result: &str, message: &str| {
+        json!({
+            "type": "hook_ran",
+            "session_id": turn["session_id"],
+            "turn_id": turn["turn_id"],
+            "hook": hook,
+            "event": event,
+            "result": result,
+            "message": message,
+        })
+    };
+    let expected = [
+        event(
+            "PreToolUse#1",
+            "PreToolUse",
+            "blocked",
+            "Hook `PreToolUse#1` stopped Write: it exited with status 3",
+        ),
+        event(
+            "Stop#1",
+            "Stop",
+            "failed",
+            "Hook `Stop#1` for Stop failed: it did not start",
+        ),
+    ];
+    assert_eq!(shown, expected, "{events}");
+
+    let session = ended(&daemon, &turn).await;
+    let listed = daemon.get("/v1/hooks").await.unwrap();
+    let runs = listed["runs"].as_array().unwrap();
+    let results: Vec<_> = runs.iter().map(|run| &run["result"]).collect();
+    assert_eq!(results, ["blocked", "failed"]);
+    assert_eq!(runs[0]["session_id"], turn["session_id"]);
+    assert_eq!(runs[0]["subject"], "Write");
+    let log = std::fs::read_to_string(root.join("daemon.log")).unwrap();
+    assert!(log.contains("a hook failed"), "{log}");
+    for text in [events, session.to_string(), listed.to_string(), log] {
+        assert!(!text.contains("canary"), "{text}");
+    }
 }

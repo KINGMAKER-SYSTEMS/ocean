@@ -152,6 +152,7 @@ mod filesystem;
 mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
+mod hooks;
 /// Daemon-wide Host allowlist against DNS rebinding.
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
@@ -1070,6 +1071,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/mcp/reload", post(tool_servers::reload))
         .route("/v1/mcp/servers/{name}/test", post(tool_servers::test))
@@ -2314,6 +2316,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/hooks",
         "GET /v1/mcp/servers",
         "POST /v1/mcp/reload",
         "POST /v1/mcp/servers/{name}/test",
@@ -2529,6 +2532,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/hooks",
             "GET /v1/mcp/servers",
             "POST /v1/mcp/reload",
             "POST /v1/mcp/servers/{name}/test",
@@ -7970,6 +7974,22 @@ pub(crate) async fn agent_turn_admission(
                         ahead,
                     });
                 }
+                AgentEvent::HookRan {
+                    hook,
+                    event,
+                    result,
+                    message,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::HookRan {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        hook,
+                        event,
+                        result,
+                        message,
+                    });
+                }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     if delta.is_empty() {
                         continue;
@@ -12012,6 +12032,7 @@ mod tests {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }

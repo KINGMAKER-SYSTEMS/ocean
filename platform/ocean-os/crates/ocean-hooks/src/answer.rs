@@ -1,11 +1,10 @@
 //! What a hook says with its exit code and its output. The rules are those of
 //! Claude Code: exit code 2 stops the action, and so does JSON that asks for it.
 
-use anyhow::{bail, ensure, Context as _};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{process::Finished, HookCommand, HookEvent, OnFailure};
+use crate::{Failure, Finished, HookCommand, HookEvent, OnFailure};
 
 /// The most of one text that a hook can add to a chat, in bytes.
 const MAX_TEXT: usize = 8 * 1024;
@@ -79,8 +78,8 @@ enum Permission {
 pub(crate) fn read(
     hook: &HookCommand,
     event: HookEvent,
-    finished: Finished,
-) -> anyhow::Result<Said> {
+    finished: &Finished,
+) -> Result<Said, Failure> {
     let Finished {
         status,
         stdout,
@@ -88,13 +87,12 @@ pub(crate) fn read(
     } = finished;
     let stdout = stdout.trim();
     let stderr = cut(stderr.trim(), MAX_TEXT);
-    let failure = || {
-        let separator = if stderr.is_empty() { "" } else { ": " };
-        format!("exited with status {status}{separator}{stderr}")
-    };
+    let failure = || Failure::exited(*status, &stderr);
     if event.only_tells() {
-        ensure!(status.success(), failure());
-        return Ok(Said::default());
+        return match status.success() {
+            true => Ok(Said::default()),
+            false => Err(failure()),
+        };
     }
 
     let printed = (stdout.starts_with('{') && stdout.ends_with('}'))
@@ -108,7 +106,9 @@ pub(crate) fn read(
             ..Said::default()
         }),
         (Some(0), Some(output)) => {
-            let output = output.context("it printed JSON that is no answer to this event")?;
+            let output = output.map_err(|error| {
+                Failure::new("it printed JSON that is no answer to this event", error)
+            })?;
             Ok(output.said(event))
         }
         (Some(2), printed) => {
@@ -116,7 +116,7 @@ pub(crate) fn read(
             let lost = stderr.to_lowercase();
             let lost = lost.contains("no such file") || lost.contains("can't open");
             if event == HookEvent::Stop && stdout.is_empty() && lost {
-                bail!(failure());
+                return Err(failure());
             }
             let output = printed.and_then(Result::ok).unwrap_or_default();
             let goes_on = event == HookEvent::Stop && output.r#continue == Some(false);
@@ -127,7 +127,7 @@ pub(crate) fn read(
             Ok(said)
         }
         (_, Some(Ok(output))) if hook.on_failure == OnFailure::Continue => Ok(output.said(event)),
-        _ => bail!(failure()),
+        _ => Err(failure()),
     }
 }
 

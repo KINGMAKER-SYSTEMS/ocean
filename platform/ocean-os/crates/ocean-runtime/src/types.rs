@@ -904,6 +904,15 @@ pub enum AgentEvent {
         /// or the queue folder is shared across users.
         ahead: Option<String>,
     },
+    /// A hook that the turn waited for stopped something or failed. `message` says so
+    /// in one line, without what the hook runs or printed.
+    HookRan {
+        session_id: Option<String>,
+        hook: String,
+        event: String,
+        result: String,
+        message: String,
+    },
     /// The agent wants the client to mount or update an interactive component.
     /// Clients maintain a component registry per session.
     Render {
@@ -971,6 +980,7 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -1012,6 +1022,7 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }

@@ -5403,6 +5403,9 @@ impl Component for ChatComponent {
                         model: effective.clone(),
                     });
                 }
+                AgentTurnEvent::HookRan { message, .. } => {
+                    self.turns.push(Turn::Notice(sanitize_line(message)));
+                }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
                 // degraded link look like a hung agent.
@@ -9280,6 +9283,32 @@ mod tests {
             turn_id: AgentTurnId(Uuid::nil()),
             delta: delta.to_string(),
         }))
+    }
+
+    #[test]
+    fn a_hook_that_stopped_something_gets_one_line_beside_the_reply() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&text_delta("Before."));
+        chat.update(&Action::AgentEvent(Box::new(AgentTurnEvent::HookRan {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            hook: "block-rm".into(),
+            event: "PreToolUse".into(),
+            result: "blocked".into(),
+            message: "Hook `block-rm` stopped\nBash".into(),
+        })));
+        chat.update(&text_delta("After."));
+
+        let [Turn::Assistant(before), Turn::Notice(line), Turn::Assistant(after)] = &chat.turns[..]
+        else {
+            panic!("the line stands between two parts of the reply");
+        };
+        assert_eq!((&**before, &**after), ("Before.", "After."));
+        assert!(line.starts_with("Hook `block-rm` stopped"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]

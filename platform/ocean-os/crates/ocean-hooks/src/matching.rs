@@ -62,7 +62,8 @@ pub(crate) fn check(patterns: &[String], known: Option<&[&str]>) -> anyhow::Resu
 }
 
 impl HookCommand {
-    pub(crate) fn wants(&self, payload: &Payload) -> bool {
+    /// Whether it runs for this.
+    pub fn wants(&self, payload: &Payload) -> bool {
         let subjects = payload.news.subjects();
         let fits = |pattern: &String| {
             // One that cannot be read was refused with the settings.

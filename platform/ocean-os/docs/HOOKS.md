@@ -45,10 +45,14 @@ args = ["notify"]
 kinds = ["chat", "foreman"]
 ```
 
-## Stop a command
+## Write a hook
 
-This is the example from Claude Code's documentation, unchanged, as
-`~/hooks/block-rm.sh`. It needs `jq`.
+A hook reads JSON on stdin and answers with its exit code and what it prints. This one
+stops a command. It is the example from Claude Code's documentation, unchanged. It needs
+`jq`.
+
+1. Save the program as `~/hooks/block-rm.sh` and make it executable with
+   `chmod +x ~/hooks/block-rm.sh`.
 
 ```bash
 #!/bin/bash
@@ -70,6 +74,9 @@ else
 fi
 ```
 
+2. Add an entry to `ocean.toml`. It says for which [event](#events) and which tool the
+   program runs, and what happens if the program itself fails.
+
 ```toml
 [[hooks.PreToolUse]]
 name = "block-rm"
@@ -78,9 +85,74 @@ match = ["Bash"]
 on_failure = "block"
 ```
 
-The model reads the reason and goes on without the command. It counts from the next
-turn, also when no approval is asked for. A script that looks for words in a command
-stops accidents, not somebody who wants to get around it.
+3. [Test it](#test-a-hook), once with something that it lets pass and once with something
+   that it stops.
+
+```bash
+ocean hooks test block-rm
+ocean hooks test block-rm --with '{"tool_input": {"command": "rm -rf build"}}'
+```
+
+It counts from the next turn, also when no approval is asked for. The model reads the
+reason and goes on without the command, and the terminal shows "Hook `block-rm` stopped
+Bash". A script that looks for words in a command stops accidents, not somebody who wants
+to get around it.
+
+Any language will do. Read stdin to its end, print nothing but the answer to stdout, and
+be quick, because the turn waits.
+
+## Test a hook
+
+`ocean hooks list` shows what Ocean has read from `ocean.toml`, and what is wrong there.
+It calls a hook without a `name` by its event and its place, such as `Stop#1`.
+
+`ocean hooks test NAME` runs a hook now, with something made up that its settings fit. It
+shows what the hook got, printed and answered, and what Ocean would do. Nothing else
+happens: no tool runs and no model is asked. The hook itself does run, so one that sends
+an alert sends it.
+
+`--with` replaces fields of the made-up JSON, each as a whole. A hook that is there for
+several events is tested for all of them; name one with
+`--with '{"hook_event_name": "TurnEnd"}'`.
+
+The hook gets its environment from your terminal, and in a chat from the daemon. If it
+works here and not there, compare the `PATH`: an absolute path as `command` always works.
+
+## See what ran
+
+In the terminal and in editors, a line in the chat says when a hook stopped something or
+failed. It names the hook, not what the hook printed. The same failure is told once per
+turn.
+
+`ocean hooks log` shows the last 200 runs since the daemon started, the newest at the end:
+
+```text
+12-25 14:03:12  block-rm  PreToolUse Bash  stopped it  12 ms  5f0c...
+12-25 14:03:40  format  PostToolUse Edit  failed: it exited with status 127  3 ms  5f0c...
+```
+
+There you also find the hooks that nobody waits for, which have no line in the chat. A
+hook that ended because you stopped the turn is not there.
+
+`GET /v1/hooks` has the same as JSON, with the hooks and `settings_problems`. Neither it
+nor the log of the daemon ever has a command, an argument or the output of a hook. For
+those, test the hook.
+
+Clients that follow a turn get the line as an event of `GET /v1/agent/events`:
+
+```json
+{
+  "type": "hook_ran",
+  "session_id": "5f0c...",
+  "turn_id": "91be...",
+  "hook": "block-rm",
+  "event": "PreToolUse",
+  "result": "blocked",
+  "message": "Hook `block-rm` stopped Bash"
+}
+```
+
+`result` is `blocked` or `failed`. Show `message` as it is.
 
 ## Events
 
@@ -140,7 +212,7 @@ one is lost.
 | --- | --- |
 | `command` | An absolute path, a `~/` path or the name of a program on the `PATH`. A relative path is refused, because it could start a file of the project. There is no shell; for one, use `sh` with `args = ["-c", "..."]`. |
 | `args` | Its arguments. |
-| `name` | What messages and `ocean hooks remove` call it. |
+| `name` | What messages and `ocean hooks` call it. Everybody who follows the chat can read it. |
 | `match` | Run only for these. Without it, for all. See below. |
 | `projects` | Run only for turns in these folders or below them. Absolute or `~/` paths. |
 | `kinds` | Run only for `chat`, `foreman`, `factory` or `headless` sessions. |
@@ -244,6 +316,8 @@ many files at once (`action` is `rename` and `apply` is `true`).
 | `hookSpecificOutput.permissionDecision: "ask"` | A person has to allow this call, whatever is allowed otherwise. Nobody there means no. |
 | `hookSpecificOutput.additionalContext` | The model reads this, at most 8 KiB, beside the message or the result of the tool. |
 
+A reason and a context become a part of the chat, so do not put anything secret in them.
+
 A message that is stopped goes to no model, and its turn fails with `hook_blocked`. The
 model reads why a tool did not run. After a tool, there is nothing left to stop: the model
 reads the reason beside the result. From `SessionStart` and `UserPromptSubmit`, output that is
@@ -254,7 +328,7 @@ stays in the saved session.
 
 A hook never allows anything: `permissionDecision: "allow"` leaves the decision where it
 was. `updatedInput` and other fields that would change a call or its result have no effect
-either. The output of the turn says so, once.
+either. `ocean hooks log` says so.
 
 All hooks of an event run side by side. If several stop the action, the first in the file
 gives the reason.
@@ -262,8 +336,7 @@ gives the reason.
 ### When a hook fails
 
 A hook fails when it does not start, runs out of time, ends with another exit code, or
-prints JSON that cannot be read. The action goes on, and the output of the turn names the
-hook and the error.
+prints JSON that cannot be read. The action goes on, and the chat [says so](#see-what-ran).
 
 `on_failure = "block"` turns this around for `UserPromptSubmit`, `PreToolUse` and
 `PreCompact`: then only a hook that ends well lets the action go on. If such an entry has a

@@ -197,7 +197,7 @@ async fn the_added_hook_shows_the_alert() {
     );
     let told = payload(ended(Outcome::Completed), "Fix the build");
     let verdict = ocean_hooks::run(&home.config(), &told).await;
-    assert_eq!(verdict, Default::default());
+    assert_eq!(verdict.reports, Vec::<String>::new());
     let shown = fs::read_to_string(home.path().join("shown")).unwrap();
     assert!(shown.ends_with("--\nFix the build\nFinished after 2 min\n"));
 }

@@ -193,7 +193,7 @@ async fn a_refused_call_does_not_run_and_the_model_reads_why() {
         (hook("PreToolUse", "echo not here >&2; exit 2"), "not here"),
         (
             hook("PreToolUse", "exit 1") + "on_failure = 'block'\n",
-            "exited with status",
+            "it exited with status 1",
         ),
     ] {
         let fixture = Fixture::that_writes(&(answer + "match = ['Edit|Write']\n"));
@@ -516,7 +516,125 @@ async fn a_failed_hook_is_named_in_the_output_of_the_turn() {
     assert!(response.ok && fixture.wrote());
     let line = response.stderr.lines().next().unwrap();
     assert!(
-        line.starts_with("hook `check` failed: exited with"),
+        line.starts_with("hook `check` failed: it exited with status 7"),
         "{line}"
     );
+}
+
+/// Whoever follows the turn sees what a hook stopped, and the same failure once.
+#[tokio::test]
+async fn a_hook_that_stops_something_or_fails_shows_one_line_and_every_run_is_kept() {
+    let write = |id: &str| {
+        let mut call = call("write", json!({"path": "a.txt", "content": "x"}));
+        if let Content::ToolCall { id: own, .. } = &mut call {
+            *own = id.into();
+        }
+        vec![call]
+    };
+    let settings = [
+        // Without a name, and with words that nobody else may read.
+        "[[hooks.PreToolUse]]\ncommand = '/bin/sh'\n\
+         args = ['-c', 'echo canary >&2; exit 5']\n"
+            .into(),
+        hook("PreToolUse", "echo canary >&2; exit 2"),
+        "[[hooks.Stop]]\ncommand = 'true'\n".into(),
+    ];
+    let replies = vec![write("a"), write("b"), vec![Content::text("Done.")]];
+    let fixture = Fixture::new(&settings.concat(), replies);
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let control = PromptControl::yolo(true).with_event_sink(events);
+    let turn = RequestId::new_v4();
+    let mut request = fixture.request("go", None);
+    request.request_id = Some(turn);
+    let response = fixture.runtime.prompt(request, control).await;
+    assert!(response.ok, "{}", response.stderr);
+    // This goes only to whoever started the turn.
+    assert!(response.stderr.contains("status 5: canary"));
+
+    let mut shown = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        if let AgentEvent::HookRan {
+            session_id,
+            hook,
+            event,
+            result,
+            message,
+        } = event
+        {
+            assert_eq!(session_id, response.session_id.map(|id| id.to_string()));
+            assert_eq!(event, "PreToolUse");
+            shown.push((hook, result, message));
+        }
+    }
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|(hook, result, message)| (&**hook, &**result, &**message))
+        .collect();
+    let blocked = ("check", "blocked", "Hook `check` stopped Write");
+    assert_eq!(
+        shown,
+        [
+            (
+                "PreToolUse#1",
+                "failed",
+                "Hook `PreToolUse#1` for PreToolUse failed: it exited with status 5"
+            ),
+            blocked,
+            blocked,
+        ]
+    );
+
+    let hooks = fixture.runtime.hooks().await;
+    let names: Vec<_> = hooks.hooks.iter().map(|hook| &*hook.name).collect();
+    assert_eq!(names, ["PreToolUse#1", "check", "Stop#1"]);
+    let ran: Vec<_> = hooks.runs.iter().map(|it| &*it.run.hook).collect();
+    let calls = ["PreToolUse#1", "check"];
+    assert_eq!(ran, [&calls[..], &calls, &["Stop#1"]].concat());
+    for run in &hooks.runs {
+        assert_eq!(run.turn_id, turn.to_string());
+        assert!(run.at_ms > 0);
+    }
+    let written = serde_json::to_string(&hooks).unwrap();
+    for private in ["canary", "/bin/sh", "true\""] {
+        assert!(!written.contains(private), "{written}");
+    }
+}
+
+#[tokio::test]
+async fn the_newest_runs_stay_and_the_hooks_are_those_of_the_file_now() {
+    let fixture = Fixture::new("", vec![vec![Content::text("Done.")]]);
+    assert_eq!(fixture.runtime.hooks().await, Default::default());
+
+    let submit = hook("UserPromptSubmit", "exit 0");
+    fixture.settings(&format!("{submit}[[hooks.Stopp]]\ncommand = 'true'\n"));
+    assert!(fixture.prompt("go", None).await.ok);
+    let first = fixture.runtime.hooks().await;
+    assert_eq!(first.settings_problems.len(), 1);
+    let [noted] = &first.runs[..] else {
+        panic!("{first:?}");
+    };
+    let about = ocean_hooks::payload::About {
+        cwd: "/".into(),
+        session_id: "newer".into(),
+        session_title: String::new(),
+        turn_id: "turn".into(),
+        client_type: None,
+        kind: ocean_core::SessionKind::Chat,
+        agent: None,
+        model: "model".into(),
+        permission_mode: None,
+    };
+    let runs = vec![noted.run.clone(); 199];
+    let log = &fixture.runtime.turn_hooks.log;
+    log.note(&about, &runs);
+    let kept = fixture.runtime.hooks().await.runs;
+    assert_eq!((kept.len(), &kept[0]), (200, noted));
+    log.note(&about, &runs[..1]);
+    let kept = fixture.runtime.hooks().await.runs;
+    assert_eq!(kept.len(), 200);
+    assert!(kept.iter().all(|run| run.session_id == "newer"));
+
+    fixture.settings("");
+    let now = fixture.runtime.hooks().await;
+    assert!(now.hooks.is_empty() && now.settings_problems.is_empty());
 }

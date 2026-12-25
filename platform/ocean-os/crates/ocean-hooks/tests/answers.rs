@@ -8,7 +8,7 @@ use std::{path::Path, time::Duration};
 use common::{bash, ends, payload, shell};
 use ocean_hooks::{
     payload::{News, Outcome, Source, ToolUse, Trigger},
-    run, HookCommand, HookEvent, HooksConfig, OnFailure, Verdict,
+    run, try_out, HookCommand, HookEvent, HooksConfig, OnFailure, RunResult, Verdict,
 };
 use serde_json::{json, Value};
 
@@ -124,16 +124,25 @@ async fn exit_code_two_or_json_stops_the_action() {
 
 #[tokio::test]
 async fn a_failure_lets_the_action_go_on_unless_the_owner_says_otherwise() {
-    for (script, what) in [
-        ("exit 1", "exited with status"),
-        ("echo '{\"decision\": 5}'", "no answer"),
-        ("echo '{\"decision\": \"maybe\"}'", "no answer"),
-        ("sleep 60", "timed out after 1s"),
-        ("kill -9 $$", "exited with status"),
+    for (script, what, printed) in [
+        (
+            "echo a secret >&2; exit 1",
+            "exited with status 1",
+            ": a secret",
+        ),
+        ("echo '{\"decision\": 5}'", "no answer", ": invalid type"),
+        (
+            "echo '{\"decision\": \"maybe\"}'",
+            "no answer",
+            ": unknown variant `maybe`",
+        ),
+        ("sleep 60", "timed out after 1s", ""),
+        ("kill -9 $$", "ended by a signal: 9", ""),
     ] {
         for on_failure in [OnFailure::Continue, OnFailure::Block] {
             let hook = HookCommand {
                 timeout_secs: 1,
+                name: Some("check".into()),
                 on_failure,
                 ..shell(script)
             };
@@ -141,9 +150,28 @@ async fn a_failure_lets_the_action_go_on_unless_the_owner_says_otherwise() {
             let [report] = &verdict.reports[..] else {
                 panic!("{verdict:?}");
             };
-            assert!(report.contains(what), "{report}");
-            let blocks = on_failure == OnFailure::Block;
-            assert_eq!(verdict.block, blocks.then(|| report.clone()), "{script}");
+            let [ran] = &verdict.runs[..] else {
+                panic!("{verdict:?}");
+            };
+            let failure = ran.failure.as_deref().unwrap();
+            assert!(failure.contains(what), "{failure}");
+            // Only the owner reads what the program printed.
+            let public = format!("hook `check` failed: {failure}");
+            assert!(
+                report.starts_with(&format!("{public}{printed}")),
+                "{report}"
+            );
+            let notice = ran.notice().unwrap();
+            if on_failure == OnFailure::Block {
+                assert_eq!(verdict.block, Some(public));
+                assert_eq!(ran.result, RunResult::Blocked);
+                assert_eq!(notice, format!("Hook `check` stopped Bash: {failure}"));
+            } else {
+                assert_eq!(verdict.block, None);
+                assert_eq!(ran.result, RunResult::Failed);
+                let expected = format!("Hook `check` for PreToolUse failed: {failure}");
+                assert_eq!(notice, expected);
+            }
         }
     }
     let missing = HookCommand {
@@ -151,7 +179,11 @@ async fn a_failure_lets_the_action_go_on_unless_the_owner_says_otherwise() {
         ..HookCommand::new("/nowhere/at/all")
     };
     let verdict = ask_all(vec![missing], listing()).await;
-    assert!(verdict.block.unwrap().contains("/nowhere/at/all"));
+    // It has no name, and its command is not for everybody.
+    assert_eq!(
+        verdict.block.unwrap(),
+        "hook `PreToolUse#1` failed: it did not start"
+    );
     // With `block`, only a clean end can let the action go on.
     let allows = HookCommand {
         on_failure: OnFailure::Block,
@@ -264,7 +296,102 @@ async fn hooks_run_side_by_side_and_the_first_in_the_file_gives_the_reason() {
         ..hook
     });
     let verdict = ask_all(hooks.collect(), listing()).await;
-    assert_eq!(verdict.block.unwrap(), "hook `/bin/sh`: first");
+    assert_eq!(verdict.block.unwrap(), "hook `PreToolUse#1`: first");
+}
+
+#[tokio::test]
+async fn every_run_is_noted_without_what_the_hook_is_or_prints() {
+    let start = News::SessionStart {
+        source: Source::Startup,
+    };
+    let compact = News::PreCompact {
+        trigger: Trigger::Manual,
+    };
+    let ask = says(json!({"hookSpecificOutput": {
+        "permissionDecision": "ask",
+        "permissionDecisionReason": "canary"
+    }}));
+    let block = "echo canary >&2; exit 2";
+    let end = News::TurnEnd {
+        outcome: Outcome::Failed,
+        duration_ms: 1,
+    };
+    for (script, news, subject, result, notice) in [
+        ("echo canary", listing(), "Bash", RunResult::Passed, None),
+        (&*ask, listing(), "Bash", RunResult::Asked, None),
+        (
+            block,
+            listing(),
+            "Bash",
+            RunResult::Blocked,
+            Some("Hook `PreToolUse#1` stopped Bash"),
+        ),
+        (
+            block,
+            prompt(),
+            "",
+            RunResult::Blocked,
+            Some("Hook `UserPromptSubmit#1` stopped this message"),
+        ),
+        (
+            block,
+            compact,
+            "manual",
+            RunResult::Blocked,
+            Some("Hook `PreCompact#1` stopped the summary"),
+        ),
+        (
+            block,
+            stop(),
+            "",
+            RunResult::Blocked,
+            Some("Hook `Stop#1` asked the model to go on"),
+        ),
+        // There is nothing left to stop, or nothing that can be.
+        (block, after(), "Bash", RunResult::Passed, None),
+        (block, start, "startup", RunResult::Passed, None),
+        (
+            block,
+            end,
+            "failed",
+            RunResult::Failed,
+            Some("Hook `TurnEnd#1` for TurnEnd failed: it exited with status 2"),
+        ),
+    ] {
+        let event = news.event();
+        let verdict = ask_all(vec![shell(script)], news).await;
+        let [ran] = &verdict.runs[..] else {
+            panic!("{verdict:?}");
+        };
+        assert_eq!((ran.event, ran.result), (event, result), "{script}");
+        assert_eq!(ran.subject.as_deref().unwrap_or_default(), subject);
+        assert_eq!(ran.notice().as_deref(), notice);
+        let written = serde_json::to_string(ran).unwrap();
+        for private in ["canary", "/bin/sh"] {
+            assert!(!written.contains(private), "{written}");
+        }
+    }
+    let skipped = HookCommand {
+        matches: vec!["Edit".into()],
+        ..shell("exit 2")
+    };
+    assert_eq!(ask_all(vec![skipped], listing()).await, Verdict::default());
+}
+
+#[tokio::test]
+async fn trying_a_hook_runs_it_whatever_its_filters_say() {
+    let folder = tempfile::tempdir().unwrap();
+    let hook = HookCommand {
+        matches: vec!["Edit".into()],
+        enabled: false,
+        ..shell("echo out; echo no >&2; exit 2")
+    };
+    let payload = payload(listing(), folder.path());
+    let (finished, verdict) = try_out("mine".into(), &hook, &payload).await;
+    let finished = finished.unwrap();
+    assert_eq!((&*finished.stdout, &*finished.stderr), ("out\n", "no\n"));
+    assert_eq!(finished.status.code(), Some(2));
+    assert_eq!(verdict.block.as_deref(), Some("hook `mine`: no"));
 }
 
 #[tokio::test]
@@ -405,7 +532,7 @@ async fn the_published_example_works_unchanged() {
         "hook `block-rm`: Destructive command blocked by hook"
     );
     let verdict = ask_all(vec![hook], command("rm file.txt")).await;
-    assert_eq!(verdict, Verdict::default());
+    assert_eq!((verdict.block, verdict.reports), (None, NOTHING));
 }
 
 #[tokio::test]

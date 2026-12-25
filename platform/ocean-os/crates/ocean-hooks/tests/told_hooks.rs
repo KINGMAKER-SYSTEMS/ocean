@@ -183,7 +183,7 @@ async fn hooks_run_side_by_side_and_one_failure_stays_alone() {
     let warnings = tell(&config, &ended(Outcome::Completed, dir.path())).await;
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(warnings[0].contains("status") && warnings[0].contains("no"));
-    assert!(warnings[1].contains("/nowhere/at/all"));
+    assert!(warnings[1].starts_with("hook `TurnEnd#4` failed: it did not start: "));
 }
 
 #[tokio::test]

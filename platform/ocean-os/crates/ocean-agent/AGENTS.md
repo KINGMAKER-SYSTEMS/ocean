@@ -47,6 +47,11 @@ transcripts by session id.
   the model goes through `turn_notes::hook_context`, which keeps it in its frame and out
   of the transcript view. Verify with `cargo test --locked -p ocean-agent --lib -- step_hooks carry_on`
   and `cargo test --locked -p ocean-daemon --test step_hooks`.
+- `src/hook_log.rs` keeps the last 200 runs in memory, for `GET /v1/hooks`. Both kinds of
+  hooks are noted there, and `StepHooks::show` sends `AgentEvent::HookRan` for one that
+  blocked or failed. Connected devices and the log of the daemon get these, so use only
+  the fields of `ocean_hooks::HookRun`: a command, an argument or what a hook printed must
+  not get in. `Verdict::reports` can quote that, and goes only to whoever sent the prompt.
 - `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd`, `Notification` and
   `SessionEnd` hooks, always in a task of their own. A chat ends when no turn has started in
   it for `CHAT_IDLE`; the waiting chats are only in memory, and `step_hooks` tells from the

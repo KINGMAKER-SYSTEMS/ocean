@@ -28,6 +28,7 @@ use tokio::{
 use tokio_util::task::TaskTracker;
 
 use crate::{
+    hook_log::{warn, HookLog},
     session::{self, Session},
     AgentRuntime, Settings, SettingsProblem,
 };
@@ -81,6 +82,7 @@ pub(crate) struct TurnHooks {
     config_dir: PathBuf,
     state_dir: Option<PathBuf>,
     in_effect: Arc<Mutex<InEffect>>,
+    pub(crate) log: HookLog,
     running: TaskTracker,
     silence: Duration,
     /// The turns that run now.
@@ -113,6 +115,7 @@ impl TurnHooks {
                 hooks: settings.config.hooks.clone(),
                 problems: settings.hook_problems(),
             })),
+            log: HookLog::default(),
             running: TaskTracker::new(),
             silence: std::env::var("OCEAN_STUCK_SECONDS")
                 .ok()
@@ -131,6 +134,13 @@ impl TurnHooks {
         let hooks = self.clone();
         let read = spawn_blocking(move || hooks.read()).await;
         read.unwrap_or_else(|error| Err(format!("ocean.toml could not be read: {error}")))
+    }
+
+    /// [`Self::config`] for a caller that must not wait for a disk.
+    pub(crate) async fn now(&self) -> HooksConfig {
+        let hooks = self.clone();
+        let read = spawn_blocking(move || hooks.config()).await;
+        read.unwrap_or_default()
     }
 
     /// The hooks of the file as it is now, so `ocean hooks add` counts at once.
@@ -183,6 +193,7 @@ impl TurnHooks {
             return;
         };
         let hooks = self.clone();
+        let log = self.log.clone();
         let read = move || -> anyhow::Result<_> {
             let config = hooks.config();
             if config.commands_for(event).is_empty() {
@@ -191,16 +202,18 @@ impl TurnHooks {
             Ok(Some((payload(&hooks.config_dir)?, config)))
         };
         let run = async move {
-            let warnings = match spawn_blocking(read).await {
-                Ok(Ok(Some((payload, config)))) => {
-                    ocean_hooks::run(&config, &payload).await.reports
-                }
+            let (payload, config) = match spawn_blocking(read).await {
+                Ok(Ok(Some(told))) => told,
                 Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(error)) => vec![format!("{error:#}")],
+                Ok(Err(error)) => {
+                    let event = event.as_str();
+                    tracing::warn!(event, %error, "the hooks could not be told");
+                    return;
+                }
             };
-            for warning in warnings {
-                tracing::warn!(event = event.as_str(), %warning, "hook failed");
-            }
+            let runs = ocean_hooks::run(&config, &payload).await.runs;
+            log.note(&payload.about, &runs);
+            runs.iter().for_each(warn);
         };
         self.running.spawn_on(run, &runtime);
     }

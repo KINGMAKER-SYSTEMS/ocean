@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context;
 use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -14,7 +13,7 @@ use tokio::{
     time,
 };
 
-use crate::{HookCommand, HookEvent};
+use crate::{Failure, HookCommand, HookEvent};
 
 /// How long output may still arrive after the program has ended. A program that
 /// it left running can hold the pipe open for longer.
@@ -53,7 +52,8 @@ const BASIC_ENVIRONMENT: [&str; 24] = [
 ];
 
 /// How the program of a hook ended, and what it printed.
-pub(crate) struct Finished {
+#[derive(Debug)]
+pub struct Finished {
     pub status: ExitStatus,
     pub stdout: String,
     pub stderr: String,
@@ -66,7 +66,7 @@ pub(crate) async fn run(
     event: HookEvent,
     cwd: &str,
     payload: &[u8],
-) -> anyhow::Result<Finished> {
+) -> Result<Finished, Failure> {
     let finished = run_to_the_end(hook, event, cwd, payload).await;
     // A daemon that is ending kills its hooks. That is no answer, and nothing may
     // happen because of it.
@@ -79,12 +79,14 @@ async fn run_to_the_end(
     event: HookEvent,
     cwd: &str,
     payload: &[u8],
-) -> anyhow::Result<Finished> {
+) -> Result<Finished, Failure> {
     // `Stop` hooks are older than these limits: they get the whole environment
     // and may leave a program running.
     let limited = event != HookEvent::Stop;
 
-    let mut command: Command = command(hook.program()?, Purpose::Hook).into();
+    let not_started = |error: &dyn std::fmt::Display| Failure::new("it did not start", error);
+    let program = hook.program().map_err(|error| not_started(&error))?;
+    let mut command: Command = command(program, Purpose::Hook).into();
     command
         .args(&hook.args)
         .stdin(Stdio::piped())
@@ -104,7 +106,7 @@ async fn run_to_the_end(
     }
     command.env("CLAUDE_PROJECT_DIR", cwd);
 
-    let (mut child, mut group) = Group::start(&mut command).context("it did not start")?;
+    let (mut child, mut group) = Group::start(&mut command).map_err(|error| not_started(&error))?;
     let limit = Duration::from_secs(hook.timeout_secs.max(1));
 
     let mut child_stdin = child.stdin.take().expect("hook stdin is piped");
@@ -146,9 +148,13 @@ async fn run_to_the_end(
         // Without Unix sessions the group has killed nothing.
         let _ = child.start_kill();
     }
-    let status = child.wait().await.context("wait for hook")?;
+    let status = child.wait().await;
+    let status = status.map_err(|error| Failure::new("nobody saw how it ended", error))?;
     group.disarm();
-    anyhow::ensure!(in_time, "timed out after {}s", limit.as_secs());
+    if !in_time {
+        let secs = limit.as_secs();
+        return Err(Failure::new(format!("it timed out after {secs}s"), ""));
+    }
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     Ok(Finished {
         status,

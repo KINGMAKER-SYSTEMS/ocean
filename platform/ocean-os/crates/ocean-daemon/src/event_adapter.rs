@@ -54,6 +54,7 @@ pub(super) fn agent_to_ocean_event(event: AgentTurnEvent) -> Option<OceanEvent> 
         AgentTurnEvent::SurfacePatch { .. } => None,
         AgentTurnEvent::SlackCanvas { .. } => None,
         AgentTurnEvent::SteeringDelivered { .. } => None,
+        AgentTurnEvent::HookRan { .. } => None,
     }
 }
 
@@ -79,6 +80,7 @@ pub(super) fn agent_event_type_name(event: &AgentTurnEvent) -> &'static str {
         AgentTurnEvent::SurfacePatch { .. } => "surface_patch",
         AgentTurnEvent::SlackCanvas { .. } => "slack_canvas",
         AgentTurnEvent::SteeringDelivered { .. } => "steering_delivered",
+        AgentTurnEvent::HookRan { .. } => "hook_ran",
     }
 }
 
@@ -130,6 +132,17 @@ mod tests {
                     text: "also check the tests".into(),
                 },
                 "steering_delivered",
+            ),
+            (
+                AgentTurnEvent::HookRan {
+                    session_id,
+                    turn_id,
+                    hook: "block-rm".into(),
+                    event: "PreToolUse".into(),
+                    result: "blocked".into(),
+                    message: "Hook `block-rm` stopped Bash".into(),
+                },
+                "hook_ran",
             ),
             (
                 AgentTurnEvent::ThinkingDelta {

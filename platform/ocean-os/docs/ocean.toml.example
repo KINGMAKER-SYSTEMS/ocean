@@ -91,7 +91,8 @@ env = ["GITHUB_TOKEN"]
 enabled = false
 
 # Hooks run a program when something happens in a turn. docs/HOOKS.md has the
-# events, the settings and the JSON that a program gets on stdin.
+# events, the settings and the JSON that a program gets on stdin. `ocean hooks test`
+# tries one, and `ocean hooks log` shows what ran.
 # `ocean hooks add tell-me` writes entries like these for a desktop alert.
 [[hooks.TurnEnd]]
 name = "my-log"

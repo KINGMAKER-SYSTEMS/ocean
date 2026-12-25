@@ -14,17 +14,19 @@ use ocean_core::{classify_session, PermissionMode, RequestId, SessionId};
 use ocean_hooks::{
     cut,
     payload::{About, News, Payload, Source, ToolUse, Trigger},
-    HookEvent, HooksConfig, OnFailure, Verdict,
+    HookEvent, HookRun, HooksConfig, OnFailure, RunResult, Verdict,
 };
 use ocean_protocol::{Content, Message};
 use ocean_runtime::{
-    claude_code_inputs, claude_code_name, AgentError, BeforeTool, HookedCall, HookedResult,
-    ToolHooks,
+    claude_code_inputs, claude_code_name, AgentError, AgentEvent, BeforeTool, HookedCall,
+    HookedResult, ToolHooks,
 };
 use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    hook_log::{warn, HookLog},
     session::{self, Session},
     AgentRuntime, PromptControl, PromptRequest,
 };
@@ -54,8 +56,13 @@ pub(crate) struct StepHooks {
     cancel: CancellationToken,
     /// What the user message of the turn has to say for the hooks.
     context: Mutex<String>,
-    /// What went wrong, each thing once.
+    /// What went wrong, each thing once, for whoever started the turn.
     reports: Mutex<Vec<String>>,
+    log: HookLog,
+    /// Shows the turn to everybody who follows it.
+    events: Option<UnboundedSender<AgentEvent>>,
+    /// The problems that were told already, as runs without a subject and a length.
+    known: Mutex<Vec<HookRun>>,
 }
 
 fn take<T: Default>(mutex: &Mutex<T>) -> T {
@@ -63,7 +70,13 @@ fn take<T: Default>(mutex: &Mutex<T>) -> T {
 }
 
 impl StepHooks {
-    fn new(config: HooksConfig, about: About, cancel: CancellationToken) -> Self {
+    fn new(
+        config: HooksConfig,
+        about: About,
+        cancel: CancellationToken,
+        log: HookLog,
+        events: Option<UnboundedSender<AgentEvent>>,
+    ) -> Self {
         Self {
             config,
             model: Mutex::new(about.model.clone()),
@@ -72,6 +85,9 @@ impl StepHooks {
             cancel,
             context: Mutex::default(),
             reports: Mutex::default(),
+            log,
+            events,
+            known: Mutex::default(),
         }
     }
 
@@ -117,16 +133,53 @@ impl StepHooks {
             () = self.cancel.cancelled() => return None,
             verdict = ocean_hooks::run(&self.config, &payload) => verdict,
         };
+        self.log.note(&self.about, &verdict.runs);
+        for run in &verdict.runs {
+            self.show(run);
+        }
         for report in &verdict.reports {
-            self.report(event, report);
+            self.report(report);
         }
         Some(verdict)
     }
 
-    fn report(&self, event: HookEvent, report: &str) {
+    /// Tell everybody what a hook stopped, and a problem with it once. A hook that
+    /// fails for one tool fails for all of them.
+    fn show(&self, run: &HookRun) {
+        let is_problem = run.failure.is_some() || !run.ignored.is_empty();
+        let is_new = is_problem && {
+            let problem = HookRun {
+                subject: None,
+                took_ms: 0,
+                ..run.clone()
+            };
+            let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_new = !known.contains(&problem);
+            if is_new {
+                known.push(problem);
+            }
+            is_new
+        };
+        if is_new {
+            warn(run);
+        }
+        let notice = run
+            .notice()
+            .filter(|_| is_new || run.result == RunResult::Blocked);
+        if let (Some(message), Some(events)) = (notice, &self.events) {
+            let _ = events.send(AgentEvent::HookRan {
+                session_id: Some(self.about.session_id.clone()),
+                hook: run.hook.clone(),
+                event: run.event.as_str().into(),
+                result: run.result.as_str().into(),
+                message,
+            });
+        }
+    }
+
+    fn report(&self, report: &str) {
         let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
         if !reports.iter().any(|known| known == report) {
-            tracing::warn!(event = event.as_str(), %report, "a hook did not do what it should");
             reports.push(report.to_owned());
         }
     }
@@ -146,12 +199,11 @@ impl StepHooks {
         prompt: &str,
         outside: Option<&str>,
     ) -> anyhow::Result<()> {
-        let blind = self.config.commands_for(HookEvent::PreToolUse).iter();
-        let mut blind = blind.filter(|hook| {
+        let mut blind = self.config.labelled(HookEvent::PreToolUse);
+        let blind = blind.find(|(_, hook)| {
             hook.on_failure == OnFailure::Block && hook.native.is_none() && hook.covers(&self.about)
         });
-        if let (Some(program), Some(hook)) = (outside, blind.next()) {
-            let hook = hook.label();
+        if let (Some(program), Some((hook, _))) = (outside, blind) {
             return Err(Refused(format!(
                 "The hook `{hook}` has to check every tool, but {program} runs tools that Ocean \
                  does not see. Choose another model, or set native = \"allow\" for the hook."
@@ -164,7 +216,7 @@ impl StepHooks {
             let news = News::SessionStart { source };
             let start = self.tell(news).await.ok_or(AgentError::Cancelled)?;
             if let Some(reason) = start.block {
-                self.report(HookEvent::SessionStart, &reason);
+                self.report(&reason);
             }
             context.extend(start.context);
         }
@@ -357,7 +409,9 @@ impl AgentRuntime {
             permission_mode: mode.map(str::to_owned),
         };
         let cancel = control.cancel.clone().unwrap_or_default();
-        Ok(Some((StepHooks::new(config, about, cancel), source)))
+        let log = self.turn_hooks.log.clone();
+        let hooks = StepHooks::new(config, about, cancel, log, control.event_sink.clone());
+        Ok(Some((hooks, source)))
     }
 
     /// Ask the hooks about a summary of the older messages, which takes the place of
@@ -368,7 +422,8 @@ impl AgentRuntime {
             return Ok(String::new());
         }
         let about = crate::turn_hooks::about(session);
-        let hooks = StepHooks::new(config, about, CancellationToken::new());
+        let log = self.turn_hooks.log.clone();
+        let hooks = StepHooks::new(config, about, CancellationToken::new(), log, None);
         let trigger = Trigger::Manual;
         let verdict = hooks.tell(News::PreCompact { trigger }).await;
         let verdict = verdict.unwrap_or_default();

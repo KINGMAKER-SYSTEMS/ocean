@@ -185,7 +185,7 @@ impl Settings {
 
     /// What keeps an entry of `[hooks]`, or all of them under a misspelled name,
     /// from doing what the owner wrote.
-    pub(crate) fn hook_problems(&self) -> Vec<SettingsProblem> {
+    pub fn hook_problems(&self) -> Vec<SettingsProblem> {
         let about_hooks = |problem: &&SettingsProblem| {
             [FILE, TOP_LEVEL].contains(&problem.section.as_str()) || problem.is_about_hooks()
         };
