@@ -42,6 +42,22 @@ impl Daemon {
         request.send().await.unwrap().json().await.unwrap()
     }
 
+    /// Run a turn in `cwd` the way an app does, until it is saved as completed.
+    pub async fn turn(&self, cwd: &Path) {
+        let turn = self.client.post(format!("{}/v1/agent/turns", self.base));
+        let turn = turn.json(&json!({"prompt": "ping", "cwd": cwd, "client_type": "test"}));
+        let turn: Value = turn.send().await.unwrap().json().await.unwrap();
+        assert_eq!(turn["ok"], true, "{turn}");
+        let session = format!("/v1/sessions/{}", turn["session_id"].as_str().unwrap());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.get(&session).await.unwrap()["session"]["last_turn_status"] != "completed" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the turn never completed");
+    }
+
     /// Ask the daemon to stop, as a supervisor does, and wait until it ended.
     #[cfg(unix)]
     pub async fn stop(&mut self) -> ExitStatus {
@@ -142,26 +158,7 @@ pub async fn start_with_settings(root: &Path, settings: &str) -> Daemon {
 #[cfg(unix)]
 pub async fn serve_one_turn(root: &Path, configure: impl FnOnce(&mut Command)) -> String {
     let mut daemon = start(root, configure).await;
-    let turn: Value = daemon
-        .client
-        .post(format!("{}/v1/agent/turns", daemon.base))
-        .json(&json!({"prompt": "ping", "cwd": root, "client_type": "test"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(turn["ok"], true, "{turn}");
-    let session = format!("/v1/sessions/{}", turn["session_id"].as_str().unwrap());
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while daemon.get(&session).await.unwrap()["session"]["last_turn_status"] != "completed" {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the turn never completed");
-
+    daemon.turn(root).await;
     daemon.stop().await;
     std::fs::read_to_string(root.join("daemon.log")).unwrap()
 }
