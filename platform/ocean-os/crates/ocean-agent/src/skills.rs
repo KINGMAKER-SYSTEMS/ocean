@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use ocean_agent_sdk::turn_notes;
 use ocean_core::UntrustedSkills;
 use ocean_protocol::{Content, Message};
 use ocean_runtime::tools::resource_uri::{
@@ -119,7 +120,13 @@ pub(crate) async fn hint(
         Message::User { content, .. } => content.as_slice(),
         _ => &[],
     });
-    ocean_skills::hints(&named, texts.filter_map(Content::as_text))
+    let texts = texts.filter_map(Content::as_text);
+    ocean_skills::hints(&named, texts.map(from_hints))
+}
+
+/// `message` without what Ocean wrote before the hints, where code can say anything.
+fn from_hints(message: &str) -> &str {
+    turn_notes::from_workspace_line(message).unwrap_or(message)
 }
 
 /// What `read` needs to open `skill://` addresses for work in `cwd`.

@@ -212,3 +212,21 @@ async fn a_hint_comes_again_once_a_summary_took_its_place() {
     let job = hint(&fixture.config, cwd, Some("factory"), asked, &session).await;
     assert_eq!(job, None);
 }
+
+/// Ocean's own code has the words that the hints begin with.
+#[test]
+fn hints_are_found_behind_code_that_has_their_first_words() {
+    let skills = [SkillBrief {
+        name: "Docker".into(),
+        description: "Use for images.".into(),
+        source_path: "/skills/docker/SKILL.md".into(),
+        source: SkillSource::Ocean,
+    }];
+    let hints = ocean_skills::hints(&skills, []).unwrap();
+    let code = turn_notes::looked_up_code("1\tlet marker = \"Longhouse consult (advisory\";");
+    let message = format!("[TUI] {code}[workspace: cwd /w]\n{hints}\n\nbuild it");
+    let again = ocean_skills::hints(&skills, [&*message]);
+    assert!(again.is_some(), "the first words stand in the code");
+    assert_eq!(ocean_skills::hints(&skills, [from_hints(&message)]), None);
+    assert_eq!(from_hints("sent without a flag"), "sent without a flag");
+}

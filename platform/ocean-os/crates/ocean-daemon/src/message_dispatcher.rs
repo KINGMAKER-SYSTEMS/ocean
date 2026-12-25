@@ -3,11 +3,13 @@
 //! It starts the oldest queued message of each session that has nothing else to
 //! do, on the way of any other turn ([`agent_turn_admission`]). It tells the turns
 //! of messages that were stopped, and it ends messages that are past their
-//! deadline.
+//! deadline. A message that waits for a provider goes on when `provider_wait.rs` says
+//! so.
 //!
-//! It never looks around on a timer. It sleeps until a message was queued, was
-//! stopped or has ended, until the time of the nearest deadline or start, and,
-//! while a message waits for one, until a session or a turn slot is free.
+//! It never looks around on a timer, unless a message waits for a provider. It
+//! sleeps until a message was queued, was stopped or has ended, until the time of the
+//! nearest deadline or start, and, while a message waits for one, until a session or
+//! a turn slot is free.
 //!
 //! What it does follows from the table alone, so a restart loses nothing. A person
 //! who is faster takes the session, and the message goes on waiting. When
@@ -27,6 +29,7 @@ use tokio::{
 };
 
 use super::{
+    provider_wait::{self, Due},
     session_messages::{Outcome, SavedRequest, FIRST_RETRY, LAST_RETRY, LOOKUP_FAILED, NOT_SAVED},
     tell_turn_to_stop, turn_continuation,
     turn_limiter::TurnPermit,
@@ -93,11 +96,24 @@ async fn dispatch(state: AppState) {
         }
         let mut blocked = Blocked::default();
         let mut next_ms = None;
-        match messages.due().await {
-            Ok(due) => {
-                next_ms = due.next_ms;
+        let due = async {
+            // First, because it stops what is past its deadline.
+            let queued = messages.due().await?;
+            anyhow::Ok((queued, provider_wait::look(&state).await?))
+        };
+        match due.await {
+            Ok((
+                queued,
+                Due {
+                    ready,
+                    next_ms: next,
+                },
+            )) => {
+                next_ms = queued.next_ms.into_iter().chain(next).min();
                 if pause.is_over() {
-                    blocked = start_ready(&state, due.ready, &mut starts);
+                    let queued = queued.ready.into_iter().map(|it| (it, false));
+                    let ready = ready.into_iter().chain(queued);
+                    blocked = start_ready(&state, ready, &mut starts);
                 }
             }
             Err(error) => {
@@ -129,21 +145,28 @@ async fn until(ms: Option<i64>) {
 }
 
 /// Start what has a free session and a free slot, each on a task of its own, so
-/// that a slow start holds nothing up.
+/// that a slow start holds nothing up. It comes with whether it takes the slot of a
+/// person.
 fn start_ready(
     state: &AppState,
-    ready: Vec<(RequestId, SessionId)>,
+    ready: impl Iterator<Item = ((RequestId, SessionId), bool)>,
     starts: &mut JoinSet<bool>,
 ) -> Blocked {
     let mut blocked = Blocked::default();
-    for (id, session_id) in ready {
+    for ((id, session_id), for_person) in ready {
         if state.session_messages.is_interrupted(session_id) {
             continue;
         }
+        // Asked first. A slot that is given back wakes this again at once, while another
+        // message waits for one.
+        if state.runtime.is_in_use(session_id) {
+            blocked.session = true;
+            continue;
+        }
         // Nobody waits in front of a queued message, whoever sent it.
-        let Ok(permit) = state.turn_limiter.try_acquire_for(false) else {
+        let Ok(permit) = state.turn_limiter.try_acquire_for(for_person) else {
             blocked.slot = true;
-            break;
+            continue;
         };
         // The lease goes with the start, so nothing starts twice.
         match state.runtime.try_session_operation(session_id) {
@@ -156,7 +179,7 @@ fn start_ready(
     blocked
 }
 
-/// Start the turn of a queued message, or end the message if it can never start.
+/// Start the next turn of a message, or end the message if it can never start.
 /// False when the table could not be used, and it is to be tried again.
 async fn start(
     state: AppState,
@@ -165,11 +188,11 @@ async fn start(
     lease: SessionOperationLease,
 ) -> bool {
     let messages = &state.session_messages;
-    let (saved, claim) = match messages.claim_queued(id, &state.runtime).await {
+    let (saved, claim) = match messages.claim_due(id, &state.runtime).await {
         Ok(Some(claimed)) => claimed,
         Ok(None) => return messages.is_saved(id),
         Err(error) => {
-            tracing::warn!(message_id = %id, %error, "could not look up a queued message");
+            tracing::warn!(message_id = %id, %error, "could not look up a message that is due");
             return false;
         }
     };
@@ -181,7 +204,7 @@ async fn start(
         Ok(_) => true,
         Err(refusal) if [NOT_SAVED, LOOKUP_FAILED].contains(&refusal.as_str()) => false,
         Err(refusal) => {
-            tracing::warn!(message_id = %id, refusal, "a queued message cannot start");
+            tracing::warn!(message_id = %id, refusal, "a message cannot start");
             messages.end(id, Outcome::not_admitted(&refusal)).await;
             messages.is_saved(id)
         }

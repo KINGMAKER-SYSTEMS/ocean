@@ -1,25 +1,30 @@
-//! Agent-facing local memory tools. Ocean binds the partition and session when
-//! assembling a turn; tool arguments supply only fact content or an ID and revision.
+//! Agent-facing local memory tools. Ocean binds the notes in reach and the source of
+//! new ones when assembling a turn; tool arguments supply only a note or an ID and
+//! revision.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use ocean_memory::{
-    room_memory_owner, MemoryEdit, MemoryError, MemoryId, MemoryKind, MemoryStore, PrincipalId,
-    RoomMemoryAdmission, SessionMemoryScope, SqliteMemoryStore, MAX_FACT_CHARS, MAX_FACT_ID_BYTES,
+    FoundNote, MemoryEdit, MemoryError, MemoryId, MemoryKind, NoteQuery, NoteReach, Retained,
+    RoomMemoryAdmission, SessionMemoryScope, SqliteMemoryStore,
 };
 use ocean_runtime::capability::SharedTool;
 use ocean_runtime::types::{AgentTool, AgentToolResult, Concurrency};
 use serde_json::{json, Value};
-use uuid::Uuid;
+
+use crate::{
+    git_project::NoteProject,
+    notes::{doubt, origin, unix_secs, words, NoteChat},
+};
 
 /// Default (and max) matches returned.
 const RECALL_DEFAULT_LIMIT: usize = 8;
 const RECALL_MAX_LIMIT: usize = 25;
 type SharedStore = Arc<Mutex<SqliteMemoryStore>>;
 
-/// One process-wide memory-store handle used to issue mutually exclusive
-/// operator and admitted-Room tool authorities.
+/// The one open memory store of this process. It issues mutually exclusive
+/// authorities for ordinary chats and admitted Rooms.
 #[derive(Clone)]
 pub(crate) struct MemoryToolsFactory {
     store: SharedStore,
@@ -38,34 +43,61 @@ impl MemoryToolsFactory {
         })
     }
 
-    pub(crate) fn local_tools(
+    /// Wait for the store and hold it. Only for a thread that may wait. Never ask about the
+    /// folder of a chat meanwhile: its disk may not answer, and all chats use this store.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, SqliteMemoryStore> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_free(&self) -> bool {
+        self.store.try_lock().is_ok()
+    }
+
+    /// Use the store as with [`Self::lock`], on a thread that may wait.
+    pub(crate) async fn with_store<T: Send + 'static>(
         &self,
-        scope: SessionMemoryScope,
-        session_id: Uuid,
-    ) -> Vec<SharedTool> {
+        work: impl FnOnce(&mut SqliteMemoryStore) -> ocean_memory::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let factory = self.clone();
+        Ok(tokio::task::spawn_blocking(move || work(&mut factory.lock())).await??)
+    }
+
+    /// The notes of a chat in this project, or in none.
+    pub(crate) async fn reach(&self, project: Option<NoteProject>) -> anyhow::Result<NoteReach> {
+        let Some(project) = project else {
+            return Ok(SessionMemoryScope::Operator.into());
+        };
+        self.with_store(move |store| project.reach(store)).await
+    }
+
+    pub(crate) fn local_tools(&self, reach: NoteReach, chat: NoteChat) -> Vec<SharedTool> {
+        self.local(reach, chat).tools(&MemoryVerb::ALL)
+    }
+
+    /// A job only looks for notes. What it learned waits in `crate::lessons` until its
+    /// work is merged, and must not reach other chats some other way.
+    pub(crate) fn job_tools(&self, reach: NoteReach, chat: NoteChat) -> Vec<SharedTool> {
+        self.local(reach, chat).tools(&[MemoryVerb::Recall])
+    }
+
+    pub(crate) fn local(&self, reach: NoteReach, chat: NoteChat) -> MemoryToolContext {
         MemoryToolContext {
             store: self.store.clone(),
-            owner: PrincipalId::new("operator"),
-            scope,
-            session_id,
+            reach,
+            chat,
+            is_room: false,
             authority: None,
         }
-        .tools()
     }
 
     pub(crate) fn admit_room(
         &self,
         admission: &impl RoomMemoryAdmission,
     ) -> anyhow::Result<AdmittedRoomMemory> {
-        let scope = self
-            .store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .trusted_room_scope(admission)?;
         Ok(AdmittedRoomMemory {
             store: self.store.clone(),
-            owner: room_memory_owner(),
-            scope,
+            reach: self.lock().trusted_room_scope(admission)?.into(),
             operation_authority: None,
         })
     }
@@ -78,8 +110,7 @@ impl MemoryToolsFactory {
 #[derive(Clone)]
 pub struct AdmittedRoomMemory {
     store: SharedStore,
-    owner: PrincipalId,
-    scope: SessionMemoryScope,
+    reach: NoteReach,
     operation_authority: Option<Arc<dyn RoomMemoryAuthority>>,
 }
 
@@ -118,102 +149,50 @@ impl AdmittedRoomMemory {
         self
     }
 
-    pub(crate) fn tools(&self, session_id: Uuid) -> Vec<SharedTool> {
+    /// `local_only` when this agent stays on its owner's own computers.
+    pub(crate) fn tools(&self, chat: NoteChat, local_only: bool) -> Vec<SharedTool> {
         MemoryToolContext {
             store: self.store.clone(),
-            owner: self.owner.clone(),
-            scope: self.scope.clone(),
-            session_id,
+            reach: self.reach.clone().for_local_chat(local_only),
+            chat,
+            is_room: true,
             authority: self.operation_authority.clone(),
         }
-        .tools()
+        .tools(&MemoryVerb::ALL)
     }
-}
-
-/// A read-only view of one retained memory for a surface (the TUI `/memory`
-/// picker). Flattens the store's rich `Memory` down to what a browser shows:
-/// id, kind, the `text` body, and the last-mutation timestamp.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct MemoryView {
-    pub id: String,
-    pub kind: String,
-    pub text: String,
-    pub updated_at: i64,
-}
-
-/// List the operator's retained memories, newest first, for a read-only
-/// surface. Opens the store at `path` (the daemon's `memory.sqlite`), pages
-/// through up to `cap` rows, and returns flattened views. A missing/unopenable
-/// store yields an empty list rather than an error — the picker shows "no
-/// memories yet", never a failure wall.
-pub fn list_memories(path: &std::path::Path, cap: usize) -> Vec<MemoryView> {
-    let Ok(store) = SqliteMemoryStore::open(path) else {
-        return Vec::new();
-    };
-    let owner = PrincipalId::new("operator");
-    let mut out = Vec::new();
-    let mut after: Option<u64> = None;
-    while out.len() < cap {
-        let page = match store.list_page(&owner, after, Some(100)) {
-            Ok(p) => p,
-            Err(_) => break,
-        };
-        if page.memories.is_empty() {
-            break;
-        }
-        for mem in &page.memories {
-            if mem.id.0.len() > MAX_FACT_ID_BYTES {
-                continue;
-            }
-            out.push(MemoryView {
-                id: mem.id.0.clone(),
-                kind: mem.kind.as_str().to_string(),
-                text: mem
-                    .body
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .chars()
-                    .take(MAX_FACT_CHARS)
-                    .collect(),
-                updated_at: mem.updated_at,
-            });
-            if out.len() >= cap {
-                break;
-            }
-        }
-        match page.next_seq {
-            Some(seq) if page.has_more => after = Some(seq),
-            _ => break,
-        }
-    }
-    out
 }
 
 pub(crate) fn is_memory_tool(name: &str) -> bool {
     matches!(name, "retain" | "recall" | "memory_edit")
 }
 
-struct MemoryToolContext {
+pub(crate) struct MemoryToolContext {
     store: SharedStore,
-    owner: PrincipalId,
-    scope: SessionMemoryScope,
-    session_id: Uuid,
+    reach: NoteReach,
+    chat: NoteChat,
+    is_room: bool,
     authority: Option<Arc<dyn RoomMemoryAuthority>>,
 }
 
 impl MemoryToolContext {
-    fn tools(self) -> Vec<SharedTool> {
+    fn tools(self, verbs: &[MemoryVerb]) -> Vec<SharedTool> {
         let ctx = Arc::new(self);
-        [MemoryVerb::Retain, MemoryVerb::Recall, MemoryVerb::Edit]
-            .into_iter()
-            .map(|verb| {
+        verbs
+            .iter()
+            .map(|&verb| {
                 Arc::new(MemoryTool {
                     ctx: ctx.clone(),
                     verb,
                 }) as SharedTool
             })
             .collect()
+    }
+
+    /// Revalidate after the wait for the store and before anything is done with it.
+    fn lock(&self) -> Result<MutexGuard<'_, SqliteMemoryStore>, String> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.authorize()?;
+        Ok(store)
     }
 
     fn authorize(&self) -> Result<(), String> {
@@ -233,6 +212,10 @@ enum MemoryVerb {
     Edit,
 }
 
+impl MemoryVerb {
+    const ALL: [Self; 3] = [Self::Retain, Self::Recall, Self::Edit];
+}
+
 struct MemoryTool {
     ctx: Arc<MemoryToolContext>,
     verb: MemoryVerb,
@@ -250,8 +233,9 @@ impl AgentTool for MemoryTool {
 
     fn description(&self) -> &str {
         match self.verb {
-            MemoryVerb::Retain => "Save one durable fact in this turn's memory scope. Keep credentials out of memories. Returns an ID and revision.",
-            MemoryVerb::Recall => "Search this turn's retained facts by case-insensitive substring, newest first. An empty query returns recent facts. Results include IDs and revisions.",
+            MemoryVerb::Retain if self.ctx.is_room => "Save one durable fact in this Room's shared memory. Keep credentials out of memories. Returns an ID and revision. A fact that is saved already, or nearly, is not saved again: the answer names the old one.",
+            MemoryVerb::Retain => "Save one durable fact for later chats in this project, or with `personal` for the operator's chats in every project. Keep credentials out of memories. Returns an ID and revision. A fact that is saved already, or nearly, is not saved again: the answer names the old one.",
+            MemoryVerb::Recall => "Search the retained facts in this turn's reach. Any word of the query matches, in any form, and facts with more of the words come first. An empty query returns recent facts. Results include IDs and revisions, and say what may be out of date.",
             MemoryVerb::Edit => "Update, invalidate, or forget a retained fact in this turn's memory scope using its exact ID and current revision. Update replaces the full text. Invalidate hides the fact from recall. Forget removes its stored content.",
         }
     }
@@ -273,18 +257,27 @@ impl AgentTool for MemoryTool {
 
     fn parameters(&self) -> Value {
         match self.verb {
-            MemoryVerb::Retain => json!({
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "One self-contained fact"},
-                    "kind": {"type": "string", "enum": ["fact", "preference", "relationship", "event", "skill"]}
-                },
-                "required": ["text"]
-            }),
+            MemoryVerb::Retain => {
+                let mut parameters = json!({
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "One self-contained fact"},
+                        "kind": {"type": "string", "enum": ["fact", "preference", "relationship", "event", "skill"]}
+                    },
+                    "required": ["text"]
+                });
+                if !self.ctx.is_room {
+                    parameters["properties"]["personal"] = json!({
+                        "type": "boolean",
+                        "description": "Save it for every project, not only for this one"
+                    });
+                }
+                parameters
+            }
             MemoryVerb::Recall => json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Substring to match"},
+                    "query": {"type": "string", "description": "What to look for, in a few words"},
                     "limit": {"type": "integer", "description": "Max results (default 8, max 25)"}
                 }
             }),
@@ -303,114 +296,152 @@ impl AgentTool for MemoryTool {
     }
 
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
-        let ctx = &self.ctx;
-        ctx.authorize()?;
-        let mut store = ctx.store.lock().unwrap_or_else(|p| p.into_inner());
-        // Revalidate after the mutex wait and before any scoped SQLite operation.
-        ctx.authorize()?;
-        let mut scoped = store.scoped(&ctx.scope, &ctx.owner).map_err(memory_error)?;
-        match self.verb {
-            MemoryVerb::Retain => {
-                let text = args["text"].as_str().ok_or("missing 'text'")?;
-                let kind = match args["kind"].as_str() {
-                    Some("preference") => MemoryKind::Preference,
-                    Some("relationship") => MemoryKind::Relationship,
-                    Some("event") => MemoryKind::Event,
-                    Some("skill") => MemoryKind::Skill,
-                    _ => MemoryKind::Fact,
-                };
-                let fact = scoped
-                    .retain_fact(text, kind, ctx.session_id, unix_secs())
-                    .map_err(memory_error)?;
-                let mut result = AgentToolResult::text(format!(
-                    "retained ({}, seq {}, id {}, revision {}): {}",
-                    fact.kind.as_str(),
-                    fact.seq,
-                    fact.id,
-                    fact.revision,
-                    fact.text,
-                ));
-                result.details = json!({"id": fact.id, "revision": fact.revision});
-                Ok(result)
-            }
-            MemoryVerb::Recall => {
-                let query = args["query"].as_str().unwrap_or("").trim();
-                let limit = args["limit"]
-                    .as_u64()
-                    .map(|l| l.clamp(1, RECALL_MAX_LIMIT as u64) as usize)
-                    .unwrap_or(RECALL_DEFAULT_LIMIT);
-                let hits = scoped
-                    .recall_facts(&query.to_lowercase(), limit)
-                    .map_err(memory_error)?;
-                if hits.is_empty() {
-                    let message = if query.is_empty() {
-                        "(no memories retained yet)"
-                    } else {
-                        "(no memories match)"
-                    };
-                    return Ok(AgentToolResult::text(message.to_string()));
-                }
-                use std::fmt::Write as _;
-                let mut out = String::new();
-                for fact in &hits {
-                    let _ = writeln!(
-                        out,
-                        "[{} #{} id={:?} revision={}] {}{}",
-                        fact.kind.as_str(),
-                        fact.seq,
-                        fact.id.0,
-                        fact.revision,
-                        fact.text,
-                        if fact.truncated {
-                            " [preview truncated]"
-                        } else {
-                            ""
-                        },
-                    );
-                }
-                let mut result = AgentToolResult::text(out);
-                result.details = json!(hits
-                    .iter()
-                    .map(|fact| { json!({"id": fact.id, "revision": fact.revision}) })
-                    .collect::<Vec<_>>());
-                Ok(result)
-            }
-            MemoryVerb::Edit => {
-                #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct EditArgs {
-                    operation: String,
-                    id: MemoryId,
-                    expected_revision: u64,
-                    text: Option<String>,
-                }
-                let edit: EditArgs =
-                    serde_json::from_value(args).map_err(|_| "invalid memory_edit arguments")?;
-                let action = match (edit.operation.as_str(), edit.text.as_deref()) {
-                    ("update", Some(text)) => MemoryEdit::Update(text),
-                    ("invalidate", None) => MemoryEdit::Invalidate,
-                    ("forget", None) => MemoryEdit::Forget,
-                    _ => return Err("invalid memory_edit operation or text".into()),
-                };
-                let revision = scoped
-                    .edit_fact(
-                        &edit.id,
-                        edit.expected_revision,
-                        action,
-                        ctx.session_id,
-                        unix_secs(),
-                    )
-                    .map_err(memory_error)?;
-                Ok(AgentToolResult::text(
-                    json!({
-                        "operation": edit.operation,
-                        "id": edit.id,
-                        "revision": revision,
-                    })
-                    .to_string(),
-                ))
-            }
+        self.ctx.authorize()?;
+        let (ctx, verb) = (self.ctx.clone(), self.verb);
+        let work = move || match verb {
+            MemoryVerb::Retain => ctx.retain(&args),
+            MemoryVerb::Recall => ctx.recall(&args),
+            MemoryVerb::Edit => ctx.edit(args),
+        };
+        let done = tokio::task::spawn_blocking(work).await;
+        done.map_err(|_| "memory_storage_unavailable".to_owned())?
+    }
+}
+
+impl MemoryToolContext {
+    /// The notes that fit best. While the disk is asked for the files that they name, the
+    /// store is free: all chats use it, and the disk of this one may not answer.
+    pub(crate) fn find(&self, query: &NoteQuery<'_>, now: i64) -> Result<Vec<FoundNote>, String> {
+        let found = self.lock()?.find_notes(&self.reach, query, now);
+        let found = Arc::new(found.map_err(memory_error)?);
+        let gone = self.chat.gone(&found);
+        let taken = self.lock()?.take_notes(&found, &gone, now);
+        taken.map_err(memory_error)
+    }
+
+    fn retain(&self, args: &Value) -> Result<AgentToolResult, String> {
+        let text = args["text"].as_str().ok_or("missing 'text'")?;
+        let kind = match args["kind"].as_str() {
+            Some("preference") => MemoryKind::Preference,
+            Some("relationship") => MemoryKind::Relationship,
+            Some("event") => MemoryKind::Event,
+            Some("skill") => MemoryKind::Skill,
+            _ => MemoryKind::Fact,
+        };
+        let personal = args["personal"].as_bool().unwrap_or(false);
+        let source = self.chat.source(text);
+        let mut store = self.lock()?;
+        let retained = store
+            .retain_note(&self.reach, personal, text, kind, source, unix_secs())
+            .map_err(memory_error)?;
+        let (what, fact) = match retained {
+            Retained::New(fact) => ("retained", fact),
+            Retained::Known(fact) => ("this was retained before", fact),
+            Retained::Similar(fact) => (
+                "not retained, because this fact says nearly the same. Edit this one if it \
+                 needs a change",
+                fact,
+            ),
+        };
+        let mut result = AgentToolResult::text(format!(
+            "{what} ({}, seq {}, id {}, revision {}): {}",
+            fact.kind.as_str(),
+            fact.seq,
+            fact.id,
+            fact.revision,
+            fact.text,
+        ));
+        result.details = json!({"id": fact.id, "revision": fact.revision});
+        Ok(result)
+    }
+
+    fn recall(&self, args: &Value) -> Result<AgentToolResult, String> {
+        let limit = args["limit"].as_u64();
+        let limit = limit.map_or(RECALL_DEFAULT_LIMIT, |limit| {
+            limit.clamp(1, RECALL_MAX_LIMIT as u64) as usize
+        });
+        let words = words(args["query"].as_str().unwrap_or_default());
+        let query = NoteQuery {
+            words: &words,
+            limit,
+            only_fitting: false,
+        };
+        let now = unix_secs();
+        let found = self.find(&query, now)?;
+        if found.is_empty() {
+            return Ok(AgentToolResult::text(match words.is_empty() {
+                true => "(no memories retained yet)",
+                false => "(no memories match)",
+            }));
         }
+        let lines = found.iter().map(|note| {
+            let fact = &note.fact;
+            // A Room's members see what was saved, not who works in which chat.
+            let origin = match self.is_room {
+                true => String::new(),
+                false => format!("; {}", origin(note, now)),
+            };
+            format!(
+                "[{} #{} id={:?} revision={}{origin}{}] {}{}\n",
+                fact.kind.as_str(),
+                fact.seq,
+                fact.id.0,
+                fact.revision,
+                doubt(note),
+                fact.text,
+                if fact.truncated {
+                    " [preview truncated]"
+                } else {
+                    ""
+                },
+            )
+        });
+        let mut result = AgentToolResult::text(lines.collect::<String>());
+        let ids = found
+            .iter()
+            .map(|note| json!({"id": note.fact.id, "revision": note.fact.revision}));
+        result.details = ids.collect();
+        Ok(result)
+    }
+
+    fn edit(&self, args: Value) -> Result<AgentToolResult, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct EditArgs {
+            operation: String,
+            id: MemoryId,
+            expected_revision: u64,
+            text: Option<String>,
+        }
+        let text = args["text"].as_str();
+        let source = text.map_or_else(|| self.chat.session_id.into(), |it| self.chat.source(it));
+        let mut store = self.lock()?;
+        let edit: EditArgs =
+            serde_json::from_value(args).map_err(|_| "invalid memory_edit arguments")?;
+        let action = match (edit.operation.as_str(), edit.text.as_deref()) {
+            ("update", Some(text)) => MemoryEdit::Update(text),
+            ("invalidate", None) => MemoryEdit::Invalidate,
+            ("forget", None) => MemoryEdit::Forget,
+            _ => return Err("invalid memory_edit operation or text".into()),
+        };
+        let revision = store
+            .edit_note(
+                &self.reach,
+                &edit.id,
+                edit.expected_revision,
+                action,
+                source,
+                unix_secs(),
+            )
+            .map_err(memory_error)?;
+        Ok(AgentToolResult::text(
+            json!({
+                "operation": edit.operation,
+                "id": edit.id,
+                "revision": revision,
+            })
+            .to_string(),
+        ))
     }
 }
 
@@ -421,20 +452,30 @@ fn memory_error(error: MemoryError) -> String {
         MemoryError::Credential => "memory_credential_refused".into(),
         MemoryError::Disabled => "memory_disabled".into(),
         MemoryError::BadInput(message) => message,
-        MemoryError::Db(_) | MemoryError::Encode(_) => "memory_storage_unavailable".into(),
+        MemoryError::Db(_) | MemoryError::Encode(_) => {
+            tracing::warn!(%error, "the saved notes cannot be used");
+            "memory_storage_unavailable".into()
+        }
     }
-}
-
-fn unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn chat() -> NoteChat {
+        NoteChat {
+            session_id: Uuid::new_v4(),
+            client: None,
+            root: None,
+            disk: Default::default(),
+        }
+    }
+
+    fn own() -> NoteReach {
+        SessionMemoryScope::Operator.into()
+    }
 
     struct TestAdmission(String);
 
@@ -449,7 +490,7 @@ mod tests {
         let factory = MemoryToolsFactory {
             store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
         };
-        let tools = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
+        let tools = factory.local_tools(own(), chat());
         let retain = tools.iter().find(|t| t.name() == "retain").unwrap();
         let recall = tools.iter().find(|t| t.name() == "recall").unwrap();
 
@@ -468,7 +509,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Substring hit, case-insensitive.
+        // Any word, in any case.
         let r = recall
             .execute("3", json!({ "query": "HEALTH PATH" }))
             .await
@@ -501,12 +542,34 @@ mod tests {
             .contains("no memories match"));
     }
 
+    /// Only one of the agents in a Room stays on its owner's own computers.
+    #[tokio::test]
+    async fn an_agent_on_a_hosted_model_hears_no_note_of_a_local_one_in_its_room() {
+        let factory = MemoryToolsFactory {
+            store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
+        };
+        let room = factory.admit_room(&TestAdmission("one".into())).unwrap();
+        let [local, hosted] = [true, false].map(|local_only| room.tools(chat(), local_only));
+        for (tools, text) in [(&local, "A secret lemon."), (&hosted, "A yellow lemon.")] {
+            tools[0]
+                .execute("a", json!({ "text": text }))
+                .await
+                .unwrap();
+        }
+        for (tools, count) in [(local, 2), (hosted, 1)] {
+            let found = tools[1].execute("b", json!({ "query": "lemon" })).await;
+            let found = found.unwrap().content[0].as_text().unwrap().to_owned();
+            assert_eq!(found.lines().count(), count, "{found}");
+            assert!(found.contains("yellow"), "{found}");
+        }
+    }
+
     #[tokio::test]
     async fn retain_rejects_dumps() {
         let factory = MemoryToolsFactory {
             store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
         };
-        let tools = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
+        let tools = factory.local_tools(own(), chat());
         let retain = tools.iter().find(|t| t.name() == "retain").unwrap();
         let err = retain
             .execute(
@@ -523,9 +586,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("memory.sqlite");
         let factory = MemoryToolsFactory::open(&path).unwrap();
-        let session_id = Uuid::new_v4();
-        let scope = SessionMemoryScope::for_project(Uuid::new_v4());
-        let tools = factory.local_tools(scope.clone(), session_id);
+        let reach: NoteReach = SessionMemoryScope::for_project(Uuid::new_v4()).into();
+        let tools = factory.local_tools(reach.clone(), chat());
         let retained = tools[0]
             .execute("retain", json!({"text": "old decision"}))
             .await
@@ -542,8 +604,8 @@ mod tests {
         let room = factory
             .admit_room(&TestAdmission("unrelated-room".into()))
             .unwrap();
-        let operator = factory.local_tools(SessionMemoryScope::Operator, session_id);
-        for other in [operator, room.tools(session_id)] {
+        let operator = factory.local_tools(own(), chat());
+        for other in [operator, room.tools(chat(), false)] {
             assert_eq!(
                 other[2].execute("edit", update.clone()).await.unwrap_err(),
                 "memory_not_found"
@@ -570,7 +632,7 @@ mod tests {
         .unwrap();
         drop((tools, factory, room));
         let factory = MemoryToolsFactory::open(&path).unwrap();
-        let reopened = factory.local_tools(scope, session_id);
+        let reopened = factory.local_tools(reach, chat());
         let recalled = reopened[1].execute("recall", json!({})).await.unwrap();
         assert!(recalled.content[0]
             .as_text()
@@ -584,9 +646,9 @@ mod tests {
         let factory = MemoryToolsFactory::open(temp.path()).unwrap();
         let room_a = factory.admit_room(&TestAdmission("room-a".into())).unwrap();
         let room_b = factory.admit_room(&TestAdmission("room-b".into())).unwrap();
-        let operator_tools = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
-        let tools_a = room_a.tools(Uuid::new_v4());
-        let tools_b = room_b.tools(Uuid::new_v4());
+        let operator_tools = factory.local_tools(own(), chat());
+        let tools_a = room_a.tools(chat(), false);
+        let tools_b = room_b.tools(chat(), false);
 
         operator_tools
             .iter()
@@ -657,8 +719,8 @@ mod tests {
         let second = factory
             .admit_room(&TestAdmission("shared-room".into()))
             .unwrap();
-        let first_tools = first.tools(Uuid::new_v4());
-        let second_tools = second.tools(Uuid::new_v4());
+        let first_tools = first.tools(chat(), false);
+        let second_tools = second.tools(chat(), false);
 
         first_tools
             .iter()
@@ -709,7 +771,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools(Uuid::new_v4());
+        let tools = admitted.tools(chat(), false);
         // A refusal must complete while the store is deliberately unavailable.
         // Always release before joining/asserting, so a regression fails boundedly.
         let store = factory.store.clone();
@@ -756,7 +818,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools(Uuid::new_v4());
+        let tools = admitted.tools(chat(), false);
         tools[0]
             .execute("before", json!({"text":"room fact"}))
             .await
@@ -772,20 +834,21 @@ mod tests {
                 "room_memory_authority_changed"
             );
         }
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
+        // Two for `retain` and three for `recall`, which takes the store twice.
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 5 + tools.len());
         // The unguarded opaque partition-only handle can inspect the synthetic
         // fixture after refusal; no refused retain row was added.
         let check = factory
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap();
-        let recalled = check.tools(Uuid::new_v4())[1]
+        let recalled = check.tools(chat(), false)[1]
             .execute("verify", json!({}))
             .await
             .unwrap();
         let text = recalled.content[0].as_text().unwrap();
         assert!(text.contains("room fact"));
         assert!(!text.contains("revoked fact"));
-        let ordinary = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
+        let ordinary = factory.local_tools(own(), chat());
         ordinary[0]
             .execute("operator", json!({"text":"operator fact"}))
             .await
@@ -796,7 +859,7 @@ mod tests {
             .unwrap()
             .contains("operator fact"));
         assert!(!recalled.content[0].as_text().unwrap().contains("room fact"));
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 5 + tools.len());
     }
 
     struct LockWaitAuthority {
@@ -836,7 +899,7 @@ mod tests {
                 .admit_room(&TestAdmission("lock-wait-room".into()))
                 .unwrap()
                 .with_operation_authority(authority.clone());
-            let tool = admitted.tools(Uuid::new_v4()).remove(tool_index);
+            let tool = admitted.tools(chat(), false).remove(tool_index);
             let store = factory.store.clone();
             let held = store.lock().unwrap();
             let worker = std::thread::spawn(move || {
@@ -867,7 +930,7 @@ mod tests {
             let result = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(check.tools(Uuid::new_v4())[1].execute("verify", json!({})))
+                .block_on(check.tools(chat(), false)[1].execute("verify", json!({})))
                 .unwrap();
             assert!(!result.content[0]
                 .as_text()
@@ -900,61 +963,5 @@ mod tests {
             memory_error(MemoryError::Encode("malformed json".into())),
             "memory_storage_unavailable"
         );
-    }
-
-    #[test]
-    fn list_memories_missing_store_returns_empty_not_error() {
-        let temp = tempfile::tempdir().unwrap();
-        // SQLite cannot open or create a file inside a nonexistent directory,
-        // so this exercises the unopenable-store contract of the picker.
-        let missing = temp.path().join("no-such-dir").join("memory.sqlite");
-        assert!(!missing.parent().unwrap().exists());
-        let views = list_memories(&missing, 5);
-        assert!(views.is_empty(), "missing store must list no memories");
-    }
-
-    #[test]
-    fn list_memories_caps_pages_and_flattens_views() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("memory.sqlite");
-        let mut store = SqliteMemoryStore::open(&path).unwrap();
-        let owner = PrincipalId::new("operator");
-        let session = Uuid::new_v4();
-        let now = unix_secs();
-        let retained = [
-            ("deploys the daemon from main only", MemoryKind::Fact),
-            ("the health path is /health", MemoryKind::Preference),
-            ("pairs with Jake weekly", MemoryKind::Relationship),
-        ];
-        let mut facts = Vec::new();
-        {
-            let mut scoped = store.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
-            for (text, kind) in retained {
-                facts.push(scoped.retain_fact(text, kind, session, now).unwrap());
-            }
-        }
-
-        let capped = list_memories(&path, 2);
-        assert_eq!(capped.len(), 2, "cap must bound the returned page");
-        let full = list_memories(&path, 10);
-        assert_eq!(
-            full.len(),
-            3,
-            "cap above the row count returns every memory"
-        );
-
-        // Newest first: the last-retained fact leads both lists.
-        assert_eq!(capped[0].id, facts[2].id.0);
-        assert_eq!(full[0].id, facts[2].id.0);
-
-        // Each view flattens the stored row to id, kind string and text.
-        for fact in &facts {
-            let view = full
-                .iter()
-                .find(|v| v.id == fact.id.0)
-                .expect("every retained memory must be listed");
-            assert_eq!(view.kind, fact.kind.as_str());
-            assert_eq!(view.text, fact.text);
-        }
     }
 }

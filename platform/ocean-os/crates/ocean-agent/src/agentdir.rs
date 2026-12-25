@@ -90,6 +90,9 @@ pub struct AgentConfig {
     /// daemon's permission mode; [`validate`] reports it.
     #[serde(default)]
     pub yolo: Option<bool>,
+    /// Only models on the owner's own computers may serve this agent's turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 impl AgentConfig {
@@ -1185,7 +1188,7 @@ mod tests {
             (
                 "permissions = 'none'\n",
                 "line 1: unknown field `permissions`, expected one of `model`, `fallback`, \
-                 `description`, `tools`, `capabilities`, `subprocess_capability`, `yolo`",
+                 `description`, `tools`, `capabilities`, `subprocess_capability`, `yolo`, `local_only`",
             ),
         ] {
             fs::write(folder.join("agent.toml"), config).unwrap();

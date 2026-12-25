@@ -386,11 +386,17 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
-  panel is dropped. `/rules` is the one that can change something: `y` trusts the
+  panel is dropped. `/rules` and `/memory` can change something. In `/rules`, `y` trusts the
   project whose skills it counts, with the owner's key. A number that the provider
   did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/memory [words]` is a page of the same panel (`inspect/memory.rs`). Each letter goes
+  into the search, and the daemon answers it; the last list stays until then, and Enter
+  waits for it. Only after ↑ or ↓ does `x` mean the chosen note. `shell/app/memory.rs`
+  asks before it forgets one, in a card behind `Attention::counts`, and saves what
+  `/memory add [--personal] <note>` says. A note that says nearly the same is shown
+  instead. Verify `cargo test --locked -p ocean-tui memory` and `inspect`.
 - `/spend` (`src/shell/inspect/spend.rs`) answers twice: the sums at once, and the
   limits when the daemon has asked the programs that know them. "Today" begins at
   midnight here, so this client says when. What is not known is shown as `no price`
@@ -403,7 +409,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   continues from the workspace's newest handover, and does not send it. Verify
   `cargo test --locked -p ocean-tui hand`.
 - `/jobs` is a topic of the read-only panel (`inspect.rs`). `/jobs stop <n>` and `/stop`
-  where no turn runs send `Action::StopJobs`. Esc never stops a job: it can come a
+  where no turn runs and none waits for a provider send `Action::StopJobs`. Esc never stops a job: it can come a
   moment after the turn has ended.
   `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.
 - Every command in `slash.rs` works. Do not list one before it does.
@@ -449,6 +455,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
     from a daemon on this computer, because their commands run here. An older
     daemon answers 404: the rail says so in one place, with no notice, and keeps
     its other parts.
+  - The same list says whether the chat on screen waits for a provider
+    (`shell/app/provider_wait.rs`), beside the event `ocean.turn_waiting`, which only
+    comes sooner. The line stands above the composer. Esc on an empty composer and
+    `/stop` cancel the wait, `/now` ends it, and choosing a model goes on with that one.
   - A hidden rail opens by itself when the first turn starts to run or something
     new needs a person, unless the operator closed it. It never replaces a rail
     that is shown, and what already waited when the terminal started does not
@@ -871,7 +881,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Dictation capture, non-blocking transcription, one-step cursor insertion, and
   `OCEAN_VOICE_SEND` auto-send:
   `cargo test -p ocean-tui -- transcri voice_send`.
-- Shell app helper regressions (pane geometry, truncation, memory badges,
+- Shell app helper regressions (pane geometry, truncation,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.

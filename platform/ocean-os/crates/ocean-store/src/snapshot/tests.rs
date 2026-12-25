@@ -587,6 +587,37 @@ fn old_copies_get_fewer_with_time() {
     assert_eq!(copies.len(), 1 + 23 + 11);
 }
 
+#[test]
+fn the_newest_copy_and_what_is_no_copy_outlast_every_cutoff() {
+    let mut ocean = Ocean::new();
+    for minutes in [0, 15, 30] {
+        ocean.write("sessions/a.json", &format!("at {minutes}"), minutes - 60);
+        ocean.copy(minutes);
+    }
+    let root = &ocean.copies.root;
+    // Somebody keeps holiday pictures here.
+    fs::create_dir(root.join("2024-pictures")).unwrap();
+    let names = || {
+        let names = self::names(root).into_iter();
+        names
+            .filter(|name| !name.starts_with("last"))
+            .collect::<Vec<_>>()
+    };
+    let copies = names();
+    remove_before(root, at(-1), &|| false).unwrap();
+    assert_eq!(names(), copies);
+    remove_before(root, at(20), &|| true).unwrap();
+    assert_eq!(names(), copies, "stopped");
+    remove_before(root, at(20), &|| false).unwrap();
+    assert_eq!(names(), [copies[2].as_str(), "2024-pictures"]);
+    remove_before(root, at(9_000), &|| false).unwrap();
+    assert_eq!(names(), [copies[2].as_str(), "2024-pictures"]);
+    let left = unpacked(&root.join(&copies[2]), "sessions/a.json");
+    assert_eq!(left, b"at 30");
+    remove_before(&root.join("not/there"), at(0), &|| false).unwrap();
+    assert!(!root.join("not").exists());
+}
+
 /// A room that is shared with other computers, and the keys for that.
 fn shared_room(ocean: &Ocean) -> RoomKey {
     fs::create_dir_all(ocean.data("")).unwrap();

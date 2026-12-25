@@ -123,17 +123,24 @@ factory jobs that changed a file: 7
   start commit in no repository: 1
   failed: 0
 jobs compared: 6
-  changed only files that were new: 1
 packs: 4
-  with a file that the job changed: 2 (50%)
+  for a job that only made new files: 1
+  for the other jobs: 3
+  with a file that the job changed: 2 (66%)
     among the definitions: 1
     among the outlines: 1
     among the tests: 0
     among the related files: 0
-tokens of a pack, about: median ";
+  cut short for lack of time: ";
     let (counts, spread) = stdout.split_at(expected.len());
     assert_eq!(counts, expected);
-    assert!(spread.ends_with("at least 60%: no\n"), "{spread}");
+    for times in [
+        "milliseconds for a pack: median ",
+        "  to find its tests: median ",
+    ] {
+        assert!(spread.contains(times), "{spread}");
+    }
+    assert!(spread.ends_with("at least 60%: yes\n"), "{spread}");
 
     let (succeeded, _, stderr) = run(&sessions, &dir.path().join("secretmissing"));
     assert!(

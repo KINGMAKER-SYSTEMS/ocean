@@ -127,7 +127,7 @@ installed_sha() {
   basename "$target" | sed -n 's/^ocean-daemon-\([0-9a-f]\{40\}\)$/\1/p'
 }
 
-# The address that the daemon's own service sets, if any.
+# The first address that the daemon's own service sets, if any.
 service_bind() {
   if [[ "$SERVICE_MANAGER" == launchd ]]; then
     plutil -extract EnvironmentVariables.OCEAN_BIND raw -o - "$PLIST_DST"
@@ -135,7 +135,7 @@ service_bind() {
     # systemd prints an assignment with brackets, so any IPv6 address, in quotes.
     systemctl --user show -p Environment --value "$SYSTEMD_UNIT" |
       sed -nE 's/(^|.* )"?OCEAN_BIND=([^" ]*).*/\2/p'
-  fi 2>/dev/null
+  fi 2>/dev/null | cut -d, -f1
 }
 
 endpoint_matches() {

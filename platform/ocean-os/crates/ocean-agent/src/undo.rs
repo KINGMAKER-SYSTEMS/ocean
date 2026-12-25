@@ -85,6 +85,6 @@ impl AgentRuntime {
 }
 
 /// A factory worktree is thrown away, so nothing is kept of it.
-fn is_factory(session: &Session, cwd: &str) -> bool {
+pub(crate) fn is_factory(session: &Session, cwd: &str) -> bool {
     classify_session(session.client_type.as_deref(), 0, cwd).kind == SessionKind::Factory
 }

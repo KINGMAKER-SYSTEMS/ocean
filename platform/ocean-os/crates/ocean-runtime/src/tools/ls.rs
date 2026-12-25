@@ -128,7 +128,7 @@ fn list(
     for (kind, name) in entries {
         control.check()?;
         let row = format!("{kind}\t{name}\n");
-        window.push(&row, || &row);
+        window.push(|| &row, || &row);
     }
     control.check()?;
     Ok(window)

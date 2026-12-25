@@ -2,6 +2,7 @@
 //! and branch summary mechanism. See the workspace NOTICE for provenance.
 
 use crate::agent_loop::{cut_text, estimate_tokens_json, image_tokens};
+use ocean_agent_sdk::turn_notes;
 use ocean_protocol::{
     now_ms, AssistantMessage, Content, Message, StopReason, Tool, ToolResultMessage,
 };
@@ -151,14 +152,14 @@ impl ProjectedHistory {
         let before_turn = &saved[..turn_start.unwrap_or(saved.len()).min(saved.len())];
         let first = before_turn.iter().rposition(&is_request).unwrap_or(0);
         let mut last = None;
-        let mut requests = Vec::new();
+        let mut requests: Vec<Vec<Content>> = Vec::new();
         for (row, message) in saved.iter().enumerate().skip(first) {
             let Message::User { content, timestamp } = message else {
                 continue;
             };
             if is_request(message) || Some(row + 1) == turn_start {
                 last = Some(*timestamp);
-                requests.push(content);
+                requests.push(content.iter().map(without_code).collect());
             }
         }
         let mut repeated = Vec::new();
@@ -175,9 +176,19 @@ impl ProjectedHistory {
     }
 }
 
+/// A part of a request without the code that Ocean looked up for it. The files are
+/// still there, and the room is for the words of the person.
+fn without_code(part: &Content) -> Content {
+    let text = part.as_text().unwrap_or_default();
+    match turn_notes::find_looked_up_code(text) {
+        Some(code) => Content::text(text.replacen(code, "", 1)),
+        None => part.clone(),
+    }
+}
+
 /// `requests` in at most about `room` tokens. Each has an equal share, and what
 /// a short one leaves goes to the longer ones.
-fn shorten_requests(requests: &[&Vec<Content>], mut room: usize) -> Vec<Vec<Content>> {
+fn shorten_requests(requests: &[Vec<Content>], mut room: usize) -> Vec<Vec<Content>> {
     let cost = |part: &Content| match part {
         Content::Image { data, .. } => image_tokens(data.len(), true),
         _ => estimate_tokens_json(part),
@@ -678,6 +689,18 @@ mod tests {
         assert!(view
             .hidden_request(&rows, newest + 1, 200_000, is_operator_input)
             .is_some());
+    }
+
+    #[test]
+    fn a_repeated_request_has_no_looked_up_code() {
+        let code = turn_notes::looked_up_code("[a.rs]\n1\tfn a() {}");
+        let rows = [Message::user_text(format!("[TUI] {code}Change a."))];
+        let view = ContextHistory::default().project_with(&rows, |index| rows[index].clone());
+        let repeated = view.hidden_request(&rows, 1, 200_000, is_operator_input);
+        let Some(Message::User { content, .. }) = repeated else {
+            panic!("the only request is hidden");
+        };
+        assert_eq!(content, [Content::text("[TUI] Change a.")]);
     }
 
     #[test]

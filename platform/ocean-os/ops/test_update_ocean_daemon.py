@@ -812,12 +812,13 @@ class UpdaterFixture(Fixture):
         self.assertFalse(self.launch_calls("bootout"))
 
     def test_daemon_on_another_address_is_not_taken_for_dead(self):
-        for kernel, address in (("Darwin", "127.0.0.1:4999"), ("Linux", "127.0.0.1:4999"), ("Linux", "[::1]:4999")):
+        for kernel, address in (("Darwin", "127.0.0.1:4999"), ("Linux", "127.0.0.1:4999"), ("Linux", "[::1]:4999"),
+                                ("Darwin", "127.0.0.1:4999, 192.0.2.1:4999"), ("Linux", "127.0.0.1:4999,192.0.2.1:4999")):
             with self.subTest(kernel=kernel, address=address):
                 self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel=kernel, daemon_env={"OCEAN_BIND": address})
                 self.assertEqual(self.status["result"], "installed")
                 asked = {call[-1].split("/")[2] for call in self.calls if call[0] == "curl"}
-                self.assertEqual(asked, {"api.github.com", address})
+                self.assertEqual(asked, {"api.github.com", address.split(",")[0]})
 
     def test_permanently_busy(self):
         for state in ("queued", "running", "waiting_for_permission", "cancelling"):

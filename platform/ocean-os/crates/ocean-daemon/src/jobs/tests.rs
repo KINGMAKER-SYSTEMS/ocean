@@ -398,6 +398,61 @@ async fn the_command_of_a_job_gives_way_as_its_turn_does() {
     assert_eq!(lower, normal + 10);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn the_command_of_a_job_is_behind_the_wall_of_its_turn() {
+    use ocean_spawn::walls::{behind, Mode, Network, Wall};
+
+    let on_github = std::env::var_os("GITHUB_ACTIONS").is_some();
+    if cfg!(target_os = "linux") && !on_github && !Path::new("/usr/bin/bwrap").exists() {
+        return;
+    }
+
+    let fixture = Fixture::new().await;
+    let home = fixture.dir.path().canonicalize().unwrap();
+    let project = home.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let turn = fixture.turn(fixture.chat, None);
+    let bash = BashTool::for_cwd(project.clone()).with_jobs(turn);
+    let run = async |mode: Option<Mode>, args: Value| {
+        let wall = mode.map(|mode| Wall {
+            mode,
+            home: home.clone(),
+            project: project.clone(),
+            writable: Vec::new(),
+            logins: Vec::new(),
+            private: Vec::new(),
+            network: Network::Open,
+            closed_ports: Vec::new(),
+            tag: "test".into(),
+        });
+        behind(wall, bash.execute("call", args)).await.unwrap()
+    };
+    let mut results = Vec::new();
+    for mode in [None, Some(Mode::Record), Some(Mode::Block)] {
+        let command = "touch inside; touch ../outside 2>/dev/null; echo out; \
+                       echo err >&2; false | cat";
+        let result = run(mode, json!({ "command": command })).await;
+        results.push(result.content[0].as_text().unwrap().to_owned());
+        assert!(std::fs::remove_file(project.join("inside")).is_ok());
+        let outside = std::fs::remove_file(home.join("outside")).is_ok();
+        assert_eq!(outside, mode != Some(Mode::Block), "{mode:?}");
+    }
+    // The bash of macOS is too old to tell.
+    let tells = results[0].contains("pipeline stages exited 1 0");
+    assert!(tells || cfg!(target_os = "macos"), "{results:?}");
+    assert!(
+        results.iter().all(|result| *result == results[0]),
+        "{results:?}"
+    );
+
+    let args = json!({ "command": "sleep 600 | cat", "background": true });
+    let result = run(Some(Mode::Block), args).await;
+    let number = result.details["job"].as_i64().unwrap();
+    stop_all(&fixture.dir.path().join("jobs"));
+    assert_eq!(fixture.ended(number).await.state, JobState::Stopped);
+}
+
 /// Somebody went back to an older Ocean while a job ran, and then came forward again.
 #[tokio::test]
 async fn a_job_goes_on_whatever_an_older_ocean_made_of_its_message() {
@@ -738,8 +793,16 @@ async fn old_output_is_deleted_and_so_are_folders_without_a_job() {
     let root = fixture.dir.path().join("jobs");
     let stray = root.join("77-deadbeef");
     std::fs::create_dir(&stray).unwrap();
+    // As after `ocean restore` with a copy from before its command started.
+    let without_job = Folder::at(root.join("78-deadbeef"));
+    without_job.create().unwrap();
+    let mut sleep = std::process::Command::new("sleep");
+    sleep.arg("60");
+    let mut runner = without_job
+        .start(&fixture.runner, &sleep, Duration::from_secs(60))
+        .unwrap();
     fixture.jobs().clean_up().await;
-    assert_eq!(fixture.folders(), 3, "nothing is a week old");
+    assert_eq!(fixture.folders(), 4, "nothing is a week old");
 
     let week = Duration::from_secs(8 * 24 * 60 * 60);
     let before = job.finished_ms.unwrap() - week.as_millis() as i64;
@@ -754,8 +817,18 @@ async fn old_output_is_deleted_and_so_are_folders_without_a_job() {
         let folder = std::fs::File::open(entry.unwrap().path()).unwrap();
         folder.set_modified(SystemTime::now() - week).unwrap();
     }
+    fixture.jobs().clean_up_read(Duration::ZERO).await;
+    assert_eq!(fixture.folders(), 4, "nobody has read any of it");
     fixture.jobs().clean_up().await;
-    assert_eq!((fixture.folders(), fixture.job(old).await), (1, None));
+    assert_eq!((fixture.folders(), fixture.job(old).await), (2, None));
+    assert!(without_job.is_running());
+    without_job.stop().unwrap();
+    runner.wait().unwrap();
+    assert!(!without_job.is_running());
+    let folder = std::fs::File::open(without_job.path()).unwrap();
+    folder.set_modified(SystemTime::now() - week).unwrap();
+    fixture.jobs().clean_up().await;
+    assert_eq!(fixture.folders(), 1);
     assert_eq!(fixture.job(running).await.unwrap().state, JobState::Running);
     // The chat has not been told, and still is.
     assert!(fixture.told().await.unwrap().contains("\nold\n"));

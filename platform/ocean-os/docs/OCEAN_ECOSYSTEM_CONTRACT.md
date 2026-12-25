@@ -273,19 +273,21 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
       "reason": null,               # why, when the turn is not done
       "session_id": "<id>",
       "turn_id": "<id>",
-      "attempt": 1,                 # 2 once a restart has resumed the turn
+      "attempt": 1,                 # one more for each turn after a restart or a wait
       "from_label": "acp-zed",      # the client_type of the request
       "created_ms": 1797940800000,
       "started_ms": 1797940800000,
       "finished_ms": 1797940860412,
       "parent_id": null,            # the message that its sender worked on
       "deadline_ms": null,          # when it has to be finished
+      "not_before_ms": null,        # until when it waits
       "cancel_ms": null,            # when it was asked to stop
       "question": null,             # always null for now
       "permissions": [],            # this turn's part of GET /v1/permissions
       "result": {                   # null while the turn runs
         "text": "All tests pass now.\n",
         "error": null,              # the message of a failed turn
+        "free_again_ms": 1798208400000,  # only when a limit stopped it: when to try again
         "truncated": false,
         "stop_reason": "completed",
         "model_rounds": 3,
@@ -314,6 +316,11 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   text is never saved, so after an hour or a restart `error` is only the kind of
   failure, such as `provider returned an error (status 429)`. `reason` is a short
   code, such as `provider_rejected`, and stays the same.
+- `free_again_ms` is there when no route could serve the turn and at least one will
+  be back when its limit ends (`session_messages` of `6` or more). A program decides itself whether to send the work
+  again then. A person's chat in the terminal or the web app does it by itself: its
+  message is `waiting` with the reason `provider_limit`
+  ([design](SESSION_MESSAGES.md#waiting-for-a-provider)).
 - `result` is cleared 7 days after the turn. It is also null when Ocean stopped
   before it had saved the result. The session still has the text.
 - After 90 days the message is removed, and its id would start a new turn. An
@@ -420,7 +427,7 @@ The **Auth** column names what a caller must present BEYOND reaching the daemon.
 | `PUT` | `/v1/rooms/persistent/{key}/agents/{agent_id}/settings` | Replace the per-room agent overrides; empty fields clear them. | `X-Ocean-Operator`; a signed-in first-party Surface host may present the key on the owner's behalf |
 | `GET` | `/v1/rooms/persistent/{key}/search` | Case-insensitive chat-message body search (`?q=&limit=`), newest first. | Loopback trust only |
 | `GET` | `/v1/rooms/inbox` | Mentions of, and thread replies to, the local owner across the most recently active open rooms (`?limit=`). | Loopback trust only; "me" is daemon-derived |
-| `GET` | `/v1/rooms/persistent/{key}/prefs` | The local reader's per-room prefs `{ muted }`; local only, never federated. | Loopback trust only; per-reader room state |
+| `GET` | `/v1/rooms/persistent/{key}/prefs` | The local reader's per-room prefs `{ muted, archived, local_only }`; kept here, never federated. `local_only` keeps the room's agents and summary on models on the owner's own computers. | Loopback trust only; per-reader room state |
 | `PUT` | `/v1/rooms/persistent/{key}/prefs` | Replace the local reader's per-room prefs (strict body, 400 `invalid_request`); the mute is this reader's attention setting, not a room setting other members see. | Loopback trust only; per-reader room state — by design no operator gate, like the read cursor; the Surface writes it without the key |
 | `GET` | `/v1/rooms/persistent/{key}/events` | Merged SSE: the initial full `room_access` projection, then id-bearing `room_message` replay from `?after_seq=` or `Last-Event-ID`, plus the access, read-cursor and agent-run tails; open non-`call:` rooms only. | Loopback trust only |
 | `GET` | `/v1/rooms/persistent/{key}/read-cursor` | The daemon-owned read-cursor projection for a Local room, or the mirrored upstream cursor for a Live room; other access states are 409 `room_read_cursor_unsupported`. | Loopback trust only; per-reader room state; the Live mirror rides the daemon-held room bearer (403 `membership_revoked` from upstream) |

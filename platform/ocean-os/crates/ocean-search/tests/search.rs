@@ -129,7 +129,7 @@ fn count_units_are_matching_records_not_regex_occurrences() {
 }
 
 #[test]
-fn nul_is_binary_in_every_mode() {
+fn only_a_zero_byte_outside_of_utf8_makes_a_file_binary() {
     for mode in [
         OutputMode::Content,
         OutputMode::Count,
@@ -137,7 +137,10 @@ fn nul_is_binary_in_every_mode() {
     ] {
         let mut request = options("hit");
         request.output_mode = mode;
-        let result = search_bytes(b"hit\0again", &request).unwrap();
+        let text = search_bytes("hit\0\u{e9}\n".as_bytes(), &request).unwrap();
+        assert_eq!(text.summary.skipped.binary, 0);
+        assert_eq!(text.summary.matches_seen, 1);
+        let result = search_bytes(b"hit\0\xe9", &request).unwrap();
         assert_eq!(result.summary.skipped.binary, 1);
         assert_eq!(result.summary.matches_seen, 0);
         match result.output {
@@ -148,7 +151,7 @@ fn nul_is_binary_in_every_mode() {
     }
 
     let temp = TempDir::new().unwrap();
-    write(temp.path(), "binary", b"hit\0again");
+    write(temp.path(), "binary", b"hit\0\xe9");
     for mode in [
         OutputMode::Content,
         OutputMode::Count,

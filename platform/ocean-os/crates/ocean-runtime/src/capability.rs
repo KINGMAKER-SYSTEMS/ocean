@@ -256,6 +256,9 @@ pub struct SessionContext {
     /// The model's context window in tokens, when known. Tools with elastic
     /// output (browser page reads) size it to this.
     pub context_window: Option<u32>,
+    /// What this chat sends to a model stays on its owner's own computers. A tool that
+    /// asks models itself has to pass it on.
+    pub local_only: bool,
     /// Deferred consumer of committed code-tool writes (IDE01). When set, the
     /// built-in `write`, `edit` and `hashline_edit` report each committed file
     /// to it; `None` (the default) leaves their results unchanged.
@@ -283,6 +286,7 @@ impl std::fmt::Debug for SessionContext {
                 &self.command_output_minimization,
             )
             .field("context_window", &self.context_window)
+            .field("local_only", &self.local_only)
             .field("mutation_sink", &self.mutation_sink.is_some())
             .field("resources", &self.resources)
             .field("jobs", &self.jobs.is_some())
@@ -316,6 +320,7 @@ impl Default for SessionContext {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
             resources: Default::default(),
             jobs: None,
@@ -374,6 +379,11 @@ pub trait CapabilityProvider: Send + Sync {
     /// a store; every other provider returns `None` (the default) and the
     /// registry uses the first store offered.
     fn artifacts_store(&self, _session_id: &str) -> Option<SharedArtifacts> {
+        None
+    }
+
+    /// The store of what `read` has shown this session, if this provider owns one.
+    fn snapshots_store(&self, _session_id: &str) -> Option<crate::tools::read::SharedSnapshots> {
         None
     }
 }
@@ -501,6 +511,10 @@ impl CapabilityProvider for BuiltinProvider {
     /// wraps the merged toolset in a spill decorator sharing this exact store.
     fn artifacts_store(&self, session_id: &str) -> Option<SharedArtifacts> {
         Some(self.artifacts_for(session_id))
+    }
+
+    fn snapshots_store(&self, session_id: &str) -> Option<crate::tools::read::SharedSnapshots> {
+        Some(self.snapshots_for(session_id))
     }
 
     async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
@@ -726,6 +740,14 @@ impl CapabilityRegistry {
         self.providers
             .iter()
             .find_map(|provider| provider.artifacts_store(session_id))
+    }
+
+    /// Where `read` notes the lines that it shows this session. Lines that a model
+    /// gets in another way belong there too, so that a hashline edit accepts them.
+    pub fn snapshots_for(&self, session_id: &str) -> Option<crate::tools::read::SharedSnapshots> {
+        self.providers
+            .iter()
+            .find_map(|provider| provider.snapshots_store(session_id))
     }
 
     /// Flatten all providers' tools for this session, deduped by name
@@ -1180,6 +1202,7 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
             resources: Default::default(),
             jobs: None,
@@ -1679,6 +1702,7 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
             resources: Default::default(),
             jobs: None,
@@ -1745,6 +1769,7 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
             resources: Default::default(),
             jobs: None,

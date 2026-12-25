@@ -15,7 +15,7 @@ use std::{
 };
 
 use ocean_agent_sdk::AgentSessionId;
-use ocean_core::SessionKind;
+use ocean_core::{RequestId, SessionKind};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use tokio::{
@@ -53,6 +53,19 @@ pub struct RunningTurn {
     pub started_ms: Option<i64>,
     /// The tool at work.
     pub tool: Option<String>,
+    /// Set while no provider can serve it. Then it does not run.
+    pub waiting: Option<ProviderWait>,
+}
+
+/// A turn that goes on by itself.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ProviderWait {
+    /// Cancels it, or starts it now.
+    pub message: RequestId,
+    /// The turn that stopped.
+    pub turn: RequestId,
+    pub provider: String,
+    pub until_ms: i64,
 }
 
 /// Something that waits for a person.
@@ -124,7 +137,7 @@ impl FlowPoll {
         }
     }
 
-    fn ask_now(&self) {
+    pub fn ask_now(&self) {
         self.wake.notify_one();
     }
 }
