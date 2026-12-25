@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ocean_agent_sdk::turn_notes;
 use ocean_core::{
     classify_session, clients, SessionGrouping, SessionKind, SessionSummary, CONTINUATION_MARKER,
 };
@@ -232,18 +233,7 @@ fn ocean_title(v: &serde_json::Value) -> Option<String> {
 }
 
 fn ocean_clean_user_text(s: &str) -> Option<String> {
-    let mut t = s.trim();
-    // Strip the daemon's client tag ([TUI]/[ACP]/[?]/…) the same way resumed
-    // history is cleaned. The rail preview used to leak the raw tag on
-    // single-line first messages because the old check matched only a literal
-    // `[TUI]` and only when a `"\n\n"` notice separator was present.
-    if let Some(rest) = strip_client_tag(t) {
-        t = match rest.split_once("\n\n") {
-            Some((_, after_blank)) => after_blank.trim(),
-            None => rest,
-        };
-    }
-    t = t.trim_start_matches('`').trim();
+    let t = typed_text(s).trim_start_matches('`').trim();
     if is_real_message(t) {
         Some(trim_title(t))
     } else {
@@ -594,22 +584,49 @@ fn strip_client_tag(t: &str) -> Option<&str> {
     clients::is_flag(&inner[..end].to_ascii_uppercase()).then(|| inner[end + 1..].trim_start())
 }
 
-/// Clean a transcript line of its client-type tag. Handles both the
-/// multi-line shape (tag + a one-line notice, blank line, then the real
-/// body — the notice line is discarded along with the tag) and the
-/// single-line shape (tag directly followed by the text on the same line,
-/// nothing else to discard). The single-line shape used to leak the raw
-/// `[TUI]` tag into resumed history because the old check only fired when a
-/// `"\n\n"` separator was present.
-fn clean_history_text(s: &str) -> String {
-    let t = s.trim();
-    match strip_client_tag(t) {
-        Some(rest) => match rest.split_once("\n\n") {
-            Some((_, after_blank)) => after_blank.trim().to_string(),
-            None => rest.to_string(),
-        },
-        None => t.to_string(),
+/// The start and the end of each block that the daemon can put before what was
+/// typed.
+const DAEMON_BLOCKS: [(&str, &str); 4] = [
+    (
+        "## Browser context\nThe operator's browser surface reported this live state:\n",
+        "\n\n",
+    ),
+    ("Longhouse consult (advisory", "\n\n"),
+    (
+        "[folder-agent instructions]\n",
+        "\n[end folder-agent instructions]\n\n",
+    ),
+    ("Operator guidance for this turn:", "\n\n"),
+];
+
+/// What was typed in a saved user message.
+///
+/// A message without a workspace line is from an earlier version. After its
+/// client tag comes either the text or a one-line notice, a blank line and the
+/// text.
+fn typed_text(message: &str) -> &str {
+    let message = message.trim();
+    let Some(mut text) = turn_notes::prompt(message) else {
+        return match strip_client_tag(message) {
+            Some(rest) => rest
+                .split_once("\n\n")
+                .map_or(rest, |(_, text)| text.trim()),
+            None => message,
+        };
+    };
+    while let Some((_, rest)) = DAEMON_BLOCKS
+        .iter()
+        .filter(|(start, _)| text.starts_with(start))
+        .find_map(|(_, end)| text.split_once(end))
+    {
+        text = rest;
     }
+    text.trim()
+}
+
+/// Clean a transcript line of what Ocean put before the typed text.
+fn clean_history_text(s: &str) -> String {
+    typed_text(s).to_string()
 }
 
 /// Abbreviate `cwd` against an injected `home` directory (`~` or `~/...` with
@@ -1349,6 +1366,40 @@ mod tests {
         );
         // Untagged text is left untouched.
         assert_eq!(clean_history_text("no tag here"), "no tag here");
+    }
+
+    /// Titles and history show the typed text whole, whatever Ocean wrote before
+    /// it, and never the line that says where the turn works.
+    #[test]
+    fn typed_text_follows_the_workspace_line_and_the_daemons_blocks() {
+        let folder = Path::new("/work/ocean");
+        let line = turn_notes::workspace_line(folder, folder, Some("main"), Some("abc1234"));
+        let switch = "[surface switch: the user is now messaging you via [TUI] (was [WEB]). \
+                      Adjust your rendering and tone to this surface.]\n";
+        let goal = "[session goal]\nKeep at it.\nGoal: \"ship\"\n[end session goal]\n\n";
+        let undone = "[undone changes]\nRead.\nFiles: \"a\"\n[end undone changes]\n\n";
+        let browser = "## Browser context\nThe operator's browser surface reported this live \
+                       state:\n- Active tab: A\n\n";
+        let consult = "Longhouse consult (advisory — skills):\n- a skill\n\n";
+        let agent = "[folder-agent instructions]\nOne.\n\nTwo.\n[end folder-agent \
+                     instructions]\n\n";
+        let guidance = "Operator guidance for this turn:\n- be terse\n\n";
+        for typed in ["fix the bug", "first paragraph\n\nsecond paragraph"] {
+            for message in [
+                format!("[TUI] {line}{typed}"),
+                format!("{switch}[TUI] {line}{typed}"),
+                format!("[TUI] {goal}{undone}{line}{typed}"),
+                format!("[TUI] {line}{consult}{guidance}{typed}"),
+                format!("{switch}[TUI] {goal}{line}{browser}{consult}{agent}{guidance}{typed}"),
+            ] {
+                assert_eq!(clean_history_text(&message), typed, "{message}");
+                assert_eq!(
+                    ocean_clean_user_text(&message),
+                    Some(typed.replace('\n', " ")),
+                    "{message}"
+                );
+            }
+        }
     }
 
     /// Defect: turns the desktop app starts are stamped `[TAURI]`, and that tag

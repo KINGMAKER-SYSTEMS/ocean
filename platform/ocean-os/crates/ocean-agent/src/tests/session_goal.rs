@@ -38,8 +38,18 @@ pub(super) fn goal_runtime(config_dir: &Path, requests: &Arc<Requests>) -> Agent
 }
 
 pub(super) async fn turn(rt: &AgentRuntime, id: SessionId, prompt: &str, client: &str) {
+    turn_in(rt, id, prompt, client, &rt.config_dir).await;
+}
+
+pub(super) async fn turn_in(
+    rt: &AgentRuntime,
+    id: SessionId,
+    prompt: &str,
+    client: &str,
+    cwd: &Path,
+) {
     let mut req = prompt_req(prompt, Some(id));
-    req.cwd = rt.config_dir.display().to_string();
+    req.cwd = cwd.display().to_string();
     req.client_type = Some(client.into());
     let response = rt.prompt(req, PromptControl::yolo(true)).await;
     assert!(response.ok, "{prompt}: {}", response.stderr);
@@ -62,13 +72,25 @@ pub(super) fn bytes<T: serde::Serialize>(value: &[T]) -> String {
     serde_json::to_string(value).unwrap()
 }
 
+/// Without a turn's workspace line, which names the temporary folder of the test.
 pub(super) fn latest_user_text(ctx: &Context) -> String {
     match ctx.messages.last() {
-        Some(Message::User { content, .. }) => {
-            content.iter().filter_map(Content::as_text).collect()
-        }
+        Some(Message::User { content, .. }) => without_workspace_line(
+            &content
+                .iter()
+                .filter_map(Content::as_text)
+                .collect::<String>(),
+        ),
         other => panic!("the request must end with the user's message: {other:?}"),
     }
+}
+
+pub(super) fn without_workspace_line(message: &str) -> String {
+    let Some(prompt) = ocean_agent_sdk::turn_notes::prompt(message) else {
+        return message.to_owned();
+    };
+    let (notes, _) = message.split_once("[workspace: cwd ").unwrap();
+    format!("{notes}{prompt}")
 }
 
 /// Every turn sees the goal as it stands, and changing it costs no cached

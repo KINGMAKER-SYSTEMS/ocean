@@ -158,7 +158,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   (`HiddenCounts`). Whose chat a record is comes from the shared
   `ocean_core::classify_session`, and the `[FLAG]` tags stripped from titles read
   from files and from resumed history come from `ocean_core::clients::is_flag`;
-  keep no list of client names or flags here.
+  keep no list of client names or flags here. `typed_text` finds what a person
+  typed in a saved message, for titles and history alike; the notes that Ocean
+  puts before it, the `[workspace: ...]` line included, are defined in
+  `ocean_agent_sdk::turn_notes`.
 - In those files, a user row that is a runtime note (`is_runtime_note`, the rule
   of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
   message or a history row. A message that carries

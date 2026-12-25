@@ -3968,11 +3968,12 @@ impl AgentRuntime {
         // The session goal follows the flag: it changes between turns, so it
         // belongs in the new message, not in the cached system prompt. A replay
         // keeps the message, and the goal in it, that was already accepted. What
-        // an undo changed since the last turn comes next, once.
+        // an undo changed since the last turn comes next, once. Where the turn
+        // works comes last, on every turn: any older message can be hidden.
         let notes = if reuse_accepted_user {
             String::new()
         } else {
-            session.next_goal_block() + &session.next_undone_block()
+            session.next_goal_block() + &session.next_undone_block() + &session.workspace_line()
         };
         let user_text = {
             let flag = client.flag;
@@ -6939,6 +6940,7 @@ mod tests {
     mod search_engine;
     mod session_goal;
     mod session_inspect;
+    mod steady_prompt;
     #[cfg(unix)]
     mod tool_servers;
     #[cfg(unix)]
@@ -7315,7 +7317,11 @@ mod tests {
         )));
         assert!(!system.contains("gpt-5.6-sol"));
         assert!(!system.contains("token=private"));
-        assert_eq!(users, &[format!("[?] {question}")]);
+        let [asked] = users.as_slice() else {
+            panic!("expected one message: {users:?}");
+        };
+        let asked = session_goal::without_workspace_line(asked);
+        assert_eq!(asked, format!("[?] {question}"));
     }
 
     /// Folder-as-agent rules ride in the system prompt, rebuilt every turn, and

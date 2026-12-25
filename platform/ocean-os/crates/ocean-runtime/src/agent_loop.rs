@@ -540,7 +540,9 @@ fn latest_user_text(messages: &[Message]) -> String {
             };
             let text: Vec<_> = content.iter().filter_map(Content::as_text).collect();
             let text = text.join(" ");
-            (!text.trim().is_empty()).then_some(text)
+            // The words of a folder's path would match tools that nobody asked for.
+            let text = ocean_agent_sdk::turn_notes::prompt(&text).unwrap_or(&text);
+            (!text.trim().is_empty()).then(|| text.to_owned())
         })
         .unwrap_or_default()
 }
@@ -5005,6 +5007,14 @@ mod tests {
             Message::runtime_note("3 more rounds."),
         ];
         assert_eq!(latest_user_text(&messages), "find the invoice tool");
+    }
+
+    #[test]
+    fn a_folders_name_is_not_in_the_latest_user_text() {
+        let folder = std::path::Path::new("/work/invoice-browser");
+        let line = ocean_agent_sdk::turn_notes::workspace_line(folder, folder, None, None);
+        let messages = [user(&format!("[TUI] {line}ship it"))];
+        assert_eq!(latest_user_text(&messages), "ship it");
     }
 
     #[test]
