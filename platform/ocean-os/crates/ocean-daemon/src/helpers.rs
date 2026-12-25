@@ -355,18 +355,19 @@ impl SendingTurn {
             .join(cwd)
             .to_string_lossy()
             .into_owned();
-        let both = vec![self.cwd.clone(), named.clone()];
-        let folders = self.state.runtime.folders(both);
-        let path = |named: &str| Some(&folders.get(named)?.path);
-        match (path(&self.cwd), path(&named)) {
-            (Some(root), Some(folder)) if folder.starts_with(root) => {
-                Ok(folder.to_string_lossy().into_owned())
-            }
-            _ => Err(format!(
+        let path = |named: &str| {
+            let folder = self.state.runtime.folder(named);
+            let folder = folder.map_err(|error| format!("cannot use {named}: {error}"));
+            folder.map(|folder| folder.path)
+        };
+        let (root, folder) = (path(&self.cwd)?, path(&named)?);
+        if !folder.starts_with(root) {
+            return Err(format!(
                 "`cwd` must be a folder inside {}, and {cwd:?} is none",
                 self.cwd
-            )),
+            ));
         }
+        Ok(folder.to_string_lossy().into_owned())
     }
 
     fn receiver(
