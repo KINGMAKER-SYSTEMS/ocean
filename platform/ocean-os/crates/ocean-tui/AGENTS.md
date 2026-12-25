@@ -184,7 +184,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - In those files, a user row that is a runtime note (`is_runtime_note`, the rule
   of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
   message or a history row. A message that carries
-  `ocean_core::CONTINUATION_MARKER` was not typed and does not count as one.
+  `ocean_core::CONTINUATION_MARKER` or `ocean_core::wake::MARKER` was not typed and does
+  not count as one. A wake is a `Turn::Woken`, live from the extension event
+  `ocean_core::wake::EVENT` and later from the marker, and the task with which a helper
+  begins is a `Turn::Task`. Nobody started a wake, so for a call in it that needs a
+  permission each terminal that shows the chat calls somebody (`shell/app/alerts.rs`).
 - A chat that is opened, found again after a gap or read back page by page is
   rebuilt by one function, `Story::of_session` (`shell/components/chat/story.rs`),
   from the `window` of the daemon's answer, and looks like the live chat did: each
@@ -399,7 +403,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   instead. Verify `cargo test --locked -p ocean-tui memory` and `inspect`.
 - `/spend` (`src/shell/inspect/spend.rs`) answers twice: the sums at once, and the
   limits when the daemon has asked the programs that know them. "Today" begins at
-  midnight here, so this client says when. What is not known is shown as `no price`
+  midnight here, so this client says when. What helpers used is the client `ocean-helper`
+  in the answer by client. What is not known is shown as `no price`
   or `unknown`, never as zero. Verify `cargo test --locked -p ocean-tui spend`.
 - `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
   and shows its text in the same panel. A command goes on when the panel is
@@ -412,6 +417,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   where no turn runs and none waits for a provider send `Action::StopJobs`. Esc never stops a job: it can come a
   moment after the turn has ended.
   `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.
+- `helpers.rs` draws the helpers of the open chat between the transcript and the
+  composer, one line each, from `helpers` in `GET /v1/running`. `/stop <name>` with the
+  four characters at the end of a line sends `Action::StopHelper`.
+  `cargo test --locked -p ocean-tui --bin ocean-tui helper`.
 - Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped

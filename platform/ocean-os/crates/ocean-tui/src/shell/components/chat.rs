@@ -53,6 +53,7 @@ use crate::shell::{
     diff::{DiffKind, DiffRow},
     errfmt,
     flow_panel::elapsed_label,
+    helpers::{self, Helper},
     history::PromptHistory,
     inspect::Topic,
     kitty::{self, LogicalImage, Placement},
@@ -168,6 +169,10 @@ enum Turn {
         text: String,
         pending: bool,
     },
+    /// Ocean went on with the chat by itself, for this reason.
+    Woken(String),
+    /// What another chat gave this one to do.
+    Task(String),
     /// Assistant visible text (accumulates deltas).
     Assistant(String),
     /// Text Ocean itself wrote into the transcript: `/help`, `/beam`, an
@@ -569,6 +574,8 @@ pub struct ChatComponent {
     last_tok_per_s: Option<f64>,
     /// `clock_text` as last painted.
     painted_clock: Vec<String>,
+    /// The helpers that the open chat has sent. The app sets them before it draws.
+    pub(crate) helpers: Vec<Helper>,
     /// Authoritative provider total for the last finished turn. Unknown stays
     /// absent; cache breakdowns are not added to the total.
     last_provider_footprint: Option<u64>,
@@ -3568,6 +3575,7 @@ impl ChatComponent {
             "/quit" => Some(Action::Quit),
             "/now" => Some(Action::ProviderWait(WaitAction::Start(None))),
             "/restart" => Some(Action::Restart),
+            "/stop" | "/abort" if !args.is_empty() => Some(Action::StopHelper(args.into())),
             "/stop" | "/abort" => {
                 let cleared = self.discard_queued_prompts();
                 if self.busy {
@@ -5787,6 +5795,12 @@ impl Component for ChatComponent {
                 } if extension == "advisor" => self.push_advisor(payload),
                 AgentTurnEvent::Extension {
                     extension, payload, ..
+                } if extension == ocean_core::wake::EVENT => {
+                    let why = payload["why"].as_str().unwrap_or_default();
+                    self.turns.push(Turn::Woken(why.to_owned()));
+                }
+                AgentTurnEvent::Extension {
+                    extension, payload, ..
                 } if extension == "ocean.local_only" => {
                     if let Some(text) = payload["text"].as_str() {
                         self.turns.push(Turn::Notice(sanitize_line(text)));
@@ -5868,6 +5882,8 @@ impl Component for ChatComponent {
             (chunks[0], chunks[1])
         };
         let composer_area = self.draw_wait(frame, composer_area);
+
+        let transcript_area = helpers::draw(frame, transcript_area, &self.helpers);
 
         // Command palette state for this frame (empty unless in `/`-mode, and
         // suppressed while the ⌃R search overlay owns the screen). Clamp the
@@ -6086,6 +6102,16 @@ impl Component for ChatComponent {
                     }
                     let mark = format!("{}steering: ", g("↳ ", "-> "));
                     lines.extend(typed_lines(Span::styled(mark, style), &text, style));
+                }
+                Turn::Woken(why) => {
+                    let style = Style::default().fg(theme::COMMENT);
+                    let mark = format!("{}Ocean goes on: ", g("↻ ", "* "));
+                    lines.extend(typed_lines(Span::styled(mark, style), why, style));
+                }
+                Turn::Task(task) => {
+                    let style = Style::default().fg(theme::COMMENT);
+                    let mark = format!("{}task from another chat: ", g("↳ ", "-> "));
+                    lines.extend(typed_lines(Span::styled(mark, style), task, style));
                 }
                 Turn::Assistant(s) | Turn::Notice(s) => {
                     let rendered = md.render_at(markdown_slot, s);
@@ -6871,6 +6897,29 @@ mod tests {
             payload,
             scope: None,
         }))
+    }
+
+    /// Nobody typed what starts such a turn, neither now nor in the saved chat.
+    #[test]
+    fn a_wake_never_looks_like_something_the_person_wrote() {
+        use ocean_core::wake::{EVENT, MARKER};
+        let why = "Job 3, `make`, ended: exit 0 (after 5 s).";
+        let mut live = ChatComponent::default();
+        live.update(&extension(EVENT, serde_json::json!({ "why": why })));
+        let mut saved = ChatComponent::default();
+        let text = format!("[TUI] [workspace: cwd /w]\n{MARKER} {why}\n\nGo on.");
+        let row = serde_json::json!({
+            "role": "user", "content": [{ "type": "text", "text": text }]
+        });
+        saved.load_history(crate::shell::sessions::history_from_messages(&[row]));
+        for mut chat in [live, saved] {
+            assert!(matches!(&chat.turns[..], [Turn::Woken(text)] if text == why));
+            let screen = render_chat_to_string(&mut chat, 80, 12);
+            assert!(
+                screen.contains("Ocean goes on: Job 3, `make`, ended"),
+                "{screen}"
+            );
+        }
     }
 
     #[test]
@@ -8739,6 +8788,8 @@ mod tests {
             );
         }
         assert!(matches!(run("/stop", ""), Some(Action::StopJobs(None))));
+        let helper = run("/stop", " 91aa ");
+        assert!(matches!(helper, Some(Action::StopHelper(name)) if name == "91aa"));
     }
 
     #[test]

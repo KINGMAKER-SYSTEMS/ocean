@@ -14,6 +14,7 @@ use ocean_core::{
     PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
     SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
     SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
+    TURN_ORIGIN_WAKE,
 };
 use ocean_protocol::{
     AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
@@ -88,9 +89,12 @@ mod memory_tools;
 mod meter;
 mod notes;
 mod own_notes;
+mod provenance;
+pub use provenance::TurnProvenance;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
+mod wakes;
 pub mod walls;
 mod web_search;
 use local_window::WatchedWindow;
@@ -99,6 +103,7 @@ pub use ocean_hooks::payload::Outcome as TurnEnding;
 pub use ocean_memory::{MemoryError, RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
+pub use wakes::RestingChat;
 mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
@@ -1429,6 +1434,13 @@ impl AgentRuntime {
         self.resolve_state_for_model(model_spec).is_ok()
     }
 
+    /// Whether the model that this names runs in the command line tool of its vendor,
+    /// where no tool list of Ocean holds. The error says why it cannot run at all.
+    pub fn is_native_cli(&self, model_spec: &str) -> anyhow::Result<bool> {
+        let state = self.resolve_state_for_model(model_spec)?;
+        Ok(state.model.api == "native-cli")
+    }
+
     /// The model that runs in place of the one `model_spec` names, when the
     /// provider of that one shut it down.
     pub fn successor_of(&self, model_spec: &str) -> Option<String> {
@@ -1861,8 +1873,9 @@ impl AgentRuntime {
             (Some(hooks), Ok(())) => {
                 let model = &effective.model;
                 hooks.runs_on(&model.id);
+                let source = source.filter(|_| is_new);
                 let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
-                let prompt = is_new.then_some(prompt);
+                let prompt = (is_new && !control.is_wake).then_some(prompt);
                 let outside = (model.api == "native-cli").then_some(model.provider.as_str());
                 hooks.open_turn(source, prompt, outside).await
             }
@@ -2469,62 +2482,28 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.record_provenanced_turn_started_with_lease(lease, request_id, prompt, None, None, None)
+        let provenance = TurnProvenance::default();
+        self.record_provenanced_turn_started_with_lease(lease, request_id, prompt, None, provenance)
     }
 
-    /// [`Self::record_turn_started_with_lease`] with the admission's durable
-    /// provenance: the resolved working directory, the folder-as-agent name
-    /// (when the turn was admitted under one) and the marker origin
-    /// ([`ocean_core::TURN_ORIGIN_ROOM`] /
-    /// [`ocean_core::TURN_ORIGIN_CONTINUATION`]). Restart continuation reads
-    /// all three back from the marker; see `turn_continuation.rs`.
+    /// [`Self::record_turn_started_with_lease`] with the resolved working
+    /// directory and what else a turn that goes on with this one reads back.
     pub fn record_provenanced_turn_started_with_lease(
         &self,
         lease: &SessionOperationLease,
         request_id: RequestId,
         prompt: &str,
         cwd: Option<String>,
-        agent: Option<String>,
-        origin: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.record_strict_provenanced_turn_started_with_lease(
-            lease, request_id, prompt, cwd, agent, false, None, origin, None,
-        )
-    }
-
-    /// [`Self::record_provenanced_turn_started_with_lease`] for a turn admitted
-    /// under the strict named-agent contract or for exactly one model.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_strict_provenanced_turn_started_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        request_id: RequestId,
-        prompt: &str,
-        cwd: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> anyhow::Result<()> {
         let session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
-        self.admit_provenanced_turn(
-            session,
-            request_id,
-            prompt,
-            cwd,
-            agent,
-            agent_strict,
-            exact_model,
-            origin,
-            device,
-        )?;
+        self.admit_provenanced_turn(session, request_id, prompt, cwd, provenance)?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
     }
 
-    /// [`Self::record_strict_provenanced_turn_started_with_lease`] for the first
+    /// [`Self::record_provenanced_turn_started_with_lease`] for the first
     /// turn of a session, which it creates under the caller's reserved id. The
     /// dispatch path supplies the model route once provider selection runs.
     #[allow(clippy::too_many_arguments)]
@@ -2535,11 +2514,7 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.session_exists_with_lease(lease)?,
@@ -2553,11 +2528,7 @@ impl AgentRuntime {
             request_id,
             prompt,
             Some(cwd.to_owned()),
-            agent,
-            agent_strict,
-            exact_model,
-            origin,
-            device,
+            provenance,
         )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
@@ -2569,23 +2540,16 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(
-            session, request_id, prompt, None, None, false, None, None, None,
-        )
+        self.admit_provenanced_turn(session, request_id, prompt, None, TurnProvenance::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn admit_provenanced_turn(
         &self,
         mut session: session::Session,
         request_id: RequestId,
         prompt: &str,
         cwd: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             session.durable_turn.as_ref().is_none_or(|turn| {
@@ -2605,17 +2569,7 @@ impl AgentRuntime {
             .durable_turn
             .as_ref()
             .is_some_and(|turn| turn.request_id != request_id);
-        Self::mark_turn_started(
-            &mut session,
-            request_id,
-            prompt,
-            cwd,
-            agent,
-            agent_strict,
-            exact_model,
-            origin,
-            device,
-        );
+        Self::mark_turn_started(&mut session, request_id, prompt, cwd, provenance);
         if superseded {
             // Any successor turn — the user's own, or the daemon's
             // continuation — consumes the restart continuation the startup
@@ -2626,17 +2580,12 @@ impl AgentRuntime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn mark_turn_started(
         session: &mut session::Session,
         request_id: RequestId,
         prompt: &str,
         cwd: Option<String>,
-        agent: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        origin: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) {
         if session
             .durable_turn
@@ -2645,6 +2594,13 @@ impl AgentRuntime {
         {
             return;
         }
+        let before = session.durable_turn.as_ref().map_or(0, |turn| turn.wakes);
+        let wakes = match provenance.origin.as_deref() {
+            _ if provenance.goes_on => before,
+            Some(TURN_ORIGIN_WAKE) => before + 1,
+            Some(TURN_ORIGIN_CONTINUATION) => before,
+            _ => 0,
+        };
         let now = ocean_protocol::now_ms();
         session.durable_turn = Some(ocean_core::DurableSessionTurn {
             request_id,
@@ -2652,12 +2608,15 @@ impl AgentRuntime {
             finished_ms: None,
             prompt: prompt.to_owned(),
             accepted_user_boundary: None,
-            origin,
+            origin: provenance.origin,
             cwd,
-            agent,
-            agent_strict,
-            exact_model,
-            device,
+            agent: provenance.agent,
+            agent_strict: provenance.agent_strict,
+            exact_model: provenance.exact_model,
+            model: provenance.model,
+            thinking_level: provenance.thinking_level.map(|level| level.as_str().into()),
+            device: provenance.device,
+            wakes,
         });
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
@@ -2733,6 +2692,7 @@ impl AgentRuntime {
             agent: turn.agent.clone(),
             agent_strict: turn.agent_strict,
             exact_model: turn.exact_model.clone(),
+            thinking_level: turn.thinking_level.clone(),
             device: turn.device.clone(),
             context,
             full_request,
@@ -3354,11 +3314,7 @@ impl AgentRuntime {
                 request_id,
                 &req.prompt,
                 Some(req.cwd.clone()),
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3556,11 +3512,7 @@ impl AgentRuntime {
                 request_id,
                 &req.prompt,
                 Some(req.cwd.clone()),
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3635,19 +3587,25 @@ impl AgentRuntime {
         // task names is only in the first message. Where the turn works comes last,
         // on every turn: any older message can be hidden.
         let asked = display_title.as_deref().unwrap_or(&req.prompt);
+        // What Ocean says to wake a chat asks for nothing by itself.
+        let is_asked = carried.is_none() && !req.prompt.is_empty() && !control.is_wake;
         let notes = if carried.is_some() {
             String::new()
         } else {
             let model = &snapshot.model;
-            let code = self.starting_pack(&session, &control, model, &req.cwd, asked);
-            let code = code.await;
+            let code = match is_asked {
+                true => {
+                    let code = self.starting_pack(&session, &control, model, &req.cwd, asked);
+                    code.await
+                }
+                false => String::new(),
+            };
             session.next_goal_block()
                 + &session.next_undone_block()
                 + &hook_context_of(&control)
                 + &code
                 + &session.workspace_line()
         };
-        let is_asked = carried.is_none() && !req.prompt.is_empty();
         let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
             skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
@@ -3661,7 +3619,9 @@ impl AgentRuntime {
             disk: self.git_projects.clone(),
         };
         let note_hint = match (&saved_notes, &self.memory_factory) {
-            (Some(reach), Some(store)) if session.messages.is_empty() && control.may_recall() => {
+            (Some(reach), Some(store))
+                if is_asked && session.messages.is_empty() && control.may_recall() =>
+            {
                 notes::tell(store, reach, &note_chat, asked).await
             }
             _ => None,
@@ -3814,6 +3774,7 @@ impl AgentRuntime {
         });
 
         let device_tool = control.admitted_device_tool();
+        let may_recall = control.may_recall();
         let PromptControl {
             permission,
             cancel,
@@ -3849,7 +3810,10 @@ impl AgentRuntime {
             display_title: _,
             skill_hints: _,
             agent_instructions,
-            extra_tools,
+            mut extra_tools,
+            session_tools,
+            only_reads,
+            is_wake: _,
             requested_model: _,
             requested_provider: _,
             reroute_reason: _,
@@ -3969,6 +3933,7 @@ impl AgentRuntime {
                 }
             }
         }
+        extra_tools.extend(session_tools);
         if !tools_disabled && !extra_tools.is_empty() {
             let mut seen: std::collections::HashSet<String> =
                 tools.iter().map(|t| t.name().to_string()).collect();
@@ -4036,6 +4001,10 @@ impl AgentRuntime {
             }
         }
 
+        if only_reads {
+            tools = ocean_runtime::reading::only(tools);
+        }
+
         // Final exact-name ceiling: includes extra tools and admitted Room tools,
         // so nothing appended above can escape a strict caller's captured policy.
         let tools = match apply_strict_tool_allowlist(
@@ -4052,7 +4021,11 @@ impl AgentRuntime {
 
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
-            PromptMemory::Operator if has_notes && is_job => PromptMemoryContext::Job,
+            // A helper hears of the notes only if it can look for them, and saves none.
+            PromptMemory::Operator if only_reads && !may_recall => PromptMemoryContext::None,
+            PromptMemory::Operator if has_notes && (is_job || only_reads) => {
+                PromptMemoryContext::Job
+            }
             PromptMemory::Operator if has_notes => PromptMemoryContext::Local,
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             _ => PromptMemoryContext::None,
@@ -4378,6 +4351,12 @@ impl AgentRuntime {
                             .await;
                     }
                 }
+                // Somebody is there. Saved with the checkpoint that has the message.
+                AgentEvent::SteeringDelivered { .. } => {
+                    if let Some(turn) = session.durable_turn.as_mut() {
+                        turn.wakes = 0;
+                    }
+                }
                 _ => {}
             }
         }
@@ -4460,7 +4439,10 @@ impl AgentRuntime {
         // turn leaks in) after the final round was checkpointed.
         let activity = advisor_activity::advisor_activity_view(&session.messages[turn_start..]);
         debug_assert_eq!(completed_model_rounds, run.model_rounds);
-        self.keep_lessons(&session, &req.cwd, saved_notes).await;
+        // What a helper found out is for whoever sent it.
+        if !only_reads {
+            self.keep_lessons(&session, &req.cwd, saved_notes).await;
+        }
         Ok((
             session.id,
             stdout,
@@ -4893,6 +4875,14 @@ pub struct PromptControl {
     /// narrowing and folder-agent capabilities; never shadows an existing
     /// tool, and suppressed by `tools_disabled`. Empty for every other turn.
     pub extra_tools: Vec<SharedTool>,
+    /// Tools with which the session of this turn sends work to others. They are extra
+    /// tools, but a native CLI route goes without them instead of refusing the turn, so
+    /// that an ordinary chat can still move to one.
+    session_tools: Vec<SharedTool>,
+    /// The turn is a helper's, which may only read ([`ocean_runtime::reading`]).
+    only_reads: bool,
+    /// See [`PromptControl::as_wake`].
+    is_wake: bool,
     /// Model the operator originally requested when failover rerouted this turn
     /// to an alternate, plus the clamped reason. `None` for ordinary turns; set
     /// by [`PromptControl::note_reroute`] and persisted on the session.
@@ -4990,10 +4980,10 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
     tools
 }
 
-/// Built-in tools a turn offers only under its harness profile or workspace, only when
-/// the owner has machines, only outside of a job, or only when it is known whose notes
-/// its chat uses.
-const TURN_GATED_TOOL_NAMES: [&str; 10] = [
+/// Built-in tools a turn offers only under its client, harness profile or workspace, only
+/// when the owner has machines, only outside of a job, or only when it is known whose
+/// notes its chat uses.
+const TURN_GATED_TOOL_NAMES: [&str; 14] = [
     DEVICE_ACTION_TOOL,
     "recall",
     "retain",
@@ -5004,6 +4994,10 @@ const TURN_GATED_TOOL_NAMES: [&str; 10] = [
     "ast_grep",
     "ast_edit",
     "ast_edit_apply",
+    "session_send",
+    "session_list",
+    "session_cancel",
+    ocean_runtime::reading::ASK,
 ];
 
 /// Refuse a turn whose tool list names anything outside `known`.
@@ -5066,7 +5060,7 @@ const ROOM_RESERVED_TOOL_NAMES: [&str; 6] = [
 /// Plain entries and `builtin:` name exact tools. Provider entries authorize
 /// only that provider's namespaced tools; prefix matching is delimiter-bound so
 /// `subprocess:git` cannot authorize `plugin__github__*`.
-fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool {
+pub fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool {
     capabilities.iter().any(|capability| {
         capability == tool_name
             || capability
@@ -5269,6 +5263,9 @@ impl PromptControl {
             skill_hints: false,
             agent_instructions: None,
             extra_tools: Vec::new(),
+            session_tools: Vec::new(),
+            only_reads: false,
+            is_wake: false,
             requested_model: None,
             requested_provider: None,
             reroute_reason: None,
@@ -5312,6 +5309,26 @@ impl PromptControl {
     /// Append turn-bound tools (see [`PromptControl::extra_tools`]).
     pub fn with_extra_tools(mut self, tools: Vec<SharedTool>) -> Self {
         self.extra_tools.extend(tools);
+        self
+    }
+
+    /// Append the tools that send work to other sessions.
+    pub fn with_session_tools(mut self, tools: Vec<SharedTool>) -> Self {
+        self.session_tools = tools;
+        self
+    }
+
+    /// Hold this turn to what a helper may do.
+    pub fn reading_only(mut self) -> Self {
+        self.only_reads = true;
+        self
+    }
+
+    /// Whether Ocean wrote the message of this turn itself, for something that the chat
+    /// waited for. Nobody asks anything in it, so no `UserPromptSubmit` hook reads it, and
+    /// it brings no hint about skills or saved notes and no code.
+    pub fn as_wake(mut self, is_wake: bool) -> Self {
+        self.is_wake = is_wake;
         self
     }
 
@@ -6230,7 +6247,8 @@ fn validate_native_cli_control(
             && control.room_resources.is_none()
             && control.room_mail.is_none()
             && control.room_turn_tools.is_none()
-            && control.extra_tools.is_empty(),
+            && control.extra_tools.is_empty()
+            && !control.only_reads,
         "native_cli_restricted_context_unsupported"
     );
     // A sandboxed native CLI (grok) is approved once per launch in
@@ -6724,6 +6742,7 @@ mod tests {
     #[cfg(unix)]
     mod folder_wait;
     mod git_projects;
+    mod helper_tools;
     mod lessons;
     mod local_only;
     mod logins;
@@ -6744,6 +6763,8 @@ mod tests {
     #[cfg(unix)]
     mod turn_hooks;
     mod undo;
+    #[cfg(unix)]
+    mod wakes;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod walls;
     #[cfg(unix)]
@@ -9189,11 +9210,14 @@ mod tests {
             "read it",
             cwd,
             Some("test".into()),
-            Some("reader".into()),
-            true,
-            Some("fake/fake-ok".into()),
-            None,
-            Some("phone".into()),
+            TurnProvenance {
+                agent: Some("reader".into()),
+                agent_strict: true,
+                exact_model: Some("fake/fake-ok".into()),
+                thinking_level: Some(ocean_protocol::ThinkingLevel::High),
+                device: Some("phone".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         drop(lease);
@@ -9204,6 +9228,7 @@ mod tests {
             agent: Some("reader".into()),
             agent_strict: true,
             exact_model: Some("fake/fake-ok".into()),
+            thinking_level: Some("high".into()),
             device: Some("phone".into()),
             context: "read it".into(),
             full_request: true,
@@ -9245,11 +9270,7 @@ mod tests {
                 RequestId::new_v4(),
                 "prompt",
                 None,
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             );
             if status == "completed" {
                 stored.last_turn_status = Some(status.into());
@@ -9357,11 +9378,7 @@ mod tests {
             RequestId::new_v4(),
             "prompt",
             None,
-            None,
-            false,
-            None,
-            None,
-            None,
+            TurnProvenance::default(),
         );
         // A loose pre-bucket file: recovery only sees it once migration moves it.
         let root = session::sessions_dir(&config_dir);
@@ -15432,6 +15449,19 @@ mod native_cli_tests {
         c.strict_tool_allowlist = None;
         c.tool_allowlist = Some(vec!["read".into()]);
         assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
+    }
+    /// A chat that could send helpers still moves to such a route. A helper never does.
+    #[test]
+    fn native_cli_goes_without_session_tools_but_not_with_extra_ones() {
+        let tools =
+            || -> Vec<SharedTool> { vec![Arc::new(ocean_runtime::tools::ls::LsTool::new())] };
+        let control = || PromptControl::new(Arc::new(SkipAll));
+        let chat = control().with_session_tools(tools());
+        assert!(validate_native_cli_control(&model(), &chat, "/tmp").is_ok());
+        let extra = control().with_extra_tools(tools());
+        assert!(validate_native_cli_control(&model(), &extra, "/tmp").is_err());
+        let helper = control().reading_only();
+        assert!(validate_native_cli_control(&model(), &helper, "/tmp").is_err());
     }
     #[test]
     fn xai_model_id_selects_chat_transport_for_restricted_turn() {

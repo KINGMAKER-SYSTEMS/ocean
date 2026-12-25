@@ -84,6 +84,20 @@ pub(super) struct TurnModelResolution {
     pub(super) role_unresolved: bool,
 }
 
+impl TurnModelResolution {
+    /// What the turn runs on, for whatever has to run on it later. The bare name of the
+    /// global model can belong to another provider.
+    pub(super) fn route(&self, global_provider: &str, global_model: &str) -> String {
+        let global_route = format!("{global_provider}/{global_model}");
+        let is_global = self.model_id.is_none() && self.agent_model.is_none();
+        if is_global && ocean_providers::catalog_model(&global_route).is_some() {
+            global_route
+        } else {
+            self.announced_model.clone()
+        }
+    }
+}
+
 pub(super) fn resolve_turn_model(
     model_id: Option<&str>,
     role: Option<&str>,

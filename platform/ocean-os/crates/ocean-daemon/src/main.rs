@@ -19,7 +19,9 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease, SessionWindow};
+use ocean_agent::{
+    AgentRuntime, PromptControl, SessionOperationLease, SessionWindow, TurnProvenance,
+};
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
     AgentSessionResponse, AgentSessionSummary, AgentSessionsResponse, AgentTurn, AgentTurnEvent,
@@ -85,6 +87,10 @@ mod startup;
 /// seam currently controls (hashline edits and artifact spill); global/unwired
 /// capabilities are intentionally not advertised here.
 mod harness_profile;
+// Work that a chat gives to helpers (sessions of their own), and their results.
+mod helpers;
+// What a helper asks whoever gave it the task, and the answer.
+mod questions;
 
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
@@ -291,6 +297,8 @@ mod voice_stt_fallback_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/tts_chain.rs"]
 mod voice_tts_chain_tests;
+/// Turns that Ocean starts in a chat when something that it waited for has ended.
+mod wakes;
 /// The wall that records what the commands of the factory do.
 mod walls;
 /// Ends a supervised daemon that hangs, so that its supervisor starts a new one.
@@ -893,6 +901,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/messages", get(session_messages::list))
         .route("/v1/messages/{id}", get(session_messages::get))
         .route("/v1/messages/{id}/cancel", post(session_messages::cancel))
+        .route("/v1/messages/{id}/answer", post(questions::answer))
         .route(
             "/v1/messages/cancel",
             post(session_messages::cancel_session),
@@ -2178,6 +2187,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/messages",
         "GET /v1/messages/{id}",
         "POST /v1/messages/{id}/cancel",
+        "POST /v1/messages/{id}/answer",
         "POST /v1/messages/cancel",
         "GET /v1/jobs",
         "GET /v1/jobs/{n}/output",
@@ -2410,6 +2420,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/messages",
             "GET /v1/messages/{id}",
             "POST /v1/messages/{id}/cancel",
+            "POST /v1/messages/{id}/answer",
             "POST /v1/messages/cancel",
             "GET /v1/jobs",
             "GET /v1/jobs/{n}/output",
@@ -2671,8 +2682,9 @@ struct HealthEnvelope {
     /// Level of `message_id` support: `1` or more when it is honoured, `2` or
     /// more when `/v1/messages` serves results, `3` or more when `on_restart`
     /// and `create_if_missing` are honoured too, `4` or more when a cancel
-    /// reaches everything beneath a message, and `5` or more when what a person
-    /// wrote goes on after a restart.
+    /// reaches everything beneath a message, `5` or more when what a person wrote
+    /// goes on after a restart, `6` or more when the turn of a person can wait for a
+    /// provider, and `7` or more when a message can ask its sender.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
@@ -3463,7 +3475,7 @@ async fn cancel_request(
             ok: true,
             request_id,
             state: RequestState::Cancelled,
-            message: "cancelled before the turn could go on".into(),
+            message: "cancelled while no turn of it ran".into(),
         });
     };
     tell_turn_to_stop(&state, request_id, turn_id).await
@@ -3881,8 +3893,8 @@ impl PermissionPolicy for DaemonPermissionPolicy {
 fn nobody_can_approve() -> AgentPermissionDecision {
     AgentPermissionDecision::Deny {
         reason: format!(
-            "{NOBODY_CAN_APPROVE}: Ocean continues this turn by itself after a restart. \
-             Do what needs no approval and say what is left"
+            "{NOBODY_CAN_APPROVE}: Ocean started this turn by itself. Do what needs no \
+             approval and say what is left"
         ),
     }
 }
@@ -6535,12 +6547,12 @@ async fn persist_abandoned_session_turn(
     runtime: Arc<AgentRuntime>,
     session_id: SessionId,
     request_id: RequestId,
-    message: Option<session_messages::RunningMessage>,
+    message: helpers::TurnMessage,
 ) {
     let lease = runtime.session_operation(session_id).await;
     let result = turn_failure(request_id, session_id, "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
-    if let Some(mut message) = message {
+    if let Some(mut message) = message.take().await {
         message.finish(&result).await;
         drop(lease);
     }
@@ -6565,8 +6577,8 @@ struct DurableTurnGuard {
     runtime: Arc<AgentRuntime>,
     session_id: SessionId,
     request_id: RequestId,
-    /// The turn's row when its caller sent a `message_id`.
-    message: Option<session_messages::RunningMessage>,
+    /// The turn's row, if its caller sent a `message_id` or once it has sent a task.
+    message: helpers::TurnMessage,
     armed: bool,
 }
 
@@ -6576,19 +6588,14 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
-        Self::admit_with_provenance(runtime, lease, req, None, None, false, None, None)
+        Self::admit_with_provenance(runtime, lease, req, TurnProvenance::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn admit_with_provenance(
         runtime: &Arc<AgentRuntime>,
         lease: &SessionOperationLease,
         req: &PromptRequest,
-        origin: Option<String>,
-        agent_name: Option<String>,
-        agent_strict: bool,
-        exact_model: Option<String>,
-        device: Option<String>,
+        provenance: TurnProvenance,
     ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
@@ -6597,16 +6604,12 @@ impl DurableTurnGuard {
         let result = if req.create_if_missing {
             runtime.session_exists_with_lease(lease).and_then(|exists| {
                 if exists {
-                    runtime.record_strict_provenanced_turn_started_with_lease(
+                    runtime.record_provenanced_turn_started_with_lease(
                         lease,
                         request_id,
                         &req.prompt,
                         cwd,
-                        agent_name,
-                        agent_strict,
-                        exact_model,
-                        origin,
-                        device,
+                        provenance,
                     )
                 } else {
                     runtime.record_new_provenanced_turn_started_with_lease(
@@ -6615,25 +6618,17 @@ impl DurableTurnGuard {
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
-                        agent_name,
-                        agent_strict,
-                        exact_model,
-                        origin,
-                        device,
+                        provenance,
                     )
                 }
             })
         } else {
-            runtime.record_strict_provenanced_turn_started_with_lease(
+            runtime.record_provenanced_turn_started_with_lease(
                 lease,
                 request_id,
                 &req.prompt,
                 cwd,
-                agent_name,
-                agent_strict,
-                exact_model,
-                origin,
-                device,
+                provenance,
             )
         };
         result.map_err(|error| {
@@ -6644,7 +6639,7 @@ impl DurableTurnGuard {
             runtime: runtime.clone(),
             session_id: lease.session_id(),
             request_id,
-            message: None,
+            message: helpers::TurnMessage::default(),
             armed: true,
         })
     }
@@ -6656,7 +6651,7 @@ impl DurableTurnGuard {
                 self.runtime.clone(),
                 self.session_id,
                 self.request_id,
-                self.message.take(),
+                self.message.clone(),
             )
             .await;
         }
@@ -6672,7 +6667,7 @@ impl DurableTurnGuard {
         &mut self,
         result: &ocean_core::PromptResponse,
     ) -> Option<session_messages::RunningMessage> {
-        let mut message = self.message.take()?;
+        let mut message = self.message.take().await?;
         message.finish(result).await;
         Some(message)
     }
@@ -6686,7 +6681,7 @@ impl Drop for DurableTurnGuard {
                     self.runtime.clone(),
                     self.session_id,
                     self.request_id,
-                    self.message.take(),
+                    self.message.clone(),
                 ));
             }
         }
@@ -7114,11 +7109,20 @@ pub(crate) async fn agent_turn_admission(
     message: Option<MessageClaim>,
     device: Option<DeviceCaller>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
+    let ocean_starts_it = held_lease.is_some();
+    let is_wake = wakes::is_wake(
+        ocean_starts_it,
+        req.client_type.as_deref(),
+        message.as_ref(),
+    );
+    // What later turns go on with if this one sends a task or asks something.
+    let own_request = session_messages::kept(&req);
     let waits = provider_wait::Draft::of(
         &req,
         message.as_ref(),
         device.as_ref(),
         turn_permit.for_person(),
+        is_wake,
     );
     let AgentTurnRequest {
         project_command,
@@ -7293,7 +7297,8 @@ pub(crate) async fn agent_turn_admission(
     // Resolve once before session lease/lifecycle/registration. The owned
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
-    let ocean_starts_it = held_lease.is_some();
+    let is_helper = message.as_ref().is_some_and(MessageClaim::helper);
+    let goes_on = message.as_ref().is_some_and(MessageClaim::has_waited);
     let agent = named_agent(agent);
     let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
         Ok(resolved) => resolved,
@@ -7383,14 +7388,24 @@ pub(crate) async fn agent_turn_admission(
     let client_type = resolve_turn_client_type(client_type, is_new_session);
     let admission_state = state.clone();
     let workspace = cwd.clone();
-    // Nobody waits for the first words of such a turn, so its model has to be there.
-    let needed_model = ocean_starts_it.then(|| model_resolution.announced_model.clone());
     // An unknown role or a blank model would run on the global model instead.
     let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
     let model_resolved =
         model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
-    let exact_name =
-        (exact_model && model_resolved).then(|| model_resolution.announced_model.clone());
+    let route = model_resolution.route(&global_provider, &global_model);
+    // What a turn that chooses no model would run on here.
+    let own_route = resolve_turn_model(
+        None,
+        None,
+        &state.roles,
+        agent_model.as_deref(),
+        session_model.as_deref(),
+        &global_model,
+    )
+    .route(&global_provider, &global_model);
+    // Nobody waits for the first words of such a turn, so its model has to be there.
+    let needed_model = ocean_starts_it.then(|| route.clone());
+    let exact_name = (exact_model && model_resolved).then(|| route.clone());
     let exact_refusal = (exact_model && model_named && !model_resolved).then_some(
         if model_resolution.role_unresolved {
             "unknown_model_role"
@@ -7427,19 +7442,16 @@ pub(crate) async fn agent_turn_admission(
         Some(request_id),
         None,
     );
-    // Kept with the turn, so that a restart continuation runs on it or fails. A
-    // turn that named no model holds on to the global route.
-    let exact_route = exact_model.then(|| {
-        let route = format!("{global_provider}/{global_model}");
-        if !model_resolved && ocean_providers::catalog_model(&route).is_some() {
-            route
-        } else {
-            model_resolution.announced_model.clone()
-        }
-    });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
     let continues = ocean_starts_it && !message.as_ref().is_some_and(MessageClaim::is_due);
-    let turn_origin = continues.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
+    let turn_origin = if is_helper {
+        // Only its message says whether it goes on.
+        Some(ocean_core::TURN_ORIGIN_CONTINUATION)
+    } else if is_wake {
+        Some(ocean_core::TURN_ORIGIN_WAKE)
+    } else {
+        continues.then_some(ocean_core::TURN_ORIGIN_CONTINUATION)
+    };
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
         images,
@@ -7477,11 +7489,17 @@ pub(crate) async fn agent_turn_admission(
         &state.runtime,
         &session_lease,
         &prompt_req,
-        turn_origin,
-        agent.clone(),
-        require_named_agent,
-        exact_route,
-        device_id.clone(),
+        TurnProvenance {
+            origin: turn_origin.map(str::to_owned),
+            goes_on,
+            agent: agent.clone(),
+            agent_strict: require_named_agent,
+            // A restart continuation runs on it or fails.
+            exact_model: exact_model.then(|| route.clone()),
+            model: (route != own_route).then(|| route.clone()),
+            thinking_level,
+            device: device_id.clone(),
+        },
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -7500,7 +7518,8 @@ pub(crate) async fn agent_turn_admission(
             };
         }
     };
-    durable.message = running_message;
+    let turn_message = helpers::TurnMessage::new(running_message);
+    durable.message = turn_message.clone();
     let messages = &state.session_messages;
     messages.replace_wait(core_sid(session_id)).await;
     // OCEAN-40 (Phase 2): for in-browser surfaces, fold the client-supplied
@@ -7639,6 +7658,11 @@ pub(crate) async fn agent_turn_admission(
             model: Some(model_resolution.announced_model.clone()),
         },
     );
+    if is_wake {
+        // The clients have heard why when it began.
+        let why = (!goes_on).then(|| ocean_core::wake::why(&prompt)).flatten();
+        wakes::announce(&state, session_id, turn_id, why).await;
+    }
 
     // Wire up the runtime → bus streaming bridge. Every TextDelta /
     // ThinkingDelta / ToolExecution* event the agent emits gets forwarded
@@ -8148,8 +8172,15 @@ pub(crate) async fn agent_turn_admission(
     // `guided_prompt` layered on the room/operator guidance, folder-as-agent
     // instructions, and browser context — so the switcher never collapses to any
     // injected prefix, whichever layer fired.
-    .with_display_title(Some(prompt.clone()))
+    // Of a helper's first message it is the task: Ocean wrote what stands around that.
+    .with_display_title(Some(match is_helper {
+        true => ocean_core::wake::task(&prompt)
+            .unwrap_or(&prompt)
+            .to_owned(),
+        false => prompt.clone(),
+    }))
     .with_skill_hints(longhouse_prepare_enabled())
+    .as_wake(is_wake)
     // W1 harness profile: only surfaces whose profile grants it (factory/tui/acp/cli)
     // get hashline-tagged reads + the hashline_edit tool; web/voice stay plain.
     .with_hashline_edits(harness_caps.hashline_edits)
@@ -8182,13 +8213,13 @@ pub(crate) async fn agent_turn_admission(
     let saved_tools = message
         .as_ref()
         .and_then(|message| message.tools(agent_tool_allowlist.as_deref()));
+    let own_tools = saved_tools.clone().or_else(|| agent_tool_allowlist.clone());
     // A named agent has only the tools that it lists, and `jobs` is one of them.
-    let lists_jobs = |tools: &Vec<String>| tools.iter().any(|tool| tool == "jobs");
     let with_jobs = client.person
         && [&agent_tool_allowlist, &saved_tools]
             .into_iter()
             .flatten()
-            .all(lists_jobs);
+            .all(|tools| jobs::lists_jobs(tools));
     let control = match (agent_tool_allowlist, saved_tools) {
         // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
         (Some(tools), _) if tools.is_empty() => control.without_tools(),
@@ -8196,6 +8227,10 @@ pub(crate) async fn agent_turn_admission(
         (Some(tools), None) if require_named_agent => control.with_strict_tool_allowlist(tools),
         (Some(tools), None) => control.with_tool_allowlist(tools),
         (None, None) => control,
+    };
+    let control = match is_helper {
+        true => control.reading_only(),
+        false => control,
     };
     let control = match &agent {
         Some(name) => control.with_agent_name(name),
@@ -8214,6 +8249,7 @@ pub(crate) async fn agent_turn_admission(
         Some((root, caps)) => control.with_agent_capabilities(root, caps),
         None => control,
     };
+    let own_capabilities = agent_capability_limit.clone();
     let control = match agent_capability_limit {
         Some(limit) => control.with_authorized_capabilities(limit),
         None => control,
@@ -8226,23 +8262,56 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let jobs = with_jobs.then(|| {
-        let message = message.as_ref().map(|message| message.message_id().0);
-        let jobs = &state.session_messages.jobs;
-        jobs.of_turn(
-            client.jobs,
-            core_sid(session_id),
-            request_id,
-            message,
-            device_id,
-            steering.inbox(),
-        )
+    let asks = questions::may_ask(client, message.is_some(), own_tools.as_deref());
+    let news = (client.person || is_helper || asks).then(|| {
+        state.session_messages.jobs.of_turn(jobs::NewTurn {
+            session: core_sid(session_id),
+            turn: request_id,
+            message: message.as_ref().map(|message| message.message_id().0),
+            device: device_id.clone(),
+            inbox: steering.inbox(),
+            hears_jobs: with_jobs,
+            runs_commands: client.jobs,
+            runtime: Arc::clone(&state.runtime),
+        })
     });
+    let session_tools = match &news {
+        Some(news) => {
+            helpers::tools(helpers::SendingTurn {
+                state: state.clone(),
+                session: core_sid(session_id),
+                turn: request_id,
+                message: turn_message,
+                is_wake,
+                client,
+                request: AgentTurnRequest {
+                    session_id: Some(session_id),
+                    create_if_missing: false,
+                    prompt: prompt.clone(),
+                    project_command: None,
+                    cwd: cwd.clone(),
+                    ..own_request
+                },
+                device: device_id,
+                cwd: cwd.clone(),
+                model: route,
+                sends: client.helpers || is_helper,
+                asks,
+                tools: own_tools,
+                capabilities: own_capabilities,
+                mode: permission_mode,
+                news: Arc::clone(news),
+            })
+            .await
+        }
+        None => Vec::new(),
+    };
     let after = message.as_ref().and_then(MessageClaim::goes_on_after);
     let local_only = local_only || message.as_ref().is_some_and(MessageClaim::local_only);
     let control = control
         .with_steering(steering.inbox())
-        .with_jobs(jobs.flatten())
+        .with_jobs(news.map(|news| news as _))
+        .with_session_tools(session_tools)
         .with_local_only(local_only)
         .going_on_after(after);
     let resting = control.resting.clone();
@@ -8293,9 +8362,15 @@ pub(crate) async fn agent_turn_admission(
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
         durable.finish(&session_lease, &res);
-        let row = durable.message.as_mut();
-        provider_wait::begin(&bg_state, &session_lease, waiter, &resting, &res, row).await;
+        {
+            // It can have one only since it has sent a task.
+            let mut slot = durable.message.lock().await;
+            let row = slot.message();
+            provider_wait::begin(&bg_state, &session_lease, waiter, &resting, &res, row).await;
+        }
         let settled_message = durable.finish_message(&res).await;
+        let session = session_lease.session_id();
+        wakes::ended(&bg_state, session, request_id, is_wake, &res).await;
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and
         // post-processing so the gauge reflects only executing turns, then fold
@@ -8408,7 +8483,8 @@ pub(crate) async fn agent_turn_admission(
         // ACK already returned. Model selection precedence (resolve_advisor_alias):
         // a per-turn `advisor` override wins over the global `[roles].advisor`
         // config; `None` = today's global-only behavior. Zero cost when unset.
-        if res.ok {
+        // Nobody reads along with a helper, so no advisor looks at one.
+        if res.ok && !is_helper {
             if let Some(advisor_alias) =
                 resolve_advisor_alias(advisor_ctl.as_ref(), &bg_state.roles)
             {
@@ -11978,6 +12054,7 @@ mod tests {
                 started_at: Some(Utc::now()),
                 updated_at: Some(Utc::now()),
                 finished_at: None,
+                wake: false,
             },
             cancel: CancellationToken::new(),
             handle: None,
@@ -12022,6 +12099,7 @@ mod tests {
                 started_at: Some(finished_at),
                 updated_at: Some(finished_at),
                 finished_at: Some(finished_at),
+                wake: false,
             },
             cancel: CancellationToken::new(),
             handle: None,
@@ -15082,7 +15160,10 @@ mod tests {
             agent: None,
             agent_strict: false,
             exact_model: None,
+            model: None,
+            thinking_level: None,
             device: None,
+            wakes: 0,
         });
         detail
     }
@@ -15368,16 +15449,17 @@ mod tests {
         let request_id = RequestId::new_v4();
         state
             .runtime
-            .record_strict_provenanced_turn_started_with_lease(
+            .record_provenanced_turn_started_with_lease(
                 &lease,
                 request_id,
                 prompt,
                 Some(marker_cwd.to_string()),
-                agent.map(|(name, _)| name.to_string()),
-                agent.is_some_and(|(_, strict)| strict),
-                None,
-                origin.map(str::to_string),
-                None,
+                TurnProvenance {
+                    agent: agent.map(|(name, _)| name.to_string()),
+                    agent_strict: agent.is_some_and(|(_, strict)| strict),
+                    origin: origin.map(str::to_string),
+                    ..Default::default()
+                },
             )
             .unwrap();
         (id, request_id)
@@ -15687,16 +15769,15 @@ mod tests {
             let lease = first.runtime.try_session_operation(id).unwrap();
             first
                 .runtime
-                .record_strict_provenanced_turn_started_with_lease(
+                .record_provenanced_turn_started_with_lease(
                     &lease,
                     RequestId::new_v4(),
                     "exact work",
                     Some(cwd.clone()),
-                    None,
-                    false,
-                    Some(model.to_string()),
-                    None,
-                    None,
+                    TurnProvenance {
+                        exact_model: Some(model.to_string()),
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             id
@@ -15808,16 +15889,15 @@ mod tests {
         let lease = state.runtime.try_session_operation(id).unwrap();
         state
             .runtime
-            .record_strict_provenanced_turn_started_with_lease(
+            .record_provenanced_turn_started_with_lease(
                 &lease,
                 RequestId::new_v4(),
                 "room trigger",
                 Some(tmp.path().to_string_lossy().into_owned()),
-                None,
-                false,
-                None,
-                Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
-                None,
+                TurnProvenance {
+                    origin: Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
         drop(lease);
@@ -15971,6 +16051,7 @@ mod tests {
             started_at: Some(Utc::now()),
             updated_at: Some(Utc::now()),
             finished_at: None,
+            wake: false,
         }
     }
 
@@ -20145,8 +20226,13 @@ esac
             .unwrap();
         let expected = state.runtime.session_detail(session).unwrap();
         drop(lease);
-        persist_abandoned_session_turn(state.runtime.clone(), session, legacy.request_id, None)
-            .await;
+        persist_abandoned_session_turn(
+            state.runtime.clone(),
+            session,
+            legacy.request_id,
+            helpers::TurnMessage::default(),
+        )
+        .await;
         assert_eq!(state.runtime.session_detail(session).unwrap(), expected);
 
         let (_, Json(result)) = prompt(State(state.clone()), PlainTurn(req.clone())).await;
@@ -34252,7 +34338,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 216 = 158 (through local background Ollama preloading, #1026) plus
+        // 217 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -34260,16 +34346,16 @@ esac
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
-        // two message reads, the two message cancels, the three routes of jobs,
-        // the two undo routes, the one that discards a refused room message, the
-        // two of an agent's renewal, the list of hooks, the usage of the models
-        // with what is left of the limits, the one that starts a waiting turn, the
-        // one that stops a model download, GET /v1/status, the two that change
-        // saved notes, the one that says what became of a job's work, and the changes of
-        // the room list.
+        // two message reads, the two message cancels, the answer to a question,
+        // the three routes of jobs, the two undo routes, the one that discards a
+        // refused room message, the two of an agent's renewal, the list of hooks,
+        // the usage of the models with what is left of the limits, the one that
+        // starts a waiting turn, the one that stops a model download,
+        // GET /v1/status, the two that change saved notes, the one that says what
+        // became of a job's work, and the changes of the room list.
         assert_eq!(
             banner.len(),
-            216,
+            217,
             "route baseline changed; review the manifest"
         );
 

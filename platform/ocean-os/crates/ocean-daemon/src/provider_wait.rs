@@ -6,7 +6,10 @@
 //! are saved in the chat, so nothing of them runs again.
 //!
 //! - Only a chat whose client can show the wait and stop it does so
-//!   ([`Client::waits`]). Every other caller has the refusal and its time at once.
+//!   ([`Client::waits`]). Every other caller has the refusal and its time at once, and so
+//!   has a helper, whose sender then hears that it failed.
+//! - A turn with which Ocean woke such a chat (`wakes.rs`) waits like the person's own
+//!   turns. Until it goes on or the wait is over, the chat is not woken again.
 //! - It goes on early when another chat got an answer on one of the routes, when the
 //!   person signed in with another account, or when they say so ([`start`]).
 //! - If it is refused again, or its provider is out of reach then, it waits again, at
@@ -16,7 +19,8 @@
 //!   (`people.rs`), if the request that waits had shown whose it is.
 //! - Whatever else the chat does ends the wait: the next turn has the unfinished work
 //!   in its history. A turn of an Ocean that knew nothing of the wait is noticed
-//!   when its time comes.
+//!   when its time comes. The helpers and jobs of the message go on, also when the person
+//!   cancels the wait, and then the chat rests until somebody writes to it.
 //! - The clock can be set, and it goes on while the computer sleeps. So it is read
 //!   every [`LOOK_EVERY`] as long as something waits.
 //!
@@ -42,7 +46,7 @@ use super::{
     devices::DeviceCaller,
     model_picker::provider_name,
     session_messages::{lock, MessageClaim, RunningMessage, SavedRequest, LOOKUP_FAILED},
-    AppState,
+    wakes, AppState,
 };
 
 /// Tells the clients of a chat what it waits for, or that it no longer waits.
@@ -159,10 +163,23 @@ pub(crate) fn shown(row: &SessionMessage) -> Option<Shown> {
     })
 }
 
-/// The chats that wait now.
-pub(crate) async fn waiting(state: &AppState) -> anyhow::Result<Vec<(SessionId, Shown)>> {
+/// A chat that waits now.
+pub(crate) struct WaitingChat {
+    pub(crate) id: SessionId,
+    pub(crate) shown: Shown,
+    /// Ocean had woken it when no provider could serve it.
+    pub(crate) wake: bool,
+}
+
+pub(crate) async fn waiting(state: &AppState) -> anyhow::Result<Vec<WaitingChat>> {
     let rows = state.session_messages.provider_waits().await?;
-    let chat = |row: &SessionMessage| Some((row.to_session?, shown(row)?));
+    let chat = |row: &SessionMessage| {
+        Some(WaitingChat {
+            id: row.to_session?,
+            shown: shown(row)?,
+            wake: row.woken,
+        })
+    };
     Ok(rows.iter().filter_map(chat).collect())
 }
 
@@ -184,18 +201,22 @@ pub(crate) struct Draft {
     before: Option<Wait>,
     restarted: bool,
     for_person: bool,
+    is_wake: bool,
 }
 
 impl Draft {
-    /// `None` for the turns of programs.
+    /// `None` for the turns of programs and helpers.
     pub(crate) fn of(
         request: &AgentTurnRequest,
         message: Option<&MessageClaim>,
         device: Option<&DeviceCaller>,
         for_person: bool,
+        is_wake: bool,
     ) -> Option<Self> {
-        let sender = clients::client(request.client_type.as_deref());
-        if !sender.waits && !sender.wakes {
+        let name = request.client_type.as_deref();
+        let sender = clients::client(name);
+        // Whoever only calls itself a wake must not become one by waiting.
+        if !sender.waits && !sender.wakes || wakes::names_one(name) != is_wake {
             return None;
         }
         let before = message.and_then(MessageClaim::wait);
@@ -216,6 +237,7 @@ impl Draft {
             restarted: message.is_some_and(MessageClaim::is_restarted)
                 || before.is_some_and(|before| before.restarted),
             for_person: for_person || before.is_some_and(|before| before.for_person),
+            is_wake,
             before: before.cloned(),
         })
     }
@@ -272,6 +294,7 @@ impl Waiter {
             before,
             restarted,
             for_person,
+            is_wake,
         } = self.draft;
         request.max_turns = Some(ocean_agent::rounds_left(
             request.max_turns,
@@ -285,6 +308,8 @@ impl Waiter {
             config_dir,
             device,
             tools,
+            helper: false,
+            about: None,
             local_only,
             request,
             wait: Some(wait),
@@ -299,6 +324,7 @@ impl Waiter {
             started_ms: Some(started_ms),
             deadline_ms: deadline_ms.into_iter().chain([until + LONGEST_MS]).min(),
             not_before_ms: Some(until),
+            woken: is_wake,
             body: Some(serde_json::to_string(&body).expect("turn request serializes")),
             ..SessionMessage::new(message.unwrap_or(self.turn), result.session_id, started_ms)
         })
@@ -354,7 +380,9 @@ pub(crate) async fn begin(
     }
     if cancel.is_cancelled() {
         // The person stopped the turn while this was saved.
-        messages.stop_wait(id).await;
+        if let Err(error) = messages.stop_wait(id).await {
+            tracing::warn!(message_id = %id, %error, "a stopped chat goes on by itself");
+        }
     }
 }
 
@@ -434,9 +462,23 @@ pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
 /// it.
 async fn tell_the_hooks(state: AppState, session_id: SessionId, shown: Shown) {
     let row = state.session_messages.row(shown.message).await;
-    let outcome = match row.ok().flatten().map(|row| row.state) {
-        Some(SessionMessageState::Cancelled) => TurnEnding::Cancelled,
-        Some(SessionMessageState::Failed | SessionMessageState::Interrupted) => TurnEnding::Failed,
+    let Some(row) = row.ok().flatten() else {
+        return;
+    };
+    let outcome = match (row.state, row.reason.as_deref()) {
+        // It still waits for its helpers, and nobody goes on with this turn.
+        (SessionMessageState::Waiting, _) if row.waits_for_provider() => return,
+        (
+            SessionMessageState::Waiting,
+            Some(SessionMessage::CANCELLED | SessionMessage::REPLACED),
+        )
+        | (SessionMessageState::Cancelled, _) => TurnEnding::Cancelled,
+        (
+            SessionMessageState::Waiting
+            | SessionMessageState::Failed
+            | SessionMessageState::Interrupted,
+            Some(_),
+        ) => TurnEnding::Failed,
         _ => return,
     };
     // A turn that has the chat now has an end of its own.
@@ -554,6 +596,21 @@ mod tests {
         assert_eq!(until, now + 1000);
     }
 
+    /// Ocean itself would start it after the wait, and then it would pass for a wake.
+    #[test]
+    fn a_turn_that_only_calls_itself_a_wake_does_not_wait_and_neither_does_a_helper() {
+        let waits = |client: &str, is_wake| {
+            let request = AgentTurnRequest {
+                client_type: Some(client.into()),
+                ..Default::default()
+            };
+            Draft::of(&request, None, None, false, is_wake).is_some()
+        };
+        assert!(waits("tui", false) && waits("ocean-wake", true));
+        assert!(!waits("ocean-wake", false));
+        assert!(!waits(clients::HELPER, false) && !waits(clients::HELPER, true));
+    }
+
     /// The day that a wait lasts at most must not outlive the time that the sender gave.
     #[test]
     fn a_deadline_of_the_message_holds_while_it_waits_and_is_kept() {
@@ -568,6 +625,7 @@ mod tests {
                 before: None,
                 restarted: false,
                 for_person: true,
+                is_wake: false,
             };
             let waiter = Waiter {
                 draft,

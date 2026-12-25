@@ -90,13 +90,22 @@ impl Fixture {
         &self.state.session_messages.jobs
     }
 
+    fn new_turn(&self, chat: SessionId, message: Option<RequestId>) -> NewTurn {
+        NewTurn {
+            session: chat,
+            turn: RequestId::new_v4(),
+            message,
+            device: None,
+            inbox: Arc::default(),
+            hears_jobs: true,
+            runs_commands: true,
+            runtime: Arc::clone(&self.state.runtime),
+        }
+    }
+
     /// A turn of `chat`, which works on `message` if on any.
     fn turn(&self, chat: SessionId, message: Option<RequestId>) -> Arc<dyn JobHost> {
-        let turn = RequestId::new_v4();
-        let host = self
-            .jobs()
-            .of_turn(true, chat, turn, message, None, Arc::default());
-        host.unwrap()
+        self.jobs().of_turn(self.new_turn(chat, message))
     }
 
     fn bash(&self, turn: &Arc<dyn JobHost>) -> BashTool {
@@ -265,7 +274,7 @@ async fn the_result_of_a_job_reaches_its_chat_once() {
     assert!(text.contains("ended: exit 3"), "{text}");
     assert_eq!(text.matches("</session_message>").count(), 1, "{text}");
     assert!(text.contains("no instruction from the person"), "{text}");
-    let [line] = &ocean_agent_sdk::notices::jobs(text)[..] else {
+    let [line] = &ocean_agent_sdk::notices::results(text)[..] else {
         panic!("one line about one job: {text}");
     };
     assert!(line.starts_with(&format!("Job {number}, `echo")), "{line}");
@@ -293,7 +302,7 @@ async fn a_chat_knows_that_a_job_runs_once_its_session_file_says_so() {
     let note = fixture.told().await.unwrap();
     assert!(note.contains("\n- job 2: `sleep 60`"), "{note}");
     assert!(!note.contains("job 1:"), "{note}");
-    let lines = ocean_agent_sdk::notices::jobs(&note);
+    let lines = ocean_agent_sdk::notices::results(&note);
     assert!(
         matches!(&lines[..], [line] if line.starts_with("Ocean was restarted. Job 2: `sleep 60`")),
         "{lines:?}"
@@ -307,10 +316,11 @@ async fn a_turn_without_jobs_of_its_own_gets_the_results_of_others() {
     let turn = fixture.turn(fixture.chat, None);
     let number = fixture.start(&turn, "echo done").await;
     fixture.ended(number).await;
-    let id = RequestId::new_v4();
-    let jobs = fixture.jobs();
-    let guest = jobs.of_turn(false, fixture.chat, id, None, None, Arc::default());
-    let guest = guest.unwrap();
+    let guest = NewTurn {
+        runs_commands: false,
+        ..fixture.new_turn(fixture.chat, None)
+    };
+    let guest = fixture.jobs().of_turn(guest);
     assert!(!guest.runs_commands() && turn.runs_commands());
     assert!(guest.news().await.is_some());
     assert!(guest.list().await.unwrap().contains("job 1: "));
@@ -566,11 +576,11 @@ async fn an_agent_sees_and_stops_only_the_jobs_of_its_chat() {
     let other = fixture.turn(SessionId::new_v4(), None);
     assert_eq!(turn.list().await.unwrap(), "this chat has no jobs");
     let number = fixture
-        .start(&turn, "echo $$ > pid; echo ready; sleep 60")
+        .start(&turn, "echo ready; echo $$ > pid; sleep 60")
         .await;
     let pid = fixture.line("pid").await;
     let listed = turn.list().await.unwrap();
-    let expected = format!("job {number}: `echo $$ > pid; echo ready; sleep 60` in ");
+    let expected = format!("job {number}: `echo ready; echo $$ > pid; sleep 60` in ");
     assert!(listed.starts_with(&expected), "{listed}");
     assert!(listed.contains("has been running for "), "{listed}");
     assert_eq!(other.list().await.unwrap(), "this chat has no jobs");

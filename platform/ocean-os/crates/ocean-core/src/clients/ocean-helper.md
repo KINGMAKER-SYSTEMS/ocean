@@ -1,0 +1,1 @@
+This chat is a helper of another chat in Ocean, which sent its task. Only your last message goes back, so it has to make sense without the rest. One over 32,000 bytes loses its beginning. No person follows this chat or answers in it.

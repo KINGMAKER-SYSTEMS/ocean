@@ -3140,6 +3140,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         <crate::call::CallPanel daemon=daemon.clone() />
 
                         <Transcript daemon=daemon.clone() />
+                        <crate::helpers::Helpers daemon=daemon.clone() />
 
                         // Agent canvas (OCEAN-178 → OCEAN-248). Folds the
                         // daemon's `surface_patch` stream into a client-side

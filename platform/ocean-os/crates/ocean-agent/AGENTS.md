@@ -41,7 +41,9 @@ transcripts by session id.
 - `src/step_hooks.rs` has the hooks that a turn waits for. `prompt_inner` reads them once
   and puts them on the `PromptControl`, so all attempts of the turn share them:
   `open_turn` runs once before the first attempt, the runtime tells every tool call
-  through `ToolHooks`, and `Stop` runs after the last. Never run one in
+  through `ToolHooks`, and `Stop` runs after the last. A wake (`PromptControl::as_wake`)
+  submits no message, because nobody wrote one: it opens the turn without
+  `UserPromptSubmit`, and gets no title, notes, skill hints or starting pack either. Never run one in
   `dispatch_turn` or `run_prompt`, which can run several times for a turn. A stopped turn
   ends its hook. A hook can stop or ask, but nothing may let it allow. What it tells
   the model goes through `turn_notes::hook_context`, which keeps it in its frame and out
@@ -382,8 +384,8 @@ transcripts by session id.
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
 - `src/starting_pack.rs` puts the code that a task names in front of the first message
   of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
-  message: only a chat without messages gets one, a turn that goes on (`carried`) none,
-  and it never changes. The work runs in a thread of its own and goes on when the
+  message: only a chat without messages gets one, a turn that goes on (`carried`) and a
+  wake none, and it never changes. The work runs in a thread of its own and goes on when the
   message stops waiting, so a slow repository is ready for the next chat. A request that
   a summary repeats is without it, and it does not count where a trim asks how long the
   request is. The trial goes by the last digit of the chat's id, which
@@ -578,7 +580,8 @@ transcripts by session id.
   - `ContextHistory::hide_oldest` limits what is sent, when a turn starts or moves to another route (see
     `ocean-runtime`). `compact_history` blanks old tool output instead, only where
     `context_budget` is `None` and the route is not a native CLI: small windows.
-  - `session::is_request` tells a person's request from Ocean's own user rows. The
+  - `session::is_request` tells a person's request from Ocean's own user rows, a wake
+    among them. The
     handover, `/compact` and a hide step repeat the latest request by it; a hide step in a turn that
     moved repeats all of that turn's requests.
   - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
@@ -755,6 +758,9 @@ transcripts by session id.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
   Legacy `with_tool_allowlist` ignores an empty list and never widens; an
   unknown name in either allowlist refuses the turn.
+  `with_session_tools` adds what sends work to other sessions. Unlike extra tools it does
+  not keep a chat from a native CLI route, which goes without them. `reading_only` holds
+  the turn of a helper to `ocean_runtime::reading`, whatever its lists say.
   `with_strict_tool_allowlist` instead captures an exact-name ceiling applied
   after ambient, extra and admitted Room tools; empty/zero-match fails before
   inference with a fixed error ineligible for provider fallback. The ceiling
@@ -778,7 +784,8 @@ transcripts by session id.
   from typed admission evidence. A Room reads and writes its own notes only and is
   told none; it and a turn without memory lose the ordinary memory tools. A job
   (`undo::is_factory`) has `recall` only, and its prompt says nothing of `retain`: what
-  it learned must wait for the merge. Verify with
+  it learned must wait for the merge. So has a helper (`reading_only`), if its agent lists
+  that, and no lesson is taken from it: what it found out is for whoever sent it. Verify with
   `cargo test --locked -p ocean-agent --lib notes`.
 - `src/lessons.rs`: the `lesson:` lines in the last message of a job (`undo::is_factory`,
   a turn that went well) wait in the store, with the files they name. `settle_work`, for

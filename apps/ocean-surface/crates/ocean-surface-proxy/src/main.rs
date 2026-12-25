@@ -2011,6 +2011,11 @@ async fn proxy_requests(State(state): State<Arc<AppState>>, req: Request) -> imp
     proxy_get_json(&state, "/v1/requests", req.uri().query()).await
 }
 
+/// Reverse-proxy GET /v1/running: what runs or waits, with the helpers of each chat.
+async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get_json(&state, "/v1/running", None).await
+}
+
 /// Stream the daemon browser screencast through the authenticated PWA origin.
 async fn proxy_browser_screencast(State(state): State<Arc<AppState>>, _req: Request) -> Response {
     let Some(url) = upstream_url(&state.daemon_url, "/v1/browser/screencast", None) else {
@@ -2097,11 +2102,6 @@ async fn proxy_start(
         return invalid_path();
     };
     proxy_post_json(&state, &path, body).await
-}
-
-/// Reverse-proxy GET /v1/running (the turns that run or wait now).
-async fn proxy_running(State(state): State<Arc<AppState>>) -> Response {
-    proxy_get_json(&state, "/v1/running", None).await
 }
 
 fn livekit_token_daemon_path(room_id: &str) -> String {
@@ -3191,10 +3191,6 @@ mod tests {
             (
                 "/v1/devices/self/alerts",
                 "as /v1/devices/self: alerts are for connected devices",
-            ),
-            (
-                "/v1/running",
-                "the app asks for open forms and choices only on a connected device",
             ),
             (
                 "/v1/voice/stt",

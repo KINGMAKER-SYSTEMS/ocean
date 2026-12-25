@@ -703,6 +703,7 @@ mod spend {
                     group("ollama", None, "local", None),
                 ],
             ),
+            helpers: sums(12, Some(500_000), Some(1_200_000_000)),
             limits: Some(Ok(vec![
                 limits(
                     "claude-code",
@@ -726,6 +727,7 @@ mod spend {
             " This chat   no price  unknown         2",
             " Today          $0.00        0         0",
             " Seven days   $310.00   123.5m     2,100",
+            " · helpers      $1.20     500k        12",
             "    $310.00  claude-code main, plan",
             "     <$0.01  glm work, billed by token",
             "   no price  ollama, your own machines",
@@ -762,12 +764,14 @@ mod spend {
                 chat: None,
                 today: nothing(),
                 week: nothing(),
+                helpers: UsageSums::default(),
                 limits,
             };
             let mut open = panel(Topic::Spend, Answer::Spend(spend.into()));
             let shown = screen(&mut open, 100, 40).join("\n");
             assert!(shown.contains(expected), "{expected}\n{shown}");
             assert!(!shown.contains("This chat"), "{shown}");
+            assert!(!shown.contains("helpers"), "{shown}");
         }
     }
 }

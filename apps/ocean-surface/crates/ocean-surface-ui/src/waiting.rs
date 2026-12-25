@@ -11,6 +11,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::daemon::{Daemon, PermissionSnapshot, SessionSummary};
 use crate::device::in_time;
+use crate::helpers::Helper;
 use crate::rooms::{Room, Rooms};
 use crate::sessions::fmt_relative_time;
 
@@ -27,20 +28,27 @@ pub struct OpenForm {
     tool: Option<String>,
 }
 
-/// None if Ocean did not say.
-pub(crate) async fn open_forms(base: &str) -> Option<Vec<OpenForm>> {
-    let answer = in_time(Request::get(&format!("{base}/v1/running"))).await?;
-    forms_in(&answer.text().await.ok()?)
+/// What `GET /v1/running` says beside the turns that run.
+#[derive(Deserialize)]
+pub(crate) struct RunningList {
+    #[serde(rename = "needs_you")]
+    pub(crate) forms: Vec<OpenForm>,
+    /// Of all chats. An older Ocean names none.
+    #[serde(default)]
+    pub(crate) helpers: Vec<Helper>,
 }
 
-fn forms_in(answer: &str) -> Option<Vec<OpenForm>> {
-    #[derive(Deserialize)]
-    struct Running {
-        needs_you: Vec<OpenForm>,
-    }
-    let Running { mut needs_you } = serde_json::from_str(answer).ok()?;
-    needs_you.retain(|entry| entry.kind == "question" && entry.tool.is_none());
-    Some(needs_you)
+/// None if Ocean did not say.
+pub(crate) async fn running_list(base: &str) -> Option<RunningList> {
+    let answer = in_time(Request::get(&format!("{base}/v1/running"))).await?;
+    listed(&answer.text().await.ok()?)
+}
+
+fn listed(answer: &str) -> Option<RunningList> {
+    let mut list: RunningList = serde_json::from_str(answer).ok()?;
+    let is_form = |entry: &OpenForm| entry.kind == "question" && entry.tool.is_none();
+    list.forms.retain(is_form);
+    Some(list)
 }
 
 /// Where a question was asked.
@@ -289,14 +297,15 @@ mod tests {
             }
             entry
         };
+        // An older Ocean, which names no helpers.
         let answer = json!({ "ok": true, "running": [], "needs_you": [
             entry("form", "question", json!({})),
             entry("permission", "question", json!({ "tool": "bash" })),
             entry("failed", "failed", json!({})),
             entry("plan", "plan_empty", json!({ "chat": null, "until_ms": 1 })),
         ] });
-        let forms = forms_in(&answer.to_string()).unwrap();
-        assert_eq!(forms_in("<html>"), None);
+        let RunningList { forms, helpers } = listed(&answer.to_string()).unwrap();
+        assert!(helpers.is_empty() && listed("<html>").is_none());
         // Asked at 10:02.
         let waiting = [
             question("p1", "s1", None, "2026-12-24T10:01:00Z"),

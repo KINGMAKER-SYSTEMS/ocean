@@ -252,6 +252,37 @@ async fn nobody_holds_the_notes_while_a_disk_does_not_answer() {
     );
 }
 
+/// An error says nothing about a file, nor does a folder that is not there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_nobody_can_look_for_is_not_gone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = with_store();
+    fixture.repository("app", None);
+    let src = PathBuf::from(fixture.path("app/src"));
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("parser.rs"), "").unwrap();
+    let agent = Agent::of(&fixture.runtime, &fixture.path("app")).await;
+    agent.retain("The parser is in src/parser.rs.").await;
+    let set = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&src, mode).unwrap();
+    };
+    set(0);
+    let closed = agent.recall("parser").await;
+    set(0o755);
+    std::fs::rename(fixture.path("app"), fixture.path("moved")).unwrap();
+    let away = agent.recall("parser").await;
+    std::fs::rename(fixture.path("moved"), fixture.path("app")).unwrap();
+    for found in [closed, away] {
+        assert!(found.contains(", today] The parser"), "{found}");
+    }
+    std::fs::remove_dir_all(&src).unwrap();
+    std::fs::write(&src, "").unwrap();
+    let found = agent.recall("parser").await;
+    assert!(found.contains("src/parser.rs is gone"), "{found}");
+}
+
 /// Neither another `origin`, a move nor a registration takes a note away, and one
 /// that comes into the folder of another repository gets nothing of it.
 #[tokio::test]
@@ -642,6 +673,10 @@ async fn only_who_may_look_for_notes_is_told_some() {
         ("room", fix, allow().without_operator_memory(), 0),
         ("factory", job, allow(), 0),
         ("factory", marked, allow(), 1),
+        // A task is what a helper is asked, and nobody has written what wakes a chat.
+        ("ocean-helper", fix, allow().reading_only(), 1),
+        ("ocean-helper", fix, only("bash").reading_only(), 0),
+        ("ocean-wake", fix, allow().as_wake(true), 0),
     ] {
         ask(&runtime, None, client, prompt, control).await;
         let requests = requests.0.lock().unwrap();

@@ -3,7 +3,8 @@
 //! desktop. `[alerts]` in `ocean.toml` switches each off.
 //!
 //! One question makes one alert. The terminal that started the turn calls, once,
-//! and only while its window is not in front. The hook of `ocean hooks add
+//! and only while its window is not in front. Nobody started a turn with which Ocean woke
+//! a chat, so there each terminal calls that shows the chat. The hook of `ocean hooks add
 //! tell-me` takes its place wherever the hook's alert reaches the same person;
 //! [`ocean_cli::call_for_permission`] decides that.
 
@@ -50,9 +51,10 @@ impl App {
     /// A new question waits. The daemon knows the title of the chat, and what a
     /// hook goes by.
     pub(super) fn call_somebody(&self, permission_id: PermissionId, turn: RequestId) {
-        if !self.alerts.away || !self.started_here(turn) {
+        if !self.alerts.away {
             return;
         }
+        let started_here = self.started_here(turn);
         let (client, tx) = (self.client.clone(), self.actions_tx.clone());
         let config_dir = self.alerts.config_dir.clone();
         let hook_reaches_them = !self.alerts.over_ssh && client.is_on_this_computer();
@@ -61,6 +63,9 @@ impl App {
             let turn = turn.to_string();
             let mut running = running.unwrap_or_default().into_iter();
             let running = running.find(|running| running.turn == turn);
+            if !started_here && !running.as_ref().is_some_and(|turn| turn.wake) {
+                return;
+            }
             let kind = running.as_ref().and_then(|turn| turn.kind);
             let started_ms = running.as_ref().and_then(|turn| turn.started_ms);
             let ran_ms = started_ms.map_or(0, |ms| chrono::Utc::now().timestamp_millis() - ms);

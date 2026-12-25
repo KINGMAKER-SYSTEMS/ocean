@@ -60,6 +60,29 @@ the daemon PATCH; Surface never supplies an inferred directory.
 Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui`
 and `env -u NO_COLOR trunk build --locked` from `apps/ocean-surface`.
 
+## Turns that nobody sent
+
+When a command in the background or a helper has ended, the daemon goes on with an idle
+chat by itself. Such a turn starts with `Role::Ocean`, a quiet line that says why, never
+with a message of the person. Live it comes from the extension event `wake::EVENT`, and in a
+loaded transcript from the marker of the message; `ocean-core/src/wake.rs`, which this
+crate includes by path, has both. The chat of a helper starts with its task in the same way.
+
+A wake can begin while a message of the person has no answer yet (`daemon/unsent.rs`). It
+has an id of its own, so it settles nothing about that message, and `show_above_unsent`
+puts all that another turn says above it. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui a_wake`.
+
+## Helpers below the chat
+
+`helpers.rs` shows one line for each helper that the open chat has sent, with what it does
+now and a Stop. `Daemon::fetch_attention` keeps the list, from the same answer of
+`GET /v1/running` as the open forms: add no other timer for that route. Stop sends the id of
+the task to `POST /v1/requests/{id}/cancel`,
+which also works while no turn of the helper runs. "Cancel" of a chat that waits for a
+provider leaves its helpers at work. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui helpers`.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule

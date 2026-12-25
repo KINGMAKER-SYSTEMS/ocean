@@ -17,6 +17,7 @@ struct Chat {
     status: &'static str,
     error: Option<&'static str>,
     ended_ms: i64,
+    origin: Option<&'static str>,
 }
 
 impl Chat {
@@ -28,6 +29,7 @@ impl Chat {
             status,
             error: None,
             ended_ms: Utc::now().timestamp_millis(),
+            origin: None,
         }
     }
 
@@ -42,7 +44,7 @@ impl Chat {
             "last_turn_status": self.status, "last_turn_error": self.error,
             "durable_turn": {
                 "request_id": self.turn, "started_ms": 1, "finished_ms": self.ended_ms,
-                "prompt": TITLE, "accepted_user_boundary": 0
+                "prompt": TITLE, "accepted_user_boundary": 0, "origin": self.origin
             },
         });
         let folder = config.path().join("sessions/coast");
@@ -52,6 +54,21 @@ impl Chat {
 
     fn save_all(chats: &[Self], config: &TempDir) {
         chats.iter().for_each(|chat| chat.save(config));
+    }
+}
+
+fn question(turn: RequestId) -> PermissionStatus {
+    PermissionStatus {
+        permission_id: PermissionId::new_v4(),
+        request_id: turn,
+        session_id: None,
+        tool: "bash".into(),
+        reason: "permission required for bash".into(),
+        args: json!({ "command": "curl -H 'x-key: hunter2'" }),
+        created_at: Utc::now(),
+        person_required: true,
+        can_always_allow: false,
+        room: None,
     }
 }
 
@@ -188,7 +205,7 @@ async fn a_chat_that_goes_on_is_at_work_and_no_longer_failed() {
         json!({
             "turn": turn, "chat": chat.id, "title": TITLE, "client": "tui", "kind": "chat",
             "model": "fake-ok", "folder": "/w/coast", "state": "running",
-            "started_ms": null, "last_event_ms": null, "tool": null
+            "started_ms": null, "last_event_ms": null, "tool": null, "wake": false
         })
     );
 
@@ -204,16 +221,8 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
     let config = tempfile::tempdir().unwrap();
     let state = isolated_room_fixture_state(&config);
     let asked = PermissionStatus {
-        permission_id: PermissionId::new_v4(),
-        request_id: RequestId::new_v4(),
-        session_id: None,
-        tool: "bash".into(),
-        reason: "permission required for bash".into(),
-        args: json!({ "command": "curl -H 'x-key: hunter2'" }),
-        created_at: Utc::now(),
-        person_required: true,
-        can_always_allow: false,
         room: Some("studio".into()),
+        ..question(RequestId::new_v4())
     };
     let login = SpentLogin {
         provider: "claude-code".into(),
@@ -225,6 +234,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         waiting: Vec::new(),
         requests: Vec::new(),
         permissions: vec![asked.clone()],
+        tasks: Vec::new(),
         sessions: SessionOverview::default(),
         logins: vec![login],
         now_ms: Utc::now().timestamp_millis(),
@@ -316,9 +326,132 @@ fn a_silent_turn_says_what_it_waits_for() {
             waits_for_disk,
             silent: true,
         };
-        silence(turn, &signs).unwrap().text
+        silence(turn, &signs, false).unwrap().text
     };
     assert!(says(None, false).starts_with("Nothing came from it"));
     assert!(says(Some("bash"), false).starts_with("`bash` is still at work"));
     assert!(says(None, true).starts_with("The disk with its folder does not answer."));
+}
+
+/// Nobody wrote it, so whoever finds it here has to know where it comes from.
+#[tokio::test]
+async fn a_turn_that_ocean_started_says_so() {
+    let config = tempfile::tempdir().unwrap();
+    let chat = Chat {
+        origin: Some(ocean_core::TURN_ORIGIN_WAKE),
+        ..Chat::ended("failed")
+    };
+    chat.save(&config);
+    let state = isolated_room_fixture_state(&config);
+    let answer = listed(&state).await;
+    assert_eq!(texts(&answer), ["Ocean woke this chat. It failed."]);
+
+    let turn = start_turn(&state, chat.id).await;
+    let mut requests = state.requests.write().await;
+    requests.get_mut(&turn).unwrap().status.wake = true;
+    drop(requests);
+    assert_eq!(listed(&state).await["running"][0]["wake"], true);
+    let facts = Facts {
+        requests: requests_snapshot(&state.requests).await,
+        permissions: vec![question(turn), question(RequestId::new_v4())],
+        tasks: Vec::new(),
+        sessions: SessionOverview::default(),
+        logins: Vec::new(),
+        waiting: Vec::new(),
+        now_ms: 0,
+    };
+    let answer = json!({ "needs_you": facts.joined(&state.runtime).needs_you });
+    let own = "It asks to use `bash`.";
+    assert_eq!(
+        texts(&answer),
+        [own, "Ocean woke this chat. It asks to use `bash`."]
+    );
+}
+
+/// Both are said in one entry. A helper of the chat is at work meanwhile, and nobody has
+/// to care for it, however long it is silent.
+#[tokio::test]
+async fn a_woken_chat_that_waits_is_one_entry_and_a_helper_needs_nobody() {
+    let config = tempfile::tempdir().unwrap();
+    let chat = Chat::ended("failed");
+    chat.save(&config);
+    let state = isolated_room_fixture_state(&config);
+    let message = RequestId::new_v4();
+    let route = json!({ "provider": "glm", "model": "glm-5.4", "until": 60 });
+    let body = json!({
+        "config_dir": "", "request": { "prompt": "", "cwd": "/w" },
+        "wait": {
+            "routes": [route], "since_ms": 1, "began_ms": 1, "at_least_ms": 0, "refusals": 0,
+            "restarted": false,
+        },
+    });
+    let row = SessionMessage {
+        state: SessionMessageState::Waiting,
+        not_before_ms: Some(60_000),
+        body: Some(body.to_string()),
+        turn_id: chat.turn,
+        woken: true,
+        ..SessionMessage::new(message, Some(chat.id), 1)
+    };
+    let messages = &state.session_messages;
+    messages
+        .with_store(move |store| store.wait_for_provider(&row))
+        .await
+        .unwrap();
+    let answer = listed(&state).await;
+    assert_eq!(answer["needs_you"], json!([]), "it did not fail");
+    let [entry] = &answer["running"].as_array().unwrap()[..] else {
+        panic!("{answer}")
+    };
+    assert_eq!(entry["chat"], json!(chat.id));
+    assert_eq!(
+        (&entry["wake"], &entry["state"]),
+        (&json!(true), &json!("waiting"))
+    );
+    assert_eq!(entry["waiting"]["message"], json!(message));
+
+    let silent = TurnSigns {
+        last_heard_ms: 1,
+        tool: None,
+        question: None,
+        waits_for_disk: false,
+        silent: true,
+    };
+    let of_nobody = || Turn {
+        chat: None,
+        id: chat.turn,
+        title: String::new(),
+        folder: None,
+    };
+    assert!(silence(of_nobody(), &silent, false).is_some());
+    assert!(silence(of_nobody(), &silent, true).is_none());
+}
+
+/// Without a session that is known yet, the task itself has a name.
+#[test]
+fn a_helper_says_what_it_does_now() {
+    let settings = json!({
+        "config_dir": "", "request": { "prompt": "", "cwd": "/w", "title": "reader: count" },
+    });
+    let doing = |state, reason: Option<&str>, tool: Option<&str>| {
+        let task = SessionMessage {
+            state,
+            reason: reason.map(str::to_owned),
+            settings: Some(settings.to_string()),
+            ..SessionMessage::new(RequestId::new_v4(), None, 1)
+        };
+        let helper = helper(&task, None, tool.map(str::to_owned));
+        assert_eq!(helper.title, "reader: count");
+        helper.doing
+    };
+    use SessionMessageState::{Queued, Running, Waiting};
+    assert_eq!(doing(Queued, None, None), "waits to start");
+    assert_eq!(doing(Running, None, None), "thinks");
+    assert_eq!(doing(Running, None, Some("grep")), "uses grep");
+    let failed = Some("provider_error");
+    assert_eq!(doing(Waiting, failed, None), "waits for its helpers");
+    assert_eq!(
+        doing(Waiting, Some("question"), None),
+        "waits for an answer"
+    );
 }

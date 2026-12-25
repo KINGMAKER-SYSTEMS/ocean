@@ -95,6 +95,30 @@ fn a_narrow_rail_names_what_waits_and_what_runs() {
 }
 
 #[test]
+fn a_turn_that_ocean_started_says_so() {
+    let mut flow = FlowComponent::default();
+    let mut woken = turn("Fix the build", 5);
+    woken["wake"] = json!(true);
+    flow.set_running(list(json!({ "needs_you": [], "running": [woken] })));
+    let screen = drawn(&mut flow, 60, 10);
+    let detail = "glm-5.4 · woken by Ocean, bash · app";
+    assert!(screen.contains(&detail.to_owned()), "{screen:#?}");
+
+    // No provider could serve it.
+    let mut waits = turn("Fix the build", 5);
+    waits["wake"] = json!(true);
+    waits["state"] = json!("waiting");
+    waits["waiting"] = json!({
+        "message": CHAT, "turn": CHAT, "provider": "GLM",
+        "until_ms": Utc::now().timestamp_millis() + 10 * 60_000,
+    });
+    flow.set_running(list(json!({ "needs_you": [], "running": [waits] })));
+    let screen = drawn(&mut flow, 60, 10);
+    let detail = "woken by Ocean, waits for GLM · back in 10m";
+    assert!(screen.contains(&detail.to_owned()), "{screen:#?}");
+}
+
+#[test]
 fn a_running_chat_that_needs_somebody_is_listed_once() {
     let mut asking = turn("Write my plan", 9);
     asking["chat"] = json!(CHAT);

@@ -39,20 +39,16 @@ impl Chat {
         let runtime = &self.fixture.runtime;
         let mut request = self.fixture.request("go", Some(self.lease.session_id()));
         request.request_id = Some(self.turn);
-        let client = request.client_type.clone();
-        let (agent, cwd) = (Some("builder".to_owned()), &request.cwd);
+        let (id, client) = (self.turn, request.client_type.clone());
+        let about = TurnProvenance::default();
         runtime
             .record_new_provenanced_turn_started_with_lease(
                 &self.lease,
-                self.turn,
+                id,
                 "go",
-                cwd,
+                &request.cwd,
                 client,
-                agent,
-                false,
-                None,
-                None,
-                None,
+                about,
             )
             .unwrap();
         let hooks = &runtime.turn_hooks;

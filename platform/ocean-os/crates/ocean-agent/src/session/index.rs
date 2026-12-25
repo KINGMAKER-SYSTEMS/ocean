@@ -34,7 +34,7 @@ const INDEX_FILE: &str = "session-index.db";
 
 /// Raise this when a column changes, or a rule that fills one: display titles,
 /// user-message counting, transcript text, the restart flags, bad endings.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 /// `sessions` holds one copy per session, ranked as the resume loader ranks
 /// them. A file that holds no session keeps a row without a summary, so it is
@@ -87,6 +87,9 @@ pub struct BadEnding {
     /// What `last_turn_error` of the session says.
     pub error: Option<String>,
     pub ended_ms: i64,
+    /// Ocean had started the turn by itself.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 /// What a list of the running turns needs to know about their sessions, and
@@ -646,6 +649,7 @@ fn bad_ending(session: &Session) -> Option<BadEnding> {
         outcome,
         error: session.last_turn_error.clone(),
         ended_ms: turn.finished_ms?,
+        wake: turn.is_wake(),
     })
 }
 
@@ -992,6 +996,8 @@ mod tests {
                 Message::runtime_note("3 more rounds."),
                 {"role": "user", "timestamp": 6,
                  "content": text(&format!("[TUI] {CONTINUATION_MARKER}"))},
+                {"role": "user", "timestamp": 7,
+                 "content": text(&format!("[TUI] {}", ocean_core::wake::MARKER))},
             ]
         });
         std::fs::write(
@@ -1003,7 +1009,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(index.list(None, None).unwrap()).unwrap(),
             json!([{
-                "id": id, "model": "m", "turns": 5, "title": "Fix the parser",
+                "id": id, "model": "m", "turns": 6, "title": "Fix the parser",
                 "workspace_root": "/w/a", "git_branch": "main", "updated_ms": 2,
                 "client_type": "tui", "cwd": "/w/a/b", "user_messages": 1
             }])
@@ -1028,9 +1034,10 @@ mod tests {
                 (0, "user".into(), 3, "Fix the parser".into()),
                 (1, "user".into(), 4, "<environment_context>x".into()),
                 (4, "user".into(), 6, CONTINUATION_MARKER.into()),
+                (5, "user".into(), 7, ocean_core::wake::MARKER.into()),
             ]
         );
-        assert_eq!(VERSION, 5);
+        assert_eq!(VERSION, 6);
     }
 
     #[test]
