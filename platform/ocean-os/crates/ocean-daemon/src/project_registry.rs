@@ -102,9 +102,10 @@ pub(super) struct DiscoveredWorktree {
     pub(super) prunable: bool,
 }
 
-/// `GET /v1/projects?limit=&cursor=` — list registered projects, one bounded
-/// page at a time (OCEAN-250). Projects are ordered newest-first; the `projects`
-/// array shape is unchanged except for additive git fields (`git_branch`,
+/// `GET /v1/projects?limit=&cursor=` — list projects, one bounded page at a time
+/// (OCEAN-250): the registered ones newest-first, then the Git repositories of the
+/// chats with `implicit: true`, newest-first too. The `projects` array shape is
+/// unchanged except for additive git fields (`git_branch`,
 /// `git_dirty`, `worktrees`) computed at response time on each project's
 /// `workspace_root`. Fields are additive; clients that don't know them ignore
 /// them. Pagination fields `next_cursor`/`has_more` are unchanged.
@@ -112,10 +113,12 @@ pub(super) async fn projects_list(
     State(state): State<AppState>,
     Query(q): Query<ProjectsListQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match state
-        .runtime
-        .list_projects_page(q.cursor.as_deref(), q.limit)
-    {
+    let runtime = state.runtime.clone();
+    // The listing walks the session store, so it stays off the async workers.
+    let page = tokio::task::spawn_blocking(move || {
+        runtime.list_projects_page(q.cursor.as_deref(), q.limit)
+    });
+    match page.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(page) => {
             let projects_json = enrich_projects(&page.items).await;
             (
@@ -225,6 +228,7 @@ pub(super) async fn project_create(
         config: req.config,
         created_ms: now,
         updated_ms: now,
+        implicit: false,
     };
     match state.runtime.upsert_project(project, now) {
         Ok(project) => match publish_extension_project_snapshot(&state).await {
@@ -257,8 +261,9 @@ pub(super) async fn project_create(
 }
 
 /// Build a project JSON value with live git fields computed on its
-/// `workspace_root`.  Non-repo or any failure → nulls/empty vec — the surface
-/// hides git chrome when the fields are absent.
+/// `workspace_root`. Git is only started for a registered project: there can be
+/// many repositories with chats, and the list must not wait for each. Non-repo or
+/// any failure → nulls/empty vec — the surface hides git chrome when the fields are absent.
 async fn enriched_project_json(project: &Project) -> serde_json::Value {
     let mut j = serde_json::to_value(project).unwrap_or(json!({}));
 
@@ -272,9 +277,10 @@ async fn enriched_project_json(project: &Project) -> serde_json::Value {
         (false, None)
     };
     j["git_branch"] = json!(git_branch);
+    let ask_git = is_repo && !project.implicit;
 
     // -- git_dirty (subprocess, bounded + reaped) ------------------------
-    let git_dirty: Option<bool> = if is_repo && !proj_root.is_empty() {
+    let git_dirty: Option<bool> = if ask_git {
         let result = tokio::time::timeout(
             GIT_ENRICHMENT_TIMEOUT,
             bounded_git_output(["status", "--porcelain"], root_path, GIT_DIRTY_MAX_BYTES),
@@ -290,7 +296,7 @@ async fn enriched_project_json(project: &Project) -> serde_json::Value {
     j["git_dirty"] = json!(git_dirty);
 
     // -- worktrees (subprocess) ------------------------------------------
-    let worktrees: Vec<ocean_agent::WorktreeInfo> = if is_repo && !proj_root.is_empty() {
+    let worktrees: Vec<ocean_agent::WorktreeInfo> = if ask_git {
         discover_project_worktrees(proj_root)
             .await
             .unwrap_or_default()
@@ -548,6 +554,16 @@ pub(super) async fn project_patch(
 ) -> (StatusCode, Json<ProjectResponse>) {
     let now = Utc::now().timestamp_millis();
     let existing = match state.runtime.find_project(id) {
+        Ok(Some(p)) if p.implicit => {
+            return (
+                StatusCode::CONFLICT,
+                Json(ProjectResponse {
+                    ok: false,
+                    project: None,
+                    error: Some("register the project first, with POST /v1/projects".into()),
+                }),
+            )
+        }
         Ok(Some(p)) => p,
         Ok(None) => {
             return (
@@ -634,6 +650,9 @@ pub(super) async fn project_delete(
     }
 }
 
+#[cfg(test)]
+pub(crate) mod implicit_tests;
+
 #[cfg(all(test, unix))]
 mod enrichment_tests {
     use super::*;
@@ -693,6 +712,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: index as i64,
                     updated_ms: index as i64,
+                    implicit: false,
                 })
                 .collect()
         }

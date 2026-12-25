@@ -1,6 +1,6 @@
 # oceanmesh
 
-> **About this copy.** This is the fleet's existing Ocean mesh agent, brought into the canonical repository so it is not lost. It was written on 2026-11-20 and has run since then on the Mac Studio as the login service `com.risingtides.ocean-mesh`, from `~/dev/ocean-bedrock/oceanmesh.py`. That folder had no git remote, so this is the first copy under version control. It is a single Python file that works alongside the Rust daemon: the Studio's agent heartbeats its seven seat daemons to Ocean Bedrock under `/shared/mesh` and runs prompts addressed to `seat@studio` on them. The files are unchanged except that the Studio's tailnet host name in the setup example is now a placeholder. `fake_bedrock.py` is the in-memory Bedrock stand-in the README's recovery tests used.
+> **About this copy.** This is the fleet's existing Ocean mesh agent, brought into the canonical repository so it is not lost. It was written on 2026-11-20 and has run since then on the Mac Studio as the login service `com.risingtides.ocean-mesh`, from `~/dev/ocean-bedrock/oceanmesh.py`. That folder had no git remote, so this is the first copy under version control. It is a single Python file that works alongside the Rust daemon: the Studio's agent heartbeats its seven seat daemons to Ocean Bedrock under `/shared/mesh` and runs prompts addressed to `seat@studio` on them. At first the files were unchanged except that the Studio's tailnet host name in the setup example is now a placeholder. Since 2026-12-25 the agent sends each prompt as a turn with an id. `fake_bedrock.py` is the in-memory Bedrock stand-in the README's recovery tests used.
 
 One address space for every Ocean seat on the tailnet, with Ocean Bedrock as the hub.
 
@@ -33,6 +33,8 @@ python3 oceanmesh.py result <id>
 
 `send` takes `--cwd` (working directory on the target device) and `--session` (continue a session on that seat). A seat runs one turn at a time; extra messages wait in the inbox.
 
+The agent makes the id of the turn from the id of the message, and Ocean starts one id once. So a lost answer, or a message that is handled twice, never runs a prompt twice, and a restart of the seat's daemon does not lose the turn. The seat's daemon has to report `session_messages` of 3 or more in `/health`; an older one gets no prompts. A turn that takes longer than `turn_timeout_seconds` (default 1800) is stopped. If the seat is away at that moment, its turn would go on later: the result stays `claimed`, the seat gets no other message, and the agent takes the turn up again when the seat answers.
+
 ## What it stores in Bedrock
 
 Plain JSON under `/shared/mesh`. Nothing is deleted.
@@ -60,13 +62,12 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.risingtides.ocean-me
 
 ## When things go wrong
 
-- **Agent killed mid-turn:** the next agent on that device marks the turn as an error on startup. It is never re-run automatically, because the seat may already have changed files.
-- **Agent stopped cleanly (SIGTERM, Ctrl-C):** every running turn is marked as an error before the agent exits.
+- **Agent killed or stopped mid-turn:** the seat goes on with the turn, and its result stays `claimed`. The next agent on that device takes the turn up again once its seat answers and writes the answer; the time limit starts anew. Until then the seat gets no other message. Do not send the message again. The claim names the session, where you can look meanwhile. Only a turn that an agent before 0.2.0 had claimed, or whose seat is gone from the config, is marked as an error.
 - **No working directory:** the Ocean daemon refuses a turn without one. The agent sends the message's `--cwd`, else the seat's `cwd` from the config, else `default_cwd` (default `~/.local/share/ocean-mesh/work`). A `--cwd` that doesn't exist on the target device is an error.
 
 ## Not done yet
 
-- Only the Studio is on the mesh. It was verified against the live Bedrock on 2026-11-20 (heartbeat, a real turn on `local-mimo@studio`, a rejected bad address) with token `mesh-studio`, a contributor scoped to `/shared/mesh`. Kill and restart recovery were tested against `fake_bedrock.py` only.
+- Only the Studio is on the mesh. It was verified against the live Bedrock on 2026-11-20 (heartbeat, a real turn on `local-mimo@studio`, a rejected bad address) with token `mesh-studio`, a contributor scoped to `/shared/mesh`. Kill and restart recovery were tested against stand-ins for Bedrock and the seat only.
 - The Studio's agent runs as the login service `com.risingtides.ocean-mesh` (installed 2026-11-20; launchd restarted it after a `kill -9`). Stop it with `launchctl bootout gui/$(id -u)/com.risingtides.ocean-mesh`. Like the other login services here, it does not start after a reboot until someone logs in.
 - The Studio's seat list was written by hand at `init`; `provider-routes.json` listed only three of its seven live seats.
 - Claude Code and Codex sessions are counted in the heartbeat but are not addressable.

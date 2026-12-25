@@ -131,6 +131,7 @@ impl Provider for HubProvider {
             .bearer_auth(api_key)
             .header("accept", "application/x-ndjson")
             .json(&HubStreamRequest::new(model, context, options));
+        crate::meter::sending();
         let send = request.send();
         let response = match options.cancel.as_ref() {
             Some(cancel) => tokio::select! {

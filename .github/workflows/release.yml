@@ -79,7 +79,7 @@ jobs:
           set -euo pipefail
           toolchain="$(awk -F '"' '/^channel = / { print $2; exit }' rust-toolchain.toml)"
           test -n "$toolchain"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
           export RUSTUP_TOOLCHAIN="$toolchain"
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
           test "$(rustc --version | awk '{ print $2 }')" = "$toolchain"
@@ -93,7 +93,21 @@ jobs:
       # runner's two-binary build does not necessarily hydrate every locked
       # source that metadata needs, so fetch them before frozen generation.
       - name: Prefetch locked metadata sources
-        run: cargo fetch --locked
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path ../../apps/ocean-surface/Cargo.toml
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2
+        with:
+          tool: trunk@0.21.14
+          fallback: none
+
+      # The daemon carries the web app inside, and its build fails without it.
+      - name: Build the web app
+        run: |
+          packaging/build-web-bundle.sh "$RUNNER_TEMP/web-app"
+          echo "OCEAN_WEB_BUNDLE=$RUNNER_TEMP/web-app" >> "$GITHUB_ENV"
 
       - name: Build release binaries
         run: |
@@ -271,7 +285,7 @@ jobs:
           set -euo pipefail
           toolchain="$(awk -F '"' '/^channel = / { print $2; exit }' rust-toolchain.toml)"
           test -n "$toolchain"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
           export RUSTUP_TOOLCHAIN="$toolchain"
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
           test "$(rustc --version | awk '{ print $2 }')" = "$toolchain"
@@ -284,7 +298,21 @@ jobs:
       # cargo-about invokes Cargo metadata for workspace resolution. Fetch the
       # locked sources before frozen generation, as the macOS leg does.
       - name: Prefetch locked metadata sources
-        run: cargo fetch --locked
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path ../../apps/ocean-surface/Cargo.toml
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2
+        with:
+          tool: trunk@0.21.14
+          fallback: none
+
+      # The daemon carries the web app inside, and its build fails without it.
+      - name: Build the web app
+        run: |
+          packaging/build-web-bundle.sh "$RUNNER_TEMP/web-app"
+          echo "OCEAN_WEB_BUNDLE=$RUNNER_TEMP/web-app" >> "$GITHUB_ENV"
 
       - name: Build release binaries
         run: cargo build --locked --release -p ocean-tui -p ocean-daemon

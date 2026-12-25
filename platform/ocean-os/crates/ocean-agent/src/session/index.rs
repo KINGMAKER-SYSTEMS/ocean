@@ -13,7 +13,7 @@ use super::{
 use crate::{turn_hooks, HistorySearchHit};
 use anyhow::{anyhow, Context};
 use ocean_core::{RequestId, SessionId, SessionSummary};
-use ocean_hooks::turn::Outcome;
+use ocean_hooks::payload::Outcome;
 use rusqlite::{
     ffi, params, types::Type, Connection, OptionalExtension as _, Row, Transaction,
     TransactionBehavior,

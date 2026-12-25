@@ -13,8 +13,19 @@ use serde_json::{json, Value};
 
 /// Merge `block` under `key`, preserving every other key, and write atomically.
 pub(crate) fn merge_and_write(auth_file: &Path, key: &str, block: Value) -> Result<()> {
+    merge_and_write_if(auth_file, key, block, |_| Ok(()))
+}
+
+/// [`merge_and_write`], unless `check` refuses what the file holds now.
+pub(crate) fn merge_and_write_if(
+    auth_file: &Path,
+    key: &str,
+    block: Value,
+    check: impl FnOnce(&Value) -> Result<()>,
+) -> Result<()> {
     let guard = ocean_providers::lock_auth_file(auth_file).context("auth file custody failed")?;
     let mut root = read_root(&guard)?;
+    check(&root)?;
     let map = root
         .as_object_mut()
         .context("auth file root is not a JSON object")?;
@@ -24,26 +35,29 @@ pub(crate) fn merge_and_write(auth_file: &Path, key: &str, block: Value) -> Resu
     Ok(())
 }
 
-/// Remove the block under `key`, preserving every other key. Returns whether a
-/// block was present. A missing file is "nothing to remove", not an error, and
-/// is left missing rather than created.
-pub(crate) fn remove_and_write(auth_file: &Path, key: &str) -> Result<bool> {
+/// Remove the block under `key`, preserving every other key, and return it. A
+/// missing file is "nothing to remove", not an error, and is left missing rather
+/// than created.
+pub(crate) fn remove_and_write(auth_file: &Path, key: &str) -> Result<Option<Value>> {
     let guard = ocean_providers::lock_auth_file(auth_file).context("auth file custody failed")?;
     let mut root = read_root(&guard)?;
     let map = root
         .as_object_mut()
         .context("auth file root is not a JSON object")?;
-    if map.remove(key).is_none() {
-        return Ok(false);
-    }
+    let Some(removed) = map.remove(key) else {
+        return Ok(None);
+    };
     let serialized = serde_json::to_string_pretty(&root)?;
     guard.publish(serialized.as_bytes())?;
-    Ok(true)
+    Ok(Some(removed))
 }
 
-/// Persist installation identity before exposing a first authorization URL.
-/// The read and conditional write share custody, including concurrent attempts.
-pub(crate) fn ensure_chatgpt_host(auth_file: &Path) -> Result<Value> {
+/// Persist installation identity before exposing a first authorization URL, and
+/// return the registration of the login `key`: the installation's, and what an
+/// earlier sign-in of that login left. The identity lives in the main block, and a
+/// backup login shares it. The read and conditional write share custody, including
+/// concurrent attempts.
+pub(crate) fn ensure_chatgpt_host(auth_file: &Path, key: &str) -> Result<Value> {
     let guard = ocean_providers::lock_auth_file(auth_file).context("auth file custody failed")?;
     let mut root = read_root(&guard)?;
     let block = root
@@ -54,20 +68,23 @@ pub(crate) fn ensure_chatgpt_host(auth_file: &Path) -> Result<Value> {
     let object = block
         .as_object_mut()
         .context("ChatGPT registration is not an object")?;
-    if object
-        .get("ext_agent_host_id")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return Ok(block.clone());
+    let saved = object.get("ext_agent_host_id").and_then(Value::as_str);
+    let saved = saved.filter(|value| !value.trim().is_empty());
+    let known = saved.is_some();
+    let host = match saved {
+        Some(host) => host.to_owned(),
+        None => format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+    };
+    object.insert("ext_agent_host_id".into(), json!(host));
+    let mut registration = root.get(key).cloned().unwrap_or_else(|| json!({}));
+    registration
+        .as_object_mut()
+        .context("ChatGPT registration is not an object")?
+        .insert("ext_agent_host_id".into(), json!(host));
+    if !known {
+        guard.publish(serde_json::to_vec_pretty(&root)?.as_slice())?;
     }
-    object.insert(
-        "ext_agent_host_id".into(),
-        json!(format!("urn:uuid:{}", uuid::Uuid::new_v4())),
-    );
-    let prior = block.clone();
-    guard.publish(serde_json::to_vec_pretty(&root)?.as_slice())?;
-    Ok(prior)
+    Ok(registration)
 }
 
 /// Atomically remove credential usability, returning the detached token set
@@ -167,7 +184,7 @@ mod tests {
     #[test]
     fn remove_does_not_create_a_missing_file() {
         let (_guard, auth) = fresh();
-        assert!(!remove_and_write(&auth, "claude-code").unwrap());
+        assert_eq!(remove_and_write(&auth, "claude-code").unwrap(), None);
         assert!(!auth.exists());
     }
 
@@ -176,9 +193,10 @@ mod tests {
         let (_guard, auth) = fresh();
         let other = json!({"access": "fake-other"});
         merge_and_write(&auth, "openai-codex", other.clone()).unwrap();
-        merge_and_write(&auth, "claude-code", json!({"access": "fake-access"})).unwrap();
+        let block = json!({"access": "fake-access"});
+        merge_and_write(&auth, "claude-code", block.clone()).unwrap();
 
-        assert!(remove_and_write(&auth, "claude-code").unwrap());
+        assert_eq!(remove_and_write(&auth, "claude-code").unwrap(), Some(block));
         let root: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
         assert_eq!(root, json!({"openai-codex": other}));
     }
@@ -198,14 +216,33 @@ mod tests {
     fn chatgpt_host_is_persisted_and_reused() {
         let (_guard, auth) = fresh();
         std::fs::write(&auth, "").unwrap();
-        let first = ensure_chatgpt_host(&auth).unwrap();
+        let first = ensure_chatgpt_host(&auth, "openai-chatgpt").unwrap();
         let id = first["ext_agent_host_id"].as_str().unwrap();
         assert!(id.starts_with("urn:uuid:"));
         assert_eq!(
             read_block(&auth, "openai-chatgpt").unwrap(),
             Some(first.clone())
         );
-        assert_eq!(ensure_chatgpt_host(&auth).unwrap(), first);
+        let again = ensure_chatgpt_host(&auth, "openai-chatgpt").unwrap();
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn a_chatgpt_backup_shares_the_host_and_keeps_its_own_registration() {
+        let (_guard, auth) = fresh();
+        let backup = "openai-chatgpt#2";
+        let first = ensure_chatgpt_host(&auth, backup).unwrap();
+        // Nothing but the installation is known before the backup signs in.
+        assert_eq!(first.as_object().unwrap().len(), 1);
+        let host = &first["ext_agent_host_id"];
+        let main = read_block(&auth, "openai-chatgpt").unwrap().unwrap();
+        assert_eq!(&main["ext_agent_host_id"], host);
+        assert_eq!(read_block(&auth, backup).unwrap(), None);
+
+        merge_and_write(&auth, backup, json!({"client_id": "second"})).unwrap();
+        let again = ensure_chatgpt_host(&auth, backup).unwrap();
+        assert_eq!(again["client_id"], "second");
+        assert_eq!(&again["ext_agent_host_id"], host);
     }
 
     #[test]

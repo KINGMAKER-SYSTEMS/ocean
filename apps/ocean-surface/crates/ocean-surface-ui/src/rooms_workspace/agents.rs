@@ -9,6 +9,7 @@
 use leptos::prelude::*;
 
 use super::format::avatar_identity_class;
+use crate::device::Feature;
 use crate::rooms::{
     AgentSummary, ConsentActivation, InvocationState, RoomAgentBinding, RoomAgentRun, RoomMessage,
     Rooms,
@@ -372,7 +373,10 @@ pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView
         let revoke_binding = binding.clone();
         let revocable = status != "revoked";
         Some(view! {
-            <span class="rooms-workspace__member-binding">{binding_status_label(&status)}</span>
+            <span class="rooms-workspace__member-binding">{binding_label(&binding)}</span>
+            {(binding.state == "changed").then(|| view! {
+                <super::renewal::AgentRenewal rooms=rooms package_id=binding.agent_package_id.clone() />
+            })}
             {(!binding.device_action_grants.is_empty()).then(|| view! {
                 <span class="rooms-workspace__member-binding" aria-label="Held device action grants">
                     {format!("Device grants: {}", binding.device_action_grants.join(", "))}
@@ -428,6 +432,18 @@ pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView
     }
 }
 
+/// What a member should know of this agent: what keeps it from answering now, else
+/// what was approved.
+fn binding_label(binding: &RoomAgentBinding) -> &'static str {
+    match binding.state.as_str() {
+        "folder_missing" => "No folder on this computer",
+        "folder_unreadable" => "Its folder has a mistake",
+        "changed" => "Changed, needs approval",
+        "model_unavailable" => "Its model is not available",
+        _ => binding_status_label(&binding.status),
+    }
+}
+
 fn binding_status_label(status: &str) -> &'static str {
     match status {
         "suspended" => "Paused",
@@ -445,6 +461,9 @@ pub(super) fn InvokeMenu(rooms: Rooms, message: RoomMessage) -> impl IntoView {
     let open = RwSignal::new(false);
     let message_seq = message.seq;
     move || {
+        if !rooms.device.offers(Feature::ManageRooms) {
+            return None;
+        }
         let caller = crate::rooms::invoke_caller(
             rooms.access.get().as_ref(),
             rooms.open_room.get().as_ref(),
@@ -539,6 +558,18 @@ mod tests {
         assert_eq!(binding_status_label("stale"), "Review needed");
         assert_eq!(binding_status_label("revoked"), "Access removed");
         assert_eq!(binding_status_label("future-status"), "Unavailable");
+        let label = |state: &str| {
+            let binding: RoomAgentBinding = serde_json::from_value(serde_json::json!({
+                "agent_member_id": "a", "agent_package_id": "a", "status": "active",
+                "state": state,
+            }))
+            .unwrap();
+            binding_label(&binding)
+        };
+        assert_eq!(label("ready"), "Authorized");
+        assert_eq!(label(""), "Authorized", "an older daemon sends no state");
+        assert_eq!(label("folder_missing"), "No folder on this computer");
+        assert_eq!(label("changed"), "Changed, needs approval");
     }
 
     #[test]
@@ -557,6 +588,7 @@ mod tests {
             display_name: "Scout".into(),
             owner_member_id: "human-a".into(),
             status: "active".into(),
+            state: String::new(),
             generation: "1".into(),
             owner_eligible: true,
         };
@@ -642,6 +674,7 @@ mod tests {
             display_name: package.into(),
             owner_member_id: "human-a".into(),
             status: status.into(),
+            state: String::new(),
             generation: "1".into(),
             owner_eligible: true,
         };

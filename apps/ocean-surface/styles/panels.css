@@ -1791,6 +1791,9 @@
 .ocean-accounts__status { color: var(--fg-3); font-size: .8125rem; }
 .ocean-accounts__error { margin: 16px 0 8px; font-size: .875rem; }
 
+.ocean-disconnect__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+.ocean-accounts .ocean-disconnect__leave { border-color: var(--err); color: var(--err); }
+
 /* Team settings share the existing native Accounts dialog vocabulary. */
 .ocean-team { box-shadow: none; }
 .ocean-team form { margin-top: 16px; }
@@ -1996,5 +1999,39 @@
     max-height: 100dvh;
     border: 0;
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  }
+}
+
+/* ── Extensions: the dialog and rows of the coding plans, with details ── */
+
+.extensions__item > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.extensions__item > summary::-webkit-details-marker {
+  display: none;
+}
+
+.extensions__item > :not(summary) {
+  margin-top: 6px;
+}
+
+.extensions__command {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+@media (pointer: coarse) {
+  .extensions__item > summary {
+    min-height: 44px;
   }
 }

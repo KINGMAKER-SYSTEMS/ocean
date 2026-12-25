@@ -156,6 +156,29 @@
     min-width: 0;
   }
 
+  /* The name of the computer says more here than the word does. */
+  .ocean-surface .ocean-brand:has(.ocean-brand__computer) .ocean-brand__word {
+    display: none;
+  }
+
+  /* The dot stays, and the notice below the header says what is wrong. */
+  .ocean-surface .ocean-header:has(.ocean-brand__computer) .ocean-status__text {
+    display: none;
+  }
+
+  .ocean-surface .ocean-header:has(.ocean-brand__computer) .island-chip.is-attention {
+    justify-content: center;
+  }
+
+  /* What waits is more than a cut title. */
+  .ocean-surface .ocean-header:has(.ocean-brand__computer) .is-attention .island-chip__title {
+    display: none;
+  }
+
+  .ocean-surface .ocean-brand__computer {
+    max-width: calc(32vw - 42px);
+  }
+
   .ocean-surface .ocean-header__right {
     flex: 1 1 auto;
     min-width: 0;
@@ -202,6 +225,24 @@
 
   .ocean-surface .ocean-model-control__trigger {
     max-width: min(320px, 62vw);
+  }
+
+  /* An answer needs a finger's room, and two that differ stand apart. */
+  .ocean-surface .ocean-perm__actions > button {
+    flex: 1 1 40%;
+    height: 44px;
+  }
+
+  .ocean-surface .scroll-box:has(> .ocean-perms) {
+    max-height: 75%;
+  }
+
+  .ocean-surface .ocean-perms {
+    padding: 8px 10px 4px;
+  }
+
+  .ocean-surface .ocean-perm:not(.needs-person) .ocean-perm__args {
+    max-height: 30dvh;
   }
 
   /* Transcript & canvas: readable gutters ---------------------------- */
@@ -293,6 +334,12 @@
 @media (pointer: coarse) {
   .ocean-surface .ocean-composer__input {
     font-size: 16px;
+  }
+
+  .ocean-surface .ocean-more__item,
+  .ocean-surface .room-overflow__item,
+  .ocean-surface .island-stage__routes button {
+    min-height: 44px;
   }
 }
 

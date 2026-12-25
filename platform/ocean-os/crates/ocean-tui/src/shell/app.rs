@@ -19,6 +19,12 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
+mod alerts;
+pub(in crate::shell) mod card;
+pub(in crate::shell) mod connect;
+pub(in crate::shell) mod devices;
+pub(in crate::shell) mod logout;
+mod open_chat;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -29,10 +35,12 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest, ThinkingLevel};
+use ocean_agent_sdk::{
+    AgentSessionId, AgentTurnEvent, AgentTurnRequest, AgentTurnStatus, ThinkingLevel,
+};
 use ocean_core::{
-    HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
-    SessionGoalUpdate,
+    HandoffFile, PermissionDecision, PermissionId, PermissionMode, PermissionSettingsResponse,
+    RequestId, SessionGoal, SessionGoalUpdate, UntrustedSkills,
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -43,13 +51,15 @@ use ratatui::{
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use open_chat::Opening;
+
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
     client::{DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
-        chat::{sanitize_line, ChatComponent},
+        chat::{sanitize_line, ChatComponent, Story},
         editor::EditorComponent,
         file_tree::FileTreeComponent,
         flow::FlowComponent,
@@ -64,7 +74,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    inspect::{self, Answer, Topic},
+    inspect::{self, spend, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
     running::{self, FlowPoll},
@@ -389,6 +399,7 @@ fn native_cli_status_label(status: ocean_providers::NativeCliStatus) -> String {
         S::Ready => "cli signed in",
         S::Unauthenticated => "cli not signed in",
         S::OutOfCredit => "cli out of credit",
+        S::NoAnswer => "cli gave no answer",
         S::Unavailable => "cli not installed",
     }
     .into()
@@ -542,15 +553,19 @@ fn surface_handoff_url(target: SurfaceTarget, id: AgentSessionId) -> String {
 
 /// Base URL of the ocean-surface web proxy for `/web`. Defaults to the
 /// proxy's documented loopback port (`OCEAN_SURFACE_BIND` defaults to
-/// `0.0.0.0:8790`); set `OCEAN_SURFACE_URL` when it is served elsewhere
+/// `0.0.0.0:8790`).
+fn surface_web_base() -> String {
+    published_surface().unwrap_or_else(|| "http://127.0.0.1:8790".to_string())
+}
+
+/// `OCEAN_SURFACE_URL`: where the web proxy is served for other devices
 /// (LAN/tailnet host, tunnel). Trailing slashes are trimmed so the query
 /// joins cleanly.
-fn surface_web_base() -> String {
+fn published_surface() -> Option<String> {
     std::env::var("OCEAN_SURFACE_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8790".to_string())
 }
 
 struct SpaceHold {
@@ -616,6 +631,8 @@ struct PendingInterruptSend {
 
 struct PendingPermissionSubmit {
     token: String,
+    /// Where the turn runs, as its cards name it.
+    folder: String,
     /// Each one is an [`Action::PermissionDecided`].
     decisions: HashMap<PermissionId, Action>,
 }
@@ -743,6 +760,7 @@ pub struct App {
     /// could not be refreshed. New turns for this session are rejected so the
     /// local transcript cannot race or lie about the daemon's replacement.
     compacting_session: Option<AgentSessionId>,
+    opening: Opening,
     /// The request is no longer in flight, but the matching authoritative
     /// transcript still must be reloaded before that session may submit.
     compact_refresh_required: bool,
@@ -752,6 +770,9 @@ pub struct App {
     /// A replay reset or session-changed event arrived while compact held the
     /// daemon lease; follow the compact response with refresh-only sync.
     compact_invalidation_pending: bool,
+    /// What the hooks have to say about the summary, a line each. The chat shows it
+    /// once no further sync replaces what is there.
+    compact_notices: String,
     /// Binding generation captured by the active compact/sync operation.
     compact_binding_generation: u64,
     /// Monotonic identity for compact/sync completions within one binding.
@@ -783,6 +804,7 @@ pub struct App {
     pending_permission_submit: Option<PendingPermissionSubmit>,
     decision_tokens: HashMap<RequestId, String>,
     pending_permissions: HashMap<PermissionId, PendingPermission>,
+    alerts: alerts::Alerts,
     /// Requests that were already active when this TUI received a daemon-
     /// confirmed effective skip-all save. Only these request ids may bridge
     /// later same-turn prompts; never use a stale global cache to approve a new
@@ -853,11 +875,14 @@ pub struct App {
     /// (typed into the overlay), the selection cursor, and hit-testing rects.
     memory_open: bool,
     rewind: Option<rewind::Rewind>,
+    connect: Option<connect::Connect>,
+    devices: Option<devices::DevicesView>,
+    logout: Option<logout::LogoutView>,
     memory_loading: bool,
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// The panel of `/context`, `/diff`, `/rules` and `/lsp`, when open.
+    /// The panel of `inspect.rs`, when open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
@@ -1068,9 +1093,11 @@ impl App {
             installed_update_notice: None,
             login_in_flight: false,
             compacting_session: None,
+            opening: Opening::default(),
             compact_refresh_required: false,
             compact_request_in_flight: false,
             compact_invalidation_pending: false,
+            compact_notices: String::new(),
             compact_binding_generation: 0,
             compact_operation_generation: 0,
             sessions_requiring_sync: HashSet::new(),
@@ -1090,6 +1117,7 @@ impl App {
             pending_permission_submit: None,
             decision_tokens: HashMap::new(),
             pending_permissions: HashMap::new(),
+            alerts: alerts::Alerts::new(super::client::config_dir()),
             skip_all_requests: HashSet::new(),
             r_body: Rect::default(),
             r_sessions: Rect::default(),
@@ -1134,6 +1162,9 @@ impl App {
             advisor_ctl: None,
             memory_open: false,
             rewind: None,
+            connect: None,
+            devices: None,
+            logout: None,
             memory_loading: false,
             memory_entries: Vec::new(),
             memory_query: String::new(),
@@ -1236,17 +1267,6 @@ impl App {
         self.rail.live_id = Some(session.id);
         self.launch_open = false;
         Ok(())
-    }
-
-    /// Load what session `id` holds and follow it from there. Without its file
-    /// on this machine, the daemon replays the events it still has.
-    fn show_session(&mut self, id: AgentSessionId) {
-        let file = crate::shell::sessions::find_session_path(&id.to_string());
-        let history = file.as_deref().map(crate::shell::sessions::load_transcript);
-        self.chat.load_history(history.unwrap_or_default());
-        self.bind_session_with(id, file.is_none());
-        self.client.refresh_permissions();
-        self.see_chat(id);
     }
 
     /// Somebody looked at this chat, so its failure needs nobody any more.
@@ -1427,6 +1447,9 @@ impl App {
                     dirty = true;
                 }
                 self.dispatch(action);
+            }
+            if let Some(call) = self.alerts.take() {
+                kitty::emit(&call);
             }
             // Close / switch the full-screen image viewer: clear its pixels and
             // force a repaint so the workbench comes back clean.
@@ -1648,6 +1671,10 @@ impl App {
     /// Whoever types or clicks has seen how the chat on screen ended. A terminal
     /// that nobody touches leaves it to the other screens.
     fn on_input(&mut self, evt: CrosstermEvent) {
+        if matches!(evt, CrosstermEvent::FocusGained | CrosstermEvent::FocusLost) {
+            self.alerts.away = evt == CrosstermEvent::FocusLost;
+            return;
+        }
         let by_a_person = !matches!(evt, CrosstermEvent::Resize(..));
         self.on_crossterm(evt);
         if by_a_person {
@@ -1745,15 +1772,27 @@ impl App {
                 _ => return,
             }
         }
-        // The panel of `/context`, `/diff`, `/rules` and `/lsp` is modal and has
-        // no text sink, so a paste must not reach the composer beneath it.
+        // The panel of `inspect.rs` is modal and has no text sink, so a paste must
+        // not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
+            let trusted = match &evt {
+                CrosstermEvent::Key(key) => panel.trusted_by(key),
+                _ => None,
+            };
+            if let Some(skills) = trusted {
+                self.trust_project(skills);
+                return;
+            }
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
                 CrosstermEvent::Mouse(mouse) => panel.mouse(mouse),
                 _ => false,
             };
             if closed {
+                let enter = matches!(evt, CrosstermEvent::Key(key) if key.code == KeyCode::Enter);
+                if let Some(command) = panel.command().filter(|_| enter) {
+                    let _ = self.actions_tx.send(Action::CopyToClipboard(command));
+                }
                 self.inspect = None;
             }
             return;
@@ -1777,6 +1816,18 @@ impl App {
             self.rewind_event(&evt);
             return;
         }
+        if self.connect.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.connect_event(&evt);
+            return;
+        }
+        if self.devices.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.devices_event(&evt);
+            return;
+        }
+        if self.logout.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.logout_event(&evt);
+            return;
+        }
         // The `/advisor` picker is modal, same as `/models`.
         if self.advisor_open {
             match evt {
@@ -1792,8 +1843,8 @@ impl App {
                 _ => {}
             }
         }
-        // The startup chooser is modal and owns input until the operator selects
-        // a destination. Resume is its nested modal.
+        // The startup chooser is modal until the operator selects a destination or
+        // begins to type. Resume is its nested modal.
         if self.resume_open {
             match evt {
                 CrosstermEvent::Key(k) => self.resume_key(k),
@@ -1812,11 +1863,17 @@ impl App {
         }
         if self.launch_open {
             match evt {
-                CrosstermEvent::Key(k) => self.launch_key(k),
-                CrosstermEvent::Mouse(m) => self.launch_mouse(m),
-                _ => {}
+                // Whoever types or pastes here writes a message.
+                CrosstermEvent::Paste(_) => self.launch_open = false,
+                CrosstermEvent::Key(k) if quits(&k) => {
+                    self.should_quit = true;
+                    return;
+                }
+                CrosstermEvent::Key(k) if starts_a_message(&k) => self.launch_open = false,
+                CrosstermEvent::Key(k) => return self.launch_key(k),
+                CrosstermEvent::Mouse(m) => return self.launch_mouse(m),
+                _ => return,
             }
-            return;
         }
         // `/permissions` is a daemon-owned modal picker. No input leaks to the
         // composer while the current mode is loading or a selection is saving.
@@ -2103,7 +2160,7 @@ impl App {
                     return;
                 }
             }
-            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+            if quits(&k) {
                 self.should_quit = true;
                 return;
             }
@@ -2202,6 +2259,9 @@ impl App {
                     // escape hatch below like every other center surface.
                     Focus::Center
                         if self.center == Center::Board && self.board.has_open_input() => {}
+                    // So does the editor's question about a changed file.
+                    Focus::Center
+                        if self.center == Center::Editor && self.editor.question().is_some() => {}
                     // Editor/graph and the side rails → straight back to chat.
                     // While a turn runs, the same Esc also stops it: Esc means
                     // "stop" wherever the keyboard happens to be.
@@ -2307,6 +2367,8 @@ impl App {
     /// core on a 4-core host with a long transcript).
     fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
         let mut dirty = self.models_poll_loads(now);
+        dirty |= self.card_tick();
+        self.connect_tick(now);
         if let Some(id) = self
             .space_hold
             .as_ref()
@@ -2530,10 +2592,9 @@ impl App {
         }
     }
 
-    /// `/board <room-key>` — hydrate the room's transcript, fold it into a
-    /// board, and start the live tail. The app owns the async boundary; the
-    /// component owns rows + fold. Hydrate paging finishes at `last_seq`, then
-    /// the events SSE replays strictly after it — snapshot+tail with no seam.
+    /// `/board <room-key>` — ask the daemon for the room's board, then start the
+    /// live tail strictly after the message that board reaches. The app owns the
+    /// async boundary; the component goes on folding from there.
     fn open_board(&mut self, room_key: String) {
         self.board_generation = self.board_generation.wrapping_add(1);
         let generation = self.board_generation;
@@ -2546,61 +2607,12 @@ impl App {
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         tokio::spawn(async move {
-            let result = async {
-                let snapshot = client.room_snapshot(&room_key).await?;
-                // Join-if-absent: the daemon classifies post authors by exact
-                // id+kind roster match, so the operator must be on the roster
-                // before any card op can land.
-                if !snapshot.closed {
-                    let owner = client.room_owner().await?;
-                    let joined = snapshot.participants.iter().any(|participant| {
-                        participant.id == owner.participant_id
-                            && participant.kind == ocean_core::RoomParticipantKind::Human
-                    });
-                    if !joined {
-                        client
-                            .join_room(&room_key, &owner.participant_id, &owner.display_name)
-                            .await?;
-                    }
-                }
-                let mut rows: Vec<crate::shell::components::board::BoardRow> = snapshot
-                    .transcript
-                    .iter()
-                    .map(crate::shell::components::board::BoardRow::from_message)
-                    .collect();
-                let mut last_seq = snapshot.last_seq;
-                let mut has_more = snapshot.has_more;
-                let mut next_seq = snapshot.next_seq;
-                while has_more {
-                    let after =
-                        next_seq.ok_or_else(|| "missing room transcript cursor".to_string())?;
-                    let page = client.room_transcript_page(&room_key, after).await?;
-                    last_seq = page
-                        .messages
-                        .last()
-                        .map(|m| m.seq)
-                        .unwrap_or(last_seq)
-                        .max(last_seq);
-                    rows.extend(
-                        page.messages
-                            .iter()
-                            .map(crate::shell::components::board::BoardRow::from_message),
-                    );
-                    has_more = page.has_more;
-                    next_seq = page.next_seq;
-                    if has_more && next_seq.is_none_or(|next| next <= after) {
-                        return Err("room transcript cursor did not advance".into());
-                    }
-                }
-                Ok::<_, String>((rows, last_seq))
-            }
-            .await;
-            let action = match result {
-                Ok((rows, last_seq)) => Action::BoardHydrated {
+            let action = match client.open_room_board(&room_key).await {
+                Ok(opened) => Action::BoardHydrated {
                     generation,
                     room_key,
-                    rows,
-                    last_seq,
+                    board: Box::new(opened.board),
+                    last_seq: opened.last_seq,
                 },
                 Err(message) => Action::BoardOpFailed {
                     generation,
@@ -2811,8 +2823,9 @@ impl App {
             }
             Action::HealthRecovered(source) => {
                 self.health.recover(*source);
-                if *source == HealthSource::Daemon {
-                    self.request_project_commands();
+                match source {
+                    HealthSource::Daemon => self.request_project_commands(),
+                    HealthSource::Sse => self.ask_again(),
                 }
             }
             Action::ObservatorySnapshot(snapshot) => {
@@ -2996,6 +3009,16 @@ impl App {
                     self.kick_pending_new_session_reconciliation();
                 }
             }
+            Action::TurnEndedUnheard {
+                submission_id,
+                session_id,
+            } if self.chat.has_pending_submission(*submission_id) => {
+                self.handle_session_invalidation(
+                    *session_id,
+                    self.session_binding_generation,
+                    "the turn has ended meanwhile · synchronizing context…",
+                );
+            }
             Action::RequestNewSession { cwd } => {
                 self.pending_interrupt_send = None;
                 if let Some(pending) = self.pending_new_session.as_mut() {
@@ -3122,8 +3145,11 @@ impl App {
                     && self.compacting_session != Some(*session_id)
                     && !self.sessions_requiring_sync.contains(session_id)
                 {
+                    if result.is_err() {
+                        self.settle_opening();
+                    }
                     match result {
-                        Ok(sync) => {
+                        Ok(sync) if sync.ok => {
                             let (installed, model_follow_up) =
                                 match sync.snapshot.as_ref().zip(sync.fence.as_ref()) {
                                     Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3131,10 +3157,12 @@ impl App {
                                         *binding_generation,
                                         snapshot,
                                         fence,
+                                        sync.window.as_deref(),
                                         true,
                                     ),
                                     None => (false, None),
                                 };
+                            self.settle_opening();
                             if installed {
                                 settle_interrupt_send_after_update = true;
                                 self.herdr.resolve_activity();
@@ -3149,17 +3177,13 @@ impl App {
                                 });
                             }
                         }
+                        Ok(running) => {
+                            self.install_running_session(running);
+                            self.settle_opening();
+                            self.wait_for_running_session(*session_id, *after_busy_rejection);
+                        }
                         Err(error) if error.message.contains("session has an active operation") => {
-                            self.chat.adopt_active_turn();
-                            self.herdr.adopt_activity();
-                            self.set_notice("session is still working — input locked".into());
-                            self.spawn_session_activity_probe(
-                                *session_id,
-                                *binding_generation,
-                                1_000,
-                                *after_busy_rejection,
-                                true,
-                            );
+                            self.wait_for_running_session(*session_id, *after_busy_rejection);
                         }
                         Err(_) if *active_was_observed => {
                             // Once activity was authoritatively observed, keep
@@ -3288,6 +3312,12 @@ impl App {
                 note,
                 result,
             } => follow_up = self.handed_over(*session_id, note, result),
+            Action::LoadOlder(before) => self.load_older(*before),
+            Action::OlderLoaded {
+                session_id,
+                before,
+                result,
+            } => self.older_loaded(*session_id, *before, result),
             Action::CompactSession => {
                 let recovery = self.compacting_session.filter(|session_id| {
                     self.compact_refresh_required
@@ -3304,6 +3334,9 @@ impl App {
                     );
                 } else if self.chat.is_busy() {
                     self.set_notice("wait for the active turn to finish before compacting".into());
+                } else if self.opening == Opening::Asked {
+                    // It would drop the answer that the opening waits for.
+                    self.set_notice("wait for the chat to open before compacting".into());
                 } else if self.compacting_session.is_some() {
                     self.set_notice("session compaction already in progress".into());
                 } else if let Some(session_id) = self.session_id {
@@ -3361,6 +3394,10 @@ impl App {
                 self.compact_request_in_flight = false;
                 match result {
                     Ok(response) => {
+                        // Without a summary this only says that there was nothing to do.
+                        if response.elided_messages > 0 {
+                            self.compact_notices.clone_from(&response.stderr);
+                        }
                         let (installed, model_follow_up) =
                             match response.sync.as_ref().zip(response.fence.as_ref()) {
                                 Some((snapshot, fence)) => self.install_synchronized_session(
@@ -3368,6 +3405,7 @@ impl App {
                                     *binding_generation,
                                     snapshot,
                                     fence,
+                                    None,
                                     !follow_with_sync,
                                 ),
                                 None => (false, None),
@@ -3379,7 +3417,7 @@ impl App {
                                 "compact committed · reconciling post-fence invalidation…",
                             );
                         } else if installed {
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             if response.elided_messages == 0 {
@@ -3457,13 +3495,15 @@ impl App {
                                     *binding_generation,
                                     snapshot,
                                     fence,
+                                    sync.window.as_deref(),
                                     true,
                                 ),
                                 None => (false, None),
                             };
+                        self.settle_opening();
                         if installed {
                             settle_interrupt_send_after_update = true;
-                            self.clear_compact_hold();
+                            self.end_compact();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
                             self.set_notice("synchronized session context reloaded".into());
@@ -3476,6 +3516,7 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        self.settle_opening();
                         self.compact_refresh_required = true;
                         let message = errfmt::humanize(&error.message);
                         self.set_notice(format!(
@@ -3579,7 +3620,7 @@ impl App {
                 }
                 // Failover honesty (OCEAN-275): the daemon announces a reroute
                 // on the stream; paint it in the status line too (the chat
-                // renders the full concern card in the transcript).
+                // says it in the transcript).
                 if let AgentTurnEvent::ModelRerouted {
                     requested,
                     effective,
@@ -3834,6 +3875,7 @@ impl App {
             } => {
                 let synchronization_pending = self.session_id.is_some_and(|session_id| {
                     self.compacting_session == Some(session_id)
+                        || self.opening == Opening::Asked
                         || self.sessions_requiring_sync.contains(&session_id)
                         || self
                             .sessions_with_unknown_turn_outcome
@@ -4009,6 +4051,7 @@ impl App {
                 self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
                 self.stream_generation = self.stream_generation.wrapping_add(1);
                 self.session_id = None;
+                self.opening = Opening::Done;
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
                 self.interrupt_pending = false;
@@ -4060,8 +4103,8 @@ impl App {
                     None => self.set_notice("usage: /board <room-key>".to_string()),
                 }
             }
-            // Hydrate finished: start the live tail strictly after the last
-            // hydrated seq. The component folds the rows via its own update.
+            // The board arrived: start the live tail strictly after the message
+            // it reaches. The component takes the board via its own update.
             Action::BoardHydrated {
                 generation,
                 room_key,
@@ -4082,6 +4125,7 @@ impl App {
             // Stale-generation board traffic (A→B→A room switch) is dropped at
             // the app boundary; current traffic falls through to the component.
             Action::BoardRoomMessage { generation, .. }
+            | Action::BoardUnsent { generation, .. }
             | Action::BoardStreamGap { generation }
             | Action::BoardPostFinished { generation, .. } => {
                 if *generation != self.board_generation {
@@ -4109,6 +4153,22 @@ impl App {
                     }
                     .await;
                     let _ = tx.send(Action::BoardPostFinished { generation, result });
+                });
+            }
+            Action::BoardSettleUnsent {
+                client_event_id,
+                settle,
+            } => {
+                let Some(room_key) = self.board.room_key().map(str::to_string) else {
+                    return;
+                };
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                let (id, settle) = (client_event_id.clone(), *settle);
+                tokio::spawn(async move {
+                    if let Err(error) = client.settle_unsent(&room_key, &id, settle).await {
+                        let _ = tx.send(Action::Status(error));
+                    }
                 });
             }
             Action::BoardOpFailed {
@@ -4149,6 +4209,7 @@ impl App {
                 self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
                 self.stream_generation = self.stream_generation.wrapping_add(1);
                 self.session_id = None;
+                self.opening = Opening::Done;
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
                 self.interrupt_pending = false;
@@ -4182,25 +4243,7 @@ impl App {
                 }
                 None => self.set_notice("no session yet — send a message first".into()),
             },
-            // `/beam`: hand the bound session to ANOTHER device. The app
-            // resolves the same session-addressed web URL `/web` opens
-            // (loopback by default; `OCEAN_SURFACE_URL` points it at the
-            // public surface), copies it for pasting anywhere, and chat
-            // renders the scannable QR on the BeamReady follow-up.
-            Action::BeamSession => match self.session_id {
-                Some(id) => {
-                    let url = surface_handoff_url(SurfaceTarget::Web, id);
-                    let text = url.clone();
-                    let tx = self.actions_tx.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = copy_to_clipboard(&text) {
-                            let _ = tx.send(Action::Status(format!("copy failed: {e}")));
-                        }
-                    });
-                    follow_up = Some(Action::BeamReady { url });
-                }
-                None => self.set_notice("no session yet — send a message first".into()),
-            },
+            Action::BeamSession => follow_up = self.beam(published_surface()),
             // `/model <id>`: update immediately, then pin the selection through
             // daemon session-config authority. An active turn owns the session
             // lease, so the latest generation waits through that expected 409
@@ -4574,6 +4617,9 @@ impl App {
             // off-thread (read-only). Overlay shows "loading…" until it lands.
             Action::OpenResume => self.open_resume_picker(),
             Action::Rewind(action) => self.rewind_action(action),
+            Action::Connect(action) => self.connect_action(action),
+            Action::Devices(action) => self.devices_action(action),
+            Action::Logout(action) => self.logout_action(action),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -4600,6 +4646,18 @@ impl App {
                 self.memory_sel = 0;
             }
             Action::Inspect(topic) => self.open_inspect(*topic),
+            Action::StopJobs(number) => match self.session_id {
+                None => self.set_notice("nothing is running".into()),
+                Some(session_id) => {
+                    let (client, tx) = (self.client.clone(), self.actions_tx.clone());
+                    let number = *number;
+                    tokio::spawn(async move {
+                        let said = client.stop_jobs(session_id, number).await;
+                        let _ = tx.send(Action::Status(said.unwrap_or_else(|error| error)));
+                    });
+                }
+            },
+            Action::Mcp(line) => self.run_mcp(line.clone()),
             Action::InspectLoaded { request, answer } => {
                 if let Some(panel) = &mut self.inspect {
                     panel.answered(*request, answer);
@@ -4673,29 +4731,20 @@ impl App {
                         LoginTarget::Codex(account) => {
                             (ocean_oauth::OAuthProvider::Codex, account.clone())
                         }
-                        LoginTarget::ChatGptPlan => (ocean_oauth::OAuthProvider::ChatGptPlan, None),
+                        LoginTarget::ChatGptPlan(account) => {
+                            (ocean_oauth::OAuthProvider::ChatGptPlan, account.clone())
+                        }
                     };
                     tokio::spawn(async move {
                         let label = provider.label();
-                        let session = match ocean_oauth::begin(provider, None).await {
+                        let session = ocean_oauth::begin(provider, account.as_deref(), None);
+                        let session = match session.await {
                             Ok(s) => s,
                             Err(e) => {
                                 let _ = tx
                                     .send(Action::LoginDone(format!("{label} login failed: {e}")));
                                 return;
                             }
-                        };
-                        let session = match account.as_deref() {
-                            Some(account) => match session.as_backup_account(account) {
-                                Ok(session) => session,
-                                Err(e) => {
-                                    let _ = tx.send(Action::LoginDone(format!(
-                                        "{label} login failed: {e}"
-                                    )));
-                                    return;
-                                }
-                            },
-                            None => session,
                         };
                         let _ = tx.send(Action::Status(format!(
                             "{label} login: complete auth in your browser (or open {})",
@@ -4821,7 +4870,7 @@ impl App {
                 let tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     let msg = match copy_to_clipboard(&text) {
-                        Ok(()) => "copied last reply to clipboard".to_string(),
+                        Ok(()) => "copied to clipboard".to_string(),
                         Err(e) => format!("copy failed: {e}"),
                     };
                     let _ = tx.send(Action::Status(msg));
@@ -4864,16 +4913,25 @@ impl App {
                     if let Some(request_id) = env.request_id {
                         self.skip_all_requests.remove(&request_id);
                         self.decision_tokens.remove(&request_id);
+                        self.chat.turn_folders.remove(&request_id);
                         self.pending_permissions
                             .retain(|_, pending| pending.request_id != request_id);
                         self.prune_deferred_permission_decisions();
                     }
                 }
+                ocean_core::OceanEvent::DeviceChange { .. } => {
+                    self.connect_look_now();
+                    self.devices_look_now();
+                }
                 _ => {}
             },
+            Action::CallSomebody {
+                permission_id,
+                call,
+            } => self.ring(*permission_id, call),
             Action::PermissionDecided {
                 permission_id,
-                allow,
+                decision,
                 by_person,
             } => {
                 if *by_person {
@@ -4892,10 +4950,10 @@ impl App {
                 }
                 let client = self.client.clone();
                 let tx = self.actions_tx.clone();
-                let (pid, allow, by_person) = (*permission_id, *allow, *by_person);
+                let (pid, decision, by_person) = (*permission_id, decision.clone(), *by_person);
                 tokio::spawn(async move {
                     if let Err(e) = client
-                        .permission_decision(pid, allow, by_person, token)
+                        .permission_decision(pid, decision, by_person, token)
                         .await
                     {
                         let _ = tx.send(Action::Error(format!("decision: {e}")));
@@ -5798,11 +5856,9 @@ impl App {
 
     fn launch_key(&mut self, k: crossterm::event::KeyEvent) {
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.launch_open = false,
-            KeyCode::Up | KeyCode::Char('k') => self.launch_sel = self.launch_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1)
-            }
+            KeyCode::Esc => self.launch_open = false,
+            KeyCode::Up => self.launch_sel = self.launch_sel.saturating_sub(1),
+            KeyCode::Down => self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1),
             KeyCode::Enter | KeyCode::Char(' ') => self.launch_apply(),
             _ => {}
         }
@@ -6694,21 +6750,47 @@ impl App {
         }
     }
 
+    /// `/beam`: hand the bound session to another device. A published web surface
+    /// has an address for the session: copy it, and let the chat draw its QR code.
+    /// Without one, connecting the device is the way there.
+    fn beam(&mut self, surface: Option<String>) -> Option<Action> {
+        let Some(surface) = surface else {
+            return Some(Action::Connect(connect::ConnectAction::Open));
+        };
+        let Some(id) = self.session_id else {
+            self.set_notice("no session yet — send a message first".into());
+            return None;
+        };
+        let url = format!("{surface}/?session={id}");
+        let text = url.clone();
+        let tx = self.actions_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = copy_to_clipboard(&text) {
+                let _ = tx.send(Action::Status(format!("copy failed: {e}")));
+            }
+        });
+        Some(Action::BeamReady { url })
+    }
+
     /// Open the panel on `topic` and ask the daemon for what it shows.
     fn open_inspect(&mut self, topic: Topic) {
         let session_id = self.session_id;
-        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes) {
+        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes | Topic::Jobs) {
             self.set_notice("no session yet — send a message first".into());
             return;
         }
-        self.inspect_request += 1;
-        let request = self.inspect_request;
-        self.inspect = Some(inspect::Panel::new(topic, request, Self::home_dir()));
+        let request = self.open_panel(topic);
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
+            let show = |answer: Result<Answer, String>| {
+                let answer = answer.map(Arc::new);
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
             let answer = match (topic, session_id) {
+                (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
+                (Topic::Spend, _) => return spend::ask(&client, session_id, show).await,
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -6716,10 +6798,67 @@ impl App {
                     .session_diff(id)
                     .await
                     .map(|diff| Answer::Changes(diff.into())),
-                (Topic::Context | Topic::Changes, None) => return,
+                (Topic::Jobs, Some(id)) => client.jobs(id).await.map(Answer::Jobs),
+                (Topic::Context | Topic::Changes | Topic::Jobs, None) | (Topic::ToolServers, _) => {
+                    return
+                }
             };
-            let answer = answer.map(Arc::new);
+            show(answer);
+        });
+    }
+
+    /// Trust the project that the open `/rules` panel shows, then show its rules
+    /// again.
+    fn trust_project(&mut self, skills: UntrustedSkills) {
+        let request = self.inspect_request;
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let cwd = self.workspace_root.clone();
+        tokio::spawn(async move {
+            let answer = match client.trust_project(&skills).await {
+                Ok(()) => client.rules(&cwd).await,
+                Err(error) => Err(error.to_string()),
+            };
+            let answer = answer.map(|rules| Arc::new(Answer::Rules(rules)));
             let _ = tx.send(Action::InspectLoaded { request, answer });
+        });
+    }
+
+    /// Open an empty panel. Its answers carry the number that this gives back.
+    fn open_panel(&mut self, topic: Topic) -> u64 {
+        self.inspect_request += 1;
+        self.inspect = Some(inspect::Panel::new(
+            topic,
+            self.inspect_request,
+            Self::home_dir(),
+        ));
+        self.inspect_request
+    }
+
+    /// Run what was typed after `/mcp`. The panel shows all that it said so far. A
+    /// sign-in goes on when the panel is closed, so the end is a notice as well.
+    fn run_mcp(&mut self, line: String) {
+        let request = self.open_panel(Topic::ToolServers);
+        let url = self.client.base_url().to_owned();
+        let cwd = self.workspace_root.clone();
+        let tx = self.actions_tx.clone();
+        tokio::spawn(async move {
+            let said = std::sync::Mutex::new(String::new());
+            let say = |text: String| {
+                let mut said = said.lock().unwrap();
+                said.push_str(&text);
+                said.push('\n');
+                let answer = Ok(Arc::new(Answer::ToolServers(said.clone())));
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
+            if let Err(error) = ocean_cli::typed_mcp(&line, &url, &cwd, &say).await {
+                say(format!("{error:#}"));
+            }
+            let said = said.into_inner().unwrap();
+            let end = said.trim_end().lines().last().unwrap_or_default();
+            if !line.trim().is_empty() {
+                let _ = tx.send(Action::Status(end.to_owned()));
+            }
         });
     }
 
@@ -7470,7 +7609,7 @@ impl App {
                             // exactly as a `/login <target>` would.
                             let target = match row.block_key {
                                 "claude-code" => LoginTarget::Claude(None),
-                                "openai-chatgpt" => LoginTarget::ChatGptPlan,
+                                "openai-chatgpt" => LoginTarget::ChatGptPlan(None),
                                 _ => LoginTarget::Codex(None),
                             };
                             self.providers_open = false;
@@ -8105,6 +8244,15 @@ impl App {
         self.compact_refresh_required = false;
         self.compact_request_in_flight = false;
         self.compact_invalidation_pending = false;
+        self.compact_notices.clear();
+    }
+
+    /// The chat shows what the daemon has now.
+    fn end_compact(&mut self) {
+        for line in self.compact_notices.lines() {
+            self.chat.push_line(line);
+        }
+        self.clear_compact_hold();
     }
 
     fn compact_completion_matches(
@@ -8205,6 +8353,7 @@ impl App {
         binding_generation: u64,
         snapshot: &ocean_core::SessionSyncSnapshot,
         fence: &ocean_core::SessionEventFence,
+        window: Option<&ocean_core::SessionDetail>,
         retire_model_pin: bool,
     ) -> (bool, Option<Action>) {
         if self.session_id != Some(session_id)
@@ -8217,7 +8366,6 @@ impl App {
             return (false, None);
         };
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        let stream_generation = self.stream_generation;
         if let Some(task) = self.stream_task.take() {
             task.abort();
         }
@@ -8225,6 +8373,7 @@ impl App {
         let Ok(history) = crate::shell::sessions::history_from_sync_snapshot(snapshot) else {
             return (false, None);
         };
+        let story = window.map_or_else(|| history.into(), Story::of_session);
         let route = crate::shell::client::model_route_id(&snapshot.model, Some(&snapshot.provider));
         let authority_applied =
             self.apply_authoritative_session_model(session_id, &route, snapshot.config_revision);
@@ -8238,18 +8387,12 @@ impl App {
         self.active_request_id = None;
         self.pending_permission_submit = None;
         self.interrupt_pending = false;
-        self.chat.load_synchronized_history(history);
+        self.chat.load_synchronized_history(story);
+        self.opening = Opening::Done;
         self.chat.resolve_interrupt_after_idle_sync();
         let model_follow_up = model_release_generation
             .and_then(|generation| self.chat.release_model_queued_prompt(generation));
-        self.stream_task = Some(self.client.spawn_event_stream(
-            session_id,
-            self.actions_tx.clone(),
-            false,
-            Some(event_id.to_string()),
-            binding_generation,
-            stream_generation,
-        ));
+        self.follow_after(session_id, event_id);
         self.sessions_requiring_sync.remove(&session_id);
         self.sessions_with_unknown_turn_outcome.remove(&session_id);
         (true, model_follow_up)
@@ -8268,13 +8411,18 @@ impl App {
         let probe_generation = self.session_activity_probe_generation;
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
+        let opening = self.opening == Opening::Asked;
         tokio::spawn(async move {
             if delay_ms > 0 {
                 // Let a concurrently queued TurnFinished win before asking for
                 // an authoritative post-turn snapshot.
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            let result = client.refresh_compacted_session(session_id).await;
+            let result = if opening {
+                client.open_session(session_id).await
+            } else {
+                client.refresh_compacted_session(session_id).await
+            };
             let _ = tx.send(Action::SessionActivityProbeFinished {
                 session_id,
                 binding_generation,
@@ -8297,6 +8445,7 @@ impl App {
         {
             if let Some(submit) = self.pending_permission_submit.take() {
                 slot.insert(submit.token);
+                self.chat.turn_folders.insert(request_id, submit.folder);
                 for (permission_id, decision) in submit.decisions {
                     if self
                         .pending_permissions
@@ -8343,9 +8492,19 @@ impl App {
         if self.active_request_id == Some(request_id) {
             self.claim_permission_token(request_id);
         }
-        if is_new && self.skip_all_requests.contains(&request_id) {
-            self.skip_permission(permission_id, pending);
+        if !is_new {
+            return;
         }
+        if self.skip_all_requests.contains(&request_id) && !person_required {
+            self.skip_permission(permission_id, pending);
+        } else {
+            self.call_somebody(permission_id, request_id);
+        }
+    }
+
+    /// Whether this terminal started the turn, so that it can answer for it.
+    fn started_here(&self, request_id: RequestId) -> bool {
+        self.decision_tokens.contains_key(&request_id) || self.pending_permission_submit.is_some()
     }
 
     /// Allow one call because every approval is skipped.
@@ -8353,7 +8512,7 @@ impl App {
         if !pending.person_required {
             let _ = self.actions_tx.send(Action::PermissionDecided {
                 permission_id,
-                allow: true,
+                decision: PermissionDecision::Allow,
                 by_person: false,
             });
         }
@@ -8384,8 +8543,10 @@ impl App {
         // OCEAN-185: mint the per-turn permission secret before admission
         // assigns the daemon request id.
         let decision_token = ocean_core::mint_decision_token();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         self.pending_permission_submit = Some(PendingPermissionSubmit {
             token: decision_token.clone(),
+            folder: super::sessions::short_cwd(Path::new(&workspace), home.as_deref()),
             decisions: HashMap::new(),
         });
         // Offshore mode (flag file ~/.config/offshore/mode, shared with the
@@ -8394,10 +8555,10 @@ impl App {
         let guidance = super::offshore::guidance(super::offshore::enabled());
 
         tokio::spawn(async move {
-            // Both the session mint and the turn POST ride the daemon-blip
-            // retry for definitely-unsent connect failures. Turn submission has
-            // no whole-request timeout; after connection, an interrupted result
-            // is outcome-unknown and MUST NOT restore/replay the prompt.
+            // Both the session mint and the turn POST ride out a daemon blip.
+            // The turn has an id of its own, so its request may go again until
+            // the daemon answers. When no try got an answer, the result is
+            // outcome-unknown and MUST NOT restore/replay the prompt.
             let retry_status = |what: &'static str, tx: mpsc::UnboundedSender<Action>| {
                 move |attempt: usize, total: usize| {
                     let _ = tx.send(Action::Status(format!(
@@ -8452,6 +8613,7 @@ impl App {
                 client_context: None,
                 max_turns: None,
                 advisor,
+                message_id: Some(ocean_agent_sdk::AgentTurnId::new_v4()),
                 ..Default::default()
             };
             let on_retry = retry_status("turn", tx.clone());
@@ -8461,6 +8623,16 @@ impl App {
                         submission_id,
                         turn_id: response.turn_id,
                     });
+                    let runs = matches!(
+                        response.status,
+                        AgentTurnStatus::Queued | AgentTurnStatus::Running
+                    );
+                    if !runs {
+                        let _ = tx.send(Action::TurnEndedUnheard {
+                            submission_id,
+                            session_id,
+                        });
+                    }
                 }
                 Err(error) => {
                     let action = match error {
@@ -8516,6 +8688,7 @@ impl App {
         self.dragging_tree = false;
         self.dragging_term = false;
         self.chat.forget_shown_approvals();
+        self.attentions().for_each(|card| card.shown = false);
     }
 
     fn modal_open(&self) -> bool {
@@ -8527,6 +8700,9 @@ impl App {
             || self.advisor_open
             || self.memory_open
             || self.rewind.is_some()
+            || self.connect.is_some()
+            || self.devices.is_some()
+            || self.logout.is_some()
             || self.inspect.is_some()
             || self.providers_open
     }
@@ -8777,6 +8953,15 @@ impl App {
         if let Some(view) = &mut self.rewind {
             view.draw(frame);
         }
+        if let Some(view) = &mut self.connect {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.devices {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.logout {
+            view.draw(frame);
+        }
         if let Some(panel) = &mut self.inspect {
             panel.draw(frame);
         }
@@ -8968,6 +9153,17 @@ fn truncate_cells(raw: &str, max_width: usize) -> String {
     }
     out.push_str(suffix);
     out
+}
+
+fn quits(key: &crossterm::event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q')
+}
+
+/// Whether this key on the start card is the beginning of a message. A space is not: it
+/// opens the chosen line.
+fn starts_a_message(key: &crossterm::event::KeyEvent) -> bool {
+    let shortcut = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+    matches!(key.code, KeyCode::Char(c) if c != ' ') && !key.modifiers.intersects(shortcut)
 }
 
 /// Does `pos` (col, row) fall inside `r`?
@@ -10979,10 +11175,16 @@ mod tests {
         ));
     }
 
+    mod alerts;
+    mod connect;
+    mod devices;
+    mod editor;
     mod flow;
     mod goal;
     mod inspect;
+    mod logout;
     mod model_pull;
+    mod open_chat;
     mod rename;
     mod rewind;
 
@@ -12091,6 +12293,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
+    #[tokio::test]
+    async fn whoever_types_on_the_start_card_writes_a_message() {
+        let mut typed = launch_app();
+        for ch in "just /go".chars() {
+            typed.on_crossterm(key_event(KeyCode::Char(ch)));
+        }
+        assert!(!typed.launch_open);
+        assert_eq!(typed.chat.composer_text(), "just /go");
+
+        let mut pasted = launch_app();
+        pasted.on_crossterm(CrosstermEvent::Paste("a pasted line".into()));
+        assert!(!pasted.launch_open);
+        assert_eq!(pasted.chat.composer_text(), "a pasted line");
+
+        let mut chosen = launch_app();
+        chosen.on_crossterm(key_event(KeyCode::Down));
+        chosen.on_crossterm(key_event(KeyCode::Char(' ')));
+        assert!(chosen.resume_open, "a space opens the chosen line");
+        assert_eq!(chosen.chat.composer_text(), "");
+
+        let mut left = launch_app();
+        left.on_crossterm(CrosstermEvent::Key(key_with_modifiers(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(left.should_quit);
+    }
+
     #[test]
     fn launch_keyboard_routes_editor_graph_and_new_session() {
         let mut editor = launch_app();
@@ -12753,7 +12983,7 @@ mod tests {
             app.actions_rx.try_recv(),
             Ok(Action::PermissionDecided {
                 permission_id,
-                allow: true,
+                decision: PermissionDecision::Allow,
                 by_person: false,
             }) if permission_id == pending
         ));
@@ -12777,6 +13007,7 @@ mod tests {
                 reason: "permission required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
         request.request_id = Some(next_request);
         request.permission_id = Some(next_permission);
@@ -12798,6 +13029,7 @@ mod tests {
         let session = AgentSessionId::new_v4();
         app.pending_permission_submit = Some(PendingPermissionSubmit {
             token: "submit-token".into(),
+            folder: String::new(),
             decisions: HashMap::new(),
         });
         let request = |event_session, request_id, permission_id| {
@@ -12806,6 +13038,7 @@ mod tests {
                 reason: "approval required".into(),
                 args: serde_json::json!({}),
                 person_required: false,
+                can_always_allow: false,
             });
             env.session_id = event_session;
             env.request_id = Some(request_id);
@@ -12856,8 +13089,11 @@ mod tests {
         )));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id: id, allow: true, by_person: false })
-                if id == permission_id
+            Ok(Action::PermissionDecided {
+                permission_id: id,
+                decision: PermissionDecision::Allow,
+                by_person: false,
+            }) if id == permission_id
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),
@@ -12887,6 +13123,8 @@ mod tests {
                     args: serde_json::json!({"number": 7}),
                     created_at: chrono::Utc::now(),
                     person_required,
+                    can_always_allow: false,
+                    room: None,
                 };
                 let id = status.permission_id;
                 if live {
@@ -12895,6 +13133,7 @@ mod tests {
                         reason: status.reason,
                         args: status.args,
                         person_required,
+                        can_always_allow: false,
                     });
                     env.session_id = status.session_id;
                     env.request_id = Some(request_id);
@@ -12920,11 +13159,11 @@ mod tests {
                 while let Ok(action) = app.actions_rx.try_recv() {
                     if let Action::PermissionDecided {
                         permission_id,
-                        allow,
+                        decision,
                         by_person,
                     } = action
                     {
-                        assert!(allow && !by_person);
+                        assert!(decision == PermissionDecision::Allow && !by_person);
                         ids.push(permission_id);
                     }
                 }
@@ -12966,6 +13205,7 @@ mod tests {
             reason: "permission required for land_pr".into(),
             args: serde_json::json!({"number": 7}),
             person_required: false,
+            can_always_allow: false,
         });
         env.session_id = Some(session.0);
         env.request_id = Some(RequestId::new_v4());
@@ -12973,8 +13213,13 @@ mod tests {
         app.dispatch(Action::OceanEvent(Box::new(env)));
         let ctrl_y = crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
 
+        let allows = |app: &mut App| {
+            app.chat.reading_time_passes();
+            let action = app.chat.handle_key(ctrl_y);
+            matches!(action, Some(Action::PermissionDecided { .. }))
+        };
         assert!(render_app_to_string(&mut app, 90, 24).contains("number: 7"));
-        assert!(app.chat.handle_key(ctrl_y).is_some());
+        assert!(allows(&mut app));
 
         app.permissions_open = true;
         render_app_to_string(&mut app, 90, 24);
@@ -12990,7 +13235,7 @@ mod tests {
         assert!(app.chat.handle_key(ctrl_y).is_none(), "window too small");
 
         render_app_to_string(&mut app, 90, 24);
-        assert!(app.chat.handle_key(ctrl_y).is_some());
+        assert!(allows(&mut app));
     }
 
     #[test]
@@ -13012,6 +13257,7 @@ mod tests {
         app.chat.seed_pending_submission_for_test(1);
         app.pending_permission_submit = Some(PendingPermissionSubmit {
             token: "submit-token".into(),
+            folder: String::new(),
             decisions: HashMap::new(),
         });
 
@@ -13024,6 +13270,8 @@ mod tests {
             args: serde_json::json!({}),
             created_at: chrono::Utc::now(),
             person_required: false,
+            can_always_allow: false,
+            room: None,
         };
         let envelope = |permission: &PermissionStatus, event| {
             let mut env = EventEnvelope::new(event);
@@ -13040,6 +13288,7 @@ mod tests {
                     reason: permission.reason.clone(),
                     args: permission.args.clone(),
                     person_required: permission.person_required,
+                    can_always_allow: false,
                 },
             )
         };
@@ -13052,7 +13301,11 @@ mod tests {
         settled.request_id = recovered.request_id;
         let decide = |permission: &PermissionStatus, allow| Action::PermissionDecided {
             permission_id: permission.permission_id,
-            allow,
+            decision: if allow {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny { reason: None }
+            },
             by_person: true,
         };
 
@@ -13115,8 +13368,9 @@ mod tests {
         assert!(!app.decision_tokens.contains_key(&unrelated.request_id));
         assert!(matches!(
             app.actions_rx.try_recv(),
-            Ok(Action::PermissionDecided { permission_id, allow, by_person: true })
-                if permission_id == recovered.permission_id && allow == started_first
+            Ok(Action::PermissionDecided { permission_id, decision, by_person: true })
+                if permission_id == recovered.permission_id
+                    && (decision == PermissionDecision::Allow) == started_first
         ));
         assert!(matches!(
             app.actions_rx.try_recv(),
@@ -13654,18 +13908,6 @@ mod tests {
             expected
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn beam_without_a_session_sets_an_honest_notice() {
-        // `/beam` with nothing bound must not copy, spawn, or render a QR —
-        // just say why.
-        let mut app = offline_app();
-        assert!(app.session_id.is_none());
-
-        app.dispatch(Action::BeamSession);
-
-        assert_eq!(app.status, "no session yet — send a message first");
     }
 
     #[test]
@@ -15099,7 +15341,7 @@ mod tests {
         };
 
         let (installed, follow_up) =
-            app.install_synchronized_session(current, 3, &snapshot, &fence, true);
+            app.install_synchronized_session(current, 3, &snapshot, &fence, None, true);
 
         assert!(installed);
         assert!(app.pending_model_pin.is_none());
@@ -15403,6 +15645,7 @@ mod tests {
         assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
 
+    mod late_answer;
     mod steering_delivered;
 
     #[tokio::test]
@@ -15521,6 +15764,7 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 is_error: None,
+                call: None,
             }],
             truncated_messages: 0,
             truncated_text_bytes: 0,
@@ -15560,6 +15804,7 @@ mod tests {
             session_id: session_id.0,
             snapshot: Some(synchronized_snapshot(session_id, text)),
             fence: Some(synchronized_fence(fence_index)),
+            window: None,
             error: None,
         }
     }
@@ -16069,12 +16314,10 @@ mod tests {
             session_id,
             binding_generation,
             operation_generation,
-            result: Ok(compact_success(
-                session_id,
-                "compacted before follow-up sync",
-                4,
-                5007,
-            )),
+            result: Ok(ocean_core::CompactResponse {
+                stderr: "Hook `keep` for PreCompact failed: it did not start".into(),
+                ..compact_success(session_id, "compacted before follow-up sync", 4, 5007)
+            }),
         });
 
         assert_eq!(
@@ -16094,6 +16337,11 @@ mod tests {
             result: Ok(sync_success(session_id, "post-compact authority", 5008)),
         });
         assert_eq!(app.compacting_session, None);
+        // The follow-up sync does not take it away.
+        assert_eq!(
+            app.chat.last_line_for_test(),
+            Some("Hook `keep` for PreCompact failed: it did not start")
+        );
         assert!(!app.sessions_requiring_sync.contains(&session_id));
         assert_eq!(
             app.chat.last_reply_for_test().as_deref(),
@@ -16208,41 +16456,12 @@ mod tests {
 
     #[tokio::test]
     async fn project_compat_command_palette_to_turn_http_preserves_intent() {
+        use crate::shell::client::tests::{client_of, health};
         use crossterm::event::KeyEvent;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                if let Some(boundary) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&bytes[..boundary]);
-                    let length: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap())
-                        })
-                        .unwrap();
-                    if bytes.len() >= boundary + 4 + length {
-                        let body: serde_json::Value =
-                            serde_json::from_slice(&bytes[boundary + 4..boundary + 4 + length])
-                                .unwrap();
-                        assert!(headers.starts_with("POST /v1/agent/turns "));
-                        socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
-                        return body;
-                    }
-                }
-            }
-        });
+        let refused = ("400 Bad Request", serde_json::json!({}));
+        let (client, daemon) = client_of(vec![health(5), Some(refused)]).await;
         let mut app = offline_app();
-        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.client = client;
         app.session_id = Some(AgentSessionId(uuid::Uuid::from_u128(532)));
         app.chat
             .set_project_commands(project_compat_command_test_catalog("/bound/root"));
@@ -16255,10 +16474,8 @@ mod tests {
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         app.dispatch(action);
-        let body = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
+        let (line, body) = daemon.await.unwrap().remove(1);
+        assert_eq!(line, "post /v1/agent/turns http/1.1");
         assert_eq!(body["project_command"]["root"], "/bound/root");
         assert_eq!(body["project_command"]["name"], "/review");
         assert_eq!(body["project_command"]["arguments"], "a  b $ARGUMENTS");
@@ -16583,11 +16800,129 @@ mod tests {
 
     use crate::shell::action::ComponentAnswer;
 
-    async fn recv_confirm(app: &mut App) -> Action {
+    async fn next_action(app: &mut App) -> Action {
         tokio::time::timeout(Duration::from_secs(2), app.actions_rx.recv())
             .await
-            .expect("timed out waiting for ComponentAnswerResult")
+            .expect("timed out waiting for the app's next action")
             .expect("actions channel open")
+    }
+
+    /// The board's key for a refused message asks the daemon for that one message.
+    #[tokio::test]
+    async fn a_message_that_was_not_sent_is_settled_by_its_id() {
+        use crate::shell::action::Settle;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = offline_app();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        app.client = DaemonClient::new(&base).unwrap();
+        app.board.begin("a room".into(), 1);
+        for (settle, path) in [(Settle::Retry, "retry"), (Settle::Discard, "discard")] {
+            app.dispatch(Action::BoardSettleUnsent {
+                client_event_id: "client-1".into(),
+                settle,
+            });
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the daemon is asked")
+                .unwrap();
+            let (line, body) = read_json_request(&mut socket).await;
+            assert_eq!(
+                line,
+                format!("POST /v1/rooms/persistent/a%20room/outbox/{path} HTTP/1.1")
+            );
+            assert_eq!(body, serde_json::json!({ "client_event_id": "client-1" }));
+            let refusal = r#"{"ok": false, "error": "it was sent"}"#;
+            socket
+                .write_all(http_json("409 Conflict", refusal).as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                next_action(&mut app).await,
+                Action::Status(message) if message == "it was sent"
+            ));
+        }
+    }
+
+    /// Whatever the length of the room, `/board` asks three times and then follows
+    /// it from the message that the board reaches.
+    #[tokio::test]
+    async fn a_board_opens_with_three_requests_and_follows_from_its_newest_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut board = ocean_board::Board::default();
+        let card = ocean_board::CardEnvelope::new(
+            "c1",
+            ocean_board::CardOp::Create {
+                title: "Ship it".into(),
+                column: "next".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        board.apply(ocean_board::BoardEvent {
+            clock: ocean_board::EventClock::Pending(4),
+            author_id: "ann",
+            body: &card,
+        });
+        let answers = [
+            serde_json::json!({
+                "ok": true,
+                "closed": false,
+                "participants": [{ "id": "ann", "kind": "human", "display_name": "Ann" }],
+                "transcript": [],
+                "has_more": true,
+            }),
+            serde_json::json!({ "participant_id": "ann", "display_name": "Ann" }),
+            serde_json::json!({ "ok": true, "board": board, "last_seq": 100_000 }),
+        ];
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            let mut answers = answers.iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                asked.push(head.lines().next().unwrap().to_string());
+                let Some(answer) = answers.next() else {
+                    return asked;
+                };
+                socket
+                    .write_all(http_json("200 OK", &answer.to_string()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut app = offline_app();
+        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.dispatch(Action::OpenBoard {
+            room_key: Some("factory".into()),
+        });
+        let opened = next_action(&mut app).await;
+        app.dispatch(opened);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("Ship it"), "{screen}");
+        let asked = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the board follows its room")
+            .unwrap();
+        assert_eq!(
+            asked,
+            [
+                "GET /v1/rooms/persistent/factory/snapshot?tail=true&limit=1 HTTP/1.1",
+                "GET /v1/me HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/board HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/events?after_seq=100000 HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -16632,7 +16967,7 @@ mod tests {
             )
         );
 
-        match recv_confirm(&mut app).await {
+        match next_action(&mut app).await {
             Action::ComponentAnswerResult {
                 component_id: id,
                 answer: got,
@@ -16675,7 +17010,7 @@ mod tests {
         });
         server.await.expect("confirm error server finished");
 
-        let action = recv_confirm(&mut app).await;
+        let action = next_action(&mut app).await;
         match &action {
             Action::ComponentAnswerResult {
                 result: Err(err), ..
@@ -16755,7 +17090,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,
@@ -16874,7 +17209,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,

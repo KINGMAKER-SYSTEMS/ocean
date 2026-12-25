@@ -8,6 +8,7 @@ use super::access::access_allows_thread_writes;
 use super::author_name;
 use super::format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time};
 use super::mentions::MentionState;
+use crate::device::Feature;
 use crate::older::OlderRows;
 use crate::room_messages;
 use crate::rooms::{RoomAccessState, RoomMessage, RoomMessageKind, Rooms};
@@ -59,7 +60,7 @@ pub(super) fn ThreadPanel(
     thread: Memo<Vec<RoomMessage>>,
     member_ids: Memo<HashSet<String>>,
     thread_composer: RwSignal<String>,
-    thread_send_in_flight: RwSignal<bool>,
+    thread_send_in_flight: Memo<bool>,
     mention: MentionState,
     on_send: Callback<()>,
 ) -> impl IntoView {
@@ -164,6 +165,7 @@ pub(super) fn ThreadPanel(
                     }
                 />
             </div>
+            <Show when=move || rooms.device.offers(Feature::Sending)>
             <div class="rooms-workspace__composer rooms-workspace__composer--thread">
                 <form
                     class="rooms-workspace__composer-row"
@@ -219,6 +221,7 @@ pub(super) fn ThreadPanel(
                     </button>
                 </form>
             </div>
+            </Show>
         </div>
     }
 }

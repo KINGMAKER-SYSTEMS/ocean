@@ -14,7 +14,13 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   to bounded search hits and classifies errors without forwarding diagnostics.
   HTTP connections selected as search recipients refuse redirects. Other MCP
   connections follow them only within the configured origin, and never when the
-  address or a header holds a login.
+  address, a header or a sign-in holds a login.
+- `src/login.rs` keeps the logins of tool servers in `<config_dir>/mcp-logins.json`
+  and renews them. `src/login/sign_in.rs` is how the owner makes one, begun with
+  `McpServers::begin_sign_in`. `src/servers/owner.rs` is what the owner asks of the
+  running servers: a sign-in in the background, a sign-out, a test, a new try. The
+  port and page the browser returns to are those of `ocean-oauth`, the private and
+  whole file those of `ocean-providers`.
 - `src/result.rs` maps a `tools/call` result onto Ocean's content model.
 - `src/bin/ocean_mcp.rs` owns the `ocean-mcp serve` stdio bridge and read-only
   `doctor` command. `src/bin/ocean_mcp/tests.rs` checks its daemon projections.
@@ -72,7 +78,42 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   session id. A 404 to a request with a session id means the server did not run
   it. The server's task then opens one new session for all callers, as a new
   `McpClient` that nobody sees before its handshake has ended, and the request is
-  sent once more over that. Nothing else is ever sent twice.
+  sent once more over that. A 401 to a request with a login from a sign-in says
+  the same; the request is sent once more with a renewed login. Nothing else is
+  ever sent twice.
+- A 401 means "needs a sign-in" when the entry holds no login of its own (a header
+  or a user in the address), else "login rejected". The transport marks it with
+  `SignInNeeded`, so the error of a call names it too. A server that lists its tools
+  for everybody but refuses a call keeps its connection and is `needs_sign_in` until
+  a call works or a sign-in opens a new connection.
+- A login belongs to one server address, the whole of it, and goes only there. Its
+  refresh token goes only to the token endpoint that the sign-in server named when
+  the owner agreed. Requests to sign-in servers follow no redirect. Tokens have no
+  `Debug`, and no error quotes the file, a token reply or a rejected token.
+- A renewal holds a lock file for that login, over all Ocean processes, and runs on
+  a task of its own, so a stopped call cannot lose a refresh token that counts only
+  once. The daemon waits for it before it ends (`finish_login_renewals`), last of all,
+  because the connections go on until then. The new login is saved before it is used. A sign-in server that refuses it
+  ends the login: it leaves the file, and the server needs a sign-in. Only the codes
+  in `login::FINAL` are a refusal, whatever the HTTP status. Any other failure keeps
+  the login.
+- A sign-in follows MCP 2025-06-18 and 2025-03-26: RFC 9728, 8414, 7591, 8707 and
+  9207. What a server says about itself counts only if it names the address that was
+  asked, and a sign-in server only if it names itself and supports PKCE with S256.
+  All addresses must be HTTPS. Only a server on this machine may name addresses on
+  this machine, and those may be HTTP.
+- Of each server only the last sign-in is kept, in memory. A new one or a sign-out
+  ends one that still waits, and so does `apply` if the entry is gone, refused or has
+  another address. One that was ended saves nothing: `login::edit` looks at that under
+  the lock of the file. A sign-out tells the sign-in server nothing.
+- A sign-in has `succeeded`, and a sign-out returns, once the server that has this
+  name now was connected to anew, or after 10 seconds. `Server::connect_again` counts
+  the requests to connect and `State::attempt` says which of them a state is the
+  outcome of, so a state from before the request is never taken for the answer.
+- `retry` wakes the task of a server that is not ready; it never opens a connection
+  itself and leaves a ready one alone. `test` also has a ready server list its
+  tools, and calls it down if it does not, even if its task has not noticed yet. If
+  the tools differ from the known ones, the task lists them again, for the chats too.
 - A server with `tools.listChanged` gets one GET stream, opened after the
   handshake and reopened after 1 second, doubling to 5 minutes. A 405 or any
   other refusal ends it.
@@ -150,6 +191,9 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   server questions, broken replies, redirects, logins, and slow, lost, refused
   and changed servers. `--test mcp_e2e` does the same
   for a server program (`fake_server`).
+- `cargo test --locked -p ocean-mcp --test sign_in` signs in to a fake server with a
+  fake sign-in server: what is asked of whom, forged and foreign answers, renewals,
+  and that a login goes nowhere else. It opens no browser.
 - `cargo test -p ocean-mcp --test web_search_connect` checks that disabled web search servers are skipped and cross-origin redirects are not followed.
 - `cargo test --locked -p ocean-mcp client::tests` covers raw tool result preservation, request parameters, and expired deadlines using loopback HTTP.
 - `cargo test -p ocean-mcp --test jsonrpc_wire` checks outgoing JSON, error formatting and response ID mismatches.

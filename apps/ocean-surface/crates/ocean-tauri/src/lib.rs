@@ -3231,6 +3231,7 @@ pub fn run() {
             room_consent::room_consent_authorize,
             room_consent::room_consent_cancel,
             room_consent::room_agent_revoke,
+            room_consent::renewal::room_agent_renew,
             room_consent::room_agent_bootstrap
         ])
         .build(tauri::generate_context!())

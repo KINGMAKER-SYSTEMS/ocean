@@ -1,9 +1,10 @@
 //! What the editor sees of a permission question and what the daemon hears back,
 //! with the real `ocean-acp` between them over stdio.
 
-use std::{convert::Infallible, process::Stdio, time::Duration};
+use std::{convert::Infallible, path::Path, process::Stdio, time::Duration};
 
 use axum::{
+    http::HeaderMap,
     response::sse::{Event, Sse},
     routing::{get, post},
     Json, Router,
@@ -26,6 +27,7 @@ const SESSION: Uuid = Uuid::from_u128(1);
 const TURN: Uuid = Uuid::from_u128(2);
 const FIRST: Uuid = Uuid::from_u128(3);
 const SECOND: Uuid = Uuid::from_u128(4);
+const THIRD: Uuid = Uuid::from_u128(7);
 
 async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
     timeout(Duration::from_secs(20), what)
@@ -65,10 +67,14 @@ impl Daemon {
             .route(
                 "/v1/agent/turns",
                 // Like the daemon, which answers only when the turn is over.
-                post(move |Json(turn): Json<Value>| async move {
-                    turn_tx.send(turn).unwrap();
-                    std::future::pending::<()>().await
-                }),
+                post(
+                    move |headers: HeaderMap, Json(mut turn): Json<Value>| async move {
+                        let key = headers.get("x-ocean-operator");
+                        turn["owner_key"] = key.map(|key| key.to_str().unwrap()).into();
+                        turn_tx.send(turn).unwrap();
+                        std::future::pending::<()>().await
+                    },
+                ),
             )
             .route(
                 "/v1/permissions/{id}/decision",
@@ -99,13 +105,18 @@ impl Daemon {
     }
 
     fn ask(&self, permission_id: Uuid) {
+        self.ask_about(permission_id, "land_pr", false);
+    }
+
+    fn ask_about(&self, permission_id: Uuid, tool: &str, can_always_allow: bool) {
         self.tell(
             permission_id,
             OceanEvent::PermissionRequest {
-                tool: "land_pr".into(),
-                reason: "permission required for land_pr".into(),
+                tool: tool.into(),
+                reason: format!("permission required for {tool}"),
                 args: json!({ "number": 7 }),
-                person_required: true,
+                person_required: !can_always_allow,
+                can_always_allow,
             },
         );
     }
@@ -118,10 +129,11 @@ struct Editor {
 }
 
 impl Editor {
-    fn start(url: &str) -> Self {
+    fn start(url: &str, config: &Path) -> Self {
         let mut bridge = Command::new(env!("CARGO_BIN_EXE_ocean-acp"))
             .args(["--daemon-url", url])
             .env("NO_PROXY", "*")
+            .env("OCEAN_CONFIG_DIR", config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -156,7 +168,14 @@ impl Editor {
     }
 
     async fn allow(&mut self, question: &Value) {
-        let outcome = json!({ "outcome": "selected", "optionId": "allow" });
+        self.choose(question, "allow_once").await;
+    }
+
+    /// Take the option of this kind, as an editor does.
+    async fn choose(&mut self, question: &Value, kind: &str) {
+        let mut options = question["params"]["options"].as_array().unwrap().iter();
+        let option = options.find(|option| option["kind"] == kind).unwrap();
+        let outcome = json!({ "outcome": "selected", "optionId": option["optionId"] });
         self.send(json!({ "id": question["id"], "result": { "outcome": outcome } }))
             .await;
     }
@@ -165,7 +184,15 @@ impl Editor {
 #[tokio::test]
 async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     let mut daemon = Daemon::start().await;
-    let mut editor = Editor::start(&daemon.url);
+    let config = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = config.path().join("operator.key");
+        std::fs::write(&file, "the-key-of-the-owner").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut editor = Editor::start(&daemon.url, config.path());
     editor
         .call(
             1,
@@ -188,6 +215,9 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
         }}))
         .await;
     let turn = soon(daemon.turns.recv()).await.unwrap();
+    // It proves that a person waits for this turn.
+    #[cfg(unix)]
+    assert_eq!(turn["owner_key"], "the-key-of-the-owner");
     let (session_id, turn_id) = (AgentSessionId(SESSION), AgentTurnId(TURN));
     // The stream starts with a command of a turn that somebody else began.
     let running = AgentTurnEvent::ToolCallStarted {
@@ -257,6 +287,16 @@ async fn a_question_that_ocean_closed_makes_way_for_the_next_one() {
     assert_eq!(decision["decision"], "allow", "{decision}");
     assert_eq!(decision["by_person"], true, "{decision}");
     assert_eq!(decision["decision_token"], turn["decision_token"]);
+
+    daemon.ask_about(THIRD, "bash", true);
+    let third = editor.receive().await;
+    let title = third["params"]["toolCall"]["title"].as_str().unwrap();
+    assert!(title.starts_with("bash: Run in /proj\n"), "{third}");
+    editor.choose(&third, "allow_always").await;
+    let decision = soon(daemon.decisions.recv()).await.unwrap();
+    assert_eq!(decision["permission_id"], THIRD.to_string(), "{decision}");
+    assert_eq!(decision["decision"], "allow_session", "{decision}");
+    assert_eq!(decision["by_person"], true, "{decision}");
 
     let finished = AgentTurnEvent::TurnFinished {
         session_id,

@@ -18,6 +18,7 @@ const MAX_REPORT_BYTES: usize = 8_192;
 /// The most that a summary repeats of the request it hides, in estimated tokens.
 const MAX_REQUEST_TOKENS: usize = 25_000;
 const SUMMARY_LABEL: &str = "\n\nSummary:\n";
+const NEXT_REQUEST_LABEL: &str = "\n\nThen, word for word:\n";
 /// The user row that earlier versions put, with a summary, in the place of the
 /// messages that a compaction deleted.
 pub const COMPACTED_NOTICE: &str = "The session was compacted. Below is a summary of the \
@@ -74,6 +75,15 @@ struct Compaction {
     summary: Message,
 }
 
+impl ContextHistory {
+    /// The saved row before which the latest summary was made, and how many
+    /// messages it stands for. `None` also for one that an earlier version made.
+    pub fn compacted_at(&self) -> Option<(usize, usize)> {
+        let compaction = self.compaction.as_ref().filter(|it| it.rows > 0)?;
+        Some((compaction.rows, compaction.elided))
+    }
+}
+
 /// What the model reads of a session's saved rows.
 #[derive(Default)]
 pub struct ProjectedHistory {
@@ -106,7 +116,7 @@ impl ProjectedHistory {
     }
 
     /// The latest thing that a person wrote, by `is_request`, if hiding the first
-    /// `prefix` messages would hide it. See [`Self::request_before`].
+    /// `prefix` messages would hide it. See [`Self::requests_before`].
     pub fn hidden_request(
         &self,
         saved: &[Message],
@@ -118,52 +128,83 @@ impl ProjectedHistory {
         if kept.any(|(message, row)| row.is_some() && is_request(message)) {
             return None;
         }
-        self.request_before(saved, prefix, context_window as usize, is_request)
+        self.requests_before(saved, None, prefix, context_window as usize, is_request)
     }
 
-    /// The last thing that a person wrote before message `prefix`. It is read
-    /// from the `saved` rows, because an earlier summary may be all that is left
-    /// of it here. A request that is large for `limit` tokens is shortened, so
-    /// that the summary that repeats it still fits beside the work that follows.
-    fn request_before(
+    /// The last thing that a person wrote before message `prefix`, as one message.
+    /// In a turn under way, whose own rows begin at `turn_start`, that is the
+    /// request of the turn, the message that opened it and all that was sent into
+    /// it. They are read from the `saved` rows, because an earlier summary may be
+    /// all that is left of them here. What is large for `limit` tokens is
+    /// shortened, so that the summary that repeats it still fits beside the work
+    /// that follows.
+    fn requests_before(
         &self,
         saved: &[Message],
+        turn_start: Option<usize>,
         prefix: usize,
         limit: usize,
         is_request: impl Fn(&Message) -> bool,
     ) -> Option<Message> {
         let kept = self.rows[prefix..].iter().flatten().next();
         let saved = &saved[..kept.copied().unwrap_or(saved.len())];
-        let Message::User { content, timestamp } =
-            saved.iter().rev().find(|message| is_request(message))?
-        else {
-            return None;
-        };
-        let mut room = MAX_REQUEST_TOKENS.min(limit / 8);
-        let content = content
-            .iter()
-            .map(|part| {
-                let cost = match part {
-                    Content::Image { data, .. } => image_tokens(data.len(), true),
-                    _ => estimate_tokens_json(part),
-                };
-                if cost <= room {
-                    room -= cost;
-                    return part.clone();
-                }
-                let Content::Text { text } = part else {
-                    return Content::text("[A picture in this request is not repeated here.]");
-                };
-                let mut text = text.clone();
-                cut_text(&mut text, std::mem::take(&mut room) * 4, "request");
-                Content::text(text)
-            })
-            .collect();
+        let before_turn = &saved[..turn_start.unwrap_or(saved.len()).min(saved.len())];
+        let first = before_turn.iter().rposition(&is_request).unwrap_or(0);
+        let mut last = None;
+        let mut requests = Vec::new();
+        for (row, message) in saved.iter().enumerate().skip(first) {
+            let Message::User { content, timestamp } = message else {
+                continue;
+            };
+            if is_request(message) || Some(row + 1) == turn_start {
+                last = Some(*timestamp);
+                requests.push(content);
+            }
+        }
+        let mut repeated = Vec::new();
+        for content in shorten_requests(&requests, MAX_REQUEST_TOKENS.min(limit / 8)) {
+            if !repeated.is_empty() {
+                repeated.push(Content::text(NEXT_REQUEST_LABEL));
+            }
+            repeated.extend(content);
+        }
         Some(Message::User {
-            content,
-            timestamp: *timestamp,
+            content: repeated,
+            timestamp: last?,
         })
     }
+}
+
+/// `requests` in at most about `room` tokens. Each has an equal share, and what
+/// a short one leaves goes to the longer ones.
+fn shorten_requests(requests: &[&Vec<Content>], mut room: usize) -> Vec<Vec<Content>> {
+    let cost = |part: &Content| match part {
+        Content::Image { data, .. } => image_tokens(data.len(), true),
+        _ => estimate_tokens_json(part),
+    };
+    let mut shortest_first: Vec<_> = (0..requests.len()).collect();
+    shortest_first.sort_by_key(|&index| requests[index].iter().map(cost).sum::<usize>());
+    let mut shortened = vec![Vec::new(); requests.len()];
+    for (done, index) in shortest_first.into_iter().enumerate() {
+        let mut share = room / (requests.len() - done);
+        room -= share;
+        let parts = requests[index].iter().map(|part| {
+            let cost = cost(part);
+            if cost <= share {
+                share -= cost;
+                return part.clone();
+            }
+            let Content::Text { text } = part else {
+                return Content::text("[A picture in this request is not repeated here.]");
+            };
+            let mut text = text.clone();
+            cut_text(&mut text, std::mem::take(&mut share) * 4, "request");
+            Content::text(text)
+        });
+        shortened[index] = parts.collect();
+        room += share;
+    }
+    shortened
 }
 
 fn is_operator_input(message: &Message) -> bool {
@@ -273,6 +314,21 @@ impl ContextHistory {
 pub(crate) struct OpenCheckpoint(Option<(Uuid, usize)>);
 
 impl OpenCheckpoint {
+    /// The checkpoint that the rows from `first` on have left open. One that is
+    /// hidden is not: the model does not see its id, so it could never close it.
+    pub(crate) fn left_open(messages: &[Message], first: usize, history: &ContextHistory) -> Self {
+        let last = (first..messages.len()).rev().find_map(|index| {
+            if singleton_result(messages, index, REWIND).is_some() {
+                return Some(None);
+            }
+            Some(Some((marked_id(messages, index)?, index)))
+        });
+        Self(last.flatten().filter(|(_, row)| {
+            let sent = history.project_with(messages, |index| messages[index].clone());
+            sent.rows.contains(&Some(*row))
+        }))
+    }
+
     pub(crate) fn execute(
         &mut self,
         name: &str,
@@ -333,9 +389,13 @@ fn report(args: &Value) -> Option<&str> {
 }
 
 fn valid_checkpoint(messages: &[Message], index: usize, id: Uuid) -> bool {
-    singleton_result(messages, index, CHECKPOINT)
-        .and_then(|(_, _, result)| Uuid::parse_str(result.content.first()?.as_text()?).ok())
-        == Some(id)
+    marked_id(messages, index) == Some(id)
+}
+
+/// The ID of the checkpoint that was set at `index`.
+fn marked_id(messages: &[Message], index: usize) -> Option<Uuid> {
+    let (_, _, result) = singleton_result(messages, index, CHECKPOINT)?;
+    Uuid::parse_str(result.content.first()?.as_text()?).ok()
 }
 
 fn singleton_result<'a>(
@@ -534,6 +594,27 @@ mod tests {
             json!(history.project(&rows)),
             json!([updated, rows[3], rows[4]])
         );
+    }
+
+    #[test]
+    fn a_checkpoint_that_is_hidden_is_not_open_any_more() {
+        let id = Uuid::new_v4();
+        let mut rows = vec![
+            Message::user_text("look around"),
+            request(CHECKPOINT, json!({ "goal": "look" })),
+            result(CHECKPOINT, &id.to_string()),
+            assistant_text("looked"),
+        ];
+        let mut history = ContextHistory::default();
+        let open = OpenCheckpoint::left_open(&rows, 0, &history);
+        assert_eq!(open.0, Some((id, 1)));
+
+        summarize(&mut history, 3, "");
+        let mut open = OpenCheckpoint::left_open(&rows, 0, &history);
+        rows.push(request(CHECKPOINT, json!({ "goal": "again" })));
+        assert!(open
+            .execute(CHECKPOINT, &json!({ "goal": "again" }), &rows)
+            .is_ok());
     }
 
     #[test]

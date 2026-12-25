@@ -86,6 +86,16 @@
   cursor: default;
 }
 
+/* On a connected device: the computer that Ocean runs on. */
+.ocean-brand__computer {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-2);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Inline SVG icons inherit text color + size (1em). The default treatment is
    FILLED (the game-icons set: SoundOn/SoundOff/Amplitude) — they need
    `fill: currentColor` to be visible at all. */

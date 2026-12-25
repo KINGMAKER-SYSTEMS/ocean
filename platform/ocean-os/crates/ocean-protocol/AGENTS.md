@@ -61,7 +61,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   other 403 decide nothing here, since it can quote the prompt; only
   `readiness.rs` reads them. A code for refused content (`Declined`) is final
   with any status.
-  Request retry, `account_limit`, `is_retryable_availability`, `RetryReason`,
+  Request retry, `is_retryable_availability`, `RetryReason`,
   the agent's account pool and reroute reason, and the runtime's round retry
   read this table: add a new provider code here, with a row in its test, and
   nowhere else. A spent quota or balance and a model outside the plan are not
@@ -79,13 +79,30 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - `readiness.rs` classifies only observed real-turn failures and completed
   success through the optional `StreamOptions` observer; it never probes or
-  owns provider persistence. It has its own rules for 401, 402, 403 and 404 and
-  reads the failure table for a 429: a spent quota or balance rests the account
-  until its stated reset or for 30 minutes (Gemini per-model quotas rest only
-  that model), a model outside the plan rests only that model, and a rate limit
-  that outlasted the request retry rests the account for 90 seconds, or for the
-  stated time when that is longer. Refused content is never recorded: it says
-  nothing about the account, and its body can quote the prompt.
+  owns provider persistence. It reads the failure table, also behind a login
+  hub: a rejected login, a spent quota or balance, a model outside the plan, and
+  a rate limit that outlasted the request retry. A Gemini per-model quota and a
+  model outside the plan are about that model only. For a 400, 403 or 404 that
+  the table calls a bad request it looks for the words of a login, balance or
+  plan refusal. It passes on the reset that the provider stated, or none; the
+  observer decides how long to rest (`ocean-providers/src/health.rs`). Refused
+  content is never recorded: it says nothing about the account, and its body can
+  quote the prompt. `observe` is public for a reply that does not come from
+  `stream_simple`.
+
+- `meter.rs` hands one `ocean_core::usage::ModelRequest` to the sink of
+  `StreamOptions::meter` for each call of `stream_simple`: at the end of the reply,
+  at a failure, or when the caller drops it, also before the answer. The request
+  retry of `retry.rs` counts as tries of the same row. Usage that nobody reported
+  is `None`, never zero, and only the closing figure counts. A row holds no text of
+  a request and no key: a code or request id of the provider is kept only when it
+  is one short word without the key. A sink must not wait. Verify with
+  `cargo test --locked -p ocean-protocol --test meter`.
+- `limits.rs` puts the limit headers of an answer into its row, as names and numbers
+  only, and says what they mean when somebody asks. A window needs its share and its
+  reset from the same answer; anything missing or odd is no reading. The names of the
+  headers have their source at the top of the file. Verify with
+  `cargo test --locked -p ocean-protocol --lib limits`.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
@@ -380,7 +397,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   what `message_start` said. Every Anthropic usage count tolerates `null`; a
   `message_delta` frame that fails to parse loses the turn's `stop_reason`. A
   Responses round reports usage on `response.completed` and on a length-capped
-  `response.incomplete` alike. Gemini output includes thinking tokens, so
+  `response.incomplete` alike. Gemini output includes thinking tokens, and
+  Antigravity's, which counts them beside its output, gets them added, so
   `Usage.reasoning` is a subset of `output` on every provider.
 - `Usage.total_tokens` is the provider-authoritative token footprint; never
   reconstruct it by adding cache breakdowns. Anthropic `input` excludes its
@@ -432,6 +450,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   no wait, and `x-should-retry: false` ends the loop as `retry::NEVER`. Verify
   with `cargo test --locked -p ocean-protocol --lib retry` and
   `cargo test --locked -p ocean-protocol --test sse_errors`.
+- `login_line.rs` is the line at a login and model that was rate limited a moment ago.
+  Each attempt of the request loop waits there, people's (`Asker::for_person`) first,
+  for at most 60 seconds. One request goes when the limit ends, each one that gets
+  through lets two more go, and the line ends as soon as everybody in it may go. A line
+  that could outlive its limit would slow a busy login down for good. `stream_simple`
+  names the login, so a request without a key stands in no line, nor does one with
+  `StreamOptions::skips_line`, whose caller has another way to go. The last refusal of
+  a request counts for the programs behind it and never for a person. Its tests run on
+  paused time; keep them so. Verify with `cargo test --locked -p ocean-protocol --lib login_line`.
 - Retries are operator-visible, not log-only. `with_retry_observed` notifies an
   optional `StreamOptions::retry_observer` before each wait; providers
   must pass `options.retry_observer` through so a reconnect can reach a surface
