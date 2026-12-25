@@ -62,6 +62,11 @@ fn copies(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "copies", config)
 }
 
+/// What was learned of the code of repositories. All Oceans with this state folder share it.
+pub fn code_indexes(state: &Path) -> PathBuf {
+    state.join("code")
+}
+
 /// Where the commands of one Ocean leave their output.
 pub fn jobs(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "jobs", config)
@@ -101,7 +106,7 @@ pub fn agents(config: &Path) -> PathBuf {
 
 /// What each client tells the model: `$OCEAN_ASSISTANTS_DIR`, else `assistants` in
 /// the config folder.
-fn assistants(config: &Path) -> PathBuf {
+pub(crate) fn assistants(config: &Path) -> PathBuf {
     set("OCEAN_ASSISTANTS_DIR").unwrap_or_else(|| config.join("assistants"))
 }
 

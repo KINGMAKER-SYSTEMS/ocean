@@ -793,8 +793,16 @@ async fn old_output_is_deleted_and_so_are_folders_without_a_job() {
     let root = fixture.dir.path().join("jobs");
     let stray = root.join("77-deadbeef");
     std::fs::create_dir(&stray).unwrap();
+    // As after `ocean restore` with a copy from before its command started.
+    let without_job = Folder::at(root.join("78-deadbeef"));
+    without_job.create().unwrap();
+    let mut sleep = std::process::Command::new("sleep");
+    sleep.arg("60");
+    let mut runner = without_job
+        .start(&fixture.runner, &sleep, Duration::from_secs(60))
+        .unwrap();
     fixture.jobs().clean_up().await;
-    assert_eq!(fixture.folders(), 3, "nothing is a week old");
+    assert_eq!(fixture.folders(), 4, "nothing is a week old");
 
     let week = Duration::from_secs(8 * 24 * 60 * 60);
     let before = job.finished_ms.unwrap() - week.as_millis() as i64;
@@ -809,8 +817,18 @@ async fn old_output_is_deleted_and_so_are_folders_without_a_job() {
         let folder = std::fs::File::open(entry.unwrap().path()).unwrap();
         folder.set_modified(SystemTime::now() - week).unwrap();
     }
+    fixture.jobs().clean_up_read(Duration::ZERO).await;
+    assert_eq!(fixture.folders(), 4, "nobody has read any of it");
     fixture.jobs().clean_up().await;
-    assert_eq!((fixture.folders(), fixture.job(old).await), (1, None));
+    assert_eq!((fixture.folders(), fixture.job(old).await), (2, None));
+    assert!(without_job.is_running());
+    without_job.stop().unwrap();
+    runner.wait().unwrap();
+    assert!(!without_job.is_running());
+    let folder = std::fs::File::open(without_job.path()).unwrap();
+    folder.set_modified(SystemTime::now() - week).unwrap();
+    fixture.jobs().clean_up().await;
+    assert_eq!(fixture.folders(), 1);
     assert_eq!(fixture.job(running).await.unwrap().state, JobState::Running);
     // The chat has not been told, and still is.
     assert!(fixture.told().await.unwrap().contains("\nold\n"));

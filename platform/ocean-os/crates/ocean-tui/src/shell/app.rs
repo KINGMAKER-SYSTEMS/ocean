@@ -24,7 +24,9 @@ pub(in crate::shell) mod card;
 pub(in crate::shell) mod connect;
 pub(in crate::shell) mod devices;
 pub(in crate::shell) mod logout;
+pub(in crate::shell) mod memory;
 mod open_chat;
+pub(in crate::shell) mod provider_wait;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -853,6 +855,8 @@ pub struct App {
     models_pull_peers: Option<Vec<String>>,
     models_pull_form: Option<ModelPullForm>,
     models_pull_running: bool,
+    /// The download that runs, once the daemon has named it.
+    models_pull_job: Option<uuid::Uuid>,
     models_pull_text: Option<String>,
     models_current: String,
     models_sel: usize,
@@ -871,17 +875,11 @@ pub struct App {
     advisor_sel: usize,
     advisor_hit: Vec<(Rect, usize)>,
     advisor_ctl: Option<ocean_agent_sdk::AdvisorControl>,
-    /// `/memory` browser overlay: fetched entries, a client-side search filter
-    /// (typed into the overlay), the selection cursor, and hit-testing rects.
-    memory_open: bool,
     rewind: Option<rewind::Rewind>,
     connect: Option<connect::Connect>,
     devices: Option<devices::DevicesView>,
+    forget: Option<memory::Forget>,
     logout: Option<logout::LogoutView>,
-    memory_loading: bool,
-    memory_entries: Vec<crate::shell::client::MemoryEntry>,
-    memory_query: String,
-    memory_sel: usize,
     /// The panel of `inspect.rs`, when open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
@@ -1150,6 +1148,7 @@ impl App {
             models_pull_peers: None,
             models_pull_form: None,
             models_pull_running: false,
+            models_pull_job: None,
             models_pull_text: None,
             models_current: String::new(),
             models_sel: 0,
@@ -1160,15 +1159,11 @@ impl App {
             advisor_sel: 0,
             advisor_hit: Vec::new(),
             advisor_ctl: None,
-            memory_open: false,
             rewind: None,
             connect: None,
             devices: None,
+            forget: None,
             logout: None,
-            memory_loading: false,
-            memory_entries: Vec::new(),
-            memory_query: String::new(),
-            memory_sel: 0,
             inspect: None,
             inspect_request: 0,
             image_view: None,
@@ -1772,8 +1767,15 @@ impl App {
                 _ => return,
             }
         }
+        if self.forget.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.forget_event(&evt);
+            return;
+        }
         // The panel of `inspect.rs` is modal and has no text sink, so a paste must
         // not reach the composer beneath it.
+        if matches!(&evt, CrosstermEvent::Key(key) if self.memory_key(key)) {
+            return;
+        }
         if let Some(panel) = &mut self.inspect {
             let trusted = match &evt {
                 CrosstermEvent::Key(key) => panel.trusted_by(key),
@@ -1790,27 +1792,13 @@ impl App {
             };
             if closed {
                 let enter = matches!(evt, CrosstermEvent::Key(key) if key.code == KeyCode::Enter);
-                if let Some(command) = panel.command().filter(|_| enter) {
+                let copied = panel.note().map(|note| note.text.clone());
+                if let Some(command) = panel.command().or(copied).filter(|_| enter) {
                     let _ = self.actions_tx.send(Action::CopyToClipboard(command));
                 }
                 self.inspect = None;
             }
             return;
-        }
-        // The `/memory` browser is modal (typing filters, so keys route here).
-        if self.memory_open {
-            match evt {
-                CrosstermEvent::Key(k) => {
-                    self.memory_key(k);
-                    return;
-                }
-                CrosstermEvent::Mouse(m) => {
-                    self.memory_mouse(m);
-                    return;
-                }
-                CrosstermEvent::Paste(_) => return,
-                _ => {}
-            }
         }
         if self.rewind.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
             self.rewind_event(&evt);
@@ -2839,6 +2827,7 @@ impl App {
                 self.workflow_graph.graph.mark_disconnected();
             }
             Action::FlowRunning(answer) => {
+                self.see_wait(answer);
                 self.flow.open_chat = self.chat_on_screen();
                 let news = self.flow.set_running(answer.clone());
                 if news && !self.show_tree && !self.tree_auto_reveal_suppressed {
@@ -4263,6 +4252,9 @@ impl App {
                 let id = &normalized;
                 self.model_override = Some(id.clone());
                 self.model_config_generation = self.model_config_generation.wrapping_add(1);
+                if self.chat.waits_for().is_some() {
+                    self.wait_action(&provider_wait::WaitAction::Start(Some(id.clone())));
+                }
                 if let Some(session_id) = self.session_id {
                     let queue_pause_generation = self.chat.pause_queued_prompts_for_model();
                     let generation = self.model_config_generation;
@@ -4561,9 +4553,13 @@ impl App {
                 self.models_loading = false;
                 self.models_load_notice = Some(error.clone());
             }
-            Action::ModelPullProgress(text) => self.models_pull_text = Some(text.clone()),
+            Action::ModelPullProgress(job, text) => {
+                self.models_pull_job = Some(*job);
+                self.models_pull_text = Some(text.clone());
+            }
             Action::ModelPullFinished { notice, catalog } => {
                 self.models_pull_running = false;
+                self.models_pull_job = None;
                 self.models_pull_text = notice.clone();
                 if let Some(catalog) = catalog {
                     self.models_update_loads(catalog.clone());
@@ -4613,38 +4609,13 @@ impl App {
                     self.seat_advisor_cursor();
                 }
             }
-            // `/memory`: open the retained-memory browser and fetch the store
-            // off-thread (read-only). Overlay shows "loading…" until it lands.
             Action::OpenResume => self.open_resume_picker(),
             Action::Rewind(action) => self.rewind_action(action),
+            Action::ProviderWait(action) => self.wait_action(action),
             Action::Connect(action) => self.connect_action(action),
             Action::Devices(action) => self.devices_action(action),
             Action::Logout(action) => self.logout_action(action),
-            Action::OpenMemory => {
-                self.memory_open = true;
-                self.memory_loading = true;
-                self.memory_query.clear();
-                self.memory_sel = 0;
-                let client = self.client.clone();
-                let tx = self.actions_tx.clone();
-                tokio::spawn(async move {
-                    match client.memory().await {
-                        Ok(r) => {
-                            let _ = tx.send(Action::MemoryLoaded {
-                                entries: r.memories,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Action::Error(format!("memory: {e}")));
-                        }
-                    }
-                });
-            }
-            Action::MemoryLoaded { entries } => {
-                self.memory_loading = false;
-                self.memory_entries = entries.clone();
-                self.memory_sel = 0;
-            }
+            Action::Memory(action) => self.memory_action(action),
             Action::Inspect(topic) => self.open_inspect(*topic),
             Action::StopJobs(number) => match self.session_id {
                 None => self.set_notice("nothing is running".into()),
@@ -5507,6 +5478,7 @@ impl App {
         let replaces_loaded_history = !replay_first;
         if self.session_id != Some(id) || replaces_loaded_history {
             self.chat.reset_session_usage();
+            self.flow_poll.ask_now();
             self.chat.reset_session_steer_state();
             // Switching/resuming replaces visible history. Increment even for
             // A→B→A or an explicit A→A resume so queued old envelopes cannot
@@ -6196,7 +6168,11 @@ impl App {
                 tokio::spawn(async move {
                     let (notice, catalog) =
                         match client.start_model_pull(&endpoint, &name, context).await {
-                            Ok(job) => poll_model_pull(&client, &tx, job, &name).await,
+                            Ok(job) => {
+                                let text = format!("↓ {name}  starting…");
+                                let _ = tx.send(Action::ModelPullProgress(job, text));
+                                poll_model_pull(&client, &tx, job, &name).await
+                            }
                             Err(error) => (Some(error), None),
                         };
                     let _ = tx.send(Action::ModelPullFinished { notice, catalog });
@@ -6247,6 +6223,12 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.models_apply(),
             KeyCode::Char('r') => self.dispatch(Action::OpenModels),
+            KeyCode::Char('x') if self.models_sel == self.models_entries.len() => {
+                if let Some(job) = self.models_pull_job {
+                    let client = self.client.clone();
+                    tokio::spawn(async move { client.cancel_model_pull(job).await });
+                }
+            }
             _ => {}
         }
     }
@@ -6799,9 +6781,8 @@ impl App {
                     .await
                     .map(|diff| Answer::Changes(diff.into())),
                 (Topic::Jobs, Some(id)) => client.jobs(id).await.map(Answer::Jobs),
-                (Topic::Context | Topic::Changes | Topic::Jobs, None) | (Topic::ToolServers, _) => {
-                    return
-                }
+                (Topic::Context | Topic::Changes | Topic::Jobs, None)
+                | (Topic::Memory | Topic::ToolServers, _) => return,
             };
             show(answer);
         });
@@ -6920,170 +6901,6 @@ impl App {
             (Ok(Some(_)), None) => {}
         }
         None
-    }
-
-    // ── /memory browser ──────────────────────────────────────────────────────
-
-    /// The memories matching the current search filter (case-insensitive
-    /// substring over the text), preserving newest-first store order.
-    fn memory_filtered(&self) -> Vec<&crate::shell::client::MemoryEntry> {
-        let q = self.memory_query.to_lowercase();
-        self.memory_entries
-            .iter()
-            .filter(|m| q.is_empty() || m.text.to_lowercase().contains(&q))
-            .collect()
-    }
-
-    fn memory_key(&mut self, k: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
-        let n = self.memory_filtered().len();
-        match k.code {
-            KeyCode::Esc => self.memory_open = false,
-            KeyCode::Up => self.memory_sel = self.memory_sel.saturating_sub(1),
-            KeyCode::Down => {
-                if n > 0 {
-                    self.memory_sel = (self.memory_sel + 1).min(n - 1);
-                }
-            }
-            // Enter copies the selected memory's text to the clipboard.
-            KeyCode::Enter => {
-                if let Some(m) = self.memory_filtered().get(self.memory_sel) {
-                    let text = m.text.clone();
-                    if let Err(e) = copy_to_clipboard(&text) {
-                        self.set_notice(format!("copy failed: {e}"));
-                    }
-                }
-                self.memory_open = false;
-            }
-            KeyCode::Backspace => {
-                self.memory_query.pop();
-                self.memory_sel = 0;
-            }
-            KeyCode::Char(c) => {
-                self.memory_query.push(c);
-                self.memory_sel = 0;
-            }
-            _ => {}
-        }
-    }
-
-    fn memory_mouse(&mut self, m: crossterm::event::MouseEvent) {
-        let n = self.memory_filtered().len();
-        match m.kind {
-            MouseEventKind::ScrollUp => self.memory_sel = self.memory_sel.saturating_sub(1),
-            MouseEventKind::ScrollDown => {
-                if n > 0 {
-                    self.memory_sel = (self.memory_sel + 1).min(n - 1);
-                }
-            }
-            // A click anywhere outside just closes (rows aren't individually
-            // hit-tested — this is a browse/search view, Enter copies).
-            MouseEventKind::Down(MouseButton::Left) => self.memory_open = false,
-            _ => {}
-        }
-    }
-
-    /// Render the `/memory` browser: a search box, then the retained memories
-    /// (kind badge + text, newest first), filtered by the query. Enter copies
-    /// the selected memory's text; Esc closes.
-    fn draw_memory(&mut self, frame: &mut ratatui::Frame) {
-        use ratatui::widgets::{Block, Borders, Clear};
-        let full = frame.area();
-        let width = 76u16.min(full.width.saturating_sub(4));
-        let height = full.height.saturating_sub(4).clamp(8, 30);
-        let x = full.x + (full.width.saturating_sub(width)) / 2;
-        let y = full.y + (full.height.saturating_sub(height)) / 2;
-        let area = Rect::new(x, y, width, height);
-
-        frame.render_widget(Clear, area);
-        let count = self.memory_entries.len();
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::EDGE).bg(theme::SLATE))
-            .style(Style::default().bg(theme::SLATE))
-            .title(Span::styled(
-                format!(" MEMORY {count} "),
-                Style::default()
-                    .fg(theme::CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width == 0 || inner.height < 3 {
-            return;
-        }
-
-        // Search row.
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" search ", Style::default().fg(theme::COMMENT)),
-                Span::styled(
-                    format!("{}{}", self.memory_query, g("▏", "_")),
-                    Style::default().fg(theme::FG),
-                ),
-            ]))
-            .style(Style::default().bg(theme::BG_HL)),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-
-        let filtered = self.memory_filtered();
-        let list_top = inner.y + 1;
-        let view_h = inner.height.saturating_sub(2) as usize; // search row + footer
-        if self.memory_loading {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "loading…",
-                    Style::default().fg(theme::COMMENT),
-                ))
-                .style(Style::default().bg(theme::SLATE)),
-                Rect::new(inner.x + 1, list_top, inner.width.saturating_sub(2), 1),
-            );
-            return;
-        }
-        if filtered.is_empty() {
-            let msg = if count == 0 {
-                "no memories retained yet"
-            } else {
-                "no matches"
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(msg, Style::default().fg(theme::COMMENT)))
-                    .style(Style::default().bg(theme::SLATE)),
-                Rect::new(inner.x + 1, list_top, inner.width.saturating_sub(2), 1),
-            );
-            return;
-        }
-
-        let sel = self.memory_sel.min(filtered.len() - 1);
-        let scroll = sel
-            .saturating_sub(view_h.saturating_sub(1))
-            .min(filtered.len().saturating_sub(view_h));
-        for (vi, m) in filtered.iter().enumerate().skip(scroll).take(view_h) {
-            let ry = list_top + (vi - scroll) as u16;
-            let selected = vi == sel;
-            let bed = if selected { theme::BG_HL } else { theme::SLATE };
-            let marker = if selected { g("▎", "|") } else { " " };
-            let badge = format!("[{}]", short_kind(&m.kind));
-            let left = format!("{marker} {badge} ");
-            let text_w = (inner.width as usize).saturating_sub(left.chars().count());
-            let text = truncate_str(&m.text, text_w);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(marker.to_string(), Style::default().fg(theme::CYAN)),
-                    Span::styled(format!(" {badge} "), Style::default().fg(theme::BLUE)),
-                    Span::styled(
-                        text,
-                        Style::default().fg(theme::FG).add_modifier(if selected {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                    ),
-                ]))
-                .style(Style::default().bg(bed)),
-                Rect::new(inner.x, ry, inner.width, 1),
-            );
-        }
     }
 
     /// Render the `/image` viewer frame: a full-screen takeover with a title
@@ -7304,7 +7121,11 @@ impl App {
                 Some(i) if *i == add_index => {
                     let selected = self.models_sel == *i;
                     let marker = if selected { g("▎", "|") } else { " " };
-                    let text = self.models_pull_text.as_deref().unwrap_or("+ Add model…");
+                    let mut text = self.models_pull_text.as_deref().unwrap_or("+ Add model…");
+                    let cancels = format!("{text}  · x cancels");
+                    if selected && self.models_pull_job.is_some() {
+                        text = &cancels;
+                    }
                     let bed = if selected { theme::BG_HL } else { theme::SLATE };
                     let rect = Rect::new(inner.x, ry, inner.width, 1);
                     frame.render_widget(
@@ -8698,10 +8519,10 @@ impl App {
             || self.permissions_open
             || self.models_open
             || self.advisor_open
-            || self.memory_open
             || self.rewind.is_some()
             || self.connect.is_some()
             || self.devices.is_some()
+            || self.forget.is_some()
             || self.logout.is_some()
             || self.inspect.is_some()
             || self.providers_open
@@ -8947,9 +8768,6 @@ impl App {
         if self.advisor_open {
             self.draw_advisor(frame);
         }
-        if self.memory_open {
-            self.draw_memory(frame);
-        }
         if let Some(view) = &mut self.rewind {
             view.draw(frame);
         }
@@ -8964,6 +8782,9 @@ impl App {
         }
         if let Some(panel) = &mut self.inspect {
             panel.draw(frame);
+        }
+        if let Some(asked) = &mut self.forget {
+            asked.draw(frame);
         }
         if self.providers_open {
             self.draw_providers(frame);
@@ -9198,15 +9019,6 @@ fn splitter(frame: &mut ratatui::Frame, area: Rect, vertical: bool) {
     }
 }
 
-/// Short kind badge for the memory browser (`fact`→`fact`, keeps it compact).
-fn short_kind(kind: &str) -> &str {
-    match kind {
-        "preference" => "pref",
-        "relationship" => "rel",
-        other => other,
-    }
-}
-
 /// Truncate `s` to `max` display chars with an ellipsis (whitespace preserved).
 fn truncate_str(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -9373,8 +9185,13 @@ async fn poll_model_pull(
         };
         let text = match status {
             ModelPullStatus::Pulling {
+                waits_behind: Some(first),
+                ..
+            } => format!("↓ {name}  waits for {}", truncate_str(&first, 32)),
+            ModelPullStatus::Pulling {
                 completed_bytes,
                 total_bytes,
+                ..
             } => {
                 if total_bytes == 0 {
                     format!("↓ {name}  downloading…")
@@ -9411,17 +9228,22 @@ async fn poll_model_pull(
             }
             ModelPullStatus::Done { .. } => break None,
             ModelPullStatus::Failed {
+                error: Some(error), ..
+            } if error == "cancelled" => break Some("The download was cancelled."),
+            ModelPullStatus::Failed {
                 context_tokens: Some(_),
+                ..
             } => {
                 break Some("Ollama could not make the long-context copy.");
             }
             ModelPullStatus::Failed {
                 context_tokens: None,
+                ..
             } => {
                 break Some("Ollama could not finish downloading this model.");
             }
         };
-        if tx.send(Action::ModelPullProgress(text)).is_err() {
+        if tx.send(Action::ModelPullProgress(job, text)).is_err() {
             return (None, None);
         }
     };
@@ -9973,13 +9795,6 @@ mod tests {
         assert_eq!(truncate_str("héllo", 0), "");
         assert_eq!(truncate_str("héllo", 1), "…");
         assert_eq!(truncate_str("héllo", 3), "hé…");
-    }
-
-    #[test]
-    fn app_helpers_short_kind_abbreviates_only_known_kinds() {
-        assert_eq!(short_kind("preference"), "pref");
-        assert_eq!(short_kind("relationship"), "rel");
-        assert_eq!(short_kind("fact"), "fact");
     }
 
     #[test]
@@ -11183,8 +10998,10 @@ mod tests {
     mod goal;
     mod inspect;
     mod logout;
+    mod memory;
     mod model_pull;
     mod open_chat;
+    mod provider_wait;
     mod rename;
     mod rewind;
 

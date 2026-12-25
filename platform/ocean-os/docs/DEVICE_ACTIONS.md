@@ -229,6 +229,11 @@ be used, not even one that joined; the log and the route from step 5 then name t
 the broken rule. If Ocean cannot read its list of joined machines, those are gone until
 it can, and entries with `host` go on working. A table without `host` is then a mistake too.
 
+An Ocean from before `/connect` for machines knows none that joined, and takes a table
+without `host` for such a mistake. Take these tables out before you go back to one, or it
+has no machine at all. It also counts daily limits and pauses in files of its own, from
+where it left them.
+
 | `[devices.<device>]` | |
 | --- | --- |
 | `host`, `user` | The machine's name or address, and the account there. For a machine that joined through `/connect`, leave out everything in this table |

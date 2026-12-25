@@ -333,7 +333,13 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
     let settings = "[[hooks.Stop]]\ncommand = '/bin/sh'\n\
                     args = ['-c', 'cat >> stops; echo test it >&2; exit 2']\n";
     let fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);
-    let response = fixture.prompt("go", None).await;
+    let mut request = fixture.request("go", None);
+    request.images = Some(vec![ocean_core::PromptImage {
+        mime_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    }]);
+    let turn = fixture.runtime.prompt(request, PromptControl::yolo(true));
+    let response = turn.await;
     assert!(response.ok, "{}", response.stderr);
     assert_eq!(response.model_rounds, 5);
     let wants = "because a hook of the owner says:\ntest it\n[end hook context]";
@@ -370,6 +376,52 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
         .iter()
         .filter(|message| session::is_request(message));
     assert_eq!(requests.count(), 1);
+    let pictures = serde_json::to_string(&messages).unwrap();
+    assert_eq!(pictures.matches("iVBORw0KGgo=").count(), 1);
+}
+
+#[tokio::test]
+async fn a_turn_that_a_hook_sends_back_has_its_starting_code_once() {
+    let settings =
+        "[[hooks.Stop]]\ncommand = '/bin/sh'\nargs = ['-c', 'echo test it >&2; exit 2']\n";
+    let mut fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);
+    let project = fixture.project();
+    super::starting_pack::turn_on(&mut fixture.runtime, &project);
+    let response = fixture.prompt("Let may_pass say why.", None).await;
+    assert_eq!(response.model_rounds, 5, "{}", response.stderr);
+    let seen = fixture.script.seen.lock().unwrap();
+    let packs: Vec<_> = seen.iter().map(super::starting_pack::packs_in).collect();
+    assert_eq!(packs, [1; 5]);
+}
+
+/// The first message must not show what a hook could refuse to `read`.
+#[tokio::test]
+async fn a_hook_that_checks_reads_keeps_code_out_of_the_first_message() {
+    for (event, more, packs) in [
+        ("PreToolUse", "match = ['Read']", 0),
+        (
+            "PreToolUse",
+            "match = ['read|Bash']\non_failure = 'block'",
+            0,
+        ),
+        ("PreToolUse", "kinds = ['chat']", 0),
+        ("PreToolUse", "match = ['Bash']", 1),
+        ("PreToolUse", "projects = ['/nowhere']", 1),
+        ("PostToolUse", "match = ['Read']", 1),
+    ] {
+        let settings = format!("[[hooks.{event}]]\ncommand = 'true'\n{more}\n");
+        let mut fixture = Fixture::new(&settings, vec![vec![Content::text("Done.")]]);
+        let project = fixture.project();
+        super::starting_pack::turn_on(&mut fixture.runtime, &project);
+        let response = fixture.prompt("Let may_pass say why.", None).await;
+        assert!(response.ok, "{}", response.stderr);
+        let seen = fixture.script.seen.lock().unwrap();
+        assert_eq!(
+            super::starting_pack::packs_in(&seen[0]),
+            packs,
+            "{settings}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -580,7 +632,7 @@ async fn an_outside_program_is_refused_while_a_hook_has_to_check_every_tool() {
         let (turn, id) = (RequestId::new_v4(), SessionId::new_v4());
         let hooks = fixture.runtime.step_hooks(&request, turn, id, &control);
         let (hooks, source) = hooks.await.unwrap().unwrap();
-        let opened = hooks.open_turn(source, "go", Some("grok")).await;
+        let opened = hooks.open_turn(source, Some("go"), Some("grok")).await;
         assert_eq!(opened.is_err(), refused, "{settings}");
         if let Err(error) = opened {
             assert_eq!(prompt_error_status(&error), (403, "hook_blocked"));
@@ -588,7 +640,7 @@ async fn an_outside_program_is_refused_while_a_hook_has_to_check_every_tool() {
                 .to_string()
                 .contains("`check` has to check every tool"));
         }
-        assert!(hooks.open_turn(source, "go", None).await.is_ok());
+        assert!(hooks.open_turn(source, Some("go"), None).await.is_ok());
     }
 }
 

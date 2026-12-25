@@ -45,6 +45,7 @@ use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::agent::ModelHandle;
 use crate::convene::{convene, ConveneRequest, SystemClock};
 use crate::registry::LonghouseRegistry;
 use ocean_agent_sdk::Federation;
@@ -96,6 +97,7 @@ impl CapabilityProvider for LonghouseProvider {
                 registry: self.registry.clone(),
                 meter: self.meter.clone(),
                 session: ctx.session_id.clone(),
+                local_only: ctx.local_only,
             }),
         ]
     }
@@ -188,6 +190,7 @@ struct ConveneTool {
     registry: LonghouseRegistryHandle,
     meter: Option<MeterSink>,
     session: Option<String>,
+    local_only: bool,
 }
 
 #[async_trait]
@@ -254,6 +257,15 @@ impl AgentTool for ConveneTool {
         let mut req = ConveneRequest::new(question, federation, models)?;
         req.meter = self.meter.clone();
         req.session = self.session.clone();
+        req.local_only = self.local_only;
+        if req.local_only {
+            let mut models = req.models.iter();
+            if let Some(model) = models.find(|model| ModelHandle::runs_elsewhere(model)) {
+                return Err(format!(
+                    "this chat stays on its owner's own computers, and {model} runs elsewhere"
+                ));
+            }
+        }
 
         // Run the council, teeing every emitted event into the shared registry —
         // exactly as the daemon's `longhouse_convene` HTTP handler does, minus
@@ -342,10 +354,32 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_local_chat_convenes_no_hosted_model() {
+        let (reg, _topic) = seeded_registry();
+        let topics = reg.clone();
+        let local = SessionContext {
+            local_only: true,
+            ..ctx()
+        };
+        let mut tools = LonghouseProvider::new(reg).tools(&local).await;
+        assert_eq!(tools.len(), 2);
+        tools.retain(|tool| tool.name() == "longhouse__convene");
+        let args =
+            json!({"question": "q", "models": ["ollama/qwen4", "deepseek/deepseek-v4-flash"]});
+        let refusal = tools[0].execute("call", args).await.unwrap_err();
+        assert!(
+            refusal.contains("deepseek-v4-flash runs elsewhere"),
+            "{refusal}"
+        );
+        assert_eq!(topics.lock().unwrap().topics().len(), 1);
     }
 
     /// Seed one topic into a fresh registry so board_read has something to find.
@@ -485,6 +519,7 @@ mod tests {
             registry: reg.clone(),
             meter: None,
             session: None,
+            local_only: false,
         };
         for args in [
             json!({"question": "question"}),

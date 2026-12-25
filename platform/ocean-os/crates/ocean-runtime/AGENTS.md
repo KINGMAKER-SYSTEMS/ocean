@@ -25,7 +25,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   the newest first when there is not room for all. All of it is read from the saved
   rows. Verify with
   `cargo test --locked -p ocean-runtime --test agent_loop_e2e a_turn_that_goes_on`.
-- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. The newest `[workspace: ...]` line stays in every request, too: when the message that holds it is dropped (a steered turn, a long request), the line alone goes to the front of the request copy, because the system prompt names no folder (`--test agent_loop_e2e workspace_line`). On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way. On every route the history trim, `fits_context_window` (the check of `/compact`) and `ContextHistory::hide_oldest` count a message with one rule, `estimate_for`, which has the same image cost, so one screenshot does not push out the history before it. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers are not calibrated and are sent such a batch whole.
+- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block and looked-up code in it do not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. The newest `[workspace: ...]` line stays in every request, too: when the message that holds it is dropped (a steered turn, a long request), the line alone goes to the front of the request copy, because the system prompt names no folder (`--test agent_loop_e2e workspace_line`). On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way. On every route the history trim, `fits_context_window` (the check of `/compact`) and `ContextHistory::hide_oldest` count a message with one rule, `estimate_for`, which has the same image cost, so one screenshot does not push out the history before it. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers are not calibrated and are sent such a batch whole.
 - `AgentConfig::tool_hooks` (`src/tool_hooks.rs`) hears of each call of a real tool twice.
   `before` comes just ahead of the permission check, on the tool that runs and not on
   `call_tool`, and sees what a person would be shown. It can refuse the call or have a
@@ -71,7 +71,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   after 500 ms and 1 second, unless a request loop has already given up on it. A
   connection that closes before any answer is a failed connection
   (`is_request()`), not a dropped stream.
-  When the turn has a finished round and `wait_helps`, three more attempts follow
+  When the turn has a finished round or goes on after a wait (`AgentConfig::goes_on`),
+  and `wait_helps`, three more attempts follow
   after 30, 60 and 60 seconds, each of one request (`max_attempts: 1`), also when
   an earlier attempt of the round was cut off. Native routes do not wait this
   long. A longer stated wait takes the place of any of these. One round waits at
@@ -213,8 +214,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
   physical lines); next offsets repeat the tool with the same query, while
   byte paging through `read artifact://<id>` recovers the exact original
-  traversal without rerunning it. Preview rows are bounded separately from
-  capture (grep recovery keeps unclipped rows). Only complete captures within
+  traversal without rerunning it. A pattern can match millions of lines, so
+  render no record that is neither shown nor captured; it is only counted.
+  Preview rows are bounded separately from capture (grep recovery keeps
+  unclipped rows). Only complete captures within
   the artifact quota receive a full-output link. Walk failures and exhausted
   sorting/capture quotas report incomplete output; grep's original ignored,
   binary and oversized-file exclusions still define its search scope.
@@ -430,6 +433,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
+  - `clean` and `shorten` never drop what the last day changed, and only one of them
+    works on a store at a time. Call `pack` once, after the last `shorten`.
+    What `shorten` returns must be what packing frees: count no index of Git in it.
   - Several daemons can share one store, and any of them can stop at any time.
     Replace an index only by a finished one, and end each open call. `recover`
     removes the locks that a killed Git left.
@@ -643,8 +649,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
-  `real_folder` test replays a private list of searches; keep that list out of
-  the repository.
+  `real_folder` test replays a private list of searches and gives a cause for
+  every line that only one engine finds; keep that list out of the repository.
+  To measure speed, use a release build and repeat a search in the list: the
+  first run fills the file cache.
 
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 

@@ -534,8 +534,8 @@ fn start_with_config(daemon: Daemon, config: RealtimeConfig) {
                         live_provider().set(None);
                         level().set(0.0);
                         let humanized = user_facing_realtime_error(&msg);
+                        super::report_status(format!("voice chat failed: {humanized}"));
                         last_error().set(Some(humanized));
-                        super::report_status(format!("voice chat failed: {msg}"));
                         // The user wasn't at the menu for an automatic reconnect.
                         if RECONNECTED.with(Cell::get) {
                             super::say_failure(DISCONNECTED);
@@ -1602,6 +1602,16 @@ mod tests {
             super::user_facing_realtime_error(raw_secret_mint_error),
             "Voice chat needs an OpenAI API key."
         );
+    }
+
+    /// The daemon's words for a chat that stays on its owner's own computers.
+    #[test]
+    fn a_refused_voice_chat_says_why_and_what_to_do() {
+        let why = "This chat stays on your own computers, and a voice chat would leave them. \
+                   Choose a hosted model to let it.";
+        let answer = json!({ "error": why }).to_string();
+        let shown = crate::daemon::concise_error(&answer);
+        assert_eq!(super::user_facing_realtime_error(&shown), why);
     }
 
     #[test]

@@ -153,6 +153,55 @@ fn restore_refuses_while_a_daemon_runs() {
     assert!(text.contains("stop the daemon first"), "{text}");
 }
 
+/// The owner was angry once: his disk was full, and nobody could say why.
+#[test]
+fn doctor_names_everything_that_takes_up_space() {
+    let ocean = Ocean::copied();
+    let home = ocean.0.path().canonicalize().unwrap();
+    let two_megabytes = "x".repeat(2_000_000);
+    ocean.write("sessions/work/long.json", &two_megabytes);
+    for name in [
+        ".local/state/ocean/undo/project.git/objects/pack",
+        ".local/share/ocean-daemon/src/platform/ocean-os/target/release/ocean",
+    ] {
+        let path = home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, &two_megabytes).unwrap();
+    }
+    let target = home.join(".local/share/ocean-daemon/src/platform/ocean-os/target");
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    fs::write(target.join("CACHEDIR.TAG"), tag).unwrap();
+    let (doctor, _) = ocean.doctor();
+    let all = doctor["checks"].as_array().unwrap().iter();
+    let spaces: Vec<_> = all
+        .filter(|finding| finding["check"] == "space")
+        .map(|finding| finding["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        spaces[0].ends_with(" for what Ocean deletes by itself, of 10.0 GB at most"),
+        "{spaces:?}"
+    );
+    for (what, folder, by) in [
+        ("chats", "config/sessions", "you, or OCEAN_SESSION_TTL_DAYS"),
+        (
+            "the undo record",
+            ".local/state/ocean/undo",
+            "Ocean, after 14 days",
+        ),
+        (
+            "the build of the updater",
+            ".local/share/ocean-daemon/src/platform/ocean-os/target",
+            "Ocean, when the limit is reached",
+        ),
+    ] {
+        let line = format!(
+            "2.0 MB for {what}, in {}, deleted by {by}",
+            home.join(folder).display()
+        );
+        assert!(spaces.contains(&line.as_str()), "{line} in {spaces:#?}");
+    }
+}
+
 #[test]
 fn doctor_names_what_is_wrong_and_shows_no_secret() {
     let ocean = Ocean::copied();

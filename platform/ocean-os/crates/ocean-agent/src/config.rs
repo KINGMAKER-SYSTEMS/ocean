@@ -11,7 +11,7 @@
 //! quotes a value.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -70,10 +70,31 @@ pub struct DaemonConfig {
     /// `None` → no model names a chat. A file without the table gets the default
     /// one, which lets it.
     pub titles: Option<TitlesSection>,
+    /// `None` → no limit. A file without the table gets the default one.
+    pub storage: Option<StorageSection>,
     /// `None` → the terminal is quiet, because the table is broken. The daemon
     /// itself does not use it.
     pub alerts: Option<AlertsSection>,
+    pub code: CodeSection,
     pub walls: WallsSection,
+}
+
+/// The `[code]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeSection {
+    pub starting_pack: StartingPack,
+}
+
+/// Which chats begin with the code that their task names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartingPack {
+    #[default]
+    Off,
+    /// Half of the factory jobs, to compare them with the others.
+    Trial,
+    On,
 }
 
 /// The `[github]` table.
@@ -143,6 +164,28 @@ pub enum Walls {
 pub struct CopiesSection {
     /// The folder on another disk that gets the newest copy once a day.
     pub second_disk: PathBuf,
+}
+
+/// The `[storage]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageSection {
+    /// How many GB everything that Ocean deletes by itself may take up together.
+    pub limit_gb: NonZeroU64,
+}
+
+impl StorageSection {
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_gb.get().saturating_mul(1_000_000_000)
+    }
+}
+
+impl Default for StorageSection {
+    fn default() -> Self {
+        Self {
+            limit_gb: const { NonZeroU64::new(10).unwrap() },
+        }
+    }
 }
 
 /// The `[delete_guard]` table. Both lists can only add protection.

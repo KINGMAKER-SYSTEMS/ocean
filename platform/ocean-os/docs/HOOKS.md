@@ -219,6 +219,13 @@ next one.
 - `interrupted`: the daemon died. This is told after the restart. The turn ran
   for at least `duration_ms`, which counts to the last time it was saved.
 
+A turn that no provider could serve and whose chat
+[waits](OPERATIONS.md#when-a-provider-stops) tells nothing. The turn that finishes the
+work does. It goes on with a message that `SessionStart` and `UserPromptSubmit` have
+seen, so these do not run again, however long the wait was. If no turn goes on, because
+somebody cancels the wait or its time runs out, `TurnEnd` is told then, as `cancelled`
+or `failed`.
+
 Each turn ends once. A daemon that is told to stop gives the hooks of its last
 turns five seconds. If it dies between saving a turn and running its hooks, that
 one is lost.
@@ -331,6 +338,10 @@ as itself.
 A rule about every change of a file needs more names than `Edit` and `Write`: `Bash` can
 change any file, so can the tools of your tool servers, and `lsp` can rename a symbol in
 many files at once (`action` is `rename` and `apply` is `true`).
+
+The [code that Ocean looks up](OPERATIONS.md#starting-code) for the first message of a chat
+comes without a tool, so no tool hook sees it. A chat in which a `PreToolUse` hook runs for
+`Read` therefore gets none.
 
 ## What the program can answer
 

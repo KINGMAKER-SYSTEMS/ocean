@@ -3,7 +3,7 @@ use crate::{
     request_control::{register_running_request, update_request_finished},
     tests::isolated_room_fixture_state,
 };
-use ocean_core::{PermissionId, PromptRequest};
+use ocean_core::{PermissionId, PromptRequest, RequestState};
 use std::time::{Instant, SystemTime};
 use tempfile::TempDir;
 
@@ -222,6 +222,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         until_ms: 61_000,
     };
     let facts = Facts {
+        waiting: Vec::new(),
         requests: Vec::new(),
         permissions: vec![asked.clone()],
         sessions: SessionOverview::default(),

@@ -169,7 +169,7 @@ fn daemon_main_awaits_the_extension_host_before_serving() {
     let statement = &body[call..call + body[call..].find(';').unwrap()];
     assert!(statement.contains(".await"), "startup call must be awaited");
     assert!(!body[..call].contains("ExtensionSupervisor::new_with_lifecycle("));
-    assert!(call < body.find("axum::serve(").expect("router is served"));
+    assert!(call < body.find("listeners.serve(").expect("router is served"));
 
     // Ocean says that it started before it starts a service, and that it stops only
     // after it served its last request, so not when it crashed.
@@ -181,7 +181,7 @@ fn daemon_main_awaits_the_extension_host_before_serving() {
     };
     assert!(only("LifecycleSource::DaemonStarted") < call);
     let stopping = only(".stop_publication()");
-    assert!(main.rfind("axum::serve(").unwrap() < stopping);
+    assert!(only("listeners.serve(") < stopping);
     assert!(stopping < only(" stop_extension_host(&"));
 
     let host = &source[source.find("async fn start_extension_host(").unwrap()..];

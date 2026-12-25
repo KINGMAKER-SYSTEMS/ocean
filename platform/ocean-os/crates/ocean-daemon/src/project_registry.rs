@@ -230,7 +230,9 @@ pub(super) async fn project_create(
         updated_ms: now,
         implicit: false,
     };
-    match state.runtime.upsert_project(project, now) {
+    let runtime = state.runtime.clone();
+    let stored = tokio::task::spawn_blocking(move || runtime.upsert_project(project, now)).await;
+    match stored.unwrap_or_else(|error| Err(error.into())) {
         Ok(project) => match publish_extension_project_snapshot(&state).await {
             Ok(()) => (
                 StatusCode::CREATED,
@@ -553,7 +555,9 @@ pub(super) async fn project_patch(
     Json(req): Json<PatchProjectRequest>,
 ) -> (StatusCode, Json<ProjectResponse>) {
     let now = Utc::now().timestamp_millis();
-    let existing = match state.runtime.find_project(id) {
+    let runtime = state.runtime.clone();
+    let existing = tokio::task::spawn_blocking(move || runtime.find_project(id)).await;
+    let existing = match existing.unwrap_or_else(|error| Err(error.into())) {
         Ok(Some(p)) if p.implicit => {
             return (
                 StatusCode::CONFLICT,
@@ -591,7 +595,9 @@ pub(super) async fn project_patch(
         config: req.config.unwrap_or(existing.config),
         ..existing
     };
-    match state.runtime.upsert_project(updated, now) {
+    let runtime = state.runtime.clone();
+    let updated = tokio::task::spawn_blocking(move || runtime.upsert_project(updated, now)).await;
+    match updated.unwrap_or_else(|error| Err(error.into())) {
         Ok(project) => match publish_extension_project_snapshot(&state).await {
             Ok(()) => (
                 StatusCode::OK,
@@ -627,7 +633,9 @@ pub(super) async fn project_delete(
     State(state): State<AppState>,
     Path(id): Path<ProjectId>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match state.runtime.delete_project(id) {
+    let runtime = state.runtime.clone();
+    let deleted = tokio::task::spawn_blocking(move || runtime.delete_project(id)).await;
+    match deleted.unwrap_or_else(|error| Err(error.into())) {
         Ok(true) => match publish_extension_project_snapshot(&state).await {
             Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
             Err(error) => (

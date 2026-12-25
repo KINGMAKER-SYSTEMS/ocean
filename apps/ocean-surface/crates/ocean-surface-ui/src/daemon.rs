@@ -39,10 +39,12 @@ use crate::agent_events_reset::{
 };
 use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
+use crate::chat_model::ChatModel;
 use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::turn_waiting::TurnWaiting;
 use crate::waiting::{open_forms, OpenForm};
 
 pub(crate) mod kept;
@@ -823,6 +825,8 @@ pub enum AgentEvent {
         total_tokens: Option<u64>,
         #[serde(default)]
         tokens_per_second: Option<f64>,
+        #[serde(default)]
+        stop_reason: Option<String>,
     },
     /// The agent wants to mount or update an interactive component.
     ComponentRender {
@@ -869,15 +873,11 @@ pub enum AgentEvent {
     /// raw payload and an optional session `scope` (OCEAN-56). A scoped event
     /// (`scope: Some`) belongs to a session and is filtered like any
     /// session-bearing event; an unscoped one (`scope: None`) is council-wide
-    /// and only reaches the `?all=1` firehose. We don't render these yet, but
-    /// we name the variant so they deserialize cleanly instead of being mapped
-    /// to `Other` (or, on a stricter enum, failing) — then log + ignore them.
+    /// and only reaches the `?all=1` firehose. `turn_waiting.rs` reads one of
+    /// them and the reducer another; it logs and ignores the rest.
     Extension {
         extension: String,
-        // Carried for completeness; per the variant doc above these aren't
-        // rendered yet (only logged), so the payload is wire-contract only.
         #[serde(default)]
-        #[allow(dead_code)]
         payload: Value,
         #[serde(default)]
         scope: Option<String>,
@@ -2525,6 +2525,10 @@ pub struct Daemon {
     /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
     /// in `app.rs` turns it into at most one spoken notice per turn.
     pub provider_wait: RwSignal<Option<(String, u64)>>,
+    /// What the open chat waits for while no provider can serve it.
+    pub turn_waiting: RwSignal<TurnWaiting>,
+    /// What the daemon is still to hear about the model of the open chat.
+    pub chat_model: RwSignal<ChatModel>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -3067,6 +3071,8 @@ impl Daemon {
             active_turn_id: RwSignal::new(None),
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
+            turn_waiting: RwSignal::default(),
+            chat_model: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3170,6 +3176,8 @@ impl Daemon {
             active_turn_id: RwSignal::new(None),
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
+            turn_waiting: RwSignal::default(),
+            chat_model: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3695,6 +3703,8 @@ impl Daemon {
                             .provider_wait
                             .set(Some((turn_id.clone(), *elapsed_s)));
                     }
+                    let evt = daemon.hear_turn_waiting(evt);
+                    daemon.hear_chat_model(&evt);
                     if let AgentEvent::TurnStarted { turn_id, .. } = &evt {
                         daemon.hears_of(std::slice::from_ref(turn_id), true);
                     }
@@ -4380,10 +4390,11 @@ impl Daemon {
     }
 
     /// Send the oldest queued prompt if the session is free. A no-op while a
-    /// turn streams, the last message has no answer yet, a busy-retry timer is
-    /// pending, or the queue is empty.
+    /// turn streams or waits for a provider, the last message has no answer yet, a
+    /// busy-retry timer is pending, or the queue is empty.
     fn drain_queued_prompt(&self) {
         if self.streaming.get_untracked()
+            || self.turn_waiting.with_untracked(TurnWaiting::is_on)
             || self.queue_retry_pending.get_untracked()
             || self.unsent_untracked().is_some()
         {
@@ -4419,10 +4430,11 @@ impl Daemon {
     /// shell calls this once at mount; it does nothing until something is
     /// queued.
     pub fn install_queue_drain(&self) {
-        let streaming = self.streaming;
+        let (streaming, waiting) = (self.streaming, self.turn_waiting);
         let daemon = self.clone();
         Effect::new(move |_| {
-            if !streaming.get() && daemon.unsent_here().is_none() {
+            let idle = !streaming.get() && !waiting.with(TurnWaiting::is_on);
+            if idle && daemon.unsent_here().is_none() {
                 daemon.drain_queued_prompt();
             }
         });
@@ -5156,14 +5168,19 @@ impl Daemon {
         }
     }
 
-    /// Set the per-turn model override (OCEAN-79). Unlike [`set_model`] (a
-    /// global `POST /v1/model` swap), this only sets the next turn's `model_id`
-    /// and never mutates the daemon's global model. Pass `None` to clear and use
+    /// Set the model of the composer (OCEAN-79). Unlike [`set_model`] (a global
+    /// `POST /v1/model` swap), it goes along with each message as `model_id` and
+    /// never mutates the daemon's global model. `chat_model.rs` tells the daemon
+    /// when the open chat itself needs the choice. Pass `None` to clear and use
     /// the daemon default. Persisted so the choice survives reload.
     pub fn set_model_override(&self, id: Option<String>) {
         self.model_override.set(id.clone());
+        self.chat_model.set(ChatModel::chosen());
         match id {
-            Some(id) => persist_model_override(&id),
+            Some(id) => {
+                persist_model_override(&id);
+                self.go_on(Some(&id));
+            }
             None => clear_persisted_model_override(),
         }
     }
@@ -5368,7 +5385,7 @@ impl Daemon {
         }
     }
 
-    fn select_session_state(&self, id: &str, title: String) {
+    pub(crate) fn select_session_state(&self, id: &str, title: String) {
         self.clear_transcript();
         self.turns
             .update(|turns| turns.extend(self.outbox.display(id).map(Turn::user)));
@@ -5380,6 +5397,8 @@ impl Daemon {
         self.pinned_widgets.set(Vec::new());
         self.pending_images.set(Vec::new());
         self.clear_queued_prompts();
+        self.leave_turn_waiting();
+        self.chat_model.set(ChatModel::default());
         // TASK-69: clear permission cards/tombstones and advance the epoch so an
         // in-flight publisher for the session we're leaving is superseded (shared
         // with new-session + strict-resume via one helper — codex HOLD on af82ee8).
@@ -5417,6 +5436,7 @@ impl Daemon {
     /// Stop state. Session switching never enters a client-side detail
     /// quarantine or requires a manual refresh.
     async fn recover_session_projection(&self, id: &str, generation: u64) -> Result<(), String> {
+        self.fetch_turn_waiting(id);
         self.recover_session_projection_with(
             id,
             generation,
@@ -5770,6 +5790,8 @@ impl Daemon {
         self.pinned_widgets.set(Vec::new());
         self.pending_images.set(Vec::new());
         self.clear_queued_prompts();
+        self.leave_turn_waiting();
+        self.chat_model.set(ChatModel::default());
         // TASK-69: clear permission cards/tombstones and advance the epoch so an
         // in-flight publisher for the session we're leaving is superseded (shared
         // with new-session + strict-resume via one helper — codex HOLD on af82ee8).
@@ -7548,6 +7570,13 @@ fn apply_event(
                 }
             });
         }
+        AgentEvent::Extension {
+            extension, payload, ..
+        } if extension == "ocean.local_only" => {
+            if let Some(text) = payload["text"].as_str() {
+                status.set(text.to_owned());
+            }
+        }
         AgentEvent::Extension { extension, .. } => {
             // Extension frames carry no transcript state, so there is nothing
             // to reduce into turns — log and move on. Longhouse (council)
@@ -8282,7 +8311,8 @@ pub(crate) fn concise_error(err: &str) -> String {
     // (1) Lift the provider message out of an embedded JSON object. The blob is
     //     wrapped in prose like `... (status 401): { "error": { ... } }`, so
     //     parse the substring from the first '{' to the last '}' and read
-    //     `error.message` (falling back to a top-level `message`).
+    //     `error.message` (falling back to a top-level `message`, and to the
+    //     daemon's own `error`, which is a sentence).
     let extracted: Option<String> = (|| {
         let start = err.find('{')?;
         let end = err.rfind('}')?;
@@ -8294,6 +8324,7 @@ pub(crate) fn concise_error(err: &str) -> String {
             .get("error")
             .and_then(|e| e.get("message"))
             .or_else(|| value.get("message"))
+            .or_else(|| value.get("error"))
             .and_then(|m| m.as_str())
             .map(str::to_string)
     })();
@@ -9704,6 +9735,7 @@ mod tests {
                 cache_write_tokens: Some(512),
                 total_tokens: Some(862),
                 tokens_per_second: Some(500.0),
+                stop_reason: None,
             },
         );
         assert_eq!(
@@ -9732,6 +9764,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: Some(1_530),
                 tokens_per_second: Some(300.0),
+                stop_reason: None,
             },
         );
 
@@ -9761,6 +9794,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: Some(40.0),
+                stop_reason: None,
             },
         );
         assert_eq!(
@@ -9874,6 +9908,7 @@ mod tests {
             cache_write_tokens: None,
             total_tokens: None,
             tokens_per_second: None,
+            stop_reason: None,
         }
     }
 
@@ -10074,6 +10109,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
     }
@@ -10364,6 +10400,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
     }
@@ -15802,6 +15839,7 @@ mod tests {
                 cache_write_tokens: None,
                 total_tokens: None,
                 tokens_per_second: None,
+                stop_reason: None,
             },
         );
 
@@ -16507,6 +16545,10 @@ mod tests {
             "retry pending"
         );
         daemon.queue_retry_pending.set(false);
+        daemon.turn_waiting.set(TurnWaiting::for_test());
+        daemon.drain_queued_prompt();
+        assert_eq!(daemon.queued_prompts.get_untracked().len(), 1, "waiting");
+        daemon.turn_waiting.set(TurnWaiting::default());
         daemon.outbox.begin(first_message());
         daemon.drain_queued_prompt();
         assert_eq!(

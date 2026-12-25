@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use ocean_agent::Settings;
 use ocean_store::places::{self, Places};
 use ocean_store::snapshot::{finished, last_check, refuse_unfinished_restore};
+use ocean_store::storage::{self, Space, GB, LOW_DISK};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -150,7 +151,10 @@ fn local() -> Result<Vec<Finding>> {
         logins(),
         databases(&places.config),
     ];
-    findings.extend(settings(&places));
+    let settings = Settings::at_next_start(&places.config, &places.state);
+    findings.extend(problems(&places, &settings));
+    let limit = settings.config.storage.as_ref();
+    findings.extend(space(&places, limit.map(|limit| limit.limit_bytes())));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     findings.extend(jobs::check());
     Ok(findings)
@@ -304,27 +308,81 @@ fn updater_state(state: &Value) -> Finding {
 
 fn disk(places: &Places) -> Finding {
     const CHECK: &str = "disk";
-    let free = |folder: &Path| {
-        let there = folder.ancestors().find(|folder| folder.exists());
-        fs2::available_space(there.unwrap_or(folder))
-    };
-    let least = free(&places.config).and_then(|config| Ok(config.min(free(&places.state)?)));
-    match least {
-        Ok(free) => space(free),
+    match storage::free_space(places) {
+        Ok(free) => free_space(free),
         Err(error) => warn(CHECK, error.to_string(), "look at the disk"),
     }
 }
 
-fn space(free: u64) -> Finding {
+fn free_space(free: u64) -> Finding {
     const CHECK: &str = "disk";
-    const GB: u64 = 1_000_000_000;
-    let message = format!("{:.1} GB free", free as f64 / GB as f64);
+    const FIX: &str = "delete what you do not need. The lines `space` name what is Ocean's";
+    let message = format!("{} free", size(free));
     if free < GB {
-        fail(CHECK, message, "delete what you do not need, soon")
-    } else if free < 5 * GB {
-        warn(CHECK, message, "delete what you do not need")
+        fail(CHECK, message, FIX)
+    } else if free < LOW_DISK {
+        let message = format!("{message}, so only one copy a day is made");
+        warn(CHECK, message, FIX)
     } else {
         ok(CHECK, message)
+    }
+}
+
+/// Everything that takes up space for Ocean, with what deletes it.
+fn space(places: &Places, limit: Option<u64>) -> Vec<Finding> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let spaces = storage::measure(places, home.as_deref(), &mut || true).unwrap_or_default();
+    let mut findings = vec![limited(storage::limited(&spaces), limit)];
+    findings.extend(spaces.iter().map(part));
+    findings
+}
+
+fn limited(used: u64, limit: Option<u64>) -> Finding {
+    const CHECK: &str = "space";
+    let message = format!("{} for what Ocean deletes by itself", size(used));
+    let Some(limit) = limit else {
+        return ok(CHECK, format!("{message}, without a limit"));
+    };
+    let message = format!("{message}, of {} at most", size(limit));
+    if used > limit {
+        warn(
+            CHECK,
+            message,
+            "wait for the daemon, which makes room every hour. What stays is in use, is \
+             less than an hour old or has not been read. `limit_gb` in `[storage]` of \
+             ocean.toml raises the limit",
+        )
+    } else {
+        ok(CHECK, message)
+    }
+}
+
+fn part(space: &Space) -> Finding {
+    let Space {
+        what,
+        deleted_by,
+        bytes,
+        place,
+        ..
+    } = space;
+    ok(
+        "space",
+        format!(
+            "{} for {what}, in {}, deleted by {deleted_by}",
+            size(*bytes),
+            place.display()
+        ),
+    )
+}
+
+fn size(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    if bytes < 1e5 {
+        format!("{:.0} kB", bytes / 1e3)
+    } else if bytes < 1e8 {
+        format!("{:.1} MB", bytes / 1e6)
+    } else {
+        format!("{:.1} GB", bytes / 1e9)
     }
 }
 
@@ -358,7 +416,9 @@ fn copies(places: &Places) -> Finding {
             format!("see `last-check` in {}", places.copies.display()),
         );
     }
-    if Utc::now() - last.time > TimeDelta::hours(1) {
+    let disk_is_low = storage::free_space(places).is_ok_and(|free| free < LOW_DISK);
+    let allowed = if disk_is_low { 25 } else { 1 };
+    if Utc::now() - last.time > TimeDelta::hours(allowed) {
         return warn(CHECK, message, "start the daemon, which makes them");
     }
     ok(CHECK, message)
@@ -381,9 +441,9 @@ fn logins() -> Finding {
 }
 
 /// What a daemon that starts now would leave out. No finding quotes the file.
-fn settings(places: &Places) -> Vec<Finding> {
+fn problems(places: &Places, settings: &Settings) -> Vec<Finding> {
     const CHECK: &str = "settings";
-    let problems = Settings::at_next_start(&places.config, &places.state).problems;
+    let problems = &settings.problems;
     if problems.is_empty() {
         return vec![ok(CHECK, "ocean.toml is correct or not there")];
     }
@@ -533,8 +593,23 @@ mod tests {
 
     #[test]
     fn a_full_disk_is_seen_in_time() {
-        assert_eq!(space(900_000_000).status, Status::Fail);
-        assert_eq!(space(4_900_000_000).status, Status::Warn);
-        assert_eq!(space(5_100_000_000), ok("disk", "5.1 GB free"));
+        assert_eq!(free_space(900_000_000).status, Status::Fail);
+        let low = free_space(4_900_000_000);
+        assert_eq!(low.status, Status::Warn);
+        assert_eq!(low.message, "4.9 GB free, so only one copy a day is made");
+        assert_eq!(free_space(5_100_000_000), ok("disk", "5.1 GB free"));
+    }
+
+    #[test]
+    fn a_reached_limit_is_a_warning_and_none_is_not() {
+        let below = limited(9_000_000_000, Some(10_000_000_000));
+        let expected = "9.0 GB for what Ocean deletes by itself, of 10.0 GB at most";
+        assert_eq!(below, ok("space", expected));
+        let over = limited(10_100_000_000, Some(10_000_000_000));
+        assert_eq!(over.status, Status::Warn);
+        assert!(over.fix.unwrap().contains("limit_gb"));
+        assert_eq!(limited(u64::MAX, None).status, Status::Ok);
+        let sizes = [4_096, 2_000_000, 600_000_000].map(size);
+        assert_eq!(sizes, ["4 kB", "2.0 MB", "0.6 GB"]);
     }
 }

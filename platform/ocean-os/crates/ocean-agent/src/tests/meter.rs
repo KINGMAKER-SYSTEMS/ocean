@@ -89,7 +89,7 @@ async fn every_request_names_its_turn_its_purpose_and_the_login_that_was_asked()
 
     let model = "openai-codex/gpt-6-astra";
     let advisor = Asker::new(Purpose::Advisor);
-    let advice = runtime.complete_once(model, "", "advise", advisor.clone());
+    let advice = runtime.complete_once(model, "", "advise", false, advisor.clone());
     advice.await.unwrap();
     let (chat, _) = seeded_session(&runtime, (0..30).map(|_| big_user(600)).collect());
     let compacted = runtime.compact_session(chat).await.unwrap();

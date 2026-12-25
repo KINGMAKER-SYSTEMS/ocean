@@ -69,7 +69,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   the turn's state and its result, never a token. `body` has the request, and is
   the right to run it: `start` keeps it only for a turn that may be resumed,
   `resume` uses it up, and `finish` clears it. `cancel_ms` says that the message was
-  asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
+  asked to stop, and `resume` leaves such a row alone. A `waiting` row with
+  `not_before_ms` waits for a provider and has the queries of its own in
+  `src/session_messages/provider_waits.rs`; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
   there, and the running ones are returned for the daemon to tell. Opening the
@@ -97,7 +99,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Opening the store never lowers the number.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page
-  limit. Missing preferences and legacy bodies default to unarchived.
+  limit. Missing preferences and legacy bodies default to unarchived. An older Ocean
+  refuses a body with a field that it does not know, so a new preference gets a table
+  of its own, as `room_local_only` has (`src/room_local_only.rs`).
 - `rooms`, `participants`, `messages` — durable rooms, rosters and transcripts.
   `messages.attachment_id` is nullable; migration preserves existing rows.
 - `room_agent_owners` records local attribution; `room_local_roles` separately
@@ -238,6 +242,9 @@ out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says
 before #2694 refuse the whole copy. So a new item waits until none of those is
 in use; `needs-you-seen.json` does.
 
+- `remove_before` makes room when the limit for disk space is reached. It never removes
+  the newest copy. It works on a full disk, also on APFS, where nothing can be renamed
+  then: there a copy loses its list first, so that nobody restores half of it.
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.
 - Chats are replaced by a rename, so size and time come from the open file.
@@ -255,6 +262,16 @@ in use; `needs-you-seen.json` does.
 - `snapshot/second_disk.rs` writes to a disk that may not protect its files. A new
   table with a credential must be added to `remove_keys` there.
 - Verify with `cargo test --locked -p ocean-store --lib snapshot`.
+
+### Disk space (`src/storage.rs`)
+
+`measure` walks everything that belongs to one Ocean and gives each byte to one
+`Part`, with what deletes it and whether the daemon's limit counts it. Whatever is in
+the config or state folder without a `Part` of its own is `Other`; give a new kind of
+data a `Part` when it can grow. It only reads: the daemon's `storage.rs` deletes, and
+only through the clean-up of each part. `ocean doctor` calls it without a daemon. A
+part that a person made is never `limited`. Verify with
+`cargo test --locked -p ocean-store --lib storage`.
 
 ### Load-bearing invariants
 

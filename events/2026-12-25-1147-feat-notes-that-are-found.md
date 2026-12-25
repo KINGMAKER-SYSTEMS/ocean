@@ -1,0 +1,8 @@
+time:      [11:47] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/notes-that-are-found
+type:      [feature-request]
+area:      [backend]
+
+A search in the saved notes finds them, and a new note no longer changes the system prompt. `recall` looked for the whole question as one string, so a question of several words found nothing, and the ten newest notes stood in every system prompt, so that each new one cost the provider's cache. Now any word of the question matches, in any form, and notes with more of them come first; the words are in an FTS5 table that triggers keep, so what an older Ocean writes is found too. A note belongs to the project of the chat, which every working copy of a repository shares, or with `personal: true` to the operator, where all older notes stay. A repository keeps the notes that it could use when its `origin` changes or when it is registered, by the age and number of its Git folder, and no other project gets to see them. Ocean writes down which chat, client and commit a note comes from. The same text is saved once, and one that is nearly the same names the note to edit. The first message of a chat tells up to five notes that fit, in the block of the skill hints, as information and not as orders. A note that nobody used for 180 days, or that names a file that is gone, comes last and says "check this". Rooms read and write only their own notes, as before. All of this uses one open store on threads that may wait. With 115 invented notes, 20 of 20 questions found their note among the first five in 0.4 ms each, and with 5,000 in 4 ms; as one string none did.
+_________________________________________________________________________________

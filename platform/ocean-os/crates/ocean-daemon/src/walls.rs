@@ -53,8 +53,8 @@ impl Recording {
 }
 
 impl Recorder {
-    /// `None` when the owner did not ask for it. `port` is the daemon's own.
-    pub(crate) fn new(settings: &Settings, config: &Path, port: u16) -> Option<Self> {
+    /// `None` when the owner did not ask for it. `ports` are the daemon's own.
+    pub(crate) fn new(settings: &Settings, config: &Path, ports: Vec<u16>) -> Option<Self> {
         if settings.config.walls.factory == Walls::Off {
             return None;
         }
@@ -78,7 +78,7 @@ impl Recorder {
             logins: vec![guards, places::skills(config), places::agents(config)],
             private: crate::filesystem::own_folders(),
             network: Network::Open,
-            closed_ports: vec![port, AGENTSWORLD, SCCACHE],
+            closed_ports: [ports, vec![AGENTSWORLD, SCCACHE]].concat(),
             // Several Oceans can run on one computer, and all read the same log.
             tag: folder.file_name()?.to_string_lossy().into_owned(),
         };

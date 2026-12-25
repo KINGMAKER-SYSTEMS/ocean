@@ -15,7 +15,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-fs2.workspace = true
 ocean-agent.workspace = true
 ocean-agent-sdk.workspace = true
 ocean-core.workspace = true

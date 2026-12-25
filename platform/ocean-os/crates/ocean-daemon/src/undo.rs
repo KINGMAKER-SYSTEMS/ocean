@@ -97,7 +97,14 @@ pub(crate) async fn undo(
         return refuse(StatusCode::CONFLICT, busy);
     };
     // Goes on when the client hangs up: half an undo helps nobody.
-    let work = tokio::spawn(async move { state.runtime.undo_with_lease(&lease, &request).await });
+    let work = tokio::spawn(async move {
+        let done = state.runtime.undo_with_lease(&lease, &request).await;
+        if request.digest.is_some() && matches!(done, Ok(Some(_))) {
+            // What the person took back must not go on by itself.
+            state.session_messages.replace_wait(session).await;
+        }
+        done
+    });
     let done = work.await;
     answer(
         session,

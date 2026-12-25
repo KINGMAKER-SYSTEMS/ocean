@@ -32,6 +32,8 @@ thread_local! {
     static SAVES: Cell<u32> = const { Cell::new(0) };
     /// How often the time for all loads was over.
     static TIMES: Cell<u32> = const { Cell::new(0) };
+    /// The chats that Ocean was prepared for, each with the posts under way.
+    static PREPARED: RefCell<Vec<(String, usize)>> = RefCell::default();
 }
 
 /// The storage of a tab, for a test without a browser.
@@ -161,6 +163,12 @@ impl Wire for Net {
     async fn starts_once(&self) -> Option<bool> {
         let (_, health) = call(What::Health, || false).await?;
         starts_once(&health)
+    }
+
+    async fn prepare(&self, chat: &str) {
+        let is_post = |call: &&Call| matches!(call.what, What::Post(_));
+        let posts = CALLS.with_borrow(|calls| calls.iter().filter(is_post).count());
+        PREPARED.with_borrow_mut(|all| all.push((chat.into(), posts)));
     }
 
     async fn post(&self, body: String) -> Reply {
@@ -821,6 +829,28 @@ fn a_message_that_ocean_has_stopped_goes_again_as_a_new_one() {
     world.answer("post");
     world.end();
     assert_eq!(world.states(), ["cancelled", "running"]);
+}
+
+/// The model that somebody chose for the chat has to be saved when the message comes.
+#[test]
+fn ocean_is_prepared_before_each_try() {
+    PREPARED.with_borrow_mut(Vec::clear);
+    let prepared = || PREPARED.with_borrow(Vec::clone);
+    let first = ("s1".to_owned(), 0);
+    let mut world = World::sending();
+    assert!(prepared().is_empty(), "nobody has answered yet");
+    world.answer("health");
+    assert_eq!(
+        (world.waits_for(), prepared()),
+        (vec!["post"], vec![first.clone()])
+    );
+    world.lose("post");
+    world.end();
+    let tries = prepared();
+    assert!(
+        tries.len() > 1 && tries.iter().all(|it| *it == first),
+        "{tries:?}"
+    );
 }
 
 #[test]
