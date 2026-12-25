@@ -136,7 +136,7 @@ This creates value without allowing Longhouse to perform local side effects.
 
 ## Skill Librarian
 
-Longhouse indexes and queries (implemented — `ocean-longhouse/src/prepare.rs`):
+Longhouse indexes and queries (implemented — `ocean-skills/src/prepare.rs`):
 
 - `skills/**` in the config folder in use, `~/.config/ocean-rs` by default —
   Ocean's native user skill pack library (either format below;

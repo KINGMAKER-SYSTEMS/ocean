@@ -50,7 +50,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::prepare::{SkillIndex, TurnBrief};
+use ocean_skills::{SkillIndex, TurnBrief};
 
 /// How many skills an assembled spec carries by default. Matches the librarian's
 /// "3–7 compact briefs" guidance (`docs/LONGHOUSE.md` line 136) at its low end —
@@ -411,7 +411,7 @@ const CAPABILITY_TOOLS: &[(&str, &[&str])] = &[
 /// `"edit"` keyword and silently hand a *review* role file-write tools.
 fn derive_allowed_tools(
     role: &str,
-    ranked: &crate::prepare::TurnPrep,
+    ranked: &ocean_skills::TurnPrep,
     extra_tools: &[String],
 ) -> Vec<String> {
     use std::collections::BTreeSet;
@@ -465,7 +465,7 @@ fn derive_allowed_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prepare::{SkillBrief, SkillSource};
+    use ocean_skills::{SkillBrief, SkillSource};
     use std::path::PathBuf;
 
     fn brief(name: &str, desc: &str) -> SkillBrief {

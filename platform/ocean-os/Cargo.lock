@@ -3824,17 +3824,16 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "ocean-skills",
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "walkdir",
 ]
 
 [[package]]
@@ -4041,6 +4040,19 @@ dependencies = [
  "ocean-walker",
  "regex",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-skills"
+version = "0.1.0"
+dependencies = [
+ "ocean-providers",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "tracing",
+ "walkdir",
 ]
 
 [[package]]

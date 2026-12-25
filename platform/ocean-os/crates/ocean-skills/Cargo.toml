@@ -1,0 +1,27 @@
+[package]
+name = "ocean-skills"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The config folder, for the skill library in it.
+ocean-providers = { path = "../ocean-providers" }
+
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+# Recursive directory scan for the skill index loader (prepare.rs). Already in
+# the dependency tree transitively; pinned here as a direct, intentional dep.
+walkdir = "2"
+# Real YAML for skill/workflow frontmatter (prepare.rs). Block scalars
+# (`description: >-`, the usual form for long descriptions) must load as their
+# text, not the literal `>-`. Already in the workspace lockfile via
+# ocean-context; pinned here as a direct, intentional dep.
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -2956,7 +2956,7 @@ mod tests {
 
     /// Smoke test against the operator's real `~/.spawner` / `~/.codex` skill
     /// libraries. `#[ignore]`d so CI (which has no home skills) stays green; run
-    /// locally with `cargo test -p ocean-longhouse -- --ignored real_skill`.
+    /// locally with `cargo test -p ocean-skills -- --ignored real_skill`.
     #[test]
     #[ignore = "depends on the host machine's real skill libraries"]
     fn real_skill_libraries_parse() {

@@ -28,6 +28,7 @@ TUI / CLI / ACP / Ocean Surface
         +-- ocean-store -------------- durable local rooms
         +-- ocean-memory ------------- local typed memory
         +-- ocean-longhouse ---------- council/quorum/title coordination
+        +-- ocean-skills ------------- skill and workflow lists, choice for a prompt
         `-- ocean-browser/ocean-call - legacy browser (default-off feature) and optional call capabilities
 ```
 
