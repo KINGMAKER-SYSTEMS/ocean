@@ -375,6 +375,16 @@ mod tests {
         }
     }
 
+    /// The others only touch the remote box, or a file outside the project.
+    #[tokio::test]
+    async fn only_fetch_writes_into_a_local_project() {
+        let provider = OffshoreProvider::new((*test_ctx().cfg).clone());
+        let tools = provider.tools(&SessionContext::default()).await;
+        let writers = tools.iter().filter(|tool| tool.writes_files());
+        let writers: Vec<&str> = writers.map(|tool| tool.name()).collect();
+        assert_eq!(writers, ["offshore_fetch"]);
+    }
+
     #[tokio::test]
     async fn provider_binds_the_turn_session_cwd_into_the_offshore_fetch_tool() {
         let provider = OffshoreProvider::new((*test_ctx().cfg).clone());

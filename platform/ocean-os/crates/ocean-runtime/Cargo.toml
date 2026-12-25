@@ -16,6 +16,7 @@ path = "src/lib.rs"
 ocean-minimizer.workspace = true
 ocean-ast = { path = "../ocean-ast" }
 ocean-search = { path = "../ocean-search" }
+ocean-spawn = { path = "../ocean-spawn" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
@@ -47,6 +48,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 unicode-width = "0.2"
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# An undo writes into a project without going through a link.
+rustix = { version = "1.1.4", features = ["fs"] }
 
 [features]
 default = []

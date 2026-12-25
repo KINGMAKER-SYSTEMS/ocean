@@ -59,10 +59,10 @@ jobs:
         run: cargo test --locked -p ocean-tui
       - name: Test daemon
         run: cargo test --locked -p ocean-daemon
-      # One command for the four crates, so the dependencies they share compile
+      # One command for the five crates, so the dependencies they share compile
       # for one feature set instead of once per crate.
-      - name: Test agent, runtime, protocol and providers
-        run: cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers
+      - name: Test agent, runtime, protocol, providers and program starter
+        run: cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers -p ocean-spawn
       # Its safety rules, and a limit on its own time per step.
       - name: Test computer control
         run: cargo test --locked -p ocean-hands

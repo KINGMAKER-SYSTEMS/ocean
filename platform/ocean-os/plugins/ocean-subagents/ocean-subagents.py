@@ -90,6 +90,7 @@ TOOLS = [
     {
         "name": "spawn",
         "description": "Start a bounded Ocean subagent in a new durable child session. Returns immediately with run_id, turn_id, and session_id. Use status or wait to collect its result.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -111,6 +112,7 @@ TOOLS = [
     {
         "name": "status",
         "description": "Refresh one Ocean subagent from daemon request/session truth and return its status and result when complete. Status lost means the daemon no longer tracks the turn; output is then whatever the child wrote in that turn.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {"run_id": {"type": "string"}},
@@ -120,6 +122,7 @@ TOOLS = [
     {
         "name": "wait",
         "description": "Wait up to 20 seconds for one Ocean subagent, then return its current status and result. Returns early when the run finishes or raises a permission prompt not yet reported. Call again when still running.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -132,6 +135,7 @@ TOOLS = [
     {
         "name": "send",
         "description": "Send a follow-up task to a finished Ocean subagent's existing durable session (completed, failed, cancelled, or lost). Returns immediately with the new turn id.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -144,6 +148,7 @@ TOOLS = [
     {
         "name": "permissions",
         "description": "List pending permission requests for one Ocean subagent. Inspect these before calling decide.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {"run_id": {"type": "string"}},
@@ -153,6 +158,7 @@ TOOLS = [
     {
         "name": "decide",
         "description": "Resolve one pending child permission after operator review. The permission must belong to this run and expected_tool must match daemon truth.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -168,6 +174,7 @@ TOOLS = [
     {
         "name": "cancel",
         "description": "Cancel the active turn for an Ocean subagent run.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {"run_id": {"type": "string"}},
@@ -177,6 +184,7 @@ TOOLS = [
     {
         "name": "list",
         "description": "List Ocean subagent runs persisted by this plugin, newest first.",
+        "writesFiles": False,
         "inputSchema": {
             "type": "object",
             "properties": {"active_only": {"type": "boolean"}},
@@ -859,7 +867,8 @@ class DaemonClient:
 
     def session_detail(self, session_id: str) -> dict[str, Any]:
         quoted = urllib.parse.quote(session_id, safe="")
-        session = self.request("GET", f"/v1/sessions/{quoted}").get("session")
+        # The newest messages are enough, and a long session is many MB.
+        session = self.request("GET", f"/v1/sessions/{quoted}?limit=200").get("session")
         return session if isinstance(session, dict) else {}
 
     def worker_agent(self) -> dict[str, Any]:

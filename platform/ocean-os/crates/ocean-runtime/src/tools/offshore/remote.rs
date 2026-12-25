@@ -85,6 +85,9 @@ impl AgentTool for OffshoreDispatchTool {
     fn requires_permission(&self) -> bool {
         true
     }
+    fn writes_files(&self) -> bool {
+        false
+    }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let cwd = args
             .get("cwd")
@@ -272,6 +275,9 @@ impl AgentTool for OffshoreCancelTool {
     }
     fn requires_permission(&self) -> bool {
         true
+    }
+    fn writes_files(&self) -> bool {
+        false
     }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let request_id = args

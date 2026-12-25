@@ -49,6 +49,10 @@ impl AgentTool for TodoTool {
     fn description(&self) -> &str {
         "Track tasks in memory for the bound session (or one unbound agent run). action ∈ {add, complete, list, clear}. add expects authoritative 'text' and may include a concise imperative 'title' (3–7 words, at most 36 display cells); complete expects 'index' (1-based)."
     }
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

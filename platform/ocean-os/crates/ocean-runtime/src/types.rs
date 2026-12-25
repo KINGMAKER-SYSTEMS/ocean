@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use ocean_protocol::{Content, Message, Model, Provider, StreamOptions, ThinkingLevel, Tool};
 use serde_json::Value;
 
+use crate::progress::ToolProgress;
 use crate::tool_files::ToolFile;
 
 /// Process-wide monotonic id for committed file mutations. Every
@@ -393,6 +394,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn concurrency(&self) -> Concurrency {
         Concurrency::Exclusive
     }
+    /// Whether a call may write files of the project itself. The undo record takes
+    /// what changes there during such a call for its work, so a tool that only
+    /// waits or keeps its data elsewhere says no.
+    fn writes_files(&self) -> bool {
+        self.concurrency() == Concurrency::Exclusive
+    }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         default_tool_timeout()
@@ -400,10 +407,9 @@ pub trait AgentTool: Send + Sync + Any {
 
     async fn execute(&self, tool_call_id: &str, args: Value) -> Result<AgentToolResult, String>;
 
-    /// The agent loop's single execution entry point. The default runs
-    /// [`AgentTool::execute`] and attaches no provider projection; only the
-    /// runtime's output-economy wrapper overrides it. Callers outside the loop
-    /// should keep using `execute`.
+    /// [`AgentTool::execute`], and maybe a provider projection. The default
+    /// attaches none; only the runtime's output-economy wrapper overrides it.
+    /// Callers outside the loop should keep using `execute`.
     async fn execute_for_run(
         &self,
         tool_call_id: &str,
@@ -412,6 +418,18 @@ pub trait AgentTool: Send + Sync + Any {
         self.execute(tool_call_id, args)
             .await
             .map(ToolExecutionResult::plain)
+    }
+
+    /// The agent loop's single execution entry point. A tool that takes a while and
+    /// prints something overrides this to report it to `progress` as well. Reports
+    /// are only shown while the call runs; the result must have everything.
+    async fn execute_reporting(
+        &self,
+        tool_call_id: &str,
+        args: Value,
+        _progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
+        self.execute_for_run(tool_call_id, args).await
     }
 }
 
@@ -568,6 +586,12 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// Records what each tool that may write files, and each launch of an outside
+    /// program, changes in the project. The edit tools name their files
+    /// only when it is also their [`SessionContext::mutation_sink`].
+    ///
+    /// [`SessionContext::mutation_sink`]: crate::SessionContext::mutation_sink
+    pub undo: Option<Arc<crate::undo::Recorder>>,
 }
 
 impl AgentConfig {
@@ -594,6 +618,7 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            undo: None,
         }
     }
 
@@ -786,6 +811,14 @@ pub enum AgentEvent {
         tool_name: String,
         args: Value,
     },
+    /// What a running tool printed, only to be shown until its result is there.
+    /// `offset` counts the bytes of `chunk`s sent before this one for the call.
+    ToolOutput {
+        session_id: Option<String>,
+        tool_call_id: String,
+        offset: u64,
+        chunk: String,
+    },
     ToolExecutionEnd {
         session_id: Option<String>,
         tool_call_id: String,
@@ -917,6 +950,7 @@ impl AgentEvent {
             AgentEvent::TextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
+            | AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolExecutionEnd { .. }
             | AgentEvent::PermissionDenied { .. }
             | AgentEvent::ModelRerouted { .. }
@@ -957,6 +991,7 @@ impl AgentEvent {
             | AgentEvent::TextDelta { session_id, .. }
             | AgentEvent::ThinkingDelta { session_id, .. }
             | AgentEvent::ToolExecutionStart { session_id, .. }
+            | AgentEvent::ToolOutput { session_id, .. }
             | AgentEvent::ToolExecutionEnd { session_id, .. }
             | AgentEvent::PermissionDenied { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
@@ -1021,6 +1056,12 @@ mod tests {
             AgentEvent::TextDelta {
                 session_id: None,
                 delta: "d".into(),
+            },
+            AgentEvent::ToolOutput {
+                session_id: None,
+                tool_call_id: "c".into(),
+                offset: 0,
+                chunk: "o".into(),
             },
             AgentEvent::ToolExecutionEnd {
                 session_id: None,

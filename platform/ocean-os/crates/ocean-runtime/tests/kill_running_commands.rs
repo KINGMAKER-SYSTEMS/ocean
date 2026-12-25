@@ -1,12 +1,10 @@
 //! Alone in its file, because no command starts in its process afterwards.
 #![cfg(unix)]
 
-use std::{path::Path, time::Duration};
+use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
-use ocean_runtime::{
-    tools::bash::{kill_running_commands, BashTool},
-    types::AgentTool,
-};
+use ocean_runtime::{tools::bash::BashTool, types::AgentTool, undo::UndoStore, ToolProgress};
+use ocean_spawn::kill_running_commands;
 use serde_json::json;
 
 /// The process id that a command has written to `file`.
@@ -25,13 +23,30 @@ fn runs(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// Puts a `git` first that writes its process id to `folder` and takes a minute.
+fn use_a_slow_git(folder: &Path) {
+    let programs = folder.join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    let git = programs.join("git");
+    let pid = folder.join("git").display().to_string();
+    let script = format!("#!/bin/sh\necho $$ > '{pid}'\nexec sleep 60\n");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, PermissionsExt::from_mode(0o700)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    std::env::set_var("PATH", format!("{}:{path}", programs.display()));
+}
+
 /// Turns go on while the process ends, each with one command after the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_that_ends_takes_its_commands_along_and_starts_no_more() {
     let folder = tempfile::tempdir().unwrap();
+    use_a_slow_git(folder.path());
     let run = |command: String| {
         let tool = BashTool::for_cwd(folder.path().to_owned());
-        async move { tool.execute("", json!({ "command": command })).await }
+        let command = json!({ "command": command });
+        // This is what the agent loop calls.
+        let progress = ToolProgress::default();
+        async move { tool.execute_reporting("", command, progress).await }
     };
     run("sleep 60 > /dev/null 2>&1 & echo $! > server".into())
         .await
@@ -62,6 +77,11 @@ async fn a_process_that_ends_takes_its_commands_along_and_starts_no_more() {
         pid_in(&folder.path().join(format!("quick-{turn}"))).await;
     }
     let server = pid_in(&folder.path().join("server")).await;
+    // What `/rewind` needs is copied before a step, and that Git is at work.
+    let project = folder.path().to_owned();
+    let store = UndoStore::open(&project.join("undo"), &project, &[]).unwrap();
+    let copy = tokio::spawn(async move { store.snapshot(&project).await });
+    waited_for.push(pid_in(&folder.path().join("git")).await);
 
     kill_running_commands();
 
@@ -71,6 +91,7 @@ async fn a_process_that_ends_takes_its_commands_along_and_starts_no_more() {
     assert_eq!(last, (0..6).map(quick).collect::<Vec<_>>());
     assert!(!folder.path().join("late").exists());
     assert!(turns.iter().all(|turn| !turn.is_finished()));
+    assert!(!copy.is_finished(), "the step would come next");
     assert!(waited_for.into_iter().all(|pid| !runs(pid)));
     assert!(runs(server), "what runs in the background goes on");
     // SAFETY: the test has started this process.

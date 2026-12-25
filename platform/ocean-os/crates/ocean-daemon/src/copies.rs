@@ -172,7 +172,7 @@ fn open() -> Result<Copies> {
 /// named after projects, and one of those can be called `shop.env`.
 fn can_hold_a_key(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    crate::filesystem::is_private_path(path)
+    ocean_runtime::private_files::is_private_path(path)
         || name.to_ascii_lowercase().ends_with(".env")
         || name == ".git"
 }

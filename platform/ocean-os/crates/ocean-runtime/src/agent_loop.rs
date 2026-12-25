@@ -13,17 +13,19 @@ use ocean_protocol::{
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio::task::unconstrained;
 use tracing::{instrument, Instrument};
 
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
+use crate::progress::ToolProgress;
 use crate::request_measure::RequestMeasure;
 use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, ToolSideEffect, WaitPhase,
+    RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -903,6 +905,7 @@ pub async fn run_agent_with_history(
 
         turn += 1;
         approve_native_relaunch(config, turn).await?;
+        let _outside_program = record_outside_program(config).await;
         // Per-round span (OCEAN-274): one `round` under the `agent_loop` span per
         // provider→tools iteration of the turn. The provider call and each tool
         // execution below are entered as children of this span, so the logs read
@@ -1877,19 +1880,39 @@ pub async fn run_agent_with_history(
                 } else {
                     None
                 };
+                let (events, sid) = (&events, &sid);
                 let run = run_one(
                     tool.clone(),
                     id.clone(),
                     name.clone(),
                     args.clone(),
                     &round_span,
+                    move |offset, chunk| {
+                        emit(
+                            events,
+                            AgentEvent::ToolOutput {
+                                session_id: sid.clone(),
+                                tool_call_id: id.clone(),
+                                offset,
+                                chunk,
+                            },
+                        );
+                    },
                 );
+                let may_write = tool.as_ref().is_some_and(|tool| tool.writes_files());
+                let undo = config.undo.clone().filter(|_| may_write);
+                let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {
+                    // Dropped after the tool, however the tool ends.
+                    let recorded = match undo {
+                        Some(undo) => undo.before(&name, &id).await,
+                        None => None,
+                    };
                     let mut outcome = run.await;
                     if let Some(hint) = hint {
                         outcome.content.push(Content::text(hint));
                     }
-                    outcome
+                    (outcome, recorded)
                 });
             }
             // Run the segment with LIVE completion events: each member's End
@@ -1916,7 +1939,9 @@ pub async fn run_agent_with_history(
                     },
                     next = futures::StreamExt::next(&mut in_flight) => next,
                 };
-                let Some((k, outcome)) = next else { break };
+                let Some((k, (outcome, recorded))) = next else {
+                    break;
+                };
                 let Gated::Run { id, name, .. } = &segment[k] else {
                     unreachable!("segment holds only Run entries");
                 };
@@ -1925,6 +1950,7 @@ pub async fn run_agent_with_history(
                 // sink the moment its tool finishes (completion order), before
                 // its transcript row exists.
                 record_mutations(config, &outcome);
+                drop(recorded);
                 outcomes[k] = Some(outcome);
             }
             drop(in_flight);
@@ -2177,6 +2203,20 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
 }
 
+/// An outside program changes files with tools of its own, so everything that
+/// one launch does is recorded as one call. The call ends with the round.
+async fn record_outside_program(config: &AgentConfig) -> Option<crate::undo::OpenCall> {
+    let undo = config.undo.as_ref()?;
+    if config.model.api != "native-cli" {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = cancelled(config) => None,
+        call = undo.before(&config.model.provider, "native-cli") => call,
+    }
+}
+
 /// A tool call after the permission gate: either cleared to run or denied.
 ///
 /// Denied calls carry a ready reason and never execute (no Start/End emitted —
@@ -2247,6 +2287,7 @@ async fn run_one(
     name: String,
     args: Value,
     round_span: &tracing::Span,
+    send: impl FnMut(u64, String),
 ) -> Outcome {
     let tool_span = tracing::info_span!(
         parent: round_span,
@@ -2257,10 +2298,19 @@ async fn run_one(
     match tool {
         Some(tool) => {
             let deadline = tool.execute_timeout(&args);
-            let result = tokio::time::timeout(
-                deadline,
-                tool.execute_for_run(&id, args).instrument(tool_span),
-            )
+            let (progress, reporter) = ToolProgress::new();
+            let call = tool
+                .execute_reporting(&id, args, progress)
+                .instrument(tool_span);
+            let result = tokio::time::timeout(deadline, async {
+                tokio::select! {
+                    // Once there is a result, no piece may follow it.
+                    biased;
+                    result = call => result,
+                    // Otherwise Tokio holds back its timer while the tool is busy.
+                    never = unconstrained(reporter.run(send)) => match never {},
+                }
+            })
             .await
             .unwrap_or_else(|_| {
                 tracing::warn!(tool_name = %name, tool_call_id = %id, ?deadline, "tool execution timed out");
@@ -2425,13 +2475,13 @@ fn emit_outcome_events(
 }
 
 /// Hand every committed code-tool mutation in `outcome` to the turn's
-/// [`MutationSink`](crate::types::MutationSink), in tool completion order.
-/// No-op without a sink.
+/// [`MutationSink`](crate::types::MutationSink) and to its undo recorder, in
+/// tool completion order. No-op without either.
 fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
-    let Some(sink) = config.mutation_sink.as_ref() else {
-        return;
-    };
-    crate::types::forward_mutations(Some(sink), &outcome.side_effects);
+    let undo = config.undo.clone().map(|undo| undo as SharedMutationSink);
+    for sink in [&config.mutation_sink, &undo] {
+        crate::types::forward_mutations(sink.as_ref(), &outcome.side_effects);
+    }
 }
 
 /// Drain the turn's mutation sink once a batch's results are in the
@@ -3801,6 +3851,7 @@ mod tests {
                 "hung".into(),
                 Value::Null,
                 &tracing::Span::none(),
+                |_, _| {},
             ),
         )
         .await
@@ -3847,6 +3898,7 @@ mod tests {
             "export".into(),
             Value::Null,
             &tracing::Span::none(),
+            |_, _| {},
         )
         .await;
         let text = outcome.content[0].as_text().unwrap();
