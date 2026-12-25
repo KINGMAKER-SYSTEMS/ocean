@@ -1921,9 +1921,10 @@ impl AgentRuntime {
                 "stop hook blocked turn release; continuing session with hook reason"
             );
             let mut follow = req.clone();
-            // The person has said nothing. The hook's words are in the context of the
-            // hooks, which is a part of the message.
+            // The person has said nothing and shown nothing new. The hook's words are in
+            // the context of the hooks, which is a part of the message.
             follow.prompt = String::new();
+            follow.images = None;
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
             follow.max_turns = Some(remaining);
