@@ -287,6 +287,7 @@ pub enum Action {
     /// The answer to the turn POST came late, and the turn has ended already. If a
     /// restart ended it, no stream will tell, so the session has to be read again.
     TurnEndedUnheard {
+        submission_id: u64,
         session_id: AgentSessionId,
     },
     /// The turn POST may have reached the daemon, and no try got an answer.

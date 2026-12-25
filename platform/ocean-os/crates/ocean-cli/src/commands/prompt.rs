@@ -102,13 +102,24 @@ pub(crate) async fn run(daemon: &Daemon<'_>, args: Args) -> anyhow::Result<()> {
             );
         }
     }
-    let ended = Ended::of(&message, session.ok().as_ref());
+    let session = session.ok();
+    let mut ended = Ended::of(&message, session.as_ref());
     eprint!("{}", ended.steps);
+    if message.went_on_unapproved(session.as_ref()) {
+        eprintln!("[ocean-rs] {UNAPPROVED}");
+        // A script that allowed these calls counts on them.
+        if mode == PermissionMode::Allow {
+            ended.failure.get_or_insert_with(|| UNAPPROVED.into());
+        }
+    }
     print!("{}", ended.text);
     eprintln!("{}", usage_footer(&ended));
     // Print output above before failing so it isn't lost.
     ended.check()
 }
+
+const UNAPPROVED: &str = "a restart of Ocean interrupted the turn, and calls that needed an \
+                          approval after that were denied. Check what is left to do";
 
 /// Start the turn and follow it to its end.
 async fn run_turn(
@@ -124,17 +135,20 @@ async fn run_turn(
     approvals.follow(id).await
 }
 
-/// Wait for a signal that ends a command, and return its exit code.
+/// Wait for a signal that ends a command, and return its exit code. One that the
+/// command was started to ignore, as `nohup` does, stays ignored.
 async fn told_to_stop() -> i32 {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let wait_for = async |kind: SignalKind| match signal(kind) {
-            Ok(mut signals) => {
-                signals.recv().await;
-                128 + kind.as_raw_value()
+        let wait_for = async |kind: SignalKind| {
+            if !is_ignored(kind) {
+                if let Ok(mut signals) = signal(kind) {
+                    signals.recv().await;
+                    return 128 + kind.as_raw_value();
+                }
             }
-            Err(_) => std::future::pending().await,
+            std::future::pending().await
         };
         tokio::select! {
             code = wait_for(SignalKind::interrupt()) => code,
@@ -148,6 +162,17 @@ async fn told_to_stop() -> i32 {
             std::future::pending::<()>().await;
         }
         130
+    }
+}
+
+#[cfg(unix)]
+fn is_ignored(kind: tokio::signal::unix::SignalKind) -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: without a new action the call changes nothing, and it fills
+    // `action` when it succeeds.
+    unsafe {
+        libc::sigaction(kind.as_raw_value(), std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
     }
 }
 
@@ -544,6 +569,7 @@ mod tests {
             "state": "done",
             "reason": null,
             "session_id": uuid::Uuid::nil(),
+            "attempt": 1,
             "started_ms": 100,
             "finished_ms": 200,
             "permissions": [],

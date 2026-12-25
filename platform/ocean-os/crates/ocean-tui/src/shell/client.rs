@@ -3261,9 +3261,9 @@ pub(crate) mod tests {
         let busy = turn_answer(false, Some(SESSION_ACTIVE_OPERATION));
         let unknown = turn_answer(false, Some(UNKNOWN_ROLE));
         let (client, daemon) = client_of(vec![
-            health(4),
+            health(5),
             Some(("409 Conflict", busy)),
-            health(4),
+            health(5),
             Some(("400 Bad Request", unknown)),
         ])
         .await;
@@ -3291,7 +3291,7 @@ pub(crate) mod tests {
         let mut repeated = turn_answer(true, None);
         repeated["repeated"] = true.into();
         let (client, daemon) =
-            client_of(vec![health(4), None, health(4), Some(("200 OK", repeated))]).await;
+            client_of(vec![health(5), None, health(5), Some(("200 OK", repeated))]).await;
         let mut retries = Vec::new();
         let turn = client
             .agent_turn_retrying(&turn_request(), |attempt, total| {
@@ -3313,7 +3313,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_older_daemon_gets_a_turn_once_and_without_an_id() {
         let accepted = Some(("202 Accepted", turn_answer(true, None)));
-        let (client, daemon) = client_of(vec![health(0), accepted, health(2), None]).await;
+        let (client, daemon) = client_of(vec![health(0), accepted, health(4), None]).await;
         client
             .agent_turn_retrying(&turn_request(), |_, _| {})
             .await

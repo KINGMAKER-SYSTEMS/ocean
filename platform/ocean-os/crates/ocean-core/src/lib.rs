@@ -624,6 +624,10 @@ pub struct SessionTranscriptEntry {
     pub is_error: Option<bool>,
 }
 
+/// Stands in the `text` of every call that needed an approval and was denied
+/// because Ocean had started the turn by itself, so that a reader can find it.
+pub const NOBODY_CAN_APPROVE: &str = "this needs approval, but nobody can give it";
+
 /// Tool-call or tool-result context derived from persisted transcript messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionToolContext {

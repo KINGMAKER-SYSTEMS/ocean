@@ -9,14 +9,20 @@ use std::{
     time::Duration,
 };
 
+use ocean_core::NOBODY_CAN_APPROVE;
 use serde_json::{json, Value};
 use stub::{accepted, done, message, session, Stub};
 
 /// Run a prompt against what `answers` says. The stub is up to it.
 fn prompt<T: Send>(answers: impl FnOnce(Stub) -> T + Send) -> (Output, T) {
+    prompt_with(&[], answers)
+}
+
+fn prompt_with<T: Send>(flags: &[&str], answers: impl FnOnce(Stub) -> T + Send) -> (Output, T) {
     let daemon = Stub::start();
     let mut command = daemon.command();
-    command.args(["prompt", "do", "it"]).stdin(Stdio::null());
+    command.args(["prompt", "do", "it"]).args(flags);
+    command.stdin(Stdio::null());
     thread::scope(|scope| {
         let daemon = scope.spawn(|| answers(daemon));
         let output = command.output().unwrap();
@@ -146,6 +152,46 @@ fn a_failed_turn_fails_the_command() {
     assert!(stderr.contains("daemon reported error: daemon_restarted"));
 }
 
+/// What a restart left undone must not pass for finished work.
+#[test]
+fn a_resumed_turn_that_was_denied_its_calls_fails_when_they_were_allowed() {
+    let denied = format!("{NOBODY_CAN_APPROVE}: Ocean continues this turn by itself");
+    for (flags, attempt, answer, code) in [
+        (&["--yolo"][..], 2, Some(denied.as_str()), 1),
+        (&[], 2, Some(&denied), 0),
+        // Nobody can rule it out.
+        (&["--yolo"], 2, None, 1),
+        (&["--yolo"], 2, Some("wrote 3 lines"), 0),
+        (&["--yolo"], 1, Some("wrote 3 lines"), 0),
+    ] {
+        let case = format!("{flags:?} {attempt} {answer:?}");
+        let (output, ()) = prompt_with(flags, |daemon| {
+            let request = daemon.turn();
+            let turn = request.body.clone();
+            request.reply(accepted(&turn));
+            let mut end_of_turn = done("what is left\n", false);
+            end_of_turn["attempt"] = json!(attempt);
+            end(&daemon, &turn, end_of_turn);
+            let Some(answer) = answer else {
+                return no_session(&daemon);
+            };
+            let step = json!({
+                "kind": "result", "tool_call_id": "1", "tool_name": "write",
+                "is_error": answer == denied, "text": answer,
+            });
+            daemon
+                .expect("GET /v1/sessions/")
+                .reply(session(&turn, json!([]), json!([step])));
+        });
+        let (stdout, stderr) = printed(&output);
+        assert_eq!(output.status.code(), Some(code), "{case}: {stderr}");
+        assert_eq!(stdout, "what is left\n", "{case}");
+        let told = attempt == 2 && answer != Some("wrote 3 lines");
+        assert_eq!(stderr.contains("a restart of Ocean"), told, "{case}");
+        assert!(stderr.contains(&format!(" code={code} ")), "{stderr}");
+    }
+}
+
 #[test]
 fn an_older_daemon_gets_no_turn() {
     let (output, ()) = prompt(|daemon| {
@@ -179,5 +225,42 @@ fn a_command_that_is_stopped_stops_its_turn() {
             .reply(json!({"ok": true}));
         assert_eq!(command.wait().unwrap().code(), Some(code));
         drop(held);
+    }
+}
+
+/// `nohup` starts a command so that it goes on when its terminal closes.
+#[cfg(unix)]
+#[test]
+fn a_signal_that_the_command_was_started_to_ignore_stops_nothing() {
+    use std::os::unix::process::CommandExt;
+
+    for signal in [libc::SIGHUP, libc::SIGINT] {
+        let daemon = Stub::start();
+        let mut command = daemon.command();
+        command.args(["prompt", "do", "it"]).stdin(Stdio::null());
+        // SAFETY: signal() may be called between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(signal, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let command = command.stdout(Stdio::piped()).spawn().unwrap();
+        let request = daemon.turn();
+        let turn = request.body.clone();
+        request.reply(accepted(&turn));
+        let mut held = daemon.expect("GET /v1/messages/");
+        // SAFETY: the command is a child that nobody waited for yet.
+        let sent = unsafe { libc::kill(command.id() as libc::pid_t, signal) };
+        assert_eq!(sent, 0);
+        for rev in ["a", "b", "c"] {
+            held.reply(message(&turn, rev, json!({})));
+            held = daemon.expect("GET /v1/messages/");
+        }
+        held.reply(message(&turn, "end", done("the answer\n", false)));
+        no_session(&daemon);
+        let output = command.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!(output.stdout, b"the answer\n");
     }
 }

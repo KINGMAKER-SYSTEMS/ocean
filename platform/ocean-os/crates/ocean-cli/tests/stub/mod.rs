@@ -154,6 +154,7 @@ pub fn message(turn: &Value, rev: &str, fields: Value) -> Value {
         "reason": null,
         "session_id": turn["session_id"],
         "turn_id": turn["message_id"],
+        "attempt": 1,
         "started_ms": 100,
         "finished_ms": null,
         "permissions": [],

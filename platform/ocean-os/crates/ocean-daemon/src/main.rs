@@ -34,6 +34,7 @@ use ocean_core::{
     RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
     RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
     SessionKind, SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
+    NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
@@ -2595,8 +2596,9 @@ struct HealthEnvelope {
     room_maintenance: room_maintenance::RoomMaintenanceReport,
     /// Level of `message_id` support: `1` or more when it is honoured, `2` or
     /// more when `/v1/messages` serves results, `3` or more when `on_restart`
-    /// and `create_if_missing` are honoured too, and `4` or more when a cancel
-    /// reaches everything beneath a message.
+    /// and `create_if_missing` are honoured too, `4` or more when a cancel
+    /// reaches everything beneath a message, and `5` or more when what a person
+    /// wrote goes on after a restart.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
@@ -3784,11 +3786,7 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
         if self.unattended {
-            return AgentPermissionDecision::Deny {
-                reason: "this needs approval, but nobody can give it: Ocean continues this turn \
-                         by itself after a restart. Do what needs no approval and say what is left"
-                    .into(),
-            };
+            return nobody_can_approve();
         }
         if self.always_allowed.covers(tool_name) {
             return AgentPermissionDecision::Allow;
@@ -3798,12 +3796,24 @@ impl PermissionPolicy for DaemonPermissionPolicy {
     }
 
     async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
+        if self.unattended {
+            return nobody_can_approve();
+        }
         if self.decision_token.is_none() {
             return AgentPermissionDecision::Deny {
                 reason: "explicit approval requires a submitter decision token".into(),
             };
         }
         self.request_permission(tool_name, preview, true).await
+    }
+}
+
+fn nobody_can_approve() -> AgentPermissionDecision {
+    AgentPermissionDecision::Deny {
+        reason: format!(
+            "{NOBODY_CAN_APPROVE}: Ocean continues this turn by itself after a restart. \
+             Do what needs no approval and say what is left"
+        ),
     }
 }
 
@@ -18181,6 +18191,12 @@ mod tests {
                 allowed,
                 "{mode:?}"
             );
+            // A call that needs a person has none in any mode.
+            let explicit = policy.check_explicit("land_pr", &args).await;
+            assert!(matches!(
+                explicit,
+                AgentPermissionDecision::Deny { reason } if reason.starts_with(NOBODY_CAN_APPROVE)
+            ));
             assert!(policy.permissions.read().await.is_empty());
         }
     }

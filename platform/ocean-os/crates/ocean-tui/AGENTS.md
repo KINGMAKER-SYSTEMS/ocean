@@ -665,8 +665,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Each submission has a `message_id` of its own, and `ocean_cli::once::send` sends the
   same request again until the daemon answers. When an answer comes so late that the
   turn has ended, `TurnEndedUnheard` reads the session again, because no stream may
-  tell. A daemon below level 3 of `session_messages` gets the request without the id
-  and only once. For it, turn submission uses a dedicated HTTP client with a
+  tell, unless the next message is already on its way. A daemon below level 5 of
+  `session_messages` would not resume the turn after a restart, so it gets the request
+  without the id and only once. For it, turn submission uses a dedicated HTTP client with a
   30-minute deadman timeout
   and opens a fresh connection for each POST; do not reuse idle
   keep-alive sockets whose server-side close can race the next acknowledgement.

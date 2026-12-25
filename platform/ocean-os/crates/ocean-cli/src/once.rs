@@ -10,7 +10,9 @@
 use std::{fmt, time::Duration};
 
 use ocean_agent_sdk::{AgentTurnId, AgentTurnRequest, AgentTurnResponse};
-use ocean_core::{PermissionStatus, SessionDetail, SessionId, SessionResponse, TokenUsage};
+use ocean_core::{
+    PermissionStatus, SessionDetail, SessionId, SessionResponse, TokenUsage, NOBODY_CAN_APPROVE,
+};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,7 +34,10 @@ const LONGEST_OUTAGE: Duration = Duration::from_secs(5 * 60);
 
 /// What `/health` has to say as `session_messages`: this Ocean starts one id
 /// once, and knows `on_restart` and `create_if_missing`.
-const LEVEL: u64 = 3;
+const KNOWS_ON_RESTART: u64 = 3;
+/// It also resumes what a person wrote. Before, only a turn without an id went on
+/// after a restart when its request said nothing about restarts.
+const RESUMES_A_PERSONS_TURN: u64 = 5;
 /// Ocean's words when it cannot tell whether it has the turn.
 const LOOKUP_FAILED: &str = "message_lookup_failed";
 
@@ -79,9 +84,10 @@ enum Failure {
 /// Start a turn. A request with a `message_id` goes again until Ocean answers.
 /// `on_retry` gets the number of the next try and of the last one.
 ///
-/// An Ocean that does not know the ids gets the request without its id, and only
-/// once: again only when no connection came about. It gets no request that sets
-/// `on_restart`.
+/// Without `on_restart` it has to be what a person wrote. An Ocean that would not
+/// resume that gets it without its id, and only once: again only when no
+/// connection came about. A request that sets `on_restart` never goes without its
+/// id.
 pub async fn send(
     http: &Client,
     base: &str,
@@ -126,9 +132,13 @@ async fn try_once(
     sent: &mut bool,
 ) -> Result<AgentTurnResponse, Failure> {
     // A repeat is only safe with the Ocean that answers now.
-    let once = starts_once(http, base).await.map_err(Failure::Lost)?;
+    let level = level(http, base).await.map_err(Failure::Lost)?;
+    let once = match request.on_restart {
+        Some(_) => level >= KNOWS_ON_RESTART,
+        None => level >= RESUMES_A_PERSONS_TURN,
+    };
     if !once && *sent {
-        let why = "another Ocean answers now, and it knows no ids";
+        let why = "an older Ocean answers now, and a repeat is not safe with it";
         return Err(Failure::Final(SendError::Unknown(why.into())));
     }
     if !once && request.on_restart.is_some() {
@@ -178,7 +188,8 @@ async fn try_once(
     }
 }
 
-async fn starts_once(http: &Client, base: &str) -> Result<bool, String> {
+/// `session_messages` of the Ocean that answers now, 0 from one without it.
+async fn level(http: &Client, base: &str) -> Result<u64, String> {
     let health = http.get(format!("{base}/health")).timeout(ANSWER_LIMIT);
     let health = health
         .send()
@@ -189,7 +200,7 @@ async fn starts_once(http: &Client, base: &str) -> Result<bool, String> {
         Err(error) => Err(error),
     }
     .map_err(|error| error.to_string())?;
-    Ok(health["session_messages"].as_u64() >= Some(LEVEL))
+    Ok(health["session_messages"].as_u64().unwrap_or_default())
 }
 
 /// Whether this status proves that nothing runs. Ocean says 408 only about a turn
@@ -212,6 +223,7 @@ pub struct Message {
     pub state: String,
     pub reason: Option<String>,
     pub session_id: SessionId,
+    attempt: u32,
     started_ms: Option<i64>,
     finished_ms: Option<i64>,
     pub permissions: Vec<PermissionStatus>,
@@ -237,6 +249,16 @@ impl Message {
     /// Whether `result` lacks some of the text, or all of it.
     pub fn is_cut(&self) -> bool {
         self.result.as_ref().is_none_or(|result| result.truncated)
+    }
+
+    /// Whether a restart cut the turn off, and what needed an approval after that
+    /// was denied without a question. Without the session nobody can rule it out.
+    pub fn went_on_unapproved(&self, session: Option<&SessionDetail>) -> bool {
+        let denied = |session: &SessionDetail| {
+            let mut texts = session.tool_context.iter().map(|step| &step.text);
+            texts.any(|text| text.contains(NOBODY_CAN_APPROVE))
+        };
+        self.attempt > 1 && session.is_none_or(denied)
     }
 
     /// All that the agent said in this turn, as its session has it.
@@ -362,7 +384,7 @@ mod tests {
         base
     }
 
-    /// How a turn with an id goes there, and how often it is tried.
+    /// How a turn of a person goes there, and how often it is tried.
     async fn send_to(base: &str) -> (Result<AgentTurnResponse, SendError>, usize) {
         let request = AgentTurnRequest {
             message_id: Some(AgentTurnId::new_v4()),
@@ -390,7 +412,7 @@ mod tests {
             (400, json!("somebody on the way")),
             (503, not_saved),
         ] {
-            let (sent, tries) = send_to(&daemon(4, Some((status, answer))).await).await;
+            let (sent, tries) = send_to(&daemon(5, Some((status, answer))).await).await;
             assert!(matches!(sent, Err(SendError::Refused { .. })), "{status}");
             assert_eq!(tries, 1, "{status}");
         }
@@ -400,19 +422,20 @@ mod tests {
             Some((200, json!({"ok": true}))),
             Some((503, turn(false, Some(LOOKUP_FAILED)))),
         ] {
-            let (sent, tries) = send_to(&daemon(4, answer.clone()).await).await;
+            let (sent, tries) = send_to(&daemon(5, answer.clone()).await).await;
             assert!(matches!(sent, Err(SendError::Unknown(_))), "{answer:?}");
             assert_eq!(tries, 3, "{answer:?}");
         }
         // Ocean says 408 about a turn that has run.
-        let (sent, _) = send_to(&daemon(4, Some((408, turn(false, Some("timeout"))))).await).await;
+        let (sent, _) = send_to(&daemon(5, Some((408, turn(false, Some("timeout"))))).await).await;
         assert!(sent.is_ok());
     }
 
     #[tokio::test]
     async fn an_older_ocean_gets_one_try_unless_nothing_was_sent() {
         for answer in [None, Some((503, turn(false, Some("anything"))))] {
-            let (sent, tries) = send_to(&daemon(2, answer).await).await;
+            // It starts one id once, and would not resume what a person wrote.
+            let (sent, tries) = send_to(&daemon(4, answer).await).await;
             assert!(matches!(sent, Err(SendError::Unknown(_))));
             assert_eq!(tries, 1);
         }

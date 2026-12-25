@@ -183,6 +183,9 @@ The workspace currently contains 34 Rust packages.
   too; `../docs/OCEAN_ECOSYSTEM_CONTRACT.md` has the rules. Verify with
   `cargo test --locked -p ocean-cli --test lost_answers` and, against a real daemon,
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
+- `ocean prompt` stops its turn when a signal ends it, but a signal that it was started
+  to ignore, as with `nohup`, stays ignored. A turn that a restart resumed gets its
+  approvals denied; with `--yolo` the command then exits with 1.
 - `ocean prompt` asks at the terminal about a call that needs a person, with
   every detail, whatever `--permission-mode allow` or `--yolo` say. Without a
   terminal it denies the call at once. A call that the daemon settles by itself

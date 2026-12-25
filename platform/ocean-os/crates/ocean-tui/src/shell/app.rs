@@ -3002,7 +3002,10 @@ impl App {
                     self.kick_pending_new_session_reconciliation();
                 }
             }
-            Action::TurnEndedUnheard { session_id } if self.chat.has_pending_turn_submission() => {
+            Action::TurnEndedUnheard {
+                submission_id,
+                session_id,
+            } if self.chat.has_pending_submission(*submission_id) => {
                 self.handle_session_invalidation(
                     *session_id,
                     self.session_binding_generation,
@@ -8481,7 +8484,10 @@ impl App {
                         AgentTurnStatus::Queued | AgentTurnStatus::Running
                     );
                     if !runs {
-                        let _ = tx.send(Action::TurnEndedUnheard { session_id });
+                        let _ = tx.send(Action::TurnEndedUnheard {
+                            submission_id,
+                            session_id,
+                        });
                     }
                 }
                 Err(error) => {
@@ -16234,7 +16240,7 @@ mod tests {
         use crate::shell::client::tests::{client_of, health};
         use crossterm::event::KeyEvent;
         let refused = ("400 Bad Request", serde_json::json!({}));
-        let (client, daemon) = client_of(vec![health(4), Some(refused)]).await;
+        let (client, daemon) = client_of(vec![health(5), Some(refused)]).await;
         let mut app = offline_app();
         app.client = client;
         app.session_id = Some(AgentSessionId(uuid::Uuid::from_u128(532)));

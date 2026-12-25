@@ -86,9 +86,9 @@ use super::{
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
 /// this daemon honours `message_id` (1), serves `/v1/messages` (2), honours
-/// `on_restart` and `create_if_missing` (3) and cancels messages with all beneath
-/// them (4).
-pub(crate) const VERSION: u32 = 4;
+/// `on_restart` and `create_if_missing` (3), cancels messages with all beneath
+/// them (4) and resumes what a person wrote ([`goes_on`], 5).
+pub(crate) const VERSION: u32 = 5;
 
 /// The id could not be saved, so nothing ran.
 pub(crate) const NOT_SAVED: &str = "message_not_saved";
@@ -1510,7 +1510,7 @@ mod tests {
     };
     use axum::{response::IntoResponse, routing::post, Router};
     use ocean_agent_sdk::AgentTurnEvent;
-    use ocean_core::{PermissionMode, RequestState};
+    use ocean_core::{PermissionMode, RequestState, SessionToolContext, NOBODY_CAN_APPROVE};
     use std::{future::Future, task::Poll};
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
@@ -2188,7 +2188,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 4);
+        assert_eq!(health().await["session_messages"], 5);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages
@@ -3492,8 +3492,9 @@ mod tests {
             assert_eq!(row.attempt, 2);
             let session = row.to_session.unwrap();
             let detail = fixture.state.runtime.session_detail(session).unwrap();
-            let messages = json!(detail.messages).to_string();
-            assert!(messages.contains("nobody can give it"), "{messages}");
+            let steps = detail.tool_context;
+            let denied = |step: &SessionToolContext| step.text.contains(NOBODY_CAN_APPROVE);
+            assert!(steps.iter().any(denied), "{steps:?}");
         }
     }
 
