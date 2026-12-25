@@ -503,6 +503,22 @@ async fn a_compacted_session_hands_over_its_summary() {
     assert!(text.contains("> start\n\n> go on\n"), "{text}");
 }
 
+/// The next session would read "Added x." and do again what the user took back.
+#[test]
+fn a_handover_names_what_an_undo_changed_after_the_last_answer() {
+    let (rt, root, _guards) = workspace();
+    let answer = Message::Assistant(scripted_assistant("Added x."));
+    let id = seed(&rt, &root, vec![Message::user_text("add x"), answer]);
+    assert!(!handover(&rt, id).contains("undo"));
+
+    let mut stored = session::load(&rt.config_dir, id).unwrap();
+    stored.note_undone(["src/x.rs".to_string()]);
+    session::save(&rt.config_dir, &stored).unwrap();
+    let text = handover(&rt, id);
+    let section = "## Changed by an undo since the last answer\n\n\"src/x.rs\"\n";
+    assert!(text.contains(section), "{text}");
+}
+
 fn handover(rt: &AgentRuntime, id: SessionId) -> String {
     let written = rt.write_handoff(id, None, &SessionDiff::default());
     std::fs::read_to_string(written.unwrap().unwrap().path).unwrap()

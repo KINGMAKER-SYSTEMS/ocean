@@ -16,24 +16,30 @@ impl Session {
         self.undone.dedup();
     }
 
-    /// The note for the next user message, once, or an empty string. The names are
-    /// JSON strings, so none can close the frame or add lines to it.
-    pub(crate) fn next_undone_block(&mut self) -> String {
-        let files = std::mem::take(&mut self.undone);
-        if files.is_empty() {
-            return String::new();
+    /// The files that an undo changed and that the model has not been told about,
+    /// or an empty string. The names are JSON strings, so none can close the frame
+    /// of the note or add lines to it.
+    pub(crate) fn undone_files(&self) -> String {
+        let named = self.undone.iter().take(NAMED).map(|file| quoted(file));
+        let named = named.collect::<Vec<_>>().join(", ");
+        match self.undone.len().saturating_sub(NAMED) {
+            0 => named,
+            more => format!("{named} and {more} more"),
         }
-        let named: Vec<String> = files.iter().take(NAMED).map(|file| quoted(file)).collect();
-        let more = match files.len() - named.len() {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
+    }
+
+    /// The note for the next user message, once, or an empty string.
+    pub(crate) fn next_undone_block(&mut self) -> String {
+        let files = self.undone_files();
+        self.undone.clear();
+        if files.is_empty() {
+            return files;
+        }
         format!(
             "{HEADER}Since your last turn the user took changes in this project back with \
              Ocean's undo, or put them back again. These files are not as you left them. Read \
              them again before you rely on them, and do not redo what was taken back unless \
-             the user asks for it.\nFiles: {}{more}{FOOTER}",
-            named.join(", ")
+             the user asks for it.\nFiles: {files}{FOOTER}"
         )
     }
 }
