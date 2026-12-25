@@ -52,7 +52,8 @@ fn shown(app: &mut App) -> String {
 #[tokio::test]
 async fn typing_asks_for_the_notes_that_fit() {
     let phones = note("a", "Phones are charged at night.");
-    let answers = vec![list(&[phones.clone()]), list(&[phones]), list(&[])];
+    let found = list(&[phones]);
+    let answers = vec![found.clone(), found, list(&[])];
     let (mut app, _key, server) = app(answers).await;
     typed(&mut app, "");
     assert!(shown(&mut app).contains("loading…"));
