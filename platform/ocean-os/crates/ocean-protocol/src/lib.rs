@@ -5,6 +5,7 @@
 //! `Message`/`Tool`/`AssistantMessageEvent` types so the agent loop is
 //! provider-agnostic.
 
+pub mod call_tool;
 pub mod error;
 pub mod failure;
 pub mod http;

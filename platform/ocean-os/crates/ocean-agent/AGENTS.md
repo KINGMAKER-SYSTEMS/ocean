@@ -107,6 +107,10 @@ transcripts by session id.
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production
   assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
+- Saved rows name `call_tool` where the model ran a searched tool through it. The
+  transcript, the tool context, the edit record, a handoff and the advisor show the
+  tool that ran, so clients need no rule for it; `SessionDetail::messages` stays as
+  saved. Verify with `cargo test --locked -p ocean-agent --lib tests::call_tool`.
 - `src/tool_servers.rs` starts the `[[mcp.server]]` entries in the background and
   applies a changed `ocean.toml` at the start of each turn that may use tools. It
   takes the entries, checked, from `Settings` (`McpSection`): what cannot be used
@@ -317,7 +321,7 @@ transcripts by session id.
   prompt and tool list, and never rewrite an accepted message: a goal change
   must not cost the provider's cached prefix. The text stays one quoted JSON
   string with Unicode line breaks and direction marks escaped, the size limit
-  applies to that string, and `strip_goal_block` hides the block from people.
+  applies to that string, and `turn_notes::strip` hides the block from people.
   The turn after a goal ends retracts it once; the newest stored block decides
   whether that is owed, because an older daemon drops the saved flag. A stored
   goal this daemon cannot read is ignored, never a failed load. `room_session`
@@ -387,6 +391,15 @@ transcripts by session id.
   requires the catalog canonical root. Literal one-pass `$ARGUMENTS` expansion
   accepts at most 16 KiB of arguments and 64 KiB of expanded user text.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`.
+- Nothing that differs between two worktrees of a repository, or from one commit
+  to the next, may enter the system prompt or the tool definitions: a provider's
+  cache starts at their first byte, and Claude and DeepSeek share it between
+  chats. Folder, workspace root, branch and commit go into every turn's user
+  message, as the `[workspace: ...]` line after the goal and the undone changes
+  (`Session::workspace_line`), and instruction files are named relative to the
+  workspace root. `ocean_agent_sdk::turn_notes` defines the frames of these notes
+  and drops them for every reader of saved messages. Verify with
+  `cargo test --locked -p ocean-agent --lib steady_prompt`.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
   When native guidance is absent, one opted-in fallback can supply the

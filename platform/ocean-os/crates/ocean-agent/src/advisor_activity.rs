@@ -24,6 +24,7 @@
 //! final message. Ocean's projection is original Rust over its own
 //! `ocean-protocol` transcript rows; no donor source was copied.
 
+use ocean_protocol::call_tool::with_targets;
 use ocean_protocol::{Content, Message};
 
 /// Longest rendered argument body kept for one call.
@@ -133,7 +134,7 @@ pub fn advisor_activity_view(messages: &[Message]) -> AdvisorActivityView {
     // Tool-call ids are unique within a turn, so pairing keeps the id alongside
     // each call and drops it once every result has been placed.
     let mut calls: Vec<(String, AdvisorToolActivity)> = Vec::new();
-    for message in messages {
+    for message in with_targets(messages).iter() {
         let Message::Assistant(assistant) = message else {
             continue;
         };
