@@ -213,6 +213,10 @@ transcripts by session id.
     last 16,000 characters and a line that it was cut off, without thinking and tool
     calls. A reply that the provider declined is dropped, because it takes back what it
     has shown.
+  - A native CLI's run of which no answer came is on record there too (`NativeRunLog`),
+    with the usage that it reported. A run with a step but without a word becomes an
+    answer that only says that it was cut off; one with neither leaves no row. A wake
+    that never began leaves nothing.
   - `Session::is_unasked` tells whether any request was built from the chat, for what
     only the first one gets.
   Verify with `cargo test --locked -p ocean-agent --lib tests::unsaved`.
@@ -264,7 +268,7 @@ transcripts by session id.
   suspend it (not the ceiling).
   Native failures retain the latest CLI-reported usage snapshot. Unreported usage
   cannot be reconstructed. The text that the CLI had shown is saved like that of any
-  other round; what it had done is not saved yet.
+  other round, with the record of its steps (`ocean_protocol::native_run`).
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
@@ -899,6 +903,13 @@ transcripts by session id.
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
   text.
+- `src/session/native_steps.rs` shows the steps of a native CLI's run like the calls of
+  any other model, under the names that they had live, so no client needs code for them:
+  before its answer in a `SessionWindow`, and in the `tool_context` of a whole session.
+  After an answer whose program failed a `SessionWindow` has a notice with its exit code
+  and the first 400 characters of what it said. Models read neither: `sent_history::shape`
+  prepares the rows of a chat for a request. Verify with
+  `cargo test --locked -p ocean-agent --lib native_runs`.
 - `SessionDetail.transcript` of a whole session has one entry for each saved
   message, because an entry's index is its message's index (search hits and
   accepted-user boundaries use it). A `SessionWindow` leaves out what no longer

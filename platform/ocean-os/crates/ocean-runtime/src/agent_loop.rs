@@ -75,6 +75,11 @@ impl ProviderOverrides {
                 projected.content = cap_tool_content(projection.content.clone());
                 Message::ToolResult(projected)
             }
+            (Message::Assistant(answer), _) if answer.native_run.is_some() => {
+                let mut told = answer.clone();
+                ocean_protocol::native_run::tell_model(&mut told);
+                Message::Assistant(told)
+            }
             _ => message.clone(),
         }
     }
@@ -1460,8 +1465,7 @@ pub async fn run_agent_with_history(
                     let next = tokio::select! {
                         biased;
                         () = cancelled(config) => return Err(AgentError::Cancelled),
-                        // The synthetic delegation marker is not an open native command.
-                        () = tokio::time::sleep(idle), if event_idle && native_activity.keys().all(|id| id == "native-cli") => {
+                        () = tokio::time::sleep(idle), if event_idle && native_activity.is_empty() => {
                             return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                         }
                         never = announce_waiting(
@@ -1501,6 +1505,7 @@ pub async fn run_agent_with_history(
                                 },
                             );
                         }
+                        AssistantMessageEvent::NativeRun => native_started = true,
                         AssistantMessageEvent::NativeToolStart {
                             id,
                             name,
@@ -5275,7 +5280,7 @@ mod tests {
     async fn native_single_silent_command_survives_idle_stall() {
         let (result, _) = timed_native(
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (0, native_start("tool")),
                 (300, native_end("tool")),
                 (0, native_done()),
@@ -5289,7 +5294,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn native_forty_minute_turn_outlasts_http_default() {
-        let mut steps = vec![(0, native_start("native-cli"))];
+        let mut steps = vec![(0, AssistantMessageEvent::NativeRun)];
         for n in 0..40 {
             let id = format!("tool-{n}");
             steps.extend([(0, native_start(&id)), (60, native_end(&id))]);
@@ -5303,7 +5308,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn native_heartbeats_prevent_idle_stall() {
-        let mut steps = vec![(0, native_start("native-cli"))];
+        let mut steps = vec![(0, AssistantMessageEvent::NativeRun)];
         for _ in 0..5 {
             steps.push((
                 60,
@@ -5324,7 +5329,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         timed_native(
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (0, native_start("first")),
                 (0, native_end("first")),
                 (300, native_start("second")),
@@ -5343,9 +5348,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn native_silence_without_open_command_still_stalls() {
         for steps in [
-            vec![(0, native_start("native-cli"))],
+            vec![(0, AssistantMessageEvent::NativeRun)],
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (0, native_start("tool")),
                 (300, native_end("tool")),
             ],
@@ -5364,7 +5369,7 @@ mod tests {
     async fn native_override_names_delegated_ceiling_and_retains_usage() {
         let (result, events) = timed_native(
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (
                     0,
                     AssistantMessageEvent::NativeProgress {
@@ -5388,6 +5393,24 @@ mod tests {
         assert!(error.to_string().contains("delegated native CLI turn"));
         assert!(error.to_string().contains("provider_round_timeout_secs"));
         assert!(events.iter().any(|event| matches!(event, AgentEvent::NativeUsage { usage, .. } if usage.input == 12 && usage.output == 3)));
+    }
+
+    /// A message sent into the turn starts the program again, which knows nothing of the
+    /// first run.
+    #[test]
+    fn a_later_round_reads_what_a_native_run_did() {
+        let AssistantMessageEvent::Done { mut message, .. } = native_done() else {
+            unreachable!()
+        };
+        let run = serde_json::json!({"end": "finished", "steps": [
+            {"tool": "edit", "arguments": {"path": "a.rs"}, "state": "ok"}
+        ]});
+        message.native_run = serde_json::from_value(run).unwrap();
+        let rows = [Message::Assistant(message)];
+        let sent = ProviderOverrides::default().provider_messages(&rows, &[0]);
+        let sent = serde_json::to_string(&sent).unwrap();
+        assert!(sent.contains("- edit: a.rs"), "{sent}");
+        assert!(!sent.contains("native_run"), "{sent}");
     }
 
     #[tokio::test(start_paused = true)]

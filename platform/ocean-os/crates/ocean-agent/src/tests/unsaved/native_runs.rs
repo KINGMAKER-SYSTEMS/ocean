@@ -1,0 +1,211 @@
+//! What a native CLI did stays in the chat, also when its answer never came.
+
+use super::*;
+use ocean_core::SessionToolContext;
+use ocean_protocol::native_run::{NativeRun, NativeRunEnd, NativeRunLog, NativeStepState};
+use serde_json::json;
+
+/// The record as the program's own code begins it.
+pub(super) fn begun() -> NativeRun {
+    NativeRun {
+        version: Some("fixture 1.2".into()),
+        exit_code: Some(3),
+        error_text: Some("no room\nleft".into()),
+        ..NativeRun::default()
+    }
+}
+
+/// The answer holds the record, as the program's own code gives it.
+pub(super) fn with_record(
+    mut event: ocean_protocol::Result<AssistantMessageEvent>,
+    log: &NativeRunLog,
+) -> ocean_protocol::Result<AssistantMessageEvent> {
+    if let Ok(AssistantMessageEvent::Done { message, .. }) = &mut event {
+        log.update(|run| run.end = NativeRunEnd::Finished);
+        message.native_run = log.read();
+        message.provider = "grok".into();
+    }
+    event
+}
+
+fn starts(
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> ocean_protocol::Result<AssistantMessageEvent> {
+    Ok(AssistantMessageEvent::NativeToolStart {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    })
+}
+
+fn ends(id: &str, is_error: bool) -> ocean_protocol::Result<AssistantMessageEvent> {
+    Ok(AssistantMessageEvent::NativeToolEnd {
+        id: id.into(),
+        name: "tool".into(),
+        is_error,
+    })
+}
+
+/// Two finished steps and an open one.
+fn three_steps() -> Events {
+    vec![
+        Ok(AssistantMessageEvent::NativeRun),
+        starts("1", "edit", json!({"path": "a.rs", "old": "x"})),
+        ends("1", false),
+        starts("2", "shell", json!({"command": "cargo test"})),
+        ends("2", true),
+        starts("3", "shell", json!({"command": "sleep 100"})),
+    ]
+}
+
+fn native(replies: Vec<Events>) -> Chat {
+    let chat = Chat::new(replies);
+    let mut state = chat.runtime.state.write().unwrap();
+    state.model.api = "native-cli".into();
+    // Its sandbox asks once, and no person has to allow everything.
+    state.model.provider = "grok".into();
+    drop(state);
+    chat
+}
+
+fn last_answer(chat: &Chat) -> AssistantMessage {
+    match chat.session().messages.last() {
+        Some(Message::Assistant(answer)) => answer.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Each step in the chat with its call, as a client pairs them.
+fn steps(chat: &Chat) -> Vec<(String, serde_json::Value, bool)> {
+    let window = SessionWindow {
+        limit: Some(50),
+        ..Default::default()
+    };
+    let detail = chat.runtime.session_window(chat.id, window);
+    let detail = detail.unwrap().expect("a chat");
+    let entries = detail.transcript.iter();
+    let results = entries.filter(|entry| entry.role == "tool");
+    results
+        .map(|entry| {
+            let call: &SessionToolContext = &detail.tool_context[entry.call.unwrap()];
+            assert_eq!(entry.tool_call_id.as_ref(), Some(&call.tool_call_id));
+            assert_eq!(entry.tool_name.as_ref(), Some(&call.tool_name));
+            let arguments = call.arguments.clone().unwrap();
+            (call.tool_name.clone(), arguments, entry.is_error.unwrap())
+        })
+        .collect()
+}
+
+fn shown_steps() -> [(String, serde_json::Value, bool); 3] {
+    let step = |tool: &str, arguments, failed| (format!("native_grok::{tool}"), arguments, failed);
+    [
+        step("edit", json!({"path": "a.rs"}), false),
+        step("shell", json!({"command": "cargo test"}), true),
+        step("shell", json!({"command": "sleep 100"}), true),
+    ]
+}
+
+const LIST: &str =
+    "- edit: a.rs\\n- shell: cargo test (failed)\\n- shell: sleep 100 (did not finish)";
+
+#[tokio::test]
+async fn a_failed_run_leaves_its_steps_in_the_chat() {
+    let mut events = three_steps();
+    events.push(Ok(AssistantMessageEvent::NativeProgress {
+        usage: Usage {
+            input: 12,
+            output: 3,
+            total_tokens: 15,
+            ..Usage::default()
+        },
+    }));
+    events.push(Err(Error::Other("native CLI failed".into())));
+    let chat = native(vec![events]);
+    let response = chat.say("go").await;
+    assert!(!response.ok);
+    assert_eq!((response.usage.input, response.usage.output), (12, 3));
+
+    let answer = last_answer(&chat);
+    assert_eq!(answer.content, [Content::text(CUT_OFF)]);
+    assert_eq!((answer.usage.input, answer.usage.output), (12, 3));
+    let run = answer.native_run.unwrap();
+    assert_eq!((run.end, run.steps.len()), (NativeRunEnd::Failed, 3));
+
+    assert_eq!(steps(&chat), shown_steps());
+    let shown = chat.shown();
+    let rows: Vec<_> = shown.iter().map(|(role, _)| role.as_str()).collect();
+    assert_eq!(
+        rows,
+        ["user", "tool", "tool", "tool", "assistant", NOTICE_ROLE]
+    );
+    let why = "fixture 1.2 ended with exit code 3: no room left";
+    assert_eq!(shown[5].1, why);
+    let whole = chat.runtime.session_detail(chat.id).unwrap();
+    assert_eq!(whole.transcript.len(), whole.messages.len());
+    let kinds: Vec<_> = whole.tool_context.iter().map(|it| &*it.kind).collect();
+    assert_eq!(kinds, ["call", "result"].repeat(3));
+
+    // Another route reads what was done, and none of the rest.
+    chat.runtime.state.write().unwrap().model.api = "openai-completions".into();
+    assert!(chat.say("go on").await.ok);
+    let (roles, words) = chat.asked();
+    assert_eq!(roles, ["user", "assistant", "user"]);
+    assert_eq!(words.matches(LIST).count(), 1, "{words}");
+    for private in ["native_run", "no room", "fixture 1.2"] {
+        assert!(!words.contains(private), "{private}: {words}");
+    }
+    assert!(chat.session().messages[1..]
+        .iter()
+        .any(|row| matches!(row, Message::Assistant(answer) if answer.native_run.is_some())));
+}
+
+#[tokio::test]
+async fn a_stopped_run_keeps_its_steps_and_is_not_finished() {
+    let mut events = three_steps();
+    events.push(shows("half"));
+    let chat = native(vec![events]);
+    assert_eq!(chat.stop_after("half").await.stop_reason, "cancelled");
+    let answer = last_answer(&chat);
+    assert_eq!(
+        answer.content,
+        [Content::text(format!("half\n\n{CUT_OFF}"))]
+    );
+    let run = answer.native_run.unwrap();
+    assert_eq!(run.end, NativeRunEnd::Stopped);
+    assert_eq!(run.steps[2].state, NativeStepState::Unfinished);
+    assert_eq!(steps(&chat), shown_steps());
+    assert_ne!(chat.shown().last().unwrap().0, NOTICE_ROLE);
+}
+
+#[tokio::test]
+async fn a_finished_run_is_saved_with_its_answer_only() {
+    let mut events = three_steps();
+    events.extend(answers(vec![Content::text("All done.")]));
+    let chat = native(vec![events]);
+    let response = chat.say("go").await;
+    assert!(response.ok, "{}", response.stderr);
+    let run = last_answer(&chat).native_run.unwrap();
+    assert_eq!((run.end, run.steps.len()), (NativeRunEnd::Finished, 3));
+    assert_eq!(steps(&chat), shown_steps());
+    let shown = chat.shown();
+    assert_eq!(
+        (shown.len(), &shown[4]),
+        (5, &row("assistant", "All done."))
+    );
+    assert!(chat.say("go on").await.ok);
+    assert_eq!(chat.asked().1.matches(LIST).count(), 1);
+}
+
+/// Nothing to tell: the person has the error of the turn.
+#[tokio::test]
+async fn a_run_without_a_step_or_a_word_leaves_no_answer() {
+    let events = vec![
+        Ok(AssistantMessageEvent::NativeRun),
+        Err(Error::Other("native CLI failed".into())),
+    ];
+    let chat = native(vec![events]);
+    assert!(!chat.say("go").await.ok);
+    assert_eq!(chat.shown(), [row("user", "go")]);
+}

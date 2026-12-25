@@ -2948,7 +2948,7 @@ impl AgentRuntime {
             history.project_with(&session.messages, |index| session.messages[index].clone());
         let provider = &snapshot.provider_config.selection.provider;
         strip_unsent_thinking(provider, None, &mut view.messages);
-        sent_history::shorten_cut_off_answers(&mut view.messages);
+        sent_history::shape(&mut view.messages);
         // How many messages to hide, the request to repeat, and the size of the
         // rest, in tokens.
         let plan_for = |window: u32| {
@@ -3142,7 +3142,7 @@ impl AgentRuntime {
         if let Some(mut record) = session.context.take() {
             let mut history = session.active_messages();
             strip_unsent_thinking(&selection.provider, None, &mut history);
-            sent_history::shorten_cut_off_answers(&mut history);
+            sent_history::shape(&mut history);
             if should_strip_assistant_thinking(&selection.provider, &selection.model) {
                 strip_assistant_thinking_content(&mut history);
             }
@@ -3691,7 +3691,7 @@ impl AgentRuntime {
         let mut history = session.messages.clone();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
-        sent_history::shorten_cut_off_answers(&mut history);
+        sent_history::shape(&mut history);
         // Rows that a summary stands for are not sent. They must not count here,
         // or a compacted chat would lose its newer tool output.
         if !native_cli
@@ -4143,6 +4143,7 @@ impl AgentRuntime {
         if native_cli {
             cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
             cfg.stream_options.native_cli_authorized = true;
+            cfg.stream_options.native_run = Some(unsaved.native_run());
         }
         cfg.stream_options.local_only = local_only;
         cfg.stream_options.api_key = snapshot.api_key.clone();
@@ -4272,6 +4273,7 @@ impl AgentRuntime {
                 AgentEvent::NativeUsage { usage, .. } => {
                     // A program that used tokens has worked, seen or not.
                     streamed_output |= usage.input + usage.output > 0;
+                    unsaved.used(&usage);
                     native_usage = Some(usage);
                 }
                 AgentEvent::TurnStart { .. } => {
@@ -4309,21 +4311,17 @@ impl AgentRuntime {
                     completed_model_rounds = completed_model_rounds.saturating_add(1);
                 }
                 AgentEvent::ToolExecutionStart {
-                    tool_call_id,
-                    tool_name,
-                    args,
-                    ..
+                    tool_name, args, ..
                 } => {
-                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
+                    streamed_output = true;
                     stderr.push_str(&format!("→ {tool_name}({args})\n"));
                 }
                 AgentEvent::ToolExecutionEnd {
-                    tool_call_id,
                     tool_name,
                     is_error,
                     ..
                 } => {
-                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
+                    streamed_output = true;
                     stderr.push_str(&format!(
                         "← {tool_name} {}\n",
                         if is_error { "error" } else { "ok" }
@@ -4367,7 +4365,7 @@ impl AgentRuntime {
                         project_mcp::close(project_mcp_leases).await;
                         return Err(error);
                     }
-                    unsaved.forget_reply();
+                    unsaved.is_saved(&session.messages[session.messages.len() - rows..]);
                     if let Some(jobs) = &jobs {
                         jobs.saved(&session.messages[session.messages.len() - rows..])
                             .await;
@@ -4494,10 +4492,6 @@ type TurnOutcome = (
     u32,
     advisor_activity::AdvisorActivityView,
 );
-
-/// The tool call that stands for the launch of a native CLI. The runtime reports it
-/// before the program has done anything.
-const NATIVE_CLI_LAUNCH: &str = "native-cli";
 
 /// Tokio detaches a spawned task when its `JoinHandle` is dropped. Agent turns
 /// cannot use that default: the parent owns the session lock and persistence,
@@ -9835,11 +9829,7 @@ mod tests {
         runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             rounds: vec![vec![
-                ocean_protocol::AssistantMessageEvent::NativeToolStart {
-                    id: "native-cli".into(),
-                    name: "delegation".into(),
-                    arguments: serde_json::json!({}),
-                },
+                ocean_protocol::AssistantMessageEvent::NativeRun,
                 progress(6),
                 progress(12),
                 ocean_protocol::AssistantMessageEvent::Error {

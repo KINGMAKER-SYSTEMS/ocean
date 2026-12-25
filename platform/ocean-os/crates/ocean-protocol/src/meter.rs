@@ -245,13 +245,8 @@ fn stopped(class: FailureClass) -> RequestFailure {
 
 /// Whether the model has begun to answer with `event`.
 fn is_reply(event: &AssistantMessageEvent) -> bool {
-    use AssistantMessageEvent::{NativeProgress, NativeToolStart, Start};
-    match event {
-        Start | NativeProgress { .. } => false,
-        // Ocean's own note that it starts the CLI.
-        NativeToolStart { id, .. } => id != "native-cli",
-        _ => true,
-    }
+    use AssistantMessageEvent::{NativeProgress, NativeRun, Start};
+    !matches!(event, Start | NativeRun | NativeProgress { .. })
 }
 
 /// `None` when the provider did not say what the request used.

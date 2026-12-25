@@ -49,8 +49,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
   for injected and native providers) and a 1,800-second total ceiling per
   attempt by default. Native CLI rounds instead default to 7,200 seconds;
-  stdout progress resets idle and open native commands suspend idle, excluding
-  the synthetic delegation launch marker. The native idle limit is
+  stdout progress resets idle and open native commands suspend idle. The native idle limit is
   `NATIVE_QUIET_SECS` (600 seconds) because a CLI can be silent for a whole
   model request; a longer `OCEAN_PROVIDER_STALL_SECS` raises it and a shorter one
   does not lower it. Other providers use the stall setting as it is (120

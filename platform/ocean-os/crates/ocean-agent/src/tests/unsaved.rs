@@ -6,6 +6,8 @@ use ocean_core::{SessionTranscriptEntry, NOTICE_ROLE};
 use ocean_protocol::{AssistantMessageEvent, Context, Error, StopReason, StreamOptions};
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 
+mod native_runs;
+
 type Events = Vec<ocean_protocol::Result<AssistantMessageEvent>>;
 
 const CUT_OFF: &str = "[This reply was cut off before it finished.]";
@@ -24,7 +26,7 @@ impl ocean_protocol::Provider for Script {
         &self,
         _: &Model,
         context: &Context,
-        _: &StreamOptions,
+        options: &StreamOptions,
     ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
         self.seen.lock().unwrap().push(context.clone());
         let reply = self.replies.lock().unwrap().pop_front();
@@ -37,10 +39,18 @@ impl ocean_protocol::Provider for Script {
             )
         );
         let reply = futures::stream::iter(reply);
-        Ok(match ends {
+        let reply: ocean_protocol::AssistantMessageEventStream = match ends {
             true => Box::pin(reply),
             false => Box::pin(futures::StreamExt::chain(reply, futures::stream::pending())),
-        })
+        };
+        let Some(log) = options.native_run.clone() else {
+            return Ok(reply);
+        };
+        log.begin(native_runs::begun());
+        let reply = log.clone().watch(reply);
+        Ok(Box::pin(futures::StreamExt::map(reply, move |event| {
+            native_runs::with_record(event, &log)
+        })))
     }
 }
 
@@ -130,11 +140,7 @@ impl Chat {
                 &request.prompt,
                 "/",
                 request.client_type.clone(),
-                None,
-                false,
-                None,
-                None,
-                None,
+                TurnProvenance::default(),
             )
         }
         .unwrap();
@@ -651,4 +657,19 @@ async fn a_turn_that_goes_on_after_a_wait_repeats_no_message() {
     let response = chat.send(chat.request("one"), goes_on).await;
     assert_eq!(response.stop_reason, "provider_unavailable");
     assert_eq!(chat.shown(), [row("user", "one")]);
+}
+
+/// The next wake brings the same news.
+#[tokio::test]
+async fn a_wake_that_had_not_begun_leaves_nothing() {
+    let chat = Chat::new(Vec::new());
+    assert!(chat.say("one").await.ok);
+    let mut session = chat.session();
+    let turn = session.durable_turn.as_mut().unwrap();
+    turn.origin = Some(TURN_ORIGIN_WAKE.into());
+    turn.prompt = "Job 1 has ended.".into();
+    turn.accepted_user_boundary = None;
+    session.keep_unsaved(session::Unsaved::default());
+    chat.runtime.save_session_for_test(session);
+    assert_eq!(chat.shown(), [row("user", "one"), row("assistant", "done")]);
 }

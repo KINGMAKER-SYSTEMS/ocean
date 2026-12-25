@@ -90,7 +90,7 @@ impl Session {
     }
 }
 
-fn entry(text: String) -> SessionTranscriptEntry {
+pub(super) fn entry(text: String) -> SessionTranscriptEntry {
     SessionTranscriptEntry {
         role: ocean_core::NOTICE_ROLE.into(),
         timestamp_ms: None,

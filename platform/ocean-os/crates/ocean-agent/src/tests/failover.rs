@@ -1427,7 +1427,7 @@ async fn a_spent_native_cli_hands_over_only_before_its_first_step() {
                 name: "fixture".into(),
                 arguments: serde_json::json!({}),
             };
-            let mut events = vec![Ok(start("native-cli"))];
+            let mut events = vec![Ok(ocean_protocol::AssistantMessageEvent::NativeRun)];
             match self.got {
                 Got::Step => events.push(Ok(start("edit-1"))),
                 Got::Tokens => {

@@ -125,7 +125,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `... malformed_args_fail_closed`, `... malformed_tool_arguments_fail_closed` and
   `cargo test -p ocean-runtime --test agent_loop_e2e arguments`.
 
-- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group. No error quotes what the program said; its words are only in the record of the run. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
 
 - A Grok turn passes the level as `--effort`, only for a model that has levels in
   the table: the CLI refuses one that a model does not list. Its closing event
@@ -146,6 +146,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - A native CLI reports the usage of its whole run, many rounds at once, which
   says nothing about how full the context is. The runtime and the agent read the
   context from `AssistantMessage::context_tokens`, which is zero for such a turn.
+- `native_run.rs` is the record of one run, saved as `AssistantMessage::native_run`:
+  version, effort, how it ended, the last 200 steps with the one argument that says what
+  each is about, and up to 2,000 characters of what a failed program said. `native_cli.rs`
+  writes it into `StreamOptions::native_run` while the program works, because a run that
+  is stopped has no answer to hold it. Arguments and error text go through
+  `ocean_core::redact` whole, before they are cut, since half a key is not found.
+  No provider ever gets the record: `tell_model` puts the files that were changed and
+  the commands that ran into the text of the answer, at most 40 lines and 8,000 bytes,
+  and takes the record out. Every place that builds a request from saved rows has to
+  call it. Exit code and error text are for people. A record that this version cannot
+  read is dropped, never the chat. Verify with
+  `cargo test --locked -p ocean-protocol --lib native_run`.
+- `AssistantMessageEvent::NativeRun` says that a CLI is about to start. It is no step
+  and no client sees it; the runtime never asks for such a round again.
 
 - Antigravity delegation uses only the unmodified `agy` executable, found on
   `PATH` or in `$HOME/.local/bin`. Credential stores, token-based Google requests,
@@ -160,12 +174,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   (with `; resets in <interval>` when reported) and
   `antigravity CLI is not signed in`. A failed result or exit yields the same two
   errors when the CLI's reason (`error` in the result, or stderr) says so, and a
-  generic one otherwise. The reason itself is never shown. The protocol fixture
+  generic one otherwise. The error never quotes the reason. The protocol fixture
   is derived from documented shapes.
 
 - `providers/native_prompt.rs` is the only prompt builder for Antigravity, Grok
   and Cursor: `build(provider, context)` returns the whole conversation as one JSON
-  document. Limits count the UTF-8 bytes of that document. Antigravity: 150,000
+  document, and how many messages it shortened or left out. Limits count the UTF-8 bytes of that document. Antigravity: 150,000
   (`agy` replaces the tail of a user message with `<truncated N bytes>` near 200,000
   characters). Grok: 98,000 (measured: 98,310 bytes arrived whole, 100,442 were cut in
   the middle). Cursor: 98,000, borrowed from Grok and not measured. Messages are

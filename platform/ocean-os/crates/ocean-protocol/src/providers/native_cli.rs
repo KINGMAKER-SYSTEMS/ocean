@@ -6,7 +6,11 @@
 //! unasked inside it, because headless grok cancels the whole run on any
 //! command its approval check would ask about. Cursor and Antigravity remain
 //! unrestricted delegations.
-use crate::{types::*, AssistantMessageEventStream, Error, Result};
+use crate::{
+    native_run::{error_text, some_of, NativeRun, NativeRunEnd, NativeRunLog},
+    types::*,
+    AssistantMessageEventStream, Error, Result,
+};
 use ocean_providers::{
     native_cli_abilities, native_cli_version, split_antigravity_effort, NativeAbilities,
 };
@@ -14,7 +18,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{
@@ -223,11 +227,17 @@ async fn cli_version(cli: &Path) -> Option<String> {
 /// The error text for a run that gave neither an answer nor a reason Ocean can
 /// read. A CLI that changed is a likely cause, so it names the version and the
 /// events Ocean does not know.
-async fn unexplained(what: &str, cli: &Path, unknown_events: &BTreeSet<String>) -> String {
+async fn unexplained(
+    what: &str,
+    cli: &Path,
+    unknown_events: &BTreeSet<String>,
+    log: &NativeRunLog,
+) -> String {
     let mut text = what.to_owned();
     if let Some(version) = cli_version(cli).await {
         text.push_str("; its version is ");
         text.push_str(&version);
+        log.update(|run| run.version = Some(version));
     }
     if !unknown_events.is_empty() {
         let names: Vec<_> = unknown_events.iter().map(String::as_str).collect();
@@ -259,6 +269,8 @@ struct Parser {
     usage: Usage,
     /// Types of events this parser has never heard of.
     unknown_events: BTreeSet<String>,
+    /// Why the run failed, in the words of the CLI. No error quotes them.
+    said: String,
 }
 impl Parser {
     fn text(&mut self, text: &str, out: &mut Vec<AssistantMessageEvent>) -> Result<()> {
@@ -391,6 +403,11 @@ impl Parser {
                     let name = match entry {
                         Entry::Vacant(entry) => {
                             entry.insert(None);
+                            out.push(AssistantMessageEvent::NativeToolStart {
+                                id: id.clone(),
+                                name: name.into(),
+                                arguments: info["parameters"].clone(),
+                            });
                             name.into()
                         }
                         Entry::Occupied(mut entry) => match entry.get_mut().take() {
@@ -437,10 +454,12 @@ impl Parser {
                 if let Some(notice) =
                     antigravity_notice(response).filter(|_| self.antigravity_tools.is_empty())
                 {
+                    self.said = response.to_owned();
                     return Err(Error::Other(notice));
                 }
                 if !matches!(result["status"].as_str(), Some("SUCCESS" | "OK")) {
                     let reason = result["error"].as_str().unwrap_or_default();
+                    self.said = reason.to_owned();
                     return Err(antigravity_failure(reason, TURN_FAILED));
                 }
                 self.finish_text(response, out)?;
@@ -453,6 +472,7 @@ impl Parser {
 
     fn line(&mut self, line: &str) -> Result<Vec<AssistantMessageEvent>> {
         let v: Value = serde_json::from_str(line).map_err(|_| {
+            self.said = line.to_owned();
             if is_out_of_credit(line) {
                 Error::Other(OUT_OF_CREDIT.into())
             } else {
@@ -588,20 +608,19 @@ impl Parser {
                         Some("error" | "error_during_execution" | "error_max_turns")
                     )
                 {
-                    return Err(turn_failure(
-                        v["result"].as_str().unwrap_or(""),
-                        TURN_FAILED,
-                    ));
+                    self.said = v["result"].as_str().unwrap_or_default().to_owned();
+                    return Err(turn_failure(&self.said, TURN_FAILED));
                 }
                 let result = v["result"].as_str().unwrap_or("");
                 self.finish_text(result, &mut out)?;
                 self.done = true;
             }
             "error" => {
+                self.said = v["message"].as_str().unwrap_or_default().to_owned();
                 return Err(turn_failure(
-                    v["message"].as_str().unwrap_or(""),
+                    &self.said,
                     "native CLI error (check CLI login/status)",
-                ))
+                ));
             }
             // These do not contain assistant text.
             "system" | "user" | "heartbeat" | "thought" | "thinking" | "plan"
@@ -779,6 +798,15 @@ impl Drop for Stderr {
     }
 }
 
+/// How the program ended, when it did so by itself.
+fn exited(run: &mut NativeRun, status: ExitStatus) {
+    run.exit_code = status.code();
+    #[cfg(unix)]
+    {
+        run.signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    }
+}
+
 // A dropped provider stream must not leave shell/tool descendants running.
 struct ProcessGroup(Option<u32>);
 impl Drop for ProcessGroup {
@@ -824,7 +852,11 @@ fn stream_with_executable(
     // Ocean history is authoritative. Fresh native conversations avoid borrowing
     // another chat, stale native instructions or double-replaying resumed history.
     let antigravity = model.provider == "antigravity";
-    let prompt = super::native_prompt::build(&model.provider, context)?;
+    let super::native_prompt::Prompt {
+        text: prompt,
+        shortened: shortened_messages,
+        removed: removed_messages,
+    } = super::native_prompt::build(&model.provider, context)?;
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
         use std::io::Write;
@@ -875,6 +907,17 @@ fn stream_with_executable(
         prompt_path,
         abilities.as_ref(),
     )?;
+    let effort = match split_antigravity_effort(&model_id).filter(|_| antigravity) {
+        Some((_, effort)) => Some(effort.as_str()),
+        None => effort.filter(|_| args.iter().any(|arg| arg == "--effort")),
+    };
+    let run = NativeRun {
+        version: abilities.and_then(|abilities| abilities.version),
+        effort: effort.map(str::to_owned),
+        shortened_messages,
+        removed_messages,
+        ..NativeRun::default()
+    };
     cmd.args(args)
         .current_dir(cwd)
         .stdin(if antigravity || model.provider == "cursor" {
@@ -889,11 +932,12 @@ fn stream_with_executable(
     cmd.process_group(0);
     let model = model.clone();
     let cancel = options.cancel.clone().unwrap_or_default();
-    Ok(Box::pin(async_stream::try_stream! {
+    let log = options.native_run.clone().unwrap_or_default();
+    log.begin(run);
+    let record = log.clone();
+    let events: AssistantMessageEventStream = Box::pin(async_stream::try_stream! {
         yield AssistantMessageEvent::Start;
-        // Observable launch boundary prevents Ocean failover/retry from replaying
-        // a CLI whose native side effects may already have happened.
-        yield AssistantMessageEvent::NativeToolStart { id: "native-cli".into(), name: "delegation".into(), arguments: serde_json::json!({"provider": model.provider}) };
+        yield AssistantMessageEvent::NativeRun;
         if cancel.is_cancelled() { Err(Error::Cancelled)?; }
         let mut child = cmd.spawn().map_err(|_| Error::Other("native CLI launch failed".into()))?;
         let _group = ProcessGroup(child.id());
@@ -937,6 +981,7 @@ fn stream_with_executable(
             let line = std::str::from_utf8(&line).map_err(|_| Error::InvalidResponse("invalid native CLI UTF-8".into()))?.trim();
             if line.is_empty() { continue; }
             let parsed = parser.line(line);
+            log.update(|run| run.unknown_events = some_of(&parser.unknown_events));
             yield AssistantMessageEvent::NativeProgress { usage: parser.usage.clone() };
             let events = match parsed {
                 Ok(events) => events,
@@ -955,18 +1000,28 @@ fn stream_with_executable(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                _ = tokio::time::timeout(Duration::from_secs(5), child.wait()) => Ok(()),
+                ended = tokio::time::timeout(Duration::from_secs(5), child.wait()) => {
+                    if let Ok(Ok(status)) = ended { log.update(|run| exited(run, status)); }
+                    Ok(())
+                }
             }?;
             drop(_group);
-            if let Some(error) = terminal_error { Err(error)?; }
+            if let Some(error) = terminal_error {
+                let diagnostics = stderr.finish().await;
+                log.update(|run| run.error_text = error_text(&[&parser.said, &diagnostics]));
+                Err(error)?;
+            }
         } else if let Some(error) = terminal_error {
             // Bounded wait: a child that keeps running must not stall the failure.
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                log.update(|run| exited(run, status));
+            }
             let diagnostics = stderr.finish().await;
+            log.update(|run| run.error_text = error_text(&[&parser.said, &diagnostics]));
             let error = match error {
                 _ if is_out_of_credit(&diagnostics) => Error::Other(OUT_OF_CREDIT.into()),
                 Error::InvalidResponse(what) => Error::InvalidResponse(
-                    unexplained(&what, &cli, &parser.unknown_events).await,
+                    unexplained(&what, &cli, &parser.unknown_events, &log).await,
                 ),
                 error => error,
             };
@@ -977,28 +1032,31 @@ fn stream_with_executable(
                 _ = cancel.cancelled() => Err(Error::Cancelled),
                 status = child.wait() => status.map_err(Error::Io),
             }?;
-            if !status.success() {
+            log.update(|run| exited(run, status));
+            if !status.success() || !parser.done {
                 let diagnostics = stderr.finish().await;
-                let exited = unexplained(EXITED, &cli, &parser.unknown_events).await;
+                log.update(|run| run.error_text = error_text(&[&diagnostics]));
+                if status.success() {
+                    let ended = unexplained(NO_RESULT, &cli, &parser.unknown_events, &log).await;
+                    Err(Error::InvalidResponse(ended))?;
+                }
+                let generic = unexplained(EXITED, &cli, &parser.unknown_events, &log).await;
                 let error = if antigravity {
-                    antigravity_failure(&diagnostics, &exited)
+                    antigravity_failure(&diagnostics, &generic)
                 } else {
-                    turn_failure(&diagnostics, &exited)
+                    turn_failure(&diagnostics, &generic)
                 };
                 Err(error)?;
             }
         }
-        if !parser.done {
-            let ended = unexplained(NO_RESULT, &cli, &parser.unknown_events).await;
-            Err(Error::InvalidResponse(ended))?;
-        }
-        yield AssistantMessageEvent::NativeToolEnd { id: "native-cli".into(), name: "delegation".into(), is_error: false };
+        log.update(|run| run.end = NativeRunEnd::Finished);
         let reason = parser.stop_reason();
         let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
             provider: model.provider, model: model.id, usage: parser.usage, stop_reason: reason,
-            error_message: None, native_run: None, timestamp: now_ms() };
+            error_message: None, native_run: log.read(), timestamp: now_ms() };
         yield AssistantMessageEvent::Done { reason, message };
-    }))
+    });
+    Ok(record.watch(events))
 }
 
 #[cfg(test)]
@@ -1396,6 +1454,150 @@ exit 17
             let error = events.try_collect::<Vec<_>>().await.unwrap_err();
             assert_eq!(error.to_string(), expected);
         }
+    }
+
+    /// Runs `script` as Grok and returns its events with the record of the run.
+    #[cfg(unix)]
+    async fn recorded(
+        script: &str,
+        context: &Context,
+        stop_at_step: bool,
+    ) -> (Vec<Result<AssistantMessageEvent>>, NativeRun) {
+        use futures::StreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let _spawn = SPAWN_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let grok = cwd.join("grok");
+        let version = "[ \"$1\" = --version ] && echo 'grok 9.1' && exit";
+        fs::write(&grok, format!("#!/bin/sh\n{version}\n{script}\n")).unwrap();
+        fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
+        let help = "--output-format --cwd --permission-mode --sandbox --no-memory --no-subagents \
+                    --model --effort --prompt-file";
+        let abilities = NativeAbilities::from_help(Some("grok 9.1".into()), help);
+        let log = NativeRunLog::default();
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd),
+            native_run: Some(log.clone()),
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let model = Model::openai_compat("grok", "grok-4.7", "", 100, 100);
+        let installed = |_: &str| Ok((grok, abilities));
+        let mut stream = stream_with_executable(&model, context, &options, installed).unwrap();
+        let mut events = vec![];
+        let reads = async {
+            while let Some(event) = stream.next().await {
+                let is_step = matches!(event, Ok(AssistantMessageEvent::NativeToolStart { .. }));
+                events.push(event);
+                if stop_at_step && is_step {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), reads)
+            .await
+            .expect("the run ends");
+        drop(stream);
+        (events, *log.read().unwrap())
+    }
+
+    #[cfg(unix)]
+    const GROK_STEPS: &str = r#"
+step() { echo "{\"type\":\"tool_call\",\"toolCallId\":\"$1\",\"toolName\":\"$2\",\"rawInput\":{\"$3\":\"$4\"}}"; }
+ends() { echo "{\"type\":\"tool_call_update\",\"toolCallId\":\"$1\",\"status\":\"$2\"}"; }
+key="sk-$(printf fixture)0123456789abcdef"
+step 1 run_terminal_command command "curl -H 'Authorization: Bearer $key' localhost"
+ends 1 failed
+step 2 search_replace file_path src/lib.rs
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_run_is_on_record_without_its_keys() {
+        use crate::native_run::NativeStepState::{Error as Failed, Unfinished};
+        let script = format!(
+            "{GROK_STEPS}\necho '{{\"type\":\"new_event\"}}'\necho \"refused key $key\" >&2\nexit 3"
+        );
+        let (events, run) = recorded(&script, &Context::default(), false).await;
+        let error = events.last().unwrap().as_ref().unwrap_err().to_string();
+        assert!(error.contains("exited unsuccessfully"), "{error}");
+        assert_eq!(run.version.as_deref(), Some("grok 9.1"));
+        assert_eq!(run.effort.as_deref(), Some("high"));
+        assert_eq!(run.end, NativeRunEnd::Failed);
+        assert_eq!((run.exit_code, run.signal), (Some(3), None));
+        assert_eq!(run.unknown_events, BTreeSet::from(["new_event".into()]));
+        assert_eq!(run.error_text.as_deref(), Some("refused key [redacted]"));
+        let states: Vec<_> = run.steps.iter().map(|step| step.state).collect();
+        assert_eq!(states, [Failed, Unfinished]);
+        let saved = serde_json::to_string(&run).unwrap();
+        assert!(
+            saved.contains("curl -H") && !saved.contains("fixture01"),
+            "{saved}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_record_says_how_a_run_ended() {
+        let end = r#"echo '{"type":"text","data":"done"}'; echo '{"type":"end","stopReason":"end_turn"}'"#;
+        let (events, run) =
+            recorded(&format!("{GROK_STEPS}\n{end}"), &Context::default(), false).await;
+        let Some(Ok(AssistantMessageEvent::Done { message, .. })) = events.last() else {
+            panic!("expected an answer: {events:?}");
+        };
+        assert_eq!(message.native_run.as_deref(), Some(&run));
+        assert_eq!((run.end, run.exit_code), (NativeRunEnd::Finished, Some(0)));
+        assert_eq!((run.steps.len(), &run.error_text), (2, &None));
+        let launches = events
+            .iter()
+            .filter(|event| matches!(event, Ok(AssistantMessageEvent::NativeToolStart { .. })));
+        assert_eq!(launches.count(), 2, "the launch is not a step");
+
+        let (_, run) = recorded(
+            r#"echo '{"type":"error","message":"no such model"}'; sleep 30"#,
+            &Context::default(),
+            false,
+        )
+        .await;
+        assert_eq!((run.end, run.exit_code), (NativeRunEnd::Failed, None));
+        assert_eq!(run.error_text.as_deref(), Some("no such model"));
+
+        let (_, run) = recorded("kill -9 $$", &Context::default(), false).await;
+        assert_eq!((run.exit_code, run.signal), (None, Some(9)));
+
+        let (_, run) = recorded(
+            &format!("{GROK_STEPS}\nsleep 30"),
+            &Context::default(),
+            true,
+        )
+        .await;
+        assert_eq!((run.end, run.steps.len()), (NativeRunEnd::Stopped, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_record_counts_what_the_program_did_not_get() {
+        let result = |id: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "bash".into(),
+                content: vec![Content::text("r".repeat(20_000))],
+                is_error: false,
+                timestamp: 0,
+            })
+        };
+        let old = (0..60).map(|i| Message::user_text(format!("{i:<2000}")));
+        let context = Context {
+            messages: old
+                .chain([result("a"), Message::user_text("now")])
+                .collect(),
+            ..Default::default()
+        };
+        let (_, run) = recorded("exit 0", &context, false).await;
+        assert_eq!(run.shortened_messages, 1);
+        assert!((10..30).contains(&run.removed_messages), "{run:?}");
     }
 
     #[test]
@@ -2147,7 +2349,9 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             assert!(received.len() <= 98_000, "{} bytes", received.len());
             assert_eq!(
                 received,
-                super::super::native_prompt::build(provider, &context).unwrap()
+                super::super::native_prompt::build(provider, &context)
+                    .unwrap()
+                    .text
             );
             fs::remove_file(cwd.join("prompt")).unwrap();
         }

@@ -7,10 +7,16 @@ const CUT_OFF_CHARS: usize = 64_000;
 /// How much of its start, and of its end, is still sent.
 const KEPT_CHARS: usize = 8_000;
 
+/// The rows of a chat as the provider gets them.
+pub(crate) fn shape(messages: &mut [Message]) {
+    shorten_cut_off_answers(messages);
+    ocean_protocol::native_run::tell_models(messages);
+}
+
 /// Sends only the two ends of a very long answer that ran into its output limit:
 /// a model that got there was mostly repeating itself. The result depends only
 /// on the row, so every later request holds the same bytes.
-pub(crate) fn shorten_cut_off_answers(messages: &mut [Message]) {
+fn shorten_cut_off_answers(messages: &mut [Message]) {
     for message in messages {
         let Message::Assistant(answer) = message else {
             continue;

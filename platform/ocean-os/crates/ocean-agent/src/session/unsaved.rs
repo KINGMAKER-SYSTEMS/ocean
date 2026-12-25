@@ -10,7 +10,9 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ocean_core::PromptImage;
-use ocean_protocol::{now_ms, AssistantMessage, Content, Message, Model, StopReason, Usage};
+use ocean_protocol::{
+    now_ms, AssistantMessage, Content, Message, Model, NativeRun, NativeRunLog, StopReason, Usage,
+};
 
 use super::{strip_surface_flag, strip_surface_switch_notice, Session};
 use crate::{
@@ -33,6 +35,9 @@ pub(crate) struct Unsaved {
     /// computers.
     for_models: Option<bool>,
     reply: Reply,
+    /// Of the native CLI that writes the reply. It is filled beside the events of the turn, so
+    /// it can be ahead of them.
+    native_run: NativeRunLog,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +47,8 @@ struct Reply {
     text: String,
     /// What the round showed before it was asked again.
     before: String,
+    /// What a native CLI reported so far.
+    usage: Usage,
 }
 
 /// The [`Unsaved`] of the turn under a lease, also after its future is gone.
@@ -91,7 +98,24 @@ impl UnsavedTurn {
         }
     }
 
-    /// The session has all rows so far, or the text must not be kept.
+    pub(crate) fn used(&self, usage: &Usage) {
+        self.lock().reply.usage = usage.clone();
+    }
+
+    /// Where an attempt at the turn writes down what its native CLI does.
+    pub(crate) fn native_run(&self) -> NativeRunLog {
+        let log = NativeRunLog::default();
+        self.lock().native_run = log.clone();
+        log
+    }
+
+    /// The session has all rows so far, `rows` as the newest.
+    pub(crate) fn is_saved(&self, rows: &[Message]) {
+        self.forget_reply();
+        self.lock().native_run.forget_saved(rows);
+    }
+
+    /// The text must not be kept.
     pub(crate) fn forget_reply(&self) {
         let reply = &mut self.lock().reply;
         reply.text.clear();
@@ -104,25 +128,34 @@ impl UnsavedTurn {
 }
 
 impl Reply {
-    /// The end of the text as an answer of its own. It has no thinking, because its
-    /// signature is missing, and no tool call, because nothing answered it.
-    fn into_row(self) -> Option<Message> {
+    /// The end of the text as an answer of its own, with what a native CLI did for it. It
+    /// has no thinking, because its signature is missing, and no tool call, because
+    /// nothing answered it.
+    fn into_row(self, native_run: Option<Box<NativeRun>>) -> Option<Message> {
+        let native_run = native_run.filter(|run| !run.steps.is_empty());
         let text = [&self.text, &self.before]
             .map(|text| text.trim())
             .into_iter()
-            .find(|text| !text.is_empty())?;
-        let start = text.char_indices().rev().nth(KEPT_CHARS - 1);
-        let end = &text[start.map_or(0, |(start, _)| start)..];
+            .find(|text| !text.is_empty());
+        let text = match text {
+            Some(text) => {
+                let start = text.char_indices().rev().nth(KEPT_CHARS - 1);
+                let end = &text[start.map_or(0, |(start, _)| start)..];
+                format!("{end}\n\n{CUT_OFF}")
+            }
+            None if native_run.is_some() => CUT_OFF.into(),
+            None => return None,
+        };
         let model = self.model?;
         Some(Message::Assistant(AssistantMessage {
-            content: vec![Content::text(format!("{end}\n\n{CUT_OFF}"))],
+            content: vec![Content::text(text)],
             api: model.api,
             provider: model.provider,
             model: model.id,
-            usage: Usage::default(),
+            usage: self.usage,
             stop_reason: StopReason::Error,
             error_message: None,
-            native_run: None,
+            native_run,
             timestamp: now_ms(),
         }))
     }
@@ -134,6 +167,8 @@ impl Session {
         let turn = self.durable_turn.as_ref();
         let request = turn
             .filter(|turn| turn.accepted_user_boundary.is_none() && !unsaved.is_request_saved)
+            // Nobody wrote it, and the next wake says why it comes.
+            .filter(|turn| !turn.is_wake())
             .map(|turn| turn.prompt.clone())
             .filter(|prompt| !prompt.trim().is_empty());
         if let Some(prompt) = request {
@@ -152,7 +187,8 @@ impl Session {
                 self.add_unsent(user_content(prompt, images));
             }
         }
-        self.messages.extend(unsaved.reply.into_row());
+        let native_run = unsaved.native_run.read();
+        self.messages.extend(unsaved.reply.into_row(native_run));
         keep_hook_lines(self, unsaved.hooks.as_deref());
     }
 

@@ -1,7 +1,7 @@
 //! A bounded part of one session's transcript, for clients that open a session
 //! at its newest messages and read older ones on demand.
 
-use super::{session_head, tool_context_entries, transcript_entry, Session};
+use super::{native_steps, notices, session_head, tool_context_entries, transcript_entry, Session};
 use crate::{clamp_list_limit, MAX_LIST_LIMIT};
 use ocean_core::{SessionDetail, SessionToolContext, TranscriptCursor};
 use ocean_protocol::call_tool::show_targets;
@@ -67,6 +67,10 @@ pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> Ses
         let mut entry = transcript_entry(message);
         match message {
             Message::Assistant(_) => {
+                for (call, result) in native_steps::steps(row, message) {
+                    transcript.push(native_steps::entry(result, message, tool_context.len()));
+                    tool_context.push(call);
+                }
                 round = tool_context.len();
                 tool_context.extend(tool_calls(message));
             }
@@ -82,6 +86,7 @@ pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> Ses
         if component_result(message).is_none() || mounted.contains_key(&row) {
             transcript.push(entry);
         }
+        transcript.extend(native_steps::failure(message).map(notices::entry));
     }
     if window.before.is_none() {
         // Said after the newest message.
@@ -148,7 +153,8 @@ fn display_bytes(message: &Message) -> usize {
             Content::ToolCall { arguments, .. } => arguments.to_string().len(),
             _ => 0,
         })
-        .sum()
+        .sum::<usize>()
+        + native_steps::bytes(message)
 }
 
 /// The tool calls a message makes. Results stay out of a window's tool context:

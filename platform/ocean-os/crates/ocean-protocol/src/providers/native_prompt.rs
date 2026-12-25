@@ -32,8 +32,16 @@ const TOOL_RESULT_HEAD: usize = 2_000;
 const TOOL_RESULT_NOTE: &str =
     "\n[Ocean: tool result shortened to fit this provider's prompt limit]";
 
-/// The one JSON document `provider` receives as its prompt.
-pub(super) fn build(provider: &str, context: &Context) -> Result<String> {
+pub(super) struct Prompt {
+    /// The one JSON document that the provider receives.
+    pub text: String,
+    /// How many messages are in it only in part.
+    pub shortened: usize,
+    /// How many are not in it.
+    pub removed: usize,
+}
+
+pub(super) fn build(provider: &str, context: &Context) -> Result<Prompt> {
     let limit = match provider {
         "antigravity" => ANTIGRAVITY_LIMIT,
         "grok" => GROK_LIMIT,
@@ -42,7 +50,7 @@ pub(super) fn build(provider: &str, context: &Context) -> Result<String> {
     build_within(provider, context, limit)
 }
 
-fn build_within(provider: &str, context: &Context, limit: usize) -> Result<String> {
+fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Prompt> {
     let messages = &context.messages;
     // The newest part: never shortened or dropped.
     let newest = messages
@@ -117,9 +125,9 @@ fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Strin
             "antigravity prompt limit exceeded: the system prompt and the newest messages do not fit in {limit} bytes; shorten the newest message"
         )));
     }
+    let shortened = shortened.iter().filter(|index| kept[**index]).count();
     if before > limit {
         // Native CLIs have no user notice path. Sizes and counts only, never message text.
-        let shortened = shortened.iter().filter(|index| kept[**index]).count();
         let outcome = if fits {
             "native prompt trimmed to fit the provider limit"
         } else {
@@ -144,9 +152,13 @@ fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Strin
             sent.push(message);
         }
     }
-    let prompt = document(context, &sent)?;
-    debug_assert_eq!(prompt.len(), bytes);
-    Ok(prompt)
+    let text = document(context, &sent)?;
+    debug_assert_eq!(text.len(), bytes);
+    Ok(Prompt {
+        text,
+        shortened,
+        removed,
+    })
 }
 
 fn document(context: &Context, conversation: &[Value]) -> Result<String> {
@@ -274,6 +286,14 @@ mod tests {
 
     const NEWEST: &str = "NEWEST MARKER";
     const PROVIDERS: [&str; 3] = ["antigravity", "grok", "cursor"];
+
+    fn build(provider: &str, context: &Context) -> Result<String> {
+        Ok(super::build(provider, context)?.text)
+    }
+
+    fn build_within(provider: &str, context: &Context, limit: usize) -> Result<String> {
+        Ok(super::build_within(provider, context, limit)?.text)
+    }
 
     fn assistant_with(content: Vec<Content>) -> Message {
         Message::Assistant(AssistantMessage {

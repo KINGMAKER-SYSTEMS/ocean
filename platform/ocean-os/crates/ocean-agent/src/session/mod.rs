@@ -10,6 +10,7 @@ mod autotitle;
 mod edits;
 mod goal;
 mod index;
+mod native_steps;
 mod notices;
 mod saved_job;
 mod search;
@@ -1523,7 +1524,14 @@ pub(crate) fn session_display_title(session: &Session) -> String {
 pub(crate) fn session_detail(session: Session) -> SessionDetail {
     let shown = with_targets(&session.messages);
     let transcript = shown.iter().map(transcript_entry).collect();
-    let tool_context = shown.iter().flat_map(tool_context_entries).collect();
+    let tool_context = (0..)
+        .zip(shown.iter())
+        .flat_map(|(row, message)| {
+            let native = native_steps::steps(row, message).into_iter();
+            let native = native.flat_map(|(call, result)| [call, result]);
+            native.chain(tool_context_entries(message))
+        })
+        .collect();
     let messages = session
         .messages
         .iter()
