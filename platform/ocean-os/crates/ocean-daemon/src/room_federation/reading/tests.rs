@@ -112,6 +112,22 @@ async fn an_event_that_did_not_arrive_whole_is_none() {
 }
 
 #[tokio::test]
+async fn a_row_says_when_its_message_was_sent_or_nothing() {
+    let sent_at = |time: Value| async move {
+        let mut message = message(5);
+        message["timestamp"] = time;
+        let row = row("5", message.to_string().as_bytes()).await.unwrap();
+        assert!(row.content.is_ok(), "a healthy message all the same");
+        row.sent_at.map(|time| time.to_rfc3339())
+    };
+    let time = sent_at(json!("2026-12-10T23:30:00-05:00")).await;
+    assert_eq!(time.unwrap(), "2026-12-11T04:30:00+00:00");
+    for time in [Value::Null, json!("yesterday"), json!(1_765_400_000)] {
+        assert_eq!(sent_at(time).await, None);
+    }
+}
+
+#[tokio::test]
 async fn an_event_without_an_end_is_given_up_and_not_kept() {
     let piece = Ok::<_, Infallible>(vec![b'x'; 1 << 20]);
     let start = tokio_stream::iter([Ok(b"event: room_event\ndata: {\"a\":[\"".to_vec())]);

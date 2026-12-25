@@ -824,21 +824,11 @@ impl FederationSupervisor {
         };
         let mut unconfigured = 0usize;
         for credential in credentials {
-            let state = with_rooms_handle(&self.inner.rooms, |store| {
-                store.room_access(&credential.room_id).map(|p| p.state)
-            })
-            .map_err(|_| BridgeError::Store);
-            match startup_should_start(state) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    tracing::warn!(
-                        room = %credential.room_id,
-                        outcome = "startup_projection_read_failed",
-                        "federation room not started"
-                    );
-                    continue;
-                }
+            // A database that does not answer is no reason to leave a room out: the
+            // room's own task asks it again.
+            let state = durable_state(&self.inner.rooms, &credential.room_id);
+            if state == Ok(RoomAccessState::Revoked) {
+                continue;
             }
             if self.inner.client.is_none() {
                 let _ = self.persist_lease_lost(&credential.room_id, RoomAccessState::Recovering);
@@ -850,12 +840,7 @@ impl FederationSupervisor {
             }
             // A configured client is not an authenticated lease. Atomically
             // clear stale presence while entering pre-subscribe Connecting.
-            if self
-                .persist_lease_lost(&credential.room_id, RoomAccessState::Connecting)
-                .is_err()
-            {
-                continue;
-            }
+            let _ = self.persist_lease_lost(&credential.room_id, RoomAccessState::Connecting);
             self.start_room(credential.room_id).await;
         }
         if self.inner.invalid_config {
@@ -3021,139 +3006,150 @@ struct SenderContext {
     fatal: mpsc::Sender<EpochOutcome>,
 }
 
+/// How a scan of the outbox ended.
+enum Scan {
+    Done,
+    /// A message could not be handed over. It stays, and so do those behind it.
+    TryAgain,
+    /// The connection is given up.
+    Over,
+}
+
+/// Sends what waits in the outbox. When that fails it waits on its own, longer each
+/// time, and leaves the connection alone: the room still receives.
 async fn sender_loop(context: SenderContext) {
+    let mut awaiting = HashSet::<String>::new();
+    let mut scan_number = 0u64;
+    let mut failed = 0u32;
+    let generation = context.generation;
+    let next_scan = sleep(sender_scan_delay(
+        context.inner.scan_interval,
+        generation,
+        scan_number,
+    ));
+    tokio::pin!(next_scan);
+    loop {
+        tokio::select! {
+            _ = context.cancel.cancelled() => return,
+            _ = context.notify.notified() => {}
+            _ = &mut next_scan => {}
+        }
+        let wait = match send_pending(&context, &mut awaiting).await {
+            Scan::Over => return,
+            Scan::Done => {
+                failed = 0;
+                scan_number = scan_number.saturating_add(1);
+                sender_scan_delay(context.inner.scan_interval, generation, scan_number)
+            }
+            Scan::TryAgain => {
+                failed = failed.saturating_add(1);
+                let wait = behind::reconnect_delay(failed, generation);
+                if failed == 1 {
+                    tracing::warn!(room = %context.credential.room_id,
+                        wait_ms = wait.as_millis() as u64,
+                        "a message to a shared room could not be sent; trying again");
+                }
+                wait
+            }
+        };
+        next_scan.as_mut().reset(Instant::now() + wait);
+    }
+}
+
+async fn send_pending(context: &SenderContext, awaiting: &mut HashSet<String>) -> Scan {
     let SenderContext {
         inner,
         client,
         credential,
-        notify,
         cancel,
         admission_open,
-        generation,
         fatal,
+        ..
     } = context;
-    let mut awaiting = HashSet::<String>::new();
-    let mut scan_number = 0u64;
-    let scan_sleep = sleep(sender_scan_delay(
-        inner.scan_interval,
-        generation,
-        scan_number,
-    ));
-    tokio::pin!(scan_sleep);
-    loop {
-        let periodic = tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = notify.notified() => false,
-            _ = &mut scan_sleep => true,
-        };
-        if periodic {
-            scan_number = scan_number.saturating_add(1);
-            scan_sleep.as_mut().reset(
-                Instant::now() + sender_scan_delay(inner.scan_interval, generation, scan_number),
-            );
-        }
+    let pending = with_rooms_handle(&inner.rooms, |store| {
+        store.pending_outbox(&credential.room_id)
+    });
+    let Ok(pending) = pending else {
+        return Scan::TryAgain;
+    };
+    let live_ids: HashSet<_> = pending
+        .iter()
+        .map(|item| item.client_event_id.clone())
+        .collect();
+    awaiting.retain(|id| live_ids.contains(id));
+    for item in pending {
         if cancel.is_cancelled() {
-            return;
+            return Scan::Over;
         }
-        let pending = with_rooms_handle(&inner.rooms, |store| {
-            store.pending_outbox(&credential.room_id)
-        });
-        let Ok(pending) = pending else {
-            let _ = fatal.send(BridgeError::Store.into()).await;
-            return;
-        };
-        let live_ids: HashSet<_> = pending
-            .iter()
-            .map(|item| item.client_event_id.clone())
-            .collect();
-        awaiting.retain(|id| live_ids.contains(id));
-        for item in pending {
-            if cancel.is_cancelled() {
-                return;
-            }
-            if awaiting.contains(&item.client_event_id) {
+        if awaiting.contains(&item.client_event_id) {
+            continue;
+        }
+        let body: DurableMessagePayload = match validate_outbox_item(&item) {
+            Ok(body) => body,
+            Err(()) => {
+                let _ = admission_open
+                    .mutate(|| fail_row_and_wake(inner, &credential.room_id, &item.client_event_id))
+                    .await;
                 continue;
             }
-            let body: DurableMessagePayload = match validate_outbox_item(&item) {
-                Ok(body) => body,
-                Err(()) => {
-                    let _ = admission_open
-                        .mutate(|| {
-                            fail_row_and_wake(&inner, &credential.room_id, &item.client_event_id)
-                        })
-                        .await;
-                    continue;
-                }
-            };
-            let post = LedgerPost {
-                event_type: "message",
-                correlation_id: credential.room_id.as_str(),
-                virtual_path: format!("/rooms/{}", credential.room_id.as_str()),
-                actor_member_id: &item.author_member_id,
-                source_id: &item.source_id,
-                source_sequence: item.source_sequence.to_string(),
-                payload: LedgerPayload {
-                    client_event_id: &item.client_event_id,
-                    author_member_id: &item.author_member_id,
-                    body: &body.body,
-                    mention_member_ids: &item.mention_member_ids,
-                },
-            };
-            let url = match client.ledger_endpoint() {
-                Ok(url) => url,
-                Err(_) => {
-                    let _ = fatal.send(BridgeError::Transport.into()).await;
-                    return;
-                }
-            };
-            let request = client
-                .http
-                .post(url)
-                .timeout(REQUEST_TIMEOUT)
-                .bearer_auth(&credential.bearer_token)
-                .json(&post);
-            let response = match admission_open.send(request, &cancel).await {
-                AdmittedSend::Closed | AdmittedSend::Cancelled => return,
-                AdmittedSend::Response(Ok(response)) => response,
-                AdmittedSend::Response(Err(_)) => {
-                    let _ = fatal.send(BridgeError::Transport.into()).await;
-                    return;
-                }
-            };
-            let status = response.status();
-            let error = if status == StatusCode::CREATED {
-                None
-            } else {
-                bounded_error_code(response).await
-            };
-            match classify_post_response(status, error.as_deref()) {
-                PostAction::AwaitConfirmation => {
-                    if admission_open
-                        .mutate(|| awaiting.insert(item.client_event_id.clone()))
-                        .await
-                        .is_none()
-                    {
-                        return;
-                    }
-                }
-                PostAction::FailRow => {
-                    let _ = admission_open
-                        .mutate(|| {
-                            fail_row_and_wake(&inner, &credential.room_id, &item.client_event_id)
-                        })
-                        .await;
-                }
-                PostAction::Revoke => {
-                    let _ = fatal.send(EpochOutcome::Revoked).await;
-                    return;
-                }
-                PostAction::Recover => {
-                    let _ = fatal.send(BridgeError::Transport.into()).await;
-                    return;
+        };
+        let post = LedgerPost {
+            event_type: "message",
+            correlation_id: credential.room_id.as_str(),
+            virtual_path: format!("/rooms/{}", credential.room_id.as_str()),
+            actor_member_id: &item.author_member_id,
+            source_id: &item.source_id,
+            source_sequence: item.source_sequence.to_string(),
+            payload: LedgerPayload {
+                client_event_id: &item.client_event_id,
+                author_member_id: &item.author_member_id,
+                body: &body.body,
+                mention_member_ids: &item.mention_member_ids,
+            },
+        };
+        let Ok(url) = client.ledger_endpoint() else {
+            return Scan::TryAgain;
+        };
+        let request = client
+            .http
+            .post(url)
+            .timeout(REQUEST_TIMEOUT)
+            .bearer_auth(&credential.bearer_token)
+            .json(&post);
+        let response = match admission_open.send(request, cancel).await {
+            AdmittedSend::Closed | AdmittedSend::Cancelled => return Scan::Over,
+            AdmittedSend::Response(Ok(response)) => response,
+            AdmittedSend::Response(Err(_)) => return Scan::TryAgain,
+        };
+        let status = response.status();
+        let error = if status == StatusCode::CREATED {
+            None
+        } else {
+            bounded_error_code(response).await
+        };
+        match classify_post_response(status, error.as_deref()) {
+            PostAction::AwaitConfirmation => {
+                if admission_open
+                    .mutate(|| awaiting.insert(item.client_event_id.clone()))
+                    .await
+                    .is_none()
+                {
+                    return Scan::Over;
                 }
             }
+            PostAction::FailRow => {
+                let _ = admission_open
+                    .mutate(|| fail_row_and_wake(inner, &credential.room_id, &item.client_event_id))
+                    .await;
+            }
+            PostAction::Revoke => {
+                let _ = fatal.send(EpochOutcome::Revoked).await;
+                return Scan::Over;
+            }
+            PostAction::TryAgain => return Scan::TryAgain,
         }
     }
+    Scan::Done
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3161,7 +3157,7 @@ enum PostAction {
     AwaitConfirmation,
     FailRow,
     Revoke,
-    Recover,
+    TryAgain,
 }
 
 fn classify_post_response(status: StatusCode, error: Option<&str>) -> PostAction {
@@ -3177,9 +3173,9 @@ fn classify_post_response(status: StatusCode, error: Option<&str>) -> PostAction
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return PostAction::Revoke;
     }
-    // Includes unexpected 2xx, 429, 5xx, and unknown statuses: preserve the
-    // durable Pending row, mark the room Recovering, and retry by epoch.
-    PostAction::Recover
+    // Includes unexpected 2xx, 429, 5xx, and unknown statuses: the durable row
+    // stays Pending. What the room receives does not depend on it.
+    PostAction::TryAgain
 }
 
 fn validate_outbox_item(item: &RoomOutboxItem) -> Result<DurableMessagePayload, ()> {
@@ -3345,6 +3341,7 @@ async fn ingest_row(
     let Row {
         sequence,
         event_type,
+        sent_at,
         producer,
         content,
     } = row;
@@ -3353,7 +3350,7 @@ async fn ingest_row(
             Ok(message) => {
                 ingest_message(inner, client, credential, message, live_human_member_ids).await
             }
-            Err(damage) => step_past_message(inner, key, sequence, producer, damage),
+            Err(damage) => step_past_message(inner, key, sequence, sent_at, producer, damage),
         };
     }
     if workspace_action_is_marker(&event_type) {
@@ -3377,6 +3374,7 @@ fn step_past_message(
     inner: &Arc<SupervisorInner>,
     key: &RoomKey,
     global_sequence: u64,
+    sent_at: Option<chrono::DateTime<chrono::Utc>>,
     producer: Option<(String, u64)>,
     damage: Damage,
 ) -> Result<IngestDisposition, BridgeError> {
@@ -3386,7 +3384,7 @@ fn step_past_message(
         producer,
         note: format!(
             "A message from {} could not be shown: {damage}.",
-            now.format("%Y-%m-%d %H:%M UTC")
+            sent_at.unwrap_or(now).format("%Y-%m-%d %H:%M UTC")
         ),
     };
     let line = with_rooms_handle(&inner.rooms, |store| {
@@ -4638,10 +4636,6 @@ fn fail_row_and_wake(inner: &Arc<SupervisorInner>, key: &RoomKey, client_event_i
     }
 }
 
-fn startup_should_start(state: Result<RoomAccessState, BridgeError>) -> Result<bool, BridgeError> {
-    state.map(|state| state != RoomAccessState::Revoked)
-}
-
 fn cursor_or_zero(cursor: Result<Option<u64>, BridgeError>) -> Result<u64, BridgeError> {
     cursor.map(|cursor| cursor.unwrap_or(0))
 }
@@ -4939,7 +4933,7 @@ mod tests {
         );
         assert_eq!(
             classify_post_response(StatusCode::OK, None),
-            PostAction::Recover,
+            PostAction::TryAgain,
             "unexpected 2xx is protocol failure"
         );
         assert_eq!(
@@ -4964,23 +4958,16 @@ mod tests {
         );
         assert_eq!(
             classify_post_response(StatusCode::TOO_MANY_REQUESTS, None),
-            PostAction::Recover
+            PostAction::TryAgain
         );
         assert_eq!(
             classify_post_response(StatusCode::INTERNAL_SERVER_ERROR, None),
-            PostAction::Recover
+            PostAction::TryAgain
         );
     }
 
     #[test]
-    fn projection_error_never_commits_wakes_starts_or_substitutes_empty_roster() {
-        assert_eq!(
-            startup_should_start(Err(BridgeError::Store)),
-            Err(BridgeError::Store)
-        );
-        assert!(!startup_should_start(Ok(RoomAccessState::Revoked)).unwrap());
-        assert!(startup_should_start(Ok(RoomAccessState::Live)).unwrap());
-
+    fn projection_error_never_commits_wakes_or_substitutes_empty_roster() {
         let commits = std::cell::Cell::new(0);
         assert_eq!(
             lease_lost_transition(Err(BridgeError::Store), |_| {
@@ -10173,6 +10160,7 @@ mod tests {
             "display_name":"Human",
             "joined_at":"2026-07-17T00:00:00Z"
         }]});
+        fake.snapshot_high_water.store(0, Ordering::Release);
         fake.ledger_status.store(status.as_u16(), Ordering::Release);
         *fake.ledger_error.lock().await = error.to_string();
         let (base, server) = start_fake_bedrock(fake.clone()).await;
@@ -10206,15 +10194,9 @@ mod tests {
                         row.state == ocean_core::OutboxItemState::Failed
                             && projection.state == RoomAccessState::Revoked
                     }
-                    PostAction::Recover => {
+                    PostAction::TryAgain => {
                         row.state == ocean_core::OutboxItemState::Pending
-                            && projection.state == RoomAccessState::Recovering
-                            && projection.members.iter().all(|m| match m.actor_type {
-                                FederatedActorType::User => {
-                                    m.derived_presence == Some(MemberPresence::Unavailable)
-                                }
-                                FederatedActorType::Agent => m.derived_presence.is_none(),
-                            })
+                            && projection.state == RoomAccessState::Live
                     }
                     PostAction::AwaitConfirmation => false,
                 };
@@ -10260,16 +10242,16 @@ mod tests {
         run_fake_sender_status(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limited",
-            PostAction::Recover,
+            PostAction::TryAgain,
         )
         .await;
         run_fake_sender_status(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            PostAction::Recover,
+            PostAction::TryAgain,
         )
         .await;
-        run_fake_sender_status(StatusCode::OK, "unexpected success", PostAction::Recover).await;
+        run_fake_sender_status(StatusCode::OK, "unexpected success", PostAction::TryAgain).await;
     }
 
     async fn run_fake_members_status(status: StatusCode, revoke: bool) {

@@ -19,6 +19,8 @@ struct Relay {
     /// The members as an answer: status and body.
     members: Arc<StdMutex<(StatusCode, String)>>,
     connections: Arc<AtomicUsize>,
+    /// The messages that were sent here, all refused.
+    posts: Arc<AtomicUsize>,
 }
 
 fn row(sequence: u64, body: &str) -> Value {
@@ -32,6 +34,7 @@ fn row(sequence: u64, body: &str) -> Value {
         "actor_member_id": "ann",
         "source_id": "ann's stream",
         "source_sequence": sequence.to_string(),
+        "timestamp": "2026-12-10T11:30:00.274+02:00",
         "payload": {
             "client_event_id": format!("client-{sequence}"),
             "author_member_id": "ann",
@@ -68,6 +71,7 @@ impl Relay {
             cut: Arc::default(),
             members: Arc::new(StdMutex::new(members())),
             connections: Arc::default(),
+            posts: Arc::default(),
         }
     }
 
@@ -102,10 +106,16 @@ impl Relay {
         relay.members.lock().unwrap().clone()
     }
 
+    async fn refuse(State(relay): State<Relay>) -> StatusCode {
+        relay.posts.fetch_add(1, Ordering::AcqRel);
+        StatusCode::TOO_MANY_REQUESTS
+    }
+
     async fn serve(&self) -> (String, JoinHandle<()>) {
         let app = Router::new()
             .route("/api/v1/rooms/{room}/events", get(Self::events))
             .route("/api/v1/rooms/{room}/members", get(Self::members))
+            .route("/api/v1/ledger/events", post(Self::refuse))
             .fallback(|| async { StatusCode::NOT_FOUND })
             .with_state(self.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -126,6 +136,13 @@ struct Studio {
 
 impl Studio {
     async fn connect(relay: &Relay) -> Self {
+        let studio = Self::offline(relay).await;
+        studio.supervisor.startup().await;
+        studio
+    }
+
+    /// Before the start of this Ocean.
+    async fn offline(relay: &Relay) -> Self {
         let key = RoomKey::new("studio");
         let folder = tempfile::tempdir().unwrap();
         let mut store = ocean_store::SqliteRoomStore::open(folder.path().join("rooms.db")).unwrap();
@@ -146,7 +163,6 @@ impl Studio {
             CancellationToken::new(),
             Duration::from_secs(60),
         );
-        supervisor.startup().await;
         Self {
             key,
             rooms,
@@ -162,6 +178,10 @@ impl Studio {
 
     fn bodies(&self) -> Vec<String> {
         self.messages().into_iter().map(|line| line.body).collect()
+    }
+
+    fn is_live(&self) -> bool {
+        durable_state(&self.rooms, &self.key) == Ok(RoomAccessState::Live)
     }
 
     fn position(&self) -> Option<u64> {
@@ -270,8 +290,8 @@ async fn damaged_messages_leave_a_line_each_and_hold_up_nothing() {
     let unreadable = "could not be shown: it cannot be read.";
     for (nth, line) in lines.iter().enumerate() {
         let end = if nth < 2 { too_large } else { unreadable };
-        assert!(line.body.starts_with("A message from 20"), "{}", line.body);
-        assert!(line.body.ends_with(end), "{}", line.body);
+        let start = "A message from 2026-12-10 09:30 UTC ";
+        assert_eq!(line.body, format!("{start}{end}"));
         assert_eq!(line.author_kind, RoomParticipantKind::System);
     }
     assert!(!messages.iter().any(|line| line.body.contains("launch")));
@@ -372,11 +392,7 @@ async fn a_failed_roster_skips_nothing() {
         // an unknown author asks for is not.
         let relay = Relay::new(vec![]);
         let studio = Studio::connect(&relay).await;
-        studio
-            .until("live", |studio| {
-                durable_state(&studio.rooms, &studio.key) == Ok(RoomAccessState::Live)
-            })
-            .await;
+        studio.until("live", Studio::is_live).await;
         let what = format!("{answer:?}").chars().take(60).collect::<String>();
         let credential = RoomCredential {
             room_id: studio.key.clone(),
@@ -423,11 +439,7 @@ async fn a_database_that_fails_skips_nothing_and_does_not_end_the_room() {
     ] {
         let relay = Relay::new(vec![]);
         let studio = Studio::connect(&relay).await;
-        studio
-            .until("live", |studio| {
-                durable_state(&studio.rooms, &studio.key) == Ok(RoomAccessState::Live)
-            })
-            .await;
+        studio.until("live", Studio::is_live).await;
         studio.sql(fail);
         *relay.log.lock().unwrap() = vec![
             message(10, "good 1"),
@@ -449,6 +461,67 @@ async fn a_database_that_fails_skips_nothing_and_does_not_end_the_room() {
         let bodies = studio.bodies();
         assert_eq!(bodies.len(), 3, "{what}");
         assert_eq!((&bodies[0][..], &bodies[2][..]), ("good 1", "good 2"));
+        studio.end().await;
+    }
+}
+
+/// The relay takes no message from here for now. The room still receives.
+#[tokio::test]
+async fn a_message_that_cannot_be_sent_does_not_end_the_connection() {
+    let relay = Relay::new(vec![message(10, "good 1")]);
+    let studio = Studio::connect(&relay).await;
+    studio.until("live", Studio::is_live).await;
+    with_rooms_handle(&studio.rooms, |store| {
+        let body = json!({"body": "hello"});
+        store.allocate_outbox_pending(&studio.key, LOCAL_HUMAN, "mine", "message", body, vec![])
+    })
+    .unwrap();
+
+    for tries in 1..=3 {
+        studio.supervisor.wake_sender(&studio.key).await;
+        studio
+            .until("a try", |_| relay.posts.load(Ordering::Acquire) >= tries)
+            .await;
+    }
+
+    assert_eq!(relay.connections.load(Ordering::Acquire), 1);
+    assert!(studio.is_live());
+    assert!(studio.reasons().is_empty());
+    let waiting = with_rooms_handle(&studio.rooms, |store| store.pending_outbox(&studio.key));
+    assert_eq!(waiting.unwrap().len(), 1);
+    studio.end().await;
+}
+
+/// The database is locked while Ocean starts. The room is behind until it answers
+/// again, and not until the next start.
+#[tokio::test]
+async fn a_database_that_fails_at_the_start_does_not_leave_a_room_out() {
+    for (what, fail, heal) in [
+        (
+            "a state that cannot be read",
+            "ALTER TABLE room_access RENAME TO gone;",
+            "ALTER TABLE gone RENAME TO room_access;",
+        ),
+        (
+            "a state that cannot be saved",
+            "CREATE TRIGGER fail BEFORE UPDATE ON room_access
+             BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+            "DROP TRIGGER fail;",
+        ),
+    ] {
+        let relay = Relay::new(vec![message(10, "good 1")]);
+        let studio = Studio::offline(&relay).await;
+        studio.sql(fail);
+        studio.supervisor.startup().await;
+        studio
+            .until(what, |studio| studio.reasons() == ["local_database"])
+            .await;
+
+        studio.sql(heal);
+        studio.supervisor.wake_sender(&studio.key).await;
+        studio.until(what, Studio::is_live).await;
+        assert_eq!(studio.bodies(), ["good 1"], "{what}");
+        assert!(studio.reasons().is_empty(), "{what}");
         studio.end().await;
     }
 }

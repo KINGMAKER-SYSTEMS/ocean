@@ -8,6 +8,7 @@
 
 use std::{collections::VecDeque, fmt};
 
+use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use tokio_stream::{Stream, StreamExt};
@@ -168,6 +169,11 @@ impl Event {
         Some(Row {
             sequence: parse_canonical_u64(&label.sequence).ok()?,
             event_type: label.event_type,
+            sent_at: label
+                .timestamp
+                .as_str()
+                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                .map(|time| time.to_utc()),
             producer: label
                 .source_id
                 .as_str()
@@ -182,6 +188,8 @@ impl Event {
 pub(super) struct Row {
     pub(super) sequence: u64,
     pub(super) event_type: String,
+    /// None when the row does not say it in a way that is a time.
+    pub(super) sent_at: Option<DateTime<Utc>>,
     /// The source that the row names and its number there.
     pub(super) producer: Option<(String, u64)>,
     pub(super) content: Result<WireLedgerRow, Damage>,
@@ -210,6 +218,8 @@ struct Label {
     event_type: String,
     correlation_id: String,
     virtual_path: String,
+    #[serde(default)]
+    timestamp: Value,
     #[serde(default)]
     source_id: Value,
     #[serde(default)]
