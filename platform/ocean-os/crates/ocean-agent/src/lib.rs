@@ -4031,8 +4031,13 @@ impl AgentRuntime {
             cfg = cfg.with_thinking(level);
         }
         let context_history = session.context_history.get_or_insert_with(Default::default);
-        let step =
-            context_history.hide_oldest(&session.messages, &history, &cfg, session::is_request);
+        let step = context_history.hide_oldest(
+            &session.messages,
+            turn_start,
+            &history,
+            &cfg,
+            session::is_request,
+        );
         if let Some(step) = step {
             tracing::info!(
                 %session_id,

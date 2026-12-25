@@ -347,15 +347,18 @@ async fn a_failed_stand_in_does_not_hide_why_the_chosen_model_did_not_run() {
 }
 
 /// The next route may have a smaller window. The oldest messages are hidden from
-/// it, and the task and the last round are not.
+/// it, and the last round and all that was asked in this turn are not.
 #[tokio::test]
 async fn a_smaller_window_gets_a_shorter_history() {
-    let mut turn = Turn::new(vec![
-        wrote("deepseek", "First.", "one.txt"),
+    let mut replies: Vec<_> = (0..12)
+        .map(|round| wrote("deepseek", &"a".repeat(60_000), &format!("{round}.txt")))
+        .collect();
+    replies.extend([
         refused("deepseek", 429, SPENT),
         refused("glm", 402, "pay"),
         said("anthropic", "Done."),
     ]);
+    let mut turn = Turn::new(replies);
     let old: Vec<_> = (0..12)
         .flat_map(|_| {
             let answer = scripted_assistant(&"a".repeat(60_000));
@@ -364,7 +367,14 @@ async fn a_smaller_window_gets_a_shorter_history() {
         .collect();
     let (id, _) = seeded_session(&turn.runtime, old);
     turn.request.session_id = Some(id);
-    let (response, _) = turn.run(PromptControl::yolo(true)).await;
+    let inbox = Arc::new(ocean_runtime::SteeringInbox::new());
+    let steered = ocean_runtime::SteeringMessage {
+        id: "steer".into(),
+        text: "also mind the tests".into(),
+    };
+    inbox.push(steered).unwrap();
+    let control = PromptControl::yolo(true).with_steering(inbox);
+    let (response, _) = turn.run(control).await;
     assert!(response.ok, "{}", response.stderr);
 
     let seen = turn.script.seen.lock().unwrap();
@@ -372,11 +382,18 @@ async fn a_smaller_window_gets_a_shorter_history() {
         .iter()
         .map(|context| serde_json::to_string(&context.messages).unwrap())
         .collect();
-    assert!(sent[1].len() > 700_000, "DeepSeek has room for all of it");
-    assert!(sent[3].len() < 400_000, "{}", sent[3].len());
-    assert!(sent[3].contains("the task") && sent[3].contains("call-one.txt"));
+    assert!(
+        sent[12].len() > 1_400_000,
+        "DeepSeek has room for all of it"
+    );
+    let last = &sent[14];
+    assert!(last.len() < 400_000, "{}", last.len());
+    for asked in ["the task", "also mind the tests", "[workspace: cwd "] {
+        assert_eq!(last.matches(asked).count(), 1, "{asked}");
+    }
+    assert!(last.contains("call-11.txt"));
     // Nothing is deleted.
-    assert_eq!(turn.session().messages.len(), 24 + 4);
+    assert_eq!(turn.session().messages.len(), 24 + 1 + 12 * 2 + 1 + 1);
 }
 
 /// An agent runs on its own model or says why it cannot.

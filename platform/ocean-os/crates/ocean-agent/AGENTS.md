@@ -476,11 +476,12 @@ transcripts by session id.
   earlier versions cut sessions without one to 200 rows. On one route, a request
   starts with the bytes of the one before until a rewind or a step: the provider's
   cache needs that.
-  - `ContextHistory::hide_oldest` limits what is sent, at the start of a turn (see
+  - `ContextHistory::hide_oldest` limits what is sent, when a turn starts or moves to another route (see
     `ocean-runtime`). `compact_history` blanks old tool output instead, only where
     `context_budget` is `None` and the route is not a native CLI: small windows.
   - `session::is_request` tells a person's request from Ocean's own user rows. The
-    handover, `/compact` and a hide step repeat the latest request by it.
+    handover, `/compact` and a hide step repeat the latest request by it; a hide step in a turn that
+    moved repeats all of that turn's requests.
   - `sent_history.rs` sends only the two ends of an answer over 64,000 characters
     that ran into its output limit.
   - Session files are never deleted for their age unless the operator sets

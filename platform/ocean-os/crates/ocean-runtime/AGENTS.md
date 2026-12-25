@@ -437,10 +437,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   rows it stands for. When the request trim would drop it, it comes back like the
   turn's instruction, as long as it fits a quarter of the window.
 - `ContextHistory::hide_oldest` (`context_checkpoint/budget.rs`) limits what a long
-  session sends. A turn that starts over `context_budget` hides the oldest rows in
+  session sends. A turn that starts, or goes on with another model, over
+  `context_budget` hides the oldest rows in
   one recorded step, down to a third of the budget, and the message in their place
   repeats the latest request among them and any summary, also the one that an
-  earlier version put in the place of rows it deleted. The size is the provider's
+  earlier version put in the place of rows it deleted. Inside a turn it repeats every
+  hidden request of that turn, from the message that opened it (which holds the
+  workspace line) on, and keeps the newest round. The size is the provider's
   own count from the newest row that was added after the last step; without one it
   is estimated. A turn whose request the trim would cut takes a step too, because
   the trim goes by the estimate alone. A step that would free less than a third of the budget is not taken,
