@@ -55,7 +55,7 @@
 
 use crate::claim::{Anchor, Claim};
 use crate::seams::{is_repo_relative, Baseline, Resolution, Resolver, WORKTREE};
-use ocean_ast::definitions;
+use ocean_ast::shapes;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -437,21 +437,16 @@ fn ts_sig_hash(source: &str, symbol: &str, tsx: bool) -> SymbolProbe {
 /// in `source`, in document order. `Absent` = parsed clean, no such symbol;
 /// `Unparseable` = the source can't be parsed well enough to attest absence.
 fn sig_hash(source: &str, lang: ocean_ast::Lang, segs: &[&str]) -> SymbolProbe {
-    let Some(found) = definitions(source, lang) else {
-        return SymbolProbe::Unparseable;
-    };
     let Some((want, qual)) = segs.split_last() else {
         return SymbolProbe::Absent;
     };
-    let sigs: Vec<&str> = found
-        .items
-        .iter()
-        .filter(|item| item.names.iter().any(|name| name == want))
-        .filter(|item| scope_matches(&item.scope, qual))
-        .map(|item| item.shape.as_str())
-        .collect();
-    if !sigs.is_empty() {
-        SymbolProbe::Found(fnv1a64(&sigs.join("\n")))
+    let is_meant =
+        |names: &[&str], scope: &[Vec<&str>]| names.contains(want) && scope_matches(scope, qual);
+    let Some(found) = shapes(source, lang, is_meant) else {
+        return SymbolProbe::Unparseable;
+    };
+    if !found.items.is_empty() {
+        SymbolProbe::Found(fnv1a64(&found.items.join("\n")))
     } else if found.has_errors {
         // tree-sitter recovers around syntax errors; a miss in a broken tree
         // can be the breakage hiding the item, not evidence of removal.
@@ -466,12 +461,12 @@ fn sig_hash(source: &str, lang: ocean_ast::Lang, segs: &[&str]) -> SymbolProbe {
 /// existing all-same-named-items hashing for bare symbols. Each scope level
 /// carries every name it answers to: `impl MyTrait for Gate` qualifies its
 /// methods as both `Gate::method` and `MyTrait::method`.
-fn scope_matches(scope: &[Vec<String>], qual: &[&str]) -> bool {
+fn scope_matches(scope: &[Vec<&str>], qual: &[&str]) -> bool {
     scope.len() >= qual.len()
         && scope[scope.len() - qual.len()..]
             .iter()
             .zip(qual)
-            .all(|(names, q)| names.iter().any(|s| s == q))
+            .all(|(names, q)| names.contains(q))
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,14 +1225,14 @@ export enum Mode { Open, Closed }
     }
 
     /// One scope level: every name it answers to (an impl: implementor AND trait).
-    fn lv(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| s.to_string()).collect()
+    fn lv<'a>(names: &[&'a str]) -> Vec<&'a str> {
+        names.to_vec()
     }
 
     #[test]
     fn scope_matches_empty_qual_matches_empty_and_nested_scopes() {
         // An unqualified anchor matches anywhere — including an empty scope.
-        let empty: Vec<Vec<String>> = vec![];
+        let empty: Vec<Vec<&str>> = vec![];
         assert!(scope_matches(&empty, &[]));
         let nested = vec![lv(&["m"]), lv(&["Foo"])];
         assert!(scope_matches(&nested, &[]));

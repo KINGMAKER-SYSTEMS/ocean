@@ -468,27 +468,21 @@ fn entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
     })
 }
 
-/// What `text` defines, without the variables inside functions and without names
-/// that are patterns, such as `{ a, b }`.
+/// What `text` defines.
 fn entries(text: &str, lang: Lang) -> Vec<Entry> {
     let Some(found) = ocean_ast::definitions(text, lang) else {
         return Vec::new();
     };
-    let entry = |item: ocean_ast::Definition| {
-        Some(Entry {
-            name: item.plain_name()?.to_owned(),
-            parents: item
-                .scope
-                .last()
-                .map_or(String::new(), |names| names.join(" ")),
-            kind: item.kind.to_string(),
-            depth: item.scope.len(),
-            lines: item.lines,
-            signature: (!found.has_errors).then_some(item.signature),
-            is_test: item.is_test,
-        })
+    let entry = |item: ocean_ast::Definition| Entry {
+        name: item.name,
+        parents: item.parents.join(" "),
+        kind: item.kind.to_string(),
+        depth: item.depth,
+        lines: item.lines,
+        signature: (!found.has_errors).then_some(item.signature),
+        is_test: item.is_test,
     };
-    found.items.into_iter().filter_map(entry).collect()
+    found.items.into_iter().map(entry).collect()
 }
 
 /// A tracked file whose content on disk is not the listed one. `None` when it is

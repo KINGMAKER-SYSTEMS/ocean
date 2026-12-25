@@ -31,7 +31,7 @@ mod outline;
 mod query;
 mod summary;
 
-pub use definitions::{definitions, Definition, Definitions};
+pub use definitions::{definitions, shapes, Definition, Definitions};
 pub use lang::Lang;
 pub use outline::{fit_outline, outline, OutlineLine};
 pub use query::{query_targets, validate_syntax};

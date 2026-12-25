@@ -9,41 +9,33 @@ use crate::summary::parse;
 
 /// The most characters of [`Definition::signature`].
 const SIGNATURE_LIMIT: usize = 160;
+/// How much code is looked at for it: a definition may hold the rest of the file.
+const SIGNATURE_SOURCE: usize = 8 * SIGNATURE_LIMIT;
 
+/// What a reader of the file would look for: no variable inside a function, and
+/// nothing whose name is a pattern such as `{ a, b }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
-    /// The name. An `impl` block answers to its type and then to its trait.
-    pub names: Vec<String>,
-    /// The names of what it stands in, from the outside to the inside.
-    pub scope: Vec<Vec<String>>,
+    /// Of an `impl` block, its type.
+    pub name: String,
+    /// The names of what it stands in directly: an `impl` block has its type and
+    /// then its trait.
+    pub parents: Vec<String>,
+    /// In how many other definitions it stands.
+    pub depth: usize,
     /// One word, such as `fn` or `struct`.
     pub kind: &'static str,
     /// From 1.
     pub lines: RangeInclusive<usize>,
     /// The code before the body on one line, for a reader.
     pub signature: String,
-    /// The tokens that make up what is declared, without comments. The hash of a
-    /// saved handoff claim comes from this text, so it must never change for the
-    /// same Rust or TypeScript source.
-    pub shape: String,
     pub is_test: bool,
-    /// A variable inside a function.
-    pub is_local: bool,
 }
 
-impl Definition {
-    /// The name, if a reader of the file would look for it: not of a variable inside
-    /// a function, and no pattern such as `{ a, b }`.
-    pub fn plain_name(&self) -> Option<&str> {
-        let name = self.names.first().filter(|_| !self.is_local)?;
-        let is_plain = |c: char| !matches!(c, '{' | '[' | '"' | '\'') && !c.is_whitespace();
-        name.chars().all(is_plain).then_some(name)
-    }
-}
-
+/// What was taken from the definitions of a source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Definitions {
-    pub items: Vec<Definition>,
+pub struct Definitions<T> {
+    pub items: Vec<T>,
     /// Part of the source does not parse: something may be missing from `items`,
     /// and lines may be wrong.
     pub has_errors: bool,
@@ -178,146 +170,208 @@ impl Lang {
 
 /// Everything that `source` defines. `None` for a language without definitions,
 /// or when there is no syntax tree at all.
-pub fn definitions(source: &str, lang: Lang) -> Option<Definitions> {
-    let rules = rules(lang)?;
-    let tree = parse(source, lang)?;
-    let mut walk = Walk {
-        source,
-        lang,
-        rules,
-        scope: Vec::new(),
-        functions: 0,
-        items: Vec::new(),
-    };
-    walk.visit(tree.root_node(), false);
-    Some(Definitions {
-        items: walk.items,
-        has_errors: tree.root_node().has_error(),
+pub fn definitions(source: &str, lang: Lang) -> Option<Definitions<Definition>> {
+    collect(source, lang, |found| found.definition(source, lang))
+}
+
+/// The shapes of the definitions, also of variables inside functions, that `wanted`
+/// picks by their names and by the names of all they stand in, from the outside to
+/// the inside. An `impl` block answers to its type and to its trait.
+///
+/// A shape is the tokens that make up what is declared, without the words of
+/// comments. The hash of a saved handoff claim comes from it, so it must never change
+/// for the same Rust or TypeScript source.
+pub fn shapes(
+    source: &str,
+    lang: Lang,
+    wanted: impl Fn(&[&str], &[Vec<&str>]) -> bool,
+) -> Option<Definitions<String>> {
+    collect(source, lang, |found| {
+        wanted(found.names, found.scope).then(|| shape(source, lang, found.node))
     })
 }
 
-struct Walk<'s> {
-    source: &'s str,
-    lang: Lang,
-    rules: &'static Rules,
-    scope: Vec<Vec<String>>,
-    /// How many functions the current node stands in.
-    functions: usize,
-    items: Vec<Definition>,
+/// One definition during the walk through the syntax tree. It borrows its names,
+/// because a definition may hold the rest of the file, and so may the next in it.
+struct Found<'a> {
+    node: Node<'a>,
+    names: &'a [&'a str],
+    /// The names of what it stands in, from the outside to the inside.
+    scope: &'a [Vec<&'a str>],
+    /// One word, such as `fn` or `struct`.
+    kind: &'static str,
+    has_test_attribute: bool,
+    /// A variable inside a function.
+    is_local: bool,
 }
 
-impl Walk<'_> {
-    /// `test`: an attribute before the node says that it is one.
-    fn visit(&mut self, node: Node, test: bool) {
-        let kind = node.kind();
-        let item = self.rules.items.iter().find(|(name, _)| *name == kind);
-        let names = item.map(|_| self.names(node)).unwrap_or_default();
-        if let Some((_, word)) = item.filter(|_| !names.is_empty()) {
-            let is_test = test || self.is_named_like_a_test(word, &names[0]);
-            self.items.push(Definition {
-                scope: self.scope.clone(),
-                kind: word,
-                lines: lines(node),
-                signature: self.signature(node),
-                shape: self.shape(node),
-                is_test,
-                is_local: *word == VARIABLE && self.functions > 0,
-                names: names.clone(),
-            });
+impl Found<'_> {
+    fn definition(&self, source: &str, lang: Lang) -> Option<Definition> {
+        let name = self.names[0];
+        if self.is_local || !is_plain(name) {
+            return None;
         }
-        let scope = self.rules.scopes.contains(&kind) && !names.is_empty();
-        let function = self.rules.functions.contains(&kind);
-        if scope {
-            self.scope.push(names);
-        }
-        self.functions += usize::from(function);
-        let mut test = false;
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            match child.kind() {
-                "attribute_item" => test |= self.is_test_attribute(child),
-                "line_comment" | "block_comment" => {}
-                _ => self.visit(child, std::mem::take(&mut test)),
+        let parents = self.scope.last().into_iter().flatten();
+        Some(Definition {
+            name: name.to_string(),
+            parents: parents
+                .filter(|name| is_plain(name))
+                .map(|name| name.to_string())
+                .collect(),
+            depth: self.scope.len(),
+            kind: self.kind,
+            lines: lines(self.node),
+            signature: signature(source, self.node),
+            is_test: self.has_test_attribute || is_named_like_a_test(lang, self.kind, name),
+        })
+    }
+}
+
+/// `take` of each definition in `source`, in the order it is written. Code may nest
+/// as deep as the file is long, so this keeps its place on the heap: a call for each
+/// level would overflow the stack, which ends the whole process.
+fn collect<T>(
+    source: &str,
+    lang: Lang,
+    take: impl Fn(&Found) -> Option<T>,
+) -> Option<Definitions<T>> {
+    let rules = rules(lang)?;
+    let tree = parse(source, lang)?;
+    let mut result = Definitions {
+        items: Vec::new(),
+        has_errors: tree.root_node().has_error(),
+    };
+    let mut scope = Vec::new();
+    // How many functions the current node stands in.
+    let mut functions = 0;
+    // For each node above the current one, whether it is a scope and a function.
+    let mut above = Vec::new();
+    // An attribute before the current node says that it is a test.
+    let mut test = false;
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        match node.kind() {
+            "attribute_item" => test |= is_test_attribute(text(source, node)),
+            "line_comment" | "block_comment" => {}
+            kind => {
+                let has_test_attribute = std::mem::take(&mut test);
+                let item = rules.items.iter().find(|(name, _)| *name == kind);
+                let names = item.map(|_| names(source, node)).unwrap_or_default();
+                let is_scope = rules.scopes.contains(&kind) && !names.is_empty();
+                if let Some((_, kind)) = item.filter(|_| !names.is_empty()) {
+                    let found = Found {
+                        node,
+                        names: &names,
+                        scope: &scope,
+                        kind,
+                        has_test_attribute,
+                        is_local: *kind == VARIABLE && functions > 0,
+                    };
+                    result.items.extend(take(&found));
+                }
+                if cursor.goto_first_child() {
+                    let is_function = rules.functions.contains(&kind);
+                    if is_scope {
+                        scope.push(names);
+                    }
+                    functions += usize::from(is_function);
+                    above.push((is_scope, is_function));
+                    continue;
+                }
             }
         }
-        self.functions -= usize::from(function);
-        if scope {
-            self.scope.pop();
-        }
-    }
-
-    fn names(&self, node: Node) -> Vec<String> {
-        let field = |name| Some(self.text(node.child_by_field_name(name)?));
-        if node.kind() == "impl_item" {
-            let names = ["type", "trait"].into_iter().filter_map(field);
-            return names.map(|name| base_type_name(name).to_string()).collect();
-        }
-        field("name").map(str::to_string).into_iter().collect()
-    }
-
-    /// `#[test]`, `#[tokio::test]` and the like, but not `#[cfg(test)]`.
-    fn is_test_attribute(&self, attribute: Node) -> bool {
-        let text = self.text(attribute);
-        let path = text.trim_start_matches(['#', '[', ' ']);
-        let end = path.find(['(', ']', '=', ' ']).unwrap_or(path.len());
-        path[..end].ends_with("test")
-    }
-
-    fn is_named_like_a_test(&self, kind: &str, name: &str) -> bool {
-        match self.lang {
-            Lang::Python => kind == "def" && name.starts_with("test"),
-            Lang::Go => kind == "func" && name.starts_with("Test"),
-            _ => false,
-        }
-    }
-
-    fn signature(&self, node: Node) -> String {
-        let end = body_start(node).unwrap_or(node.end_byte());
-        let mut line = String::new();
-        let mut left = SIGNATURE_LIMIT;
-        for word in self.source[node.start_byte()..end].split_whitespace() {
-            let space = usize::from(!line.is_empty());
-            let length = word.chars().count() + space;
-            if length > left {
-                line.push('…');
-                break;
+        while !cursor.goto_next_sibling() {
+            test = false;
+            let Some((is_scope, is_function)) = above.pop() else {
+                return Some(result);
+            };
+            cursor.goto_parent();
+            if is_scope {
+                scope.pop();
             }
-            left -= length;
-            line.push_str(&" "[..space]);
-            line.push_str(word);
+            functions -= usize::from(is_function);
         }
-        line
     }
+}
 
-    /// Tokens joined by single spaces rather than the text, so that rustfmt cannot
-    /// change it, while the contents of a string stay exact.
-    fn shape(&self, node: Node) -> String {
-        let bodyless = self.rules.without_body.contains(&node.kind());
-        let body = body_start(node).filter(|_| bodyless);
-        let mut tokens = Vec::new();
-        self.tokens(node, body.unwrap_or(node.end_byte()), &mut tokens);
-        tokens.join(" ")
+fn text<'s>(source: &'s str, node: Node) -> &'s str {
+    &source[node.byte_range()]
+}
+
+fn names<'s>(source: &'s str, node: Node) -> Vec<&'s str> {
+    let field = |name| Some(text(source, node.child_by_field_name(name)?));
+    if node.kind() == "impl_item" {
+        let names = ["type", "trait"].into_iter().filter_map(field);
+        return names.map(base_type_name).collect();
     }
+    field("name").into_iter().collect()
+}
 
-    fn tokens<'s>(&'s self, node: Node, end: usize, tokens: &mut Vec<&'s str>) {
-        if node.start_byte() >= end {
-            return;
+/// Whether a name is no pattern such as `{ a, b }`.
+fn is_plain(name: &str) -> bool {
+    let is_plain = |c: char| !matches!(c, '{' | '[' | '"' | '\'') && !c.is_whitespace();
+    name.chars().all(is_plain)
+}
+
+/// `#[test]`, `#[tokio::test]` and the like, but not `#[cfg(test)]`.
+fn is_test_attribute(attribute: &str) -> bool {
+    let path = attribute.trim_start_matches(['#', '[', ' ']);
+    let end = path.find(['(', ']', '=', ' ']).unwrap_or(path.len());
+    path[..end].ends_with("test")
+}
+
+fn is_named_like_a_test(lang: Lang, kind: &str, name: &str) -> bool {
+    match lang {
+        Lang::Python => kind == "def" && name.starts_with("test"),
+        Lang::Go => kind == "func" && name.starts_with("Test"),
+        _ => false,
+    }
+}
+
+fn signature(source: &str, node: Node) -> String {
+    let end = body_start(node).unwrap_or(node.end_byte());
+    let code = source[node.start_byte()..end].chars();
+    let code: String = code.take(SIGNATURE_SOURCE).collect();
+    let mut line = String::new();
+    let mut left = SIGNATURE_LIMIT;
+    for word in code.split_whitespace() {
+        let space = usize::from(!line.is_empty());
+        let length = word.chars().count() + space;
+        if length > left {
+            line.push('…');
+            break;
         }
-        if node.child_count() == 0 {
-            if !matches!(node.kind(), "line_comment" | "block_comment" | "comment") {
-                tokens.push(self.text(node));
+        left -= length;
+        line.push_str(&" "[..space]);
+        line.push_str(word);
+    }
+    line
+}
+
+/// Tokens joined by single spaces rather than the text, so that rustfmt cannot
+/// change it, while the contents of a string stay exact.
+fn shape(source: &str, lang: Lang, node: Node) -> String {
+    let bodyless = rules(lang).is_some_and(|rules| rules.without_body.contains(&node.kind()));
+    let body = body_start(node).filter(|_| bodyless);
+    let end = body.unwrap_or(node.end_byte());
+    let mut tokens = Vec::new();
+    let mut cursor = node.walk();
+    while cursor.node().start_byte() < end {
+        if cursor.goto_first_child() {
+            continue;
+        }
+        let token = cursor.node();
+        if !matches!(token.kind(), "line_comment" | "block_comment" | "comment") {
+            tokens.push(text(source, token));
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return tokens.join(" ");
             }
-            return;
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.tokens(child, end, tokens);
         }
     }
-
-    fn text(&self, node: Node) -> &str {
-        &self.source[node.byte_range()]
-    }
+    tokens.join(" ")
 }
 
 /// Where the body begins, also that of a function in a variable or a field.
@@ -352,17 +406,18 @@ fn base_type_name(text: &str) -> &str {
 mod tests {
     use super::*;
 
-    /// Name, innermost scope, kind and lines of each definition.
+    /// Kind, parents, name and lines of each definition.
     fn found(source: &str, lang: Lang) -> Vec<String> {
         let found = definitions(source, lang).unwrap();
         assert!(!found.has_errors);
         let line = |item: &Definition| {
-            let scope = item.scope.last().map(|names| names.join("+") + "/");
-            let mark = [(item.is_test, " test"), (item.is_local, " local")];
-            let marks: String = mark.iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
-            let (names, lines) = (item.names.join("+"), &item.lines);
-            let scope = scope.unwrap_or_default();
-            format!("{} {scope}{names} {lines:?}{marks}", item.kind)
+            let mut name = item.parents.join("+");
+            if item.depth > 0 {
+                name.push('/');
+            }
+            name.push_str(&item.name);
+            let mark = if item.is_test { " test" } else { "" };
+            format!("{} {name} {:?}{mark}", item.kind, item.lines)
         };
         found.items.iter().map(line).collect()
     }
@@ -392,7 +447,7 @@ mod tests {
             found(source, Lang::Rust),
             [
                 "struct Gate 2..=2",
-                "impl Gate+Check 3..=8",
+                "impl Gate 3..=8",
                 "fn Gate+Check/pass 4..=7",
                 "const Gate+Check/LOCAL 5..=5",
                 "mod tests 10..=17",
@@ -414,7 +469,6 @@ export const LIMIT = 4;
         let expected = [
             "class Gate 1..=4",
             "field Gate/open 2..=2",
-            "variable Gate/inner 2..=2 local",
             "method Gate/pass 3..=3",
             "variable LIMIT 5..=5",
         ];
@@ -422,11 +476,7 @@ export const LIMIT = 4;
         let source = "function go() { let a = 1; }\nconst f = async () => 1;\n";
         assert_eq!(
             found(source, Lang::JavaScript),
-            [
-                "function go 1..=1",
-                "variable a 1..=1 local",
-                "variable f 2..=2",
-            ]
+            ["function go 1..=1", "variable f 2..=2"]
         );
         let source = "class Gate:\n    @cached\n    def level(self):\n        return 1\n\ndef test_it():\n    pass\n";
         assert_eq!(
@@ -480,7 +530,65 @@ export const LIMIT = 4;
     fn a_broken_file_says_so_and_keeps_the_rest() {
         let found = definitions("fn whole() {}\nfn broken( {\n", Lang::Rust).unwrap();
         assert!(found.has_errors);
-        assert_eq!(found.items[0].names, ["whole"]);
+        assert_eq!(found.items[0].name, "whole");
+    }
+
+    #[test]
+    fn a_shape_is_picked_by_its_names_and_by_all_that_it_stands_in() {
+        let source = "\
+mod a { impl Check for Gate { fn pass(&self) -> bool { true } } }
+fn pass(level: /* why */ u8) {}
+";
+        let found = shapes(source, Lang::Rust, |names, _| names == ["pass"]);
+        assert_eq!(
+            found.unwrap().items,
+            ["fn pass ( & self ) -> bool", "fn pass ( level : /* */ u8 )"]
+        );
+        let found = shapes(source, Lang::Rust, |_, scope| {
+            *scope == [vec!["a"], vec!["Gate", "Check"]]
+        });
+        assert_eq!(found.unwrap().items, ["fn pass ( & self ) -> bool"]);
+        let source = "function go() { const { a, b } = f('x  y'); }";
+        let found = shapes(source, Lang::JavaScript, |names, _| names == ["{ a, b }"]);
+        assert_eq!(found.unwrap().items, ["{ a , b } = f ( ' x  y ' )"]);
+    }
+
+    /// A stack that overflows ends the process, so this runs on one of the size that
+    /// the daemon's blocking threads have.
+    #[test]
+    fn code_that_nests_as_deep_as_the_file_is_long_is_read() {
+        const LEVELS: usize = 50_000;
+        let nested = |open: &str, end: &str| open.repeat(LEVELS) + &end.repeat(LEVELS);
+        let union: String = (0..LEVELS).map(|n| format!("  | 'icon-{n}'\n")).collect();
+        let joined = " +\n'b'".repeat(LEVELS);
+        let files = [
+            (format!("type Whole =\n{union};\n"), Lang::TypeScript, 1),
+            (format!("const Whole = 'a'{joined};\n"), Lang::JavaScript, 1),
+            (
+                format!("class Whole:\n    a = 'a'{}\n", " + 'b'".repeat(LEVELS)),
+                Lang::Python,
+                1,
+            ),
+            (
+                format!("const Whole: [u8; 0] = {};\n", nested("[", "]")),
+                Lang::Rust,
+                1,
+            ),
+            // Each definition holds all the next ones.
+            (nested("mod a{", "}"), Lang::Rust, LEVELS),
+            (nested("const a=f(()=>{", "});"), Lang::JavaScript, 1),
+        ];
+        let read = move || {
+            for (source, lang, count) in files {
+                let found = definitions(&source, lang).unwrap();
+                assert!(!found.has_errors);
+                assert_eq!(found.items.len(), count);
+                let whole = shapes(&source, lang, |names, _| names == ["Whole"]).unwrap();
+                assert_eq!(whole.items.len(), usize::from(source.contains("Whole")));
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+        thread.spawn(read).unwrap().join().unwrap();
     }
 
     #[test]

@@ -85,3 +85,20 @@ async fn a_chat_gets_the_outline_of_a_cut_print_once_for_each_version() {
     assert!(!has_outline(&bash("cat b.rs b.rs").await));
     assert!(!has_outline(&bash("grep -n '' b.rs").await));
 }
+
+/// The parser nests the members of a long union, and this program runs the outline on
+/// a thread of the same size as the daemon does.
+#[tokio::test]
+async fn a_generated_union_has_an_outline_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let members: String = (0..12_000).map(|n| format!("  | 'icon-{n}'\n")).collect();
+    let text = format!("export type IconName =\n{members};\n");
+    std::fs::write(folder.path().join("icons.d.ts"), text).unwrap();
+    let registry = CapabilityRegistry::new(vec![Arc::new(BuiltinProvider::new())]);
+    let chat = tools(&registry, folder.path(), "chat").await;
+    let text = run(&chat, "bash", json!({ "command": "cat icons.d.ts" })).await;
+    assert!(
+        text.contains("\n1-12002 type IconName = | 'icon-0'"),
+        "{text}"
+    );
+}

@@ -23,11 +23,10 @@ impl OutlineLine {
         name: &str,
         signature: Option<&str>,
     ) -> Self {
-        let indent = "  ".repeat(depth);
         let (first, last) = (lines.start(), lines.end());
         let text = match signature {
-            Some(signature) => format!("{indent}{first}-{last} {signature}"),
-            None => format!("{indent}{first} {kind} {name}"),
+            Some(signature) => format!("{first}-{last} {signature}"),
+            None => format!("{first} {kind} {name}"),
         };
         Self { depth, text }
     }
@@ -40,17 +39,9 @@ pub fn outline(source: &str, lang: Lang) -> Vec<OutlineLine> {
     };
     let line = |item: &Definition| {
         let signature = (!found.has_errors).then_some(item.signature.as_str());
-        let name = item.plain_name()?;
-        let depth = item.scope.len();
-        Some(OutlineLine::new(
-            depth,
-            &item.lines,
-            item.kind,
-            name,
-            signature,
-        ))
+        OutlineLine::new(item.depth, &item.lines, item.kind, &item.name, signature)
     };
-    found.items.iter().filter_map(line).collect()
+    found.items.iter().map(line).collect()
 }
 
 /// At most `limit` of the lines, and how many more there are. Those that stand
@@ -66,7 +57,8 @@ pub fn fit_outline(lines: &[OutlineLine], limit: usize) -> Vec<String> {
         left -= usize::from(has_room);
         line.depth < deepest || has_room
     });
-    let mut kept: Vec<String> = kept.map(|line| line.text.clone()).collect();
+    let indented = |line: &OutlineLine| "  ".repeat(line.depth) + &line.text;
+    let mut kept: Vec<String> = kept.map(indented).collect();
     if kept.len() < lines.len() {
         kept.push(format!("… {} more", lines.len() - kept.len()));
     }
