@@ -122,6 +122,29 @@ async fn a_terminal_without_alerts_rings_and_one_that_cannot_answer_is_quiet() {
     assert!(app.actions_rx.try_recv().is_err());
 }
 
+/// Nobody has started the turn, so nobody else would call.
+#[tokio::test]
+async fn a_question_calls_in_a_chat_that_ocean_woke() {
+    let config = tempfile::tempdir().unwrap();
+    let woken = running().replace("\"tool\":null", "\"tool\":null,\"wake\":true");
+    assert!(woken.contains("wake"));
+    let answers = vec![("200 OK", woken), ("200 OK", running())];
+    let (client, daemon) = prepared_daemon(answers).await;
+    let mut app = app(client, &config);
+    app.decision_tokens.clear();
+    app.on_input(CrosstermEvent::FocusLost);
+    let question = asked(&app, 1, json!({}));
+    app.dispatch(live(&question));
+    assert!(call(&mut app).await.unwrap().contains("Ocean needs you"));
+
+    // Another screen has started this one, and calls itself.
+    let question = asked(&app, 2, json!({}));
+    app.dispatch(live(&question));
+    assert_eq!(daemon.await.unwrap().len(), 2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(app.actions_rx.try_recv().is_err());
+}
+
 /// The alert of the hook appears on the computer that runs the daemon, so the
 /// terminal speaks for somebody who sits at another one.
 #[tokio::test]

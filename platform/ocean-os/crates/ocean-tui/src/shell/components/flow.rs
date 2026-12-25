@@ -21,6 +21,7 @@ use crate::shell::{
     action::{Action, Nav},
     component::Component,
     flow_panel::{self, dim, elapsed_label, heading, FactoryCounts, HostStatus},
+    helpers::{self, Helper},
     panel,
     rail::{self, RowState},
     running::{Need, NeedsYou, NoList, ProgramSession, RunningList, RunningTurn},
@@ -152,14 +153,12 @@ impl Row<'_> {
             }
             Self::Turn(RunningTurn {
                 waiting: Some(wait),
+                wake,
                 ..
             }) => {
                 let back = back_in(wait.until_ms, now);
-                [
-                    Some(format!("waits for {}", wait.provider)),
-                    Some(back),
-                    None,
-                ]
+                let waits = began(*wake, &format!("waits for {}", wait.provider));
+                [Some(waits), Some(back), None]
             }
             Self::Turn(turn) => {
                 let doing = turn.tool.as_deref().unwrap_or(match turn.state.as_str() {
@@ -169,7 +168,7 @@ impl Row<'_> {
                     _ => "working",
                 });
                 let folder = turn.folder.as_deref().and_then(last_name);
-                [turn.model.clone(), Some(doing.to_owned()), folder]
+                [turn.model.clone(), Some(began(turn.wake, doing)), folder]
             }
             Self::Program(session) => {
                 let program = match session.program.as_str() {
@@ -206,6 +205,14 @@ impl Row<'_> {
     }
 }
 
+/// What a turn does, and that nobody wrote it if it is a `wake`.
+fn began(wake: bool, doing: &str) -> String {
+    match wake {
+        true => format!("woken by Ocean, {doing}"),
+        false => doing.to_owned(),
+    }
+}
+
 fn last_name(folder: &Path) -> Option<String> {
     let name = folder.file_name()?.to_string_lossy();
     Some(sanitize_line(&name))
@@ -234,6 +241,11 @@ impl FlowComponent {
         self.source = source;
         self.keep_selection();
         news
+    }
+
+    /// The helpers of this chat that are at work.
+    pub fn helpers_of(&self, chat: Option<AgentSessionId>) -> Vec<Helper> {
+        helpers::of_chat(&self.list.helpers, chat)
     }
 
     /// Take off the list what the chat on screen shows by itself. Returns whether

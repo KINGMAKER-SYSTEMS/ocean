@@ -1,9 +1,8 @@
 //! Call HTTP adapters, LiveKit room tokens, session leases, task wiring and isolated voice turns.
 
 use super::{
-    build_prompt_control, emit_session_changed, turn_log, voice_default_model, with_rooms,
-    AgentSessionId, AppState, BusSink, CancellationToken, PermissionMode, PromptRequest, SessionId,
-    Uuid,
+    build_prompt_control, emit_session_changed, turn_log, voice_default_model, AgentSessionId,
+    AppState, BusSink, CancellationToken, PermissionMode, PromptRequest, SessionId, Uuid,
 };
 use axum::{
     extract::{Path, State},
@@ -92,7 +91,7 @@ pub(super) fn resolve_publish_grant(headers: &HeaderMap) -> ocean_call::PublishG
 ///   allowed through this gate — existence-gating them would break the legitimate
 ///   "open a fresh surface room" flow, and they are not call-eavesdrop targets.
 ///   Publish into them is still independently gated by [`resolve_publish_grant`].
-pub(super) fn call_room_token_allowed(store: &ocean_store::SqliteRoomStore, room_id: &str) -> bool {
+pub(super) fn call_room_token_allowed(store: &ocean_store::RoomReader, room_id: &str) -> bool {
     if !room_id.starts_with(CALL_ROOM_PREFIX) {
         return true;
     }
@@ -160,9 +159,9 @@ pub(super) async fn room_livekit_token(
     // OCEAN-220 gate 1: a `call:` room must be one the SERVER authored and that
     // is still open. Minting for an unknown/closed call room is refused (404),
     // so a caller cannot get any token for an arbitrary in-progress call id.
-    let call_room_known = with_rooms(&state, |store| {
-        call_room_token_allowed(store, room_id_trimmed)
-    });
+    let call_room_known = state
+        .rooms
+        .read(|store| call_room_token_allowed(store, room_id_trimmed));
     if !call_room_known {
         tracing::warn!(
             room = %room_id_trimmed,

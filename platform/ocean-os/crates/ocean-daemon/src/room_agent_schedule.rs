@@ -92,7 +92,7 @@ fn utc_day(at: DateTime<Utc>) -> String {
 /// restart) must reuse that deadline, not move it forward with the clock.
 /// Refused authority or a failed write must not evaluate an unpersisted position.
 fn position_at(
-    store: &mut ocean_store::SqliteRoomStore,
+    store: &mut ocean_store::RoomWriter,
     agent: &ScheduledRoomAgent,
     now: DateTime<Utc>,
 ) -> Result<Option<SchedulePosition>, ocean_store::RoomStoreError> {
@@ -194,8 +194,7 @@ pub(super) async fn run_pass(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Vec<(RoomKey, String, TickOutcome)> {
-    let scheduled = match persistent_rooms::with_rooms(state, |store| store.scheduled_room_agents())
-    {
+    let scheduled = match state.rooms.read(|store| store.scheduled_room_agents()) {
         Ok(scheduled) => scheduled,
         Err(error) => {
             tracing::warn!(error = %error, "room agent scheduler could not read schedules");
@@ -204,16 +203,15 @@ pub(super) async fn run_pass(
     };
     let mut outcomes = Vec::with_capacity(scheduled.len());
     for agent in scheduled {
-        let position =
-            match persistent_rooms::with_rooms(state, |store| position_at(store, &agent, now)) {
-                Ok(Some(position)) => position,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(room = %agent.room_id, agent = %agent.agent_member_id,
+        let position = match state.rooms.write(|store| position_at(store, &agent, now)) {
+            Ok(Some(position)) => position,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(room = %agent.room_id, agent = %agent.agent_member_id,
                     error = %error, "room agent scheduler could not initialize position");
-                    continue;
-                }
-            };
+                continue;
+            }
+        };
         let busy = agent_is_busy(state, &agent.room_id, &agent.agent_member_id).await;
         let outcome = evaluate_tick(&agent.schedule, &position, now, busy);
         let decided = match outcome {
@@ -316,7 +314,7 @@ fn needs_a_person(
 /// Persist where the schedule stands after a wake. A schedule or binding that
 /// changed since `agent` was read owns its new deadline: the store keeps it.
 fn store_position(state: &AppState, agent: &ScheduledRoomAgent, after: &SchedulePosition) {
-    let stored = persistent_rooms::with_rooms(state, |store| {
+    let stored = state.rooms.write(|store| {
         store.put_room_agent_schedule_state(agent, after.next_due_at, &after.day, after.fired_today)
     });
     if let Err(error) = stored {
@@ -337,29 +335,31 @@ pub(super) fn resolve_wake_agent(
     room: &RoomKey,
     agent_member_id: &str,
 ) -> Option<(String, ocean_core::RoomParticipant)> {
-    persistent_rooms::with_rooms(state, |store| -> Result<_, ocean_store::RoomStoreError> {
-        let roster = store.room_participants(room)?;
-        if let Some(participant) = roster.into_iter().find(|participant| {
-            participant.id == agent_member_id
-                && matches!(participant.kind, ocean_core::RoomParticipantKind::Agent)
-        }) {
-            return Ok(Some((participant.id.clone(), participant)));
-        }
-        if !room_agent_authority::federated_owned_agent_member(store, room, agent_member_id)? {
-            return Ok(None);
-        }
-        let Some(name) = store.resolve_room_agent(room, agent_member_id)? else {
-            return Ok(None);
-        };
-        let participant = ocean_core::RoomParticipant {
-            id: agent_member_id.to_string(),
-            display_name: name.clone(),
-            kind: ocean_core::RoomParticipantKind::Agent,
-        };
-        Ok(Some((name, participant)))
-    })
-    .ok()
-    .flatten()
+    state
+        .rooms
+        .read(|store| -> Result<_, ocean_store::RoomStoreError> {
+            let roster = store.room_participants(room)?;
+            if let Some(participant) = roster.into_iter().find(|participant| {
+                participant.id == agent_member_id
+                    && matches!(participant.kind, ocean_core::RoomParticipantKind::Agent)
+            }) {
+                return Ok(Some((participant.id.clone(), participant)));
+            }
+            if !room_agent_authority::federated_owned_agent_member(store, room, agent_member_id)? {
+                return Ok(None);
+            }
+            let Some(name) = store.resolve_room_agent(room, agent_member_id)? else {
+                return Ok(None);
+            };
+            let participant = ocean_core::RoomParticipant {
+                id: agent_member_id.to_string(),
+                display_name: name.clone(),
+                kind: ocean_core::RoomParticipantKind::Agent,
+            };
+            Ok(Some((name, participant)))
+        })
+        .ok()
+        .flatten()
 }
 
 /// The scheduler loop until `shutdown`: one pass on each poll, each pass in
@@ -389,11 +389,10 @@ mod tests {
     use super::*;
     use ocean_core::{RoomAgentSchedule, RoomAgentSettings, RoomParticipant, RoomParticipantKind};
     use ocean_store::{
-        ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore,
-        SqliteRoomStore,
+        ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore, RoomWriter,
     };
 
-    fn seed_schedule(store: &mut SqliteRoomStore, now: DateTime<Utc>) -> ScheduledRoomAgent {
+    fn seed_schedule(store: &mut RoomWriter, now: DateTime<Utc>) -> ScheduledRoomAgent {
         let room = RoomKey::new("scheduled");
         store.create(room.clone(), "Scheduled", None, now).unwrap();
         store
@@ -465,7 +464,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("rooms.db");
         let now = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let mut store = SqliteRoomStore::open(&path).unwrap();
+        let mut store = RoomWriter::open(&path).unwrap();
         let agent = seed_schedule(&mut store, now);
         assert!(agent.state.is_none());
         let initial = position_at(&mut store, &agent, now).unwrap().unwrap();
@@ -487,7 +486,7 @@ mod tests {
             );
         }
         drop(store);
-        let mut store = SqliteRoomStore::open(&path).unwrap();
+        let mut store = RoomWriter::open(&path).unwrap();
         let agent = store.scheduled_room_agents().unwrap().remove(0);
         let position = position_at(&mut store, &agent, initial.next_due_at)
             .unwrap()
@@ -501,7 +500,7 @@ mod tests {
 
     #[test]
     fn initial_position_refuses_stale_generation() {
-        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let mut store = RoomWriter::open_in_memory().unwrap();
         let now = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let mut agent = seed_schedule(&mut store, now);
         agent.generation += 1;
@@ -533,14 +532,16 @@ mod tests {
 
         let start = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let hour = chrono::Duration::hours(1);
-        let room =
-            persistent_rooms::with_rooms(&state, |store| seed_schedule(store, start)).room_id;
+        let room = state
+            .rooms
+            .write(|store| seed_schedule(store, start))
+            .room_id;
         // The refusal rows in the room and the schedule's position after a pass.
         let pass = |at: DateTime<Utc>| {
             let (state, room) = (&state, &room);
             async move {
                 run_pass(state, at).await;
-                persistent_rooms::with_rooms(state, |store| {
+                state.rooms.read(|store| {
                     let refusals = store.transcript(room, None).unwrap().into_iter();
                     let refusals = refusals.filter(|row| row.body.contains("\"refused\""));
                     let position = store
@@ -597,8 +598,10 @@ mod tests {
         write_agent_fixture(&agents, "helper", "", None);
         let start = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let hour = chrono::Duration::hours(1);
-        let room =
-            persistent_rooms::with_rooms(&state, |store| seed_schedule(store, start)).room_id;
+        let room = state
+            .rooms
+            .write(|store| seed_schedule(store, start))
+            .room_id;
         authorize_room_agent_fixture(
             &state,
             &room,
@@ -610,12 +613,14 @@ mod tests {
         run_pass(&state, start).await;
         let outcome = |passed: Vec<(RoomKey, String, TickOutcome)>| passed[0].2;
         let access = |access| {
-            persistent_rooms::with_rooms(&state, |store| {
-                store.update_room_access_safe(&room, Some(access), None, None)?;
-                store.transcript(&room, None)
-            })
-            .unwrap()
-            .len()
+            state
+                .rooms
+                .write(|store| {
+                    store.update_room_access_safe(&room, Some(access), None, None)?;
+                    store.transcript(&room, None)
+                })
+                .unwrap()
+                .len()
         };
         let before = access(ocean_core::RoomAccessState::Connecting);
         let connecting = outcome(run_pass(&state, start + hour).await);
@@ -626,7 +631,7 @@ mod tests {
         assert_eq!(refused, TickOutcome::Skipped(TickSkip::Refused));
         let next = outcome(run_pass(&state, start + hour).await);
         assert_eq!(next, TickOutcome::Skipped(TickSkip::NotDue));
-        let reasons = persistent_rooms::with_rooms(&state, |store| {
+        let reasons = state.rooms.read(|store| {
             let rows = store.transcript(&room, None).unwrap().into_iter();
             rows.filter(|row| row.body.contains("workspace_unavailable"))
                 .count()

@@ -32,14 +32,11 @@ use ocean_core::{
     RoomArtifact, RoomKey, RoomMessage, RoomParticipantKind,
 };
 use ocean_store::{RoomStoreError, SummaryWrite, ROOM_SUMMARY_ID};
-use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
-use crate::persistent_rooms::{
-    publish_room_wake, rendered_author_id, with_client_artifact_author, with_rooms_handle,
-    RoomStoreHandle, RoomWakeHint,
-};
+use crate::persistent_rooms::{rendered_author_id, with_client_artifact_author};
 use crate::room_prompt::cut;
+use crate::rooms::Rooms;
 use crate::AppState;
 
 /// How many new messages a summary waits for before it is written on its own.
@@ -139,7 +136,7 @@ pub(super) async fn summarize(
     let _turn_permit = state.turn_limiter.clone().try_acquire_owned().ok()?;
     let (provider, model) = state.runtime.current_model();
     let alias = resolve_summary_alias(&state.roles, &provider, &model);
-    let local_only = match with_rooms_handle(&state.rooms, |store| store.room_local_only(key)) {
+    let local_only = match state.rooms.read(|store| store.room_local_only(key)) {
         Ok(local_only) => local_only,
         Err(error) => return Some(SummarizeOutcome::Store(error)),
     };
@@ -163,17 +160,19 @@ pub(super) async fn summarize(
     // Post-commit only: the store adapter has returned, so the artifact and the
     // System transcript line are both durable before any tail re-reads.
     if let SummarizeOutcome::Wrote { message, .. } = &outcome {
-        publish_room_wake(state, key, message);
+        state.rooms.wakes().message(key, message);
     }
     Some(outcome)
 }
 
 /// Keep the summaries current that room agents read, one room at a time, until
-/// `shutdown`. Every message of a room wakes this; a written summary does too, so a
-/// room that was far behind is caught up pass by pass.
+/// `shutdown`. Only a message wakes this: another change, such as the heartbeat of a
+/// shared room, would repeat a failed pass for ever in a room where nobody talks. The
+/// line about a written summary is a message too, so a room that was far behind is
+/// caught up pass by pass.
 pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) {
-    let (rooms, wakes) = (state.rooms.clone(), state.room_wakes.subscribe());
-    keep_current(&rooms, wakes, &shutdown, |key| {
+    let rooms = state.rooms.clone();
+    keep_current(&rooms, &shutdown, |key| {
         let state = state.clone();
         async move { summarize(&state, &key, None).await }
     })
@@ -181,55 +180,49 @@ pub(super) async fn run_summaries(state: AppState, shutdown: CancellationToken) 
 }
 
 async fn keep_current<Fut>(
-    rooms: &RoomStoreHandle,
-    mut wakes: broadcast::Receiver<RoomWakeHint>,
+    rooms: &Rooms,
     shutdown: &CancellationToken,
     pass: impl Fn(RoomKey) -> Fut,
 ) where
     Fut: Future<Output = Option<SummarizeOutcome>>,
 {
+    let mut messages = rooms.wakes().messages();
     let mut failed: HashMap<RoomKey, Instant> = HashMap::new();
     loop {
-        let wake = tokio::select! {
+        let changed = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            wake = wakes.recv() => wake,
+            changed = messages.next() => changed,
         };
-        let key = match wake {
-            Ok(hint) => hint.room,
-            // The next message of a missed room wakes this again.
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => return,
-        };
-        if failed
-            .get(&key)
-            .is_some_and(|at| at.elapsed() < RETRY_AFTER)
-        {
-            continue;
-        }
-        let due = with_rooms_handle(rooms, |store| {
-            store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES)
-        });
-        match due {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                tracing::warn!(room = %key, %error, "room summary: could not count new messages");
+        for key in changed {
+            if failed
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < RETRY_AFTER)
+            {
                 continue;
             }
-        }
-        let outcome = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            outcome = pass(key.clone()) => outcome,
-        };
-        match outcome {
-            None => {}
-            Some(SummarizeOutcome::Wrote { .. } | SummarizeOutcome::Unchanged { .. }) => {
-                failed.remove(&key);
+            let due = rooms.read(|store| store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES));
+            match due {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(room = %key, %error, "room summary: could not count new messages");
+                    continue;
+                }
             }
-            Some(_) => {
-                failed.insert(key, Instant::now());
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                outcome = pass(key.clone()) => outcome,
+            };
+            match outcome {
+                None => {}
+                Some(SummarizeOutcome::Wrote { .. } | SummarizeOutcome::Unchanged { .. }) => {
+                    failed.remove(&key);
+                }
+                Some(_) => {
+                    failed.insert(key, Instant::now());
+                }
             }
         }
     }
@@ -376,7 +369,7 @@ enum Prepared {
 ///   2. the `.await` on the provider, holding nothing;
 ///   3. one synchronous store write, guard dropped before returning.
 async fn summarize_room<F, Fut, E>(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     input: SummarizeInput,
     complete: F,
 ) -> SummarizeOutcome
@@ -392,7 +385,7 @@ where
     } = input;
 
     // ── Phase 1: read ────────────────────────────────────────────────────────
-    let prepared = with_rooms_handle(rooms, |store| {
+    let prepared = rooms.read(|store| {
         // An OPEN room and an author who may write are preconditions, asserted
         // before the provider call: a refused request never costs a model turn.
         let Some(room) = store.load_room(&key, false)? else {
@@ -482,9 +475,9 @@ where
         Some(author) => with_client_artifact_author(rooms, &key, author, |store| {
             store.write_room_summary(&key, write, now)
         }),
-        None => {
-            with_rooms_handle(rooms, |store| store.write_room_summary(&key, write, now)).map(Some)
-        }
+        None => rooms
+            .write(|store| store.write_room_summary(&key, write, now))
+            .map(Some),
     };
     match written {
         Ok(None) => SummarizeOutcome::ForgedAuthor,
@@ -519,7 +512,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use ocean_core::{RoomArtifactKind, RoomMessageKind, RoomParticipant};
-    use ocean_store::{ArtifactChange, RoomStore as _, SqliteRoomStore};
+    use ocean_store::{ArtifactChange, RoomReader, RoomStore as _, SqliteRoomStore};
 
     use super::*;
 
@@ -540,7 +533,7 @@ mod tests {
 
     /// A room with `alice` on the roster and `count` chat messages at seq 0..n.
     /// Returns the shared handle the production path takes.
-    fn room_with_messages(key: &RoomKey, count: usize) -> RoomStoreHandle {
+    fn room_with_messages(key: &RoomKey, count: usize) -> Rooms {
         let mut store = SqliteRoomStore::open_in_memory().expect("in-mem store");
         store
             .create(key.clone(), "Map fix", None, Utc::now())
@@ -564,7 +557,7 @@ mod tests {
                 )
                 .expect("append");
         }
-        Arc::new(Mutex::new(store))
+        Rooms::new(store)
     }
 
     fn input(key: &RoomKey) -> SummarizeInput {
@@ -694,7 +687,7 @@ mod tests {
         })
         .await;
         assert!(matches!(outcome, SummarizeOutcome::ProviderError));
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).expect("list");
+        let artifacts = rooms.read(|store| store.artifacts(&key)).expect("list");
         assert!(
             artifacts.is_empty(),
             "a failed model call must write nothing"
@@ -710,7 +703,7 @@ mod tests {
         })
         .await;
         assert!(matches!(outcome, SummarizeOutcome::EmptySummary));
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).expect("list");
+        let artifacts = rooms.read(|store| store.artifacts(&key)).expect("list");
         assert!(artifacts.is_empty());
     }
 
@@ -724,22 +717,23 @@ mod tests {
         let rooms = room_with_messages(&key, 2);
         // The HTTP routes refuse this id where it is minted, but rows from before
         // that guard are permanent.
-        with_rooms_handle(&rooms, |store| {
-            store.add_participant(
-                &key,
-                participant(POISON, RoomParticipantKind::Human),
-                Utc::now(),
-            )?;
-            store.append_message(
-                &key,
-                POISON,
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "good morning",
-                Utc::now(),
-            )
-        })
-        .expect("a guest who speaks");
+        rooms
+            .write(|store| {
+                store.add_participant(
+                    &key,
+                    participant(POISON, RoomParticipantKind::Human),
+                    Utc::now(),
+                )?;
+                store.append_message(
+                    &key,
+                    POISON,
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "good morning",
+                    Utc::now(),
+                )
+            })
+            .expect("a guest who speaks");
         refuse(&rooms, &key);
 
         let outcome = pass(&rooms, &key, |prompt| {
@@ -758,14 +752,15 @@ mod tests {
     async fn an_agent_may_not_be_named_as_the_requester() {
         let key = RoomKey::new("forged");
         let rooms = room_with_messages(&key, 2);
-        with_rooms_handle(&rooms, |store| {
-            store.add_participant(
-                &key,
-                participant("scribe", RoomParticipantKind::Agent),
-                Utc::now(),
-            )
-        })
-        .expect("register agent");
+        rooms
+            .write(|store| {
+                store.add_participant(
+                    &key,
+                    participant("scribe", RoomParticipantKind::Agent),
+                    Utc::now(),
+                )
+            })
+            .expect("register agent");
 
         let mut forged = input(&key);
         forged.requested_by = Some("scribe".into());
@@ -798,7 +793,7 @@ mod tests {
         // A soft-closed room reads fine but can never gain an artifact
         // (`create_artifact`/`amend_artifact` require `room_is_open`), so the
         // 404 is raised up front instead of after paying for a model turn.
-        with_rooms_handle(&rooms, |store| store.close(&key)).expect("close");
+        rooms.write(|store| store.close(&key)).expect("close");
         let outcome =
             summarize_room(&rooms, input(&key), provider_must_not_run(invoked.clone())).await;
         assert!(matches!(
@@ -822,7 +817,7 @@ mod tests {
         })
         .await;
         assert!(matches!(outcome, SummarizeOutcome::Timeout));
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).expect("list");
+        let artifacts = rooms.read(|store| store.artifacts(&key)).expect("list");
         assert!(artifacts.is_empty());
     }
 
@@ -847,47 +842,49 @@ mod tests {
             for (present, same_output) in [(false, false), (true, false), (true, true)] {
                 let key = RoomKey::new("reclassified-summary-requester");
                 let rooms = room_with_messages(&key, 2);
-                let before = with_rooms_handle(&rooms, |store| {
-                    if present {
-                        let body = summary_body(
-                            "model-x",
-                            if same_output {
-                                "provider result"
-                            } else {
-                                "initial summary"
-                            },
-                            2,
-                            false,
-                            Utc::now(),
-                        );
-                        store.create_artifact(
-                            &key,
-                            ROOM_SUMMARY_ID,
-                            RoomArtifactKind::Note,
-                            "Room summary",
-                            &body,
-                            "alice",
-                            Utc::now(),
-                        )?;
-                    }
-                    store.artifact(&key, ROOM_SUMMARY_ID)
-                })
-                .unwrap();
+                let before = rooms
+                    .write(|store| {
+                        if present {
+                            let body = summary_body(
+                                "model-x",
+                                if same_output {
+                                    "provider result"
+                                } else {
+                                    "initial summary"
+                                },
+                                2,
+                                false,
+                                Utc::now(),
+                            );
+                            store.create_artifact(
+                                &key,
+                                ROOM_SUMMARY_ID,
+                                RoomArtifactKind::Note,
+                                "Room summary",
+                                &body,
+                                "alice",
+                                Utc::now(),
+                            )?;
+                        }
+                        store.artifact(&key, ROOM_SUMMARY_ID)
+                    })
+                    .unwrap();
                 let during = rooms.clone();
                 let provider_key = key.clone();
                 let interleaved_transcript = Arc::new(Mutex::new(None));
                 let captured_transcript = interleaved_transcript.clone();
                 let outcome = summarize_room(&rooms, input(&key), move |_, _, _| async move {
-                    let transcript = with_rooms_handle(&during, |store| {
-                        store.remove_participant(&provider_key, "alice", Utc::now())?;
-                        store.add_participant(
-                            &provider_key,
-                            participant("alice", replacement_kind),
-                            Utc::now(),
-                        )?;
-                        store.transcript(&provider_key, None)
-                    })
-                    .unwrap();
+                    let transcript = during
+                        .write(|store| {
+                            store.remove_participant(&provider_key, "alice", Utc::now())?;
+                            store.add_participant(
+                                &provider_key,
+                                participant("alice", replacement_kind),
+                                Utc::now(),
+                            )?;
+                            store.transcript(&provider_key, None)
+                        })
+                        .unwrap();
                     *captured_transcript.lock().unwrap() = Some(transcript);
                     Ok::<_, &'static str>(("provider result".into(), "model-x".into()))
                 })
@@ -896,7 +893,7 @@ mod tests {
                     matches!(outcome, SummarizeOutcome::ForgedAuthor),
                     "kind={replacement_kind:?}, present={present}, same_output={same_output}: {outcome:?}"
                 );
-                with_rooms_handle(&rooms, |store| {
+                rooms.read(|store| {
                     assert_eq!(
                         serde_json::to_value(store.artifact(&key, ROOM_SUMMARY_ID).unwrap())
                             .unwrap(),
@@ -930,49 +927,51 @@ mod tests {
                 Utc::now(),
             );
             if present {
-                with_rooms_handle(&rooms, |store| {
-                    store.create_artifact(
-                        &key,
-                        ROOM_SUMMARY_ID,
-                        RoomArtifactKind::Note,
-                        "Room summary",
-                        &initial_body,
-                        "alice",
-                        Utc::now(),
-                    )
-                })
-                .unwrap();
-            }
-            let before = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap();
-            let during = rooms.clone();
-            let write_key = key.clone();
-            let outcome = summarize_room(&rooms, input(&key), move |_, _, _| async move {
-                with_rooms_handle(&during, |store| {
-                    if present {
-                        store.amend_artifact(
-                            &write_key,
-                            ROOM_SUMMARY_ID,
-                            1,
-                            ArtifactChange {
-                                body: Some("newer human edit"),
-                                ..Default::default()
-                            },
-                            "alice",
-                            Utc::now(),
-                        )
-                    } else {
+                rooms
+                    .write(|store| {
                         store.create_artifact(
-                            &write_key,
+                            &key,
                             ROOM_SUMMARY_ID,
                             RoomArtifactKind::Note,
                             "Room summary",
-                            "newer summary",
+                            &initial_body,
                             "alice",
                             Utc::now(),
                         )
-                    }
-                })
-                .unwrap();
+                    })
+                    .unwrap();
+            }
+            let before = rooms.read(|store| store.transcript(&key, None)).unwrap();
+            let during = rooms.clone();
+            let write_key = key.clone();
+            let outcome = summarize_room(&rooms, input(&key), move |_, _, _| async move {
+                during
+                    .write(|store| {
+                        if present {
+                            store.amend_artifact(
+                                &write_key,
+                                ROOM_SUMMARY_ID,
+                                1,
+                                ArtifactChange {
+                                    body: Some("newer human edit"),
+                                    ..Default::default()
+                                },
+                                "alice",
+                                Utc::now(),
+                            )
+                        } else {
+                            store.create_artifact(
+                                &write_key,
+                                ROOM_SUMMARY_ID,
+                                RoomArtifactKind::Note,
+                                "Room summary",
+                                "newer summary",
+                                "alice",
+                                Utc::now(),
+                            )
+                        }
+                    })
+                    .unwrap();
                 Ok::<_, &'static str>(("older provider result".into(), "model-x".into()))
             })
             .await;
@@ -980,7 +979,7 @@ mod tests {
                 matches!(outcome, SummarizeOutcome::Store(RoomStoreError::ArtifactVersionConflict { expected: 1, actual: 2, .. }) if present)
                     || matches!(outcome, SummarizeOutcome::Store(RoomStoreError::ArtifactAlreadyExists { .. }) if !present)
             );
-            with_rooms_handle(&rooms, |store| {
+            rooms.read(|store| {
                 let artifact = store.artifact(&key, ROOM_SUMMARY_ID).unwrap().unwrap();
                 assert_eq!(
                     artifact.body,
@@ -999,46 +998,48 @@ mod tests {
         }
     }
 
-    fn say(rooms: &RoomStoreHandle, key: &RoomKey, body: &str) {
-        with_rooms_handle(rooms, |store| {
-            store.append_message(
-                key,
-                "alice",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                body,
-                Utc::now(),
-            )
-        })
-        .expect("append");
+    fn say(rooms: &Rooms, key: &RoomKey, body: &str) {
+        rooms
+            .write(|store| {
+                store.append_message(
+                    key,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    body,
+                    Utc::now(),
+                )
+            })
+            .expect("append");
     }
 
     /// The line of an agent that was called and may not answer.
-    fn refuse(rooms: &RoomStoreHandle, key: &RoomKey) {
-        with_rooms_handle(rooms, |store| {
-            store.append_room_agent_admission_audit(
-                key,
-                ocean_store::RoomAgentAdmissionAuditInput {
-                    admission_id: "admission".into(),
-                    agent_member_id: "builder".into(),
-                    agent_package_id: "package-only-in-the-audit".into(),
-                    approved_definition_digest: None,
-                    observed_definition_digest: "digest".into(),
-                    generation: None,
-                    operator_principal_id: Some("operator-only-in-the-audit".into()),
-                    decision_id: None,
-                    outcome: "refused".into(),
-                    reason_code: "stale".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .expect("refusal");
+    fn refuse(rooms: &Rooms, key: &RoomKey) {
+        rooms
+            .write(|store| {
+                store.append_room_agent_admission_audit(
+                    key,
+                    ocean_store::RoomAgentAdmissionAuditInput {
+                        admission_id: "admission".into(),
+                        agent_member_id: "builder".into(),
+                        agent_package_id: "package-only-in-the-audit".into(),
+                        approved_definition_digest: None,
+                        observed_definition_digest: "digest".into(),
+                        generation: None,
+                        operator_principal_id: Some("operator-only-in-the-audit".into()),
+                        decision_id: None,
+                        outcome: "refused".into(),
+                        reason_code: "stale".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .expect("refusal");
     }
 
     /// One pass with a model that answers `reply` to the prompt it is given.
     async fn pass(
-        rooms: &RoomStoreHandle,
+        rooms: &Rooms,
         key: &RoomKey,
         reply: impl FnOnce(&str) -> String,
     ) -> SummarizeOutcome {
@@ -1093,7 +1094,7 @@ mod tests {
             .body
             .ends_with("Berlin was chosen. The launch is in May.\n"));
         assert!(second.covers_seq > first.covers_seq);
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).unwrap();
+        let artifacts = rooms.read(|store| store.artifacts(&key)).unwrap();
         assert_eq!(artifacts.len(), 1, "a room has one summary");
     }
 
@@ -1109,15 +1110,15 @@ mod tests {
         assert!(!invoked.load(std::sync::atomic::Ordering::SeqCst));
 
         say(&rooms, &key, "still nothing");
-        let rows = |store: &mut SqliteRoomStore| store.transcript(&key, None).unwrap().len();
-        let before = with_rooms_handle(&rooms, rows);
+        let rows = |store: &RoomReader| store.transcript(&key, None).unwrap().len();
+        let before = rooms.read(rows);
         let same = pass(&rooms, &key, |_| " Nothing happens. ".into()).await;
         let SummarizeOutcome::Unchanged { artifact } = same else {
             panic!("the words are the same: {same:?}");
         };
         assert_eq!(artifact.version, 1);
         assert_eq!(artifact.covers_seq, Some(before as u64 - 1));
-        assert_eq!(with_rooms_handle(&rooms, rows), before);
+        assert_eq!(rooms.read(rows), before);
     }
 
     #[tokio::test]
@@ -1129,7 +1130,7 @@ mod tests {
             summarize_room(&rooms, input(&key), provider_must_not_run(invoked.clone())).await;
         assert!(matches!(outcome, SummarizeOutcome::NoMessages));
         assert!(!invoked.load(std::sync::atomic::Ordering::SeqCst));
-        let artifacts = with_rooms_handle(&rooms, |store| store.artifacts(&key)).unwrap();
+        let artifacts = rooms.read(|store| store.artifacts(&key)).unwrap();
         assert!(artifacts.is_empty(), "nothing is written for an empty room");
     }
 
@@ -1231,44 +1232,48 @@ mod tests {
         assert_eq!(words(&made(true)), ("text\n\nmore", true));
     }
 
+    fn room_whose_agent_reads_the_summary(key: &RoomKey, messages: usize) -> Rooms {
+        let rooms = room_with_messages(key, messages);
+        rooms
+            .write(|store| {
+                let decision = ocean_store::AuthorizeAgentInput {
+                    agent_member_id: "helper".into(),
+                    agent_package_id: "helper".into(),
+                    agent_definition_digest: "digest".into(),
+                    agent_definition_revision: None,
+                    display_name: "Helper".into(),
+                    owner_member_id: "alice".into(),
+                    authorized_by: "operator".into(),
+                    activation_policy: ocean_store::ActivationPolicy::Mention,
+                    context_policy: ocean_store::ContextPolicy::RoomHistory,
+                    memory_scope: ocean_store::MemoryScope::None,
+                    requested_capabilities: vec![],
+                    room_capability_grants: vec![],
+                    decision_id: "decision".into(),
+                    request_digest: "request".into(),
+                };
+                store.authorize_room_agent(key, decision, Utc::now())
+            })
+            .unwrap();
+        rooms
+    }
+
     /// The daemon's own loop: the messages of a room whose agent reads the summary
     /// lead to one, without anybody asking. A model that fails is left in peace, and
     /// the room keeps the summary it had.
     #[tokio::test]
     async fn enough_new_messages_write_a_summary_without_a_person() {
-        use crate::persistent_rooms::{publish_room_wake_on, RoomWakeBus};
         let key = RoomKey::new("busy");
         let few = SUMMARY_AFTER_MESSAGES as usize - 1;
-        let rooms = room_with_messages(&key, few);
-        with_rooms_handle(&rooms, |store| {
-            let decision = ocean_store::AuthorizeAgentInput {
-                agent_member_id: "helper".into(),
-                agent_package_id: "helper".into(),
-                agent_definition_digest: "digest".into(),
-                agent_definition_revision: None,
-                display_name: "Helper".into(),
-                owner_member_id: "alice".into(),
-                authorized_by: "operator".into(),
-                activation_policy: ocean_store::ActivationPolicy::Mention,
-                context_policy: ocean_store::ContextPolicy::RoomHistory,
-                memory_scope: ocean_store::MemoryScope::None,
-                requested_capabilities: vec![],
-                room_capability_grants: vec![],
-                decision_id: "decision".into(),
-                request_digest: "request".into(),
-            };
-            store.authorize_room_agent(&key, decision, Utc::now())
-        })
-        .unwrap();
+        let rooms = room_whose_agent_reads_the_summary(&key, few);
 
-        let bus = RoomWakeBus::default();
         let shutdown = CancellationToken::new();
         let (passes, mut passed) = tokio::sync::mpsc::unbounded_channel();
         let task = {
-            let (rooms, wakes, shutdown) = (rooms.clone(), bus.subscribe(), shutdown.clone());
+            let (rooms, shutdown) = (rooms.clone(), shutdown.clone());
             tokio::spawn(async move {
                 let count = std::sync::atomic::AtomicUsize::new(0);
-                keep_current(&rooms, wakes, &shutdown, |key| {
+                keep_current(&rooms, &shutdown, |key| {
                     let works = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let (rooms, passes) = (rooms.clone(), passes.clone());
                     async move {
@@ -1291,10 +1296,12 @@ mod tests {
         };
         let speak = || {
             say(&rooms, &key, "one more");
-            let newest = with_rooms_handle(&rooms, |store| store.transcript(&key, None)).unwrap();
-            publish_room_wake_on(&bus, &key, newest.last().unwrap());
+            let newest = rooms.read(|store| store.transcript(&key, None)).unwrap();
+            rooms.wakes().message(&key, newest.last().unwrap());
         };
         let within = Duration::from_secs(20);
+        // The loop has to listen before anybody speaks.
+        tokio::task::yield_now().await;
         speak();
         tokio::time::timeout(within, passed.recv())
             .await
@@ -1309,7 +1316,8 @@ mod tests {
         shutdown.cancel();
         task.await.unwrap();
         assert!(passed.try_recv().is_err(), "it failed and is not repeated");
-        let summary = with_rooms_handle(&rooms, |store| store.artifact(&key, ROOM_SUMMARY_ID))
+        let summary = rooms
+            .read(|store| store.artifact(&key, ROOM_SUMMARY_ID))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1317,5 +1325,35 @@ mod tests {
             ("system", 1)
         );
         assert!(summary.body.ends_with("The words.\n"));
+    }
+
+    /// A shared room has a heartbeat and an agent's work has steps, also at night. A
+    /// failed pass costs a request to a model and must not be repeated because of them.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_message_starts_a_pass() {
+        let key = RoomKey::new("busy");
+        let rooms = room_whose_agent_reads_the_summary(&key, SUMMARY_AFTER_MESSAGES as usize);
+        let due = rooms.read(|store| store.summary_is_due(&key, SUMMARY_AFTER_MESSAGES));
+        assert!(due.unwrap());
+        let shutdown = CancellationToken::new();
+        let passes = std::cell::Cell::new(0);
+        let keep = keep_current(&rooms, &shutdown, |_| {
+            passes.set(passes.get() + 1);
+            async { None }
+        });
+        let room = async {
+            tokio::task::yield_now().await;
+            rooms.wakes().access(&key);
+            rooms.wakes().cursor(&key);
+            rooms.wakes().listing(&key);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(passes.get(), 0, "nobody has said anything");
+            let newest = rooms.read(|store| store.transcript(&key, None)).unwrap();
+            rooms.wakes().message(&key, newest.last().unwrap());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(passes.get(), 1);
+            shutdown.cancel();
+        };
+        tokio::join!(keep, room);
     }
 }

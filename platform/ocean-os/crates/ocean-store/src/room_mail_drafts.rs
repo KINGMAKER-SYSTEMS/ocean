@@ -12,7 +12,7 @@
 //! - **Versions are immutable.** Every save appends a new version row; no
 //!   row's recipient, subject, or body is ever rewritten. A version is
 //!   identified by a server-minted `version_id`, never by its number alone.
-//! - **A card resolves against one version.** [`SqliteRoomStore::decide_room_mail_draft`]
+//! - **A card resolves against one version.** [`RoomWriter::decide_room_mail_draft`]
 //!   takes the exact `version_id` the approver saw plus the exact displayed
 //!   fields. Anything else — an older version, a newer version the approver
 //!   has not seen, an edit to any one of recipient/subject/body — is refused
@@ -36,12 +36,12 @@
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMailDraftCard, RoomMailDraftDecision, RoomMailDraftKind};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    fmt_ts, new_uuid_v4, parse_canonical_u64_text, parse_ts, write_u64_text, Result,
-    RoomStoreError, SqliteRoomStore,
+    fmt_ts, new_uuid_v4, parse_canonical_u64_text, parse_ts, write_u64_text, Result, RoomReader,
+    RoomStoreError, RoomWriter,
 };
 
 /// Longest recipient (characters). One address, not a list.
@@ -278,7 +278,7 @@ fn bounded(raw: &str, max: usize, field: &'static str) -> Result<String> {
     Ok(value.to_string())
 }
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Atomically recheck approval, current draft and live room authority, then
     /// reserve quota. The mailbox-wide cap resets at UTC midnight.
     pub fn reserve_room_mail_dispatch(
@@ -293,9 +293,7 @@ impl SqliteRoomStore {
         if mailbox_id.trim().is_empty() || daily_cap == 0 {
             return Ok(MailDispatchReservation::Refused);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let duplicate: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM room_mail_deliveries
               WHERE room_id=?1 AND draft_id=?2 AND version_id=?3)",
@@ -420,10 +418,8 @@ impl SqliteRoomStore {
             bounded(thread, MAIL_SOURCE_THREAD_MAX_CHARS, "source_thread_id")?;
         }
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, room)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
         // The next number is one past the numeric maximum. Version text is
@@ -471,7 +467,9 @@ impl SqliteRoomStore {
                 RoomStoreError::Encode("mail draft version vanished after insert".into())
             })
     }
+}
 
+impl RoomReader {
     /// One version by its server-minted id.
     pub fn room_mail_draft_version(
         &self,
@@ -586,7 +584,9 @@ impl SqliteRoomStore {
             })
             .transpose()
     }
+}
 
+impl RoomWriter {
     /// Record `approver_member_id`'s decision on the exact version `card`
     /// shows, in one IMMEDIATE transaction.
     ///
@@ -620,10 +620,8 @@ impl SqliteRoomStore {
                 reason: "empty",
             });
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, room)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
         // Every version is parsed, so the "current" one is the numeric
@@ -703,7 +701,9 @@ impl SqliteRoomStore {
             },
         ))
     }
+}
 
+impl RoomReader {
     /// The latest decided version of `draft_id` with its decision — what a
     /// later dispatch step reads back to confirm an approval is still the
     /// draft's most recent decision. The highest decided number is picked in
@@ -815,7 +815,7 @@ pub(super) fn decision_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomStore;
+    use crate::{RoomStore, SqliteRoomStore};
 
     fn store() -> SqliteRoomStore {
         SqliteRoomStore::open_in_memory().unwrap()

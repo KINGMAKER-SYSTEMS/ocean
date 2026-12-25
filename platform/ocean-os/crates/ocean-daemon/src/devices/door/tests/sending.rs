@@ -10,7 +10,6 @@ use ocean_store::RoomStore as _;
 use super::*;
 use crate::{
     jobs::Place,
-    persistent_rooms::with_rooms,
     request_control::register_running_request,
     scripted_model::{with_model, Script, PROMPT},
     session_messages::{Owed, SessionMessages},
@@ -444,13 +443,15 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
         display_name: id.into(),
     };
     let now = chrono::Utc::now;
-    with_rooms(state, |store| {
-        store.create(room.clone(), "Studio", None, now())?;
-        store.add_participant(&room, member("john", RoomParticipantKind::Human), now())?;
-        let helper = member("helper", RoomParticipantKind::Agent);
-        store.add_agent_participant_with_owner(&room, helper, "john", now())
-    })
-    .unwrap();
+    state
+        .rooms
+        .write(|store| {
+            store.create(room.clone(), "Studio", None, now())?;
+            store.add_participant(&room, member("john", RoomParticipantKind::Human), now())?;
+            let helper = member("helper", RoomParticipantKind::Agent);
+            store.add_agent_participant_with_owner(&room, helper, "john", now())
+        })
+        .unwrap();
     authorize_room_agent_fixture(
         state,
         &room,
@@ -481,7 +482,7 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
     .unwrap();
     let run_id = run.run_id().to_string();
     let waiting = || {
-        let run = with_rooms(state, |store| store.room_agent_run(&run_id));
+        let run = state.rooms.read(|store| store.room_agent_run(&run_id));
         run.unwrap().unwrap().pending_permission
     };
     let secret = run.mint_decision_token();
@@ -564,16 +565,18 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
     assert!(!agents.contains("KEY"), "{agents}");
 
     // An agent that lost its authority is refused, always allowed or not.
-    with_rooms(state, |store| {
-        let suspended = ocean_store::SetAgentBindingStatusInput {
-            status: ocean_store::AgentBindingStatus::Suspended,
-            actor: "operator:fixture".into(),
-            decision_id: "suspend".into(),
-            request_digest: "sha256:suspend".into(),
-        };
-        store.set_room_agent_binding_status(&room, "helper", suspended, now())
-    })
-    .unwrap();
+    state
+        .rooms
+        .write(|store| {
+            let suspended = ocean_store::SetAgentBindingStatusInput {
+                status: ocean_store::AgentBindingStatus::Suspended,
+                actor: "operator:fixture".into(),
+                decision_id: "suspend".into(),
+                request_digest: "sha256:suspend".into(),
+            };
+            store.set_room_agent_binding_status(&room, "helper", suspended, now())
+        })
+        .unwrap();
     assert_eq!(
         ask("write").await.unwrap(),
         PermissionDecision::Deny {

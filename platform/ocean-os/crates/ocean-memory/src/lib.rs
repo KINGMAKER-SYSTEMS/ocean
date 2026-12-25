@@ -406,7 +406,7 @@ pub trait MemoryStore {
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// SQLite-backed memory store. One [`Connection`] held directly; the caller
-/// wraps it in a `Mutex` (same as `ocean_store::SqliteRoomStore`).
+/// wraps it in a `Mutex` (same as `ocean_store::RoomWriter`).
 pub struct SqliteMemoryStore {
     conn: Connection,
 }

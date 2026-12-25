@@ -497,7 +497,7 @@ The pictures of one request may have 15 MB together, and 5 MB through a login hu
 
 Six SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
+- `rooms.db` — persistent room store (`RoomWriter`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember; see [Saved notes](OPERATIONS.md#saved-notes).
@@ -695,7 +695,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: what a person wrote is resumed after a restart without `on_restart`; `6`: the turn of a person waits for a provider that is at its limit). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: what a person wrote is resumed after a restart without `on_restart`; `6`: the turn of a person waits for a provider that is at its limit; `7`: a chat is woken for its jobs and helpers, and a message can ask its sender). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `legacy_prompt_calls_total` counts the calls of `POST /v1/prompt` and `POST /v1/requests` since the daemon started. Both are deprecated and go once it stays at `0`.
 - `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
@@ -1059,7 +1059,7 @@ GET    /v1/identity                      who this daemon says its human is (memb
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
 GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); storage null until the first look
-GET    /v1/running                       the turns that run now or wait for a provider, and what needs a person (see Running turns below)
+GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, and the helpers at work (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
@@ -1069,6 +1069,7 @@ POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_i
 GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
 GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
+POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
 GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
@@ -1212,9 +1213,10 @@ GET    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  per-room agent ove
 PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room agent overrides; empty body fields clear them
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
 GET    /v1/rooms/inbox                                    ?limit= mentions of and thread replies to the local owner across the 50 most recently active open rooms, newest first (limit 1..100, default 30)
+GET    /v1/rooms/changes                                  SSE: ready, then room_change {key, last_seq, read_seq, room} with the row of the room list, at most once a second per room; room is null once it left the list
 GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted, archived, local_only}; never federated
 PUT    /v1/rooms/persistent/{key}/prefs                   change per-room owner prefs ({"muted":bool,"archived":bool,"local_only":bool})
-GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; open non-call rooms only
+GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; ?list=true adds the events of /v1/rooms/changes; open non-call rooms only
 GET    /v1/rooms/persistent/{key}/read-cursor             fetch the daemon-owned read cursor projection for Local/Live rooms; closed/pending/revoked return typed unsupported
 PATCH  /v1/rooms/persistent/{key}/read-cursor             advance the daemon-owned read cursor { read_seq }; Local/Live only, monotonic, publishes room_read_cursor wake on success
 POST   /v1/rooms/persistent/{key}/outbox/retry            retry a locally-authored federated event awaiting Bedrock confirmation { client_event_id }; 202 on success, 403 revoked, 404 unknown room/item, 409 pending/local, 400 malformed body, 500 sanitized store error
@@ -1407,26 +1409,40 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
     "turn": "91be...", "chat": "5f0c...", "title": "Fix the build",
     "client": "tui", "kind": "chat", "model": "claude-opus-5-5",
     "folder": "/home/ada/app", "state": "running",
-    "started_ms": 1798152000000, "last_event_ms": 1798152184000, "tool": "bash"
+    "started_ms": 1798152000000, "last_event_ms": 1798152184000, "tool": "bash",
+    "wake": false
   }],
   "needs_you": [{
     "id": "stuck:5f0c...:91be...:1798152184000", "kind": "stuck",
     "chat": "5f0c...", "title": "Fix the build", "folder": "/home/ada/app",
     "since_ms": 1798152184000,
     "text": "`bash` is still at work, and nothing came from it since."
+  }],
+  "helpers": [{
+    "id": "c3d1...", "chat": "5f0c...", "session": "0b7a...",
+    "title": "reader: Find who calls it", "doing": "uses grep",
+    "since_ms": 1798152100000
   }]
 }
 ```
 
-Both lists have the newest entry first; the chats that wait come after the turns that
-run. All times are milliseconds since 1970.
+The first two lists have the newest entry first; the chats that wait come after the turns
+that run. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
 of `GET /v1/requests`, or `waiting`. Such a turn does not run: no provider can serve it
 now, and it [goes on by itself](OPERATIONS.md#when-a-provider-stops). It has a field
 `waiting` with `provider` and `model`, `until_ms`, the `turn` that stopped and the
 `message`, whose id cancels it or starts it now. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
-its first words. A field that is not known is `null`; a title that is not known is
-empty.
+its first words. `wake` is true for a turn that [Ocean started by
+itself](SESSION_MESSAGES.md#wakes), also while it waits; what such a turn needs from a
+person begins with "Ocean woke this chat". A field that is not known is `null`; a title
+that is not known is empty.
+
+`helpers` has every task that a chat has given to a [helper](#helpers) and that has not
+ended, the oldest first. `chat` is the one that sent it, `session` the helper's own, and
+`doing` says in a few words what it does now. `POST /v1/requests/{id}/cancel` with its
+`id` stops it. A helper is never among what needs a person: its time runs out, and its
+sender is told.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
@@ -1450,14 +1466,15 @@ next key or click, but its question stays until somebody answers it.
 
 In a chat with a person, a long command does not hold up the turn: after two minutes,
 or as soon as a message waits for the turn, it goes on as a numbered job. The agent
-gets its result between two steps or with the next message of the chat. Ocean does not
-start a turn for it. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a
-job.
+gets its result between two steps, or in a turn that Ocean starts by itself when the
+chat is idle; in Zed, which would not show that turn, with your next message. Stop ends that turn like any other, and then the chat rests until you
+write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a job, and
+[Wakes](SESSION_MESSAGES.md#wakes) says when a chat goes on by itself.
 
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
-`/stop` kills all of them when no turn runs. In a chat that waits for its provider, the
-first `/stop` ends only that. Zed and the Surface clients cannot show or
-stop them yet: their Stop ends only the running turn, and the command goes on for up to
+`/stop` kills all of them when no turn runs. In a chat that waits for its provider,
+`/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
+Zed and the Surface clients cannot show or stop them yet: their Stop ends only the running turn, and the command goes on for up to
 six hours. Ask the agent there, or use the terminal or these routes:
 
 ```bash
@@ -1481,6 +1498,42 @@ the result and Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space
 Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
 systemd otherwise kills everything that a service started; launchd leaves them alone.
 A command that is still running when the computer shuts down is `lost`.
+
+### Helpers
+
+In the terminal, Zed and the Surface clients an agent can give a task to a helper: a
+session of its own that works beside the chat and reports back. Ocean then goes on with
+the chat by itself, except in Zed, where the result comes with your next message. The
+tool for it, `session_send`, exists only while an agent is installed that can be one:
+
+```toml
+# <agents root>/reader/agent.toml
+description = "Finds things in the code"
+tools = ["read", "ls", "glob", "grep", "bash"]
+```
+
+**A helper only reads**, whatever its agent lists: no tool that writes, sends something
+out or uses the web. It gets `bash` only with `skip-all` permissions, and there only for
+commands that read. It never has a tool that the chat lacks, and nobody is asked for a
+permission while it works. Each helper is an ordinary use of its model, so it costs like a
+chat, and `/spend` says how much helpers used. The helper of a chat that [stays on your own
+computers](OPERATIONS.md#chats-that-stay-on-your-own-computers) stays there too, so it needs
+a local model, and an agent with `local_only = true` helps only such a chat.
+
+With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
+day for the answer. The chat answers itself or asks you first. The time that the helper
+has for its task stands still meanwhile.
+
+The terminal and the web app show each helper at work in one line below the chat, with
+what it does and a way to stop it: a Stop in the web app, `/stop` with the four characters
+at the end of the line in the terminal. The chat can stop one too, with `session_cancel`.
+Stop ends the helpers with the turn, and `/stop` alone ends them when no turn
+runs. While the chat [waits for a provider](OPERATIONS.md#when-a-provider-stops), `/stop`
+ends only that wait. Once the terminal no longer shows it, `/stop` ends the helpers.
+`GET /v1/messages` lists their tasks: `parent_id` is the message of the chat, which
+is `waiting` meanwhile, and `session_id` the chat of the helper.
+[Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)
+the numbers.
 
 ### Permission decision
 
@@ -1734,7 +1787,7 @@ Repair it, or move it away to start with an empty list.
 
 ### Health/readiness metrics — GET /metrics
 
-`GET /metrics` exposes the daemon's observability surface in Prometheus text exposition format (v0.0.4). Read-only — the scrape never touches the hot agent-turn path or takes a lock. Four metric families:
+`GET /metrics` exposes the daemon's observability surface in Prometheus text exposition format (v0.0.4). The scrape changes nothing and never touches the hot agent-turn path. Each metric has a `# HELP` line; these are the ones to know:
 
 | Metric | Type | Description |
 |---|---|---|
@@ -1742,6 +1795,10 @@ Repair it, or move it away to start with an empty list.
 | `ocean_turns_in_flight` | gauge | Turns currently executing |
 | `ocean_turn_duration_seconds` | histogram | Turn wall-clock latency (cumulative buckets + `_sum`/`_count`) |
 | `ocean_persist_failures_total` | counter | Dropped call-transcript writes (mirrors `GET /health` `persist_failures_total`); `0` is healthy |
+| `ocean_room_database_waiting_seconds{call="read"\|"write"}` | summary | Time that calls waited for the room database (`_sum`/`_count`) |
+| `ocean_room_database_running_seconds{call="read"\|"write"}` | summary | Time that calls used the room database (`_sum`/`_count`) |
+
+If rooms are slow, compare the two last ones: much waiting for `write` means that another change holds the database, much running means that the calls themselves are slow. A call over 100 ms also writes a line to the daemon log that names the code that made it.
 
 Content-Type is `text/plain; version=0.0.4; charset=utf-8`. Sample scrape:
 
