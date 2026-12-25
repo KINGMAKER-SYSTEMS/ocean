@@ -71,7 +71,7 @@ pub enum LoginTarget {
     /// Codex / ChatGPT subscription OAuth.
     Codex(Option<String>),
     /// ChatGPT plan OAuth for the public Responses API.
-    ChatGptPlan,
+    ChatGptPlan(Option<String>),
 }
 
 /// Sibling surface targeted by `/web` or `/desk`. The handoff opens the

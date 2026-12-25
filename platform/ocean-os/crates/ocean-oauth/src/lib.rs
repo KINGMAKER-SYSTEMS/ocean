@@ -12,6 +12,7 @@
 mod logout;
 pub use logout::{logout, LogoutOutcome, RemoteRevocation};
 
+mod account;
 pub mod pkce;
 mod providers;
 mod server;
@@ -27,6 +28,7 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use ocean_providers::ProviderEnv;
 
 use providers::{bind_spec, build_authorize_url, build_block, consts, exchange};
 
@@ -172,9 +174,9 @@ pub struct LoginSession {
     /// back to the provider's public default. Read once at [`begin`] time.
     token_url_override: Option<String>,
     chatgpt: Option<ChatGptLogin>,
-    /// Backup-login label: the credential lands in `<block>#<label>` next to
-    /// the primary block instead of replacing it.
-    account: Option<String>,
+    env: ProviderEnv,
+    /// The auth-file block that the credential lands in.
+    key: String,
 }
 
 struct ChatGptLogin {
@@ -220,7 +222,7 @@ pub fn oauth_block_status(
     provider: OAuthProvider,
     auth_file: Option<PathBuf>,
 ) -> Result<OAuthBlockStatus> {
-    let path = resolve_auth_path(auth_file)?;
+    let (_, path) = login_env(auth_file)?;
     let Some(block) = store::read_block(&path, provider.auth_json_key())? else {
         return Ok(OAuthBlockStatus::default());
     };
@@ -252,15 +254,30 @@ pub fn oauth_block_status(
     })
 }
 
-/// Resolve the Ocean auth file path: an explicit argument wins, otherwise the
-/// configured environment location (`ocean_providers::ProviderEnv`).
-fn resolve_auth_path(auth_file: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = auth_file {
-        return Ok(path);
+/// The logins of this machine and Ocean's auth file. An explicit file stands alone;
+/// otherwise the process environment says where the logins are.
+fn login_env(auth_file: Option<PathBuf>) -> Result<(ProviderEnv, PathBuf)> {
+    let env = match auth_file {
+        Some(path) => ProviderEnv {
+            auth_file: Some(path),
+            ..ProviderEnv::default()
+        },
+        None => ProviderEnv::from_process(),
+    };
+    let path = env.auth_file.clone();
+    let path =
+        path.ok_or_else(|| anyhow!("no Ocean auth file configured (set OCEAN_AUTH_FILE)"))?;
+    Ok((env, path))
+}
+
+/// The auth-file block of the main login of `provider`, or of the backup `account`.
+fn login_key(provider: OAuthProvider, account: Option<&str>) -> Result<String> {
+    let block = provider.auth_json_key();
+    match account {
+        None => Ok(block.to_owned()),
+        Some(label) if valid_account_label(label) => Ok(format!("{block}#{label}")),
+        Some(_) => bail!("invalid account label"),
     }
-    ocean_providers::ProviderEnv::from_process()
-        .auth_file
-        .ok_or_else(|| anyhow!("no Ocean auth file configured (set OCEAN_AUTH_FILE)"))
 }
 
 /// Persist a plain API key for `provider_key` (e.g. `"glm"`, `"deepseek"`) into
@@ -268,7 +285,7 @@ fn resolve_auth_path(auth_file: Option<PathBuf>) -> Result<PathBuf> {
 /// written.
 ///
 /// `auth_file` overrides the configured location; `None` resolves the same way
-/// the OAuth login flows do (`resolve_auth_path`: `OCEAN_AUTH_FILE`, then the
+/// the OAuth login flows do (`login_env`: `OCEAN_AUTH_FILE`, then the
 /// default config path). The key is trimmed and a blank key is rejected. The
 /// write reuses [`store::merge_and_write`] — atomic (temp + rename, 0600) and
 /// every unrelated provider block is preserved. Env vars always win over a
@@ -278,7 +295,7 @@ pub fn store_api_key(provider_key: &str, key: &str, auth_file: Option<PathBuf>) 
     if trimmed.is_empty() {
         bail!("api key for {provider_key} is empty");
     }
-    let path = resolve_auth_path(auth_file)?;
+    let (_, path) = login_env(auth_file)?;
     let block = serde_json::json!({ "api_key": trimmed });
     store::merge_and_write(&path, provider_key, block)?;
     Ok(path)
@@ -295,15 +312,24 @@ fn env_token_url(provider: OAuthProvider) -> Option<String> {
 /// Bind the callback server and build the authorize URL. Does NOT open a
 /// browser — the caller decides how to present [`LoginSession::authorize_url`]
 /// / [`LoginSession::launch_url`].
-pub async fn begin(provider: OAuthProvider, auth_file: Option<PathBuf>) -> Result<LoginSession> {
+///
+/// With `account`, this signs in a backup login of that name (for example `2`),
+/// stored as `<block>#<account>` next to the main one. Ocean moves work to it when
+/// the main login hits its limit, so it must belong to another account.
+pub async fn begin(
+    provider: OAuthProvider,
+    account: Option<&str>,
+    auth_file: Option<PathBuf>,
+) -> Result<LoginSession> {
+    let key = login_key(provider, account)?;
     let pkce_pair = pkce::generate();
     let state = pkce::generate_state();
-    let auth_path = resolve_auth_path(auth_file)?;
+    let (env, auth_path) = login_env(auth_file)?;
     let token_url_override = env_token_url(provider);
 
     let chatgpt = if provider == OAuthProvider::ChatGptPlan {
-        let path = auth_path.clone();
-        let prior = tokio::task::spawn_blocking(move || store::ensure_chatgpt_host(&path))
+        let (path, key) = (auth_path.clone(), key.clone());
+        let prior = tokio::task::spawn_blocking(move || store::ensure_chatgpt_host(&path, &key))
             .await
             .map_err(|_| anyhow!("ChatGPT registration persistence failed"))??;
         let client_id = prior
@@ -366,7 +392,8 @@ pub async fn begin(provider: OAuthProvider, auth_file: Option<PathBuf>) -> Resul
         auth_path,
         token_url_override,
         chatgpt,
-        account: None,
+        env,
+        key,
     })
 }
 
@@ -382,20 +409,6 @@ pub fn valid_account_label(label: &str) -> bool {
 }
 
 impl LoginSession {
-    /// Store this login as a backup account named `label` (for example `2`)
-    /// rather than replacing the provider's main login. Ocean moves work to a
-    /// backup when the main login hits its limit.
-    pub fn as_backup_account(mut self, label: &str) -> Result<Self> {
-        if self.provider == OAuthProvider::ChatGptPlan {
-            bail!("the ChatGPT plan login does not take backup accounts");
-        }
-        if !valid_account_label(label) {
-            bail!("invalid account label");
-        }
-        self.account = Some(label.to_string());
-        Ok(self)
-    }
-
     /// Await the browser callback (300s timeout), exchange the authorization
     /// code for tokens, and persist the credential block. Consumes the session;
     /// the callback server shuts down on return.
@@ -463,13 +476,15 @@ impl LoginSession {
             .await?
         };
         let block = build_block(self.provider, &token);
-        let auth_path = self.auth_path.clone();
-        let provider_key = match &self.account {
-            Some(label) => format!("{}#{label}", self.provider.auth_json_key()),
-            None => self.provider.auth_json_key().to_string(),
-        };
+        let (provider, auth_path) = (self.provider, self.auth_path.clone());
+        let (env, key) = (self.env.clone(), self.key.clone());
         publication
-            .persist(move || store::merge_and_write(&auth_path, &provider_key, block))
+            .persist(move || {
+                let login = block.clone();
+                store::merge_and_write_if(&auth_path, &key, block, |root| {
+                    account::check_backup(&env, provider, root, &key, &login)
+                })
+            })
             .await?;
 
         Ok(LoginOutcome {
@@ -511,31 +526,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn as_backup_account_checks_provider_and_label() {
-        use super::OAuthProvider;
+    async fn every_provider_takes_a_backup_with_a_valid_label() {
+        use super::{begin, OAuthProvider};
 
         let (_dir, path) = fresh();
-        let plan = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
-            .await
-            .unwrap();
-        let error = plan.as_backup_account("work").err().expect("plan refused");
-        assert!(error.to_string().contains("does not take backup accounts"));
-
         let too_long = "a".repeat(33);
         for label in ["", "has space", &too_long, ocean_providers::PRIMARY_ACCOUNT] {
-            let session = super::begin(OAuthProvider::Claude, Some(path.clone()))
-                .await
-                .unwrap();
-            let error = session.as_backup_account(label).err().expect("bad label");
+            let session = begin(OAuthProvider::Claude, Some(label), Some(path.clone())).await;
+            let error = session.err().expect("bad label");
             assert_eq!(error.to_string(), "invalid account label", "{label:?}");
         }
+        assert!(!path.exists());
 
-        let session = super::begin(OAuthProvider::Claude, Some(path))
-            .await
-            .unwrap()
-            .as_backup_account("work-2")
-            .unwrap();
-        assert_eq!(session.account.as_deref(), Some("work-2"));
+        let session = begin(OAuthProvider::Claude, Some("work-2"), Some(path.clone()));
+        assert_eq!(session.await.unwrap().key, "claude-code#work-2");
+
+        // The main login of a ChatGPT plan is no part of the backup's sign-in.
+        let main = serde_json::json!({
+            "client_id": "issued-main", "id_token": "main-id-token",
+            "subject": "main-subject", "ext_agent_host_id": "urn:uuid:host",
+        });
+        super::store::merge_and_write(&path, "openai-chatgpt", main).unwrap();
+        let session = begin(OAuthProvider::ChatGptPlan, Some("2"), Some(path));
+        let session = session.await.unwrap();
+        assert_eq!(session.key, "openai-chatgpt#2");
+        let registration = session.chatgpt.as_ref().unwrap();
+        assert_eq!(registration.host_id, "urn:uuid:host");
+        assert_eq!(registration.expected_subject, None);
+        assert!(!session.authorize_url.contains("main"));
+        assert!(session.authorize_url.contains("dynamic_agent_client"));
     }
 
     #[cfg(unix)]
@@ -700,7 +719,7 @@ mod status_tests {
                 .present
         );
         assert!(
-            !logout(OAuthProvider::Claude, Some(missing.clone()))
+            !logout(OAuthProvider::Claude, None, Some(missing.clone()))
                 .await
                 .unwrap()
                 .removed
@@ -711,7 +730,7 @@ mod status_tests {
             r#"{"claude-code":{"type":"oauth","access":"a"},"deepseek":{"api_key":"k"},"x":1}"#,
         );
         assert!(
-            logout(OAuthProvider::Claude, Some(path.clone()))
+            logout(OAuthProvider::Claude, None, Some(path.clone()))
                 .await
                 .unwrap()
                 .removed
@@ -721,7 +740,7 @@ mod status_tests {
         assert!(root.get("claude-code").is_none());
         assert_eq!(root["deepseek"]["api_key"], "k");
         assert!(
-            !logout(OAuthProvider::Claude, Some(path.clone()))
+            !logout(OAuthProvider::Claude, None, Some(path.clone()))
                 .await
                 .unwrap()
                 .removed
@@ -736,9 +755,29 @@ mod status_tests {
     }
 
     #[tokio::test]
+    async fn logout_with_a_label_removes_that_backup_only() {
+        let (dir, path) = auth_file(
+            r#"{"claude-code":{"access":"a"},"claude-code#2":{"access":"b"},"claude-code#3":{"access":"c"},
+                "openai-chatgpt":{"access":"d"},"openai-chatgpt#2":{"access":"e","client_id":"issued"}}"#,
+        );
+        let sign_out = |provider, label| logout(provider, Some(label), Some(path.clone()));
+        assert!(sign_out(OAuthProvider::Claude, "2").await.unwrap().removed);
+        assert!(!sign_out(OAuthProvider::Claude, "2").await.unwrap().removed);
+        let plan = sign_out(OAuthProvider::ChatGptPlan, "2").await.unwrap();
+        assert!(plan.removed);
+        assert_eq!(plan.remote_revocation, super::RemoteRevocation::NotRequired);
+        assert!(sign_out(OAuthProvider::Claude, "a b").await.is_err());
+        let left: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let left: Vec<_> = left.as_object().unwrap().keys().collect();
+        assert_eq!(left, ["claude-code", "claude-code#3", "openai-chatgpt"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn chatgpt_cancel_restart_and_logout_reuse_registration() {
         let (dir, path) = auth_file(r#"{"deepseek":{"api_key":"synthetic-other"}}"#);
-        let first = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let first = super::begin(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         let first_host = first.chatgpt.as_ref().unwrap().host_id.clone();
@@ -751,7 +790,7 @@ mod status_tests {
                 .present
         );
         drop(first); // cancellation before any callback/exchange
-        let restarted = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let restarted = super::begin(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         assert_eq!(restarted.chatgpt.as_ref().unwrap().host_id, first_host);
@@ -762,7 +801,7 @@ mod status_tests {
             "unexpected_secret":"synthetic-secret"
         })).unwrap();
         // No refresh token: sign out without any network call.
-        let outcome = logout(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let outcome = logout(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         assert!(outcome.removed);
@@ -779,7 +818,7 @@ mod status_tests {
                 .unwrap()
                 .present
         );
-        let returning = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let returning = super::begin(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         let registration = returning.chatgpt.as_ref().unwrap();
@@ -798,7 +837,7 @@ mod status_tests {
     #[tokio::test]
     async fn chatgpt_failed_first_callback_retains_host_identity() {
         let (dir, path) = auth_file("{}");
-        let session = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let session = super::begin(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         let host = session.chatgpt.as_ref().unwrap().host_id.clone();
@@ -813,7 +852,7 @@ mod status_tests {
         let task = tokio::spawn(session.finish());
         let _ = reqwest::get(callback).await.unwrap();
         assert!(task.await.unwrap().is_err());
-        let retry = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let retry = super::begin(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         assert_eq!(retry.chatgpt.as_ref().unwrap().host_id, host);
@@ -826,7 +865,7 @@ mod status_tests {
         let (dir, path) = auth_file(
             r#"{"openai-chatgpt":{"refresh":"synthetic","client_id":"dynamic_agent_client","ext_agent_host_id":"urn:uuid:synthetic"},"openai-codex":{"access":"synthetic-codex"}}"#,
         );
-        let outcome = logout(OAuthProvider::ChatGptPlan, Some(path.clone()))
+        let outcome = logout(OAuthProvider::ChatGptPlan, None, Some(path.clone()))
             .await
             .unwrap();
         assert!(outcome.removed);

@@ -32,12 +32,13 @@ pub(super) async fn models_list(
     let env = state.provider_logins.models_provider_env();
     // A client may require readiness before sending the turn that would renew
     // an expired borrowed login. Refresh before resolving the catalog rows.
-    ocean_agent::ensure_native_claude_fresh(env.clone()).await;
+    ocean_agent::ensure_login_fresh(&env, &ocean_providers::ProviderId::ClaudeCode).await;
     // Per-model readiness (credential visible to THIS daemon process) so a
     // picker can tell the menu apart from what's actually selectable. Additive:
     // entries keep id/provider/label top-level and gain ready/credential_source.
     // Auth-file reads are blocking I/O, so they ride spawn_blocking.
-    let (mut models, mut routes, auth_file, native_status, provider_accounts) =
+    let login_env = env.clone();
+    let (mut models, mut routes, native_status, provider_accounts) =
         tokio::task::spawn_blocking(move || {
             let native_status = [
                 ocean_providers::ProviderId::Grok,
@@ -74,17 +75,8 @@ pub(super) async fn models_list(
                 credential_source: None,
             }));
             routes.extend(antigravity);
-            let provider_accounts = super::provider_auth::provider_account_statuses(
-                &env,
-                &ocean_agent::cooling_accounts(),
-            );
-            (
-                models,
-                routes,
-                env.auth_file,
-                native_status,
-                provider_accounts,
-            )
+            let provider_accounts = super::provider_auth::provider_account_statuses(&env);
+            (models, routes, native_status, provider_accounts)
         })
         .await
         .unwrap_or_default();
@@ -117,12 +109,10 @@ pub(super) async fn models_list(
             routes.push(route);
         }
     }
-    if let Some(auth_file) = auth_file {
-        // The normal turn path refreshes OAuth before resolving a credential.
-        // Model discovery has its own request path, so refresh this block first
-        // or an expired token would hide the model choices that could renew it.
-        ocean_agent::ensure_oauth_provider_fresh(&auth_file, "openai-chatgpt").await;
-    }
+    // The normal turn path refreshes OAuth before resolving a credential.
+    // Model discovery has its own request path, so refresh this block first
+    // or an expired token would hide the model choices that could renew it.
+    ocean_agent::ensure_login_fresh(&login_env, &ocean_providers::ProviderId::OpenAiChatGpt).await;
     // ChatGPT-plan availability is account-specific. A configured OAuth
     // credential alone must not make every bundled GPT route appear usable.
     // Refresh this list whenever the picker is opened, including after account
@@ -309,8 +299,8 @@ fn catalog_picker(
     routes: &mut Vec<ocean_providers::ModelRoute>,
     local: &mut CatalogLocal,
 ) -> serde_json::Value {
-    ocean_providers::RefusalStore::in_config_dir(config_dir)
-        .projection()
+    ocean_providers::HealthStore::in_config_dir(config_dir)
+        .table()
         .apply_catalog(env, models, routes);
     let twins = super::local_model_discovery::catalog_twins(
         &ocean_providers::mesh_peers(env),
@@ -797,7 +787,7 @@ mod tests {
     #[test]
     fn account_catalog_builds_routable_dynamic_models_and_hides_refusals() {
         use ocean_providers::{
-            account_key, ProviderEnv, ProviderId, RefusalObservation, RefusalStore, SecretString,
+            HealthStore, LoginKey, ProviderEnv, ProviderId, RefusalObservation, SecretString,
             UnreadyReason,
         };
 
@@ -812,25 +802,20 @@ mod tests {
             auth_file: Some(auth_file),
             ..ProviderEnv::default()
         };
-        let store = RefusalStore::in_config_dir(dir.path());
-        let account = account_key(
+        let login = LoginKey::new(
             &ProviderId::OpenAiChatGpt,
-            SecretString::new("fixture").as_ref(),
+            &SecretString::new("fixture").unwrap(),
         );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        store
-            .record(
-                &account,
-                Some("gpt-next-preview"),
-                Some(RefusalObservation {
-                    reason: UnreadyReason::NoBalance,
-                    ready_again_at: None,
-                }),
-                now,
-            )
+        let seen = RefusalObservation {
+            reason: UnreadyReason::NoBalance,
+            ready_again_at: None,
+        };
+        HealthStore::in_config_dir(dir.path())
+            .refused(&login, Some("gpt-next-preview"), seen, now)
             .unwrap();
 
         let listed = ["gpt-next-preview", "gpt-next-general"].map(|slug| OpenAiListedModel {

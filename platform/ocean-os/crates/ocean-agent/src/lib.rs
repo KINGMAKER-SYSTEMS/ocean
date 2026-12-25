@@ -18,8 +18,8 @@ use ocean_protocol::{
     AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
 };
 use ocean_providers::{
-    account_key, resolve_provider_config, ProviderConfig, ProviderId, ProviderReadiness,
-    RefusalObservation, RefusalStore, SecretString, UnreadyReason,
+    resolve_provider_config, HealthStore, LoginKey, ProviderConfig, ProviderId, ProviderReadiness,
+    RefusalObservation, SecretString, UnreadyReason,
 };
 // Re-export the model catalogue (and the env snapshot readiness reads from) so
 // the daemon can serve a picker without taking a direct ocean-providers
@@ -47,7 +47,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod account_pool;
-pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
     DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
@@ -65,6 +64,7 @@ pub mod agentdir;
 mod context_record;
 mod durable;
 pub use durable::replace as replace_file;
+mod failover;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -79,13 +79,8 @@ pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERS
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
 mod oauth_refresh;
-pub use oauth_refresh::ensure_native_claude_fresh;
-/// Refresh an expiring provider OAuth block before a provider-specific
-/// operation that does not run through the normal turn lifecycle.
-pub async fn ensure_oauth_provider_fresh(auth_file: &Path, provider_block: &str) {
-    oauth_refresh::ensure_provider_fresh(auth_file, provider_block).await;
-}
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
+pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
@@ -113,15 +108,14 @@ pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
 /// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// An observed refusal is evidence about fallback eligibility, never a probe.
-/// Explicit primary attempts can re-prove service before this bound expires.
-const PROVIDER_REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-
+/// Teaches the health table what `provider` answers. `turn` is false for a title, a
+/// summary or another helper.
 fn readiness_observer(
     config_dir: &Path,
     provider: ProviderId,
+    turn: bool,
 ) -> ocean_protocol::ReadinessObserver {
-    let store = RefusalStore::in_config_dir(config_dir);
+    let store = HealthStore::in_config_dir(config_dir);
     ocean_protocol::ReadinessObserver::new(move |credential, model, observation| {
         let credential = SecretString::new(credential).ok_or_else(|| {
             std::io::Error::new(
@@ -129,39 +123,40 @@ fn readiness_observer(
                 "empty provider credential",
             )
         })?;
-        let account = account_key(&provider, Some(&credential));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let (scope, refusal) = match observation {
-            Some(observation) => {
-                let reason = match observation.reason {
-                    ocean_protocol::ReadinessReason::Unauthenticated => {
-                        UnreadyReason::Unauthenticated
-                    }
-                    ocean_protocol::ReadinessReason::NoBalance => UnreadyReason::NoBalance,
-                    ocean_protocol::ReadinessReason::NoSubscription => {
-                        UnreadyReason::NoSubscription
-                    }
-                    ocean_protocol::ReadinessReason::QuotaExhausted => {
-                        UnreadyReason::QuotaExhausted
-                    }
-                    ocean_protocol::ReadinessReason::RateLimited => UnreadyReason::RateLimited,
-                };
-                (
-                    observation.model_scoped.then_some(model),
-                    Some(RefusalObservation {
-                        reason,
-                        ready_again_at: observation.ready_again_at,
-                    }),
-                )
-            }
-            None => (Some(model), None),
+        let login = LoginKey::new(&provider, &credential);
+        let now = ocean_protocol::now_ms() / 1_000;
+        let Some(observation) = observation else {
+            let learned = if turn {
+                store.succeeded(&login, model, now)
+            } else {
+                store.helper_succeeded(&login, model, now)
+            };
+            return learned.map_err(std::io::Error::other);
         };
-        store
-            .record(&account, scope, refusal, now)
-            .map_err(std::io::Error::other)
+        let reason = match observation.reason {
+            ocean_protocol::ReadinessReason::Unauthenticated => UnreadyReason::Unauthenticated,
+            ocean_protocol::ReadinessReason::NoBalance => UnreadyReason::NoBalance,
+            ocean_protocol::ReadinessReason::NoSubscription => UnreadyReason::NoSubscription,
+            ocean_protocol::ReadinessReason::QuotaExhausted => UnreadyReason::QuotaExhausted,
+            ocean_protocol::ReadinessReason::RateLimited => UnreadyReason::RateLimited,
+        };
+        let seen = RefusalObservation {
+            reason,
+            ready_again_at: observation.ready_again_at,
+        };
+        let model = observation.model_scoped.then_some(model);
+        let refusal = store
+            .refused(&login, model, seen, now)
+            .map_err(std::io::Error::other)?;
+        tracing::warn!(
+            provider = provider.as_str(),
+            model,
+            reason = ?refusal.reason,
+            failures = refusal.failures,
+            rests_secs = refusal.ready_again_at - now,
+            "a provider refused a login, which rests now"
+        );
+        Ok(())
     })
 }
 
@@ -195,49 +190,6 @@ async fn read_reply(
         }
     }
     Ok((text, Usage::default()))
-}
-
-#[derive(Debug, Default)]
-struct ProviderRefusalQuarantine {
-    // Closed provider identifiers bound the map; no credential contents.
-    rejected_at: std::sync::Mutex<HashMap<&'static str, Instant>>,
-}
-
-impl ProviderRefusalQuarantine {
-    fn note_auth_rejected(&self, provider: &ProviderId, now: Instant) {
-        self.lock().insert(provider.as_str(), now);
-    }
-
-    fn clear(&self, provider: &ProviderId) {
-        self.lock().remove(provider.as_str());
-    }
-
-    fn is_quarantined(&self, provider: &ProviderId, now: Instant) -> bool {
-        self.lock()
-            .get(provider.as_str())
-            .is_some_and(|at| now.saturating_duration_since(*at) < PROVIDER_REFUSAL_TTL)
-    }
-
-    fn fallback_candidates(
-        &self,
-        env: &ProviderEnv,
-        failed: &ProviderConfig,
-        now: Instant,
-        fallback: Option<&agentdir::ModelFallback>,
-    ) -> Vec<ProviderConfig> {
-        ocean_providers::turn_fallback_candidates(env, failed, |selection| {
-            fallback.is_none_or(|policy| policy.allows(selection))
-        })
-        .into_iter()
-        .filter(|config| !self.is_quarantined(&config.selection.provider, now))
-        .collect()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Instant>> {
-        self.rejected_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 }
 
 /// Default page size for a collection list (sessions, projects) when a caller
@@ -716,8 +668,6 @@ impl OwnedPlugins {
     }
 }
 
-type LoginRenewal = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
-
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
@@ -768,12 +718,6 @@ pub struct AgentRuntime {
     /// cost, zero behavior change.
     settings: Arc<Settings>,
     turn_hooks: TurnHooks,
-    /// Observed credential refusals affect fallback selection only, shared by
-    /// this runtime's clones but isolated from independently constructed runtimes.
-    provider_quarantine: Arc<ProviderRefusalQuarantine>,
-    /// The latest login renewal that a readiness check began (see
-    /// [`Self::renew_login_for_readiness`]).
-    login_renewal: Arc<std::sync::Mutex<Option<LoginRenewal>>>,
     /// Test-only override for the per-turn environment snapshot used by provider
     /// failover (OCEAN-275). Production always reads the real process env via
     /// [`AgentRuntime::turn_env`]; tests inject a deterministic [`ProviderEnv`]
@@ -795,9 +739,6 @@ pub struct AgentRuntime {
     test_dispatch_status: HashMap<&'static str, u16>,
     #[cfg(test)]
     test_dispatch_attempts: Arc<std::sync::Mutex<Vec<&'static str>>>,
-    /// Deterministic refusal TTL boundary without sleeping or global clock state.
-    #[cfg(test)]
-    test_provider_now: Option<Instant>,
 }
 
 /// Debug-opaque wrapper so the `dyn Provider` test seam doesn't break
@@ -851,6 +792,10 @@ impl AgentRuntime {
     /// [`with_config_dir`](Self::with_config_dir), with settings the caller has
     /// already read.
     pub fn with_settings(config_dir: PathBuf, settings: Settings) -> anyhow::Result<Self> {
+        let health = HealthStore::in_config_dir(&config_dir);
+        if let Err(error) = health.adopt_refusals(ocean_protocol::now_ms() / 1_000) {
+            tracing::warn!(%error, "could not take over the provider refusals of an earlier Ocean");
+        }
         let state = build_state_from_env(&config_dir)?;
         let runtime = Self {
             config_dir: config_dir.clone(),
@@ -870,8 +815,6 @@ impl AgentRuntime {
             titles: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
-            provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
-            login_renewal: Arc::default(),
             #[cfg(test)]
             test_env: None,
             #[cfg(test)]
@@ -882,8 +825,6 @@ impl AgentRuntime {
             test_dispatch_status: HashMap::new(),
             #[cfg(test)]
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
-            #[cfg(test)]
-            test_provider_now: None,
         };
         runtime.migrate_legacy_sessions();
         // Bound on-disk session growth: prune session files past the TTL once
@@ -1262,17 +1203,12 @@ impl AgentRuntime {
     fn turn_env(&self) -> ProviderEnv {
         #[cfg(test)]
         if let Some(env) = &self.test_env {
-            return env.clone();
+            let mut env = env.clone();
+            let config_dir = self.config_dir.display().to_string();
+            env.vars.insert("OCEAN_CONFIG_DIR".into(), config_dir);
+            return env;
         }
         provider_env_for_config_dir(&self.config_dir)
-    }
-
-    fn provider_now(&self) -> Instant {
-        #[cfg(test)]
-        if let Some(now) = self.test_provider_now {
-            return now;
-        }
-        Instant::now()
     }
 
     pub fn backend_name(&self) -> String {
@@ -1280,14 +1216,17 @@ impl AgentRuntime {
     }
 
     pub fn provider_readiness(&self) -> ProviderReadiness {
-        let refusals = RefusalStore::in_config_dir(&self.config_dir).projection();
+        let env = self.turn_env();
         let snapshot = self.snapshot();
         let snapshot = if snapshot.provider_config.hub.is_some() {
-            self.refreshed_global_snapshot(&self.turn_env())
+            self.refreshed_global_snapshot(&env)
         } else {
             snapshot
         };
-        snapshot.provider_config.readiness_with_refusals(&refusals)
+        let health = HealthStore::in_config_dir(&self.config_dir).table();
+        snapshot
+            .provider_config
+            .readiness_with_health(&env, &health)
     }
 
     /// Renew the expired login of the current model, so that readiness does not
@@ -1296,68 +1235,28 @@ impl AgentRuntime {
     /// the updater would refuse every new version.
     ///
     /// Does nothing while the model has a credential, when a login hub serves
-    /// it, or when its provider has no login to renew. Requests share one
-    /// renewal and wait for at most `wait`; a longer one goes on, because
-    /// dropping it after the issuer has answered would lose a rotated refresh
-    /// token.
+    /// it, or when its provider has no login to renew. Waits for at most
+    /// `wait`; a longer renewal goes on, and a later call sees its result.
     pub async fn renew_login_for_readiness(&self, wait: std::time::Duration) {
-        use futures::FutureExt;
         let config = self.snapshot().provider_config;
         if config.hub.is_some() || config.readiness().ok {
             return;
         }
         let provider = config.selection.provider;
-        let blocks = oauth_refresh::login_blocks(&provider);
-        if blocks.is_empty() {
+        if !oauth_refresh::renews(&provider) {
             return;
         }
-        let renewal = {
-            let mut latest = self.login_renewal.lock().unwrap_or_else(|e| e.into_inner());
-            match latest.as_ref().filter(|renewal| renewal.peek().is_none()) {
-                Some(running) => running.clone(),
-                None => {
-                    let renewal = tokio::spawn(self.clone().renew_login(provider, blocks))
-                        .map(|_| ())
-                        .boxed()
-                        .shared();
-                    *latest = Some(renewal.clone());
-                    renewal
-                }
-            }
+        let renewal = async {
+            let env = self.turn_env();
+            oauth_refresh::ensure_login_fresh(&env, &provider).await;
+            let this = self.clone();
+            // Reads the auth file and the keychain.
+            let _ = tokio::task::spawn_blocking(move || {
+                this.refreshed_global_snapshot(&env);
+            })
+            .await;
         };
         let _ = tokio::time::timeout(wait, renewal).await;
-    }
-
-    async fn renew_login(self, provider: ProviderId, blocks: &'static [&'static str]) {
-        let env = self.turn_env();
-        if let Some(auth_file) = &env.auth_file {
-            for block in blocks {
-                oauth_refresh::ensure_provider_fresh(auth_file, block).await;
-            }
-        }
-        if provider == ProviderId::ClaudeCode {
-            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-        }
-        // Reads the auth file and the keychain.
-        let _ = tokio::task::spawn_blocking(move || {
-            self.refreshed_global_snapshot(&env);
-        })
-        .await;
-    }
-
-    /// At shutdown, let a login renewal that is under way save its result, for
-    /// at most `wait`.
-    pub async fn finish_login_renewal(&self, wait: std::time::Duration) {
-        let latest = self
-            .login_renewal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(renewal) = latest {
-            if tokio::time::timeout(wait, renewal).await.is_err() {
-                tracing::warn!("exiting while a login renewal still runs");
-            }
-        }
     }
 
     /// The ordered list of **ready fallback providers** for the current model
@@ -1369,7 +1268,7 @@ impl AgentRuntime {
     /// see at a glance whether failover has anywhere to go — an empty list while
     /// the primary is degraded is the "all providers degraded" condition. Carries
     /// no credentials, only provider/model identifiers.
-    /// Observed 401/403 refusals are filtered until expiry or successful service.
+    /// A provider whose logins all rest after a refusal is left out.
     pub fn fallback_providers(&self) -> Vec<String> {
         let env = self.turn_env();
         let primary = self.snapshot().provider_config;
@@ -1378,8 +1277,7 @@ impl AgentRuntime {
         } else {
             primary
         };
-        self.provider_quarantine
-            .fallback_candidates(&env, &primary, self.provider_now(), None)
+        ocean_providers::turn_fallback_candidates(&env, &[primary], None, false, |_| true)
             .into_iter()
             .map(|cfg| {
                 format!(
@@ -1460,6 +1358,30 @@ impl AgentRuntime {
         Ok(state_from_provider_config(provider_config))
     }
 
+    /// The state for `model_spec`, or for the current model, with a login that does
+    /// not end during the next request. A renewal of this login that another caller
+    /// began is waited for: the old token may not work any more.
+    async fn state_with_fresh_login(
+        &self,
+        model_spec: Option<&str>,
+        env: &ProviderEnv,
+    ) -> anyhow::Result<RuntimeState> {
+        let state = match model_spec {
+            Some(spec) => self.resolve_state_for_model(spec)?,
+            None => self.snapshot(),
+        };
+        let provider = &state.provider_config.selection.provider;
+        oauth_refresh::ensure_login_fresh(env, provider).await;
+        // `/ready` and later turns see the stored state, so it learns of a renewal
+        // also when this turn runs on another model.
+        let global = self.refreshed_global_snapshot(env);
+        match model_spec {
+            Some(spec) if oauth_refresh::renews(provider) => self.resolve_state_for_model(spec),
+            Some(_) => Ok(state),
+            None => Ok(global),
+        }
+    }
+
     /// Whether the current turn resolver can construct this model's wire route.
     /// This does not mutate selection, contact the provider, or prove readiness
     /// or entitlement. Callers must leave actual turn resolution to `prompt`.
@@ -1477,11 +1399,35 @@ impl AgentRuntime {
             .then(|| format!("{}/{}", selection.provider.as_str(), selection.model))
     }
 
+    /// The logins of a direct route, when there are several or a token can end.
+    fn account_pool(
+        &self,
+        snapshot: &RuntimeState,
+        events: Option<mpsc::WeakUnboundedSender<AgentEvent>>,
+        session_id: Option<String>,
+    ) -> Option<account_pool::AccountPoolProvider> {
+        if snapshot.model.api == "native-cli" || snapshot.provider_config.hub.is_some() {
+            return None;
+        }
+        let provider = &snapshot.provider_config.selection.provider;
+        let env = self.turn_env();
+        let accounts = ocean_providers::provider_accounts(&env, provider);
+        account_pool::AccountPoolProvider::for_turn(
+            env,
+            provider,
+            &snapshot.model.id,
+            accounts,
+            HealthStore::in_config_dir(&self.config_dir),
+            events,
+            session_id,
+        )
+    }
+
     /// One-shot, single-completion call against an arbitrary model alias on a
     /// FRESH context — no session, no history, no tools, no agent loop. Resolves
     /// `model_spec` through the same provider-config machinery as a real turn
-    /// ([`resolve_state_for_model`]), makes ONE `stream_simple` call with the
-    /// given system + user text, and returns the collected assistant text plus
+    /// ([`resolve_state_for_model`]), makes ONE call with the login that can answer
+    /// and the given system + user text, and returns the collected assistant text plus
     /// the resolved model id (for attribution).
     ///
     /// This is the seam the daemon's advisor observer runs on: it deliberately
@@ -1495,7 +1441,9 @@ impl AgentRuntime {
         system_prompt: &str,
         user_text: &str,
     ) -> anyhow::Result<(String, String)> {
-        let state = self.resolve_state_for_model(model_spec)?;
+        let state = self
+            .state_with_fresh_login(Some(model_spec), &self.turn_env())
+            .await?;
         if state.provider_config.hub.is_some() {
             if let Some(reason) = Self::preflight_error_for(&state) {
                 anyhow::bail!("{reason}");
@@ -1509,9 +1457,24 @@ impl AgentRuntime {
             tool_choice: ocean_protocol::ToolChoice::Auto,
         };
         let options = self.request_options(&state);
-        let stream = ocean_protocol::stream_simple(&state.model, &ctx, &options).await?;
+        let stream = self.stream_once(&state, &ctx, &options).await?;
         let (text, _usage) = read_reply(stream).await?;
         Ok((text, state.model.id))
+    }
+
+    /// Send one request outside the agent loop, with the login that can answer.
+    async fn stream_once(
+        &self,
+        state: &RuntimeState,
+        ctx: &ocean_protocol::Context,
+        options: &ocean_protocol::StreamOptions,
+    ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+        use ocean_protocol::Provider as _;
+
+        match self.account_pool(state, None, None) {
+            Some(pool) => pool.stream(&state.model, ctx, options).await,
+            None => ocean_protocol::stream_simple(&state.model, ctx, options).await,
+        }
     }
 
     /// The address and credentials of a request outside the agent loop.
@@ -1520,7 +1483,11 @@ impl AgentRuntime {
         let mut options = ocean_protocol::StreamOptions {
             api_key: state.api_key.clone(),
             readiness_provider: Some(provider.as_str().into()),
-            readiness_observer: Some(readiness_observer(&self.config_dir, provider.clone())),
+            readiness_observer: Some(readiness_observer(
+                &self.config_dir,
+                provider.clone(),
+                false,
+            )),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
             auth: AuthMethod::of(state.provider_config.credential.as_ref()),
@@ -1631,14 +1598,10 @@ impl AgentRuntime {
             tool_activity: String::new(),
         };
 
-        // Keep OAuth subscription tokens fresh BEFORE credential resolution
-        // reads auth.json — an expired claude-code/codex block used to
-        // hard-fail the turn as "missing credential" until the user re-ran the
-        // vendor CLI's login. Cheap no-op when everything is fresh;
-        // single-flight + per-block cooldown inside; never errors the turn.
-        if let Some(auth_file) = self.turn_env().auth_file.clone() {
-            oauth_refresh::ensure_fresh(&auth_file).await;
-        }
+        // One environment for the whole failover decision (selection and
+        // connect-failure), read once per turn.
+        let env = self.turn_env();
+        oauth_refresh::begin_all(&env).await;
 
         // Resolve the EFFECTIVE turn state before any readiness/dispatch check
         // (OCEAN-36 + Codex). When the turn pins a per-session `model_id`, the
@@ -1648,95 +1611,48 @@ impl AgentRuntime {
         // model is no longer rejected because the *global* model is degraded, and
         // an ACP turn pinned to a real model is never silently routed through a
         // global `fake-ok`. A bad alias fails the turn cleanly, without accepting a user message.
-        let turn_state = match control.model_id.as_deref() {
+        // An agent runs on its own model or says why it cannot.
+        let pinned = control.model_id.as_deref();
+        let model_spec = pinned.or(control.agent_model.as_deref());
+        let turn_snapshot = match self.state_with_fresh_login(model_spec, &env).await {
+            Ok(state) => state,
             // Explicit per-request model: fail HARD on a bad alias — the operator
             // pinned it, so surface the error rather than silently substituting.
-            Some(model_spec) => match self.resolve_state_for_model(model_spec) {
-                Ok(state) => Some(state),
-                Err(e) => {
-                    return PromptResponse {
-                        request_id: Some(request_id),
-                        ok: false,
-                        session_id: req.session_id,
-                        code: Some(400),
-                        stop_reason: "invalid_request".into(),
-                        model_rounds: 0,
-                        wall_ms: start.elapsed().as_millis() as u64,
-                        stdout: String::new(),
-                        terminal_error: None,
-                        stderr: e.to_string(),
-                        cwd,
-                        usage: TokenUsage::default(),
-                        tool_activity: String::new(),
-                    };
-                }
-            },
-            // An unresolved package model uses the global model only under
-            // the legacy, unrestricted policy.
-            None => match control.agent_model.as_deref() {
-                Some(model_spec) => match self.resolve_state_for_model(model_spec) {
-                    Ok(state) => Some(state),
-                    Err(e) => {
-                        if control.fallback_policy().is_some() {
-                            return provider_unavailable(e.to_string());
-                        }
-                        tracing::warn!(
-                            agent_model = %model_spec,
-                            error = %e,
-                            "agent's declared model did not resolve; using the global model"
-                        );
-                        None
-                    }
-                },
-                None => None,
-            },
-        };
-        // Resolve the environment ONCE for the whole failover decision (selection
-        // + connect-failure), so the fallback list is computed against a single
-        // consistent snapshot and the process env is read once per turn.
-        let env = self.turn_env();
-
-        // The global model's credential is re-read from `env` here rather than
-        // taken from the stored snapshot: `ensure_fresh` above may have just
-        // rewritten auth.json, and the snapshot is what the stream would
-        // otherwise send (see `refreshed_global_snapshot`).
-        let global_snapshot = self.refreshed_global_snapshot(&env);
-        let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
-        let primary = &turn_snapshot.provider_config.selection;
-        if primary.provider == ProviderId::ClaudeCode
-            || (!turn_snapshot.provider_config.readiness().ok
-                && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
-                    control.permits_fallback(selection)
-                })
-                && !self
-                    .provider_quarantine
-                    .is_quarantined(&ProviderId::ClaudeCode, self.provider_now()))
-        {
-            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-            // Re-resolve this exact route, including request/agent overrides.
-            if let Ok(fresh) = self.resolve_state_for_model(&turn_snapshot.backend_name) {
-                turn_snapshot = fresh;
+            Err(e) if pinned.is_some() => {
+                return PromptResponse {
+                    request_id: Some(request_id),
+                    ok: false,
+                    session_id: req.session_id,
+                    code: Some(400),
+                    stop_reason: "invalid_request".into(),
+                    model_rounds: 0,
+                    wall_ms: start.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    terminal_error: None,
+                    stderr: e.to_string(),
+                    cwd,
+                    usage: TokenUsage::default(),
+                    tool_activity: String::new(),
+                };
             }
-            self.refreshed_global_snapshot(&env);
+            Err(e) => return provider_unavailable(e.to_string()),
+        };
+        let primary = &turn_snapshot.provider_config;
+        let ready = primary.readiness().ok;
+        let chat_route = (!ready).then(|| self.chat_route(lease.id)).flatten();
+        if !ready {
+            let tried = std::slice::from_ref(primary);
+            failover::renew_stand_ins(&env, tried, &control, chat_route.as_deref()).await;
         }
 
-        // Selection-time failover (OCEAN-275). If the EFFECTIVE provider for this
-        // turn is not ready (degraded / missing credential), route to a ready
-        // alternate BEFORE the turn starts — the fully-safe failover point, since
-        // nothing has run yet. `resolve_turn_state_with_failover` returns the
-        // alternate's state (logging `primary degraded → routed to alternate`), or
-        // — when no alternate is ready — a clear "all providers degraded" error
-        // rather than the bare single-provider preflight message. A ready primary
-        // passes straight through untouched.
-        let requested_model = turn_snapshot.provider_config.selection.model.clone();
-        let requested_provider = turn_snapshot.provider_config.selection.provider.clone();
+        // Selection-time failover (OCEAN-275): a provider that is not ready is
+        // replaced before the turn starts, when nothing has run yet.
+        let requested = turn_snapshot.provider_config.clone();
         let effective = match Self::resolve_turn_state_with_failover(
             turn_snapshot,
             &env,
-            &self.provider_quarantine,
-            self.provider_now(),
             &control,
-            &cwd,
+            chat_route.as_deref(),
         ) {
             Ok(state) => state,
             Err(error) => return provider_unavailable(error),
@@ -1821,40 +1737,30 @@ impl AgentRuntime {
         // alone: a same-model fallback through a DIFFERENT provider (e.g.
         // claude-code/claude-opus-5-5 → anthropic/claude-opus-5-5 via
         // OCEAN_PROVIDER_FALLBACK) is just as much a reroute.
-        let effective_selection = &effective.provider_config.selection;
-        if effective_selection.provider != requested_provider
-            || effective_selection.model != requested_model
+        let mut tried = Vec::new();
+        let to = &effective.provider_config.selection;
+        if (&to.provider, &to.model) != (&requested.selection.provider, &requested.selection.model)
         {
-            let reason = "provider degraded at selection (missing credential or not ready)";
-            control.requested_model = Some(requested_model.clone());
-            control.requested_provider = Some(requested_provider.as_str().to_string());
-            control.reroute_reason = Some(reason.to_string());
-            if let Some(sink) = control.event_sink.as_ref() {
-                let _ = sink.send(AgentEvent::ModelRerouted {
-                    session_id: req.session_id.map(|s| s.to_string()),
-                    requested: reroute_event_route(
-                        &requested_model,
-                        requested_provider.as_str(),
-                        &effective_selection.model,
-                    ),
-                    effective: reroute_event_route(
-                        &effective_selection.model,
-                        effective_selection.provider.as_str(),
-                        &requested_model,
-                    ),
-                    reason: reason.into(),
-                });
-            }
+            control.note_reroute(
+                req.session_id,
+                &requested.selection,
+                to,
+                "provider degraded at selection (missing credential or not ready)",
+            );
+            tried.push(requested);
         }
 
-        // Run the turn against the effective provider; on a pre-stream
-        // connect-failure with a transient/availability error, fail over once to
-        // the next ready alternate (bounded — see `run_turn_with_failover`). This
-        // never fails over mid-stream: the moment any output streamed, the attempt
-        // is final.
         let mut failure = FailedTurnOutput::default();
         let result = self
-            .run_turn_with_failover(req.clone(), control, effective, &env, lease, &mut failure)
+            .run_turn_with_failover(
+                req.clone(),
+                control,
+                effective,
+                tried,
+                &env,
+                lease,
+                &mut failure,
+            )
             .await;
 
         let response = match result {
@@ -1916,315 +1822,6 @@ impl AgentRuntime {
             tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
         }
         response
-    }
-
-    /// Selection-time provider failover (OCEAN-275).
-    ///
-    /// Given the effective per-turn state, returns a state whose provider is
-    /// *ready* to serve the turn:
-    /// - if the requested provider is already ready, returns it unchanged;
-    /// - otherwise resolves the highest-priority ready *alternate* that
-    ///   passes native dispatch controls, logs the reroute, and returns its state;
-    /// - if no alternate is ready, returns `Err(message)` describing that **all**
-    ///   providers are degraded — a clear failure instead of a silent hang or a
-    ///   bare single-provider preflight error.
-    ///
-    /// This is the fully-safe failover point: it runs before any turn work, so
-    /// swapping providers here can never replay output or side effects.
-    ///
-    /// `env` is the process-environment snapshot resolved once per turn; the
-    /// fallback candidates are drawn from it so credentials line up with the
-    /// primary's. Taking it as a parameter (rather than reading the process env
-    /// here) keeps the policy deterministic and unit-testable. Refusal memory
-    /// filters alternates only; an explicit ready primary may re-prove service.
-    fn resolve_turn_state_with_failover(
-        requested: RuntimeState,
-        env: &ProviderEnv,
-        quarantine: &ProviderRefusalQuarantine,
-        now: Instant,
-        control: &PromptControl,
-        cwd: &str,
-    ) -> Result<RuntimeState, String> {
-        // Ready primary → use it as-is. This is the overwhelmingly common path
-        // and adds only a readiness check (no env re-resolution).
-        let Some(primary_detail) = Self::preflight_error_for(&requested) else {
-            return Ok(requested);
-        };
-
-        // Primary is degraded. Look for a ready alternate, resolved from the same
-        // environment the primary used (so credentials line up).
-        let primary = requested.provider_config.selection.provider.clone();
-        let primary_model = requested.provider_config.selection.model.clone();
-        let candidates = quarantine.fallback_candidates(
-            env,
-            &requested.provider_config,
-            now,
-            control.fallback_policy(),
-        );
-        match compatible_fallback(candidates, control, cwd) {
-            Some(alt_state) => {
-                tracing::warn!(
-                    primary_provider = primary.as_str(),
-                    primary_model = %primary_model,
-                    fallback_provider =
-                        alt_state.provider_config.selection.provider.as_str(),
-                    fallback_model = %alt_state.provider_config.selection.model,
-                    "provider degraded at selection; routing turn to ready fallback provider"
-                );
-                Ok(alt_state)
-            }
-            None => {
-                if control.exact_model {
-                    return Err(primary_detail);
-                }
-                if let Some(fallback) = &control.agent_fallback {
-                    return Err(fallback.unavailable(&primary_model, &primary_detail));
-                }
-                Err(format!(
-                    "all providers degraded: {primary_detail}. No compatible ready fallback provider \
-                     is configured (set credentials for an alternate, or configure \
-                     {} to point at a ready one).",
-                    ocean_providers::ENV_PROVIDER_FALLBACK
-                ))
-            }
-        }
-    }
-
-    /// Run one turn against `state`, failing over once to the next ready
-    /// alternate on a **pre-stream** availability failure (OCEAN-275).
-    ///
-    /// Bounded and safe:
-    /// - the primary attempt runs first;
-    /// - failover is attempted only when [`failover_eligible`] is true — i.e. the
-    ///   attempt streamed *no* output (so no model output / tool side effect can
-    ///   be replayed) **and** the error is transient/availability. A mid-stream
-    ///   failure, a user/content error, or a cancellation is returned as-is;
-    /// - at most ONE alternate is tried (the highest-priority ready provider
-    ///   compatible with native dispatch controls), so failover can never fan out or
-    ///   loop. If the alternate also fails, its error is returned.
-    ///
-    /// Unwrap the internal [`TurnFailure`] and keep the underlying error type
-    /// when adding terminal context, so status mapping still sees `AgentError`.
-    ///
-    /// `env` is the same per-turn environment snapshot used for selection-time
-    /// failover, so the connect-failure fallback draws from the identical
-    /// candidate list.
-    ///
-    /// On `Err`, `failure` holds output and usage from the failed attempt, including what was already
-    /// billed for (the rounds it completed and checkpointed); it stays zero
-    /// when the attempt failed before any round finished.
-    async fn run_turn_with_failover(
-        &self,
-        mut req: PromptRequest,
-        mut control: PromptControl,
-        state: RuntimeState,
-        env: &ProviderEnv,
-        lease: &SessionOperationLease,
-        failure: &mut FailedTurnOutput,
-    ) -> anyhow::Result<TurnOutcome> {
-        // Pin an implicit new session once for the whole primary+fallback
-        // attempt. Otherwise each dispatch mints independently, orphaning the
-        // primary's durable accepted-user checkpoint on pre-stream failover.
-        if req.session_id.is_none() {
-            req.session_id = Some(lease.id);
-            req.create_if_missing = true;
-        }
-        failure.session_id = req.session_id;
-
-        let session_id = req
-            .session_id
-            .expect("run_turn_with_failover pins a session id");
-        // One serialization guard owns the entire primary → optional fallback
-        // transaction. Releasing it between attempts would let another turn
-        // append after the primary's accepted-user checkpoint, so the fallback
-        // could reuse the wrong row or fail its invariant check.
-        anyhow::ensure!(
-            lease.session_id() == session_id,
-            "session operation lease does not match prompt session"
-        );
-
-        let attempted_provider = state.provider_config.selection.provider.clone();
-        let (turn, effective_state) = match self
-            .dispatch_turn(req.clone(), control.clone(), &state, false)
-            .await
-        {
-            Ok(turn) => {
-                self.provider_quarantine.clear(&attempted_provider);
-                (turn, state)
-            }
-            Err(e) => {
-                // Auth refusal is not availability, so record before that gate.
-                self.note_auth_rejection(&e, &attempted_provider);
-                if !failover_eligible(&e) {
-                    // Mid-stream, user-error, or non-availability — final. Unwrap
-                    // any TurnFailure wrapper so the caller sees the bare error.
-                    let refusal = !control.exact_model
-                        && control.agent_fallback.is_some()
-                        && e.downcast_ref::<TurnFailure>()
-                            .is_some_and(|turn| !turn.streamed_output)
-                        && auth_rejection_status(&e).is_some();
-                    let error = take_turn_failure(e, failure);
-                    return if refusal {
-                        let model = &state.provider_config.selection.model;
-                        Err(error.context(control.with_requested_model_error(format!(
-                            "{model} is not available (provider refused login)"
-                        ))))
-                    } else {
-                        Err(error)
-                    };
-                }
-                // A ready unrelated primary never waits on Claude's issuer.
-                if ocean_providers::has_claude_fallback_matching(
-                    env,
-                    &state.provider_config.selection,
-                    |selection| control.permits_fallback(selection),
-                ) && !self
-                    .provider_quarantine
-                    .is_quarantined(&ProviderId::ClaudeCode, self.provider_now())
-                {
-                    oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
-                }
-                // Pre-stream availability failure: try ONE ready alternate.
-                let candidates = self.provider_quarantine.fallback_candidates(
-                    env,
-                    &state.provider_config,
-                    self.provider_now(),
-                    control.fallback_policy(),
-                );
-                let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
-                    let reason = reroute_reason_for(&e);
-                    let error = take_turn_failure(e, failure);
-                    return if control.exact_model {
-                        Err(error)
-                    } else if let Some(fallback) = &control.agent_fallback {
-                        let model = &state.provider_config.selection.model;
-                        Err(error.context(
-                            control.with_requested_model_error(fallback.unavailable(model, reason)),
-                        ))
-                    } else if attempted_provider == ProviderId::Mesh {
-                        Err(error.context("The mesh model is not answering."))
-                    } else {
-                        Err(error)
-                    };
-                };
-                tracing::warn!(
-                    primary_provider = attempted_provider.as_str(),
-                    fallback_provider =
-                        alt_state.provider_config.selection.provider.as_str(),
-                    fallback_model = %alt_state.provider_config.selection.model,
-                    reason = reroute_reason_for(&e),
-                    error = %e,
-                    "provider call failed before streaming; failing over to ready alternate"
-                );
-                // OCEAN-275 honesty: announce the reroute on the event stream —
-                // this is the path a 429'd/suspended provider takes, and it used
-                // to swap models with zero operator-visible signal. The reason
-                // is a FIXED class (rate limited / server error / connection
-                // failed), never the raw provider error body, which can carry
-                // upstream response content and credentials into durable storage.
-                // Also record it on the session so a later session read shows
-                // the requested model did not run.
-                let reason = reroute_reason_for(&e).to_string();
-                // Preserve the operator's ORIGINAL request across a second-stage
-                // (pre-stream) reroute: if selection-time failover already
-                // recorded A→B and B now fails pre-stream, keep A — never
-                // overwrite it with B and lose what the operator asked for.
-                if control.requested_model.is_none() {
-                    control.requested_model = Some(state.provider_config.selection.model.clone());
-                    control.requested_provider = Some(
-                        state
-                            .provider_config
-                            .selection
-                            .provider
-                            .as_str()
-                            .to_string(),
-                    );
-                }
-                control.reroute_reason = Some(reason.clone());
-                if let Some(sink) = control.event_sink.as_ref() {
-                    // Same route-pair notion as the selection-time site: the
-                    // alternate always differs in provider, but the MODEL ids
-                    // can be identical — qualify both strings then, so the
-                    // event never reads as a no-op.
-                    let alt_selection = &alt_state.provider_config.selection;
-                    let requested_model_str = control
-                        .requested_model
-                        .clone()
-                        .unwrap_or_else(|| state.provider_config.selection.model.clone());
-                    let requested_provider_str =
-                        control.requested_provider.clone().unwrap_or_else(|| {
-                            state
-                                .provider_config
-                                .selection
-                                .provider
-                                .as_str()
-                                .to_string()
-                        });
-                    let _ = sink.send(AgentEvent::ModelRerouted {
-                        session_id: req.session_id.map(|s| s.to_string()),
-                        requested: reroute_event_route(
-                            &requested_model_str,
-                            &requested_provider_str,
-                            &alt_selection.model,
-                        ),
-                        effective: reroute_event_route(
-                            &alt_selection.model,
-                            alt_selection.provider.as_str(),
-                            &requested_model_str,
-                        ),
-                        reason,
-                    });
-                }
-                // Single bounded retry on the alternate. Whatever it returns is
-                // final (success or failure) — no further fan-out.
-                // The primary already persisted the accepted user row. Reuse
-                // it rather than appending the same prompt a second time.
-                let alt_provider = alt_state.provider_config.selection.provider.clone();
-                // The primary never streamed, so it made no tool call whose
-                // activity a review would need; only the attempt that ran
-                // contributes to the advisor's view.
-                let turn = match self
-                    .dispatch_turn(req.clone(), control.clone(), &alt_state, true)
-                    .await
-                {
-                    Ok(turn) => {
-                        self.provider_quarantine.clear(&alt_provider);
-                        turn
-                    }
-                    Err(error) => {
-                        self.note_auth_rejection(&error, &alt_provider);
-                        return Err(take_turn_failure(error, failure));
-                    }
-                };
-                (turn, alt_state)
-            }
-        };
-
-        // Stop hooks (the ocean-hooks seam): the turn completed and persisted;
-        // before releasing it, give configured `[[hooks.Stop]]` subprocesses a
-        // chance to block the stop and continue the session with new input —
-        // the generic "reply before you sleep" engagement gate external
-        // channels (stitchpad pads, review queues, notifiers) plug into
-        // without Ocean core knowing them. Still under the session lock, so
-        // continuation turns are part of this turn's transaction. No hooks
-        // configured → zero cost, identical behavior.
-        Ok(self
-            .run_stop_hook_continuations(turn, &req, &control, &effective_state)
-            .await)
-    }
-
-    fn note_auth_rejection(&self, error: &anyhow::Error, provider: &ProviderId) {
-        let Some(status) = auth_rejection_status(error) else {
-            return;
-        };
-        tracing::warn!(
-            provider = provider.as_str(),
-            status,
-            ttl_secs = PROVIDER_REFUSAL_TTL.as_secs(),
-            "provider refused credentials; temporarily suppressing fallback target"
-        );
-        self.provider_quarantine
-            .note_auth_rejected(provider, self.provider_now());
     }
 
     /// Fire `Stop` hooks for a just-completed turn and run bounded continuation
@@ -2308,7 +1905,7 @@ impl AgentRuntime {
             // Continuations fire the hooks with `stop_hook_active: true`.
             stop_hook_active = true;
             match self
-                .dispatch_turn(follow, control.clone(), state, false)
+                .dispatch_turn(follow, control.clone(), state, None)
                 .await
             {
                 Ok((
@@ -2363,16 +1960,16 @@ impl AgentRuntime {
         )
     }
 
-    /// Dispatch a single turn to the fake echo path or the real agent loop,
-    /// exactly as the pre-failover `prompt` did. Factored out so
-    /// [`Self::run_turn_with_failover`] can invoke it for both the primary and
-    /// the fallback provider without duplicating the fake-vs-real branching.
-    /// Dispatch one provider attempt. The caller holds the session's turn lock
-    /// across the complete primary/fallback transaction.
+    /// Dispatch one provider attempt to the fake echo path or the real agent loop.
+    /// The caller holds the session's turn lock across all attempts of the turn.
     ///
-    /// The last element is the attempt's [`advisor_activity::AdvisorActivityView`]:
-    /// a bounded projection of the tool calls this attempt made, read from the
-    /// rows the attempt itself added to the transcript. It is the only thing the
+    /// `carried` is what the attempts before this one did, when the turn goes on
+    /// after them: its request is accepted and its finished rounds are saved. The
+    /// result covers the whole turn.
+    ///
+    /// The last element is the turn's [`advisor_activity::AdvisorActivityView`]:
+    /// a bounded projection of the tool calls this turn made, read from the
+    /// rows the turn itself added to the transcript. It is the only thing the
     /// daemon's advisor learns about tool activity from; the attempt re-opens no
     /// permission decision and hands nothing onward but this read-only view.
     async fn dispatch_turn(
@@ -2380,7 +1977,7 @@ impl AgentRuntime {
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
-        reuse_accepted_user: bool,
+        carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
@@ -2403,8 +2000,7 @@ impl AgentRuntime {
             && (snapshot.model.id == ocean_runtime::FAKE_TOOL_MODEL
                 || snapshot.model.id == ocean_runtime::FAKE_SURFACE_MODEL);
         if is_fake && !is_fake_real_loop {
-            self.run_fake_prompt(req, control, snapshot, reuse_accepted_user)
-                .await
+            self.run_fake_prompt(req, control, snapshot, carried).await
         } else {
             let mut snapshot = snapshot.clone();
             let env = self.turn_env();
@@ -2429,8 +2025,7 @@ impl AgentRuntime {
                 () = snapshot.refresh_model_facts(&env, WindowLookup::Load) => {}
                 never = loading => match never {},
             }
-            self.run_prompt(req, control, &snapshot, reuse_accepted_user)
-                .await
+            self.run_prompt(req, control, &snapshot, carried).await
         }
     }
 
@@ -3244,6 +2839,13 @@ impl AgentRuntime {
             .into(),
         );
         session.last_turn_error = result.saved_failure();
+        if let (true, Some(provider), Some(model)) = (
+            result.ok,
+            &session.effective_provider,
+            &session.effective_model,
+        ) {
+            session.finished_route = Some(format!("{provider}/{model}"));
+        }
         session.last_turn_model_rounds = Some(result.model_rounds);
         let title = (result.ok && self.writes_titles())
             .then(|| session::TitleCall::due(&mut session))
@@ -3320,7 +2922,7 @@ impl AgentRuntime {
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
-        use ocean_protocol::{stream_simple, AssistantMessageEvent, Context};
+        use ocean_protocol::{AssistantMessageEvent, Context};
         let start = std::time::Instant::now();
         let fail = |stderr: String, start: &std::time::Instant| ocean_core::CompactResponse {
             ok: false,
@@ -3336,15 +2938,15 @@ impl AgentRuntime {
             return Ok(fail("session not found".into(), &start));
         };
 
-        let mut snapshot = self.snapshot();
         let config = SessionModelConfig::from_session(session.clone());
-        if config.is_session_pinned(&snapshot.model.id) {
-            snapshot = match self.resolve_state_for_model(&config.model_spec()) {
-                Ok(state) => state,
-                Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
-            };
-        }
+        let pinned = config.is_session_pinned(&self.snapshot().model.id);
+        let model_spec = pinned.then(|| config.model_spec());
         let env = self.turn_env();
+        let snapshot = self.state_with_fresh_login(model_spec.as_deref(), &env);
+        let mut snapshot = match snapshot.await {
+            Ok(state) => state,
+            Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
+        };
         snapshot.refresh_model_facts(&env, WindowLookup::Ask).await;
 
         // Protected window FIRST: if a summary would stand for nothing but an
@@ -3482,10 +3084,10 @@ impl AgentRuntime {
             #[cfg(test)]
             let stream_res = match self.test_compact_provider.as_ref() {
                 Some(provider) => provider.0.stream(&model, &ctx, &options).await,
-                None => stream_simple(&model, &ctx, &options).await,
+                None => self.stream_once(&snapshot, &ctx, &options).await,
             };
             #[cfg(not(test))]
-            let stream_res = stream_simple(&model, &ctx, &options).await;
+            let stream_res = self.stream_once(&snapshot, &ctx, &options).await;
 
             let mut stream = match stream_res {
                 Ok(stream) => stream,
@@ -3664,7 +3266,7 @@ impl AgentRuntime {
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
-        reuse_accepted_user: bool,
+        carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
@@ -3759,15 +3361,13 @@ impl AgentRuntime {
 
         // Everything past this index is this turn's; the advisor's view reads
         // only that slice, so no earlier turn's tool calls leak in.
-        let turn_start = session.messages.len();
-        if reuse_accepted_user {
-            anyhow::ensure!(
-                matches!(session.messages.last(), Some(Message::User { .. })),
-                "fallback session is missing its accepted user turn"
-            );
-        } else {
-            session.messages.push(Message::user_text(req.prompt));
-        }
+        let turn_start = match carried {
+            Some(_) => session.turn_start()?,
+            None => {
+                session.messages.push(Message::user_text(req.prompt));
+                session.messages.len()
+            }
+        };
         session.mark_request_accepted();
         session::save(&self.config_dir, &session)?;
         // OCEAN-127: emit the assistant text as a streaming delta, exactly like
@@ -3802,7 +3402,7 @@ impl AgentRuntime {
         // First user turn names the session (see `run_prompt`): adopt the
         // daemon-supplied pre-composition prompt as the label so the fake path
         // labels sessions identically to the real one.
-        if !reuse_accepted_user {
+        if carried.is_none() {
             if let Some(title) = control.display_title.as_deref() {
                 session.ensure_title(title);
             }
@@ -3812,15 +3412,15 @@ impl AgentRuntime {
         session::save(&self.config_dir, &session)?;
 
         // The fake provider does no real inference; report zero usage. It runs
-        // the real loop's transcript shape but makes no tool call, so the
-        // advisor's view of it is empty.
+        // the real loop's transcript shape but makes no tool call.
+        let earlier = carried.cloned().unwrap_or_default();
         Ok((
             session.id,
-            stdout,
-            String::new(),
-            TokenUsage::default(),
+            earlier.stdout + &stdout,
+            earlier.stderr,
+            earlier.usage,
             "completed",
-            1,
+            earlier.model_rounds + 1,
             advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
         ))
     }
@@ -3838,7 +3438,7 @@ impl AgentRuntime {
         mut req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
-        reuse_accepted_user: bool,
+        carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
@@ -3995,7 +3595,7 @@ impl AgentRuntime {
         // keeps the message, and the goal in it, that was already accepted. What
         // an undo changed since the last turn comes next, once. Where the turn
         // works comes last, on every turn: any older message can be hidden.
-        let notes = if reuse_accepted_user {
+        let notes = if carried.is_some() {
             String::new()
         } else {
             session.next_goal_block() + &session.next_undone_block() + &session.workspace_line()
@@ -4014,12 +3614,7 @@ impl AgentRuntime {
         // First user message of the turn: prompt text plus any attached images
         // as `Content::Image` blocks (OCEAN-115). No images → plain-text message,
         // identical to the prior `Message::user_text` path.
-        if reuse_accepted_user {
-            anyhow::ensure!(
-                matches!(session.messages.last(), Some(Message::User { .. })),
-                "fallback session is missing its accepted user turn"
-            );
-        } else {
+        if carried.is_none() {
             // Scaling a large photo down is too slow for the async threads.
             let images = req.images.clone();
             let message = tokio::task::spawn_blocking(move || {
@@ -4032,11 +3627,11 @@ impl AgentRuntime {
         // First user turn of a fresh session names it: adopt the daemon-supplied
         // display title (the pre-composition prompt) as the session label, before
         // the first durable save so the switcher shows it immediately. Only on a
-        // genuine new user turn (`reuse_accepted_user` replays an already-accepted
-        // one) and only when unset, so resumes never relabel. `ensure_title` is a
-        // no-op when the daemon supplied no title (direct callers), leaving the
-        // read-side derivation in charge.
-        if !reuse_accepted_user {
+        // genuine new user turn (a `carried` one is already accepted) and only
+        // when unset, so resumes never relabel. `ensure_title` is a no-op when the
+        // daemon supplied no title (direct callers), leaving the read-side
+        // derivation in charge.
+        if carried.is_none() {
             if let Some(title) = display_title.as_deref() {
                 session.ensure_title(title);
             }
@@ -4076,6 +3671,18 @@ impl AgentRuntime {
             let _accept = accept_span.enter();
             session::save(&self.config_dir, &session)?;
         }
+        // The rows from here on are this turn's.
+        let turn_start = match carried {
+            Some(_) => session.turn_start()?,
+            None => session.messages.len(),
+        };
+        let FailedTurnOutput {
+            mut stdout,
+            mut stderr,
+            usage: earlier_usage,
+            model_rounds: earlier_rounds,
+            ..
+        } = carried.cloned().unwrap_or_default();
 
         // Same durable acceptance boundary as a real pre-stream refusal.
         #[cfg(test)]
@@ -4083,18 +3690,32 @@ impl AgentRuntime {
             .test_dispatch_status
             .get(snapshot.provider_config.selection.provider.as_str())
         {
-            return Err(TurnFailure {
-                stdout: String::new(),
-                stderr: String::new(),
-                streamed_output: false,
-                usage: TokenUsage::default(),
-                model_rounds: 0,
-                error: anyhow::Error::new(AgentError::Provider(
-                    ocean_protocol::Error::ProviderError {
-                        status,
-                        body: "scripted provider failure".into(),
-                    },
+            let provider = &snapshot.provider_config.selection.provider;
+            let options = ocean_protocol::StreamOptions {
+                api_key: snapshot.api_key.clone(),
+                readiness_provider: Some(provider.as_str().into()),
+                readiness_observer: Some(readiness_observer(
+                    &self.config_dir,
+                    provider.clone(),
+                    true,
                 )),
+                ..Default::default()
+            };
+            let refused = Err(ocean_protocol::Error::ProviderError {
+                status,
+                body: "scripted provider failure".into(),
+            });
+            let Err(error) = ocean_protocol::observe(&snapshot.model, &options, refused).await
+            else {
+                unreachable!("a refusal stays one");
+            };
+            return Err(TurnFailure {
+                stdout,
+                stderr,
+                streamed_output: false,
+                usage: earlier_usage,
+                model_rounds: earlier_rounds,
+                error: anyhow::Error::new(AgentError::Provider(error)),
             }
             .into());
         }
@@ -4393,6 +4014,7 @@ impl AgentRuntime {
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
         cfg.undo = undo;
+        cfg.rounds_done = earlier_rounds;
         // Without `read` the model could not follow a link into the store.
         if cfg.tools.iter().any(|tool| tool.name() == "read") {
             cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);
@@ -4409,8 +4031,13 @@ impl AgentRuntime {
             cfg = cfg.with_thinking(level);
         }
         let context_history = session.context_history.get_or_insert_with(Default::default);
-        let step =
-            context_history.hide_oldest(&session.messages, &history, &cfg, session::is_request);
+        let step = context_history.hide_oldest(
+            &session.messages,
+            turn_start,
+            &history,
+            &cfg,
+            session::is_request,
+        );
         if let Some(step) = step {
             tracing::info!(
                 %session_id,
@@ -4441,6 +4068,7 @@ impl AgentRuntime {
         cfg.stream_options.readiness_observer = Some(readiness_observer(
             &self.config_dir,
             snapshot.provider_config.selection.provider.clone(),
+            true,
         ));
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
@@ -4481,27 +4109,15 @@ impl AgentRuntime {
         // Several logins for this provider: wrap the route so a refused login
         // hands the same request to the next one. The pool holds only
         // a weak sender, so the event channel still closes with the loop.
-        if cfg.provider.is_none()
-            && snapshot.model.api != "native-cli"
-            && snapshot.provider_config.hub.is_none()
-        {
-            let provider = &snapshot.provider_config.selection.provider;
-            let accounts = ocean_providers::provider_accounts(&self.turn_env(), provider);
-            if let Some(pool) = account_pool::AccountPoolProvider::for_turn(
-                provider.as_str(),
-                accounts,
-                account_pool::shared_cooldowns(),
-                Some(tx.downgrade()),
-                Some(session_id.to_string()),
-            ) {
+        if cfg.provider.is_none() {
+            let session_id = Some(session_id.to_string());
+            if let Some(pool) = self.account_pool(snapshot, Some(tx.downgrade()), session_id) {
                 cfg = cfg.with_provider(std::sync::Arc::new(pool));
             }
         }
         // Parent-side durable transcript. The runtime sends only completed-round
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
-        // Everything past this index was produced by this turn.
-        let turn_start = history.len();
         let cfg_cloned = cfg.clone();
         // The agent loop runs on its own task, so the turn's span context does NOT
         // propagate automatically — a freshly spawned task starts with no parent
@@ -4517,23 +4133,15 @@ impl AgentRuntime {
                 .instrument(tracing::Span::current()),
         ));
 
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        // Failover safety boundary (OCEAN-275). The agent loop emits control
-        // events (`AgentStart`/`TurnStart`) *before* it connects to the provider;
-        // those are not observable side effects. The moment ANY content or tool
-        // event flows — assistant text/thinking, a tool execution, a permission
-        // outcome — the turn has begun producing real, possibly side-effecting
-        // output. We flip `streamed_output` on exactly those events so the caller
-        // (`prompt()`) can tell a pre-stream connect-failure (safe to fail over)
-        // from a mid-stream failure (UNSAFE — failing over would re-run the model
-        // and replay tool side effects). On a connect-failure the loop sees only
-        // control events, so this stays `false` and failover is allowed.
+        // Whether the round under way has shown anything: assistant text, thinking, a
+        // tool step or a permission outcome. Only a round that showed nothing may be
+        // asked again on another route ([`failover_eligible`]). The rounds before it
+        // are checkpointed by then, so nothing of them runs again.
         let mut streamed_output = false;
         let mut round_output_start = (0, 0);
         let mut native_usage = None;
-        let base_model_rounds = session.model_rounds;
-        let mut completed_model_rounds: u32 = 0;
+        let mut completed_model_rounds = earlier_rounds;
+        let base_model_rounds = session.model_rounds.saturating_sub(earlier_rounds);
         while let Some(ev) = turn_hooks::next_event(notices.as_ref(), &mut rx).await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
@@ -4543,8 +4151,13 @@ impl AgentRuntime {
                     session.context =
                         Some(context_record::measured(&request, rules, &snapshot.model));
                 }
-                AgentEvent::NativeUsage { usage, .. } => native_usage = Some(usage),
+                AgentEvent::NativeUsage { usage, .. } => {
+                    // A program that used tokens has worked, seen or not.
+                    streamed_output |= usage.input + usage.output > 0;
+                    native_usage = Some(usage);
+                }
                 AgentEvent::TurnStart { .. } => {
+                    streamed_output = false;
                     native_usage = None;
                     round_output_start = (stdout.len(), stderr.len());
                 }
@@ -4575,17 +4188,21 @@ impl AgentRuntime {
                     completed_model_rounds = completed_model_rounds.saturating_add(1);
                 }
                 AgentEvent::ToolExecutionStart {
-                    tool_name, args, ..
+                    tool_call_id,
+                    tool_name,
+                    args,
+                    ..
                 } => {
-                    streamed_output = true;
+                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
                     stderr.push_str(&format!("→ {tool_name}({args})\n"));
                 }
                 AgentEvent::ToolExecutionEnd {
+                    tool_call_id,
                     tool_name,
                     is_error,
                     ..
                 } => {
-                    streamed_output = true;
+                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
                     stderr.push_str(&format!(
                         "← {tool_name} {}\n",
                         if is_error { "error" } else { "ok" }
@@ -4636,12 +4253,10 @@ impl AgentRuntime {
         project_mcp::close(project_mcp_leases).await;
         let run = match joined.context("agent task join failed")? {
             Ok(run) => run,
-            // The agent loop failed. Carry the `streamed_output` flag out so the
-            // caller can decide whether failover is safe (only when nothing
-            // streamed). We do NOT save the session here — a failed turn commits
-            // no transcript, so a fallback retry starts from the same clean
-            // history with no partial/duplicated state.
             Err(e) => {
+                // A native program that went silent may have done anything. Only its
+                // own refusal says that it did not start.
+                streamed_output |= native_cli && !matches!(e, AgentError::Provider(_));
                 let mut usage_messages = session.messages[turn_start..].to_vec();
                 if let Some(usage) = native_usage {
                     usage_messages.push(Message::Assistant(ocean_protocol::AssistantMessage {
@@ -4688,7 +4303,7 @@ impl AgentRuntime {
             });
         }
 
-        let usage = TokenUsage {
+        let mut usage = TokenUsage {
             input: run.usage.input,
             output: run.usage.output,
             cache_read: run.usage.cache_read,
@@ -4700,6 +4315,10 @@ impl AgentRuntime {
             // and the stand-in reply were saved after the measured request.
             context_is_floor: run.stopped_at_turn_limit,
         };
+        if earlier_rounds > 0 {
+            let last = std::mem::replace(&mut usage, earlier_usage);
+            add_continuation_usage(&mut usage, &last);
+        }
 
         // Bounded view of the tool calls this turn made, for the daemon's
         // post-turn advisor observer (OMP/AD01). Projected from the rows the
@@ -4732,17 +4351,10 @@ type TurnOutcome = (
     advisor_activity::AdvisorActivityView,
 );
 
-/// A failed turn, carrying whether the provider had begun streaming output when
-/// it failed (OCEAN-275).
-///
-/// `run_prompt` wraps its underlying `anyhow::Error` in this so the failover
-/// decision in [`AgentRuntime::prompt`] can recover the `streamed_output` flag by
-/// downcast. The flag is the mid-stream-safety gate: failover is only ever
-/// attempted when `streamed_output == false` (a pre-stream connect-failure), so a
-/// turn that already emitted assistant text or ran a tool is NEVER replayed
-/// against a second provider. `Display`/`source` delegate to the inner error, so
-/// the user-facing message and `downcast_ref::<AgentError>()` (the existing 408
-/// timeout mapping) keep working unchanged.
+/// The tool call that stands for the launch of a native CLI. The runtime reports it
+/// before the program has done anything.
+const NATIVE_CLI_LAUNCH: &str = "native-cli";
+
 /// Tokio detaches a spawned task when its `JoinHandle` is dropped. Agent turns
 /// cannot use that default: the parent owns the session lock and persistence,
 /// so a detached child could keep executing side-effecting tools with no owner
@@ -4774,10 +4386,14 @@ impl<T> Drop for AbortOnDropJoinHandle<T> {
     }
 }
 
+/// A failed turn. It wraps the underlying error so that the failover decision can
+/// recover `streamed_output` by downcast. `Display`/`source` delegate to that error,
+/// so the user-facing message and `downcast_ref::<AgentError>()` keep working.
 #[derive(Debug)]
 struct TurnFailure {
     stdout: String,
     stderr: String,
+    /// The round that failed had shown something, so nobody may ask it again.
     streamed_output: bool,
     error: anyhow::Error,
     /// What the provider reported for the rounds that completed before the
@@ -4857,111 +4473,6 @@ impl std::error::Error for TurnFailure {
     }
 }
 
-/// Classify whether a failed turn is eligible for provider failover (OCEAN-275).
-///
-/// Two conditions, both required:
-/// 1. **Nothing streamed.** A turn that already emitted content or a tool event
-///    must not be retried on another provider (it would replay side effects).
-///    A bare `anyhow::Error` that isn't a [`TurnFailure`] is treated as
-///    "streamed/unknown" → not eligible, the conservative default.
-/// 2. **Availability error.** The underlying failure must be transient/
-///    availability (connect/timeout, 429, 5xx, a spent quota or balance, a
-///    model outside the plan, missing credential, or an exhausted-retry
-///    wrapping one of those) — not a user/content error that would fail
-///    identically on any provider.
-///
-/// Returns `None` when not eligible, otherwise `Some(())` (the caller already
-/// holds the context it needs to pick the alternate).
-fn failover_eligible(err: &anyhow::Error) -> bool {
-    // Must be a TurnFailure that did not stream — otherwise mid-stream/unknown.
-    let Some(turn) = err.downcast_ref::<TurnFailure>() else {
-        return false;
-    };
-    if turn.streamed_output {
-        return false;
-    }
-    // The wrapped error must be an availability/transient one. The chain is
-    // anyhow(TurnFailure) → anyhow(inner) → AgentError → ocean_protocol::Error.
-    // Recover the protocol error: AgentError::Provider holds it; otherwise the
-    // failure isn't a provider-availability problem (e.g. a join error).
-    match turn.error.downcast_ref::<AgentError>() {
-        Some(AgentError::Provider(perr)) => perr.is_retryable_availability(),
-        Some(
-            AgentError::Timeout { .. }
-            | AgentError::NativeTimeout { .. }
-            | AgentError::IdleTimeout { .. },
-        ) => true,
-        _ => false,
-    }
-}
-
-/// A fixed, typed reason string for a provider reroute — never the underlying
-/// error's display, which can carry the upstream response body (and any
-/// sensitive data near its start) into durable session storage.
-fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
-    fn classify(e: &ocean_protocol::Error) -> &'static str {
-        use ocean_protocol::{Error, FailureClass};
-        let e = e.root();
-        if e.is_local_unavailable() {
-            return "local model busy";
-        }
-        match e.failure().class {
-            FailureClass::RateLimited => "rate limited",
-            FailureClass::QuotaSpent => "usage limit reached",
-            FailureClass::NoBalance => "no balance",
-            FailureClass::ModelUnavailable => "model unavailable",
-            FailureClass::Overloaded => "server error",
-            FailureClass::Interrupted | FailureClass::Unreachable => "connection failed",
-            FailureClass::Cancelled => "cancelled",
-            FailureClass::LoginRejected | FailureClass::Declined | FailureClass::BadRequest => {
-                "provider error"
-            }
-            FailureClass::Other => match e {
-                Error::ProviderError { .. } => "provider error",
-                Error::MissingApiKey(_) => "missing credential",
-                Error::Io(_) => "connection failed",
-                Error::InvalidResponse(_) | Error::Json(_) => "invalid response",
-                _ => "provider unavailable",
-            },
-        }
-    }
-    let Some(turn) = err.downcast_ref::<TurnFailure>() else {
-        return "provider unavailable";
-    };
-    match turn.error.downcast_ref::<AgentError>() {
-        Some(AgentError::Provider(pe)) => classify(pe),
-        Some(
-            AgentError::Timeout { .. }
-            | AgentError::NativeTimeout { .. }
-            | AgentError::IdleTimeout { .. },
-        ) => "timed out",
-        _ => "provider unavailable",
-    }
-}
-
-/// Only an observed 401/403 refuses service; retry wrappers preserve the cause.
-/// Availability, request and cancellation errors carry no credential evidence.
-fn auth_rejection_status(error: &anyhow::Error) -> Option<u16> {
-    fn status(error: &ocean_protocol::Error) -> Option<u16> {
-        match error {
-            ocean_protocol::Error::ProviderError { status, .. }
-                if *status == 401 || *status == 403 =>
-            {
-                Some(*status)
-            }
-            ocean_protocol::Error::RetryExhausted { source, .. } => status(source),
-            _ => None,
-        }
-    }
-    let inner = error
-        .downcast_ref::<TurnFailure>()
-        .map_or(error, |turn| &turn.error);
-    match inner.downcast_ref::<AgentError>() {
-        Some(AgentError::Provider(error)) => status(error),
-        _ => None,
-    }
-}
-
 /// Strip the internal [`TurnFailure`] wrapper, returning the underlying
 /// `anyhow::Error` (the one carrying the `AgentError`/protocol cause).
 ///
@@ -4973,7 +4484,8 @@ fn unwrap_turn_failure(err: anyhow::Error) -> anyhow::Error {
     take_turn_failure(err, &mut FailedTurnOutput::default())
 }
 
-#[derive(Default)]
+/// What a turn did up to the round that failed.
+#[derive(Clone, Default)]
 struct FailedTurnOutput {
     session_id: Option<SessionId>,
     stdout: String,
@@ -5135,9 +4647,8 @@ pub struct PromptControl {
     /// Named agent whose allowlist this is, for the unknown-tool refusal.
     agent_name: Option<String>,
     /// Per-turn model declared by a folder-as-agent (`agent.toml` `model`). Used
-    /// ONLY when `model_id` (an explicit per-request override) is unset. Unlike
-    /// `model_id` it can fail soft to the global model when the agent
-    /// has no fallback policy. `None` = no agent model.
+    /// ONLY when `model_id` (an explicit per-request override) is unset. One that
+    /// does not resolve fails the turn. `None` = no agent model.
     pub agent_model: Option<String>,
     agent_fallback: Option<agentdir::ModelFallback>,
     /// The caller asked for this model or a failure, never another provider.
@@ -5234,8 +4745,7 @@ pub struct PromptControl {
     pub extra_tools: Vec<SharedTool>,
     /// Model the operator originally requested when failover rerouted this turn
     /// to an alternate, plus the clamped reason. `None` for ordinary turns; set
-    /// by `prompt_inner` (selection-time) or `run_turn_with_failover`
-    /// (pre-stream) and persisted on the session.
+    /// by [`PromptControl::note_reroute`] and persisted on the session.
     pub requested_model: Option<String>,
     /// Provider of the REQUESTED route (`requested_model`'s provider), set
     /// alongside `requested_model` when failover reroutes. The runtime keeps
@@ -5716,7 +5226,7 @@ impl PromptControl {
         self
     }
 
-    /// Set the folder-as-agent's declared model (fail-soft; see the field doc).
+    /// Set the folder-as-agent's declared model (see the field doc).
     pub fn with_agent_model(mut self, model: Option<String>) -> Self {
         self.agent_model = model.filter(|m| !m.trim().is_empty());
         self
@@ -5749,15 +5259,6 @@ impl PromptControl {
     fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
         self.fallback_policy()
             .is_none_or(|policy| policy.allows(selection))
-    }
-
-    fn with_requested_model_error(&self, attempt_error: String) -> String {
-        match (&self.requested_model, &self.reroute_reason) {
-            (Some(model), Some(reason)) => {
-                format!("{model} could not run ({reason}). {attempt_error}")
-            }
-            _ => attempt_error,
-        }
     }
 
     pub fn yolo(allow_mutating: bool) -> Self {
@@ -6375,23 +5876,6 @@ fn requested_provider_route(effective_snapshot: &RuntimeState, control: &PromptC
         .to_string()
 }
 
-/// Render one side of a `ModelRerouted` event. A reroute is a ROUTE change
-/// (provider, model) — but when both routes carry the SAME model id, the bare
-/// model strings would be identical and the event would read as a no-op
-/// ("claude-opus-5-5 → claude-opus-5-5"). In that case each side is qualified
-/// with its own route provider (`claude-code/claude-opus-5-5` →
-/// `anthropic/claude-opus-5-5`). Different-model reroutes keep the bare model
-/// ids, so existing event consumers see exactly what they saw before. Only
-/// fixed route identifiers are ever placed in these strings — never provider
-/// error text.
-fn reroute_event_route(model: &str, provider: &str, other_model: &str) -> String {
-    if model == other_model {
-        format!("{provider}/{model}")
-    } else {
-        model.to_string()
-    }
-}
-
 /// Build a runtime state from an already-resolved provider config.
 fn state_from_provider_config(provider_config: ProviderConfig) -> RuntimeState {
     let model = model_from_provider_config(&provider_config);
@@ -6454,19 +5938,6 @@ fn validate_dispatch_control(
         "required_named_agent_tools_unavailable"
     );
     Ok(())
-}
-
-// A rejected native route cannot serve as an automatic fallback. Keep the
-// explicit route and dispatch checks in place for all actual attempts.
-fn compatible_fallback(
-    candidates: Vec<ProviderConfig>,
-    control: &PromptControl,
-    cwd: &str,
-) -> Option<RuntimeState> {
-    candidates
-        .into_iter()
-        .map(state_from_provider_config)
-        .find(|state| validate_native_cli_control(&state.model, control, cwd).is_ok())
 }
 
 // Native delegation is unrestricted host execution, not Ocean tool mediation.
@@ -6742,24 +6213,34 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
         || (*provider == ProviderId::Kimi && !ocean_protocol::is_kimi_k3("kimi", model))
 }
 
-/// Drop stored reasoning that the encoders never send, so that it does not
-/// count against the context window. DeepSeek's goes only to DeepSeek and only
-/// with thinking on, and DeepSeek never receives another provider's.
+/// Drop stored reasoning that `provider` is not sent. It belongs to the provider that
+/// wrote it: another one cannot read it, or refuses the request for its signature. It
+/// must not count against the context window either. DeepSeek's goes back only with
+/// thinking on.
 fn strip_unsent_thinking(
     provider: &ProviderId,
     level: Option<ocean_protocol::ThinkingLevel>,
     messages: &mut [Message],
 ) {
-    let to_deepseek = *provider == ProviderId::DeepSeek;
-    let thinking_off = level == Some(ocean_protocol::ThinkingLevel::Off);
+    let thinking_off =
+        *provider == ProviderId::DeepSeek && level == Some(ocean_protocol::ThinkingLevel::Off);
+    let reader = reasoning_owner(provider.as_str());
     for message in messages {
         let Message::Assistant(row) = &*message else {
             continue;
         };
-        let from_deepseek = row.provider == "deepseek";
-        if from_deepseek != to_deepseek || (to_deepseek && thinking_off) {
+        if thinking_off || reasoning_owner(&row.provider) != reader {
             strip_assistant_thinking_content(std::slice::from_mut(message));
         }
+    }
+}
+
+/// A subscription speaks as the provider it belongs to. Rows name either one.
+fn reasoning_owner(provider: &str) -> &str {
+    match provider {
+        "claude-code" => "anthropic",
+        "openai-chatgpt" => "openai",
+        provider => provider,
     }
 }
 
@@ -6961,12 +6442,15 @@ mod session;
 #[cfg(test)]
 mod tests {
     mod call_tool;
+    mod carry_on;
     #[cfg(unix)]
     mod chat_titles;
     mod client_names;
     mod compact_session;
     mod context_checkpoint;
     mod cut_results;
+    mod failover;
+    mod logins;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
@@ -6982,6 +6466,7 @@ mod tests {
     mod web_search;
 
     use super::*;
+    use crate::failover::failover_eligible;
 
     struct NamedTool(&'static str);
     #[async_trait]
@@ -9349,7 +8834,7 @@ mod tests {
             req.clone(),
             PromptControl::yolo(false),
             &rt.snapshot(),
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -12514,14 +11999,11 @@ done
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             settings,
-            provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
-            login_renewal: Arc::default(),
             test_env,
             test_compact_provider: None,
             test_turn_provider: None,
             test_dispatch_status: HashMap::new(),
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
-            test_provider_now: None,
         }
     }
 
@@ -14036,545 +13518,6 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
-    // The injected env makes `fake-ok` the configured fallback — it's ready with
-    // no credential and runs the no-network fake path, so this exercises the full
-    // selection-time failover wiring deterministically.
-    #[tokio::test]
-    async fn prompt_fails_over_degraded_primary_to_ready_alternate_and_succeeds() {
-        let config_dir = temp_config_dir("failover-success");
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
-        let runtime = runtime_with_env(
-            config_dir.clone(),
-            // Primary deepseek with NO credential → degraded at selection.
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(env),
-        );
-
-        let res = runtime
-            .prompt(
-                PromptRequest {
-                    prompt: "hello".into(),
-                    images: None,
-                    request_id: None,
-                    session_id: None,
-                    create_if_missing: true,
-                    max_turns: None,
-                    yolo: false,
-                    cwd: ".".into(),
-                    project_id: None,
-                    client_type: None,
-                    decision_token: None,
-                },
-                PromptControl::yolo(false),
-            )
-            .await;
-
-        // Rerouted to the ready fake-ok alternate → the turn succeeds.
-        assert!(
-            res.ok,
-            "degraded primary should fail over to the ready alternate, got stderr: {}",
-            res.stderr
-        );
-        assert!(res.stdout.contains("OCEAN_FAKE_OK"));
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
-    fn mesh_fallback_compatibility_skips_native_cli_with_client_tools() {
-        let native = provider_config(ProviderId::Grok, "grok-4.7", false);
-        let api = provider_config(ProviderId::Ollama, "fixture", false);
-        let control =
-            PromptControl::yolo(true).with_extra_tools(vec![tool("plugin__factory__fixture")]);
-        let selected = compatible_fallback(vec![native.clone(), api], &control, ".")
-            .expect("the API route can serve the turn");
-        assert_eq!(
-            selected.provider_config.selection.provider,
-            ProviderId::Ollama
-        );
-        assert!(compatible_fallback(vec![native.clone()], &control, ".").is_none());
-
-        let unrestricted = PromptControl::yolo(true);
-        let selected = compatible_fallback(vec![native], &unrestricted, ".")
-            .expect("an unrestricted turn can still use the native route");
-        assert_eq!(selected.model.api, "native-cli");
-    }
-
-    #[tokio::test]
-    async fn mesh_fallback_keeps_factory_tools_and_reports_unavailable_without_an_alternate() {
-        for fallback in ["cursor/auto,ollama/fixture", "cursor/auto"] {
-            let dir = tempfile::tempdir().unwrap();
-            let env = provider_env(&[
-                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
-                ("OCEAN_LOCAL_FALLBACK", fallback),
-                ("OCEAN_PROVIDER_FALLBACK", "cursor/auto"),
-                (
-                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
-                    r#"{"mesh/qwen4-uncensored:35b-a3b-q4km@studio":32768,"ollama/fixture":32768}"#,
-                ),
-            ]);
-            let mut runtime = runtime_with_env(
-                dir.path().to_path_buf(),
-                provider_config(ProviderId::Cursor, "auto", false),
-                Some(env),
-            );
-            runtime.test_dispatch_status.insert("mesh", 503);
-            let tools = Arc::new(std::sync::Mutex::new(Vec::new()));
-            runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(
-                StrictToolCaptureProvider(tools.clone()),
-            )));
-
-            let mut req = prompt_req("hello", None);
-            req.cwd = dir.path().display().to_string();
-            let response = runtime
-                .prompt(
-                    req,
-                    PromptControl::yolo(false)
-                        .with_model_id(Some("mesh/qwen4-uncensored:35b-a3b-q4km@studio".into()))
-                        .with_strict_tool_allowlist(vec!["plugin__factory__fixture".into()])
-                        .with_extra_tools(vec![tool("plugin__factory__fixture")]),
-                )
-                .await;
-
-            let attempts = runtime.test_dispatch_attempts.lock().unwrap();
-            if fallback.contains("ollama") {
-                assert!(response.ok, "{}", response.stderr);
-                assert!(response.stdout.contains("done"));
-                assert!(response.terminal_error.is_none());
-                assert_eq!(*attempts, ["mesh", "ollama"]);
-                let seen = tools.lock().unwrap();
-                assert_eq!(seen.len(), 1);
-                assert!(seen[0]
-                    .iter()
-                    .any(|name| name == "plugin__factory__fixture"));
-                let detail = runtime
-                    .session_detail(response.session_id.unwrap())
-                    .unwrap();
-                assert_eq!(detail.provider, "mesh");
-                assert_eq!(detail.effective_provider.as_deref(), Some("ollama"));
-            } else {
-                assert!(!response.ok);
-                assert_eq!(response.code, Some(503));
-                assert_eq!(
-                    response.terminal_error.as_deref(),
-                    Some("The mesh model is not answering.")
-                );
-                assert_eq!(*attempts, ["mesh"]);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn agent_fallback_limits_selection_and_pre_stream_substitutions() {
-        for primary_ready in [false, true] {
-            for (manifest, allowed) in [
-                ("fallback = 'none'", false),
-                ("fallback = ['mesh/allowed']", false),
-                ("fallback = ['ollama/allowed']", true),
-                ("fallback = ['allowed']", true),
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let mut vars = vec![
-                    (
-                        "OCEAN_PROVIDER_FALLBACK",
-                        "fake-ok,ollama/skipped,ollama/allowed",
-                    ),
-                    ("OCEAN_LOCAL_CONTEXT_WINDOWS", r#"{"ollama/allowed":32768}"#),
-                ];
-                if primary_ready {
-                    vars.push(("DEEPSEEK_API_KEY", "fixture"));
-                }
-                let mut runtime = runtime_with_env(
-                    dir.path().to_path_buf(),
-                    provider_config(ProviderId::Fake, "fake-ok", false),
-                    Some(provider_env(&vars)),
-                );
-                runtime.test_dispatch_status.insert("deepseek", 429);
-                let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-                runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(
-                    StrictToolCaptureProvider(calls.clone()),
-                )));
-                let config: agentdir::AgentConfig = toml::from_str(manifest).unwrap();
-                let response = runtime
-                    .prompt(
-                        prompt_req("hello", None),
-                        PromptControl::yolo(true)
-                            .with_agent_model(Some("fake-ok".into()))
-                            .with_model_id(Some("deepseek/deepseek-v4-pro".into()))
-                            .with_agent_fallback(config.fallback),
-                    )
-                    .await;
-                let mut expected = Vec::new();
-                if primary_ready {
-                    expected.push("deepseek");
-                }
-                if allowed {
-                    expected.push("ollama");
-                    assert!(response.ok, "{}", response.stderr);
-                    let detail = runtime
-                        .session_detail(response.session_id.unwrap())
-                        .unwrap();
-                    assert_eq!(detail.effective_model.as_deref(), Some("allowed"));
-                    assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
-                } else {
-                    let error = response.terminal_error.as_deref().expect("terminal error");
-                    assert!(error.contains("deepseek-v4-pro"), "{error}");
-                    let reason = if primary_ready {
-                        "rate limited"
-                    } else {
-                        "credential"
-                    };
-                    assert!(error.contains(reason), "{error}");
-                    assert!(
-                        error.contains(if manifest.contains("none") {
-                            "this agent allows no stand-in"
-                        } else {
-                            "no stand-in allowed by this agent is ready"
-                        }),
-                        "{error}"
-                    );
-                    assert!(response.tool_activity.is_empty());
-                }
-                assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), expected);
-                assert_eq!(calls.lock().unwrap().len(), usize::from(allowed));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn restricted_agent_fallback_reports_login_refusal_and_unresolved_model() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut runtime = runtime_with_env(
-            dir.path().to_path_buf(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[
-                ("DEEPSEEK_API_KEY", "fixture"),
-                ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
-            ])),
-        );
-        runtime.test_dispatch_status.insert("deepseek", 401);
-        let config: agentdir::AgentConfig = toml::from_str("fallback = 'none'").unwrap();
-        let control = PromptControl::yolo(true).with_agent_fallback(config.fallback);
-
-        let response = runtime
-            .prompt(
-                prompt_req("hello", None),
-                control
-                    .clone()
-                    .with_agent_model(Some("missing-provider/unknown-model".into())),
-            )
-            .await;
-        let error = response
-            .terminal_error
-            .as_deref()
-            .expect("model resolution error");
-        assert!(error.contains("missing-provider/unknown-model"), "{error}");
-        assert!(runtime.test_dispatch_attempts.lock().unwrap().is_empty());
-
-        let response = runtime
-            .prompt(
-                prompt_req("hello", None),
-                control.with_agent_model(Some("deepseek/deepseek-v4-pro".into())),
-            )
-            .await;
-        assert_eq!(response.code, Some(401));
-        assert_eq!(
-            response.terminal_error.as_deref(),
-            Some("deepseek-v4-pro is not available (provider refused login)"),
-        );
-        assert_eq!(
-            *runtime.test_dispatch_attempts.lock().unwrap(),
-            ["deepseek"]
-        );
-    }
-
-    #[tokio::test]
-    async fn agent_fallback_reports_both_failures_after_a_selection_reroute() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut runtime = runtime_with_env(
-            dir.path().to_path_buf(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(provider_env(&[
-                ("OCEAN_PROVIDER_FALLBACK", "ollama/fixture,fake-ok"),
-                ("OCEAN_LOCAL_CONTEXT_WINDOWS", r#"{"ollama/fixture":32768}"#),
-            ])),
-        );
-        runtime.test_dispatch_status.insert("ollama", 503);
-        let response = runtime
-            .prompt(
-                prompt_req("hello", None),
-                PromptControl::yolo(true).with_agent_fallback(Some(
-                    agentdir::ModelFallback::Allow(vec!["ollama/fixture".into()]),
-                )),
-            )
-            .await;
-        let error = response.terminal_error.as_deref().expect("terminal error");
-        assert!(error.contains("deepseek-v4-pro could not run"), "{error}");
-        assert!(error.contains("missing credential"), "{error}");
-        assert!(
-            error.contains("fixture is not available (server error)"),
-            "{error}"
-        );
-        assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["ollama"]);
-    }
-
-    /// `exact_model` runs the requested model or fails with the bare provider
-    /// error, also for an agent whose own policy allows a stand-in.
-    #[tokio::test]
-    async fn exact_model_refuses_every_fallback_and_keeps_the_provider_error() {
-        for policy in [
-            None,
-            Some(agentdir::ModelFallback::Allow(vec!["fake-ok".into()])),
-        ] {
-            for (model, provider, status, error) in [
-                (
-                    "deepseek/deepseek-v4-pro",
-                    "deepseek",
-                    Some(429),
-                    "provider error: ",
-                ),
-                (
-                    "deepseek/deepseek-v4-pro",
-                    "deepseek",
-                    Some(401),
-                    "provider error: ",
-                ),
-                ("mesh/fixture@studio", "mesh", Some(503), "provider error: "),
-                (
-                    "deepseek/deepseek-v4-pro",
-                    "deepseek",
-                    None,
-                    "provider readiness failed for provider deepseek",
-                ),
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let mut vars = vec![
-                    ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
-                    ("OCEAN_LOCAL_FALLBACK", "ollama/fixture"),
-                    ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
-                    (
-                        "OCEAN_LOCAL_CONTEXT_WINDOWS",
-                        r#"{"mesh/fixture@studio":32768,"ollama/fixture":32768}"#,
-                    ),
-                ];
-                if status.is_some() {
-                    vars.push(("DEEPSEEK_API_KEY", "fixture"));
-                }
-                let mut runtime = runtime_with_env(
-                    dir.path().to_path_buf(),
-                    provider_config(ProviderId::Fake, "fake-ok", false),
-                    Some(provider_env(&vars)),
-                );
-                if let Some(status) = status {
-                    runtime.test_dispatch_status.insert(provider, status);
-                }
-                let (event_tx, mut events) = mpsc::unbounded_channel();
-                let response = runtime
-                    .prompt(
-                        prompt_req("hello", None),
-                        PromptControl::yolo(true)
-                            .with_model_id(Some(model.into()))
-                            .with_agent_fallback(policy.clone())
-                            .with_exact_model(true)
-                            .with_event_sink(event_tx),
-                    )
-                    .await;
-                assert!(!response.ok, "{model} {status:?}");
-                assert!(
-                    response.failure_message().starts_with(error),
-                    "{model} {status:?}: {}",
-                    response.failure_message()
-                );
-                assert!(!std::iter::from_fn(|| events.try_recv().ok())
-                    .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
-                let attempts = runtime.test_dispatch_attempts.lock().unwrap();
-                assert_eq!(attempts.len(), usize::from(status.is_some()));
-                assert!(attempts.iter().all(|attempt| *attempt == provider));
-            }
-        }
-
-        // An agent model that no longer resolves is not replaced by the global one.
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = runtime_with_env(
-            dir.path().to_path_buf(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[])),
-        );
-        let response = runtime
-            .prompt(
-                prompt_req("hello", None),
-                PromptControl::yolo(true)
-                    .with_agent_model(Some("missing-provider/unknown-model".into()))
-                    .with_exact_model(true),
-            )
-            .await;
-        assert!(!response.ok);
-        assert!(
-            response
-                .failure_message()
-                .contains("missing-provider/unknown-model"),
-            "{}",
-            response.failure_message()
-        );
-        assert!(runtime.test_dispatch_attempts.lock().unwrap().is_empty());
-    }
-
-    /// `exact_model` names a model, not a login: a limited login still hands
-    /// the request to the next one.
-    #[tokio::test]
-    async fn exact_model_still_uses_the_next_login_of_the_same_provider() {
-        fn main_limited(
-            _: &Model,
-            options: &ocean_protocol::StreamOptions,
-        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
-            if options.api_key.as_deref() == Some("exact-main") {
-                return Err(ocean_protocol::Error::ProviderError {
-                    status: 429,
-                    body: "slow down".into(),
-                });
-            }
-            Ok(Box::pin(futures::stream::iter([Ok(
-                ocean_protocol::AssistantMessageEvent::Done {
-                    reason: ocean_protocol::StopReason::Stop,
-                    message: scripted_assistant("backup served"),
-                },
-            )])))
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let auth_file = dir.path().join("auth.json");
-        std::fs::write(&auth_file, r#"{"deepseek#2":{"api_key":"exact-backup"}}"#).unwrap();
-        let mut env = provider_env(&[
-            ("DEEPSEEK_API_KEY", "exact-main"),
-            ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
-        ]);
-        env.auth_file = Some(auth_file);
-        let runtime = runtime_with_env(
-            dir.path().to_path_buf(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(env),
-        );
-        let (event_tx, mut events) = mpsc::unbounded_channel();
-        account_pool::test_stub::set(Some(main_limited));
-        let response = runtime
-            .prompt(
-                prompt_req("hello", None),
-                PromptControl::yolo(true)
-                    .with_model_id(Some("deepseek/deepseek-v4-pro".into()))
-                    .with_exact_model(true)
-                    .with_event_sink(event_tx),
-            )
-            .await;
-        account_pool::test_stub::set(None);
-        assert!(response.ok, "{}", response.stderr);
-        assert!(response.stdout.contains("backup served"));
-        assert_eq!(
-            *runtime.test_dispatch_attempts.lock().unwrap(),
-            ["deepseek"]
-        );
-        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEvent::AccountSwitched { from, to, .. } if from == "main" && to == "2"
-        )));
-        assert!(!events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
-    }
-
-    #[tokio::test]
-    async fn mesh_fallback_respects_agent_policy() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut runtime = runtime_with_env(
-            dir.path().to_path_buf(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[
-                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
-                ("OCEAN_LOCAL_FALLBACK", "ollama/fixture"),
-                (
-                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
-                    r#"{"mesh/fixture@studio":32768}"#,
-                ),
-            ])),
-        );
-        runtime.test_dispatch_status.insert("mesh", 503);
-        let config: agentdir::AgentConfig = toml::from_str("fallback = 'none'").unwrap();
-        let response = runtime
-            .prompt(
-                prompt_req("hello", None),
-                PromptControl::yolo(true)
-                    .with_agent_model(Some("mesh/fixture@studio".into()))
-                    .with_agent_fallback(config.fallback),
-            )
-            .await;
-        assert_eq!(
-            response.terminal_error.as_deref(),
-            Some(
-                "fixture@studio is not available (server error) and this agent allows no stand-in"
-            ),
-        );
-        assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["mesh"]);
-        assert!(response.tool_activity.is_empty());
-    }
-
-    // A selection-time reroute must be visible in the persisted session record,
-    // so a client reading `GET /v1/sessions/{id}` afterwards can see the model
-    // it asked for was not the model that actually ran.
-    #[tokio::test]
-    async fn selection_failover_reroute_is_recorded_in_session_detail() {
-        let config_dir = temp_config_dir("failover-recorded");
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
-        let runtime = runtime_with_env(
-            config_dir.clone(),
-            // Primary deepseek with NO credential → degraded at selection.
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(env),
-        );
-
-        let res = runtime
-            .prompt(
-                PromptRequest {
-                    prompt: "hello".into(),
-                    images: None,
-                    request_id: None,
-                    session_id: None,
-                    create_if_missing: true,
-                    max_turns: None,
-                    yolo: false,
-                    cwd: ".".into(),
-                    project_id: None,
-                    client_type: None,
-                    decision_token: None,
-                },
-                PromptControl::yolo(false),
-            )
-            .await;
-
-        assert!(res.ok, "rerouted turn should succeed: {}", res.stderr);
-        let session_id = res.session_id.expect("session id");
-        let detail = runtime.session_detail(session_id).expect("session detail");
-
-        // The session's durable selection is the REQUESTED route (a session
-        // minted by a rerouted turn pins what selection would have run, not
-        // the substitute), and the separate effective fields report what
-        // actually ran.
-        assert_eq!(detail.model, "deepseek-v4-pro");
-        assert_eq!(detail.provider, "deepseek");
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.effective_provider.as_deref(), Some("fake"));
-        // ...and also the REQUESTED model it rerouted away from, plus a reason.
-        assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
-        assert!(
-            detail
-                .reroute_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("degraded")),
-            "reroute reason must be persisted, got: {:?}",
-            detail.reroute_reason
-        );
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
     fn prompt_req(prompt: &str, session_id: Option<SessionId>) -> PromptRequest {
         PromptRequest {
             prompt: prompt.into(),
@@ -14589,442 +13532,6 @@ done
             client_type: None,
             decision_token: None,
         }
-    }
-
-    // A pre-stream 429 from a credentialed primary must fail over once to a
-    // ready alternate, and the persisted session must record (F1) a FIXED reason
-    // class — never the raw provider error body — and (F3) the model that
-    // actually produced the response in a separate effective field, while the
-    // durable `model`/`provider` pin stays the requested primary.
-    #[tokio::test]
-    async fn pre_stream_reroute_records_fixed_reason_and_effective_model() {
-        let config_dir = temp_config_dir("failover-prestream");
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
-        let mut runtime = runtime_with_env(
-            config_dir.clone(),
-            // Credentialed primary → READY at selection, so the pre-stream seam
-            // (not selection-time failover) is what fires.
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", true),
-            Some(env),
-        );
-        runtime.test_dispatch_status.insert("deepseek", 429);
-
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-
-        assert!(
-            res.ok,
-            "pre-stream rerouted turn should succeed: {}",
-            res.stderr
-        );
-        let detail = runtime
-            .session_detail(res.session_id.expect("session id"))
-            .expect("session detail");
-
-        // F3: the separate effective fields report the model that actually
-        // answered (fake-ok); the session's durable pin stays the primary that
-        // was requested (deepseek-v4-pro) — a failover must not become durable.
-        assert_eq!(detail.model, "deepseek-v4-pro");
-        assert_eq!(detail.provider, "deepseek");
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.effective_provider.as_deref(), Some("fake"));
-        // F1: a fixed reason class — never the provider error body.
-        assert_eq!(detail.reroute_reason.as_deref(), Some("rate limited"));
-        assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // An ordinary later turn (no reroute) must CLEAR a previous reroute's
-    // requested_model/reroute_reason, not leave them sticky on the session.
-    #[tokio::test]
-    async fn ordinary_turn_clears_previous_reroute_fields() {
-        let config_dir = temp_config_dir("failover-clear");
-
-        // Turn 1: degraded deepseek reroutes to fake-ok → records a reroute.
-        let runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")])),
-        );
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-        assert!(res.ok, "{}", res.stderr);
-        let session_id = res.session_id.expect("session id");
-        let detail = runtime.session_detail(session_id).expect("detail");
-        assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
-
-        // Turn 2: resume the SAME session on a ready fake-ok primary — an
-        // ordinary turn that runs on its requested model and must not reroute.
-        let runtime2 = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[])),
-        );
-        let res2 = runtime2
-            .prompt(
-                prompt_req("again", Some(session_id)),
-                PromptControl::yolo(false),
-            )
-            .await;
-        assert!(res2.ok, "{}", res2.stderr);
-        let detail2 = runtime2.session_detail(session_id).expect("detail");
-        assert_eq!(
-            detail2.requested_model, None,
-            "an ordinary turn must clear the previous requested_model"
-        );
-        assert_eq!(
-            detail2.reroute_reason, None,
-            "an ordinary turn must clear the previous reroute_reason"
-        );
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // A resumed session that reroutes must KEEP its durable `model`/`provider`
-    // pin and record the fallback in the separate effective fields — a failover
-    // substitution is temporary, never a durable model change.
-    #[tokio::test]
-    async fn resumed_session_keeps_pin_and_records_effective_after_reroute() {
-        let config_dir = temp_config_dir("failover-resume-resync");
-
-        // Turn 1: explicitly pin the session to deepseek-v4-pro/deepseek with no
-        // reroute (a keyless Fake echo mints it; the pin is what matters).
-        let runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "deepseek-v4-pro", false),
-            Some(provider_env(&[])),
-        );
-        let (session_id, _, _) = runtime
-            .create_session_with_model(
-                ".",
-                None,
-                Some(("deepseek-v4-pro".into(), "deepseek".into())),
-            )
-            .unwrap();
-
-        // Turn 2: the same session, but now the primary is a degraded deepseek
-        // that reroutes to fake-ok. The stored pin must survive; effective must
-        // report the fallback.
-        let runtime2 = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")])),
-        );
-        let res2 = runtime2
-            .prompt(
-                prompt_req("again", Some(session_id)),
-                PromptControl::yolo(false),
-            )
-            .await;
-        assert!(res2.ok, "{}", res2.stderr);
-        let detail2 = runtime2.session_detail(session_id).expect("detail");
-        assert_eq!(
-            detail2.model, "deepseek-v4-pro",
-            "a resumed reroute must NOT overwrite the pinned model"
-        );
-        assert_eq!(detail2.provider, "deepseek");
-        assert_eq!(detail2.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail2.effective_provider.as_deref(), Some("fake"));
-        assert_eq!(
-            detail2.requested_model.as_deref(),
-            Some("deepseek-v4-pro"),
-            "requested_model must keep the original request"
-        );
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // A second-stage (pre-stream) reroute must preserve the operator's ORIGINAL
-    // request: selection-time A→B, then B fails pre-stream and falls to C; the
-    // record must still describe A (not B→C).
-    #[tokio::test]
-    async fn second_reroute_preserves_original_requested_model() {
-        let config_dir = temp_config_dir("failover-second-reroute");
-        // A = deepseek (degraded, no key). B = claude-opus-4-7 (ready with an
-        // OAuth bearer) which then 429s pre-stream. C = fake-ok.
-        let env = provider_env(&[
-            ("OCEAN_PROVIDER_FALLBACK", "claude-opus-4-7, fake-ok"),
-            ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
-        ]);
-        let mut runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(env),
-        );
-        runtime.test_dispatch_status.insert("claude-code", 429);
-
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-        assert!(res.ok, "second reroute should succeed: {}", res.stderr);
-        let detail = runtime
-            .session_detail(res.session_id.expect("session id"))
-            .expect("session detail");
-
-        // The durable pin is the operator's ORIGINAL requested route (A), while
-        // the separate effective fields report what actually answered (C =
-        // fake-ok). The pin follows the original request across BOTH reroute
-        // stages — selection-time and pre-stream.
-        assert_eq!(detail.model, "deepseek-v4-pro");
-        assert_eq!(detail.provider, "deepseek");
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.effective_provider.as_deref(), Some("fake"));
-        // F4: the operator asked for deepseek, so the record must keep A — not
-        // overwrite it with B (claude-opus-4-7) when B fails pre-stream.
-        assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
-        assert_eq!(detail.reroute_reason.as_deref(), Some("rate limited"));
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // (a) REAL execution path: turn 1 is a pre-stream 429 on a credentialed
-    // deepseek primary (failover to fake-ok); turn 2 replays exactly what the
-    // daemon does next — reads the persisted pin, resolves it through
-    // `with_model_id`, and runs the REAL loop (`run_prompt`) with a scripted
-    // successful provider. The pin must still be the original deepseek, NOT
-    // the fallback — proving a failover never becomes the durable selection.
-    #[tokio::test]
-    async fn rerouted_real_turn_does_not_pin_the_fallback_for_the_next_turn() {
-        let config_dir = temp_config_dir("real-reroute-not-durable");
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
-
-        // Turn 1: credentialed deepseek primary is READY at selection, enters
-        // the real loop, then 429s pre-stream → reroutes to fake-ok.
-        let mut runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", true),
-            Some(env),
-        );
-        runtime.test_dispatch_status.insert("deepseek", 429);
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-        assert!(res.ok, "{}", res.stderr);
-        let session_id = res.session_id.expect("session id");
-        let detail = runtime.session_detail(session_id).expect("detail");
-        assert_eq!(detail.model, "deepseek-v4-pro");
-        assert_eq!(detail.provider, "deepseek");
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
-        assert_eq!(detail.reroute_reason.as_deref(), Some("rate limited"));
-
-        // Turn 2: daemon-equivalent resume. The global model is now fake-ok
-        // (if the pin had been lost, this is what would run); the daemon
-        // instead resolves the persisted pin and passes it as the turn's
-        // model override. A scripted provider completes the REAL loop without
-        // network, so this exercises `run_prompt` persistence end to end.
-        let mut runtime2 = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[("OCEAN_DEEPSEEK_API_KEY", "test-secret")])),
-        );
-        let completion = scripted_assistant("done");
-        runtime2.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::Stop,
-                message: completion,
-            }]],
-        })));
-        let res2 = runtime2
-            .prompt(
-                prompt_req("again", Some(session_id)),
-                PromptControl::yolo(false).with_model_id(Some("deepseek/deepseek-v4-pro".into())),
-            )
-            .await;
-        assert!(res2.ok, "{}", res2.stderr);
-        let detail2 = runtime2.session_detail(session_id).expect("detail");
-        assert_eq!(
-            detail2.model, "deepseek-v4-pro",
-            "the next turn must still select the originally pinned model, not the fallback"
-        );
-        assert_eq!(detail2.provider, "deepseek");
-        assert_eq!(detail2.effective_model.as_deref(), Some("deepseek-v4-pro"));
-        assert_eq!(detail2.effective_provider.as_deref(), Some("deepseek"));
-        assert_eq!(detail2.requested_model, None);
-        assert_eq!(detail2.reroute_reason, None);
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // (a2) REAL selection path: a SELECTION-TIME reroute CREATES the session
-    // (primary keyless/degraded before the turn starts). Once the primary is
-    // healthy again, the NEXT turn must re-select the PRIMARY model+provider,
-    // resolved exactly as the daemon does: `session_model_config_optional` →
-    // `is_session_pinned` filter → `model_spec()` override. If the creation
-    // pin had been minted from the fallback (fake-ok), `is_session_pinned`
-    // would be false and the daemon would run the global fake-ok forever.
-    #[tokio::test]
-    async fn selection_reroute_created_session_reselects_primary_next_turn() {
-        let config_dir = temp_config_dir("selection-reroute-creation-reselect");
-
-        // Turn 1: keyless deepseek primary is DEGRADED at selection → the turn
-        // reroutes to fake-ok and CREATES the session on the fallback.
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
-        let runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
-            Some(env),
-        );
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-        assert!(res.ok, "{}", res.stderr);
-        let session_id = res.session_id.expect("session id");
-
-        // The creation pin is the REQUESTED route, not the substitute that ran.
-        let detail = runtime.session_detail(session_id).expect("detail");
-        assert_eq!(detail.model, "deepseek-v4-pro");
-        assert_eq!(detail.provider, "deepseek");
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.effective_provider.as_deref(), Some("fake"));
-
-        // Turn 2: the primary is HEALTHY again (env credential); the daemon's
-        // global selection is now fake-ok — exactly what would run forever if
-        // the pin had been minted from the fallback. Resolve the turn's model
-        // through the real daemon selection path.
-        let env2 = provider_env(&[("DEEPSEEK_API_KEY", "hermetic-test-key")]);
-        let mut runtime2 = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(env2),
-        );
-        let (_global_provider, global_model) = runtime2.current_model();
-        assert_eq!(global_model, "fake-ok");
-        let config = runtime2
-            .session_model_config_optional(session_id)
-            .expect("session config read")
-            .expect("session exists");
-        assert!(
-            config.is_session_pinned(&global_model),
-            "the requested-route creation pin must read as a pin (revision-zero \
-             model-difference fallback): model={} global={}",
-            config.model,
-            global_model
-        );
-        let override_spec = config.model_spec();
-        assert_eq!(override_spec, "deepseek/deepseek-v4-pro");
-
-        // A scripted provider completes the REAL loop on the recovered primary
-        // without network.
-        let completion = scripted_assistant("done");
-        runtime2.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::Stop,
-                message: completion,
-            }]],
-        })));
-        let res2 = runtime2
-            .prompt(
-                prompt_req("again", Some(session_id)),
-                PromptControl::yolo(false).with_model_id(Some(override_spec)),
-            )
-            .await;
-        assert!(res2.ok, "{}", res2.stderr);
-        let detail2 = runtime2.session_detail(session_id).expect("detail");
-        assert_eq!(
-            detail2.model, "deepseek-v4-pro",
-            "the next turn must keep the requested-route pin"
-        );
-        assert_eq!(detail2.provider, "deepseek");
-        assert_eq!(
-            detail2.effective_model.as_deref(),
-            Some("deepseek-v4-pro"),
-            "the next turn must RUN on the recovered primary, not the global fallback"
-        );
-        assert_eq!(detail2.effective_provider.as_deref(), Some("deepseek"));
-        assert_eq!(detail2.requested_model, None);
-        assert_eq!(detail2.reroute_reason, None);
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // (a3) REAL selection path, pre-stream site: a credentialed primary 429s
-    // pre-stream on the turn that CREATES the session (failover to fake-ok).
-    // The next turn must re-select the PRIMARY through the same daemon path
-    // (`is_session_pinned` → `model_spec`), proving the pre-stream reroute
-    // site's creation pin is also the requested route.
-    #[tokio::test]
-    async fn pre_stream_reroute_created_session_reselects_primary_next_turn() {
-        let config_dir = temp_config_dir("prestream-reroute-creation-reselect");
-
-        // Turn 1: credentialed deepseek primary is READY at selection, enters
-        // the real loop, then 429s pre-stream → reroutes to fake-ok.
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
-        let mut runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", true),
-            Some(env),
-        );
-        runtime.test_dispatch_status.insert("deepseek", 429);
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-        assert!(res.ok, "{}", res.stderr);
-        let session_id = res.session_id.expect("session id");
-
-        // The creation pin is the REQUESTED route even though the reroute was
-        // decided pre-stream, after the session was first persisted.
-        let detail = runtime.session_detail(session_id).expect("detail");
-        assert_eq!(detail.model, "deepseek-v4-pro");
-        assert_eq!(detail.provider, "deepseek");
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.reroute_reason.as_deref(), Some("rate limited"));
-
-        // Turn 2: primary healthy again (env credential), global selection
-        // fake-ok; resolve the override through the daemon selection path.
-        let env2 = provider_env(&[("DEEPSEEK_API_KEY", "hermetic-test-key")]);
-        let mut runtime2 = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(env2),
-        );
-        let (_global_provider, global_model) = runtime2.current_model();
-        assert_eq!(global_model, "fake-ok");
-        let config = runtime2
-            .session_model_config_optional(session_id)
-            .expect("session config read")
-            .expect("session exists");
-        assert!(
-            config.is_session_pinned(&global_model),
-            "the pre-stream reroute's creation pin must read as a pin: model={} global={}",
-            config.model,
-            global_model
-        );
-        assert_eq!(config.model_spec(), "deepseek/deepseek-v4-pro");
-
-        let completion = scripted_assistant("done");
-        runtime2.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::Stop,
-                message: completion,
-            }]],
-        })));
-        let res2 = runtime2
-            .prompt(
-                prompt_req("again", Some(session_id)),
-                PromptControl::yolo(false).with_model_id(Some(config.model_spec())),
-            )
-            .await;
-        assert!(res2.ok, "{}", res2.stderr);
-        let detail2 = runtime2.session_detail(session_id).expect("detail");
-        assert_eq!(detail2.model, "deepseek-v4-pro");
-        assert_eq!(detail2.provider, "deepseek");
-        assert_eq!(
-            detail2.effective_model.as_deref(),
-            Some("deepseek-v4-pro"),
-            "the next turn must RUN on the recovered primary, not the fallback"
-        );
-        assert_eq!(detail2.effective_provider.as_deref(), Some("deepseek"));
-        assert_eq!(detail2.requested_model, None);
-        assert_eq!(detail2.reroute_reason, None);
-
-        let _ = std::fs::remove_dir_all(config_dir);
     }
 
     // (b) REAL execution path: an ordinary turn on a keyless `fake-tool` session
@@ -15110,7 +13617,7 @@ done
         let runtime = runtime_with_env(dir.path().to_path_buf(), initial, Some(env.clone()));
         let server = async move {
             let mut logins = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(socket);
                 let mut length = 0;
@@ -15171,21 +13678,34 @@ done
             );
 
             let provider = ProviderId::OpenAiCodex;
-            let accounts = ocean_providers::provider_accounts(&env, &provider);
-            assert!(account_is_rejected(provider.as_str(), &accounts[0]));
-            assert!(!account_is_rejected(provider.as_str(), &accounts[1]));
+            let health = HealthStore::in_config_dir(dir.path()).table();
+            let last_word = ocean_providers::provider_accounts(&env, &provider)
+                .into_iter()
+                .map(|account| {
+                    let login = LoginKey::new(&provider, &account.credential.secret);
+                    health.login_refusal(&login).map(|refusal| refusal.reason)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(last_word, [Some(UnreadyReason::Unauthenticated), None]);
 
             let second = runtime
                 .prompt(prompt_req("second", None), PromptControl::yolo(false))
                 .await;
             assert!(second.ok);
+
+            // A title or the advisor knows the refusal too.
+            let (text, _) = runtime
+                .complete_once("openai-codex/gpt-6-astra", "", "third")
+                .await
+                .unwrap();
+            assert!(text.contains("backup served"));
         };
         let (logins, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(server, turns)
         })
         .await
         .unwrap();
-        assert_eq!(logins, [true, false, false]);
+        assert_eq!(logins, [true, false, false, false]);
     }
 
     #[tokio::test]
@@ -15228,6 +13748,7 @@ done
         });
         let mut env = provider_env(&[
             ("HOME", dir.path().to_str().unwrap()),
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
             ("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL", &endpoint),
             ("OCEAN_PROVIDER_FALLBACK", "gpt-6-astra,claude-sonnet-5-5"),
             ("OCEAN_MODEL", "claude-code/claude-sonnet-5-5"),
@@ -15241,7 +13762,22 @@ done
         let mut runtime = runtime_with_env(dir.path().to_path_buf(), initial, Some(env.clone()));
         let captured = Arc::new(CapturingCompactProvider::default());
         runtime.test_turn_provider = Some(TestCompactProvider(captured.clone()));
-        let waiter = tokio::spawn(oauth_refresh::ensure_native_claude_fresh(env.clone()));
+        let health = HealthStore::in_config_dir(dir.path());
+        let login =
+            |token| LoginKey::new(&ProviderId::ClaudeCode, &SecretString::new(token).unwrap());
+        let now = ocean_protocol::now_ms() / 1_000;
+        let weekly = RefusalObservation {
+            reason: UnreadyReason::QuotaExhausted,
+            ready_again_at: Some(now + 500_000),
+        };
+        health
+            .refused(&login("expired"), None, weekly, now)
+            .unwrap();
+        let claude = ProviderId::ClaudeCode;
+        let early = env.clone();
+        let waiter = tokio::spawn(async move {
+            ensure_login_fresh(&early, &ProviderId::ClaudeCode).await;
+        });
         received.await.unwrap(); // Issuer consumed the rotating refresh token.
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
@@ -15255,18 +13791,10 @@ done
         .await
         .unwrap();
         assert!(unrelated.ok, "{}", unrelated.stderr);
-        let local = ocean_providers::ModelSelection {
-            provider: ProviderId::Ollama,
-            model: "local".into(),
-            base_url: "http://127.0.0.1:11434".into(),
-            context_window: 8192,
-            max_output_tokens: 1024,
-        };
-        assert!(!ocean_providers::has_claude_fallback(&env, &local));
         release.send(()).unwrap();
         let (response, ()) = tokio::join!(
             runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),
-            oauth_refresh::ensure_native_claude_fresh(env.clone()),
+            ensure_login_fresh(&env, &claude),
         );
         assert!(response.ok, "{}", response.stderr);
         let detail = runtime
@@ -15282,219 +13810,10 @@ done
             serde_json::from_slice(&std::fs::read(&cli_path).unwrap()).unwrap();
         assert_eq!(persisted["claudeAiOauth"]["refreshToken"], "rotated");
         assert_eq!(std::fs::read_to_string(auth).unwrap(), ocean_auth);
+        assert!(health.table().login_refusal(&login("renewed")).is_some());
         server.await.unwrap();
         // A subsequent pass uses the renewed login without another exchange.
-        oauth_refresh::ensure_native_claude_fresh(env).await;
-    }
-
-    // (c) SELECTION-TIME reroute with the SAME model id on a DIFFERENT provider
-    // (claude-code/claude-opus-5-5 → anthropic/claude-opus-5-5). Model-id-only
-    // comparison missed this class entirely: no reroute recorded, no event, and
-    // the creation pin fell to the ordinary constructor (protocol provider
-    // "anthropic"). Detection must use the (provider, model) ROUTE pair, and
-    // because the event's requested/effective model strings would be identical,
-    // they are provider-qualified so the event still says something.
-    #[tokio::test]
-    async fn same_model_cross_provider_reroute_is_recorded_and_pins_requested_route() {
-        let config_dir = temp_config_dir("same-model-cross-provider-reroute");
-
-        // Keyless claude-code primary → DEGRADED at selection; the only fallback
-        // is the SAME model id through the direct anthropic API route (ready
-        // via ANTHROPIC_API_KEY). `provider/model` split aliases are valid
-        // OCEAN_PROVIDER_FALLBACK entries, so this is pure configuration.
-        let env = provider_env(&[
-            ("OCEAN_PROVIDER_FALLBACK", "anthropic/claude-opus-5-5"),
-            ("ANTHROPIC_API_KEY", "hermetic-test-key"),
-        ]);
-        let mut runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::ClaudeCode, "claude-opus-5-5", false),
-            Some(env),
-        );
-
-        // The fallback runs the REAL loop; a scripted provider completes it
-        // without network.
-        let mut completion = scripted_assistant("done");
-        completion.model = "anthropic".into();
-        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::Stop,
-                message: completion,
-            }]],
-        })));
-
-        // Capture the event stream so the ModelRerouted emission is asserted,
-        // not just inferred from the session record.
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let res = runtime
-            .prompt(
-                prompt_req("hello", None),
-                PromptControl::yolo(false).with_event_sink(event_tx),
-            )
-            .await;
-        assert!(
-            res.ok,
-            "same-model rerouted turn should succeed: {}",
-            res.stderr
-        );
-        let session_id = res.session_id.expect("session id");
-        let detail = runtime.session_detail(session_id).expect("session detail");
-
-        // The reroute IS a reroute even though the model id is unchanged: the
-        // requested route (claude-code) differs from the route that ran
-        // (anthropic). The record must show requested model + fixed reason
-        // class, and the creation pin must be the REQUESTED route.
-        assert_eq!(
-            detail.requested_model.as_deref(),
-            Some("claude-opus-5-5"),
-            "a same-model cross-provider reroute must record requested_model"
-        );
-        assert_eq!(
-            detail.reroute_reason.as_deref(),
-            Some("provider degraded at selection (missing credential or not ready)"),
-            "the reroute reason must be the fixed selection-time class"
-        );
-        assert_eq!(detail.model, "claude-opus-5-5");
-        assert_eq!(
-            detail.provider, "claude-code",
-            "the creation pin must be the REQUESTED route's provider, not the fallback's"
-        );
-        assert_eq!(detail.effective_model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(detail.effective_provider.as_deref(), Some("anthropic"));
-
-        // The event must have fired, with provider-qualified strings — a bare
-        // "claude-opus-5-5 → claude-opus-5-5" would read as a no-op.
-        let mut reroute: Option<(String, String)> = None;
-        while let Ok(event) = event_rx.try_recv() {
-            if let AgentEvent::ModelRerouted {
-                requested,
-                effective,
-                ..
-            } = event
-            {
-                reroute = Some((requested, effective));
-            }
-        }
-        let (requested, effective) = reroute.expect("a ModelRerouted event must be emitted");
-        assert_eq!(requested, "claude-code/claude-opus-5-5");
-        assert_eq!(effective, "anthropic/claude-opus-5-5");
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    // (d) PRE-STREAM reroute on the turn that CREATES a session whose primary
-    // is a claude-code OAuth route. The accepted-user checkpoint persists the
-    // session BEFORE the provider call, so the ordinary constructor decides the
-    // pin — and it used to store the wire model's PROTOCOL provider
-    // ("anthropic") instead of the ROUTE ("claude-code"). The next turn's
-    // daemon-equivalent selection must then resolve the claude-code route.
-    #[tokio::test]
-    async fn claude_code_pre_stream_failover_creates_session_with_route_pin() {
-        let config_dir = temp_config_dir("claude-code-prestream-creation-route");
-
-        // Turn 1: credentialed claude-code primary is READY at selection,
-        // enters the real loop, persists the accepted-user checkpoint, then
-        // 429s pre-stream → reroutes to fake-ok.
-        // Claude Code routes are re-read from the turn's env, so the primary's
-        // credential must be in it for the primary to be ready at selection.
-        let env = provider_env(&[
-            ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
-            ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
-        ]);
-        let mut runtime = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::ClaudeCode, "claude-opus-5-5", true),
-            Some(env),
-        );
-        runtime.test_dispatch_status.insert("claude-code", 429);
-        let res = runtime
-            .prompt(prompt_req("hello", None), PromptControl::yolo(false))
-            .await;
-        assert!(
-            res.ok,
-            "pre-stream rerouted turn should succeed: {}",
-            res.stderr
-        );
-        let session_id = res.session_id.expect("session id");
-
-        // The pin the checkpoint wrote is the ROUTE the operator selected
-        // (claude-code), not the wire model's protocol provider (anthropic).
-        let detail = runtime.session_detail(session_id).expect("detail");
-        assert_eq!(detail.model, "claude-opus-5-5");
-        assert_eq!(
-            detail.provider, "claude-code",
-            "ordinary creation must pin the selection ROUTE, not the protocol provider"
-        );
-        assert_eq!(detail.requested_model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(detail.reroute_reason.as_deref(), Some("rate limited"));
-        assert_eq!(detail.effective_model.as_deref(), Some("fake-ok"));
-        assert_eq!(detail.effective_provider.as_deref(), Some("fake"));
-
-        // Turn 2: the claude-code credential is healthy again and the daemon's
-        // global selection is fake-ok — exactly what would run forever if the
-        // pin were wrong or absent. Resolve the turn's model exactly as the
-        // daemon does: session_model_config_optional → is_session_pinned →
-        // model_spec() override.
-        let env2 = provider_env(&[("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer")]);
-        let mut runtime2 = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(env2),
-        );
-        let (_global_provider, global_model) = runtime2.current_model();
-        assert_eq!(global_model, "fake-ok");
-        let config = runtime2
-            .session_model_config_optional(session_id)
-            .expect("session config read")
-            .expect("session exists");
-        assert!(
-            config.is_session_pinned(&global_model),
-            "the route pin must read as a pin: model={} global={}",
-            config.model,
-            global_model
-        );
-        assert_eq!(
-            config.model_spec(),
-            "claude-code/claude-opus-5-5",
-            "the pin must resolve through the claude-code route, not anthropic"
-        );
-
-        // A scripted provider completes the REAL loop on the recovered route
-        // without network.
-        let mut completion = scripted_assistant("done");
-        completion.model = "anthropic".into();
-        runtime2.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::Stop,
-                message: completion,
-            }]],
-        })));
-        let res2 = runtime2
-            .prompt(
-                prompt_req("again", Some(session_id)),
-                PromptControl::yolo(false).with_model_id(Some(config.model_spec())),
-            )
-            .await;
-        assert!(
-            res2.ok,
-            "next turn on the recovered route should succeed: {}",
-            res2.stderr
-        );
-        let detail2 = runtime2.session_detail(session_id).expect("detail");
-        assert_eq!(detail2.model, "claude-opus-5-5");
-        assert_eq!(detail2.provider, "claude-code");
-        assert_eq!(
-            detail2.effective_provider.as_deref(),
-            Some("claude-code"),
-            "the next turn must RUN on the claude-code route the pin resolved"
-        );
-        assert_eq!(detail2.effective_model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(detail2.requested_model, None);
-        assert_eq!(detail2.reroute_reason, None);
-
-        let _ = std::fs::remove_dir_all(config_dir);
+        ensure_login_fresh(&env, &claude).await;
     }
 
     // OCEAN-36 / Codex: the per-turn readiness preflight must evaluate the
@@ -15529,8 +13848,6 @@ done
         assert!(err.contains("deepseek-v4-pro"));
     }
 
-    // ---- Provider failover wiring (OCEAN-275) -----------------------------
-
     /// Build a `ProviderEnv` from key/value pairs for deterministic failover
     /// tests (no process-env mutation).
     fn provider_env(vars: &[(&str, &str)]) -> ProviderEnv {
@@ -15543,304 +13860,13 @@ done
         }
     }
 
-    // A READY primary passes straight through selection-time failover untouched —
-    // failover must never perturb the happy path.
-    #[test]
-    fn selection_failover_passes_a_ready_primary_through_unchanged() {
-        let ready = state_from_provider_config(provider_config(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            true,
-        ));
-        let env = provider_env(&[("ANTHROPIC_API_KEY", "sk-ant")]);
-        let out = AgentRuntime::resolve_turn_state_with_failover(
-            ready.clone(),
-            &env,
-            &ProviderRefusalQuarantine::default(),
-            Instant::now(),
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .expect("ready primary must resolve");
-        assert_eq!(
-            out.provider_config.selection.provider,
-            ProviderId::DeepSeek,
-            "a ready primary must not be rerouted"
-        );
-        assert_eq!(out.provider_config.selection.model, "deepseek-v4-pro");
-    }
-
-    // A DEGRADED primary (no credential) with a ready alternate in the env routes
-    // the turn to that alternate. This is the core OCEAN-275 behavior at the
-    // agent-wiring level: degraded → routed to a ready provider, not failed.
-    #[test]
-    fn selection_failover_routes_degraded_primary_to_ready_alternate() {
-        // Primary deepseek has no credential here (degraded), but a Claude Code
-        // OAuth bearer is present — the default fallback order leads with
-        // claude-sonnet-5 (now ProviderId::ClaudeCode).
-        let degraded = state_from_provider_config(provider_config(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            false,
-        ));
-        let env = provider_env(&[("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer")]);
-        let out = AgentRuntime::resolve_turn_state_with_failover(
-            degraded,
-            &env,
-            &ProviderRefusalQuarantine::default(),
-            Instant::now(),
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .expect("a ready alternate must be selected");
-        assert_eq!(
-            out.provider_config.selection.provider,
-            ProviderId::ClaudeCode,
-            "degraded primary must route to the ready claude-code alternate"
-        );
-        assert!(
-            AgentRuntime::preflight_error_for(&out).is_none(),
-            "the chosen alternate must itself be ready"
-        );
-    }
-
-    // A degraded primary with NO ready alternate anywhere yields a clear
-    // "all providers degraded" error — never a silent hang or a bare
-    // single-provider message.
-    #[test]
-    fn selection_failover_errors_clearly_when_all_providers_degraded() {
-        let degraded = state_from_provider_config(provider_config(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            false,
-        ));
-        // No credentials for any alternate.
-        let env = provider_env(&[]);
-        let err = AgentRuntime::resolve_turn_state_with_failover(
-            degraded,
-            &env,
-            &ProviderRefusalQuarantine::default(),
-            Instant::now(),
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .expect_err("no ready provider anywhere must be an error");
-        assert!(
-            err.contains("all providers degraded"),
-            "error must name the all-degraded condition, got: {err}"
-        );
-        // It also names the override knob so the operator knows the lever.
-        assert!(err.contains(ocean_providers::ENV_PROVIDER_FALLBACK));
-    }
-
-    // The env override steers WHICH alternate selection-time failover picks.
-    #[test]
-    fn selection_failover_honors_env_override_order() {
-        let degraded = state_from_provider_config(provider_config(
-            ProviderId::Google,
-            "gemini-2.0-flash",
-            false,
-        ));
-        // Both deepseek and anthropic are credentialed; override puts deepseek
-        // first, so it must win over the default anthropic-first order.
-        let env = provider_env(&[
-            (
-                "OCEAN_PROVIDER_FALLBACK",
-                "deepseek-v4-pro, claude-opus-4-7",
-            ),
-            ("ANTHROPIC_API_KEY", "sk-ant"),
-            ("OCEAN_DEEPSEEK_API_KEY", "ds-secret"),
-        ]);
-        let out = AgentRuntime::resolve_turn_state_with_failover(
-            degraded,
-            &env,
-            &ProviderRefusalQuarantine::default(),
-            Instant::now(),
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .unwrap();
-        assert_eq!(out.provider_config.selection.provider, ProviderId::DeepSeek);
-    }
-
-    fn provider_refusal_error(status: u16) -> anyhow::Error {
-        TurnFailure {
-            stdout: String::new(),
-            stderr: String::new(),
-            streamed_output: false,
-            usage: TokenUsage::default(),
-            model_rounds: 0,
-            error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status,
-                body: "synthetic refusal".into(),
-            })),
-        }
-        .into()
-    }
-
-    #[test]
-    fn provider_refusal_classification_preserves_wrapped_status_and_ignores_other_errors() {
-        for status in [401, 403] {
-            assert_eq!(
-                auth_rejection_status(&provider_refusal_error(status)),
-                Some(status)
-            );
-            assert_eq!(
-                auth_rejection_status(&unwrap_turn_failure(provider_refusal_error(status))),
-                Some(status)
-            );
-            let exhausted = anyhow::Error::new(AgentError::Provider(
-                ocean_protocol::Error::RetryExhausted {
-                    attempts: 3,
-                    retry_after: None,
-                    source: Box::new(ocean_protocol::Error::ProviderError {
-                        status,
-                        body: "synthetic refusal".into(),
-                    }),
-                },
-            ));
-            assert_eq!(auth_rejection_status(&exhausted), Some(status));
-        }
-        for status in [400, 404, 422, 429, 500, 503] {
-            assert_eq!(auth_rejection_status(&provider_refusal_error(status)), None);
-        }
-        for error in [AgentError::Timeout { secs: 300 }, AgentError::Cancelled] {
-            assert_eq!(auth_rejection_status(&anyhow::Error::new(error)), None);
-        }
-        assert_eq!(
-            auth_rejection_status(&anyhow::anyhow!("synthetic session failure")),
-            None
-        );
-    }
-
-    #[test]
-    fn provider_refusal_exact_expiry_clone_sharing_and_runtime_isolation() {
-        let runtime = runtime_with_env(
-            temp_config_dir("refusal-isolation-a"),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[])),
-        );
-        let other = runtime_with_env(
-            temp_config_dir("refusal-isolation-b"),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(provider_env(&[])),
-        );
-        let now = Instant::now();
-        runtime
-            .provider_quarantine
-            .note_auth_rejected(&ProviderId::ClaudeCode, now);
-        let cloned = runtime.clone();
-        assert!(cloned
-            .provider_quarantine
-            .is_quarantined(&ProviderId::ClaudeCode, now));
-        assert!(!other
-            .provider_quarantine
-            .is_quarantined(&ProviderId::ClaudeCode, now));
-        assert!(runtime.provider_quarantine.is_quarantined(
-            &ProviderId::ClaudeCode,
-            now + PROVIDER_REFUSAL_TTL - std::time::Duration::from_nanos(1)
-        ));
-        assert!(!runtime
-            .provider_quarantine
-            .is_quarantined(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL));
-        runtime
-            .provider_quarantine
-            .note_auth_rejected(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL);
-        assert!(runtime
-            .provider_quarantine
-            .is_quarantined(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL));
-        cloned.provider_quarantine.clear(&ProviderId::ClaudeCode);
-        assert!(!runtime
-            .provider_quarantine
-            .is_quarantined(&ProviderId::ClaudeCode, now + PROVIDER_REFUSAL_TTL));
-    }
-
-    #[test]
-    fn provider_refusal_selection_filters_until_expiry_but_preserves_explicit_primary() {
-        let env = provider_env(&[
-            ("OCEAN_PROVIDER_FALLBACK", "claude-fable-5-1, fake-ok"),
-            ("CLAUDE_CODE_ACCESS_TOKEN", "synthetic-bearer"),
-        ]);
-        let quarantine = ProviderRefusalQuarantine::default();
-        let now = Instant::now();
-        quarantine.note_auth_rejected(&ProviderId::ClaudeCode, now);
-        let degraded = state_from_provider_config(provider_config(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            false,
-        ));
-        let selected = AgentRuntime::resolve_turn_state_with_failover(
-            degraded.clone(),
-            &env,
-            &quarantine,
-            now,
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .unwrap();
-        assert_eq!(
-            selected.provider_config.selection.provider,
-            ProviderId::Fake
-        );
-        let expired = AgentRuntime::resolve_turn_state_with_failover(
-            degraded,
-            &env,
-            &quarantine,
-            now + PROVIDER_REFUSAL_TTL,
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .unwrap();
-        assert_eq!(
-            expired.provider_config.selection.provider,
-            ProviderId::ClaudeCode
-        );
-        let ready = state_from_provider_config(provider_config(
-            ProviderId::ClaudeCode,
-            "claude-fable-5-1",
-            true,
-        ));
-        let explicit = AgentRuntime::resolve_turn_state_with_failover(
-            ready,
-            &env,
-            &quarantine,
-            now,
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .unwrap();
-        assert_eq!(
-            explicit.provider_config.selection.provider,
-            ProviderId::ClaudeCode
-        );
-
-        quarantine.note_auth_rejected(&ProviderId::Fake, now);
-        let degraded = state_from_provider_config(provider_config(
-            ProviderId::DeepSeek,
-            "deepseek-v4-pro",
-            false,
-        ));
-        let error = AgentRuntime::resolve_turn_state_with_failover(
-            degraded,
-            &env,
-            &quarantine,
-            now,
-            &PromptControl::yolo(false),
-            ".",
-        )
-        .unwrap_err();
-        assert!(error.contains("all providers degraded"));
-        assert!(error.contains(ocean_providers::ENV_PROVIDER_FALLBACK));
-    }
-
     fn provider_refusal_runtime(name: &str, env: ProviderEnv) -> AgentRuntime {
-        let mut runtime = runtime_with_env(
+        let runtime = runtime_with_env(
             temp_config_dir(name),
             provider_config(ProviderId::Google, "gemini-2.0-flash", true),
             Some(env),
         );
         std::fs::create_dir_all(runtime.config_dir.join("workspace")).unwrap();
-        runtime.test_provider_now = Some(Instant::now());
         runtime
     }
 
@@ -15863,415 +13889,6 @@ done
             client_type: None,
             decision_token: None,
         }
-    }
-
-    /// A native CLI can have changed files before it reports a spent account.
-    /// Its launch counts as output, so the turn stays on that provider.
-    #[tokio::test]
-    async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
-        struct SpentCli {
-            error: &'static str,
-            launched: bool,
-        }
-        #[async_trait]
-        impl ocean_protocol::Provider for SpentCli {
-            async fn stream(
-                &self,
-                _model: &ocean_protocol::Model,
-                _ctx: &ocean_protocol::Context,
-                _options: &ocean_protocol::StreamOptions,
-            ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
-                let error = ocean_protocol::Error::Other(self.error.into());
-                if !self.launched {
-                    return Err(error);
-                }
-                Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(ocean_protocol::AssistantMessageEvent::NativeToolStart {
-                        id: "native-cli".into(),
-                        name: "delegation".into(),
-                        arguments: serde_json::json!({}),
-                    }),
-                    Err(error),
-                ])))
-            }
-        }
-
-        for error in [
-            "native CLI usage balance exhausted (status 402 Payment Required)",
-            "antigravity quota exhausted; resets in 4h",
-        ] {
-            for (launched, attempts) in [(false, 2), (true, 1)] {
-                let mut runtime = provider_refusal_runtime(
-                    "spent-native-cli",
-                    provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
-                );
-                runtime.test_turn_provider =
-                    Some(TestCompactProvider(Arc::new(SpentCli { error, launched })));
-                let result = runtime
-                    .prompt(
-                        provider_refusal_prompt(&runtime),
-                        PromptControl::yolo(false),
-                    )
-                    .await;
-                assert_eq!(result.ok, !launched, "{}", result.stderr);
-                assert_eq!(
-                    runtime.test_dispatch_attempts.lock().unwrap().len(),
-                    attempts,
-                    "{error}"
-                );
-                std::fs::remove_dir_all(&runtime.config_dir).unwrap();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_fallback() {
-        for status in [401, 403] {
-            let mut runtime = provider_refusal_runtime(
-                "refusal-primary",
-                provider_env(&[
-                    ("OCEAN_PROVIDER_FALLBACK", "gemini-2.0-flash, fake-ok"),
-                    ("GOOGLE_API_KEY", "synthetic-key"),
-                ]),
-            );
-            runtime
-                .test_dispatch_status
-                .insert(ProviderId::Google.as_str(), status);
-            let refused = runtime
-                .prompt(
-                    provider_refusal_prompt(&runtime),
-                    PromptControl::yolo(false).without_tools(),
-                )
-                .await;
-            assert!(!refused.ok);
-            assert!(refused.stderr.contains(&format!("status {status}")));
-            assert_eq!(
-                *runtime.test_dispatch_attempts.lock().unwrap(),
-                [ProviderId::Google.as_str()]
-            );
-            assert!(runtime
-                .provider_quarantine
-                .is_quarantined(&ProviderId::Google, runtime.provider_now()));
-
-            *runtime.state.write().unwrap() = state_from_provider_config(provider_config(
-                ProviderId::DeepSeek,
-                "deepseek-v4-pro",
-                true,
-            ));
-            runtime
-                .test_dispatch_status
-                .insert(ProviderId::DeepSeek.as_str(), 503);
-            let later = runtime
-                .prompt(
-                    provider_refusal_prompt(&runtime),
-                    PromptControl::yolo(false).without_tools(),
-                )
-                .await;
-            assert!(
-                later.ok,
-                "unrefused fake fallback must serve: {}",
-                later.stderr
-            );
-            assert_eq!(
-                *runtime.test_dispatch_attempts.lock().unwrap(),
-                [
-                    ProviderId::Google.as_str(),
-                    ProviderId::DeepSeek.as_str(),
-                    ProviderId::Fake.as_str()
-                ]
-            );
-            assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
-            let detail = runtime.session_detail(later.session_id.unwrap()).unwrap();
-            assert_eq!(
-                detail
-                    .transcript
-                    .iter()
-                    .filter(|entry| entry.role == "user")
-                    .count(),
-                1
-            );
-            std::fs::remove_dir_all(&runtime.config_dir).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn provider_refusal_alternate_dispatch_is_excluded_from_the_next_turn() {
-        for status in [401, 403] {
-            let mut runtime = provider_refusal_runtime(
-                "refusal-alternate",
-                provider_env(&[
-                    ("OCEAN_PROVIDER_FALLBACK", "claude-fable-5-1, fake-ok"),
-                    ("CLAUDE_CODE_ACCESS_TOKEN", "synthetic-bearer"),
-                ]),
-            );
-            runtime
-                .test_dispatch_status
-                .insert(ProviderId::Google.as_str(), 503);
-            runtime
-                .test_dispatch_status
-                .insert(ProviderId::ClaudeCode.as_str(), status);
-            let refused = runtime
-                .prompt(
-                    provider_refusal_prompt(&runtime),
-                    PromptControl::yolo(false).without_tools(),
-                )
-                .await;
-            assert!(!refused.ok, "one refused alternate is final");
-            assert!(refused.stderr.contains(&format!("status {status}")));
-            assert_eq!(
-                *runtime.test_dispatch_attempts.lock().unwrap(),
-                [ProviderId::Google.as_str(), ProviderId::ClaudeCode.as_str()]
-            );
-            assert!(!runtime
-                .provider_quarantine
-                .is_quarantined(&ProviderId::Google, runtime.provider_now()));
-            assert_eq!(runtime.fallback_providers(), ["fake/fake-ok"]);
-
-            let served = runtime
-                .prompt(
-                    provider_refusal_prompt(&runtime),
-                    PromptControl::yolo(false).without_tools(),
-                )
-                .await;
-            assert!(
-                served.ok,
-                "next turn must skip the refused alternate: {}",
-                served.stderr
-            );
-            assert_eq!(
-                *runtime.test_dispatch_attempts.lock().unwrap(),
-                [
-                    ProviderId::Google.as_str(),
-                    ProviderId::ClaudeCode.as_str(),
-                    ProviderId::Google.as_str(),
-                    ProviderId::Fake.as_str()
-                ]
-            );
-            let detail = runtime.session_detail(served.session_id.unwrap()).unwrap();
-            assert_eq!(
-                detail
-                    .transcript
-                    .iter()
-                    .filter(|entry| entry.role == "user")
-                    .count(),
-                1
-            );
-            std::fs::remove_dir_all(&runtime.config_dir).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn provider_refusal_success_clears_primary_and_expired_alternate_evidence() {
-        let primary = provider_refusal_runtime("refusal-primary-recovery", provider_env(&[]));
-        *primary.state.write().unwrap() =
-            state_from_provider_config(provider_config(ProviderId::Fake, "fake-ok", false));
-        let rejected_at = primary.provider_now();
-        primary
-            .provider_quarantine
-            .note_auth_rejected(&ProviderId::Fake, rejected_at);
-        assert!(
-            primary
-                .prompt(
-                    provider_refusal_prompt(&primary),
-                    PromptControl::yolo(false).without_tools()
-                )
-                .await
-                .ok
-        );
-        assert!(
-            !primary
-                .provider_quarantine
-                .is_quarantined(&ProviderId::Fake, rejected_at),
-            "successful explicit primary removes evidence, rather than aging it"
-        );
-
-        let mut alternate = provider_refusal_runtime(
-            "refusal-alternate-recovery",
-            provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
-        );
-        alternate
-            .test_dispatch_status
-            .insert(ProviderId::Google.as_str(), 503);
-        let rejected_at = alternate.provider_now();
-        alternate
-            .provider_quarantine
-            .note_auth_rejected(&ProviderId::Fake, rejected_at);
-        let blocked = alternate
-            .prompt(
-                provider_refusal_prompt(&alternate),
-                PromptControl::yolo(false).without_tools(),
-            )
-            .await;
-        assert!(!blocked.ok);
-        assert_eq!(
-            *alternate.test_dispatch_attempts.lock().unwrap(),
-            [ProviderId::Google.as_str()]
-        );
-        alternate.test_provider_now = Some(rejected_at + PROVIDER_REFUSAL_TTL);
-        assert_eq!(alternate.fallback_providers(), ["fake/fake-ok"]);
-        let recovered = alternate
-            .prompt(
-                provider_refusal_prompt(&alternate),
-                PromptControl::yolo(false).without_tools(),
-            )
-            .await;
-        assert!(
-            recovered.ok,
-            "expired fallback must recover: {}",
-            recovered.stderr
-        );
-        assert_eq!(
-            *alternate.test_dispatch_attempts.lock().unwrap(),
-            [
-                ProviderId::Google.as_str(),
-                ProviderId::Google.as_str(),
-                ProviderId::Fake.as_str()
-            ]
-        );
-        assert!(
-            !alternate
-                .provider_quarantine
-                .is_quarantined(&ProviderId::Fake, rejected_at),
-            "success clears the record even when inspected at its original instant"
-        );
-        std::fs::remove_dir_all(&primary.config_dir).unwrap();
-        std::fs::remove_dir_all(&alternate.config_dir).unwrap();
-    }
-
-    // `failover_eligible`: a pre-stream availability failure (nothing streamed +
-    // transient cause) IS eligible.
-    #[test]
-    fn failover_eligible_for_prestream_availability_error() {
-        let err: anyhow::Error = TurnFailure {
-            stdout: String::new(),
-            stderr: String::new(),
-            streamed_output: false,
-            usage: TokenUsage::default(),
-            model_rounds: 0,
-            error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status: 503,
-                body: "overloaded".into(),
-            })),
-        }
-        .into();
-        assert!(failover_eligible(&err));
-    }
-
-    // `failover_eligible`: once output streamed, the SAME availability error is
-    // NOT eligible — this is the mid-stream safety gate that prevents replaying
-    // tool side effects against a second provider.
-    #[test]
-    fn no_failover_after_output_streamed_even_on_availability_error() {
-        let err: anyhow::Error = TurnFailure {
-            stdout: String::new(),
-            stderr: String::new(),
-            streamed_output: true,
-            usage: TokenUsage::default(),
-            model_rounds: 0,
-            error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status: 503,
-                body: "overloaded".into(),
-            })),
-        }
-        .into();
-        assert!(
-            !failover_eligible(&err),
-            "a turn that already streamed must never fail over"
-        );
-    }
-
-    // A reroute caused by a busy or silent local model reads "local model busy";
-    // any other 503 keeps "server error".
-    #[test]
-    fn reroute_reason_names_a_busy_local_model() {
-        let failure = |status: u16, body: &str| -> anyhow::Error {
-            TurnFailure {
-                stdout: String::new(),
-                stderr: String::new(),
-                streamed_output: false,
-                usage: TokenUsage::default(),
-                model_rounds: 0,
-                error: anyhow::Error::new(AgentError::Provider(
-                    ocean_protocol::Error::ProviderError {
-                        status,
-                        body: body.into(),
-                    },
-                )),
-            }
-            .into()
-        };
-        assert_eq!(
-            reroute_reason_for(&failure(503, "local model unavailable: qwen is busy")),
-            "local model busy"
-        );
-        assert_eq!(
-            reroute_reason_for(&failure(503, "upstream overloaded")),
-            "server error"
-        );
-    }
-
-    // A spent account or a model outside the plan moves the turn to another
-    // provider, and the announced reason is a fixed word, never the body.
-    #[test]
-    fn a_spent_account_fails_over_with_a_fixed_reason() {
-        for (status, body, reason) in [
-            (429, "slow down", "rate limited"),
-            (
-                429,
-                r#"{"error":{"type":"usage_limit_reached"}}"#,
-                "usage limit reached",
-            ),
-            (402, "upstream text", "no balance"),
-            (
-                429,
-                r#"{"error":{"type":"usage_not_included"}}"#,
-                "model unavailable",
-            ),
-        ] {
-            let err: anyhow::Error = TurnFailure {
-                stdout: String::new(),
-                stderr: String::new(),
-                streamed_output: false,
-                usage: TokenUsage::default(),
-                model_rounds: 0,
-                error: anyhow::Error::new(AgentError::Provider(
-                    ocean_protocol::Error::ProviderError {
-                        status,
-                        body: body.into(),
-                    },
-                )),
-            }
-            .into();
-            assert!(failover_eligible(&err), "{status} {body}");
-            assert_eq!(reroute_reason_for(&err), reason, "{status} {body}");
-        }
-    }
-
-    // `failover_eligible`: a user/content error (4xx other than 429) is NOT
-    // eligible even pre-stream — it would fail identically on any provider.
-    #[test]
-    fn no_failover_on_user_error() {
-        let err: anyhow::Error = TurnFailure {
-            stdout: String::new(),
-            stderr: String::new(),
-            streamed_output: false,
-            usage: TokenUsage::default(),
-            model_rounds: 0,
-            error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
-                status: 400,
-                body: "bad request".into(),
-            })),
-        }
-        .into();
-        assert!(!failover_eligible(&err));
-    }
-
-    // `failover_eligible`: a plain error that isn't a `TurnFailure` (e.g. a
-    // pre-stream session/config error) is conservatively NOT eligible.
-    #[test]
-    fn no_failover_for_non_turnfailure_errors() {
-        let err = anyhow::anyhow!("session not found");
-        assert!(!failover_eligible(&err));
     }
 
     // `unwrap_turn_failure` strips the wrapper so the existing AgentError
@@ -16330,56 +13947,6 @@ done
             .await;
         assert!(res.ok, "fake provider should run without credentials");
         assert!(res.stdout.contains("OCEAN_FAKE_OK"));
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[tokio::test]
-    async fn fallback_dispatch_reuses_durable_accepted_user_without_duplication() {
-        let config_dir = temp_config_dir("fallback-accepted-user");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-        let snapshot = runtime.state.read().unwrap().clone();
-        let session_id = SessionId::new_v4();
-        let mut stored = session::Session::new_with_id(session_id, &snapshot.model);
-        stored.bind_workspace(Path::new("."));
-        stored.replace_messages(vec![Message::user_text("hello")]);
-        session::save(&config_dir, &stored).expect("save accepted user checkpoint");
-
-        runtime
-            .run_fake_prompt(
-                PromptRequest {
-                    prompt: "hello".into(),
-                    images: None,
-                    request_id: None,
-                    session_id: Some(session_id),
-                    create_if_missing: false,
-                    max_turns: None,
-                    yolo: false,
-                    cwd: ".".into(),
-                    project_id: None,
-                    client_type: None,
-                    decision_token: None,
-                },
-                PromptControl::yolo(false),
-                &snapshot,
-                true,
-            )
-            .await
-            .expect("fallback dispatch succeeds");
-
-        let detail = runtime.session_detail(session_id).expect("session detail");
-        assert_eq!(detail.messages.len(), 2);
-        assert_eq!(
-            detail
-                .transcript
-                .iter()
-                .filter(|entry| entry.role == "user")
-                .count(),
-            1,
-            "fallback must not append the accepted prompt twice"
-        );
         let _ = std::fs::remove_dir_all(config_dir);
     }
 

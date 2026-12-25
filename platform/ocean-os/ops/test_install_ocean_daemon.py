@@ -159,7 +159,10 @@ elif name == "curl":
                 (scenario == "stale_ready" and endpoint == "ready")):
         rev = "2" * 12
     ok = not (new and endpoint == "ready" and scenario in ("not_ready", "rollback_failure"))
-    end(value=json.dumps({"ok": ok, "rev": rev}))
+    body = {"ok": ok, "rev": rev}
+    if new and endpoint == "ready" and scenario == "login_at_its_limit":
+        body.update(ok=False, unready_reason="quota_exhausted", ready_again_at=1_900_000_000)
+    end(value=json.dumps(body))
 elif name == "plutil":
     end(17 if scenario == "plist_failure" else 0)
 elif name == "sleep":
@@ -431,6 +434,9 @@ class InstallerFixture(unittest.TestCase):
                 self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
                 self.assert_restored(self.run_install(scenario), code)
                 self.assertIn("previous installation restored", self.last_output)
+
+    def test_a_login_at_its_limit_does_not_fail_the_install(self):
+        self.assertEqual(self.run_install("login_at_its_limit").returncode, 0, self.last_output)
 
     def test_transient_bootstrap_retries_for_both_jobs(self):
         result = self.run_install("transient_bootstrap")

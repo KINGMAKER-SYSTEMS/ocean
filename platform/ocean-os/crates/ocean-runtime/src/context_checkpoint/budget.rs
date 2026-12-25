@@ -1,5 +1,6 @@
 //! Limits what a long session sends. The oldest messages are hidden in one
-//! recorded step, at the start of a turn, and a step makes room for many turns:
+//! recorded step, when a turn starts or goes on with another model, and a step
+//! makes room for many turns:
 //! each one changes the start of the request, and so costs the provider's cache
 //! of it.
 
@@ -35,13 +36,16 @@ pub struct HideStep {
 }
 
 impl ContextHistory {
-    /// Hide the oldest messages of a session that starts a turn over the budget
-    /// of its model, down to a third of that budget. `sent` holds the `saved`
-    /// rows as this model is sent them, and `is_request` tells what a person
-    /// wrote. A checkpoint lasts one run, so none can be open here.
+    /// Hide the oldest messages of a session that is over the budget of its
+    /// model, down to a third of that budget. `sent` holds the `saved` rows as
+    /// this model is sent them, and `is_request` tells what a person wrote. The
+    /// rows from `turn_start` on are the turn's own: there are some when it goes
+    /// on with another model, which gets the newest round and every request of the
+    /// turn. A checkpoint that is hidden here is not open any more.
     pub fn hide_oldest(
         &mut self,
         saved: &[Message],
+        turn_start: usize,
         sent: &[Message],
         config: &AgentConfig,
         is_request: impl Fn(&Message) -> bool,
@@ -68,8 +72,15 @@ impl ContextHistory {
 
         let density = tokens_before.saturating_sub(fixed) as f64 / estimated.max(1) as f64;
         let third = (budget as f64 / 3.0 / density.clamp(1.0, MAX_DENSITY)) as usize;
-        let mut prefix = costs.len().saturating_sub(1);
-        let mut kept = costs.last().copied().unwrap_or_default();
+        let newest_round = view
+            .messages
+            .iter()
+            .zip(&view.rows)
+            .rposition(|(message, row)| {
+                matches!(message, Message::Assistant(_)) && row.is_some_and(|row| row >= turn_start)
+            });
+        let mut prefix = newest_round.unwrap_or(costs.len().saturating_sub(1));
+        let mut kept = costs[prefix..].iter().sum::<usize>();
         while prefix > 0 && kept + costs[prefix - 1] <= third {
             prefix -= 1;
             kept += costs[prefix];
@@ -84,7 +95,7 @@ impl ContextHistory {
             return None;
         }
 
-        let request = view.request_before(saved, prefix, budget, is_request);
+        let request = view.requests_before(saved, Some(turn_start), prefix, budget, is_request);
         let summary = match self.compaction {
             Some(_) => self.summary_text(),
             None => summary_of_deleted_rows(saved),
@@ -209,7 +220,7 @@ mod tests {
         rows: &[Message],
         config: &AgentConfig,
     ) -> Option<HideStep> {
-        history.hide_oldest(rows, rows, config, is_operator_input)
+        history.hide_oldest(rows, rows.len(), rows, config, is_operator_input)
     }
 
     fn text(message: &Message) -> String {
@@ -449,6 +460,73 @@ mod tests {
         assert!(!history.has_projection());
     }
 
+    /// A turn that goes on with another model has done rounds of its own.
+    #[test]
+    fn a_step_inside_a_turn_repeats_all_that_was_asked_in_it() {
+        let opened = "Go on after the restart.";
+        let is_request = |message: &Message| {
+            is_operator_input(message) && !json!(message).to_string().contains(opened)
+        };
+        let mut rows = vec![
+            Message::user_text("an older request"),
+            said("Done.", 0),
+            Message::user_text("Port the parser."),
+            Message::user_text(opened),
+        ];
+        let turn_start = rows.len();
+        let long = format!("START{}END", "y".repeat(200_000));
+        for steered in ["Mind the tests.", &long] {
+            rows.extend(rounds(50));
+            rows.push(Message::user_text(steered));
+        }
+        rows.extend(rounds(50));
+        let mut history = ContextHistory::default();
+        // The second step finds only the first summary of what it repeats.
+        for _ in 0..2 {
+            history
+                .hide_oldest(&rows, turn_start, &rows, &config(), is_request)
+                .unwrap();
+            let first = text(&history.project(&rows)[0]);
+            let (_, asked) = first.split_once("\n\n").unwrap();
+            let (short, cut) = asked.split_once("START").unwrap();
+            assert_eq!(
+                short,
+                format!(
+                    "Latest request, word for word:\nPort the parser.\n\nThen, word for word:\n\
+                     {opened}\n\nThen, word for word:\nMind the tests.\n\nThen, word for word:\n"
+                )
+            );
+            assert!(cut.ends_with("yEND") && cut.contains("bytes were cut here"));
+            // What the short ones leave of the room, an eighth of the budget.
+            assert!((44_000..46_000).contains(&first.len()), "{}", first.len());
+            rows.extend(rounds(100));
+        }
+    }
+
+    #[test]
+    fn a_step_inside_a_turn_keeps_its_newest_round() {
+        let mut rows = vec![Message::user_text("Port the parser.")];
+        rows.extend(rounds(60));
+        let kept = rows.len();
+        rows.extend(tool_round(60, 0, 20_000));
+        let Message::ToolResult(mut second) = rows[kept + 1].clone() else {
+            unreachable!()
+        };
+        second.tool_call_id = "another".into();
+        rows.push(Message::ToolResult(second));
+        for steered in [false, true] {
+            if steered {
+                rows.push(Message::user_text("Mind the tests."));
+            }
+            let mut history = ContextHistory::default();
+            history
+                .hide_oldest(&rows, 1, &rows, &config(), is_operator_input)
+                .unwrap();
+            let sent = history.project(&rows);
+            assert_eq!(json!(sent[1..]), json!(rows[kept..]));
+        }
+    }
+
     #[test]
     fn a_step_never_parts_a_result_from_its_call() {
         // The room ends inside a large call, right before its small result.
@@ -474,7 +552,7 @@ mod tests {
         }
         let mut history = ContextHistory::default();
         assert!(history
-            .hide_oldest(&rows, &sent, &config(), |_| true)
+            .hide_oldest(&rows, rows.len(), &sent, &config(), |_| true)
             .is_none());
     }
 }

@@ -467,8 +467,9 @@ target.
   before replacement/logout. Logout retains its operation lease in an owned task through local credential removal and bounded remote revocation even if the HTTP waiter drops. The response exposes `remote_revocation` and a fixed message so local sign-out never implies confirmed remote revocation.
   Status runs custody/native reads off Tokio workers and projects the shared
   runtime resolver's token-free origin separately from stored OAuth facts.
-  Login rows expose ready, resting, or rejected status. Rejected credentials
-  have no reset time.
+  Login rows expose ready, resting, or rejected status from the provider health
+  file. A rejected credential has no reset time and stays rejected until it
+  answers or is replaced.
   Login failure logs and responses contain only fixed classifications/provider
   identifiers; never log callback descriptions or arbitrary error chains.
 
@@ -629,7 +630,7 @@ target.
 - `GET /v1/models` awaits borrowed Claude CLI file renewal before computing
   model, route, and provider account readiness using the same provider environment. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_renews_expired_borrowed_claude_login -- --exact`.
-- `model_catalog.rs` projects remembered refusals after merging discovery and
+- `model_catalog.rs` projects the provider health table after merging discovery and
   account catalogs, before building the picker.
 - For #1105, `local_model_discovery::catalog_twins` matches advertised Ollama
   and mesh routes on a normalized serving root and digest, falling back to
@@ -828,7 +829,8 @@ target.
   `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
 - Spoken turns (`leo-voice`, `call-voice`) that pick no model use `[roles] voice`,
   then the global model. A request `model_id`, role, named agent or session pin
-  wins. The voice model is fail-soft: one that can't resolve runs the global model.
+  wins. A voice model that can't resolve is left out here, because the
+  runtime fails a turn whose agent model is missing.
   Verify with `cargo test --locked -p ocean-daemon voice_role`.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.

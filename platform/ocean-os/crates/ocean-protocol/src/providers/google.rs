@@ -145,7 +145,12 @@ struct UsageMetadata {
     thoughts_token_count: u64,
 }
 
-fn convert_messages(messages: &[Message]) -> Vec<Value> {
+/// Stands for the signature of a call that another provider's model made. Gemini 3
+/// and later refuse the running turn when the first call of a reply has none.
+/// <https://ai.google.dev/gemini-api/docs/thought-signatures>
+const FOREIGN_CALL_SIGNATURE: &str = "skip_thought_signature_validator";
+
+fn convert_messages(messages: &[Message], model: &str) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for m in messages {
         match m {
@@ -164,6 +169,8 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
             }
             Message::Assistant(a) => {
                 let mut parts: Vec<Value> = Vec::new();
+                let mut stand_in = (a.provider != "google" && !model.starts_with("gemini-2"))
+                    .then_some(FOREIGN_CALL_SIGNATURE);
                 for c in &a.content {
                     match c {
                         Content::Text { text } => parts.push(json!({"text": text})),
@@ -184,7 +191,9 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                                 call["id"] = json!(id);
                             }
                             let mut part = json!({ "functionCall": call });
-                            if let Some(signature) = thought_signature {
+                            if let Some(signature) =
+                                thought_signature.as_deref().or(stand_in.take())
+                            {
                                 part["thoughtSignature"] = json!(signature);
                             }
                             parts.push(part);
@@ -331,7 +340,7 @@ fn gemini_schema(schema: &Value) -> Value {
 
 fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
     let mut body = json!({
-        "contents": convert_messages(&context.messages),
+        "contents": convert_messages(&context.messages, &model.id),
     });
     if let Some(sp) = &context.system_prompt {
         body["systemInstruction"] = json!({"role": "system", "parts": [{"text": sp}]});
@@ -984,21 +993,24 @@ mod tests {
                 }
             ])
         );
-        let unsigned = convert_messages(&[Message::Assistant(AssistantMessage {
-            content: vec![Content::ToolCall {
-                id: "call_1".into(),
-                name: "glob".into(),
-                arguments: json!({}),
-                thought_signature: None,
-            }],
-            api: "google".into(),
-            provider: "google".into(),
-            model: "test".into(),
-            usage: Usage::default(),
-            stop_reason: StopReason::ToolUse,
-            error_message: None,
-            timestamp: now_ms(),
-        })]);
+        let unsigned = convert_messages(
+            &[Message::Assistant(AssistantMessage {
+                content: vec![Content::ToolCall {
+                    id: "call_1".into(),
+                    name: "glob".into(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                }],
+                api: "google".into(),
+                provider: "google".into(),
+                model: "test".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: now_ms(),
+            })],
+            "gemini-3-pro",
+        );
         assert!(unsigned[0]["parts"][0].get("thoughtSignature").is_none());
     }
 
@@ -1017,7 +1029,7 @@ mod tests {
             timestamp: now_ms(),
         }];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
         assert_eq!(out.len(), 1);
         let parts = out[0]["parts"].as_array().expect("parts array missing");
 
@@ -1053,7 +1065,7 @@ mod tests {
             timestamp: now_ms(),
         })];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
 
         // functionResponse still carries the textual output…
         let fr = out
@@ -1087,7 +1099,7 @@ mod tests {
             timestamp: now_ms(),
         })];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
         assert_eq!(out.len(), 1, "no extra image content should be appended");
         assert_eq!(
             out[0]["parts"][0]["functionResponse"]["response"]["output"],
@@ -1098,6 +1110,41 @@ mod tests {
             .flat_map(|c| c["parts"].as_array().cloned().unwrap_or_default())
             .any(|p| p.get("inlineData").is_some());
         assert!(!has_inline, "text-only result must not emit inlineData");
+    }
+
+    /// A turn that another provider began goes on here with that model's calls.
+    #[test]
+    fn a_foreign_call_carries_the_stand_in_signature() {
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: json!({}),
+            thought_signature: None,
+        };
+        for (provider, model, signed) in [
+            ("anthropic", "gemini-4-hydrogen", true),
+            ("anthropic", "gemini-2.5-flash", false),
+            ("google", "gemini-4-hydrogen", false),
+        ] {
+            let reply = Message::Assistant(AssistantMessage {
+                content: vec![call("a"), call("b")],
+                api: "test".into(),
+                provider: provider.into(),
+                model: "test".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: 0,
+            });
+            let out = convert_messages(&[reply], model);
+            let first = &out[0]["parts"][0]["thoughtSignature"];
+            assert_eq!(
+                first == FOREIGN_CALL_SIGNATURE,
+                signed,
+                "{provider} {model}"
+            );
+            assert!(out[0]["parts"][1].get("thoughtSignature").is_none());
+        }
     }
 
     // Standalone thinking stays out of Gemini history while text and tool calls replay.
@@ -1126,7 +1173,7 @@ mod tests {
             timestamp: now_ms(),
         })];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
         assert_eq!(out.len(), 1, "expected a single model content");
         assert_eq!(out[0]["role"], "model");
 
@@ -1311,7 +1358,7 @@ mod tests {
             timestamp: now_ms(),
         })];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
         let output = out[0]["parts"][0]["functionResponse"]["response"]["output"]
             .as_str()
             .expect("output text missing");
@@ -1342,7 +1389,7 @@ mod tests {
             timestamp: now_ms(),
         })];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
         assert_eq!(
             out[0]["parts"][0]["functionResponse"]["response"]["output"], "ok",
             "successful result output must be untouched (no ERROR prefix)"
@@ -1565,7 +1612,7 @@ mod tests {
             }),
         ];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
 
         // Replayed functionCalls each carry their id.
         let model_parts = out[0]["parts"].as_array().expect("model parts");
@@ -1598,7 +1645,7 @@ mod tests {
             timestamp: now_ms(),
         })];
 
-        let out = convert_messages(&messages);
+        let out = convert_messages(&messages, "gemini-3-pro");
         assert!(
             out[0]["parts"][0]["functionResponse"].get("id").is_none(),
             "an empty tool_call_id must not produce a functionResponse.id field"

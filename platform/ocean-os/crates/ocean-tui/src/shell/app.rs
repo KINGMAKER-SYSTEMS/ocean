@@ -4679,29 +4679,20 @@ impl App {
                         LoginTarget::Codex(account) => {
                             (ocean_oauth::OAuthProvider::Codex, account.clone())
                         }
-                        LoginTarget::ChatGptPlan => (ocean_oauth::OAuthProvider::ChatGptPlan, None),
+                        LoginTarget::ChatGptPlan(account) => {
+                            (ocean_oauth::OAuthProvider::ChatGptPlan, account.clone())
+                        }
                     };
                     tokio::spawn(async move {
                         let label = provider.label();
-                        let session = match ocean_oauth::begin(provider, None).await {
+                        let session = ocean_oauth::begin(provider, account.as_deref(), None);
+                        let session = match session.await {
                             Ok(s) => s,
                             Err(e) => {
                                 let _ = tx
                                     .send(Action::LoginDone(format!("{label} login failed: {e}")));
                                 return;
                             }
-                        };
-                        let session = match account.as_deref() {
-                            Some(account) => match session.as_backup_account(account) {
-                                Ok(session) => session,
-                                Err(e) => {
-                                    let _ = tx.send(Action::LoginDone(format!(
-                                        "{label} login failed: {e}"
-                                    )));
-                                    return;
-                                }
-                            },
-                            None => session,
                         };
                         let _ = tx.send(Action::Status(format!(
                             "{label} login: complete auth in your browser (or open {})",
@@ -7538,7 +7529,7 @@ impl App {
                             // exactly as a `/login <target>` would.
                             let target = match row.block_key {
                                 "claude-code" => LoginTarget::Claude(None),
-                                "openai-chatgpt" => LoginTarget::ChatGptPlan,
+                                "openai-chatgpt" => LoginTarget::ChatGptPlan(None),
                                 _ => LoginTarget::Codex(None),
                             };
                             self.providers_open = false;

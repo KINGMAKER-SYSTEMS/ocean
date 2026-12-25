@@ -515,6 +515,9 @@ struct ModelCatalogEntry {
     aliases: Vec<String>,
     #[serde(default)]
     ready: bool,
+    /// The end of a provider's limit. The turn can go on with another login or model.
+    #[serde(default)]
+    ready_again_at: Option<i64>,
 }
 
 async fn preflight_model(client: &reqwest::Client, base: &str, model: &str) -> Result<String> {
@@ -540,7 +543,7 @@ fn ready_model_route(catalog: &ModelCatalog, model: &str) -> Result<String> {
             .find(|entry| entry.aliases.iter().any(|alias| alias == model))
     });
     if let Some(entry) = matched {
-        if entry.ready {
+        if entry.ready || entry.ready_again_at.is_some() {
             return Ok(entry.id.clone());
         }
         let ready: Vec<_> = choices
@@ -1204,6 +1207,20 @@ mod tests {
             ready_model_route(&legacy, "legacy-only").unwrap(),
             "legacy-only"
         );
+    }
+
+    /// A weekly limit lasts for days, and the turn can run elsewhere meanwhile.
+    #[test]
+    fn preflight_leaves_a_model_at_its_limit_to_the_turn() {
+        let catalog: ModelCatalog = serde_json::from_value(json!({"routes": [{
+            "id": "openai/example",
+            "ready": false,
+            "unready_reason": "quota_exhausted",
+            "ready_again_at": 1_900_000_000,
+        }]}))
+        .unwrap();
+        let route = ready_model_route(&catalog, "openai/example").unwrap();
+        assert_eq!(route, "openai/example");
     }
 
     /// Answer these requests in order: request line, status, content type, body.

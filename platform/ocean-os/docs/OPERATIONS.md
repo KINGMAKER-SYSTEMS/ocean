@@ -103,10 +103,21 @@ the daemon's model routes/TUI picker.
 `/ready`, `/v1/models`, and hosted fallback selection honor refusals observed
 on real turns for the current credential and affected account or model. This
 lookup makes no provider requests. Unready rows can report `unready_reason`
-and `ready_again_at` in Unix seconds. Refusals expire at the provider reset
-or after six hours, whichever comes first. A new credential has its own
-availability. Explicit turns still use configuration readiness, so a success
-can clear the account-wide refusal and any refusal for that model.
+and `ready_again_at` in Unix seconds. A provider with backup accounts is unready
+only while every account rests.
+
+A refusal rests the account, or only the model it was about, until the reset that
+the provider stated, for eight days at most. Without a stated reset the rest is
+one minute, and doubles with every further refusal up to 30 minutes. A success
+ends it. A new credential starts clean; a token that Ocean renews keeps the
+limits of the old one, and so does a Codex token that the Codex CLI renews. When
+Claude Code renews its own token, one refused request finds a limit again. Explicit turns still use configuration readiness, so they
+can end a rest early.
+
+All of this is in `provider-health.json` in the config directory, so it outlasts
+a restart. The file knows accounts only by a hash of their credential. Delete it
+to forget every rest; the next requests fill it again. Ocean takes over what an
+older `provider-refusals.json` still holds when it starts, and deletes that file.
 
 When the selected model has no credential because its login expired, `/ready`
 renews the login with its refresh token, as a turn would. This covers logins
@@ -151,18 +162,38 @@ gateway such as OpenRouter. The question goes to the address of the route with i
 key, at most once an hour while it gets an answer. Where a gateway's list does not
 state the window, name it yourself in `OCEAN_LOCAL_CONTEXT_WINDOWS`.
 
+### When a provider stops
+
+A turn whose provider refuses it goes on with another one, also in the middle: the
+finished rounds and tool results stay, and only the refused round is asked again.
+No tool runs twice. Ocean first waits as described in the
+[operator guide](OCEAN_RUNTIME_OPERATOR_GUIDE.md#when-a-failed-round-is-sent-again).
+The turn stays where it is when that round had already shown something, or when the
+request itself was refused.
+
+The next route is the one on which this chat last finished a turn, then the last
+one that worked in any chat, then `OCEAN_PROVIDER_FALLBACK` in order
+(`OCEAN_PROVIDER_FALLBACK=glm/glm-5.4,deepseek-flash`). Without that list Ocean tries
+its own order, but only routes that have answered a turn with the key or on the plan
+you have now. Each provider is asked once. The client shows every move. When all refuse, the
+turn ends with the first refusal and names the others.
+
+Never replaced: a model asked for with `exact_model`, a model whose agent sets
+`fallback = "none"`, and a local model by a hosted one. An agent whose model does not
+exist stops and says so. The Grok, Cursor and Antigravity programs can hand a turn
+over before they have done anything, but never take one.
+
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
 When the main login is refused for a rate limit, a spent plan or an empty
 balance (HTTP 429 or 402), the same request moves to the next login for that
 provider with the same model and context, at any round of a turn. The refused
-login rests until the reset the provider gave (30 minutes when it gave none, 60
-seconds for a plain rate limit), and every later request tries the main login
-first again, so work returns to it on its own. A login whose plan does not
-include the model is passed over the same way, but only for that model and that
-turn. Only when every login is refused does the turn fall through to
-cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
+login rests as described above, a plain rate limit for a minute at least, and
+every later request tries the main login first again once it is over, so work
+returns to it on its own. A login whose plan does not include the model rests for
+that model only. Only when every login is refused does the turn move to another
+provider.
 
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,
@@ -173,9 +204,9 @@ A local or mesh turn never fails over to a hosted model. To keep local chats
 answering when one engine is stuck, list other local routes in
 `OCEAN_LOCAL_FALLBACK`, in order, for example
 `OCEAN_LOCAL_FALLBACK=mesh/qwen4-uncensored:35b-a3b-q4km@studio`. A local turn
-that fails before producing any output (connection refused, dropped, or silent
-past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
-not the route that failed. Entries that resolve to anything but Ollama,
+whose round fails before producing any output (connection refused, dropped, or
+silent past `OCEAN_PROVIDER_STALL_SECS`) moves to the first ready entry that it has
+not tried. Entries that resolve to anything but Ollama,
 llama.cpp, a mesh peer or an `openai-compatible` server on your own network are
 ignored. Such a server counts as local: its chats never fall back to a hosted
 model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK` entries, and it
@@ -242,20 +273,27 @@ server and a count of at least 1; anything else sets no cap.
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
-  `POST /v1/auth/providers/codex/login?account=2` (also `claude`). Use a
-  browser profile signed in to the second account. The login is stored as
-  `openai-codex#2` next to `openai-codex` in Ocean's `auth.json`, refreshed like
-  the main login, and never replaces it.
+  `POST /v1/auth/providers/codex/login?account=2` (also `claude` and `chatgpt`), or
+  with `/login codex 2` in the TUI. Use a browser profile signed in to the second
+  account: an account that is signed in already is refused (`same_account`), because
+  it would share the limits. (A Claude login saved by an earlier Ocean does not say
+  which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
+  `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
+  replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
   `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
 - For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,
   for example `"glm#2"`.
 
+Ocean renews a plan's login before a model round when its token ends within five
+minutes. When a provider refuses a token, Ocean renews it once and asks that round
+again; only a second refusal moves on to the next login.
+
 Logins are tried as main, then labels in order (`2` before `10`, numbers before
 names). Each switch is a visible `account_switched` turn event naming the
 provider, the two account labels, the reason and when the refused login is
 expected back, and a daemon log line. `GET /v1/auth/providers` lists every
-login and whether it is ready or resting. Failover only uses the logins in this
+login and whether it is ready, resting or rejected. Failover only uses the logins in this
 daemon's own provider setup. `OCEAN_CODEX_BASE_URL` points the Codex route at
 another server, for a local stand-in when testing this.
 
