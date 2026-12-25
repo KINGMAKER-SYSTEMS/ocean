@@ -120,6 +120,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         desc: "provider logins (popup) or /login [claude|codex|chatgpt] [label] browser flow",
         group: "session",
     },
+    SlashCommand {
+        name: "/logout",
+        desc: "sign out of a provider (Claude, Codex, ChatGPT)",
+        group: "session",
+    },
     // ── workspace ──────────────────────────────────────────────────────────
     SlashCommand {
         name: "/cd",

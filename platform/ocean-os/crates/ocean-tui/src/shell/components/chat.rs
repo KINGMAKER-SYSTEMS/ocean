@@ -39,7 +39,9 @@ pub use story::Story;
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
-    app::{connect::ConnectAction, devices::DevicesAction, rewind::RewindAction},
+    app::{
+        connect::ConnectAction, devices::DevicesAction, logout::LogoutAction, rewind::RewindAction,
+    },
     client::SteerError,
     component::Component,
     diff::{DiffKind, DiffRow},
@@ -3656,6 +3658,7 @@ impl ChatComponent {
             "/beam" => Some(Action::BeamSession),
             "/connect" => Some(Action::Connect(ConnectAction::Open)),
             "/devices" => Some(Action::Devices(DevicesAction::Open)),
+            "/logout" => Some(Action::Logout(LogoutAction::Open)),
             "/files" => Some(Action::Navigate(Nav::Files)),
             "/flow" => Some(Action::Navigate(Nav::Flow)),
             "/graph" => Some(Action::Navigate(Nav::Graph)),

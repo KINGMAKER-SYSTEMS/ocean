@@ -35,7 +35,7 @@ impl Daemon {
         told.answers.insert(route.into(), (status, answer));
     }
 
-    fn refuses(&self, route: &str, code: &str, message: &str) {
+    pub(super) fn refuses(&self, route: &str, code: &str, message: &str) {
         self.says(route, 409, json!({ "error": code, "message": message }));
     }
 
@@ -223,6 +223,8 @@ impl Fixture {
                 connect.into_iter().for_each(|view| view.draw(frame));
                 let devices = self.app.devices.as_mut();
                 devices.into_iter().for_each(|view| view.draw(frame));
+                let logout = self.app.logout.as_mut();
+                logout.into_iter().for_each(|view| view.draw(frame));
             })
             .unwrap();
         let cells = terminal.backend().buffer().content();
@@ -248,7 +250,10 @@ impl Fixture {
             let action = tokio::time::timeout(Duration::from_secs(20), self.actions.recv());
             let action = action.await.unwrap_or_else(|_| panic!("{text}: {card}"));
             let action = action.unwrap();
-            if matches!(action, Action::Connect(_) | Action::Devices(_)) {
+            if matches!(
+                action,
+                Action::Connect(_) | Action::Devices(_) | Action::Logout(_)
+            ) {
                 self.app.dispatch(action);
             }
         }
@@ -267,9 +272,7 @@ impl Fixture {
 
     pub(super) fn press_after(&mut self, rest: Duration, key: KeyCode) {
         let long_ago = Instant::now().checked_sub(rest);
-        let connect = self.app.connect.iter_mut().map(|view| &mut view.attention);
-        let devices = self.app.devices.iter_mut().map(|view| &mut view.attention);
-        connect.chain(devices).for_each(|card| {
+        self.app.attentions().for_each(|card| {
             card.resting_since = card.resting_since.and(long_ago);
         });
         self.at_once(key);

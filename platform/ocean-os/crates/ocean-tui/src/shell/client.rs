@@ -11,6 +11,7 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
+mod logins;
 mod owner;
 
 use std::{
@@ -40,6 +41,7 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
+pub use self::logins::{ProviderLogins, SignedOut};
 pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};

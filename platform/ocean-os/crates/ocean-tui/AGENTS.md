@@ -124,6 +124,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `cargo test --locked -p ocean-tui -- connect devices` and
   `cargo test --locked -p ocean-tui --test connect_terminal`, which runs the program in
   a terminal of three sizes.
+- `/logout` (`shell/app/logout.rs`) lists the logins in the daemon's own file, asks once
+  in such a card and says whether the provider confirmed. A login of Codex, of Claude Code
+  or of the environment is named but not offered, because the daemon cannot end it.
+  Verify with `cargo test --locked -p ocean-tui -- logout`.
 - Requests that need the owner's key go through `DaemonClient::owner`
   (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
@@ -650,6 +654,15 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   horizontally, mouse-wheel scrolling stays independent until the next keyboard
   edit/navigation, and rendered text/cursor geometry share terminal sanitization
   plus Unicode cell widths.
+- The editor never writes over a file that somebody else changed
+  (`shell/editor/on_disk.rs`). A tab remembers size, time and hash of its file. Saving
+  writes a new file beside it, looks once more and renames; if the file is not the known
+  one, it writes nothing and the tab asks (`shell/components/editor/question.rs`), by the
+  rules of the cards above, so that typing on answers nothing. A failure stays above the
+  text and the tab stays unsaved. The tab on the screen looks at its file once a second
+  and reloads it, unless it has changes of its own.
+  Verify with `cargo test --locked -p ocean-tui -- on_disk question` and
+  `cargo test --locked -p ocean-tui --test editor_terminal`.
 - Inline image rendering is local-only and PNG-native at the terminal boundary: descriptor-confine regular-file sources to the active Markdown/workspace base on Unix and fail closed on platforms without exact descriptor identity, accept only complete CRC- and decoder-validated byte/dimension-bounded local PNGs, snapshot them read-only into a private per-process 64-entry/64-MiB cache removed on exit, bound negative resolution attempts, and never decode data URIs, invoke converters, or fetch remote/embedded resources. Reserve stable logical rows, place only fully visible beds from the currently painted center, clear out-of-band Kitty pixels across scrolling/resize/overlay/viewer transitions, and preserve ratatui's real cursor around every placement. Unknown terminals, multiplexers, other formats, and remote/escaping paths keep a text fallback.
 - Coordinate API/event changes with `ocean-daemon` and `ocean-core`.
 - The model registry lives in `ocean-providers` (`known_models` + resolver

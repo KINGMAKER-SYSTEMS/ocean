@@ -461,6 +461,8 @@ pub enum Action {
     Connect(super::app::connect::ConnectAction),
     /// `/devices` — the connected phones and laptops.
     Devices(super::app::devices::DevicesAction),
+    /// `/logout` — sign out of a provider.
+    Logout(super::app::logout::LogoutAction),
     /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
     OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.

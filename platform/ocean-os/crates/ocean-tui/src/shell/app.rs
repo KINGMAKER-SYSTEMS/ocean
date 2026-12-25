@@ -19,9 +19,10 @@
 //! ⌃⌥6 terminal · Tab cycles focus · Esc → back to chat (double-Esc leaves the
 //! terminal dock) · ⌃Q quits (⌃C passes to the PTY).
 
-mod card;
+pub(in crate::shell) mod card;
 pub(in crate::shell) mod connect;
 pub(in crate::shell) mod devices;
+pub(in crate::shell) mod logout;
 mod open_chat;
 pub(in crate::shell) mod rewind;
 
@@ -869,6 +870,7 @@ pub struct App {
     rewind: Option<rewind::Rewind>,
     connect: Option<connect::Connect>,
     devices: Option<devices::DevicesView>,
+    logout: Option<logout::LogoutView>,
     memory_loading: bool,
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
@@ -1153,6 +1155,7 @@ impl App {
             rewind: None,
             connect: None,
             devices: None,
+            logout: None,
             memory_loading: false,
             memory_entries: Vec::new(),
             memory_query: String::new(),
@@ -1797,6 +1800,10 @@ impl App {
             self.devices_event(&evt);
             return;
         }
+        if self.logout.is_some() && !matches!(evt, CrosstermEvent::Resize(..)) {
+            self.logout_event(&evt);
+            return;
+        }
         // The `/advisor` picker is modal, same as `/models`.
         if self.advisor_open {
             match evt {
@@ -2222,6 +2229,9 @@ impl App {
                     // escape hatch below like every other center surface.
                     Focus::Center
                         if self.center == Center::Board && self.board.has_open_input() => {}
+                    // So does the editor's question about a changed file.
+                    Focus::Center
+                        if self.center == Center::Editor && self.editor.question().is_some() => {}
                     // Editor/graph and the side rails → straight back to chat.
                     // While a turn runs, the same Esc also stops it: Esc means
                     // "stop" wherever the keyboard happens to be.
@@ -4572,6 +4582,7 @@ impl App {
             Action::Rewind(action) => self.rewind_action(action),
             Action::Connect(action) => self.connect_action(action),
             Action::Devices(action) => self.devices_action(action),
+            Action::Logout(action) => self.logout_action(action),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -8594,9 +8605,7 @@ impl App {
         self.dragging_tree = false;
         self.dragging_term = false;
         self.chat.forget_shown_approvals();
-        let connect = self.connect.iter_mut().map(|view| &mut view.attention);
-        let devices = self.devices.iter_mut().map(|view| &mut view.attention);
-        connect.chain(devices).for_each(|card| card.shown = false);
+        self.attentions().for_each(|card| card.shown = false);
     }
 
     fn modal_open(&self) -> bool {
@@ -8610,6 +8619,7 @@ impl App {
             || self.rewind.is_some()
             || self.connect.is_some()
             || self.devices.is_some()
+            || self.logout.is_some()
             || self.inspect.is_some()
             || self.providers_open
     }
@@ -8864,6 +8874,9 @@ impl App {
             view.draw(frame);
         }
         if let Some(view) = &mut self.devices {
+            view.draw(frame);
+        }
+        if let Some(view) = &mut self.logout {
             view.draw(frame);
         }
         if let Some(panel) = &mut self.inspect {
@@ -11070,9 +11083,11 @@ mod tests {
 
     mod connect;
     mod devices;
+    mod editor;
     mod flow;
     mod goal;
     mod inspect;
+    mod logout;
     mod model_pull;
     mod open_chat;
     mod rename;

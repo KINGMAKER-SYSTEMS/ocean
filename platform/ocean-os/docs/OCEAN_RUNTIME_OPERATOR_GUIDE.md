@@ -937,7 +937,9 @@ Primary controls:
 - `Tab` — complete an active slash/file picker, otherwise cycle focus
 - bottom navigation buttons — sessions, chat, editor, graph, terminal, files
 - `/new` — start a fresh daemon session in the active project
-- `/models`, `/thinking`, `/login`, `/settings` — runtime controls
+- `/models`, `/thinking`, `/login`, `/logout`, `/settings` — runtime controls
+- `Ctrl-S` in the editor — save; if an agent changed the file meanwhile, Ocean writes
+  nothing and asks: `r` reload, `k` keep yours, `d` show both
 
 Bare `/login` separates **Agent models** from **Voice models**. Agent rows keep
 their existing OAuth/API-key behavior. Voice keys are entered in the same masked
