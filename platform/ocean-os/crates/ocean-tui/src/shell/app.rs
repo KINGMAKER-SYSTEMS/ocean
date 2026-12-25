@@ -4600,6 +4600,17 @@ impl App {
                 self.memory_sel = 0;
             }
             Action::Inspect(topic) => self.open_inspect(*topic),
+            Action::StopJobs(number) => match self.session_id {
+                None => self.set_notice("nothing is running".into()),
+                Some(session_id) => {
+                    let (client, tx) = (self.client.clone(), self.actions_tx.clone());
+                    let number = *number;
+                    tokio::spawn(async move {
+                        let said = client.stop_jobs(session_id, number).await;
+                        let _ = tx.send(Action::Status(said.unwrap_or_else(|error| error)));
+                    });
+                }
+            },
             Action::InspectLoaded { request, answer } => {
                 if let Some(panel) = &mut self.inspect {
                     panel.answered(*request, answer);
@@ -6697,7 +6708,7 @@ impl App {
     /// Open the panel on `topic` and ask the daemon for what it shows.
     fn open_inspect(&mut self, topic: Topic) {
         let session_id = self.session_id;
-        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes) {
+        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes | Topic::Jobs) {
             self.set_notice("no session yet — send a message first".into());
             return;
         }
@@ -6716,7 +6727,8 @@ impl App {
                     .session_diff(id)
                     .await
                     .map(|diff| Answer::Changes(diff.into())),
-                (Topic::Context | Topic::Changes, None) => return,
+                (Topic::Jobs, Some(id)) => client.jobs(id).await.map(Answer::Jobs),
+                (Topic::Context | Topic::Changes | Topic::Jobs, None) => return,
             };
             let answer = answer.map(Arc::new);
             let _ = tx.send(Action::InspectLoaded { request, answer });

@@ -1922,6 +1922,44 @@ impl DaemonClient {
         self.ask("/diff", self.http.get(url), "/diff").await
     }
 
+    /// `GET /v1/jobs`: the commands that a chat runs or had in the background.
+    pub async fn jobs(&self, session_id: AgentSessionId) -> Result<Vec<Job>, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/jobs", self.base))
+            .query(&[("session_id", session_id.to_string())]);
+        self.ask("/jobs", request, "/jobs").await
+    }
+
+    /// Stop one job, or everything that a chat without a running turn still has.
+    /// Returns what to tell the person.
+    pub async fn stop_jobs(
+        &self,
+        session_id: AgentSessionId,
+        number: Option<i64>,
+    ) -> Result<String, String> {
+        if let Some(number) = number {
+            let request = self
+                .http
+                .post(format!("{}/v1/jobs/{number}/stop", self.base));
+            let state: String = self.ask("/jobs", request, "/job/state").await?;
+            return Ok(match state.as_str() {
+                "running" => format!("job {number} has been told to stop"),
+                state => format!("job {number}: {state}"),
+            });
+        }
+        let request = self
+            .http
+            .post(format!("{}/v1/messages/cancel", self.base))
+            .json(&serde_json::json!({ "session_id": session_id }));
+        let stopped: Vec<serde_json::Value> = self.ask("/stop", request, "/messages").await?;
+        Ok(match stopped.len() {
+            0 => "nothing is running".into(),
+            1 => "stopped 1 command in the background".into(),
+            many => format!("stopped {many} commands in the background"),
+        })
+    }
+
     /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.
     pub async fn rules(&self, cwd: &str) -> Result<Vec<RulesFile>, String> {
         let request = self
@@ -2412,6 +2450,19 @@ fn ok_or_payload_error(payload: &serde_json::Value) -> Result<(), String> {
             .unwrap_or("the daemon rejected the room request")
             .to_string())
     }
+}
+
+/// One command from `GET /v1/jobs`, for the `/jobs` panel.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Job {
+    pub job: i64,
+    pub command: String,
+    pub state: String,
+    pub exit: Option<i32>,
+    /// Whether it goes on, or went on, after its call.
+    pub background: bool,
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
 }
 
 /// One language server from `GET /v1/lsp`, for the `/lsp` panel.

@@ -60,6 +60,41 @@ async fn each_command_asks_the_daemon_for_its_own_part() {
 }
 
 #[tokio::test]
+async fn jobs_are_listed_and_stopped_one_by_one_or_all_at_once() {
+    let id = id(33);
+    let job = json!({
+        "job": 12, "command": "make", "state": "running", "exit": null,
+        "background": true, "started_ms": 5, "finished_ms": null,
+    });
+    let answers = [
+        json!({"jobs": [job]}),
+        json!({"job": {"state": "stopped"}}),
+        json!({"messages": [{}, {}]}),
+        json!({"messages": []}),
+    ];
+    let answers = answers.map(|body| ("200 OK", body.to_string()));
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
+    assert_eq!(client.jobs(id).await.unwrap()[0].job, 12);
+    let mut said = Vec::new();
+    for number in [Some(12), None, None] {
+        said.push(client.stop_jobs(id, number).await.unwrap());
+    }
+    let two = "stopped 2 commands in the background";
+    assert_eq!(said, ["job 12: stopped", two, "nothing is running"]);
+    let all = (
+        "POST /v1/messages/cancel HTTP/1.1".to_owned(),
+        json!({ "session_id": id }),
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests[0].0,
+        format!("GET /v1/jobs?session_id={id} HTTP/1.1")
+    );
+    assert_eq!(requests[1].0, "POST /v1/jobs/12/stop HTTP/1.1");
+    assert_eq!(requests[2..], [all.clone(), all]);
+}
+
+#[tokio::test]
 async fn a_refused_request_says_why() {
     let too_old = "this daemon does not support /diff yet; update and restart it";
     let refusal = json!({"ok": false, "error": "session not found"}).to_string();
@@ -99,6 +134,7 @@ async fn only_the_session_commands_need_a_session() {
     for (topic, needs_session) in [
         (Topic::Context, true),
         (Topic::Changes, true),
+        (Topic::Jobs, true),
         (Topic::Rules, false),
         (Topic::LanguageServers, false),
     ] {

@@ -3473,12 +3473,11 @@ impl ChatComponent {
                 if self.busy {
                     self.pause_queued_prompts_for_interrupt();
                     Some(Action::InterruptTurn)
+                } else if cleared == 0 {
+                    Some(Action::StopJobs(None))
                 } else {
-                    Some(Action::Status(if cleared == 0 {
-                        "nothing is running".into()
-                    } else {
-                        format!("stopped · {cleared} queued message(s) cleared")
-                    }))
+                    let stopped = format!("stopped · {cleared} queued message(s) cleared");
+                    Some(Action::Status(stopped))
                 }
             }
             "/clear" => {
@@ -3574,6 +3573,14 @@ impl ChatComponent {
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/jobs" => Some(match args.split_whitespace().collect::<Vec<_>>()[..] {
+                [] => Action::Inspect(Topic::Jobs),
+                ["stop", number] => match number.parse() {
+                    Ok(number) => Action::StopJobs(Some(number)),
+                    Err(_) => Action::Status(format!("{number} is no number of a job")),
+                },
+                _ => Action::Status("usage: /jobs or /jobs stop <number>".into()),
+            }),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/image" => {
@@ -8336,6 +8343,25 @@ mod tests {
                 "{args:?}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn jobs_are_shown_and_stopped() {
+        let mut chat = ChatComponent::default();
+        let mut run = |name, args| chat.run_slash(name, args);
+        assert!(matches!(
+            run("/jobs", " "),
+            Some(Action::Inspect(Topic::Jobs))
+        ));
+        let stop = run("/jobs", "stop 12");
+        assert!(matches!(stop, Some(Action::StopJobs(Some(12)))));
+        for args in ["stop", "stop it", "12"] {
+            assert!(
+                matches!(run("/jobs", args), Some(Action::Status(_))),
+                "{args}"
+            );
+        }
+        assert!(matches!(run("/stop", ""), Some(Action::StopJobs(None))));
     }
 
     #[test]
