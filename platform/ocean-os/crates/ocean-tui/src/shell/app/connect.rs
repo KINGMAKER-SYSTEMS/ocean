@@ -382,8 +382,8 @@ impl Connect {
             Answer::On => return true,
             Answer::NoApp => self.go(Step::Stop(
                 "This Ocean has no web app that a phone could open. The npm package of Ocean \
-                 has it. If you build Ocean yourself, install Trunk, then install Ocean \
-                 again. ops/README.md says how."
+                 has it. If you build Ocean yourself, make sure that Trunk is installed, \
+                 then run ops/install-ocean-daemon.sh again. ops/README.md says how."
                     .into(),
             )),
             Answer::Off(access) => self.go(Step::TurnOn(access)),
@@ -532,8 +532,7 @@ impl Connect {
         let mut cards = self.cards(screen).into_iter().peekable();
         while let Some(card) = cards.next() {
             if card.fits(screen) || cards.peek().is_none() {
-                self.attention.shown =
-                    card.draw(frame, self.attention.hurried) && self.busy.is_none();
+                self.attention.shown = card.draw(frame, &self.attention) && self.busy.is_none();
                 return;
             }
         }
@@ -550,7 +549,7 @@ impl Connect {
                 title: "CONNECT A PHONE OR LAPTOP",
                 widest: 68,
                 lines,
-                keys: hint(self.busy.as_ref().map_or(keys, |(_, meanwhile)| meanwhile)),
+                keys: self.busy.as_ref().map_or(keys, |(_, meanwhile)| meanwhile),
             }
         };
         let blank = Line::default;

@@ -499,7 +499,9 @@ outlines without a browser or canvas.
   sent next waits behind it, and Stop ends the repeats. "Remove" takes the row away at
   once and keeps the id until Ocean has heard that it shall not run. After either, Ocean
   is told to cancel what it may have started, at the end of the try and whenever the
-  connection is back, whatever chat is open; "Try again" takes a Stop back.
+  connection is back, whatever chat is open. "Try again" takes a Stop back. Ocean never
+  runs an id again that it has stopped, so the same words get a new one if the answer to
+  the cancel says that it has; a new try waits for that answer.
   `sessionStorage` keeps all this over a reload, for this tab only, and nothing goes out
   by itself then. Over 1 MB it is saved without its pictures.
 - A request with a time limit goes through `within` in `device.rs`, which aborts it when

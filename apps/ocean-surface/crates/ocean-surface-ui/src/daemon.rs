@@ -51,8 +51,8 @@ mod unsent;
 pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
+use unsent::{new_id, Outbox, Reply, Unsent};
 pub(crate) use unsent::{tab_storage, Stand, UnsentHere};
-use unsent::{uuid, Outbox, Reply, Unsent};
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -1568,6 +1568,9 @@ pub struct ToolResult {
 struct RequestCancelResponse {
     #[serde(default)]
     ok: bool,
+    /// What became of the request.
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     message: String,
 }
@@ -4589,7 +4592,7 @@ impl Daemon {
         let decision_token = mint_decision_token();
         self.active_decision_token.set(Some(decision_token.clone()));
         let Some(session_id) = session_id else {
-            let id = uuid(&mint_decision_token()).unwrap_or_default();
+            let id = new_id();
             let message = Unsent::first(id, &prompt, client_type, pending_images, echo, is_retry);
             let (id, _) = self.outbox.begin(message);
             let daemon = self.clone();
@@ -4704,8 +4707,7 @@ impl Daemon {
                 })
                 .structural_edit_previews = true;
         }
-        // A new message has a new id, even with the words of an older one.
-        let message_id = uuid(&mint_decision_token()).unwrap_or_default();
+        let message_id = new_id();
         let body = AgentTurnRequest {
             message_id: Some(&message_id),
             prompt: &prompt,
@@ -5294,10 +5296,12 @@ impl Daemon {
     /// snapshot is still the current one.
     fn spawn_session_projection(&self, id: String, generation: u64) {
         let daemon = self.clone();
-        spawn_local(async move {
-            let result = daemon.recover_session_projection(&id, generation).await;
-            daemon.finish_session_projection(&id, generation, result);
-        });
+        spawn_local(async move { daemon.load_session_projection(&id, generation).await });
+    }
+
+    async fn load_session_projection(&self, id: &str, generation: u64) {
+        let result = self.recover_session_projection(id, generation).await;
+        self.finish_session_projection(id, generation, result);
     }
 
     fn finish_session_projection(&self, id: &str, generation: u64, result: Result<(), String>) {
