@@ -12,8 +12,8 @@ use std::{
 };
 
 use ocean_agent::{FileEdits, SessionWork};
+use ocean_core::private_files::is_private_path;
 use ocean_core::{DiffBase, DiffFile, FileChange, LineCounts, SessionDiff};
-use ocean_runtime::private_files::is_private_path;
 use tokio::time::{timeout_at, Instant};
 
 use crate::project_registry::bounded_git_output;

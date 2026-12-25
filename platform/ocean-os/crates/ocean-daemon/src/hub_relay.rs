@@ -12,14 +12,15 @@ use axum::extract::{rejection::JsonRejection, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use ocean_core::usage::{Asker, Purpose};
 use ocean_protocol::pictures::HUB_PICTURE_BYTES;
 use ocean_protocol::providers::hub::{HubRefusal, HubStreamRequest};
 use ocean_protocol::retry::{retry_config, RetryConfig};
 use ocean_protocol::{
-    AssistantMessage, AssistantMessageEvent, AuthMethod, Context, Error, FailureClass, Model,
-    StopReason, StreamOptions, Usage,
+    AssistantMessage, AssistantMessageEvent, AuthMethod, Context, Error, FailureClass, Meter,
+    MeterSink, Model, StopReason, StreamOptions, Usage,
 };
-use ocean_providers::{ProviderEnv, ProviderId, ResolvedCredential};
+use ocean_providers::{ProviderEnv, ProviderId, ResolvedCredential, PRIMARY_ACCOUNT};
 use serde_json::json;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -129,16 +130,6 @@ fn shape_refusal(provider: &str, api: &str) -> Option<Response> {
         .then(|| unprocessable("hub_provider_unknown"))
 }
 
-/// Auth-file OAuth blocks a provider's access token may be read from. Refreshed
-/// before resolution exactly as a turn would, so the hub relays a fresh token.
-fn oauth_blocks(provider: ProviderId) -> &'static [&'static str] {
-    match provider {
-        ProviderId::ClaudeCode => &["claude-code", "anthropic-oauth"],
-        ProviderId::OpenAiChatGpt => &["openai-chatgpt"],
-        _ => &[],
-    }
-}
-
 /// The hub's own credential for `provider`, against the daemon's provider
 /// environment and through the chain `resolve_credential_from_env` runs. `Ok`
 /// with `None` means a keyless local provider (Ollama, llama.cpp, mesh) that is
@@ -149,16 +140,7 @@ async fn hub_credential(
 ) -> Result<Option<ResolvedCredential>, Response> {
     let name = provider.as_str();
     let requires_credential = provider.requires_credential();
-    if let Some(auth_file) = env.auth_file.clone() {
-        for block in oauth_blocks(provider.clone()) {
-            ocean_agent::ensure_oauth_provider_fresh(&auth_file, block).await;
-        }
-    }
-    if provider == ProviderId::ClaudeCode {
-        // A borrowed Claude Code CLI login renews here, on the hub, before the
-        // credential is read. No-op when it is fresh or not borrowed.
-        ocean_agent::ensure_native_claude_fresh(env.clone()).await;
-    }
+    ocean_agent::ensure_login_fresh(&env, &provider).await;
     // Auth-file and keychain reads are blocking I/O.
     let resolved = tokio::task::spawn_blocking(move || {
         ocean_providers::resolve_credential_for_env(&env, &provider)
@@ -190,16 +172,36 @@ pub(crate) async fn model_stream(
     }
     let provider = provider_from_wire(&request.provider).expect("shape checked above");
     let env = state.provider_logins.models_provider_env();
-    let credential = match hub_credential(env, provider).await {
+    let credential = match hub_credential(env, provider.clone()).await {
         Ok(credential) => credential,
         Err(response) => return response,
     };
-    stream_response(request, credential, state.shutdown.child_token()).await
+    let sink = state.runtime.meter_sink();
+    let meter = sink.map(|sink| relay_meter(sink, &provider, &request, credential.as_ref()));
+    stream_response(request, credential, meter, state.shutdown.child_token()).await
+}
+
+/// The other Ocean keeps its own row, and this one shows what its logins gave away.
+fn relay_meter(
+    sink: &MeterSink,
+    provider: &ProviderId,
+    request: &HubStreamRequest,
+    credential: Option<&ResolvedCredential>,
+) -> Meter {
+    Meter {
+        sink: sink.clone(),
+        asker: Asker {
+            session: request.options.session_id.clone(),
+            ..Asker::new(Purpose::Relay)
+        },
+        login: ocean_providers::login(provider, &request.base_url, credential, PRIMARY_ACCOUNT),
+    }
 }
 
 async fn stream_response(
     request: HubStreamRequest,
     credential: Option<ResolvedCredential>,
+    meter: Option<Meter>,
     cancel: CancellationToken,
 ) -> Response {
     let provider_name = request.provider.clone();
@@ -238,6 +240,7 @@ async fn stream_response(
                 ..own.clone()
             }
         }),
+        meter,
         cancel: Some(cancel.clone()),
         ..StreamOptions::default()
     };
@@ -360,6 +363,14 @@ mod tests {
 
     /// The same, until `shutdown`.
     fn app_until(shutdown: CancellationToken, auth_json: Option<&str>) -> axum::Router {
+        router(state_until(shutdown, auth_json))
+    }
+
+    fn router(state: AppState) -> axum::Router {
+        crate::app_router(Default::default(), Default::default(), true).with_state(state)
+    }
+
+    fn state_until(shutdown: CancellationToken, auth_json: Option<&str>) -> AppState {
         // The fixture must outlive the request it serves: leak the directory.
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let dir: &tempfile::TempDir = dir;
@@ -367,7 +378,7 @@ mod tests {
         if let Some(body) = auth_json {
             std::fs::write(&auth_file, body).unwrap();
         }
-        let state = AppState {
+        AppState {
             room_operator: Arc::new(crate::room_operator::OperatorIdentity::for_test(
                 Some(KEY),
                 vec!["http://127.0.0.1:8790".into()],
@@ -377,8 +388,7 @@ mod tests {
             )),
             shutdown,
             ..crate::tests::fake_convene_state(dir)
-        };
-        crate::app_router(Default::default(), Default::default(), true).with_state(state)
+        }
     }
 
     fn payload(provider: &str, api: &str, base_url: &str) -> Value {
@@ -600,6 +610,30 @@ mod tests {
             upstream.authorization.await.unwrap().as_deref(),
             Some("Bearer hub-deepseek-key")
         );
+    }
+
+    #[tokio::test]
+    async fn a_relayed_request_leaves_a_row_with_the_hubs_login() {
+        let upstream = stub(&format!("{FIRST_EVENT}{SECOND_EVENT}"), false).await;
+        let mut body = payload("deepseek", "openai-completions", &upstream.origin);
+        body["options"]["session_id"] = json!("a chat over there");
+        let rows = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = rows.clone();
+        let sink = MeterSink::new(move |row| kept.lock().unwrap().push(row));
+        let mut state = state_until(CancellationToken::new(), Some(DEEPSEEK_AUTH));
+        state.runtime = Arc::new((*state.runtime).clone().with_meter(sink));
+        let (status, _, _) = send(router(state), Some(KEY), true, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = rows.lock().unwrap();
+        let [row] = &rows[..] else {
+            panic!("one row: {rows:?}");
+        };
+        assert_eq!(row.asker.purpose, Purpose::Relay);
+        assert_eq!(row.asker.session.as_deref(), Some("a chat over there"));
+        assert_eq!(row.login.provider, "deepseek");
+        assert_eq!(row.login.label.as_deref(), Some(PRIMARY_ACCOUNT));
+        assert_eq!(row.failure, None);
+        assert!(!format!("{row:?}").contains("hub-deepseek-key"));
     }
 
     /// Axum's default limit is 2 MiB. A chat that fills a 1,000,000-token
@@ -906,25 +940,6 @@ mod tests {
             "native-cli",
         ] {
             assert_eq!(provider_from_wire(unknown), None, "unknown={unknown:?}");
-        }
-    }
-
-    #[test]
-    fn oauth_blocks_returns_provider_refresh_blocks() {
-        assert_eq!(
-            oauth_blocks(ProviderId::ClaudeCode),
-            &["claude-code", "anthropic-oauth"]
-        );
-        assert_eq!(oauth_blocks(ProviderId::OpenAiChatGpt), &["openai-chatgpt"]);
-        for provider in WIRE_PROVIDERS {
-            if matches!(provider, ProviderId::ClaudeCode | ProviderId::OpenAiChatGpt) {
-                continue;
-            }
-            assert!(
-                oauth_blocks(provider.clone()).is_empty(),
-                "unexpected oauth blocks for {:?}",
-                provider
-            );
         }
     }
 }

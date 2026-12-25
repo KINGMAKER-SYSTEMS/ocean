@@ -5,15 +5,20 @@ use std::path::PathBuf;
 
 use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
-use ocean_agent::HandoffError;
-use ocean_core::{HandoffRequest, SessionDiff, SessionId};
+use ocean_agent::{skills, HandoffError, ProjectSource};
+use ocean_core::{FolderRules, HandoffRequest, SessionDiff, SessionId};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{session_diff::Work, AppState};
+use crate::{
+    devices::routes::{fields, Body},
+    room_agent_authority::{operator, ApiError},
+    session_diff::Work,
+    AppState,
+};
 
 type Answer = (StatusCode, Json<Value>);
 
@@ -31,24 +36,62 @@ pub(super) struct FolderQuery {
 }
 
 /// `GET /v1/agent/rules?cwd=&client_type=`: the instruction files a turn there
-/// loads, by name and size, in the order the model reads them.
+/// loads, by name and size, in the order the model reads them, and how many
+/// skills of the project wait for the owner's trust.
 pub(super) async fn rules(
     State(state): State<AppState>,
     Query(query): Query<FolderQuery>,
 ) -> Answer {
     let read = tokio::task::spawn_blocking(move || {
-        state
-            .runtime
-            .rules_files(&query.cwd, query.client_type.as_deref())
+        let client = query.client_type.as_deref();
+        anyhow::Ok(FolderRules {
+            files: state.runtime.rules_files(&query.cwd, client)?,
+            untrusted_skills: skills::untrusted(state.runtime.config_dir(), &query.cwd)?,
+        })
     });
     match read.await {
-        Ok(Ok(files)) => (StatusCode::OK, Json(json!({ "ok": true, "files": files }))),
+        Ok(Ok(rules)) => {
+            let mut answer = json!(rules);
+            answer["ok"] = true.into();
+            (StatusCode::OK, Json(answer))
+        }
         Ok(Err(error)) => refusal(StatusCode::BAD_REQUEST, format!("{error:#}")),
         Err(_) => refusal(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the rules could not be read",
         ),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Trust {
+    root: PathBuf,
+    sources: Vec<ProjectSource>,
+}
+
+/// `POST /v1/agent/rules/trust`: use a project's own skills, and what else
+/// `sources` stand for in `[[project_compatibility]]`. Only for the owner.
+pub(super) async fn trust(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body<Trust>,
+) -> Result<Json<Value>, ApiError> {
+    operator(&state, &headers)?;
+    let Trust { root, sources } = fields(body)?;
+    let write = tokio::task::spawn_blocking(move || {
+        skills::trust(state.runtime.config_dir(), &root, &sources)
+    });
+    let written = write
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|written| written);
+    written.map_err(|error| {
+        tracing::warn!(error = format!("{error:#}"), "a project is not trusted");
+        ApiError::conflict("project_not_trusted")
+            .saying("Ocean could not write this to ocean.toml. Its log says why.")
+    })?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// `GET /v1/sessions/{id}/diff`: what the session changed in its folder.

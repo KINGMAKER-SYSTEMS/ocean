@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use ocean_mcp::{McpClient, McpServerConfig, McpServers, McpTransportKind, StdioTransport};
+use ocean_mcp::{Logins, McpClient, McpServerConfig, McpServers, McpTransportKind, StdioTransport};
 use ocean_protocol::Content;
 use ocean_runtime::capability::{
     CapabilityProvider, CapabilityRegistry, SessionContext, SharedTool,
@@ -31,8 +31,12 @@ fn server_cfg() -> McpServerConfig {
     }
 }
 
+fn no_logins() -> Logins {
+    Logins::in_dir("no-such-folder".as_ref())
+}
+
 fn servers(cfg: &McpServerConfig) -> McpServers {
-    let servers = McpServers::new(|_| None);
+    let servers = McpServers::new(|_| None, no_logins());
     servers.apply(vec![cfg.clone()], Default::default());
     servers
 }
@@ -355,9 +359,9 @@ async fn a_server_that_dies_keeps_its_tools_says_why_and_comes_back() {
             }
         }
     };
-    let servers = McpServers::new(move |name| {
-        (name == "FAKE_SERVER_LOG").then(|| path().display().to_string())
-    });
+    let lookup =
+        move |name: &str| (name == "FAKE_SERVER_LOG").then(|| path().display().to_string());
+    let servers = McpServers::new(lookup, no_logins());
     let mut cfg = server_cfg();
     cfg.env = vec!["FAKE_SERVER_LOG".into()];
     servers.apply(vec![cfg], Default::default());
@@ -404,7 +408,10 @@ async fn a_server_program_gets_a_basic_environment_and_the_variables_it_names() 
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
     let mut cfg = server_cfg();
     cfg.env = vec!["NAMED".into(), "WITHOUT_VALUE".into()];
-    let servers = McpServers::new(|name| (name == "NAMED").then(|| "value".into()));
+    let servers = McpServers::new(
+        |name| (name == "NAMED").then(|| "value".into()),
+        no_logins(),
+    );
     servers.apply(vec![cfg], Default::default());
     let tools = offered(&servers).await;
     let environment = tools.iter().find(|t| t.name() == "mcp__fake__environment");

@@ -16,7 +16,7 @@
 //! absent from [`EffectiveHarnessCapabilities`] rather than advertised as
 //! booleans that no runtime branch reads.
 
-use ocean_core::clients::HarnessProfile;
+use ocean_core::clients::{client, HarnessProfile};
 
 /// Operator kill-switch env var for Minimizer M2c command-output minimization.
 ///
@@ -63,6 +63,14 @@ pub fn structural_edits(
     has_decision_token: bool,
 ) -> bool {
     profile == HarnessProfile::Web && can_preview && has_decision_token
+}
+
+/// Whether a turn is offered the owner's machines: it comes from a screen where
+/// a person can answer, and it has the token that their answer needs. `sender` is
+/// the client that sent the turn, not the chat it runs in: a wake that arrives in
+/// the terminal's chat has nobody in front of it.
+pub fn machines(sender: Option<&str>, has_decision_token: bool) -> bool {
+    client(sender).machines && has_decision_token
 }
 
 /// Return the effective gates applied to `PromptControl` for this turn,
@@ -117,7 +125,7 @@ fn effective_capabilities_with_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_core::clients::client;
+    use ocean_core::clients::CLIENTS;
     use std::ffi::OsString;
     use std::sync::Mutex;
 
@@ -169,6 +177,50 @@ mod tests {
             assert!(!structural_edits(client(Some(name)).harness, true, true));
         }
         assert!(!structural_edits(client(None).harness, true, true));
+    }
+
+    #[test]
+    fn only_screens_where_a_person_can_answer_get_machines() {
+        const SCREENS: [&str; 4] = ["tui", "surface-web", "surface-tauri", "surface-extension"];
+        for name in SCREENS {
+            assert!(machines(Some(name), true), "{name}");
+            assert!(!machines(Some(name), false), "{name} without a token");
+        }
+        for name in [
+            "factory",
+            "factory-console",
+            "cli",
+            "acp-zed",
+            "agentsworld-chat",
+            "agentsworld-thread",
+            "agentsworld-wake",
+            "surface-mobile",
+            "surface-canvas",
+            "surface-slack",
+            "ocean-imessage",
+            "grokbot",
+            "leo-voice",
+            "call-voice",
+            "room",
+            "ocean-room/planning",
+            "heartbeat",
+            "heartbeat-cron",
+            "ocean-subagent",
+            "crew-demo",
+            "headless",
+            "ocean-daemon-restart",
+            "somebody-else",
+            "TUI",
+            " tui",
+            "",
+        ] {
+            assert!(!machines(Some(name), true), "{name}");
+        }
+        assert!(!machines(None, true));
+        // A client that is added later gets them only on purpose.
+        let with_machines = CLIENTS.iter().filter(|client| client.machines);
+        let with_machines: Vec<_> = with_machines.map(|client| client.name).collect();
+        assert_eq!(with_machines, SCREENS);
     }
 
     #[test]

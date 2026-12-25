@@ -1,0 +1,30 @@
+name: Swarm run
+on:
+  push:
+    branches: ['swarm-run/**']
+permissions:
+  contents: read
+jobs:
+  ocean-os:
+    name: run
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rm .github/workflows/swarm-run.yml
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "false"
+          workspaces: |
+            platform/ocean-os -> target
+            apps/ocean-surface -> target
+      - name: command
+        working-directory: platform/ocean-os
+        env:
+          CMD: LWg=
+        run: echo "$CMD" | base64 -d > "$RUNNER_TEMP/cmd.sh"; unset CMD; bash "$RUNNER_TEMP/cmd.sh"

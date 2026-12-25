@@ -1,0 +1,8 @@
+time:      [07:50] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/rules-and-skills
+type:      [feature-request]
+area:      [backend]
+
+An agent hears of the right skill and opens it by its address. A hint used to be a name and a description with no way to open it; now it is "skill://docker: when to use it", at most three in a message and each once in a chat, and `read skill://docker` answers with the text, the skill's folder and the names of its other files, which open the same way. Nothing outside the skill's folder opens, also not through a link. The list moved into a crate of its own, ocean-skills, and is kept in memory: one list per folder of skills instead of one per work folder, looked at once a minute in the background, and a file is read again only when its size or time changed, so a turn never waits for the disk and the 250 ms limit is gone. ~/.agents/skills and ~/.claude/skills count too, a linked skill counts once, `skill:` works for `name:`, and of two skills with one name the project's comes first. A project's own skills, now also those in its `skills` folder, need the owner's trust, which `/rules` in the terminal offers with one key and writes with the owner key through POST /v1/agent/rules/trust. Of a job from AgentsWorld only the task between its marks is ranked, and without marks there is no hint. Removed: the three copies of the consult in the daemon, its own reading of files without links, SopBrief and the old project snapshots. Checked with the tests of ocean-skills, ocean-longhouse, ocean-agent, ocean-daemon, ocean-runtime, ocean-core, ocean-lsp and ocean-tui, Clippy and docs-check.
+_________________________________________________________________________________

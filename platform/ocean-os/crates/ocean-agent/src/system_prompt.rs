@@ -416,7 +416,7 @@ fn load_project_instruction(
     Ok(Some(Instructions { file, text }))
 }
 
-fn select_project_instruction(
+pub(crate) fn select_project_instruction(
     workspace: &ProjectInstructions<'_>,
     dir: &Path,
 ) -> anyhow::Result<Option<InstructionFile>> {

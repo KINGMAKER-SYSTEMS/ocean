@@ -39,6 +39,9 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   answered. Whether to ask, and which tool to use, is said by the base prompt and
   the tools. Change a text together with the client it describes. The terminal's
   list of components has a test in `ocean-tui`; the other lists are kept by hand.
+- `src/private_files.rs` says which files hold credentials by their names, for every
+  crate that serves, copies or indexes files. Folders are the business of
+  `ocean_runtime::private_files`.
 - Session synchronization uses a bounded `SessionSyncSnapshot` plus opaque
   boot-local `SessionEventFence`; it carries the persisted monotonic
   legacy-default-zero model `config_revision`, excludes raw messages, tool
@@ -54,6 +57,10 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   while `counted`; `parts` is always an estimate, and a client must mark an
   estimate as one. `context` is null until something was measured, and only an
   older daemon leaves it out.
+- `src/usage.rs` is what one request to a model leaves behind. `None` there means
+  unknown, never zero, and no field may hold text of a request, a key or an account
+  name. `Asker::for_person` is set only with proof and is not saved.
+  `src/usage_answers.rs` is what `GET /v1/usage` and `GET /v1/limits` answer.
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.
@@ -61,10 +68,25 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `RoomRunPermission`) says that only a person who saw the call may allow it.
   `PermissionDecisionRequest.by_person` is the client's word that one did; set it
   only from a key press or a click. Both are additive and absent when false.
+- `can_always_allow` (`PermissionStatus`, `OceanEvent::PermissionRequest`) says that
+  `allow_session` would cover later calls of the tool. Offer that answer only then:
+  otherwise it counts for the one call. `PermissionStatus.room` is the key of the
+  room whose agent asks. Both are additive and absent when they say nothing.
 - `permission.rs` decides what every screen shows of a waiting call: all fields,
   nothing cut, hidden characters as codes, the agent's own reason last. It also puts
   the answer in words, with the connected device that gave it. The web
   client includes the file by path, so it may use only serde and serde_json.
+- `permission_card.rs` builds the card that the terminal and the editor bridge show:
+  a title for the tools it knows, and the lines of the call with an edit as one
+  diff. No field may be missing from the lines, and a title says only what the
+  arguments and the caller's folder prove. `always_allow` is the text of a yes for
+  the rest of the run.
+- `extensions.rs` decides what every screen says of an installed extension: its
+  state, why, where it is on, and the command for the next step. The terminal app,
+  the web client and its proxy use it, the last two by path, so it too may use only
+  serde and serde_json. `ExtensionList` is also the list of fields that the proxy
+  hands on: add none that a screen does not show. An answer without one of its
+  fields reads as an older daemon's.
 - `OceanEvent::DeviceChange` is sent live and never stored, so an older Ocean
   never has to read it. It has no number, code or secret.
 - `TokenUsage.context_is_floor` is additive and legacy-default false. It marks

@@ -16,15 +16,15 @@
 //     by stale cache — cache is only a last resort when the network is dead.
 //   • Hashed static assets are immutable (content-addressed), so cache-first is
 //     safe and fast for THOSE — they never change for a given hash.
-//   • On activation the new worker claims all clients and tells them to reload,
-//     so a deploy auto-updates the user with no manual cache-clear.
+//   • On activation the new worker claims all clients. The app itself loads a new
+//     version (src/daemon/update.rs), because only it knows what would be lost.
 //
 // NEVER touch /v1/* or /api/* — those are live daemon/proxy calls (turns, SSE,
 // STT, TTS, config, permissions) and must always go straight to the network.
 
-// Bump on every deploy to evict the prior shell. `activate` deletes every cache
-// that isn't this one, so a version bump guarantees the wedged v3 cache (and
-// any older shell) is dropped the instant this worker activates.
+// `activate` deletes every cache that isn't this one. Give it a new name only if
+// what older workers have stored must go, like the wedged v3 cache. A new app needs
+// none: `dropOldFiles` deletes the files of the one before it.
 const CACHE = 'ocean-shell-v4';
 
 function isLoopbackHostname(hostname) {
@@ -69,8 +69,7 @@ self.addEventListener('install', (event) => {
       } catch (_) {}
     })
   );
-  // Take over immediately — don't wait for old tabs to close. Combined with the
-  // activate-time claim + reload message below, a new deploy heals on the spot.
+  // Take over immediately — don't wait for old tabs to close.
   self.skipWaiting();
 });
 
@@ -106,13 +105,6 @@ self.addEventListener('activate', (event) => {
         keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))
       );
       await self.clients.claim();
-      // Tell every controlled client a fresh worker is live so it can reload
-      // onto the new shell without a manual cache-clear. Pairs with the
-      // index.html controllerchange handler (belt-and-suspenders reload).
-      const clientList = await self.clients.matchAll({ type: 'window' });
-      for (const client of clientList) {
-        client.postMessage({ type: 'SW_ACTIVATED', cache: CACHE });
-      }
     })()
   );
 });
@@ -127,6 +119,20 @@ function isImmutableAsset(url) {
   // emits `<name>-<hash>_bg.wasm`, so allow an optional `_bg` between the hash
   // and `.wasm`. JS / CSS are `<name>-<hash>.{js,css}`.
   return /-[0-9a-f]{8,}(?:_bg)?\.(?:js|wasm|css)$/i.test(url.pathname);
+}
+
+// The page names the files of its own app, so nobody asks for the others any more.
+// Every update of Ocean is a new app of some megabytes.
+async function dropOldFiles(page) {
+  const names = (await page.text()).match(/[\w-]+-[0-9a-f]{8,}(?:_bg)?\.(?:js|wasm|css)/gi);
+  if (!names) return; // not a page of the app
+  const cache = await caches.open(CACHE);
+  for (const request of await cache.keys()) {
+    const url = new URL(request.url);
+    if (isImmutableAsset(url) && !names.includes(url.pathname.split('/').pop())) {
+      await cache.delete(request);
+    }
+  }
 }
 
 function isWasm(url) {
@@ -230,14 +236,19 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
   // Bypass the SW entirely for live endpoints — let them hit the network
-  // directly so SSE streaming and POSTs are never intercepted or cached.
-  if (url.pathname.startsWith('/v1/') || url.pathname.startsWith('/api/')) {
+  // directly so SSE streaming and POSTs are never intercepted or cached. An old
+  // /health would speak for an Ocean that no longer runs.
+  if (/^\/(v1\/|api\/|health$)/.test(url.pathname)) {
     return;
   }
 
   // Ocean's Connect page is for a device that cannot use the app yet. Handled
   // below, it would become the shell that the app falls back to when offline.
   if (url.pathname === '/connect' || url.pathname === '/connect.js') return;
+
+  // The app reads its own page to see whether another version is served. A stored
+  // page would be an answer from the past.
+  if (url.pathname === '/' && event.request.mode !== 'navigate') return;
 
   // Only handle same-origin GETs; everything else passes through.
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
@@ -266,6 +277,7 @@ self.addEventListener('fetch', (event) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
             caches.open(CACHE).then((c) => c.put(OFFLINE_KEY, copy)).catch(() => {});
+            dropOldFiles(resp.clone()).catch(() => {});
           }
           return resp;
         })
@@ -329,6 +341,64 @@ self.addEventListener('fetch', (event) => {
         return resp;
       })
       .catch(() => caches.match(event.request))
+  );
+});
+
+// Alerts. Ocean's push says only that a question waits. What it is comes from Ocean
+// itself, over the private network of the person.
+const ALERT_TAG = 'ocean-waiting'; // alerts.rs closes the alerts that have it
+const ASK_LIMIT_MS = 5000;
+
+// Everybody can read a locked screen, so an alert never says what a call would do.
+// Only one question leads to its chat. The page of a room is not that of a chat.
+function alertAbout(questions) {
+  if (questions.length === 0) return { title: 'Nothing waits for you now' };
+  if (questions.length > 1) return { title: `${questions.length} questions wait for you` };
+  const [{ chat, title, text, room }] = questions;
+  return {
+    title: 'Ocean needs an answer',
+    body: [room ? 'In a room' : title, text.replaceAll('`', '')].filter(Boolean).join('\n'),
+    data: room ? {} : { chat, title },
+  };
+}
+
+async function askWhatWaits() {
+  const response = await fetch('/v1/running', { cache: 'no-store' });
+  const { needs_you } = await response.json();
+  return alertAbout(needs_you.filter(({ kind }) => kind === 'question'));
+}
+
+// Every push shows something: Apple takes the permission back from an app that stays
+// silent. The next alert takes the place of the one before it.
+self.addEventListener('push', (event) => {
+  const unknown = { title: 'Ocean needs an answer', body: 'Open Ocean to see it.' };
+  const limit = new Promise((resolve) => setTimeout(resolve, ASK_LIMIT_MS, unknown));
+  const asked = askWhatWaits().catch(() => unknown);
+  event.waitUntil(
+    Promise.race([asked, limit]).then(({ title, body = '', data = {} }) =>
+      self.registration.showNotification(title, {
+        body,
+        data,
+        tag: ALERT_TAG,
+        renotify: true,
+        icon: '/icon-192.png',
+      })
+    )
+  );
+});
+
+// A tap leads to the chat that asks, or else to the list of all that waits.
+self.addEventListener('notificationclick', (event) => {
+  const { chat = null, title = '' } = event.notification.data;
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const app = pages.find((page) => new URL(page.url).pathname !== '/connect');
+      if (!app) return self.clients.openWindow(chat ? `/?session=${chat}` : '/?waiting=1');
+      app.postMessage({ type: 'OPEN_QUESTION', chat, title });
+      return app.focus();
+    })()
   );
 });
 

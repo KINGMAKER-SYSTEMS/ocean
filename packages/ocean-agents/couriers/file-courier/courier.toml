@@ -8,7 +8,7 @@ description = "Ship files from a dropbox folder to a Slack channel, and post mes
 
 # deterministic = the router runs the harness directly (no LLM spawn).
 # agentic       = the router spawns an Ocean daemon agent scoped to this dir
-#                 (POST /v1/prompt with cwd) so it can use judgment, then drive
+#                 (a turn with this cwd) so it can use judgment, then drive
 #                 the harness itself.
 mode = "deterministic"
 

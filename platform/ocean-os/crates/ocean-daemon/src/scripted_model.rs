@@ -1,6 +1,6 @@
 //! A model for tests whose calls are written down beforehand.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -11,7 +11,11 @@ use crate::AppState;
 pub(crate) const PROMPT: &str = "Write it down.";
 
 /// A model that makes these calls, one after the other, and then stops.
-struct Script(Vec<(&'static str, Value)>);
+pub(crate) struct Script {
+    calls: Vec<(&'static str, Value)>,
+    /// The tools that each request offered.
+    pub(crate) offered: Mutex<Vec<Value>>,
+}
 
 #[async_trait]
 impl ocean_protocol::Provider for Script {
@@ -23,6 +27,7 @@ impl ocean_protocol::Provider for Script {
     ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
         use ocean_protocol::{AssistantMessage, AssistantMessageEvent, Content};
         use ocean_protocol::{Message, StopReason};
+        self.offered.lock().unwrap().push(json!(context.tools));
         // The fake model's window is so small that older calls are left out.
         let last = context
             .messages
@@ -38,7 +43,7 @@ impl ocean_protocol::Provider for Script {
                 _ => None,
             });
         let done = last.unwrap();
-        let (content, reason) = match self.0.get(done) {
+        let (content, reason) = match self.calls.get(done) {
             None => (Content::text("done"), StopReason::Stop),
             Some((tool, arguments)) => (
                 Content::ToolCall {
@@ -67,8 +72,13 @@ impl ocean_protocol::Provider for Script {
 }
 
 /// Every turn of `state` asks this model. Call it before its runtime is shared.
-pub(crate) fn with_model(state: &mut AppState, script: &[(&'static str, Value)]) {
+pub(crate) fn with_model(state: &mut AppState, script: &[(&'static str, Value)]) -> Arc<Script> {
     let runtime = Arc::get_mut(&mut state.runtime).expect("runtime not yet shared");
-    runtime.set_test_turn_provider(Arc::new(Script(script.to_vec())));
+    let script = Arc::new(Script {
+        calls: script.to_vec(),
+        offered: Mutex::default(),
+    });
+    runtime.set_test_turn_provider(script.clone());
     runtime.set_model(ocean_runtime::FAKE_TOOL_MODEL).unwrap();
+    script
 }

@@ -9,9 +9,10 @@ use ocean_store::RoomStore as _;
 
 use super::*;
 use crate::{
+    jobs::Place,
     persistent_rooms::with_rooms,
     request_control::register_running_request,
-    scripted_model::{with_model, PROMPT},
+    scripted_model::{with_model, Script, PROMPT},
     session_messages::{Owed, SessionMessages},
     tests::{
         authorize_room_agent_fixture, canonical_test_workspace, process_env_guard_async,
@@ -28,14 +29,15 @@ const TURNS: &str = "POST /v1/agent/turns";
 /// An Ocean with an open door that asks before it runs a tool.
 struct Fixture {
     ocean: Ocean,
+    model: Arc<Script>,
     _env: TestEnvRestore,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 /// Keep the messages in a file, as Ocean does, and see what an earlier one left.
-async fn open_messages(state: &mut AppState, folder: &Path) -> Owed {
+async fn open_messages(state: &mut AppState, folder: &Path, jobs: Option<Place>) -> Owed {
     let (file, shutdown) = (folder.join("messages.db"), state.shutdown.clone());
-    let opened = SessionMessages::open(&file, &state.runtime, shutdown).await;
+    let opened = SessionMessages::open(&file, &state.runtime, jobs, shutdown).await;
     let (messages, owed) = opened.unwrap();
     state.session_messages = messages;
     owed
@@ -43,6 +45,10 @@ async fn open_messages(state: &mut AppState, folder: &Path) -> Owed {
 
 impl Fixture {
     async fn new(script: &[(&'static str, Value)]) -> Self {
+        Self::with_jobs(script, None).await
+    }
+
+    async fn with_jobs(script: &[(&'static str, Value)], jobs: Option<Place>) -> Self {
         let guard = process_env_guard_async().await;
         let env = TestEnvRestore::capture(&[
             "OCEAN_AGENTS_DIR",
@@ -54,9 +60,9 @@ impl Fixture {
             "OCEAN_YOLO",
         ]);
         let mut ocean = Ocean::new();
-        with_model(&mut ocean.state, script);
+        let model = with_model(&mut ocean.state, script);
         let folder = ocean.folder.path();
-        open_messages(&mut ocean.state, folder).await;
+        open_messages(&mut ocean.state, folder, jobs).await;
         std::env::set_var("OCEAN_AUTH_FILE", folder.join("auth.json"));
         std::env::set_var("OCEAN_CODEX_AUTH_FILE", folder.join("codex-auth.json"));
         std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
@@ -64,6 +70,7 @@ impl Fixture {
         assert_eq!(ocean.access(true).await.0, StatusCode::OK);
         let fixture = Self {
             ocean,
+            model,
             _env: env,
             _guard: guard,
         };
@@ -88,7 +95,7 @@ impl Fixture {
             state.devices.remove(device).unwrap();
         }
         assert!(state.runtime.interrupt_unfinished_turns().is_empty());
-        let owed = open_messages(&mut state, folder).await;
+        let owed = open_messages(&mut state, folder, None).await;
         self.ocean.state.door.close().await;
         state.door = self.ocean.door();
         state.door.reopen(&state).await;
@@ -284,6 +291,7 @@ async fn always_allow_covers_one_tool_in_one_run_while_the_device_is_connected()
         let turn = fixture.start().await;
         let first = fixture.question(&turn).await;
         assert_eq!(first.tool, "write");
+        assert!(first.can_always_allow);
         let always = json!({ "decision": "allow_session" });
         let status = fixture.answers(&phone, &first, always).await;
         assert_eq!(status, StatusCode::OK);
@@ -415,6 +423,7 @@ async fn some_calls_are_allowed_one_at_a_time_also_by_a_device() {
                 (PermissionDecision::Allow, StatusCode::OK)
             );
             assert_eq!((question.tool.as_str(), &question.args), (tool, &args));
+            assert!(!question.can_always_allow);
             assert_eq!(told(&mut events), ["allowed from Ana's phone"]);
         }
     }
@@ -500,6 +509,8 @@ async fn a_device_answers_a_room_agent_and_never_the_owner_routes() {
 
     let check = ask("write");
     let question = fixture.question(&json!({ "turn_id": id })).await;
+    // The list of what waits leads to the room, not to the agent's own chat.
+    assert_eq!(question.room.as_deref(), Some("studio"));
     while waiting().is_none() {
         yield_now().await;
     }
@@ -616,6 +627,20 @@ async fn what_a_device_sends_comes_from_the_web_app_whatever_it_says() {
 }
 
 #[tokio::test]
+async fn a_device_gets_a_turn_slot_that_programs_have_to_leave() {
+    let fixture = Fixture::new(&[]).await;
+    let (_, phone) = join(&fixture.ocean.state.devices, "Ana's phone", true);
+    let slots = &fixture.ocean.state.turn_limiter;
+    let _programs: Vec<_> = std::iter::from_fn(|| slots.try_acquire_for(false).ok()).collect();
+    // A program on this computer gets none, even with the owner's key.
+    let (status, _) = fixture.ocean.owner(TURNS, fixture.turn()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, turn) = fixture.device(&phone, TURNS, fixture.turn()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+    fixture.ended(&turn).await;
+}
+
+#[tokio::test]
 async fn removing_a_device_stops_its_turns_and_nobody_elses() {
     for message in [None, Some(Uuid::new_v4().to_string())] {
         let work = tempfile::tempdir().unwrap();
@@ -664,6 +689,81 @@ async fn removing_a_device_stops_its_turns_and_nobody_elses() {
     }
 }
 
+/// Both run as the web app, and the owner can go on in the browser with a chat from the
+/// phone. The tools come first in what a provider caches, so they must be the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_commands_of_a_device_are_jobs_like_the_owners_and_end_with_it() {
+    use crate::jobs::{
+        end_with_devices,
+        tests::{stop_all, this_program},
+    };
+    struct StopAll(TempDir);
+    impl Drop for StopAll {
+        fn drop(&mut self) {
+            stop_all(self.0.path());
+        }
+    }
+    let commands = StopAll(tempfile::tempdir().unwrap());
+    let place = Place {
+        root: commands.0.path().into(),
+        runner: this_program(),
+    };
+    let command = json!({ "command": "sleep 60", "background": true });
+    let fixture = Fixture::with_jobs(&[("bash", command)], Some(place)).await;
+    fixture.let_agent("");
+    let state = &fixture.ocean.state;
+    let (phone, phones) = join(&state.devices, "Ana's phone", true);
+    let (tablet, tablets) = join(&state.devices, "Ana's tablet", true);
+    for secret in [&phones, &tablets] {
+        let (status, sent) = fixture.device(secret, TURNS, fixture.turn()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+        fixture.ended(&sent).await;
+    }
+    let mut turn = fixture.turn();
+    turn["client_type"] = json!("surface-web");
+    let (_, own) = fixture.ocean.owner(TURNS, turn).await;
+    fixture.ended(&own).await;
+    {
+        let offered = fixture.model.offered.lock().unwrap();
+        // Ocean asks for titles too, without tools.
+        let offered: Vec<_> = offered
+            .iter()
+            .filter(|tools| **tools != json!([]))
+            .collect();
+        assert_eq!(offered.len(), 6);
+        assert!(offered.iter().all(|tools| *tools == offered[0]));
+        assert!(offered[0].to_string().contains("\"background\""));
+    }
+
+    let until = |expected: [&'static str; 3]| {
+        let fixture = &fixture;
+        async move {
+            let states = async {
+                loop {
+                    let (_, jobs) = fixture.ocean.owner("GET /v1/jobs", json!({})).await;
+                    let jobs = jobs["jobs"].as_array().unwrap().iter().rev();
+                    let states: Vec<_> = jobs.map(|job| job["state"].clone()).collect();
+                    if states == expected {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let done = timeout(SOON, states).await;
+            done.unwrap_or_else(|_| panic!("never {expected:?}"));
+        }
+    };
+    until(["running"; 3]).await;
+    // As if this one had been removed while Ocean did not run.
+    state.devices.remove(&phone.id).unwrap();
+    let watching = tokio::spawn(end_with_devices(state.clone()));
+    until(["stopped", "running", "running"]).await;
+    state.devices.remove(&tablet.id).unwrap();
+    until(["stopped", "stopped", "running"]).await;
+    watching.abort();
+}
+
 #[tokio::test]
 async fn a_turn_that_goes_on_after_a_restart_is_still_the_devices() {
     for removed_meanwhile in [false, true] {
@@ -704,8 +804,10 @@ async fn a_turn_that_goes_on_after_a_restart_is_still_the_devices() {
 async fn a_message_goes_on_after_a_restart_only_while_its_device_is_connected() {
     let resume = Some("resume");
     for (on_restart, recorded, removed) in [
-        (None, true, "never"),
         (Some("stop"), true, "never"),
+        // A person wrote it, so it goes on without a word about restarts.
+        (None, true, "before"),
+        (None, true, "after"),
         (resume, true, "before"),
         (resume, true, "during"),
         (resume, true, "after"),
@@ -730,7 +832,7 @@ async fn a_message_goes_on_after_a_restart_only_while_its_device_is_connected() 
         let gone = (removed == "before").then_some(device.id.as_str());
         let owed = fixture.restart(&script, gone).await;
         assert!(owed.continuations.is_empty(), "{case}");
-        assert_eq!(owed.messages.len(), (on_restart == resume) as usize);
+        assert_eq!(owed.messages.len(), (on_restart != Some("stop")) as usize);
         fixture.let_agent("");
         let state = fixture.ocean.state.clone();
         if removed == "during" {
@@ -913,4 +1015,46 @@ async fn a_request_on_its_way_in_ends_with_the_device_or_the_door() {
         refused(answer, status, code, end);
         drop(body);
     }
+}
+
+/// A phone that may send has the owner's machines in its chats as well. A change
+/// waits for a person there too, and "always allow" is not one.
+#[tokio::test]
+async fn a_device_that_may_send_answers_for_a_machine_one_change_at_a_time() {
+    let restart = json!({ "device": "workbench", "action": "restart" });
+    let fixture = Fixture::new(&[(ocean_agent::DEVICE_ACTION_TOOL, restart)]).await;
+    let state = &fixture.ocean.state;
+    let machines = format!(
+        r#"{}
+        [[devices.workbench.actions]]
+        name = "restart"
+        argv = ["restart", "--requester", "{{requester}}"]
+        writes = true
+        daily_cap = 1
+        cooldown_minutes = 1
+        "#,
+        crate::device_actions::test_devices()
+    );
+    std::fs::write(state.runtime.config_dir().join("devices.toml"), machines).unwrap();
+    let (_, phone) = join(&state.devices, "Ana's phone", true);
+    let mut turn = fixture.turn();
+    turn["client_type"] = json!("surface-web");
+    let (status, turn) = fixture.device(&phone, TURNS, turn).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{turn}");
+    let question = fixture.question(&turn).await;
+    assert_eq!(question.args["machine"], "workbench");
+    for answer in [
+        json!({ "decision": "allow" }),
+        json!({ "decision": "allow_session", "by_person": true }),
+    ] {
+        let status = fixture.answers(&phone, &question, answer).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    // A yes would start ssh, and no test may.
+    let deny = json!({ "decision": "deny" });
+    assert_eq!(
+        fixture.answers(&phone, &question, deny).await,
+        StatusCode::OK
+    );
+    fixture.ended(&turn).await;
 }

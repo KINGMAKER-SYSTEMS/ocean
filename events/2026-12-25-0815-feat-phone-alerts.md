@@ -1,0 +1,8 @@
+time:      [08:15] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/phone-alerts
+type:      [feature-request]
+area:      [frontend]
+
+The web app now becomes the new one after an update of Ocean without a person who loads it again. A page that stays open, such as the app on a phone's Home Screen, ran the old code until then. When the person, the network or the stream comes back, the app reads the page that is served now and compares the names of its files with its own; Trunk puts a hash of the contents into each name, so other names are another version. That asks the server that the page came from, and so it also works behind the password proxy, whose app is not the daemon's. The new version loads by itself only if nothing would be lost: no text, file, picture, unsent message, running turn, question, dialog, voice or call. Otherwise one line with a Reload button shows it. Each tab takes a version by itself only once, so two Oceans that answer in turn cause one reload and no loop, and nothing happens until all files of the new version are here, so a half-built app folder or a closed door changes nothing. Until now a new service worker reloaded the page at once, also over a half-typed message; it does not any more. A half-typed message now survives a reload in its chat, room or thread, and a tab comes back to its own chat and room, also if another tab has opened a different one. Checked with unit tests, the tests of the service worker under Node, and the release build of the app in a headless browser against a fake Ocean that changes its version, answers with two in turn, closes its door and serves half an app.
+_________________________________________________________________________________

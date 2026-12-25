@@ -17,7 +17,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::ComponentView;
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, UnsentHere};
 use crate::icons::WaveBadge;
 use crate::live_output::LiveCall;
 use crate::model::{Block, Role, ToolStatus};
@@ -130,7 +130,9 @@ fn reduce_live_activity(
     match tail.blocks.last() {
         Some(Block::Thinking { .. }) => LiveActivity::Reasoning,
         Some(Block::Text(_)) => LiveActivity::Responding,
-        Some(Block::ToolCall { .. }) | Some(Block::Component { .. }) => LiveActivity::Working,
+        Some(Block::ToolCall { .. } | Block::Component { .. } | Block::Notice(_)) => {
+            LiveActivity::Working
+        }
         None => LiveActivity::GettingStarted,
     }
 }
@@ -440,8 +442,13 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
 
     // LiveActivity reducer: inspects ONLY current tail turn + streaming +
     // focused_permission. Re-evaluates on every turn/block signal change.
+    let unsent = {
+        let daemon = daemon.clone();
+        Memo::new(move |_| daemon.unsent_here())
+    };
     let live_activity = Signal::derive(move || {
-        let streaming = daemon.streaming.get();
+        // Until Ocean has the message, nobody thinks about it.
+        let streaming = daemon.streaming.get() && unsent.with(Option::is_none);
         let focused = focused_permission.get();
         turns.with(|t| reduce_live_activity(t, streaming, focused))
     });
@@ -453,6 +460,7 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
     };
     let daemon_for_queue = daemon.clone();
     let daemon_for_pages = daemon.clone();
+    let daemon_for_unsent = daemon.clone();
 
     view! {
         <div class="transcript" node_ref=container on:scroll=on_scroll>
@@ -473,6 +481,7 @@ pub fn Transcript(daemon: Daemon) -> impl IntoView {
                 }
             />
             <TurnRows turns=turns daemon=daemon />
+            <UnsentNote unsent=unsent daemon=daemon_for_unsent />
             // Live activity row: pure reducer-driven, one row at transcript
             // tail, outside the turn loop. Replaces SoundingsThinking + per-turn
             // ocean-status-row.
@@ -587,6 +596,44 @@ fn TurnView(
                 None => ().into_any(),
             }}
         </div>
+    }
+}
+
+/// Below the last message as long as Ocean has not answered it.
+#[component]
+fn UnsentNote(unsent: Memo<Option<UnsentHere>>, daemon: Daemon) -> impl IntoView {
+    let daemon = StoredValue::new(daemon);
+    let act = move |act: fn(&Daemon, &str)| {
+        if let Some(unsent) = unsent.get_untracked() {
+            daemon.with_value(|daemon| act(daemon, &unsent.id));
+        }
+    };
+    let words = move || {
+        unsent.get().map(|unsent| {
+            if unsent.sending {
+                "Sending…"
+            } else if unsent.pictures_lost {
+                "Not sent yet, and its pictures are lost."
+            } else {
+                "Not sent yet."
+            }
+        })
+    };
+    let rests = move || unsent.with(|unsent| unsent.as_ref().is_some_and(|unsent| !unsent.sending));
+    view! {
+        <Show when=move || unsent.with(Option::is_some)>
+            <div class="unsent" class:unsent--rests=rests role="status">
+                <span>{words}</span>
+                <Show when=rests>
+                    <button type="button" on:click=move |_| act(Daemon::send_again)>
+                        "Try again"
+                    </button>
+                    <button type="button" on:click=move |_| act(Daemon::drop_unsent)>
+                        "Remove"
+                    </button>
+                </Show>
+            </div>
+        </Show>
     }
 }
 
@@ -1198,6 +1245,10 @@ fn BlockView(
                 <ComponentView component_id kind kind_props=props daemon />
             }
             .into_any(),
+
+            Some(Block::Notice(line)) => {
+                view! { <div class="block block--notice">{line}</div> }.into_any()
+            }
 
             Some(Block::Thinking { .. }) | None => ().into_any(),
         }

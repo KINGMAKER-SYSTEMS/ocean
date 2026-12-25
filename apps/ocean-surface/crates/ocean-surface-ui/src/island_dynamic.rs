@@ -4,17 +4,22 @@
 //! transcript recall are distinct surfaces with distinct entry points and
 //! result semantics; they are never stacked into one dashboard.
 
+use std::time::Duration;
+
 use leptos::ev::{KeyboardEvent, SubmitEvent};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::daemon::{Daemon, HistorySearchHit};
+use crate::approvals::Answer;
+use crate::daemon::{Daemon, HistorySearchHit, CHATS_AT_A_TIME};
 use crate::island::{
     compact_attention_counts, derive_attention_items, derive_island_sessions,
     filter_sessions_by_project, island_session_projects, permission_action_state, search_island,
     stop_action_state, IslandAttentionItem, IslandResult,
 };
-use crate::sessions::fmt_relative_time;
+use crate::rooms::Rooms;
+use crate::sessions::{fmt_relative_time, split_origin, MoreChats};
+use crate::waiting::{AskedIn, WaitingForYou};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IslandMode {
@@ -325,7 +330,7 @@ fn AgentStage(
                                             disabled=move || permission_action.get().unwrap_or(true)
                                             on:click=move |_| {
                                                 if let Some(permission_id) = permission_id.get_value() {
-                                                    daemon.get_value().decide_permission(permission_id, false, false);
+                                                    daemon.get_value().decide_permission(permission_id, Answer::Deny, false);
                                                 }
                                             }
                                         >"Deny"</button>
@@ -335,7 +340,7 @@ fn AgentStage(
                                             disabled=move || permission_action.get().unwrap_or(true)
                                             on:click=move |_| {
                                                 if let Some(permission_id) = permission_id.get_value() {
-                                                    daemon.get_value().decide_permission(permission_id, true, false);
+                                                    daemon.get_value().decide_permission(permission_id, Answer::Allow, false);
                                                 }
                                             }
                                         >
@@ -352,14 +357,38 @@ fn AgentStage(
     }
 }
 
+/// Ask at once and then as often as `every` says, or not at all while it is None.
+fn keep_asking(daemon: &Daemon, ask: fn(&Daemon), every: impl Fn() -> Option<Duration> + 'static) {
+    let daemon = StoredValue::new(daemon.clone());
+    let interval = StoredValue::new(None::<IntervalHandle>);
+    let stop = move || {
+        if let Some(interval) = interval.try_update_value(Option::take).flatten() {
+            interval.clear();
+        }
+    };
+    Effect::new(move |_| {
+        stop();
+        if let Some(every) = every() {
+            let ask = move || daemon.with_value(ask);
+            untrack(ask);
+            interval.set_value(set_interval_with_handle(ask, every).ok());
+        }
+    });
+    on_cleanup(stop);
+}
+
 #[component]
 pub fn DynamicIsland(
     daemon: Daemon,
+    rooms: Rooms,
     in_tauri: bool,
     mode: RwSignal<IslandMode>,
     focus_request: RwSignal<u64>,
     on_open: Callback<IslandMode>,
+    /// Go to where a question was asked.
+    on_question: Callback<AskedIn>,
 ) -> impl IntoView {
+    let device = daemon.device;
     let session_query = RwSignal::new(String::new());
     // TASK-101: the project the Sessions browse is scoped to (`None` = all). A
     // chip row sets it, so narrowing by project no longer means typing the exact
@@ -378,15 +407,15 @@ pub fn DynamicIsland(
     let chip_ref: NodeRef<leptos::html::Button> = NodeRef::new();
     let stage_ref: NodeRef<leptos::html::Section> = NodeRef::new();
 
-    #[cfg(target_arch = "wasm32")]
-    let attention_interval = {
-        let daemon = daemon.clone();
-        send_wrapper::SendWrapper::new(gloo_timers::callback::Interval::new(3_000, move || {
-            daemon.fetch_attention();
-        }))
-    };
-    #[cfg(target_arch = "wasm32")]
-    on_cleanup(move || drop(attention_interval));
+    keep_asking(&daemon, Daemon::fetch_attention, move || {
+        let on_device = device.news_every(Duration::from_secs(30));
+        on_device.or(Some(Duration::from_secs(3)))
+    });
+    // On a device this is the list of chats, so it is kept fresh while it is open.
+    keep_asking(&daemon, Daemon::refresh_chats, move || {
+        let on_device = device.news_every(Duration::from_secs(10));
+        on_device.filter(|_| mode.get() == IslandMode::Sessions)
+    });
 
     let session_list = daemon.session_list;
     let request_list = daemon.request_list;
@@ -400,7 +429,6 @@ pub fn DynamicIsland(
 
     daemon.fetch_sessions();
     daemon.fetch_projects();
-    daemon.fetch_attention();
 
     let sessions = Memo::new(move |_| {
         derive_island_sessions(
@@ -428,11 +456,13 @@ pub fn DynamicIsland(
     let session_results = Memo::new(move |_| {
         let scoped = filter_sessions_by_project(&sessions.get(), active_project.get().as_deref());
         let mut matches = search_island(&session_query.get(), &scoped);
-        matches.truncate(if session_query.get().trim().is_empty() {
-            8
-        } else {
-            20
-        });
+        if !device.is_on() {
+            matches.truncate(if session_query.get().trim().is_empty() {
+                8
+            } else {
+                20
+            });
+        }
         matches
     });
 
@@ -462,7 +492,9 @@ pub fn DynamicIsland(
                     .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok()),
             );
             let daemon = daemon_value.get_value();
-            daemon.fetch_sessions();
+            if device.now().is_none() {
+                daemon.fetch_sessions();
+            }
             daemon.fetch_projects();
             daemon.fetch_attention();
         }
@@ -497,6 +529,9 @@ pub fn DynamicIsland(
                     let _ = chip.focus();
                 }
             });
+        }
+        if next != IslandMode::Sessions && previous == IslandMode::Sessions {
+            daemon_value.with_value(|daemon| daemon.chats_wanted.set(CHATS_AT_A_TIME));
         }
         previous_mode.set(next);
         last_focus_request.set(request);
@@ -626,6 +661,16 @@ pub fn DynamicIsland(
             .into_iter()
             .find(|session| session.is_focused)
     });
+    // The list of a device may not have the open chat.
+    let session_title = daemon.session_title;
+    let unlisted_title = move || {
+        let (_, title) = split_origin(&session_title.get());
+        if title.is_empty() {
+            "Ocean".into()
+        } else {
+            title
+        }
+    };
     let chip_status = move || {
         let (needs_human, running) = attention_counts.get();
         if needs_human == 1 {
@@ -634,6 +679,8 @@ pub fn DynamicIsland(
             format!("{needs_human} need you")
         } else if running > 0 {
             format!("{running} running")
+        } else if device.is_lost() {
+            "Offline".to_string()
         } else {
             "Ready".to_string()
         }
@@ -677,10 +724,13 @@ pub fn DynamicIsland(
                 aria-expanded=move || (mode.get() != IslandMode::Closed).to_string()
                 aria-controls="island-stage"
                 on:click=move |_| {
-                    if mode.get_untracked() == IslandMode::Closed {
-                        on_open.run(IslandMode::Agent);
-                    } else {
+                    if mode.get_untracked() != IslandMode::Closed {
                         close.run(());
+                    } else if device.now().is_some() {
+                        // The chat list, with what waits for an answer on top.
+                        on_open.run(IslandMode::Sessions);
+                    } else {
+                        on_open.run(IslandMode::Agent);
                     }
                 }
             >
@@ -700,7 +750,7 @@ pub fn DynamicIsland(
                     aria-hidden="true"
                 ></span>
                 <span class="island-chip__title">
-                    {move || focused_session.get().map(|item| item.title).unwrap_or_else(|| "Ocean".into())}
+                    {move || focused_session.get().map_or_else(unlisted_title, |item| item.title)}
                 </span>
                 <Show when=move || focused_session.get().and_then(|item| item.project).is_some()>
                     <span class="island-chip__separator" aria-hidden="true">"·"</span>
@@ -755,28 +805,44 @@ pub fn DynamicIsland(
                                     <span class="island-stage__hint">"⌘P"</span>
                                 </Show>
                             </header>
+                            <WaitingForYou daemon=daemon_value.get_value() rooms=rooms on_open=on_question />
                             <div class="island-search">
-                                <input
-                                    class="island-search__input"
-                                    type="search"
-                                    role="combobox"
-                                    aria-label="Search sessions"
-                                    aria-autocomplete="list"
-                                    aria-expanded="true"
-                                    aria-controls="island-session-results"
-                                    aria-activedescendant=move || {
-                                        let id = selected_session_id();
-                                        (!id.is_empty()).then_some(id)
+                                <Show
+                                    when=move || !device.is_on()
+                                    // A device has only its newest chats here, and
+                                    // Recall searches all of them.
+                                    fallback=move || view! {
+                                        <button
+                                            class="island-search__input island-search__input--all"
+                                            type="button"
+                                            on:click=move |_| switch_mode.run(IslandMode::Recall)
+                                        >
+                                            "Search all chats\u{2026}"
+                                        </button>
                                     }
-                                    placeholder="Session, project, path, branch…"
-                                    autocomplete="off"
-                                    node_ref=session_input_ref
-                                    prop:value=move || session_query.get()
-                                    on:input=move |event| {
-                                        session_query.set(event_target_value(&event));
-                                        session_selected.set(0);
-                                    }
-                                />
+                                >
+                                    <input
+                                        class="island-search__input"
+                                        type="search"
+                                        role="combobox"
+                                        aria-label="Search sessions"
+                                        aria-autocomplete="list"
+                                        aria-expanded="true"
+                                        aria-controls="island-session-results"
+                                        aria-activedescendant=move || {
+                                            let id = selected_session_id();
+                                            (!id.is_empty()).then_some(id)
+                                        }
+                                        placeholder="Session, project, path, branch…"
+                                        autocomplete="off"
+                                        node_ref=session_input_ref
+                                        prop:value=move || session_query.get()
+                                        on:input=move |event| {
+                                            session_query.set(event_target_value(&event));
+                                            session_selected.set(0);
+                                        }
+                                    />
+                                </Show>
                             </div>
                             <Show when=move || !session_projects.get().is_empty()>
                                 <div
@@ -878,6 +944,7 @@ pub fn DynamicIsland(
                                         }
                                     />
                                 </Show>
+                                <MoreChats daemon=daemon_value.get_value() />
                             </div>
                         </section>
                     </Show>

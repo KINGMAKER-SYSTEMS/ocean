@@ -81,6 +81,26 @@ pub struct RulesFile {
     pub problem: Option<String>,
 }
 
+/// `GET /v1/agent/rules`: what a turn in a folder loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderRules {
+    pub files: Vec<RulesFile>,
+    /// Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_skills: Option<UntrustedSkills>,
+}
+
+/// Skills that a project has and that Ocean leaves out until the owner trusts
+/// the project. `root` and `sources` are the body of
+/// `POST /v1/agent/rules/trust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntrustedSkills {
+    pub root: String,
+    pub count: u64,
+    /// `codex`, `claude`, `opencode`: whose files in the project count then.
+    pub sources: Vec<String>,
+}
+
 /// What a session changed in its folder (`GET /v1/sessions/{id}/diff`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDiff {
