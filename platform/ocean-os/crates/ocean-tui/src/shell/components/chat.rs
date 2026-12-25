@@ -3382,7 +3382,7 @@ impl ChatComponent {
         match provider.as_str() {
             "claude" | "claude-code" | "anthropic" => Ok(LoginTarget::Claude(account)),
             "codex" | "openai-codex" | "openai" => Ok(LoginTarget::Codex(account)),
-            "chatgpt" | "openai-chatgpt" if account.is_none() => Ok(LoginTarget::ChatGptPlan),
+            "chatgpt" | "openai-chatgpt" => Ok(LoginTarget::ChatGptPlan(account)),
             _ => Err(USAGE.into()),
         }
     }
@@ -3473,12 +3473,11 @@ impl ChatComponent {
                 if self.busy {
                     self.pause_queued_prompts_for_interrupt();
                     Some(Action::InterruptTurn)
+                } else if cleared == 0 {
+                    Some(Action::StopJobs(None))
                 } else {
-                    Some(Action::Status(if cleared == 0 {
-                        "nothing is running".into()
-                    } else {
-                        format!("stopped · {cleared} queued message(s) cleared")
-                    }))
+                    let stopped = format!("stopped · {cleared} queued message(s) cleared");
+                    Some(Action::Status(stopped))
                 }
             }
             "/clear" => {
@@ -3573,9 +3572,19 @@ impl ChatComponent {
             "/memory" => Some(Action::OpenMemory),
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
+            "/extensions" => Some(Action::Inspect(Topic::Extensions)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/jobs" => Some(match args.split_whitespace().collect::<Vec<_>>()[..] {
+                [] => Action::Inspect(Topic::Jobs),
+                ["stop", number] => match number.parse() {
+                    Ok(number) => Action::StopJobs(Some(number)),
+                    Err(_) => Action::Status(format!("{number} is no number of a job")),
+                },
+                _ => Action::Status("usage: /jobs or /jobs stop <number>".into()),
+            }),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
+            "/mcp" => Some(Action::Mcp(args.to_string())),
             "/image" => {
                 let path = if args.trim().is_empty() {
                     self.latest_image()
@@ -7929,6 +7938,15 @@ mod tests {
     }
 
     #[test]
+    fn slash_mcp_hands_over_the_whole_line() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/mcp", "test notes"),
+            Some(Action::Mcp(line)) if line == "test notes"
+        ));
+    }
+
+    #[test]
     fn slash_model_routes_arg_and_usage() {
         let mut chat = ChatComponent::default();
         match chat.run_slash("/model", "anthropic/claude-opus-4-8") {
@@ -7944,6 +7962,16 @@ mod tests {
             chat.run_slash("/models", ""),
             Some(Action::OpenModels)
         ));
+    }
+
+    #[test]
+    fn slash_extensions_opens_its_panel() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/extensions", ""),
+            Some(Action::Inspect(Topic::Extensions))
+        ));
+        assert!(chat.turns.is_empty());
     }
 
     #[test]
@@ -8358,6 +8386,25 @@ mod tests {
     }
 
     #[test]
+    fn jobs_are_shown_and_stopped() {
+        let mut chat = ChatComponent::default();
+        let mut run = |name, args| chat.run_slash(name, args);
+        assert!(matches!(
+            run("/jobs", " "),
+            Some(Action::Inspect(Topic::Jobs))
+        ));
+        let stop = run("/jobs", "stop 12");
+        assert!(matches!(stop, Some(Action::StopJobs(Some(12)))));
+        for args in ["stop", "stop it", "12"] {
+            assert!(
+                matches!(run("/jobs", args), Some(Action::Status(_))),
+                "{args}"
+            );
+        }
+        assert!(matches!(run("/stop", ""), Some(Action::StopJobs(None))));
+    }
+
+    #[test]
     fn every_listed_command_does_something() {
         for command in slash::COMMANDS {
             let action = ChatComponent::default().run_slash(command.name, "");
@@ -8508,6 +8555,13 @@ mod tests {
             claude_action,
             Some(Action::Login(LoginTarget::Claude(Some(label)))) if label == "work"
         ));
+
+        let mut plan = chat_with("/login chatgpt work");
+        let plan_action = plan.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            plan_action,
+            Some(Action::Login(LoginTarget::ChatGptPlan(Some(label)))) if label == "work"
+        ));
     }
 
     #[test]
@@ -8524,23 +8578,15 @@ mod tests {
     }
 
     #[test]
-    fn typed_login_rejects_chatgpt_backup_label() {
-        let mut chat = chat_with("/login chatgpt work");
-        let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(
-            act,
-            Some(Action::Status(message))
-                if message == "usage: /login [claude|codex|chatgpt] [label]"
-        ));
-    }
-
-    #[test]
     fn typed_login_chatgpt_routes_to_plan_oauth_not_codex() {
         let mut chat = chat_with("/login chatgpt");
 
         let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(matches!(act, Some(Action::Login(LoginTarget::ChatGptPlan))));
+        assert!(matches!(
+            act,
+            Some(Action::Login(LoginTarget::ChatGptPlan(None)))
+        ));
         assert!(chat.turns.is_empty());
     }
 

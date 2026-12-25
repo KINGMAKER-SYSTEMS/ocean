@@ -23,6 +23,10 @@ mod council;
 mod daemon;
 mod deck;
 mod device;
+/// The daemon's own words for an extension's state, so every screen says the same.
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/extensions.rs"]
+mod extensions;
+mod extensions_panel;
 mod host;
 mod icons;
 mod island;

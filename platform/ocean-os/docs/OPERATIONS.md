@@ -103,10 +103,21 @@ the daemon's model routes/TUI picker.
 `/ready`, `/v1/models`, and hosted fallback selection honor refusals observed
 on real turns for the current credential and affected account or model. This
 lookup makes no provider requests. Unready rows can report `unready_reason`
-and `ready_again_at` in Unix seconds. Refusals expire at the provider reset
-or after six hours, whichever comes first. A new credential has its own
-availability. Explicit turns still use configuration readiness, so a success
-can clear the account-wide refusal and any refusal for that model.
+and `ready_again_at` in Unix seconds. A provider with backup accounts is unready
+only while every account rests.
+
+A refusal rests the account, or only the model it was about, until the reset that
+the provider stated, for eight days at most. Without a stated reset the rest is
+one minute, and doubles with every further refusal up to 30 minutes. A success
+ends it. A new credential starts clean; a token that Ocean renews keeps the
+limits of the old one, and so does a Codex token that the Codex CLI renews. When
+Claude Code renews its own token, one refused request finds a limit again. Explicit turns still use configuration readiness, so they
+can end a rest early.
+
+All of this is in `provider-health.json` in the config directory, so it outlasts
+a restart. The file knows accounts only by a hash of their credential. Delete it
+to forget every rest; the next requests fill it again. Ocean takes over what an
+older `provider-refusals.json` still holds when it starts, and deletes that file.
 
 When the selected model has no credential because its login expired, `/ready`
 renews the login with its refresh token, as a turn would. This covers logins
@@ -151,18 +162,38 @@ gateway such as OpenRouter. The question goes to the address of the route with i
 key, at most once an hour while it gets an answer. Where a gateway's list does not
 state the window, name it yourself in `OCEAN_LOCAL_CONTEXT_WINDOWS`.
 
+### When a provider stops
+
+A turn whose provider refuses it goes on with another one, also in the middle: the
+finished rounds and tool results stay, and only the refused round is asked again.
+No tool runs twice. Ocean first waits as described in the
+[operator guide](OCEAN_RUNTIME_OPERATOR_GUIDE.md#when-a-failed-round-is-sent-again).
+The turn stays where it is when that round had already shown something, or when the
+request itself was refused.
+
+The next route is the one on which this chat last finished a turn, then the last
+one that worked in any chat, then `OCEAN_PROVIDER_FALLBACK` in order
+(`OCEAN_PROVIDER_FALLBACK=glm/glm-5.4,deepseek-flash`). Without that list Ocean tries
+its own order, but only routes that have answered a turn with the key or on the plan
+you have now. Each provider is asked once. The client shows every move. When all refuse, the
+turn ends with the first refusal and names the others.
+
+Never replaced: a model asked for with `exact_model`, a model whose agent sets
+`fallback = "none"`, and a local model by a hosted one. An agent whose model does not
+exist stops and says so. The Grok, Cursor and Antigravity programs can hand a turn
+over before they have done anything, but never take one.
+
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
 When the main login is refused for a rate limit, a spent plan or an empty
 balance (HTTP 429 or 402), the same request moves to the next login for that
 provider with the same model and context, at any round of a turn. The refused
-login rests until the reset the provider gave (30 minutes when it gave none, 60
-seconds for a plain rate limit), and every later request tries the main login
-first again, so work returns to it on its own. A login whose plan does not
-include the model is passed over the same way, but only for that model and that
-turn. Only when every login is refused does the turn fall through to
-cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
+login rests as described above, a plain rate limit for a minute at least, and
+every later request tries the main login first again once it is over, so work
+returns to it on its own. A login whose plan does not include the model rests for
+that model only. Only when every login is refused does the turn move to another
+provider.
 
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,
@@ -173,9 +204,9 @@ A local or mesh turn never fails over to a hosted model. To keep local chats
 answering when one engine is stuck, list other local routes in
 `OCEAN_LOCAL_FALLBACK`, in order, for example
 `OCEAN_LOCAL_FALLBACK=mesh/qwen4-uncensored:35b-a3b-q4km@studio`. A local turn
-that fails before producing any output (connection refused, dropped, or silent
-past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
-not the route that failed. Entries that resolve to anything but Ollama,
+whose round fails before producing any output (connection refused, dropped, or
+silent past `OCEAN_PROVIDER_STALL_SECS`) moves to the first ready entry that it has
+not tried. Entries that resolve to anything but Ollama,
 llama.cpp, a mesh peer or an `openai-compatible` server on your own network are
 ignored. Such a server counts as local: its chats never fall back to a hosted
 model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK` entries, and it
@@ -242,20 +273,27 @@ server and a count of at least 1; anything else sets no cap.
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
-  `POST /v1/auth/providers/codex/login?account=2` (also `claude`). Use a
-  browser profile signed in to the second account. The login is stored as
-  `openai-codex#2` next to `openai-codex` in Ocean's `auth.json`, refreshed like
-  the main login, and never replaces it.
+  `POST /v1/auth/providers/codex/login?account=2` (also `claude` and `chatgpt`), or
+  with `/login codex 2` in the TUI. Use a browser profile signed in to the second
+  account: an account that is signed in already is refused (`same_account`), because
+  it would share the limits. (A Claude login saved by an earlier Ocean does not say
+  which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
+  `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
+  replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
   `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
 - For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,
   for example `"glm#2"`.
 
+Ocean renews a plan's login before a model round when its token ends within five
+minutes. When a provider refuses a token, Ocean renews it once and asks that round
+again; only a second refusal moves on to the next login.
+
 Logins are tried as main, then labels in order (`2` before `10`, numbers before
 names). Each switch is a visible `account_switched` turn event naming the
 provider, the two account labels, the reason and when the refused login is
 expected back, and a daemon log line. `GET /v1/auth/providers` lists every
-login and whether it is ready or resting. Failover only uses the logins in this
+login and whether it is ready, resting or rejected. Failover only uses the logins in this
 daemon's own provider setup. `OCEAN_CODEX_BASE_URL` points the Codex route at
 another server, for a local stand-in when testing this.
 
@@ -446,8 +484,10 @@ The refused program exits with 1. The bash result starts with the refusals and
 is a tool error, even when the last command of the call succeeded. A command
 that clears its environment and also runs in a process group of its own, as
 `sudo` can do, is refused as well, but only the program's error output, the
-record, `/health` and the daemon log show it. The same is true for a background
-process once its call has returned.
+record, `/health` and the daemon log show it. When a command goes on in the background
+as a [job](SESSION_MESSAGES.md#jobs), the call starts with what was refused so far but
+is no error, and the result of the job lists every refusal. For a background process
+without a job, only those four show a refusal that comes after its call.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal. The guard applies to commands that Ocean
@@ -587,7 +627,7 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 
 | Copied | Not copied |
 |---|---|
-| Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `operator.key`, `*.pem` and `*.env` |
+| Chats, agents and saved tool output (`artifacts`) | Logins and keys such as `auth.json`, `mcp-logins.json`, `operator.key`, `*.pem` and `*.env` |
 | `skills`, and `assistants` with what each client tells the model | Extensions and their settings |
 | `rooms.db`, `memory.sqlite`, `titles.db` and `room-attachments` | Connected devices, and whether they may come in |
 | `observatory.db`, once a day and with `--copy-now` | The browser profile |
@@ -595,8 +635,8 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), what you took off the list of what needs you (`needs-you-seen.json`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
-undo record, the log and the reports of the watchdog stay where they are after a
-restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+undo record, the output of jobs, the log and the reports of the watchdog stay where
+they are after a restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
 start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
@@ -646,12 +686,12 @@ takes its place. Nothing is deleted. What the copy does not have stays where it 
 A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
 chat misses one, take it from `replaced-<time>`.
 
-Turns that were sent with a `message_id`, by a program or by the web app, go back to
-their state in the copy as well. One that ran at that moment runs once more if a
-person wrote it or if it was sent with `on_restart: "resume"`. One that was sent later
-is unknown, so whoever sends it again starts it anew. Messages that Ocean had queued at
-that moment start once more too, even if they ran after the copy was made, unless
-their deadline has passed.
+Turns that were sent with a `message_id` go back to their state in the copy as well.
+That includes every prompt from the terminal app, the web app and `ocean prompt`. One
+that ran at that moment runs once more if a person wrote it or if it was sent with
+`on_restart: "resume"`. One that was sent later is unknown, so whoever sends it again
+starts it anew. Messages that Ocean had queued at that moment start once more too,
+even if they ran after the copy was made, unless their deadline has passed.
 
 Then start the daemon again:
 
@@ -793,7 +833,11 @@ These are not recorded:
   the daemon's own folders.
 - Projects with more than 50,000 files or 2 GB.
 - Factory turns, because their worktrees are thrown away.
-- What a program that a command left running writes while no tool call runs.
+- What a [job](SESSION_MESSAGES.md#jobs), or a program that a command left running,
+  writes while no tool call runs. The record of a call ends when its command goes on
+  in the background. What the job writes during a later call of the same chat counts as
+  the work of that call. For other chats a file that changes while a job runs in the
+  project is shared, until the daemon restarts.
 - What changes while a tool only waits, for a person or for a helper, or works on
   another machine or device.
 - Anything on Windows, or when the daemon does not know the home folder (`HOME`).
@@ -935,10 +979,11 @@ curl -fsS http://127.0.0.1:4780/health
 Wait for `ocean_turns_in_flight 0` before restarting. Restart only the named
 LaunchAgent; do not use a broad `pkill`.
 
-A process that an agent left in the background survives a restart. But if it
-prints to the log that Ocean keeps for it, and not to a file of its own, nobody
-reads its output any more: it gets an error when it prints, which ends most
-programs.
+A command that goes on in the background as a [job](SESSION_MESSAGES.md#jobs) survives a
+restart, with all that it prints. So does another process that an agent left in the
+background, such as one of a factory turn. But if that one prints to the log that Ocean
+keeps for it, and not to a file of its own, nobody reads its output any more: it gets
+an error when it prints, which ends most programs.
 
 Inspect service state and logs:
 

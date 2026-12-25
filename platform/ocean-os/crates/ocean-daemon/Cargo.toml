@@ -73,6 +73,7 @@ ocean-longhouse.workspace = true
 ocean-observatory.workspace = true
 ocean-protocol.workspace = true
 # Voice phases 2/3: resolve the OpenAI credential for the Realtime mint.
+ocean-mcp.workspace = true
 ocean-oauth.workspace = true
 ocean-providers.workspace = true
 ocean-runtime.workspace = true
@@ -96,9 +97,6 @@ ring = "0.17"
 # and the STT endpoint uses multipart for xAI speech-to-text. Workspace-pinned;
 # already a transitive dep via ocean-protocol.
 reqwest = { workspace = true, features = ["multipart"] }
-# S2 P2-B: parse Bedrock's durable room SSE stream. Already locked through
-# ocean-protocol/ocean-mcp; direct here because the daemon owns the supervisor.
-eventsource-stream = "0.2"
 futures = "0.3"
 tokio.workspace = true
 tokio-stream.workspace = true

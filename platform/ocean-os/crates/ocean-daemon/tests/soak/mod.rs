@@ -1143,7 +1143,7 @@ pub struct Harness {
     proxy: Proxy,
     stub_task: tokio::task::JoinHandle<()>,
     client: reqwest::Client,
-    base: String,
+    pub base: String,
     pub root: PathBuf,
     _fixture: tempfile::TempDir,
     session_id: Option<String>,

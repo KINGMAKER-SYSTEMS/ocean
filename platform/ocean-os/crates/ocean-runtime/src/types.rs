@@ -173,6 +173,18 @@ pub struct AgentToolResult {
     /// wrapper exactly as before. Public only so other crates' struct literals
     /// may use `..Default::default()`; there is no public way to set it.
     pub bounded_by_producer: bool,
+    /// Set when the call is over and its command is not.
+    pub goes_on: Option<GoesOn>,
+}
+
+/// A command that goes on after its call.
+#[derive(Debug, Clone)]
+pub struct GoesOn {
+    /// Fires when nothing of the command is left.
+    pub ended: tokio_util::sync::CancellationToken,
+    /// The model did not ask for it, so what it asked for in the same step may
+    /// need the command to be done. The loop does not start that.
+    pub cut_off: bool,
 }
 
 impl AgentToolResult {
@@ -395,6 +407,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn concurrency(&self) -> Concurrency {
         Concurrency::Exclusive
     }
+    /// The same for one call, for a tool whose arguments decide it. A call that
+    /// answers [`Concurrency::Shared`] must not write files, and is not recorded
+    /// for undo.
+    fn concurrency_for(&self, _args: &Value) -> Concurrency {
+        self.concurrency()
+    }
     /// Whether a call may write files of the project itself. The undo record takes
     /// what changes there during such a call for its work, so a tool that only
     /// waits or keeps its data elsewhere says no.
@@ -472,6 +490,7 @@ pub enum SteerRefusal {
 #[derive(Debug, Default)]
 pub struct SteeringInbox {
     state: std::sync::Mutex<SteeringState>,
+    arrived: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -507,7 +526,21 @@ impl SteeringInbox {
             return Err(SteerRefusal::Full);
         }
         state.pending.push_back(message);
+        drop(state);
+        self.arrived.notify_waiters();
         Ok(())
+    }
+
+    /// Returns once a message waits for delivery. It leaves the message there.
+    pub async fn message_arrived(&self) {
+        loop {
+            // Listen before looking, so a message in between counts as well.
+            let arrived = self.arrived.notified();
+            if !self.lock().pending.is_empty() {
+                return;
+            }
+            arrived.await;
+        }
     }
 
     /// Take everything waiting, oldest first, leaving the inbox open.
@@ -549,6 +582,10 @@ pub struct AgentConfig {
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_options: StreamOptions,
     pub max_turns: u32,
+    /// Rounds of this turn that an earlier run has finished on another route. The
+    /// history ends with them. They count toward `max_turns` and
+    /// [`AgentRun::model_rounds`](crate::AgentRun::model_rounds).
+    pub rounds_done: u32,
     /// Total wall-clock ceiling for one provider round attempt, including
     /// request setup and streaming. The idle timeout applies independently.
     pub turn_timeout_secs: Option<u32>,
@@ -587,6 +624,9 @@ pub struct AgentConfig {
     /// on the next round. `None` (the default) changes nothing: the tools emit
     /// no mutation effect and the loop adds no message.
     pub mutation_sink: Option<SharedMutationSink>,
+    /// The commands of this session that outlive their calls. The loop hands their
+    /// results to the model between two rounds.
+    pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
     /// Records what each tool that may write files, and each launch of an outside
     /// program, changes in the project. The edit tools name their files
     /// only when it is also their [`SessionContext::mutation_sink`].
@@ -612,6 +652,7 @@ impl AgentConfig {
             thinking_level: None,
             stream_options: StreamOptions::default(),
             max_turns: Self::DEFAULT_MAX_TURNS,
+            rounds_done: 0,
             turn_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
@@ -623,6 +664,7 @@ impl AgentConfig {
             provider: None,
             steering: None,
             mutation_sink: None,
+            jobs: None,
             undo: None,
             artifacts: None,
         }
@@ -842,11 +884,11 @@ pub enum AgentEvent {
         tool_name: String,
         reason: String,
     },
-    /// The turn was rerouted to a different model than requested — the provider
-    /// was degraded at selection, or its call failed before any output streamed
-    /// (OCEAN-275 failover). Failover keeps unattended loops alive, but hiding
-    /// it from an operator who pinned a model is lying — this event lets every
-    /// surface say "you asked for X, this turn ran on Y".
+    /// The turn goes on with `effective`, not with the `requested` model: that
+    /// provider was not ready, or a model round failed before it showed anything.
+    /// It can come before any round, and more than once in a turn. The text and tool
+    /// results shown so far stay valid. Failover keeps unattended loops alive, but
+    /// hiding it from an operator who pinned a model is lying.
     ModelRerouted {
         session_id: Option<String>,
         requested: String,

@@ -9,7 +9,7 @@ ocean-agents and the daemon meet:
 1. **What an agent is told about its client** — how the daemon picks the text
    about who reads a chat, and how an operator replaces it.
 2. **Submitting turns** — how an assistant/courier gets work onto the daemon
-   (`POST /v1/agent/turns`, or the router's `POST /v1/prompt`).
+   (`POST /v1/agent/turns`).
 3. **Consuming events** — how a client reads the result back over the
    session-scoped SSE stream (`GET /v1/agent/events?session_id=`).
 
@@ -76,6 +76,9 @@ session first, then post turns scoped to that `session_id`. Body
 | `guidance`       | `string[]?`| Optional guidance hints (e.g. active-tab context).                  |
 | `thinking_level` | `string?`  | Per-turn reasoning-effort override.                                 |
 | `model_id`       | `string?`  | Per-session / per-turn model override.                              |
+| `message_id`     | `string?`  | The caller's own id for the turn. The same request again starts nothing. |
+| `on_restart`     | `string?`  | `resume` or `stop`: what a restart of the daemon does with the turn. |
+| `create_if_missing` | `bool`  | Create the session under this `session_id` when it does not exist yet. |
 
 The POST returns metadata only (`turn_id`, `session_id`, `status`); the reply
 text, tool calls, and ids arrive over the SSE stream (§3).
@@ -83,26 +86,22 @@ text, tool calls, and ids arrive over the SSE stream (§3).
 > **Set `client_type`.** It is what makes §1 work — without it the agent is told
 > nothing about who reads its answer.
 
-### `POST /v1/prompt` — the lower-level prompt API
+### How the courier router runs a turn
 
-The courier router (`couriers/hub/router.py`) uses this for **agentic** couriers:
-it POSTs a prompt scoped to the courier's directory and lets the daemon run it.
-The router builds its payload as `{ "cwd": <courier dir>, "prompt": <prompt>,
-"client_type": "surface-slack", "session_id": <stable UUID per Slack thread>,
-"create_if_missing": true }` and sends it to `$OCEAN_DAEMON_URL/v1/prompt`. The
-call is synchronous: the reply is in the response body, not the SSE stream.
+The courier router (`couriers/hub/router.py`) is a program that wants one answer, so
+it does not stream. For an **agentic** courier it
 
-The daemon's `PromptRequest` carries `prompt`, `cwd`, optional `session_id`,
-`project_id`, `client_type`, plus run-policy flags (`create_if_missing`,
-`max_turns`, `yolo`). Note two things when using this path:
+1. reads `GET /health`, which has to report `session_messages` of `3` or more;
+2. sends `POST /v1/agent/turns` with `{ "cwd": <courier dir>, "prompt": <prompt>,
+   "client_type": "surface-slack", "session_id": <stable UUID per Slack thread>,
+   "create_if_missing": true, "message_id": <one UUID per run>,
+   "on_restart": "resume" }`, and the same request again if no answer comes;
+3. waits with `GET /v1/messages/<message_id>?after=<rev>&wait=50` until the turn has
+   ended. The reply is in `result.text`, and a long one in the session.
 
-- The canonical field is **`prompt`**, not `text`; the daemon does not declare a
-  serde alias for `text`. Callers must send `prompt`, and supply `client_type`
-  for surface-aware behavior on this route (the router does both).
-- `/v1/prompt` is the older steering API, and goes once its callers have moved. A
-  new surface or program uses `/v1/agent/turns` with an explicit session, and a
-  program sends a `message_id` with it; see
-  [`SESSION_MESSAGES.md`](../../../platform/ocean-os/docs/SESSION_MESSAGES.md).
+The daemon starts one `message_id` once, so a lost answer never runs a command twice.
+[`SESSION_MESSAGES.md`](../../../platform/ocean-os/docs/SESSION_MESSAGES.md) has the
+contract. The older `POST /v1/prompt` is deprecated; do not use it for anything new.
 
 ---
 
@@ -132,7 +131,6 @@ client_type ──► its row in ocean_core::clients ──► system prompt
      │
      ▼
 POST /v1/agent/turns { prompt, cwd, session_id, client_type, ... }
-     │  (or router → POST /v1/prompt { cwd, prompt, client_type, session_id, ... })
      ▼
    daemon runs the turn on the Ocean runtime
      │

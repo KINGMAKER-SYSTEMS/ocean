@@ -48,6 +48,8 @@ pub enum Feature {
     ManageProjects,
     /// Everything in a room but reading, writing and approving.
     ManageRooms,
+    /// The list of installed extensions.
+    Extensions,
 }
 
 /// The one list of what the door for connected devices lets through.
@@ -62,7 +64,8 @@ fn available_on_device(feature: Feature, send: bool) -> bool {
         | Feature::Maps
         | Feature::ProviderSignIn
         | Feature::ManageProjects
-        | Feature::ManageRooms => false,
+        | Feature::ManageRooms
+        | Feature::Extensions => false,
     }
 }
 
@@ -529,6 +532,7 @@ mod tests {
             ),
             (Feature::ProviderSignIn, &["GET /v1/auth/providers"]),
             (Feature::ManageProjects, &["POST /v1/projects"]),
+            (Feature::Extensions, &["GET /v1/extensions"]),
             (
                 Feature::ManageRooms,
                 &[
@@ -538,6 +542,7 @@ mod tests {
                     "POST /v1/rooms/persistent/{key}/invites",
                     "POST /v1/rooms/persistent/{key}/participants",
                     "POST /v1/rooms/persistent/{key}/outbox/retry",
+                    "POST /v1/rooms/persistent/{key}/outbox/discard",
                     "POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/invoke",
                     "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
                     "PUT /v1/rooms/persistent/{key}/prefs",

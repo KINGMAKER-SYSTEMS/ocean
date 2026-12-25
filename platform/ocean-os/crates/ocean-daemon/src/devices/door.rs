@@ -84,6 +84,7 @@ const RULES: &[&str] = &[
     "GET /v1/projects/{id}",
     "GET /v1/model",
     "GET /v1/models",
+    "GET /v1/rooms/agents/{package_id}/renewal",
     "GET /v1/rooms/inbox",
     "GET /v1/rooms/persistent",
     "GET /v1/rooms/persistent/{key}",

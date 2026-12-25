@@ -41,6 +41,11 @@ use tracing_subscriber::EnvFilter;
 
 #[path = "coding_plans.rs"]
 mod coding_plans;
+/// The daemon's own type for what a screen shows of an extension. This proxy
+/// shows nothing itself; it only hands on those fields.
+#[allow(dead_code)]
+#[path = "../../../../../platform/ocean-os/crates/ocean-core/src/extensions.rs"]
+mod extensions;
 #[path = "sign_in.rs"]
 mod sign_in;
 
@@ -705,6 +710,9 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // Agent identity picker (TASK-9/TASK-11): surfaces call GET /v1/agents
         // same-origin; the proxy forwards to the daemon and returns the JSON list.
         .route("/v1/agents", get(proxy_agents))
+        // Installed extensions, to read. No route that changes one is here: the
+        // daemon takes a change from a terminal on its own machine only.
+        .route("/v1/extensions", get(proxy_extensions))
         // Daemon owner identity (team-platform P2): every room author derives
         // from it; the browser never mints an identity.
         .route("/v1/me", get(proxy_me_get).put(proxy_me_put))
@@ -785,6 +793,11 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // outside `/v1/rooms/persistent/{key}` so it never shadows a room
         // keyed `inbox`; same buffered forwarder.
         .route("/v1/rooms/inbox", get(proxy_rooms_persistent))
+        // What changed in an agent folder. Read only: the native shell approves it.
+        .route(
+            "/v1/rooms/agents/{package_id}/renewal",
+            get(proxy_rooms_persistent),
+        )
         .route(
             "/v1/rooms/{room_id}/livekit-token",
             post(proxy_livekit_token),
@@ -1690,6 +1703,26 @@ async fn proxy_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/agents", None).await
 }
 
+/// GET /v1/extensions with the fields that the panel shows and no others, such as
+/// the folder a package came from. An answer without them is an older daemon's,
+/// and gets the 404 of a daemon that has no list at all.
+async fn proxy_extensions(State(state): State<Arc<AppState>>) -> Response {
+    let (status, body) = match get_json(&state, "/v1/extensions", None).await {
+        Ok(answer) => answer,
+        Err(response) => return response,
+    };
+    if status != StatusCode::OK {
+        return json_response(status, body);
+    }
+    match serde_json::from_slice::<extensions::ExtensionList>(&body) {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => {
+            let error = r#"{"ok":false,"error":"extension_listing_unsupported"}"#;
+            json_response(StatusCode::NOT_FOUND, Bytes::from_static(error.as_bytes()))
+        }
+    }
+}
+
 /// Reverse-proxy GET /v1/agent/history/search?q=&limit= (transcript search).
 /// Without it the search box fell through to ServeDir → 404 → empty result
 /// list, indistinguishable from "no matches". The query is forwarded: a route
@@ -2395,8 +2428,8 @@ async fn proxy_rooms_persistent(
         };
     }
 
-    // The path is always under /v1/rooms/persistent or exactly /v1/rooms/inbox
-    // (the only routes wired to this handler); it is forwarded unchanged, with
+    // The path is always under /v1/rooms/persistent, /v1/rooms/inbox or an
+    // agent's renewal (the only routes wired to this handler); it is forwarded unchanged, with
     // the query string preserved so the transcript tail's ?after_seq= and an
     // attachment upload's metadata reach the daemon.
     // An attachment upload declares its own type; every other forward in this
@@ -2808,6 +2841,7 @@ mod tests {
     // auth-off cross-site gate: their own file, so slices on this module do
     // not collide with it.
     mod daemon_body;
+    mod extensions;
     mod path_csrf;
 
     use super::{

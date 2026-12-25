@@ -1750,6 +1750,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // Coding plans (web identity M3): this daemon's Claude/Codex plan
     // logins. Opened from the header overflow and ⌘K.
     let coding_plans = crate::coding_plans::CodingPlansState::new(daemon.url);
+    let extensions = crate::extensions_panel::ExtensionsState::new(daemon.url);
 
     let open_council = Callback::new(move |()| {
         let next = council_open_visibility();
@@ -2045,6 +2046,15 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 coding_plans_supported && device.offers(Feature::ProviderSignIn)
             }),
             run: Callback::new(move |_| coding_plans.show()),
+        });
+        registry.register(Command {
+            id: "extensions",
+            title: "Extensions".into(),
+            hint: Some("What is installed and how it is doing".into()),
+            scope: CommandScope::App,
+            slash: Some("/extensions"),
+            enabled: Signal::derive(move || device.offers(Feature::Extensions)),
+            run: Callback::new(move |_| extensions.show()),
         });
         registry.register(Command {
             id: "open-council",
@@ -2995,6 +3005,19 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     </button>
                                 </Show>
                             </Show>
+                            <Show when=move || device.offers(Feature::Extensions)>
+                                <button
+                                    class="ocean-more__item"
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                        extensions.show();
+                                    }
+                                >
+                                    "Extensions"
+                                </button>
+                            </Show>
                             <Show when=crate::daemon::running_as_extension>
                                 <button
                                     class="ocean-more__item"
@@ -3520,6 +3543,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             <Show when=crate::coding_plans::supported>
                 <crate::coding_plans::CodingPlansPanel state=coding_plans />
             </Show>
+            <crate::extensions_panel::ExtensionsPanel state=extensions />
 
             // Workspace pane: THE right-side surface on every host, tabbed
             // (Files · previews · Browser · Repo). position:fixed (see

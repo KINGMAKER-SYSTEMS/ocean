@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 fs2.workspace = true
 libc.workspace = true
 # Use the same TLS backend as the relay without enabling its stream features.

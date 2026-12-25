@@ -336,7 +336,7 @@ async fn an_interrupted_turn_of_a_long_chat_is_found_at_its_request() {
     req.client_type = Some("surface-web".into());
     // The daemon stops before it can record how the turn ended.
     let ended = rt
-        .run_prompt(req, PromptControl::yolo(true), &rt.snapshot(), false)
+        .run_prompt(req, PromptControl::yolo(true), &rt.snapshot(), None)
         .await;
     assert!(ended.is_err());
     let rt = chat(dir.path(), &requests, 200_000);

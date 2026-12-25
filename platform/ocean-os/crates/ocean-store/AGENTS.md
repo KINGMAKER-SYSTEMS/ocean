@@ -32,6 +32,36 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Exact retries are unchanged. The daemon must separately validate the URL and
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
+- `src/room_cards.rs` owns the partial index of messages that carry a board card
+  and `room_cards`, the only read a board needs. The condition of the index is the
+  first check of `ocean_board::decode`, in SQL, so SQLite keeps it for every writer,
+  an older Ocean included. The read names the index and fails without it. `(room_id,
+  seq)` is the primary key of `messages`: do not add a second index on it. Verify
+  with `cargo test --locked -p ocean-store --lib room_cards`.
+- `src/room_damage.rs` owns `step_past_damaged_event`: the System line for a confirmed
+  message that cannot be shown and the new cursor, both or neither. Verify with
+  `cargo test --locked -p ocean-store --lib room_damage`.
+- `src/room_context.rs` owns what a room agent reads besides the newest messages: the
+  end of a thread, and the summary with `covers_seq`, the newest message it covers.
+  `write_room_summary` moves the words and the number in one transaction. It adds
+  `pinned` and `covers_seq` to `room_artifacts` with ALTER; an older Ocean keeps
+  reading and writing the table. Verify with `cargo test --locked -p ocean-store
+  --lib room_context`.
+- `src/agent_definitions.rs` owns `agent_definitions` (the file names and hashes
+  behind an approved digest, kept while a binding names it), the list of rooms that
+  approved one agent folder, and the suspension of a room's agents when it closes.
+  Verify with `cargo test --locked -p ocean-store --lib agent_definitions`.
+- `src/room_message_ids.rs` owns ids that senders give their posts: `room_message_ids`
+  for local rooms, and `client_event_id` within one producer's stream for shared ones.
+  The same id with another text is `MessageIdTaken`. Verify with `cargo test --locked
+  -p ocean-store --lib room_message_ids`.
+- `src/jobs.rs` owns `jobs`: one row per shell command that a turn runs as a job. When
+  the command goes on after its call, `detach_job` adds a row of kind `job` with the
+  same id to `session_messages`, below the message of the turn, and `finish_job` ends
+  both in one transaction and marks the result `owed`. Such a row has no `to_session`,
+  so it never holds up a queued message, and `running`, `list` and the start of the
+  daemon leave it out. `StopMessages` says which stops reach jobs. A number is never
+  given out twice.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
