@@ -356,7 +356,7 @@ timestamps, an append-only transcript, and an optional trigger policy. Its
 lifecycle is namespaced under `/v1/rooms/persistent`. Source of truth:
 `crates/ocean-core/src/lib.rs` (`Room`, `RoomKey`, `RoomParticipant`,
 `RoomMessage`, `RoomTriggerPolicy`, `RoomTriggerEvent`, `evaluate_trigger_policy`)
-and `crates/ocean-store` (`RoomStore` trait for lifecycle, inherent access-projection and outbox APIs, `RoomStoreError`).
+and `crates/ocean-store` (`RoomReader` for every read, `RoomWriter` and its `RoomStore` trait for every change, `RoomStoreError`).
 
 Routes (all registered by `room_routes()` in `crates/ocean-daemon/src/main.rs`; JSON routes use typed `{ ok, error }` bodies with 400 on a bad key and 404 on an unknown or soft-closed room; SSE is streaming; retry returns strict status codes). The table below is the COMPLETE room surface — one row per registered method and path, in the order `room_routes()` registers them — and it is executable, not descriptive: `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs` fails if the router registers a `/v1/rooms` route this table does not carry, if this table carries a row the router does not register (a wrong method is such a row), or if the rows fall out of registration order. `GET`/`PUT /v1/me`, the daemon owner identity, share the router group but are not room routes; `OCEAN_RUNTIME_OPERATOR_GUIDE.md` documents them beside the full daemon quick reference.
 

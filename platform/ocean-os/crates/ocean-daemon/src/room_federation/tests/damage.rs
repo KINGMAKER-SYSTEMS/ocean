@@ -128,7 +128,7 @@ impl Relay {
 /// A shared room of this Ocean, connected to a [`Relay`].
 struct Studio {
     key: RoomKey,
-    rooms: RoomStoreHandle,
+    rooms: Rooms,
     supervisor: FederationSupervisor,
     server: JoinHandle<()>,
     folder: tempfile::TempDir,
@@ -152,7 +152,7 @@ impl Studio {
         store
             .install_room_credential(&key, "bearer", LOCAL_HUMAN)
             .unwrap();
-        let rooms: RoomStoreHandle = Arc::new(StdMutex::new(store));
+        let rooms: Rooms = Rooms::new(store);
         let (base, server) = relay.serve().await;
         let supervisor = FederationSupervisor::for_test(
             &base,
@@ -173,7 +173,9 @@ impl Studio {
     }
 
     fn messages(&self) -> Vec<ocean_core::RoomMessage> {
-        with_rooms_handle(&self.rooms, |store| store.transcript(&self.key, None)).unwrap()
+        self.rooms
+            .read(|store| store.transcript(&self.key, None))
+            .unwrap()
     }
 
     fn bodies(&self) -> Vec<String> {
@@ -471,11 +473,13 @@ async fn a_message_that_cannot_be_sent_does_not_end_the_connection() {
     let relay = Relay::new(vec![message(10, "good 1")]);
     let studio = Studio::connect(&relay).await;
     studio.until("live", Studio::is_live).await;
-    with_rooms_handle(&studio.rooms, |store| {
-        let body = json!({"body": "hello"});
-        store.allocate_outbox_pending(&studio.key, LOCAL_HUMAN, "mine", "message", body, vec![])
-    })
-    .unwrap();
+    studio
+        .rooms
+        .write(|store| {
+            let body = json!({"body": "hello"});
+            store.allocate_outbox_pending(&studio.key, LOCAL_HUMAN, "mine", "message", body, vec![])
+        })
+        .unwrap();
 
     for tries in 1..=3 {
         studio.supervisor.wake_sender(&studio.key).await;
@@ -487,7 +491,7 @@ async fn a_message_that_cannot_be_sent_does_not_end_the_connection() {
     assert_eq!(relay.connections.load(Ordering::Acquire), 1);
     assert!(studio.is_live());
     assert!(studio.reasons().is_empty());
-    let waiting = with_rooms_handle(&studio.rooms, |store| store.pending_outbox(&studio.key));
+    let waiting = studio.rooms.read(|store| store.pending_outbox(&studio.key));
     assert_eq!(waiting.unwrap().len(), 1);
     studio.end().await;
 }

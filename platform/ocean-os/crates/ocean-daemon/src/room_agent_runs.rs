@@ -28,7 +28,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::persistent_rooms::{publish_room_access_wake, with_rooms};
+use crate::persistent_rooms::publish_room_access_wake;
 use crate::{AppState, PermissionWaitHook};
 
 /// Most recent runs a room tail or `GET .../runs` projects.
@@ -79,9 +79,10 @@ impl AnswerClaim {
     /// when the run is no longer parked or another answer already holds it,
     /// so of concurrent replies exactly one resumes the run.
     pub(crate) fn take(state: &AppState, run: &RoomAgentRun, answer_seq: u64) -> Option<Self> {
-        match with_rooms(state, |store| {
-            store.claim_parked_room_agent_run(&run.run_id, answer_seq, Utc::now())
-        }) {
+        match state
+            .rooms
+            .write(|store| store.claim_parked_room_agent_run(&run.run_id, answer_seq, Utc::now()))
+        {
             Ok(Some(_)) => Some(Self {
                 state: state.clone(),
                 run: run.clone(),
@@ -110,10 +111,10 @@ impl AnswerClaim {
     fn finish(
         &self,
         settle: impl FnOnce(
-            &mut ocean_store::SqliteRoomStore,
+            &mut ocean_store::RoomWriter,
         ) -> Result<Option<RoomAgentRun>, ocean_store::RoomStoreError>,
     ) {
-        match with_rooms(&self.state, settle) {
+        match self.state.rooms.write(settle) {
             Ok(Some(_)) => publish_room_access_wake(&self.state, &self.run.room_id),
             Ok(None) => {}
             Err(e) => tracing::warn!(room = %self.run.room_id, %e, "room agent run settle failed"),
@@ -287,9 +288,10 @@ impl RunTracker {
     fn try_save(&mut self) -> Result<(), ocean_store::RoomStoreError> {
         let mut run = self.run.clone();
         run.updated_at = Utc::now();
-        let (stored, landed) = with_rooms(&self.state, |store| {
-            store.put_room_agent_run_from_turn(&run)
-        })?;
+        let (stored, landed) = self
+            .state
+            .rooms
+            .write(|store| store.put_room_agent_run_from_turn(&run))?;
         self.run = stored;
         if landed {
             publish_room_access_wake(&self.state, &run.room_id);
@@ -592,7 +594,7 @@ mod tests {
     fn start_tracker(tmp: &tempfile::TempDir) -> (AppState, RunTracker) {
         let state = fake_convene_state(tmp);
         let key = RoomKey::new("set-state-room");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "Set State", None, Utc::now())
                 .expect("room fixture");
@@ -612,7 +614,9 @@ mod tests {
     }
 
     fn stored_state(state: &AppState, tracker: &RunTracker) -> RoomAgentRunState {
-        with_rooms(state, |store| store.room_agent_run(tracker.run_id()))
+        state
+            .rooms
+            .read(|store| store.room_agent_run(tracker.run_id()))
             .unwrap()
             .expect("stored run")
             .state
@@ -662,7 +666,9 @@ mod tests {
         let (state, mut tracker) = start_tracker(&tmp);
         let run_id = tracker.run_id().to_string();
         let stored = || {
-            with_rooms(&state, |store| store.room_agent_run(&run_id))
+            state
+                .rooms
+                .read(|store| store.room_agent_run(&run_id))
                 .unwrap()
                 .expect("stored run")
                 .pending_permission

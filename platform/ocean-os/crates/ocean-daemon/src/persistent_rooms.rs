@@ -1,9 +1,7 @@
-use std::{
-    collections::HashSet,
-    convert::Infallible,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashSet, convert::Infallible, pin::Pin, sync::Arc};
+
+#[cfg(test)]
+use std::sync::Mutex;
 
 use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
@@ -22,7 +20,9 @@ use ocean_core::{
 };
 #[cfg(test)]
 use ocean_core::{OutboxItemState, RoomOutboxItem};
-use ocean_store::{ContextPolicy, PostedOnce, RoomStore, ThreadAppendError};
+use ocean_store::{
+    ContextPolicy, PostedOnce, RoomReader, RoomStore, RoomStoreError, RoomWriter, ThreadAppendError,
+};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -72,7 +72,7 @@ pub(super) enum MailDispatchOutcome {
     )
 )]
 pub(super) async fn dispatch_approved_room_mail(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     transport: Option<&dyn RoomMailTransport>,
     policy: MailDispatchPolicy,
     room: &RoomKey,
@@ -85,7 +85,7 @@ pub(super) async fn dispatch_approved_room_mail(
     let Some(transport) = transport else {
         return Ok(MailDispatchOutcome::Unconfigured);
     };
-    let reserved = with_rooms_handle(rooms, |store| {
+    let reserved = rooms.write(|store| {
         store.reserve_room_mail_dispatch(
             room,
             draft_id,
@@ -109,7 +109,7 @@ pub(super) async fn dispatch_approved_room_mail(
     let Ok(confirmation) = transport.send(request).await else {
         return Ok(MailDispatchOutcome::ProviderOutcomeUnknown);
     };
-    let confirmed = with_rooms_handle(rooms, |store| {
+    let confirmed = rooms.write(|store| {
         store.confirm_room_mail_delivery(
             room,
             draft_id,
@@ -133,6 +133,7 @@ use crate::room_federation::{
     QueuedMessage,
 };
 use crate::room_summary;
+use crate::rooms::Rooms;
 use crate::turn_limiter::TurnPermit;
 use crate::yolo_settings::turn_permission_mode;
 
@@ -177,11 +178,6 @@ pub(super) fn persisted_room_workspace(workspace_root: &str) -> Option<String> {
     }
     canonical.to_str().map(str::to_string)
 }
-
-/// Shared handle to the daemon's single durable room store. Every closure is
-/// synchronous, and both adapters recover a poisoned mutex without holding the
-/// guard across an await.
-pub(super) type RoomStoreHandle = Arc<Mutex<ocean_store::SqliteRoomStore>>;
 
 /// A room-scoped wake hint. It deliberately carries no transcript payload:
 /// SQLite remains the durable authority and every subscriber pages the store
@@ -356,7 +352,7 @@ fn append_room_message(
     kind: RoomMessageKind,
     body: &str,
 ) -> Result<RoomMessage, ocean_store::RoomStoreError> {
-    let message = with_rooms(state, |store| {
+    let message = state.rooms.write(|store| {
         store.append_message(room, author_id, author_kind, kind, body, Utc::now())
     })?;
     publish_room_wake(state, room, &message);
@@ -387,7 +383,7 @@ pub(super) fn append_room_agent_reply(
 ) -> Result<RoomMessage, ocean_store::RoomStoreError> {
     let session_id = room_agent_session_id(room, agent_id).to_string();
     let session_id = Some(session_id.as_str());
-    let message = with_rooms(state, |store| {
+    let message = state.rooms.write(|store| {
         let first = store.append_message_threaded(
             room,
             agent_id,
@@ -436,7 +432,7 @@ pub(super) fn append_room_agent_reply(
 }
 
 fn require_current_output_on(
-    store: &mut ocean_store::SqliteRoomStore,
+    store: &RoomReader,
     admission: &RoomAgentAdmission,
     cancel: &CancellationToken,
 ) -> Result<(), ocean_store::RoomStoreError> {
@@ -478,7 +474,7 @@ pub(super) fn append_authorized_room_agent_reply(
         .then_some(admission.settings_snapshot.schedule.as_ref())
         .flatten()
         .map(|schedule| schedule.daily_cap);
-    let append = with_rooms(state, |store| {
+    let append = state.rooms.write(|store| {
         require_current_output_on(store, admission, cancel).map_err(ThreadAppendError::from)?;
         store.append_authorized_agent_reply(
             &admission.room,
@@ -507,22 +503,24 @@ pub(super) fn append_authorized_room_agent_reply(
                     .as_ref()
                     .map(|schedule| schedule.daily_cap)
             });
-            with_rooms(state, |store| {
-                require_current_output_on(store, admission, cancel)
-                    .map_err(ThreadAppendError::from)?;
-                store.append_authorized_agent_reply(
-                    &admission.room,
-                    &admission.agent_member_id,
-                    admission.generation,
-                    &admission.admission_id,
-                    body,
-                    Utc::now(),
-                    None,
-                    &session,
-                    daily_cap,
-                )
-            })
-            .map_err(ocean_store::RoomStoreError::from)?
+            state
+                .rooms
+                .write(|store| {
+                    require_current_output_on(store, admission, cancel)
+                        .map_err(ThreadAppendError::from)?;
+                    store.append_authorized_agent_reply(
+                        &admission.room,
+                        &admission.agent_member_id,
+                        admission.generation,
+                        &admission.admission_id,
+                        body,
+                        Utc::now(),
+                        None,
+                        &session,
+                        daily_cap,
+                    )
+                })
+                .map_err(ocean_store::RoomStoreError::from)?
         }
         Err(ThreadAppendError::Store(error)) => return Err(error),
     };
@@ -537,7 +535,7 @@ fn append_authorized_room_agent_failure(
     session_id: AgentSessionId,
     cancel: &CancellationToken,
 ) -> Result<(), ocean_store::RoomStoreError> {
-    let (failure, audit) = with_rooms(state, |store| {
+    let (failure, audit) = state.rooms.write(|store| {
         require_current_output_on(store, admission, cancel)?;
         store.append_authorized_agent_failure(
             &admission.room,
@@ -584,36 +582,6 @@ pub(super) fn clamp_room_message_body(body: &str) -> std::borrow::Cow<'_, str> {
 /// projects under one config directory.
 pub(super) fn room_db_path() -> std::path::PathBuf {
     ocean_store::places::rooms_database(&ocean_agent::config_dir_from_env())
-}
-
-/// Run a closure with a locked room store behind a [`RoomStoreHandle`], recovering
-/// a poisoned lock the same way [`with_rooms`] does. Synchronous: the guard is
-/// dropped before this returns, so no `await` is ever held across the lock. Takes
-/// the handle directly (rather than `&AppState`) so the call sink — which only
-/// holds the `rooms` handle, not the whole state — can write through.
-pub(super) fn with_rooms_handle<T>(
-    rooms: &RoomStoreHandle,
-    f: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> T,
-) -> T {
-    let mut guard = match rooms.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    f(&mut guard)
-}
-
-/// Run a closure with the locked room store, recovering a poisoned lock the same
-/// way the longhouse handlers do (`into_inner`). Synchronous: the guard is
-/// dropped before this returns, so no `await` is ever held across the lock.
-pub(super) fn with_rooms<T>(
-    state: &AppState,
-    f: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> T,
-) -> T {
-    let mut guard = match state.rooms.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    f(&mut guard)
 }
 
 #[derive(Clone)]
@@ -815,44 +783,47 @@ impl ocean_agent::RoomHistorySource for DurableRoomHistorySource {
             return Err(ocean_agent::RoomHistorySourceError::AuthorityChanged);
         }
         let room = RoomKey::new(scope.room_key());
-        let page = with_rooms_handle(&self.authority.rooms, |store| {
-            if self.authority.cancel.is_cancelled() {
-                return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
-                    room: room.clone(),
-                    agent: scope.agent_member_id().into(),
-                });
-            }
-            if room_agent_authority::current_binding_on(
-                store,
-                &room,
-                scope.agent_member_id(),
-                scope.generation(),
-            )?
-            .is_none_or(|binding| binding.agent_definition_digest != self.authority.digest)
-            {
-                return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
-                    room: room.clone(),
-                    agent: scope.agent_member_id().into(),
-                });
-            }
-            store.authorized_room_history_page(
-                &room,
-                scope.agent_member_id(),
-                scope.generation(),
-                request.before_seq(),
-                request.limit(),
-            )
-        })
-        .map_err(|error| match error {
-            ocean_store::RoomStoreError::UnknownAgentBinding { .. }
-            | ocean_store::RoomStoreError::AgentBindingStatusConflict { .. } => {
-                ocean_agent::RoomHistorySourceError::AuthorityChanged
-            }
-            ocean_store::RoomStoreError::UnknownRoom(_) => {
-                ocean_agent::RoomHistorySourceError::Unavailable
-            }
-            _ => ocean_agent::RoomHistorySourceError::Internal,
-        })?;
+        let page = self
+            .authority
+            .rooms
+            .read(|store| {
+                if self.authority.cancel.is_cancelled() {
+                    return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
+                        room: room.clone(),
+                        agent: scope.agent_member_id().into(),
+                    });
+                }
+                if room_agent_authority::current_binding_on(
+                    store,
+                    &room,
+                    scope.agent_member_id(),
+                    scope.generation(),
+                )?
+                .is_none_or(|binding| binding.agent_definition_digest != self.authority.digest)
+                {
+                    return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
+                        room: room.clone(),
+                        agent: scope.agent_member_id().into(),
+                    });
+                }
+                store.authorized_room_history_page(
+                    &room,
+                    scope.agent_member_id(),
+                    scope.generation(),
+                    request.before_seq(),
+                    request.limit(),
+                )
+            })
+            .map_err(|error| match error {
+                ocean_store::RoomStoreError::UnknownAgentBinding { .. }
+                | ocean_store::RoomStoreError::AgentBindingStatusConflict { .. } => {
+                    ocean_agent::RoomHistorySourceError::AuthorityChanged
+                }
+                ocean_store::RoomStoreError::UnknownRoom(_) => {
+                    ocean_agent::RoomHistorySourceError::Unavailable
+                }
+                _ => ocean_agent::RoomHistorySourceError::Internal,
+            })?;
         if self.authority.cancel.is_cancelled() {
             return Err(ocean_agent::RoomHistorySourceError::AuthorityChanged);
         }
@@ -1193,7 +1164,7 @@ pub(super) async fn room_create(
         Ok(root) => root,
         Err(()) => return invalid_workspace_root_response(),
     };
-    let result = with_rooms(&state, |reg| {
+    let result = state.rooms.write(|reg| {
         reg.create_in_workspace(
             key,
             &req.name,
@@ -1309,7 +1280,7 @@ pub(super) async fn room_update(
         );
     }
     let key = RoomKey::new(trimmed);
-    let result = with_rooms(&state, |reg| {
+    let result = state.rooms.write(|reg| {
         reg.update(
             &key,
             req.name,
@@ -1413,7 +1384,7 @@ pub(super) async fn room_close(
     // guard), which leaves a window where a roster edit lands between the check
     // and the write; there is no reason to copy that here when the check has to
     // read the room the close is about anyway.
-    let result = with_rooms(&state, |store| {
+    let result = state.rooms.write(|store| {
         if let CloserIdentity::Member(id) = &closer_id {
             let claimed_kind = store
                 .room_participants(&key)?
@@ -1592,7 +1563,7 @@ pub(super) async fn rooms_list_persistent(
     State(state): State<AppState>,
     Query(q): Query<RoomsListQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match with_rooms(&state, |reg| {
+    match state.rooms.read(|reg| {
         let page = reg.list_page_by_archive(q.cursor.as_deref(), q.limit, q.archived)?;
         let read_states = page
             .rooms
@@ -1728,9 +1699,10 @@ pub(super) async fn room_search(
         .unwrap_or(ROOM_SEARCH_DEFAULT_LIMIT)
         .clamp(1, ROOM_SEARCH_MAX_LIMIT);
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| {
-        store.search_room_messages(&key, &query, limit)
-    }) {
+    match state
+        .rooms
+        .read(|store| store.search_room_messages(&key, &query, limit))
+    {
         Ok(results) => (
             StatusCode::OK,
             // Same human-read projection as every transcript response, so a
@@ -1800,7 +1772,7 @@ pub(super) async fn room_inbox(
         Ok(owner) => owner.participant_id,
         Err(e) => return room_store_error_response(e),
     };
-    let result = with_rooms(&state, |store| {
+    let result = state.rooms.read(|store| {
         let mut items: Vec<InboxItem> = Vec::new();
         // `open_room_names` is ordered `updated_at DESC`.
         for (key, name) in store.open_room_names(ROOM_INBOX_MAX_ROOMS)? {
@@ -1866,7 +1838,7 @@ pub(super) async fn room_prefs_get(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| store.room_prefs(&key)) {
+    match state.rooms.read(|store| store.room_prefs(&key)) {
         Ok(prefs) => (StatusCode::OK, Json(json!({ "ok": true, "prefs": prefs }))),
         Err(e) => room_store_error_response(e),
     }
@@ -1892,7 +1864,7 @@ pub(super) async fn room_prefs_put(
         );
     };
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| {
+    match state.rooms.write(|store| {
         let current = store.room_prefs(&key)?;
         let prefs = RoomPrefs {
             // An empty legacy PUT cleared mute. Archive-only updates retain it.
@@ -1930,7 +1902,7 @@ pub(super) async fn room_get(
     }
     let key = RoomKey::new(trimmed);
     let limit = q.limit.unwrap_or(ocean_store::MAX_TRANSCRIPT_LIMIT);
-    match with_rooms(&state, |reg| {
+    match state.rooms.read(|reg| {
         let Some(room) = reg.load_room(&key, false)? else {
             return Ok(None);
         };
@@ -1995,7 +1967,7 @@ pub(super) async fn room_inspect(
         );
     }
     let key = RoomKey::new(trimmed);
-    match with_rooms(&state, |store| {
+    match state.rooms.read(|store| {
         let Some(room) = store.inspect_room_identity(&key)? else {
             return Ok(None);
         };
@@ -2028,7 +2000,7 @@ pub(super) async fn room_inspect(
 /// Display name the daemon owner is minted with on first use when no team
 /// member id is configured: the operator's explicit `OCEAN_OWNER_NAME`, else
 /// the login `USER`, else `Operator`. Only consulted while no owner row exists
-/// (`SqliteRoomStore::owner_identity_as`).
+/// (`RoomWriter::owner_identity_as`).
 pub(super) fn default_owner_display_name() -> String {
     ["OCEAN_OWNER_NAME", "USER"]
         .iter()
@@ -2124,9 +2096,9 @@ pub(super) fn daemon_owner(
 ) -> Result<ocean_store::OwnerIdentity, ocean_store::RoomStoreError> {
     // Read member.toml before taking the store guard.
     let (member_id, default_name) = owner_seed(state);
-    with_rooms(state, |reg| {
-        reg.owner_identity_as(member_id.as_deref(), &default_name)
-    })
+    state
+        .rooms
+        .write(|reg| reg.owner_identity_as(member_id.as_deref(), &default_name))
 }
 
 fn owner_json(owner: &ocean_store::OwnerIdentity) -> serde_json::Value {
@@ -2173,7 +2145,7 @@ pub(super) async fn me_put(
         );
     };
     let (member_id, default_name) = owner_seed(&state);
-    match with_rooms(&state, |reg| {
+    match state.rooms.write(|reg| {
         reg.set_owner_display_name_as(member_id.as_deref(), &default_name, &req.display_name)
     }) {
         Ok(Some(owner)) => {
@@ -2337,7 +2309,7 @@ pub(super) async fn room_join(
         kind: req.kind,
         display_name: req.display_name,
     };
-    let result = with_rooms(&state, |reg| {
+    let result = state.rooms.write(|reg| {
         match (owner_id.as_deref(), participant.kind) {
             // The store validates the owner against the live roster INSIDE the same
             // transaction as the insert, so a concurrent leave cannot strand an
@@ -2401,12 +2373,12 @@ pub(super) struct AmendArtifactRequest {
 /// author kind between the HTTP authorization decision and the committed write.
 /// `None` rejects a daemon-owned author; unreadable roster state fails closed.
 pub(super) fn with_client_artifact_author<T>(
-    rooms: &RoomStoreHandle,
+    rooms: &Rooms,
     key: &RoomKey,
     author_id: &str,
-    write: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> Result<T, ocean_store::RoomStoreError>,
+    write: impl FnOnce(&mut RoomWriter) -> Result<T, ocean_store::RoomStoreError>,
 ) -> Result<Option<T>, ocean_store::RoomStoreError> {
-    with_rooms_handle(rooms, |store| {
+    rooms.write(|store| {
         let daemon_owned = store.room_participants(key)?.iter().any(|participant| {
             participant.id == author_id
                 && matches!(
@@ -2547,7 +2519,10 @@ pub(super) async fn room_get_artifact(
     Path((key, artifact_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| store.artifact(&key, artifact_id.trim())) {
+    match state
+        .rooms
+        .read(|store| store.artifact(&key, artifact_id.trim()))
+    {
         Ok(Some(artifact)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "artifact": artifact })),
@@ -2570,7 +2545,7 @@ pub(super) async fn room_list_artifacts(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| store.artifacts(&key)) {
+    match state.rooms.read(|store| store.artifacts(&key)) {
         Ok(artifacts) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "artifacts": artifacts })),
@@ -2715,7 +2690,7 @@ pub(super) async fn room_leave(
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let mut requests = state.requests.write().await;
-    let (result, cancelled) = with_rooms(&state, |store| {
+    let (result, cancelled) = state.rooms.write(|store| {
         let result = store.remove_participant_with_message(&key, participant_id.trim(), Utc::now());
         let cancelled = if result.is_ok() {
             room_agent_authority::cancel_ineligible_room_requests_locked(&mut requests, store, &key)
@@ -2857,7 +2832,7 @@ pub(super) fn classify_local_author<'a>(
 /// in this room; a caller treats that as "no thread-reply trigger", never as an
 /// error.
 fn thread_root_author(
-    reg: &ocean_store::SqliteRoomStore,
+    reg: &RoomReader,
     key: &RoomKey,
     root_seq: u64,
 ) -> Result<Option<String>, ocean_store::RoomStoreError> {
@@ -2891,7 +2866,7 @@ pub(super) async fn room_post_message_route(
         let key = RoomKey::new(key.trim());
         // Keep the existing local-room anti-forgery contract. The authorized
         // HTTP sender path is deliberately limited to shared rooms.
-        match with_rooms(&state, |store| store.room_credential(&key)) {
+        match state.rooms.read(|store| store.room_credential(&key)) {
             Ok(None) => return post_rejection_response(PostRejection::ForgedAuthorKind),
             Err(ocean_store::RoomStoreError::UnknownRoom(_)) => {
                 return intent_error_response(IntentError::NotFound)
@@ -2958,7 +2933,7 @@ pub(super) async fn room_post_message(
     // Classification and the Local append share one store guard. Credential
     // installation can therefore linearize only before or after this commit,
     // never between a Local check and a later append.
-    let append = with_rooms(&state, |reg| {
+    let append = state.rooms.write(|reg| {
         // `is_open` + `room_participants`, never `get`: this route runs on
         // every human post, and `get` would decode the room's oldest
         // MAX_TRANSCRIPT_LIMIT rows twice per request (once for the existence
@@ -3218,7 +3193,9 @@ pub(super) async fn room_post_message(
         // parked and the next reply can resume it. One successor per agent per
         // row: an agent this row already admitted above closes on that turn.
         if let Some(root) = req.thread_parent_seq {
-            let parked = with_rooms(&state, |store| store.parked_room_agent_runs(&key, root))
+            let parked = state
+                .rooms
+                .read(|store| store.parked_room_agent_runs(&key, root))
                 .unwrap_or_default();
             for run in parked {
                 // Held across the admission awaits below: if this request is
@@ -3344,7 +3321,7 @@ pub(super) async fn room_agent_invoke(
     {
         return invalid_request_response();
     }
-    let resolved = with_rooms(&state, |store| {
+    let resolved = state.rooms.read(|store| {
         let record = store
             .get(&room)?
             .ok_or_else(|| ocean_store::RoomStoreError::UnknownRoom(room.clone()))?;
@@ -3447,7 +3424,7 @@ pub(super) async fn room_agent_invoke(
     // client cannot use invoke as a transcript oracle for a room agent that is
     // not currently admissible, and the later checked registration still
     // revalidates the exact authority generation before any runtime context.
-    let invocation_message = with_rooms(&state, |store| {
+    let invocation_message = state.rooms.read(|store| {
         room_message_at_seq(store, &room, body.message_seq)
             .ok_or_else(|| ocean_store::RoomStoreError::Encode("invoke_message_not_found".into()))
     });
@@ -3588,7 +3565,7 @@ pub(super) async fn room_register_agents(
         return invalid_request_response();
     }
     let key = RoomKey::new(key.trim());
-    let preflight = with_rooms(&state, |store| {
+    let preflight = state.rooms.read(|store| {
         if !store.is_open(&key)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
         }
@@ -3622,7 +3599,7 @@ pub(super) async fn room_register_agents(
         }
         resolved.push((agent_name, descriptor));
     }
-    let instance_id = match with_rooms(&state, |store| store.federation_instance_id()) {
+    let instance_id = match state.rooms.write(|store| store.federation_instance_id()) {
         Ok(id) => id,
         Err(_) => return intent_error_response(IntentError::Store),
     };
@@ -3657,7 +3634,7 @@ pub(super) async fn run_federated_trigger_dispatcher(
                 None => break,
             },
         };
-        let agent_name = match with_rooms(&state, |store| {
+        let agent_name = match state.rooms.read(|store| {
             if !store.is_open(&dispatch.room)? {
                 return Ok(None);
             }
@@ -3816,7 +3793,7 @@ pub(super) fn authorized_room_agent_session_id(
 }
 
 pub(super) fn room_message_at_seq(
-    store: &ocean_store::SqliteRoomStore,
+    store: &RoomReader,
     room: &RoomKey,
     seq: u64,
 ) -> Option<RoomMessage> {
@@ -3833,9 +3810,8 @@ pub(super) fn room_message_at_seq(
 pub(super) const SCHEDULED_TURN_SEQ: u64 = 0;
 
 /// Queue an agent turn in response to a room mention, run it asynchronously, and
-/// post the reply back into the room. The room store mutex is NEVER held across
-/// the await: every store touch goes through `with_rooms`, whose std guard is
-/// dropped synchronously before `runtime.prompt(...).await`.
+/// post the reply back into the room. No closure of [`Rooms`] is open across
+/// `runtime.prompt(...).await`.
 ///
 /// Anti-loop guardrail #2: the reply is posted with `author_kind = Agent`, and
 /// `room_post_message` refuses to evaluate triggers on agent-authored messages,
@@ -4034,7 +4010,7 @@ async fn watch_room_request(
             _ = state.shutdown.cancelled() => { cancel_room_request(&state, request_id, &authority.cancel).await; break; }
             _ = authority.cancel.cancelled() => { cancel_room_request(&state, request_id, &authority.cancel).await; break; }
             _ = ticks.tick() => {
-                let current = authority.is_current().ok() == Some(true) && with_rooms(&state, |store| {
+                let current = authority.is_current().ok() == Some(true) && state.rooms.read(|store| {
                     crate::room_resources::resolve_turn_cwd(store, &authority.room, &authority.member).ok().as_ref() == Some(&turn_cwd)
                 });
                 if !current { cancel_room_request(&state, request_id, &authority.cancel).await; break; }
@@ -4074,10 +4050,10 @@ pub(super) async fn spawn_room_agent_turn(
     // Manifest §5: the agent's own default folder, then the room's, then the
     // legacy workspace_root. One function decides for the turn AND for
     // `inspect`, so what the operator sees is what runs.
-    let turn_cwd = with_rooms(&state, |reg| {
-        crate::room_resources::resolve_turn_cwd(reg, &room, &admission.agent_member_id)
-    })
-    .map_err(|error| RoomTurnStartError::Authority(ApiError::from(error)))?;
+    let turn_cwd = state
+        .rooms
+        .read(|reg| crate::room_resources::resolve_turn_cwd(reg, &room, &admission.agent_member_id))
+        .map_err(|error| RoomTurnStartError::Authority(ApiError::from(error)))?;
     let Some(cwd) = turn_cwd.cwd().map(str::to_string) else {
         room_agent_authority::append_remote_output_outcome(
             &state,
@@ -4119,10 +4095,16 @@ pub(super) async fn spawn_room_agent_turn(
     // Phase 2d: every grant that admits this agent becomes a catalog line and
     // the two reserved tools; no grant, no tools. The authority re-validates
     // on every call, so the catalog is display only.
-    let catalog = with_rooms(&state, |store| {
-        crate::room_resources::admitted_resource_catalog(store, &room, &admission.agent_member_id)
-    })
-    .map_err(|error| RoomTurnStartError::Authority(ApiError::from(error)))?;
+    let catalog = state
+        .rooms
+        .read(|store| {
+            crate::room_resources::admitted_resource_catalog(
+                store,
+                &room,
+                &admission.agent_member_id,
+            )
+        })
+        .map_err(|error| RoomTurnStartError::Authority(ApiError::from(error)))?;
     let room_resources = if catalog.is_empty() {
         None
     } else {
@@ -4272,11 +4254,11 @@ pub(super) async fn spawn_room_agent_turn(
         None
     } else {
         Some(
-            with_rooms(&state, |store| {
-                room_message_at_seq(store, &room, triggered_by_seq)
-            })
-            .and_then(|m| m.thread_parent_seq)
-            .unwrap_or(triggered_by_seq),
+            state
+                .rooms
+                .read(|store| room_message_at_seq(store, &room, triggered_by_seq))
+                .and_then(|m| m.thread_parent_seq)
+                .unwrap_or(triggered_by_seq),
         )
     };
     // Team-platform P3: one live work card per agent turn, folded from the
@@ -4670,7 +4652,9 @@ pub(super) async fn complete_room_memory_lifetime_fixture(
     );
     assert_eq!(state.turn_limiter.available_permits(), total);
     assert!(token.is_cancelled());
-    assert!(with_rooms(state, |store| store.get(&room))
+    assert!(state
+        .rooms
+        .read(|store| store.get(&room))
         .unwrap()
         .unwrap()
         .transcript
@@ -4736,7 +4720,7 @@ impl TranscriptQuery {
     /// one. The caller has already answered a [`refusal`](Self::refusal).
     fn read(
         &self,
-        store: &ocean_store::SqliteRoomStore,
+        store: &RoomReader,
         key: &RoomKey,
         limit: Option<usize>,
     ) -> Result<RoomTranscriptPage, ocean_store::RoomStoreError> {
@@ -4766,7 +4750,7 @@ impl TranscriptQuery {
 /// OCEAN-170): a finished call's frozen transcript stays queryable. A room that
 /// never existed is `UnknownRoom`, which the handlers answer as 404.
 pub(super) fn read_transcript_page(
-    reg: &ocean_store::SqliteRoomStore,
+    reg: &RoomReader,
     key: &RoomKey,
     after_seq: Option<u64>,
     limit: Option<usize>,
@@ -4797,7 +4781,7 @@ pub(super) async fn room_transcript(
         return refusal;
     }
     let key = RoomKey::new(key.trim());
-    let result = with_rooms(&state, |reg| {
+    let result = state.rooms.read(|reg| {
         // `is_open`, never `get`: the page below already reads the rows this
         // response is made of, and `get` would decode the oldest
         // MAX_TRANSCRIPT_LIMIT of them a second time just to report `closed`.
@@ -4829,22 +4813,25 @@ pub(super) async fn room_board(
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let board = tokio::task::spawn_blocking(move || {
-        with_rooms(&state, |store| store.room_cards(&key)).map(|cards| {
-            let messages = projected_transcript(cards.messages);
-            let board = ocean_board::project(messages.iter().map(|message| {
-                ocean_board::BoardEvent {
-                    clock: message
-                        .federated
-                        .as_ref()
-                        .map_or(ocean_board::EventClock::Pending(message.seq), |metadata| {
-                            ocean_board::EventClock::Confirmed(metadata.global_sequence)
-                        }),
-                    author_id: &message.author_id,
-                    body: &message.body,
-                }
-            }));
-            (board, cards.last_seq)
-        })
+        state
+            .rooms
+            .read(|store| store.room_cards(&key))
+            .map(|cards| {
+                let messages = projected_transcript(cards.messages);
+                let board = ocean_board::project(messages.iter().map(|message| {
+                    ocean_board::BoardEvent {
+                        clock: message
+                            .federated
+                            .as_ref()
+                            .map_or(ocean_board::EventClock::Pending(message.seq), |metadata| {
+                                ocean_board::EventClock::Confirmed(metadata.global_sequence)
+                            }),
+                        author_id: &message.author_id,
+                        body: &message.body,
+                    }
+                }));
+                (board, cards.last_seq)
+            })
     })
     .await;
     match board {
@@ -4897,9 +4884,7 @@ pub(super) async fn room_snapshot(
     // response (OCEAN-249): a long-lived call room would make every hydration a
     // full-table read. We serve `limit` rows + a cursor so the client immediately
     // knows whether to page (`/transcript`) or tail (`/events?after_seq=last_seq`).
-    // The std mutex guard is dropped inside `with_rooms`; it is never held across
-    // an `.await`.
-    let result = with_rooms(&state, |reg| {
+    let result = state.rooms.read(|reg| {
         let closed = !reg.is_open(&key)?;
         let Some(room) = reg.load_room(&key, true)? else {
             return Ok(None);
@@ -4968,7 +4953,7 @@ fn local_room_read_cursor_principal() -> &'static str {
 /// by `credential.local_human_member_id`, so any reader here must resolve the
 /// exact same key or it will silently observe an always-empty cursor (H1).
 fn live_room_read_cursor_principal(
-    store: &ocean_store::SqliteRoomStore,
+    store: &RoomReader,
     key: &RoomKey,
 ) -> Result<Option<String>, ocean_store::RoomStoreError> {
     Ok(store
@@ -5003,7 +4988,7 @@ pub(super) async fn room_get_read_cursor(
         );
     }
     let key = RoomKey::new(trimmed);
-    match with_rooms(&state, |store| {
+    match state.rooms.read(|store| {
         let access = store.room_access(&key)?;
         match access.state {
             RoomAccessState::Local => Ok(Ok(store
@@ -5078,7 +5063,7 @@ pub(super) async fn room_patch_read_cursor(
         );
     }
     let key = RoomKey::new(trimmed);
-    match with_rooms(&state, |store| {
+    match state.rooms.write(|store| {
         let access = store.room_access(&key)?;
         if access.state == RoomAccessState::Local {
             let cursor = store.update_room_read_cursor(
@@ -5195,7 +5180,7 @@ async fn send_room_catch_up(
     tx: &mpsc::Sender<RoomMessage>,
 ) -> Result<bool, ocean_store::RoomStoreError> {
     loop {
-        let page = with_rooms(state, |store| {
+        let page = state.rooms.read(|store| {
             store.transcript_page_including_closed(room, *last_sent_seq, Some(128))
         })?;
         if page.messages.is_empty() {
@@ -5308,7 +5293,10 @@ async fn room_tail_still_open(
     // `is_open`, never `get`: this runs after every wake hint for every open
     // room SSE subscriber, so `get` cost one MAX_TRANSCRIPT_LIMIT-row decode
     // per connected client per new message.
-    if with_rooms(state, |store| store.is_open(room).unwrap_or(false)) {
+    if state
+        .rooms
+        .read(|store| store.is_open(room).unwrap_or(false))
+    {
         return true;
     }
     if let Err(error) = send_room_catch_up(state, room, last_sent_seq, tx).await {
@@ -5386,7 +5374,7 @@ pub(super) async fn room_events(
     // subscribed through the transition and still emits the current cursor
     // the moment access becomes Live, without requiring the client to
     // reconnect (see `run_room_read_cursor_tail`).
-    let (initial_access, initial_cursor) = match with_rooms(&state, |store| {
+    let (initial_access, initial_cursor) = match state.rooms.read(|store| {
         if !store.is_open(&room)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(room.clone()));
         }
@@ -5533,9 +5521,10 @@ async fn run_room_agent_run_tail(
             }
         }
         first = false;
-        let runs = match with_rooms(&state, |store| {
-            store.room_agent_runs(&room, crate::room_agent_runs::ROOM_RUNS_LIMIT)
-        }) {
+        let runs = match state
+            .rooms
+            .read(|store| store.room_agent_runs(&room, crate::room_agent_runs::ROOM_RUNS_LIMIT))
+        {
             Ok(runs) => runs,
             Err(e) => {
                 tracing::warn!(room = %room, %e, "room agent run tail read failed");
@@ -5561,9 +5550,10 @@ pub(super) async fn room_agent_runs_list(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| {
-        store.room_agent_runs(&key, crate::room_agent_runs::ROOM_RUNS_LIMIT)
-    }) {
+    match state
+        .rooms
+        .read(|store| store.room_agent_runs(&key, crate::room_agent_runs::ROOM_RUNS_LIMIT))
+    {
         Ok(runs) => (StatusCode::OK, Json(json!({ "ok": true, "runs": runs }))),
         Err(e) => room_store_error_response(e),
     }
@@ -5626,7 +5616,10 @@ pub(super) async fn room_agent_run_permission(
         );
     };
     let key = RoomKey::new(key.trim());
-    let run = match with_rooms(&state, |store| store.room_agent_run(run_id.trim())) {
+    let run = match state
+        .rooms
+        .read(|store| store.room_agent_run(run_id.trim()))
+    {
         Ok(Some(run)) if run.room_id == key => run,
         Ok(_) => {
             return (
@@ -5706,12 +5699,14 @@ pub(super) async fn spawn_scheduled_room_agent_turn(
 ) -> Result<(), &'static str> {
     // A federated bound agent replies through the outbox, like any federated
     // turn, rather than writing an unconfirmed local transcript row.
-    let federated = with_rooms(state, |store| {
-        store
-            .room_access(room)
-            .map(|access| access.state != RoomAccessState::Local)
-    })
-    .map_err(|_| "room_access_unavailable")?;
+    let federated = state
+        .rooms
+        .read(|store| {
+            store
+                .room_access(room)
+                .map(|access| access.state != RoomAccessState::Local)
+        })
+        .map_err(|_| "room_access_unavailable")?;
     spawn_room_agent_turn(
         state.clone(),
         admission,
@@ -5791,46 +5786,44 @@ pub(super) fn validate_agent_schedule(schedule: &RoomAgentSchedule) -> Result<()
     Ok(())
 }
 
-/// Run `op` on the room store only when `agent_id` is a locally runnable agent
-/// of the room, in the same store lock as the membership proof, so a revoked
-/// or foreign member cannot mutate settings after losing eligibility.
+/// Whether `agent_id` is a locally runnable agent of the room. Callers use it in
+/// the closure that reads or changes the settings, so a revoked or foreign member
+/// cannot mutate settings after losing eligibility.
 ///
 /// A federated room's local roster holds only the credential-owning human, so
 /// its agents resolve through room access instead.
-fn room_agent_scoped<T>(
-    state: &AppState,
+fn room_has_local_agent(
+    store: &RoomReader,
     key: &RoomKey,
     agent_id: &str,
-    op: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> Result<T, ocean_store::RoomStoreError>,
-) -> Result<T, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<bool, RoomStoreError> {
     // Roster only (`room_participants` checks openness itself): this guard
     // runs on every per-room agent settings read and write.
-    let resolved = with_rooms(
-        state,
-        |store| -> Result<Option<T>, ocean_store::RoomStoreError> {
-            let roster = store.room_participants(key)?;
-            let owned = if store.room_access(key)?.state == RoomAccessState::Local {
-                resolve_agent_participant(&roster, agent_id).is_some()
-            } else {
-                room_agent_authority::federated_owned_agent_member(store, key, agent_id)?
-            };
-            if !owned {
-                return Ok(None);
-            }
-            op(store).map(Some)
-        },
-    );
-    match resolved {
-        Ok(Some(value)) => Ok(value),
-        Ok(None) => Err((
+    let roster = store.room_participants(key)?;
+    if store.room_access(key)?.state == RoomAccessState::Local {
+        Ok(resolve_agent_participant(&roster, agent_id).is_some())
+    } else {
+        room_agent_authority::federated_owned_agent_member(store, key, agent_id)
+    }
+}
+
+fn room_agent_settings_response(
+    settings: Result<Option<RoomAgentSettings>, RoomStoreError>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match settings {
+        Ok(Some(settings)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "settings": settings })),
+        ),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "agent_not_in_room" })),
-        )),
-        Err(ocean_store::RoomStoreError::UnknownRoom(_)) => Err((
+        ),
+        Err(RoomStoreError::UnknownRoom(_)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "room_not_found" })),
-        )),
-        Err(e) => Err(room_store_error_response(e)),
+        ),
+        Err(e) => room_store_error_response(e),
     }
 }
 
@@ -5840,15 +5833,12 @@ pub(super) async fn room_agent_settings_get(
     Path((key, agent_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    match room_agent_scoped(&state, &key, &agent_id, |store| {
-        store.room_agent_settings(&key, &agent_id)
-    }) {
-        Ok(settings) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "settings": settings })),
-        ),
-        Err(resp) => resp,
-    }
+    room_agent_settings_response(state.rooms.read(|store| {
+        if !room_has_local_agent(store, &key, &agent_id)? {
+            return Ok(None);
+        }
+        store.room_agent_settings(&key, &agent_id).map(Some)
+    }))
 }
 
 /// `PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings` (P4, local
@@ -5879,15 +5869,13 @@ pub(super) async fn room_agent_settings_put(
         }
     };
     let key = RoomKey::new(key.trim());
-    match room_agent_scoped(&state, &key, &agent_id, |store| {
-        store.put_room_agent_settings(&key, &agent_id, &settings)
-    }) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "settings": settings })),
-        ),
-        Err(resp) => resp,
-    }
+    room_agent_settings_response(state.rooms.write(|store| {
+        if !room_has_local_agent(store, &key, &agent_id)? {
+            return Ok(None);
+        }
+        store.put_room_agent_settings(&key, &agent_id, &settings)?;
+        Ok(Some(settings))
+    }))
 }
 
 // ── S2-P1 access projection SSE tail ─────────────────────────────────────────
@@ -5914,10 +5902,13 @@ async fn run_room_access_tail(
         if !should_read {
             continue;
         }
-        if !with_rooms(&state, |store| store.is_open(&room).unwrap_or(false)) {
+        if !state
+            .rooms
+            .read(|store| store.is_open(&room).unwrap_or(false))
+        {
             return;
         }
-        let proj = match with_rooms(&state, |store| store.room_access(&room)) {
+        let proj = match state.rooms.read(|store| store.room_access(&room)) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(room = %room, %e, "room access tail read failed");
@@ -5986,33 +5977,38 @@ async fn run_room_read_cursor_tail(
         if !should_read {
             continue;
         }
-        if !with_rooms(&state, |store| store.is_open(&room).unwrap_or(false)) {
+        if !state
+            .rooms
+            .read(|store| store.is_open(&room).unwrap_or(false))
+        {
             return;
         }
-        let read_seq = match with_rooms(&state, |store| -> Result<_, ocean_store::RoomStoreError> {
-            let access = store.room_access(&room)?;
-            match access.state {
-                RoomAccessState::Local => Ok(Some(
-                    store
-                        .room_read_cursor(&room, local_room_read_cursor_principal())?
-                        .read_seq,
-                )),
-                RoomAccessState::Live => match live_room_read_cursor_principal(store, &room)? {
-                    Some(principal) => Ok(Some(
+        let read_seq = match state
+            .rooms
+            .read(|store| -> Result<_, ocean_store::RoomStoreError> {
+                let access = store.room_access(&room)?;
+                match access.state {
+                    RoomAccessState::Local => Ok(Some(
                         store
-                            .room_read_cursor(&room, &principal)?
-                            .mirrored_upstream_read_seq,
+                            .room_read_cursor(&room, local_room_read_cursor_principal())?
+                            .read_seq,
                     )),
-                    None => Ok(Some(None)),
-                },
-                // Read-cursor is unsupported while the federated link is not
-                // confirmed Live — skip the emission (F1) rather than
-                // resolving a principal at all.
-                RoomAccessState::Connecting
-                | RoomAccessState::Recovering
-                | RoomAccessState::Revoked => Ok(None),
-            }
-        }) {
+                    RoomAccessState::Live => match live_room_read_cursor_principal(store, &room)? {
+                        Some(principal) => Ok(Some(
+                            store
+                                .room_read_cursor(&room, &principal)?
+                                .mirrored_upstream_read_seq,
+                        )),
+                        None => Ok(Some(None)),
+                    },
+                    // Read-cursor is unsupported while the federated link is not
+                    // confirmed Live — skip the emission (F1) rather than
+                    // resolving a principal at all.
+                    RoomAccessState::Connecting
+                    | RoomAccessState::Recovering
+                    | RoomAccessState::Revoked => Ok(None),
+                }
+            }) {
             Ok(read_seq) => read_seq,
             Err(e) => {
                 tracing::warn!(room = %room, %e, "room read cursor tail read failed");
@@ -6084,7 +6080,9 @@ pub(super) async fn room_retry_outbox(
         Ok(item) => item,
         Err(refusal) => return refusal,
     };
-    let retried = with_rooms(&state, |store| store.retry_failed_outbox(&key, &item));
+    let retried = state
+        .rooms
+        .write(|store| store.retry_failed_outbox(&key, &item));
     let answer = settled_outbox_response(&state, &key, StatusCode::ACCEPTED, retried);
     state.room_federation.wake_sender(&key).await;
     answer
@@ -6103,7 +6101,9 @@ pub(super) async fn room_discard_outbox(
         Ok(item) => item,
         Err(refusal) => return refusal,
     };
-    let discarded = with_rooms(&state, |store| store.discard_failed_outbox(&key, &item));
+    let discarded = state
+        .rooms
+        .write(|store| store.discard_failed_outbox(&key, &item));
     settled_outbox_response(&state, &key, StatusCode::OK, discarded)
 }
 
@@ -6215,10 +6215,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("workspace-update-room");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Workspace Update", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Workspace Update", None, Utc::now()))
+            .unwrap();
 
         let workspace = tmp.path().join("bind-target");
         std::fs::create_dir(&workspace).unwrap();
@@ -6228,7 +6228,9 @@ mod tests {
             .into_owned();
 
         // A room created without a binding starts unbound.
-        let stored = with_rooms(&state, |store| store.get(&key))
+        let stored = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .expect("room exists");
         assert_eq!(stored.room.workspace_root, None);
@@ -6284,7 +6286,9 @@ mod tests {
                 body.0,
                 json!({"ok": false, "error": "invalid_workspace_root"})
             );
-            let stored = with_rooms(&state, |store| store.get(&key))
+            let stored = state
+                .rooms
+                .read(|store| store.get(&key))
                 .unwrap()
                 .expect("room exists");
             assert_eq!(
@@ -6302,7 +6306,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.0["room"]["workspace_root"], serde_json::Value::Null);
-        let stored = with_rooms(&state, |store| store.get(&key))
+        let stored = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .expect("room exists");
         assert_eq!(stored.room.workspace_root, None);
@@ -6310,10 +6316,12 @@ mod tests {
 
         // A blank string unbinds too, matching create's treatment of a blank
         // value rather than storing whitespace as a binding.
-        with_rooms(&state, |store| {
-            store.update(&key, None, None, Some(Some(canonical.clone())), Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update(&key, None, None, Some(Some(canonical.clone())), Utc::now())
+            })
+            .unwrap();
         let (status, body) = room_update(
             State(state.clone()),
             Path(key.as_str().to_string()),
@@ -6335,10 +6343,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("policy-update-room");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Policy Update", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Policy Update", None, Utc::now()))
+            .unwrap();
 
         let (status, body) = room_update(
             State(state.clone()),
@@ -6385,7 +6393,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.0["room"]["trigger_policy"], serde_json::Value::Null);
-        let stored = with_rooms(&state, |store| store.get(&key))
+        let stored = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .expect("room exists");
         assert!(stored.room.trigger_policy.is_none());
@@ -6413,12 +6423,14 @@ mod tests {
         assert_eq!(body.0["ok"], json!(false));
 
         let closed = RoomKey::new("closed-room");
-        with_rooms(&state, |store| {
-            store.create(closed.clone(), "Closed", None, Utc::now())?;
-            store.close(&closed)?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(closed.clone(), "Closed", None, Utc::now())?;
+                store.close(&closed)?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (status, body) = room_update(
             State(state.clone()),
             Path(closed.as_str().to_string()),
@@ -6427,7 +6439,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body.0["ok"], json!(false));
-        let stored = with_rooms(&state, |store| store.get_including_closed(&closed))
+        let stored = state
+            .rooms
+            .read(|store| store.get_including_closed(&closed))
             .unwrap()
             .expect("closed room is retained");
         assert_eq!(stored.room.name, "Closed", "a closed room is never written");
@@ -6466,15 +6480,17 @@ mod tests {
             on_mention: true,
             ..Default::default()
         };
-        with_rooms(&state, |store| {
-            store.create(
-                key.clone(),
-                "Unwired Update",
-                Some(created_policy.clone()),
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(
+                    key.clone(),
+                    "Unwired Update",
+                    Some(created_policy.clone()),
+                    Utc::now(),
+                )
+            })
+            .unwrap();
 
         let (status, body) = room_update(
             State(state.clone()),
@@ -6484,7 +6500,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body.0["code"], json!("trigger_policy_unwired"));
-        let stored = with_rooms(&state, |store| store.get(&key))
+        let stored = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .expect("room exists");
         assert_eq!(stored.room.trigger_policy, Some(created_policy));
@@ -6516,16 +6534,20 @@ mod tests {
             on_ci_failure: true,
             ..Default::default()
         };
-        with_rooms(&state, |store| {
-            store.create(
-                legacy.clone(),
-                "Legacy",
-                Some(legacy_policy.clone()),
-                Utc::now(),
-            )
-        })
-        .unwrap();
-        let before = with_rooms(&state, |store| store.get(&legacy))
+        state
+            .rooms
+            .write(|store| {
+                store.create(
+                    legacy.clone(),
+                    "Legacy",
+                    Some(legacy_policy.clone()),
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        let before = state
+            .rooms
+            .read(|store| store.get(&legacy))
             .unwrap()
             .unwrap();
         for (key, policy) in [
@@ -6551,19 +6573,26 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(body.0["code"], "trigger_policy_unwired");
             if key != legacy.as_str() {
-                assert!(with_rooms(&state, |store| store.get(&RoomKey::new(key)))
+                assert!(state
+                    .rooms
+                    .read(|store| store.get(&RoomKey::new(key)))
                     .unwrap()
                     .is_none());
             }
         }
         assert_eq!(
-            with_rooms(&state, |store| store.get(&legacy))
+            state
+                .rooms
+                .read(|store| store.get(&legacy))
                 .unwrap()
                 .unwrap(),
             before
         );
         assert_eq!(
-            with_rooms(&state, |store| store.trigger_policy(&legacy)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.trigger_policy(&legacy))
+                .unwrap(),
             Some(legacy_policy)
         );
         let (status, _) = room_create(
@@ -6581,11 +6610,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert!(
-            with_rooms(&state, |store| store
-                .trigger_policy(&RoomKey::new("build-hint-policy")))
-            .unwrap()
-            .unwrap()
-            .on_build_failure
+            state
+                .rooms
+                .read(|store| store.trigger_policy(&RoomKey::new("build-hint-policy")))
+                .unwrap()
+                .unwrap()
+                .on_build_failure
         );
         let (status, _) = room_create(
             State(state),
@@ -6876,25 +6906,27 @@ mod tests {
         let mut remote = dispatch_agent_projection(remote_agent, human, "remote-agent");
         remote.local_binding_available = Some(false);
         let foreign = dispatch_agent_projection(foreign_agent, other_human, "foreign-agent");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Settings", None, Utc::now())?;
-            store.install_room_credential(&key, "private-bearer", human)?;
-            store.bind_room_agent(&key, agent, "bound-agent", "private-key")?;
-            store.update_room_access_safe(
-                &key,
-                Some(RoomAccessState::Live),
-                Some(&[
-                    local_human,
-                    dispatch_agent_projection(agent, human, "bound-agent"),
-                    remote,
-                    foreign,
-                    dispatch_human_projection(other_human),
-                ]),
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Settings", None, Utc::now())?;
+                store.install_room_credential(&key, "private-bearer", human)?;
+                store.bind_room_agent(&key, agent, "bound-agent", "private-key")?;
+                store.update_room_access_safe(
+                    &key,
+                    Some(RoomAccessState::Live),
+                    Some(&[
+                        local_human,
+                        dispatch_agent_projection(agent, human, "bound-agent"),
+                        remote,
+                        foreign,
+                        dispatch_human_projection(other_human),
+                    ]),
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let mut operator_headers = HeaderMap::new();
         operator_headers.insert(
@@ -6973,8 +7005,10 @@ mod tests {
 
         // Eligibility gates reads and writes: a revoked or connecting room, and a
         // credential human who is no longer a Member, refuse the bound agent.
-        let members =
-            with_rooms(&state, |store| store.room_access(&key).map(|a| a.members)).unwrap();
+        let members = state
+            .rooms
+            .read(|store| store.room_access(&key).map(|a| a.members))
+            .unwrap();
         let mut without_human = members.clone();
         without_human.retain(|member| member.member_id != human);
         let mut reclassified = members.clone();
@@ -6991,15 +7025,17 @@ mod tests {
             (RoomAccessState::Live, reclassified),
         ];
         for (access_state, case_members) in refused {
-            with_rooms(&state, |store| {
-                store.update_room_access_safe(
-                    &key,
-                    Some(access_state),
-                    Some(case_members.as_slice()),
-                    None,
-                )
-            })
-            .unwrap();
+            state
+                .rooms
+                .write(|store| {
+                    store.update_room_access_safe(
+                        &key,
+                        Some(access_state),
+                        Some(case_members.as_slice()),
+                        None,
+                    )
+                })
+                .unwrap();
             let (status, Json(body)) =
                 room_agent_settings_get(State(state.clone()), path(agent)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -7022,7 +7058,10 @@ mod tests {
 
         // A removed binding stops resolving even while the roster projection
         // still reports it bound.
-        with_rooms(&state, |store| store.unbind_room_agent(&key, agent)).unwrap();
+        state
+            .rooms
+            .write(|store| store.unbind_room_agent(&key, agent))
+            .unwrap();
         let (status, Json(body)) = room_agent_settings_get(State(state.clone()), path(agent)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(error_of(&body), "agent_not_in_room");
@@ -7034,58 +7073,60 @@ mod tests {
         let state = fake_convene_state(&tmp);
         let local = RoomKey::new("list-read-local");
         let live = RoomKey::new("list-read-live");
-        with_rooms(&state, |store| {
-            store.create(local.clone(), "Local", None, Utc::now())?;
-            store.append_message(
-                &local,
-                "u1",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "local first",
-                Utc::now(),
-            )?;
-            store.update_room_read_cursor(
-                &local,
-                local_room_read_cursor_principal(),
-                RoomReadCursorUpdateRequest { read_seq: 0 },
-            )?;
+        state
+            .rooms
+            .write(|store| {
+                store.create(local.clone(), "Local", None, Utc::now())?;
+                store.append_message(
+                    &local,
+                    "u1",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "local first",
+                    Utc::now(),
+                )?;
+                store.update_room_read_cursor(
+                    &local,
+                    local_room_read_cursor_principal(),
+                    RoomReadCursorUpdateRequest { read_seq: 0 },
+                )?;
 
-            // Hidden routine activity must not relight a read local room.
-            store.append_room_agent_admission_audit(
-                &local,
-                ocean_store::RoomAgentAdmissionAuditInput {
-                    admission_id: "admission-1".into(),
-                    agent_member_id: "kobe".into(),
-                    agent_package_id: "kobe".into(),
-                    approved_definition_digest: Some("sha256:def-1".into()),
-                    observed_definition_digest: "sha256:def-1".into(),
-                    generation: Some(1),
-                    operator_principal_id: Some("operator-1".into()),
-                    decision_id: Some("decision-1".into()),
-                    outcome: "admitted".into(),
-                    reason_code: "active_binding".into(),
-                },
-                Utc::now(),
-            )?;
-            assert_eq!(store.room_latest_durable_seq(&local)?, Some(1));
+                // Hidden routine activity must not relight a read local room.
+                store.append_room_agent_admission_audit(
+                    &local,
+                    ocean_store::RoomAgentAdmissionAuditInput {
+                        admission_id: "admission-1".into(),
+                        agent_member_id: "kobe".into(),
+                        agent_package_id: "kobe".into(),
+                        approved_definition_digest: Some("sha256:def-1".into()),
+                        observed_definition_digest: "sha256:def-1".into(),
+                        generation: Some(1),
+                        operator_principal_id: Some("operator-1".into()),
+                        decision_id: Some("decision-1".into()),
+                        outcome: "admitted".into(),
+                        reason_code: "active_binding".into(),
+                    },
+                    Utc::now(),
+                )?;
+                assert_eq!(store.room_latest_durable_seq(&local)?, Some(1));
 
-            store.create(live.clone(), "Live", None, Utc::now())?;
-            store.update_room_access_safe(
-                &live,
-                Some(RoomAccessState::Live),
-                None,
-                Some(u64::MAX),
-            )?;
-            store.install_room_credential(&live, "bearer-secret", "live-principal")?;
-            store.set_room_read_cursor_mirror(
-                &live,
-                "live-principal",
-                None,
-                Some((1u64 << 53) + 7),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+                store.create(live.clone(), "Live", None, Utc::now())?;
+                store.update_room_access_safe(
+                    &live,
+                    Some(RoomAccessState::Live),
+                    None,
+                    Some(u64::MAX),
+                )?;
+                store.install_room_credential(&live, "bearer-secret", "live-principal")?;
+                store.set_room_read_cursor_mirror(
+                    &live,
+                    "live-principal",
+                    None,
+                    Some((1u64 << 53) + 7),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (status, body) = rooms_list_persistent(
             State(state.clone()),
@@ -7135,20 +7176,22 @@ mod tests {
         body: &str,
         parent: Option<u64>,
     ) -> u64 {
-        with_rooms(state, |store| {
-            store.append_message_threaded(
-                key,
-                author,
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                body,
-                Utc::now(),
-                parent,
-                None,
-            )
-        })
-        .unwrap()
-        .seq
+        state
+            .rooms
+            .write(|store| {
+                store.append_message_threaded(
+                    key,
+                    author,
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    body,
+                    Utc::now(),
+                    parent,
+                    None,
+                )
+            })
+            .unwrap()
+            .seq
     }
 
     fn p6_search(q: Option<&str>, limit: Option<usize>) -> Query<RoomSearchQuery> {
@@ -7205,7 +7248,10 @@ mod tests {
         let seqs: Vec<u64> = results.iter().map(|m| m["seq"].as_u64().unwrap()).collect();
         assert_eq!(seqs, vec![second, first]);
         // Same RoomMessage wire shape as the transcript endpoint.
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let expected = transcript.iter().find(|m| m.seq == second).unwrap();
         assert_eq!(results[0], serde_json::to_value(expected).unwrap());
 
@@ -7357,7 +7403,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let path = tmp.path().join("inbox-roster.db");
-        *state.rooms.lock().unwrap() = ocean_store::SqliteRoomStore::open(&path).unwrap();
+        state
+            .rooms
+            .write(|rooms| *rooms = ocean_store::SqliteRoomStore::open(&path).unwrap());
         let room = RoomKey::new("p6-roster-only");
         create_plain_room(&state, &room);
         seed_owner(&state, "ada", "Ada");
@@ -7372,7 +7420,7 @@ mod tests {
             "UPDATE messages SET author_kind = 'invalid-fixture-kind' WHERE room_id = ?1 AND seq = ?2",
             rusqlite::params![room.as_str(), old as i64],
         ).unwrap();
-        assert!(with_rooms(&state, |store| store.get(&room)).is_err());
+        assert!(state.rooms.read(|store| store.get(&room)).is_err());
         let (status, Json(body)) =
             room_inbox(State(state), Query(RoomInboxQuery { limit: None })).await;
         assert_eq!(status, StatusCode::OK);
@@ -7409,17 +7457,19 @@ mod tests {
         p6_post(&state, &room, "cy", "reply to bob", Some(bob_root));
         p6_post(&state, &room, "cy", "@adam is someone else", None);
         let elsewhere = p6_post(&state, &other, "cy", "hey @ada, look", None);
-        with_rooms(&state, |store| {
-            store.append_message(
-                &other,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                "@ada system notice",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.append_message(
+                    &other,
+                    "system",
+                    RoomParticipantKind::System,
+                    RoomMessageKind::System,
+                    "@ada system notice",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
 
         let (status, Json(body)) =
             room_inbox(State(state.clone()), Query(RoomInboxQuery { limit: None })).await;
@@ -7455,7 +7505,7 @@ mod tests {
         .await;
         assert_eq!(body["items"].as_array().unwrap().len(), 1);
 
-        with_rooms(&state, |store| store.close(&other)).unwrap();
+        state.rooms.write(|store| store.close(&other)).unwrap();
         let (_, Json(body)) =
             room_inbox(State(state.clone()), Query(RoomInboxQuery { limit: None })).await;
         assert!(body["items"]
@@ -7584,19 +7634,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("list-read-connecting");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Connecting", None, Utc::now())?;
-            store.update_room_access_safe(
-                &key,
-                Some(RoomAccessState::Connecting),
-                None,
-                Some(42),
-            )?;
-            store.install_room_credential(&key, "bearer-secret", "connecting-principal")?;
-            store.set_room_read_cursor_mirror(&key, "connecting-principal", None, Some(7))?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Connecting", None, Utc::now())?;
+                store.update_room_access_safe(
+                    &key,
+                    Some(RoomAccessState::Connecting),
+                    None,
+                    Some(42),
+                )?;
+                store.install_room_credential(&key, "bearer-secret", "connecting-principal")?;
+                store.set_room_read_cursor_mirror(&key, "connecting-principal", None, Some(7))?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (status, body) = rooms_list_persistent(
             State(state),
@@ -7626,11 +7678,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("cursor-handler-local");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Cursor Handler Local", None, Utc::now())?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Cursor Handler Local", None, Utc::now())?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (status, body) =
             room_get_read_cursor(State(state.clone()), Path(key.as_str().to_string())).await;
@@ -7640,18 +7694,20 @@ mod tests {
             json!({"ok": true, "cursor": {"room_id": "cursor-handler-local", "read_seq": null}})
         );
 
-        with_rooms(&state, |store| {
-            store.append_message(
-                &key,
-                "u1",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "first",
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.append_message(
+                    &key,
+                    "u1",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "first",
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (status, body) = room_patch_read_cursor(
             State(state.clone()),
@@ -7683,12 +7739,19 @@ mod tests {
         assert_eq!(body.0["ok"], json!(false));
 
         let federated = RoomKey::new("cursor-handler-live");
-        with_rooms(&state, |store| {
-            store.create(federated.clone(), "Cursor Handler Live", None, Utc::now())?;
-            store.update_room_access_safe(&federated, Some(RoomAccessState::Live), None, None)?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(federated.clone(), "Cursor Handler Live", None, Utc::now())?;
+                store.update_room_access_safe(
+                    &federated,
+                    Some(RoomAccessState::Live),
+                    None,
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (status, body) =
             room_get_read_cursor(State(state.clone()), Path(federated.as_str().to_string())).await;
@@ -7717,13 +7780,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = fake_convene_state(&tmp);
         let key = RoomKey::new("cursor-handler-live-ok");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Cursor Handler Live Ok", None, Utc::now())?;
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
-            store.install_room_credential(&key, "bearer", "member-live-ok")?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Cursor Handler Live Ok", None, Utc::now())?;
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
+                store.install_room_credential(&key, "bearer", "member-live-ok")?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (base, server) = start_route_read_cursor_ok_bedrock().await;
         state = with_route_supervisor(state, &base);
@@ -7738,24 +7803,26 @@ mod tests {
 
         // The federation client durably mirrors what the upstream reported
         // (77) keyed by the credential's `local_human_member_id`.
-        let cursor = with_rooms(&state, |store| {
-            store.room_read_cursor(&key, "member-live-ok")
-        })
-        .unwrap();
+        let cursor = state
+            .rooms
+            .read(|store| store.room_read_cursor(&key, "member-live-ok"))
+            .unwrap();
         assert_eq!(cursor.mirrored_upstream_read_seq, Some(77));
 
         // H1: both the initial SSE snapshot logic and the read-cursor tail
         // must resolve that exact same principal, or they would silently
         // observe an always-empty cursor for this (and every) Live room.
-        let resolved = with_rooms(&state, |store| {
-            let access = store.room_access(&key)?;
-            assert_eq!(access.state, RoomAccessState::Live);
-            match live_room_read_cursor_principal(store, &key)? {
-                Some(principal) => store.room_read_cursor(&key, &principal),
-                None => panic!("expected a room credential principal for a Live room"),
-            }
-        })
-        .unwrap();
+        let resolved = state
+            .rooms
+            .read(|store| {
+                let access = store.room_access(&key)?;
+                assert_eq!(access.state, RoomAccessState::Live);
+                match live_room_read_cursor_principal(store, &key)? {
+                    Some(principal) => store.room_read_cursor(&key, &principal),
+                    None => panic!("expected a room credential principal for a Live room"),
+                }
+            })
+            .unwrap();
         assert_eq!(resolved.mirrored_upstream_read_seq, Some(77));
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -7789,13 +7856,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = fake_convene_state(&tmp);
         let key = RoomKey::new("cursor-handler-live-revoked");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Cursor Handler Live Revoked", None, Utc::now())?;
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
-            store.install_room_credential(&key, "bearer", "principal")?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Cursor Handler Live Revoked", None, Utc::now())?;
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
+                store.install_room_credential(&key, "bearer", "principal")?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (base, server) = start_route_read_cursor_unauthorized_bedrock().await;
         state = with_route_supervisor(state, &base);
@@ -7805,7 +7874,10 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body.0, json!({"ok": false, "error": "membership_revoked"}));
 
-        let cursor = with_rooms(&state, |store| store.room_read_cursor(&key, "principal")).unwrap();
+        let cursor = state
+            .rooms
+            .read(|store| store.room_read_cursor(&key, "principal"))
+            .unwrap();
         assert_eq!(cursor.read_seq, None);
         assert_eq!(cursor.mirrored_upstream_read_seq, None);
 
@@ -7843,7 +7915,7 @@ mod tests {
 
         // Stage the close before its own wake so any premature openness check
         // would finish the tail while processing an unrelated wake.
-        with_rooms(&state, |store| store.close(&key)).unwrap();
+        state.rooms.write(|store| store.close(&key)).unwrap();
         publish_room_access_wake(&state, &other);
         assert!(futures::poll!(&mut access_tail).is_pending());
         assert!(futures::poll!(&mut cursor_tail).is_pending());
@@ -7860,11 +7932,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("cursor-tail-local");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Cursor Tail Local", None, Utc::now())?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Cursor Tail Local", None, Utc::now())?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let hints = state.room_read_cursor_wakes.subscribe();
@@ -7881,23 +7955,25 @@ mod tests {
             tx,
         ));
 
-        with_rooms(&state, |store| {
-            store.append_message(
-                &key,
-                "u1",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "first",
-                Utc::now(),
-            )?;
-            store.update_room_read_cursor(
-                &key,
-                local_room_read_cursor_principal(),
-                RoomReadCursorUpdateRequest { read_seq: 0 },
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.append_message(
+                    &key,
+                    "u1",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "first",
+                    Utc::now(),
+                )?;
+                store.update_room_read_cursor(
+                    &key,
+                    local_room_read_cursor_principal(),
+                    RoomReadCursorUpdateRequest { read_seq: 0 },
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         publish_room_read_cursor_wake(&state, &key);
 
         let cursor = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
@@ -7922,14 +7998,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("cursor-tail-transition");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Cursor Tail Transition", None, Utc::now())?;
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, Some(1))?;
-            store.install_room_credential(&key, "bearer-secret", "federated-principal")?;
-            store.set_room_read_cursor_mirror(&key, "federated-principal", None, Some(5))?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Cursor Tail Transition", None, Utc::now())?;
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, Some(1))?;
+                store.install_room_credential(&key, "bearer-secret", "federated-principal")?;
+                store.set_room_read_cursor_mirror(&key, "federated-principal", None, Some(5))?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let hints = state.room_read_cursor_wakes.subscribe();
@@ -7951,10 +8029,12 @@ mod tests {
         assert_eq!(live.read_seq, Some("5".to_string()));
 
         // Connecting: read-cursor unsupported. Must skip, not flicker.
-        with_rooms(&state, |store| {
-            store.update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)
+            })
+            .unwrap();
         publish_room_read_cursor_wake(&state, &key);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
@@ -7964,10 +8044,12 @@ mod tests {
         );
 
         // Revoked: same — still skip, credential row untouched.
-        with_rooms(&state, |store| {
-            store.update_room_access_safe(&key, Some(RoomAccessState::Revoked), None, None)
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update_room_access_safe(&key, Some(RoomAccessState::Revoked), None, None)
+            })
+            .unwrap();
         publish_room_read_cursor_wake(&state, &key);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
@@ -7979,11 +8061,13 @@ mod tests {
         // Back to Live: the federated credential principal must still
         // resolve correctly (never cleared to the local principal), so the
         // mirrored value is read again without any manual re-installation.
-        with_rooms(&state, |store| {
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, Some(2))?;
-            store.set_room_read_cursor_mirror(&key, "federated-principal", Some(5), Some(9))
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, Some(2))?;
+                store.set_room_read_cursor_mirror(&key, "federated-principal", Some(5), Some(9))
+            })
+            .unwrap();
         publish_room_read_cursor_wake(&state, &key);
         let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
@@ -8019,12 +8103,19 @@ mod tests {
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("cursor-transition-live");
         create_plain_room(&state, &key);
-        with_rooms(&state, |store| {
-            store.update_room_access_safe(&key, Some(RoomAccessState::Connecting), None, None)?;
-            store.install_room_credential(&key, "bearer-secret", "transition-principal")?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update_room_access_safe(
+                    &key,
+                    Some(RoomAccessState::Connecting),
+                    None,
+                    None,
+                )?;
+                store.install_room_credential(&key, "bearer-secret", "transition-principal")?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let app = super::super::room_routes().with_state(state.clone());
         let request = axum::http::Request::builder()
@@ -8063,12 +8154,14 @@ mod tests {
         // flips straight to Live and the federated mirror already carries a
         // durable cursor value from before the reconnect (no fresh upstream
         // `room_read_cursor` federation frame arrives).
-        with_rooms(&state, |store| {
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
-            store.set_room_read_cursor_mirror(&key, "transition-principal", None, Some(42))?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
+                store.set_room_read_cursor_mirror(&key, "transition-principal", None, Some(42))?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         publish_room_access_wake(&state, &key);
 
         let mut saw_access_live = false;
@@ -8129,13 +8222,15 @@ mod tests {
         let key = RoomKey::new("cursor-precision-live");
         create_plain_room(&state, &key);
         let huge = (1u64 << 53) + 11;
-        with_rooms(&state, |store| {
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
-            store.install_room_credential(&key, "bearer-secret", "huge-principal")?;
-            store.set_room_read_cursor_mirror(&key, "huge-principal", None, Some(huge))?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
+                store.install_room_credential(&key, "bearer-secret", "huge-principal")?;
+                store.set_room_read_cursor_mirror(&key, "huge-principal", None, Some(huge))?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let app = super::super::room_routes().with_state(state);
         let request = axum::http::Request::builder()
@@ -8249,18 +8344,20 @@ mod tests {
     /// Seed the daemon owner so tests can name the human every local join and
     /// post is authored as (team-platform P2).
     pub(crate) fn seed_owner(state: &AppState, id: &str, display_name: &str) {
-        with_rooms(state, |store| {
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: id.into(),
-                display_name: display_name.into(),
+        state
+            .rooms
+            .write(|store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: id.into(),
+                    display_name: display_name.into(),
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
     }
 
     /// A fresh install: no daemon owner minted yet (the fixture seeds one).
     fn unseed_owner(state: &AppState) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             *store = ocean_store::SqliteRoomStore::open_in_memory().expect("in-mem store");
         });
     }
@@ -8271,10 +8368,10 @@ mod tests {
         let state = fake_convene_state(&tmp);
         seed_owner(&state, "ada", "Ada");
         let key = RoomKey::new("p2-owner");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "P2", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "P2", None, Utc::now()))
+            .unwrap();
 
         // A post before the owner joined is refused and writes nothing.
         let (status, body) = room_post_message(
@@ -8345,7 +8442,9 @@ mod tests {
         );
         let (_, body) = me_get(State(state.clone())).await;
         assert_eq!(body.0["display_name"], "Ada King");
-        let roster = with_rooms(&state, |store| store.get(&key))
+        let roster = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .room
@@ -8388,34 +8487,36 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let state = with_route_supervisor(fake_convene_state(&tmp), &base);
-        seed_owner(&state, "3f70d29f-0000-4000-8000-000000000001", "smaths");
+        seed_owner(&state, "3f70d29f-0000-4000-8000-000000000001", "ada");
         let human = "3f70d29f-0000-4000-8000-000000000002";
         let key = RoomKey::new("floor");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Floor", None, Utc::now())?;
-            store.install_room_credential(&key, "floor-bearer", human)?;
-            store.update_room_access_safe(
-                &key,
-                Some(ocean_core::RoomAccessState::Live),
-                Some(&[ocean_core::FederatedRoomMemberProjection {
-                    display_name: "smaths".into(),
-                    ..dispatch_human_projection(human)
-                }]),
-                None,
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Floor", None, Utc::now())?;
+                store.install_room_credential(&key, "floor-bearer", human)?;
+                store.update_room_access_safe(
+                    &key,
+                    Some(ocean_core::RoomAccessState::Live),
+                    Some(&[ocean_core::FederatedRoomMemberProjection {
+                        display_name: "ada".into(),
+                        ..dispatch_human_projection(human)
+                    }]),
+                    None,
+                )
+            })
+            .unwrap();
 
         let (status, _) = me_put(
             State(state.clone()),
             operator_headers(),
             Ok(Json(MeUpdateRequest {
-                display_name: "Smaths".into(),
+                display_name: "Ada".into(),
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(*calls.lock().await, vec![json!({"display_name":"Smaths"})]);
+        assert_eq!(*calls.lock().await, vec![json!({"display_name":"Ada"})]);
 
         let (status, body) = room_snapshot(
             State(state.clone()),
@@ -8426,7 +8527,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let members = body.0["access"]["members"].as_array().unwrap();
         let local = members.iter().find(|m| m["member_id"] == human).unwrap();
-        assert_eq!(local["display_name"], "Smaths");
+        assert_eq!(local["display_name"], "Ada");
         server.abort();
     }
 
@@ -8549,10 +8650,10 @@ mod tests {
         assert_eq!(body.0["display_name"], "John");
         // Human posts are authored as that member id.
         let key = RoomKey::new("p2-member");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "P2", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "P2", None, Utc::now()))
+            .unwrap();
         let (status, body) = room_join(
             State(state.clone()),
             Path(key.as_str().to_string()),
@@ -8607,10 +8708,10 @@ mod tests {
         // on a room roster under that id.
         seed_owner(&state, "loginname", "Login Name");
         let key = RoomKey::new("p2-persisted-owner");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "P2", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "P2", None, Utc::now()))
+            .unwrap();
         let join = || {
             room_join(
                 State(state.clone()),
@@ -8652,7 +8753,9 @@ mod tests {
             assert_eq!(status, StatusCode::CREATED, "{body:?}");
             assert_eq!(body.0["message"]["author_id"], "loginname");
         }
-        let roster = with_rooms(&state, |store| store.get(&key))
+        let roster = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .room
@@ -8666,31 +8769,35 @@ mod tests {
         let state = fake_convene_state(&tmp);
         seed_owner(&state, "john", "John");
         let key = RoomKey::new("g3-authority");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "G3 Authority", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "john".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "John".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "G3 Authority", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "john".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "John".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
-        let initial_len = with_rooms(&state, |store| store.transcript(&key, None))
+        let initial_len = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .len();
         let request = RoomMessageRequest {
@@ -8733,7 +8840,9 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body.0["error"], "forged_author_kind");
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None))
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .len(),
             initial_len
@@ -8761,7 +8870,9 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(body.0, json!({"ok": false, "error": expected_error}));
             assert_eq!(
-                with_rooms(&state, |store| store.transcript(&key, None))
+                state
+                    .rooms
+                    .read(|store| store.transcript(&key, None))
                     .unwrap()
                     .len(),
                 initial_len,
@@ -8788,7 +8899,9 @@ mod tests {
         );
         assert_eq!(body.0["message"]["session_id"], serde_json::Value::Null);
 
-        let before_invalid_parent = with_rooms(&state, |store| store.transcript(&key, None))
+        let before_invalid_parent = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .len();
         let (status, body) = room_post_message(
@@ -8809,7 +8922,9 @@ mod tests {
             json!({"ok": false, "error": "invalid_thread_parent"})
         );
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None))
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .len(),
             before_invalid_parent,
@@ -8848,7 +8963,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let reply_seq = body.0["message"]["seq"].as_u64().unwrap();
-        let before_nested = with_rooms(&state, |store| store.transcript(&key, None))
+        let before_nested = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .len();
         let (status, body) = room_post_message(
@@ -8869,7 +8986,9 @@ mod tests {
             json!({"ok": false, "error": "invalid_thread_parent"})
         );
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None))
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .len(),
             before_nested,
@@ -8896,40 +9015,42 @@ mod tests {
         let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
 
         let key = RoomKey::new("g3-thread-dispatch");
-        with_rooms(&state, |store| {
-            store.create_in_workspace(
-                key.clone(),
-                "G3 Thread Dispatch",
-                Some(canonical_test_workspace(tmp.path())),
-                Some(RoomTriggerPolicy {
-                    on_mention: true,
-                    on_thread_reply: true,
-                    ..Default::default()
-                }),
-                Utc::now(),
-            )?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "john".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "John".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_agent_participant_with_owner(
-                &key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                "john",
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create_in_workspace(
+                    key.clone(),
+                    "G3 Thread Dispatch",
+                    Some(canonical_test_workspace(tmp.path())),
+                    Some(RoomTriggerPolicy {
+                        on_mention: true,
+                        on_thread_reply: true,
+                        ..Default::default()
+                    }),
+                    Utc::now(),
+                )?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "john".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "John".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.add_agent_participant_with_owner(
+                    &key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    "john",
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let generation = authorize_room_agent_fixture(
             &state,
             &key,
@@ -8975,7 +9096,9 @@ mod tests {
             authorized_room_agent_session_id(&key, "helper", generation).to_string();
         let mut generated_reply = None;
         for _ in 0..100 {
-            generated_reply = with_rooms(&state, |store| store.transcript(&key, None))
+            generated_reply = state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .into_iter()
                 .find(|message| {
@@ -9079,10 +9202,10 @@ mod tests {
 
         let invite_state = with_route_supervisor(fake_convene_state(&tmp), &base);
         let invite_key = RoomKey::new("route-invite");
-        with_rooms(&invite_state, |store| {
-            store.create(invite_key.clone(), "Route Invite", None, Utc::now())
-        })
-        .unwrap();
+        invite_state
+            .rooms
+            .write(|store| store.create(invite_key.clone(), "Route Invite", None, Utc::now()))
+            .unwrap();
         let response = crate::room_routes()
             .with_state(invite_state.clone())
             .oneshot(
@@ -9138,22 +9261,24 @@ mod tests {
 
         let agent_state = with_route_supervisor(fake_convene_state(&tmp), &base);
         let agent_key = RoomKey::new("route-agents");
-        with_rooms(&agent_state, |store| {
-            store.create(agent_key.clone(), "Route Agents", None, Utc::now())?;
-            store.install_room_credential(
-                &agent_key,
-                "agent-route-bearer",
-                "22222222-2222-4222-8222-222222222222",
-            )?;
-            store.update_room_access_safe(
-                &agent_key,
-                Some(RoomAccessState::Connecting),
-                None,
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        agent_state
+            .rooms
+            .write(|store| {
+                store.create(agent_key.clone(), "Route Agents", None, Utc::now())?;
+                store.install_room_credential(
+                    &agent_key,
+                    "agent-route-bearer",
+                    "22222222-2222-4222-8222-222222222222",
+                )?;
+                store.update_room_access_safe(
+                    &agent_key,
+                    Some(RoomAccessState::Connecting),
+                    None,
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let response = crate::room_routes()
             .with_state(agent_state.clone())
             .oneshot(
@@ -9191,22 +9316,24 @@ mod tests {
 
         let max_state = with_route_supervisor(fake_convene_state(&tmp), &base);
         let max_key = RoomKey::new("route-agents-max");
-        with_rooms(&max_state, |store| {
-            store.create(max_key.clone(), "Route Agents Max", None, Utc::now())?;
-            store.install_room_credential(
-                &max_key,
-                "agent-route-bearer",
-                "22222222-2222-4222-8222-222222222222",
-            )?;
-            store.update_room_access_safe(
-                &max_key,
-                Some(RoomAccessState::Connecting),
-                None,
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        max_state
+            .rooms
+            .write(|store| {
+                store.create(max_key.clone(), "Route Agents Max", None, Utc::now())?;
+                store.install_room_credential(
+                    &max_key,
+                    "agent-route-bearer",
+                    "22222222-2222-4222-8222-222222222222",
+                )?;
+                store.update_room_access_safe(
+                    &max_key,
+                    Some(RoomAccessState::Connecting),
+                    None,
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let request_body = serde_json::to_vec(&json!({"agent_names":max_agent_names})).unwrap();
         let response = crate::room_routes()
             .with_state(max_state.clone())
@@ -9252,13 +9379,15 @@ mod tests {
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("p2c-http-room");
         let human = "11111111-1111-4111-8111-111111111111";
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "P2C HTTP", None, Utc::now())?;
-            store.install_room_credential(&key, "private-bearer", human)?;
-            store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "P2C HTTP", None, Utc::now())?;
+                store.install_room_credential(&key, "private-bearer", human)?;
+                store.update_room_access_safe(&key, Some(RoomAccessState::Live), None, None)?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
 
         let (status, Json(body)) = room_post_message(
             State(state.clone()),
@@ -9274,14 +9403,16 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["ok"], true);
-        let projection = with_rooms(&state, |store| store.room_access(&key)).unwrap();
+        let projection = state.rooms.read(|store| store.room_access(&key)).unwrap();
         assert_eq!(projection.outbox.len(), 1);
         assert_eq!(projection.outbox[0].author_member_id, human);
-        assert!(with_rooms(&state, |store| store.transcript(&key, None))
+        assert!(state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .is_empty());
 
-        with_rooms(&state, |store| store.close(&key)).unwrap();
+        state.rooms.write(|store| store.close(&key)).unwrap();
         let (status, Json(body)) = room_register_agents(
             State(state),
             Path(key.as_str().into()),
@@ -9317,19 +9448,21 @@ mod tests {
 
         let closed = RoomKey::new("closed-message-room");
         let corrupt = RoomKey::new("nonlocal-without-credential");
-        with_rooms(&state, |store| {
-            store.create(closed.clone(), "Closed", None, Utc::now())?;
-            store.close(&closed)?;
-            store.create(corrupt.clone(), "Corrupt", None, Utc::now())?;
-            store.update_room_access_safe(
-                &corrupt,
-                Some(RoomAccessState::Connecting),
-                None,
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(closed.clone(), "Closed", None, Utc::now())?;
+                store.close(&closed)?;
+                store.create(corrupt.clone(), "Corrupt", None, Utc::now())?;
+                store.update_room_access_safe(
+                    &corrupt,
+                    Some(RoomAccessState::Connecting),
+                    None,
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (status, Json(body)) = room_post_message(
             State(state.clone()),
             Path(closed.as_str().into()),
@@ -9347,10 +9480,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body, json!({"ok":false,"error":"internal_error"}));
-        assert!(with_rooms(&state, |store| store.transcript(&corrupt, None))
+        assert!(state
+            .rooms
+            .read(|store| store.transcript(&corrupt, None))
             .unwrap()
             .is_empty());
-        assert!(with_rooms(&state, |store| store.pending_outbox(&corrupt))
+        assert!(state
+            .rooms
+            .read(|store| store.pending_outbox(&corrupt))
             .unwrap()
             .is_empty());
     }
@@ -9362,10 +9499,10 @@ mod tests {
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("p2c-conversion-race");
         let human = "11111111-1111-4111-8111-111111111111";
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Conversion Race", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Conversion Race", None, Utc::now()))
+            .unwrap();
         // G3: the local branch only accepts an admitted author, so the race is
         // still a race between a local commit and a federated hand-off. P2: that
         // author is the daemon owner.
@@ -9404,31 +9541,39 @@ mod tests {
             let barrier = barrier.clone();
             async move {
                 barrier.wait().await;
-                with_rooms(&state, |store| {
-                    store.install_room_credential(&key, "conversion-bearer", human)?;
-                    store.update_room_access_safe(
-                        &key,
-                        Some(RoomAccessState::Connecting),
-                        None,
-                        None,
-                    )?;
-                    Ok::<_, ocean_store::RoomStoreError>(())
-                })
-                .unwrap();
+                state
+                    .rooms
+                    .write(|store| {
+                        store.install_room_credential(&key, "conversion-bearer", human)?;
+                        store.update_room_access_safe(
+                            &key,
+                            Some(RoomAccessState::Connecting),
+                            None,
+                            None,
+                        )?;
+                        Ok::<_, ocean_store::RoomStoreError>(())
+                    })
+                    .unwrap();
             }
         });
         barrier.wait().await;
         let (post, install) = tokio::join!(post, install);
         let (status, _) = post.unwrap();
         install.unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         // Only chat rows are the race's output; the roster join above is fixture
         // setup and is always present.
         let chat: Vec<_> = transcript
             .iter()
             .filter(|m| m.kind == RoomMessageKind::Message)
             .collect();
-        let pending = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
+        let pending = state
+            .rooms
+            .read(|store| store.pending_outbox(&key))
+            .unwrap();
         match status {
             StatusCode::CREATED => {
                 assert_eq!(chat.len(), 1);
@@ -9454,10 +9599,10 @@ mod tests {
         ]);
         let state = fake_convene_state(&tmp);
         let noncanonical = RoomKey::new("Not-Canonical");
-        with_rooms(&state, |store| {
-            store.create(noncanonical.clone(), "Noncanonical", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(noncanonical.clone(), "Noncanonical", None, Utc::now()))
+            .unwrap();
         let (status, Json(body)) = room_create_invite(
             State(state.clone()),
             Path(noncanonical.as_str().into()),
@@ -9581,30 +9726,32 @@ mod tests {
         let mut other_agent =
             dispatch_agent_projection(foreign_agent, foreign_human, "foreign-agent");
         other_agent.local_binding_available = Some(false);
-        with_rooms(&state, |store| {
-            store.create_in_workspace(
-                key.clone(),
-                "Dispatch",
-                Some(canonical_test_workspace(tmp.path())),
-                None,
-                Utc::now(),
-            )?;
-            store.install_room_credential(&key, "private-bearer", human)?;
-            store.bind_room_agent(&key, member, "bound-agent", "registration-key")?;
-            store.update_room_access_safe(
-                &key,
-                Some(RoomAccessState::Live),
-                Some(&[
-                    dispatch_agent_projection(member, human, "bound-agent"),
-                    local_human,
-                    other_human,
-                    other_agent,
-                ]),
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create_in_workspace(
+                    key.clone(),
+                    "Dispatch",
+                    Some(canonical_test_workspace(tmp.path())),
+                    None,
+                    Utc::now(),
+                )?;
+                store.install_room_credential(&key, "private-bearer", human)?;
+                store.bind_room_agent(&key, member, "bound-agent", "registration-key")?;
+                store.update_room_access_safe(
+                    &key,
+                    Some(RoomAccessState::Live),
+                    Some(&[
+                        dispatch_agent_projection(member, human, "bound-agent"),
+                        local_human,
+                        other_human,
+                        other_agent,
+                    ]),
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let generation = authorize_room_agent_package_fixture(
             &state,
             &key,
@@ -9615,11 +9762,13 @@ mod tests {
             grants,
         );
         assert!(
-            with_rooms(&state, |store| {
-                room_agent_authority::current_binding_on(store, &key, member, generation)
-            })
-            .unwrap()
-            .is_some(),
+            state
+                .rooms
+                .read(|store| {
+                    room_agent_authority::current_binding_on(store, &key, member, generation)
+                })
+                .unwrap()
+                .is_some(),
             "sovereign fixture must have exact local human/binding authority"
         );
         let (tx, rx) = mpsc::unbounded_channel();
@@ -9650,7 +9799,10 @@ mod tests {
         ));
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
-                let outbox = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
+                let outbox = state
+                    .rooms
+                    .read(|store| store.pending_outbox(&key))
+                    .unwrap();
                 if !outbox.is_empty() {
                     assert_eq!(outbox.len(), 1);
                     assert_eq!(outbox[0].author_member_id, member);
@@ -9661,7 +9813,9 @@ mod tests {
         })
         .await
         .expect("agent reply must become a Pending outbox item");
-        assert!(with_rooms(&state, |store| store.transcript(&key, None))
+        assert!(state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .iter()
             .all(|row| row.kind == RoomMessageKind::System));
@@ -9744,19 +9898,21 @@ mod tests {
         );
 
         let board = RoomKey::new("federated-outbound-destination");
-        with_rooms(state, |store| {
-            store.create(board.clone(), "Destination", None, Utc::now())?;
-            store.add_participant(
-                &board,
-                RoomParticipant {
-                    id: member.into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Bound agent".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(board.clone(), "Destination", None, Utc::now())?;
+                store.add_participant(
+                    &board,
+                    RoomParticipant {
+                        id: member.into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Bound agent".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let post = json!({"room": board.as_str(), "text": "Update from the federated room"});
         for _ in 0..crate::room_tools::MAX_ROOM_POSTS_PER_DAY {
             room_post.execute("post", post.clone()).await.unwrap();
@@ -9767,20 +9923,22 @@ mod tests {
             .unwrap_err()
             .contains("limit reached"));
 
-        with_rooms(state, |store| {
-            store.set_room_agent_binding_status(
-                key,
-                member,
-                ocean_store::SetAgentBindingStatusInput {
-                    status: ocean_store::AgentBindingStatus::Suspended,
-                    actor: "fixture-operator".into(),
-                    decision_id: "suspend-outbound".into(),
-                    request_digest: "fixture:suspend-outbound".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.set_room_agent_binding_status(
+                    key,
+                    member,
+                    ocean_store::SetAgentBindingStatusInput {
+                        status: ocean_store::AgentBindingStatus::Suspended,
+                        actor: "fixture-operator".into(),
+                        decision_id: "suspend-outbound".into(),
+                        request_digest: "fixture:suspend-outbound".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         assert!(file_issue
             .execute("stale-file", issue)
             .await
@@ -9794,7 +9952,10 @@ mod tests {
         assert!(received.try_recv().is_err());
         server.abort();
 
-        let posted = with_rooms(state, |store| store.transcript(&board, None)).unwrap();
+        let posted = state
+            .rooms
+            .read(|store| store.transcript(&board, None))
+            .unwrap();
         assert_eq!(
             posted
                 .iter()
@@ -9804,7 +9965,9 @@ mod tests {
                 .count(),
             crate::room_tools::MAX_ROOM_POSTS_PER_DAY as usize,
         );
-        let audit = with_rooms(state, |store| store.transcript(key, None))
+        let audit = state
+            .rooms
+            .read(|store| store.transcript(key, None))
             .unwrap()
             .into_iter()
             .filter_map(|row| serde_json::from_str::<Value>(&row.body).ok())
@@ -9848,52 +10011,54 @@ mod tests {
         let reclassified = RoomKey::new("p2c-reclassified-binding");
         let remote = RoomKey::new("p2c-remote-binding");
         let member = "33333333-3333-4333-8333-333333333333";
-        with_rooms(&state, |store| {
-            for (key, agent_name) in [
-                (&unresolved, "missing-folder-agent"),
-                (&removed, "stale-agent"),
-                (&reclassified, "stale-agent"),
-                (&remote, "stale-agent"),
-            ] {
-                store.create(key.clone(), key.as_str(), None, Utc::now())?;
-                store.install_room_credential(key, "private-bearer", "human")?;
-                store.bind_room_agent(key, member, agent_name, "private-key")?;
-            }
-            store.update_room_access_safe(
-                &unresolved,
-                Some(RoomAccessState::Live),
-                Some(&[dispatch_agent_projection(
-                    member,
-                    "human",
-                    "missing-folder-agent",
-                )]),
-                None,
-            )?;
-            store.update_room_access_safe(
-                &removed,
-                Some(RoomAccessState::Live),
-                Some(&[]),
-                None,
-            )?;
-            store.update_room_access_safe(
-                &reclassified,
-                Some(RoomAccessState::Live),
-                Some(&[dispatch_human_projection(member)]),
-                None,
-            )?;
-            store.update_room_access_safe(
-                &remote,
-                Some(RoomAccessState::Live),
-                Some(&[dispatch_agent_projection(
-                    member,
-                    "remote-human",
-                    "stale-agent",
-                )]),
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                for (key, agent_name) in [
+                    (&unresolved, "missing-folder-agent"),
+                    (&removed, "stale-agent"),
+                    (&reclassified, "stale-agent"),
+                    (&remote, "stale-agent"),
+                ] {
+                    store.create(key.clone(), key.as_str(), None, Utc::now())?;
+                    store.install_room_credential(key, "private-bearer", "human")?;
+                    store.bind_room_agent(key, member, agent_name, "private-key")?;
+                }
+                store.update_room_access_safe(
+                    &unresolved,
+                    Some(RoomAccessState::Live),
+                    Some(&[dispatch_agent_projection(
+                        member,
+                        "human",
+                        "missing-folder-agent",
+                    )]),
+                    None,
+                )?;
+                store.update_room_access_safe(
+                    &removed,
+                    Some(RoomAccessState::Live),
+                    Some(&[]),
+                    None,
+                )?;
+                store.update_room_access_safe(
+                    &reclassified,
+                    Some(RoomAccessState::Live),
+                    Some(&[dispatch_human_projection(member)]),
+                    None,
+                )?;
+                store.update_room_access_safe(
+                    &remote,
+                    Some(RoomAccessState::Live),
+                    Some(&[dispatch_agent_projection(
+                        member,
+                        "remote-human",
+                        "stale-agent",
+                    )]),
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let dispatcher = tokio::spawn(run_federated_trigger_dispatcher(
             state.clone(),
@@ -9924,11 +10089,16 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty());
         for key in [&unresolved, &removed, &reclassified, &remote] {
-            let transcript = with_rooms(&state, |store| store.transcript(key, None)).unwrap();
+            let transcript = state
+                .rooms
+                .read(|store| store.transcript(key, None))
+                .unwrap();
             assert!(transcript.iter().all(|row| {
                 row.kind == RoomMessageKind::System && row.body.contains("\"outcome\":\"refused\"")
             }));
-            assert!(with_rooms(&state, |store| store.pending_outbox(key))
+            assert!(state
+                .rooms
+                .read(|store| store.pending_outbox(key))
                 .unwrap()
                 .is_empty());
         }
@@ -9959,7 +10129,7 @@ mod tests {
 
     fn create_mention_room(state: &AppState, key: &RoomKey) {
         let workspace = canonical_test_workspace(state.runtime.config_dir());
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .create_in_workspace(
                     key.clone(),
@@ -9976,7 +10146,7 @@ mod tests {
     }
 
     fn create_plain_room(state: &AppState, key: &RoomKey) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), key.as_str(), None, Utc::now())
                 .expect("room fixture");
@@ -10002,7 +10172,7 @@ mod tests {
         kind: RoomParticipantKind,
         display_name: &str,
     ) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .add_participant(
                     key,
@@ -10290,7 +10460,9 @@ mod tests {
             ActivationPolicy::Mention,
             ContextPolicy::InvocationOnly,
         );
-        let authority_seq = with_rooms(&state, |store| store.transcript(&convene, None))
+        let authority_seq = state
+            .rooms
+            .read(|store| store.transcript(&convene, None))
             .unwrap()
             .last()
             .expect("authority audit")
@@ -10525,7 +10697,7 @@ mod tests {
         for key in [&open, &closed, &call] {
             create_plain_room(&state, key);
         }
-        with_rooms(&state, |store| store.close(&closed)).unwrap();
+        state.rooms.write(|store| store.close(&closed)).unwrap();
 
         let mut invalid = HeaderMap::new();
         invalid.insert("last-event-id", "not-a-number".parse().unwrap());
@@ -10673,7 +10845,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let room = with_rooms(&state, |store| store.get(&key))
+        let room = state
+            .rooms
+            .read(|store| store.get(&key))
             .expect("room lookup")
             .expect("room exists");
         assert!(
@@ -10721,11 +10895,9 @@ mod tests {
 
     #[test]
     fn client_artifact_author_guard_serializes_roster_replacement() {
-        let rooms = Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let key = RoomKey::new("artifact-roster-race");
-        with_rooms_handle(&rooms, |store| {
+        rooms.write(|store| {
             store.create(key.clone(), "Race", None, Utc::now()).unwrap();
             store
                 .add_participant(
@@ -10745,12 +10917,9 @@ mod tests {
         let mut replacement = None;
         let artifact = with_client_artifact_author(&rooms, &key, "author", |store| {
             replacement = Some(std::thread::spawn(move || {
-                assert!(matches!(
-                    competing_rooms.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                ));
+                assert!(competing_rooms.is_busy());
                 started_tx.send(()).unwrap();
-                with_rooms_handle(&competing_rooms, |store| {
+                competing_rooms.write(|store| {
                     store
                         .remove_participant(&competing_key, "author", Utc::now())
                         .unwrap();
@@ -10937,7 +11106,9 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], json!("forged_participant_kind"));
-        let room = with_rooms(&state, |store| store.get(&key))
+        let room = state
+            .rooms
+            .read(|store| store.get(&key))
             .expect("room lookup")
             .expect("room exists");
         assert!(
@@ -11004,7 +11175,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let room = with_rooms(&state, |store| store.get(&key))
+        let room = state
+            .rooms
+            .read(|store| store.get(&key))
             .expect("room lookup")
             .expect("room exists");
         assert_eq!(room.room.participants.len(), 1);
@@ -11096,20 +11269,24 @@ mod tests {
             body["error"],
             json!("no agent \"phantom\" under agents root")
         );
-        let room = with_rooms(&state, |store| store.get(&key))
+        let room = state
+            .rooms
+            .read(|store| store.get(&key))
             .expect("room lookup")
             .expect("room exists");
         assert!(room.room.participants.is_empty());
 
         // A shared room gives the same answer.
         let shared = RoomKey::new("missing-register");
-        with_rooms(&state, |store| {
-            let human = "11111111-1111-4111-8111-111111111111";
-            store.create(shared.clone(), "Shared", None, Utc::now())?;
-            store.install_room_credential(&shared, "private-bearer", human)?;
-            store.update_room_access_safe(&shared, Some(RoomAccessState::Live), None, None)
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                let human = "11111111-1111-4111-8111-111111111111";
+                store.create(shared.clone(), "Shared", None, Utc::now())?;
+                store.install_room_credential(&shared, "private-bearer", human)?;
+                store.update_room_access_safe(&shared, Some(RoomAccessState::Live), None, None)
+            })
+            .unwrap();
         let (status, Json(refusal)) = room_register_agents(
             State(state),
             Path(shared.as_str().to_string()),
@@ -11140,7 +11317,7 @@ mod tests {
         let key = RoomKey::new("legacy-phantom");
         create_mention_room(&state, &key);
         join_human(&state, &key);
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .add_participant(
                     &key,
@@ -11175,8 +11352,10 @@ mod tests {
         assert!(state.requests.read().await.is_empty());
         assert!(wait_for_turn_capture("phantom").await.is_none());
         assert!(state.runtime.list_sessions(None).unwrap().is_empty());
-        let transcript =
-            with_rooms(&state, |store| store.transcript(&key, None)).expect("transcript");
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .expect("transcript");
         let refusals: Vec<Value> = transcript
             .iter()
             .filter(|message| {
@@ -11260,8 +11439,10 @@ mod tests {
         ));
         assert!(state.requests.read().await.is_empty());
         assert!(state.runtime.list_sessions(None).unwrap().is_empty());
-        let transcript =
-            with_rooms(&state, |store| store.transcript(&key, None)).expect("transcript");
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .expect("transcript");
         let row = transcript
             .iter()
             .find(|m| m.body == "@human build finished")
@@ -11283,7 +11464,10 @@ mod tests {
             join_service(&state, &key, "svc9", Some("human")).await,
             StatusCode::CONFLICT
         );
-        let roster = with_rooms(&state, |store| store.room_participants(&key)).expect("roster");
+        let roster = state
+            .rooms
+            .read(|store| store.room_participants(&key))
+            .expect("roster");
         assert_eq!(
             roster
                 .iter()
@@ -11557,7 +11741,10 @@ env = { FIXTURE = "1" }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let run = loop {
-            let runs = with_rooms(&state, |store| store.room_agent_runs(&key, 10)).unwrap();
+            let runs = state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
+                .unwrap();
             if let Some(run) = runs.into_iter().find(|r| r.state.is_terminal()) {
                 break run;
             }
@@ -11576,7 +11763,9 @@ env = { FIXTURE = "1" }
         );
         assert_eq!(run.state, ocean_core::RoomAgentRunState::Done, "{run:?}");
         let reply_seq = run.reply_seq.expect("done run links its reply");
-        let reply = with_rooms(&state, |store| store.transcript(&key, None))
+        let reply = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .into_iter()
             .find(|m| m.seq == reply_seq)
@@ -11585,7 +11774,9 @@ env = { FIXTURE = "1" }
         assert_eq!(reply.thread_parent_seq, Some(trigger_seq));
         assert!(run.summary.is_some());
         assert_eq!(
-            with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+            state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
                 .unwrap()
                 .len(),
             1,
@@ -11717,7 +11908,10 @@ env = { FIXTURE = "1" }
             person_required: false,
             details: Vec::new(),
         });
-        with_rooms(state, |store| store.put_room_agent_run(run)).unwrap();
+        state
+            .rooms
+            .write(|store| store.put_room_agent_run(run))
+            .unwrap();
     }
 
     #[tokio::test]
@@ -11751,7 +11945,9 @@ env = { FIXTURE = "1" }
         )
         .expect("durable run");
         let token = tracker.mint_decision_token();
-        let mut run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let mut run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
@@ -11995,18 +12191,20 @@ env = { FIXTURE = "1" }
         )
         .await
         .unwrap();
-        with_rooms(&state, |store| {
-            store.put_room_agent_settings(
-                &key,
-                "guarded",
-                &RoomAgentSettings {
-                    model: Some("new-model".into()),
-                    instructions: Some("next turn".into()),
-                    schedule: None,
-                },
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.put_room_agent_settings(
+                    &key,
+                    "guarded",
+                    &RoomAgentSettings {
+                        model: Some("new-model".into()),
+                        instructions: Some("next turn".into()),
+                        schedule: None,
+                    },
+                )
+            })
+            .unwrap();
         let control = room_agent_authority::apply_admission_to_control(
             ocean_agent::PromptControl::yolo(false),
             &admission,
@@ -12018,7 +12216,9 @@ env = { FIXTURE = "1" }
             "changed settings cannot register against an older admitted snapshot"
         );
         let session_id = authorized_room_agent_session_id(&key, "guarded", generation);
-        let trigger = with_rooms(&state, |store| store.transcript(&key, None))
+        let trigger = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .last()
             .unwrap()
@@ -12036,7 +12236,10 @@ env = { FIXTURE = "1" }
             )
             .expect("durable run"),
         ));
-        let baseline = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let baseline = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         for cancelled in [false, true] {
             let cancel = CancellationToken::new();
             let mut scoped = admission.clone();
@@ -12062,7 +12265,10 @@ env = { FIXTURE = "1" }
                 .await
                 .is_err());
             assert_eq!(
-                with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.transcript(&key, None))
+                    .unwrap(),
                 baseline
             );
         }
@@ -12071,7 +12277,10 @@ env = { FIXTURE = "1" }
     async fn wait_for_runs(state: &AppState, key: &RoomKey, n: usize) -> Vec<RoomAgentRun> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let runs = with_rooms(state, |store| store.room_agent_runs(key, 10)).unwrap();
+            let runs = state
+                .rooms
+                .read(|store| store.room_agent_runs(key, 10))
+                .unwrap();
             if runs.len() >= n && runs.iter().all(|r| r.state.is_terminal()) {
                 return runs;
             }
@@ -12247,7 +12456,10 @@ env = { FIXTURE = "1" }
         // Park the run exactly as `room_ask` does, then answer in its thread.
         let mut parked = first.clone();
         parked.state = ocean_core::RoomAgentRunState::AwaitingReply;
-        with_rooms(&state, |store| store.put_room_agent_run(&parked)).unwrap();
+        state
+            .rooms
+            .write(|store| store.put_room_agent_run(&parked))
+            .unwrap();
         let (status, body) = room_post_message(
             State(state.clone()),
             Path(key.as_str().to_string()),
@@ -12341,13 +12553,17 @@ env = { FIXTURE = "1" }
         .expect("durable run");
         tracker.awaiting_reply("Which colour?", None).unwrap();
         drop(tracker);
-        let parked_id = with_rooms(&state, |store| store.parked_room_agent_runs(&key, root))
+        let parked_id = state
+            .rooms
+            .read(|store| store.parked_room_agent_runs(&key, root))
             .unwrap()
             .pop()
             .expect("parked run")
             .run_id;
         let run = |id: &str| {
-            with_rooms(&state, |store| store.room_agent_run(id))
+            state
+                .rooms
+                .read(|store| store.room_agent_run(id))
                 .unwrap()
                 .unwrap()
         };
@@ -12365,7 +12581,9 @@ env = { FIXTURE = "1" }
             )
         };
         let run_count = || {
-            with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+            state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
                 .unwrap()
                 .len()
         };
@@ -12382,7 +12600,9 @@ env = { FIXTURE = "1" }
         assert_eq!(after_refusal.answer_seq, None, "claim released");
         assert_eq!(run_count(), 1, "no successor");
         assert!(
-            with_rooms(&state, |store| store.transcript(&key, None))
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .iter()
                 .any(|row| row.body.contains("agent_package_not_found")),
@@ -12392,24 +12612,20 @@ env = { FIXTURE = "1" }
         // Another answer holds the claim (a concurrent reply in flight): this
         // reply is refused and starts nothing.
         write_agent_fixture(&agents_root, "asker", "model = \"fake-ok\"\n", None);
-        assert!(
-            with_rooms(&state, |store| store.claim_parked_room_agent_run(
-                &parked_id,
-                9_999,
-                Utc::now()
-            ))
+        assert!(state
+            .rooms
+            .write(|store| store.claim_parked_room_agent_run(&parked_id, 9_999, Utc::now()))
             .unwrap()
-            .is_some()
-        );
+            .is_some());
         let (status, _) = reply("green").await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(run(&parked_id).answer_seq, Some(9_999));
         assert_eq!(run_count(), 1, "the losing reply starts no successor");
-        with_rooms(&state, |store| {
-            store.settle_room_agent_run_answer(&parked_id, 9_999, false, Utc::now())
-        })
-        .unwrap()
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.settle_room_agent_run_answer(&parked_id, 9_999, false, Utc::now()))
+            .unwrap()
+            .unwrap();
 
         // The next answer resumes it exactly once and only then closes it.
         let (status, body) = reply("red").await;
@@ -12427,7 +12643,9 @@ env = { FIXTURE = "1" }
         let (status, _) = reply("red again").await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(
-            with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+            state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
                 .unwrap()
                 .len(),
             2
@@ -12495,13 +12713,17 @@ env = { FIXTURE = "1" }
         .expect("durable run");
         tracker.awaiting_reply("Which colour?", None).unwrap();
         drop(tracker);
-        let parked_id = with_rooms(&state, |store| store.parked_room_agent_runs(&key, root))
+        let parked_id = state
+            .rooms
+            .read(|store| store.parked_room_agent_runs(&key, root))
             .unwrap()
             .pop()
             .expect("parked run")
             .run_id;
         let run = |id: &str| {
-            with_rooms(&state, |store| store.room_agent_run(id))
+            state
+                .rooms
+                .read(|store| store.room_agent_run(id))
                 .unwrap()
                 .unwrap()
         };
@@ -12540,7 +12762,9 @@ env = { FIXTURE = "1" }
         assert!(released.state.is_parked(), "{released:?}");
         assert_eq!(released.answer_seq, None, "the dropped claim is released");
         assert_eq!(
-            with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+            state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
                 .unwrap()
                 .len(),
             1,
@@ -12579,7 +12803,7 @@ env = { FIXTURE = "1" }
                 display_name: "John".into(),
             })
             .unwrap();
-        *state.rooms.lock().unwrap() = store;
+        state.rooms.write(|rooms| *rooms = store);
         let conn = rusqlite::Connection::open(db_path).unwrap();
         let agents_root = tmp.path().join("agents");
         write_agent_fixture(&agents_root, "asker", "model = \"fake-ok\"\n", None);
@@ -12652,7 +12876,9 @@ env = { FIXTURE = "1" }
             result.is_err(),
             "admission must fail when the card cannot commit"
         );
-        assert!(with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .is_empty());
         // The finalizer settles the registered request without spawning execution.
@@ -12683,7 +12909,7 @@ env = { FIXTURE = "1" }
                 display_name: "John".into(),
             })
             .unwrap();
-        *state.rooms.lock().unwrap() = store;
+        state.rooms.write(|rooms| *rooms = store);
         let conn = rusqlite::Connection::open(db_path).unwrap();
         let agents_root = tmp.path().join("agents");
         write_agent_fixture(&agents_root, "asker", "model = \"fake-ok\"\n", None);
@@ -12768,19 +12994,25 @@ env = { FIXTURE = "1" }
             .unwrap_err()
             .contains("question posted, but could not park"));
         assert!(!tracker.lock().unwrap().is_parked());
-        let run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
         assert_eq!(run.state, ocean_core::RoomAgentRunState::Queued);
         assert_eq!(run.reply_seq, None);
-        assert!(with_rooms(&state, |store| store.transcript(&key, None))
+        assert!(state
+            .rooms
+            .read(|store| store.transcript(&key, None))
             .unwrap()
             .iter()
             .any(|row| row.body == "Which colour?"));
         conn.execute_batch("DROP TRIGGER reject_run_write").unwrap();
         tracker.lock().unwrap().posted_update("Store recovered");
-        let run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
@@ -12884,7 +13116,10 @@ env = { FIXTURE = "1" }
         // No await since the `Ok`: on this single-threaded runtime the turn
         // task has not been polled, yet its work card must already be durable,
         // because an answer settles its parked run `Done` on exactly this `Ok`.
-        let runs = with_rooms(&state, |store| store.room_agent_runs(&key, 10)).unwrap();
+        let runs = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
+            .unwrap();
         let card = runs
             .iter()
             .find(|r| r.agent_id == "asker" && r.trigger_seq == root)
@@ -12894,7 +13129,10 @@ env = { FIXTURE = "1" }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let runs = with_rooms(&state, |store| store.room_agent_runs(&key, 10)).unwrap();
+            let runs = state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
+                .unwrap();
             if runs.iter().all(|r| r.state.is_terminal()) {
                 assert_eq!(runs.len(), 1, "one card per turn");
                 break;
@@ -12972,7 +13210,10 @@ env = { FIXTURE = "1" }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let run = loop {
-            let runs = with_rooms(&state, |store| store.room_agent_runs(&key, 10)).unwrap();
+            let runs = state
+                .rooms
+                .read(|store| store.room_agent_runs(&key, 10))
+                .unwrap();
             if let Some(run) = runs.into_iter().find(|r| r.state.is_terminal()) {
                 break run;
             }
@@ -13049,7 +13290,9 @@ env = { FIXTURE = "1" }
             .await
             .unwrap()
             .unwrap();
-        let run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
@@ -13070,7 +13313,9 @@ env = { FIXTURE = "1" }
         .unwrap();
         drop(sink);
         crate::room_agent_runs::watch_runtime_events(tracker, events).await;
-        let run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
@@ -13132,7 +13377,9 @@ env = { FIXTURE = "1" }
         }
         drop(sink);
         crate::room_agent_runs::watch_runtime_events(tracker.clone(), events).await;
-        let run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
@@ -13151,7 +13398,9 @@ env = { FIXTURE = "1" }
         .unwrap();
         drop(sink);
         crate::room_agent_runs::watch_runtime_events(tracker, events).await;
-        let run = with_rooms(&state, |store| store.room_agent_runs(&key, 10))
+        let run = state
+            .rooms
+            .read(|store| store.room_agent_runs(&key, 10))
             .unwrap()
             .pop()
             .unwrap();
@@ -13180,22 +13429,26 @@ env = { FIXTURE = "1" }
         )
         .expect("durable run");
         tracker.awaiting_reply("Which colour?", Some(2)).unwrap();
-        let run_id = with_rooms(&state, |store| store.parked_room_agent_runs(&key, 1))
+        let run_id = state
+            .rooms
+            .read(|store| store.parked_room_agent_runs(&key, 1))
             .unwrap()
             .pop()
             .expect("parked run")
             .run_id;
         let stored = || {
-            with_rooms(&state, |store| store.room_agent_run(&run_id))
+            state
+                .rooms
+                .read(|store| store.room_agent_run(&run_id))
                 .unwrap()
                 .unwrap()
         };
         let claim = |seq: u64| {
-            with_rooms(&state, |store| {
-                store.claim_parked_room_agent_run(&run_id, seq, Utc::now())
-            })
-            .unwrap()
-            .is_some()
+            state
+                .rooms
+                .write(|store| store.claim_parked_room_agent_run(&run_id, seq, Utc::now()))
+                .unwrap()
+                .is_some()
         };
         assert!(claim(3), "the answer claims the parked run");
 
@@ -13206,11 +13459,11 @@ env = { FIXTURE = "1" }
         assert!(!claim(4), "a second answer cannot claim the run");
 
         // The answer's successor closes it; late writes cannot reopen it.
-        with_rooms(&state, |store| {
-            store.settle_room_agent_run_answer(&run_id, 3, true, Utc::now())
-        })
-        .unwrap()
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.settle_room_agent_run_answer(&run_id, 3, true, Utc::now()))
+            .unwrap()
+            .unwrap();
         tracker.posted_update("late line");
         tracker.finish_failed("turn_failed");
         tracker.finish_cancelled();
@@ -13224,7 +13477,7 @@ env = { FIXTURE = "1" }
     use std::time::Duration;
 
     fn seed_access(state: &AppState, key: &RoomKey, access: RoomAccessProjection) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), key.as_str(), None, Utc::now())
                 .expect("room fixture");
@@ -13282,7 +13535,7 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::TempDir::new().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("s2-snap-closed");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "Closed", None, Utc::now())
                 .expect("create");
@@ -13316,7 +13569,7 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::TempDir::new().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("s2-get-closed");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "ClosedGet", None, Utc::now())
                 .expect("create");
@@ -13369,11 +13622,10 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = fake_convene_state(&tmp);
         let path = tmp.path().join("rooms.db");
-        state.rooms = Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open(&path).expect("file-backed store"),
-        ));
+        state.rooms =
+            Rooms::new(ocean_store::SqliteRoomStore::open(&path).expect("file-backed store"));
         let key = RoomKey::new("alias-readback");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "Alias Readback", None, Utc::now())
                 .expect("create room");
@@ -13430,9 +13682,7 @@ env = { FIXTURE = "1" }
 
         // Reopen the durable DB through a new connection before exercising all
         // read handlers, matching the reconnect path the alias serves.
-        state.rooms = Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open(&path).expect("reopen store"),
-        ));
+        state.rooms = Rooms::new(ocean_store::SqliteRoomStore::open(&path).expect("reopen store"));
         // Team-platform P2: local human joins and posts are authored as the
         // daemon owner, so the retired-identity refusal is exercised by a
         // daemon whose owner is the retired placeholder.
@@ -13532,7 +13782,7 @@ env = { FIXTURE = "1" }
         }
 
         let route_placeholder = "web-18c11f5d551e63f8";
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .add_participant(
                     &key,
@@ -13581,7 +13831,7 @@ env = { FIXTURE = "1" }
         assert_eq!(replay["alias"]["to"], "smaths");
 
         let plain = RoomKey::new("no-aliases");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(plain.clone(), "No Aliases", None, Utc::now())
                 .expect("create no-alias room");
@@ -13596,7 +13846,7 @@ env = { FIXTURE = "1" }
         assert_eq!(empty["aliases_truncated"], false);
 
         let crowded = RoomKey::new("many-aliases");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(crowded.clone(), "Many Aliases", None, Utc::now())
                 .expect("create alias-heavy room");
@@ -13829,7 +14079,7 @@ env = { FIXTURE = "1" }
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("s2-retry-local");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "Local", None, Utc::now())
                 .expect("create");
@@ -14248,7 +14498,7 @@ env = { FIXTURE = "1" }
         let hints = state.room_access_wakes.subscribe();
 
         // Store durable seq=42.
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .replace_room_access(
                     &key,
@@ -14749,7 +14999,7 @@ env = { FIXTURE = "1" }
             let tmp = tempfile::TempDir::new().unwrap();
             let state = fake_convene_state(&tmp);
             let key = RoomKey::new("s2-nw-409");
-            with_rooms(&state, |store| {
+            state.rooms.write(|store| {
                 store
                     .create(key.clone(), "Local", None, Utc::now())
                     .expect("create");
@@ -14972,10 +15222,10 @@ env = { FIXTURE = "1" }
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let key = RoomKey::new("close-route-room");
         seed_owner(&state, "alice", "Alice");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Close Route", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Close Route", None, Utc::now()))
+            .unwrap();
         let (status, _) = room_join(
             State(state.clone()),
             Path(key.as_str().to_string()),
@@ -15154,33 +15404,37 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::tempdir().unwrap();
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let key = RoomKey::new("close-refusal-room");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Close Refusals", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Close Refusals", None, Utc::now()))
+            .unwrap();
         // The Agent goes on through the store rather than through `room_join`:
         // that route resolves an Agent name against a real folder-agent
         // definition and there is none here. The roster row is all this test
         // needs — the forged-closer gate reads the participant's KIND.
-        with_rooms(&state, |store| {
-            for participant in [
-                RoomParticipant {
-                    id: "alice".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Alice".into(),
-                },
-                RoomParticipant {
-                    id: "researcher".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Researcher".into(),
-                },
-            ] {
-                store.add_participant(&key, participant, Utc::now())?;
-            }
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
-        let rows_before = with_rooms(&state, |store| store.get(&key))
+        state
+            .rooms
+            .write(|store| {
+                for participant in [
+                    RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    },
+                    RoomParticipant {
+                        id: "researcher".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Researcher".into(),
+                    },
+                ] {
+                    store.add_participant(&key, participant, Utc::now())?;
+                }
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
+        let rows_before = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .expect("open room")
             .transcript
@@ -15224,7 +15478,9 @@ env = { FIXTURE = "1" }
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         // Still open, and not one extra transcript row from three refusals.
-        let record = with_rooms(&state, |store| store.get(&key))
+        let record = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .expect("room is still open after three refused closes");
         assert_eq!(record.transcript.len(), rows_before);
@@ -15267,10 +15523,10 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::tempdir().unwrap();
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let key = RoomKey::new("tail-close-gap-room");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Tail Close Gap", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Tail Close Gap", None, Utc::now()))
+            .unwrap();
         join_participant(&state, &key, "alice", RoomParticipantKind::Human, "Alice");
 
         // The tail has replayed everything up to the join row...
@@ -15317,10 +15573,10 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::tempdir().unwrap();
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let key = RoomKey::new("tail-close-room");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Tail Close", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(key.clone(), "Tail Close", None, Utc::now()))
+            .unwrap();
         join_participant(&state, &key, "alice", RoomParticipantKind::Human, "Alice");
 
         let hints = state.room_wakes.subscribe();
@@ -15449,19 +15705,21 @@ env = { FIXTURE = "1" }
         std::env::set_var("OCEAN_AGENTS_DIR", &agents);
         create_mention_room(state, key);
         join_human(state, key);
-        with_rooms(state, |store| {
-            store.add_agent_participant_with_owner(
-                key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                "human",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.add_agent_participant_with_owner(
+                    key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    "human",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         authorize_room_agent_fixture(
             state,
             key,
@@ -15551,7 +15809,9 @@ env = { FIXTURE = "1" }
             state.requests.read().await[&queued.request_id].status.state,
             RequestState::Completed
         );
-        assert!(with_rooms(&state, |store| store.get(&key))
+        assert!(state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .transcript
@@ -15611,7 +15871,9 @@ env = { FIXTURE = "1" }
         let session_id = queued.session_id;
         let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
         assert_eq!(detail.durable_turn.unwrap().request_id, request_id);
-        let before_abort = with_rooms(&state, |store| store.get(&key))
+        let before_abort = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .transcript;
@@ -15644,7 +15906,9 @@ env = { FIXTURE = "1" }
             .status
             .state
             .is_cancellable());
-        let after_abort = with_rooms(&state, |store| store.get(&key))
+        let after_abort = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .transcript;
@@ -15672,7 +15936,9 @@ env = { FIXTURE = "1" }
                         .is_some_and(|body| body["type"] == "room.agent.output")),
             "abort cannot publish normal/error output facts"
         );
-        let audit_count = with_rooms(&state, |store| store.get(&key))
+        let audit_count = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .transcript
@@ -15692,7 +15958,9 @@ env = { FIXTURE = "1" }
         .await;
         assert_eq!(state.turn_limiter.available_permits(), total);
         assert_eq!(
-            with_rooms(&state, |store| store.get(&key))
+            state
+                .rooms
+                .read(|store| store.get(&key))
                 .unwrap()
                 .unwrap()
                 .transcript
@@ -15800,7 +16068,9 @@ env = { FIXTURE = "1" }
             state.requests.read().await[&request_id].status.state,
             RequestState::Errored
         );
-        let rows = with_rooms(&state, |store| store.get(&key))
+        let rows = state
+            .rooms
+            .read(|store| store.get(&key))
             .unwrap()
             .unwrap()
             .transcript;
@@ -15912,20 +16182,22 @@ env = { FIXTURE = "1" }
             if cancelled_first {
                 saved.operation_cancel.cancel();
             } else {
-                with_rooms(&state, |store| {
-                    store.set_room_agent_binding_status(
-                        &key,
-                        "helper",
-                        ocean_store::SetAgentBindingStatusInput {
-                            status: ocean_store::AgentBindingStatus::Suspended,
-                            actor: "fixture-operator".into(),
-                            decision_id: "suspend-after-admission".into(),
-                            request_digest: "suspend-after-admission-digest".into(),
-                        },
-                        Utc::now(),
-                    )
-                })
-                .unwrap();
+                state
+                    .rooms
+                    .write(|store| {
+                        store.set_room_agent_binding_status(
+                            &key,
+                            "helper",
+                            ocean_store::SetAgentBindingStatusInput {
+                                status: ocean_store::AgentBindingStatus::Suspended,
+                                actor: "fixture-operator".into(),
+                                decision_id: "suspend-after-admission".into(),
+                                request_digest: "suspend-after-admission-digest".into(),
+                            },
+                            Utc::now(),
+                        )
+                    })
+                    .unwrap();
             }
             let request_id = Uuid::new_v4();
             let error = spawn_room_agent_turn(
@@ -15949,7 +16221,9 @@ env = { FIXTURE = "1" }
             assert!(saved.operation_cancel.is_cancelled());
             assert_eq!(state.turn_limiter.available_permits(), total);
             assert!(!state.requests.read().await.contains_key(&request_id));
-            assert!(!with_rooms(&state, |store| store.get(&key))
+            assert!(!state
+                .rooms
+                .read(|store| store.get(&key))
                 .unwrap()
                 .unwrap()
                 .transcript
@@ -15989,29 +16263,31 @@ env = { FIXTURE = "1" }
             let (baseline, permit) = admitted_execution_fixture(&state, &tmp, &key).await;
             drop(baseline);
             drop(permit);
-            with_rooms(&state, |store| {
-                store.put_room_profile(
-                    &key,
-                    ocean_store::PutRoomProfileInput {
-                        repos: vec![],
-                        tools: vec![],
-                        credential_slots: vec![ocean_store::CredentialSlot {
-                            name: "MODEL_KEY".into(),
-                            purpose: "fixture".into(),
-                            required,
-                            resolvers: vec!["env:OCEAN_FIXTURE_REQUIRED_SLOT".into()],
-                        }],
-                        default_resource_id: None,
-                        agent_defaults: Default::default(),
-                        agent_mention_convening: false,
-                        updated_by: "fixture-operator".into(),
-                        decision_id: "profile-fixture".into(),
-                        request_digest: "profile-fixture-digest".into(),
-                    },
-                    Utc::now(),
-                )
-            })
-            .unwrap();
+            state
+                .rooms
+                .write(|store| {
+                    store.put_room_profile(
+                        &key,
+                        ocean_store::PutRoomProfileInput {
+                            repos: vec![],
+                            tools: vec![],
+                            credential_slots: vec![ocean_store::CredentialSlot {
+                                name: "MODEL_KEY".into(),
+                                purpose: "fixture".into(),
+                                required,
+                                resolvers: vec!["env:OCEAN_FIXTURE_REQUIRED_SLOT".into()],
+                            }],
+                            default_resource_id: None,
+                            agent_defaults: Default::default(),
+                            agent_mention_convening: false,
+                            updated_by: "fixture-operator".into(),
+                            decision_id: "profile-fixture".into(),
+                            request_digest: "profile-fixture-digest".into(),
+                        },
+                        Utc::now(),
+                    )
+                })
+                .unwrap();
             let result = room_agent_authority::admit_room_agent(
                 &state,
                 &key,
@@ -16022,7 +16298,9 @@ env = { FIXTURE = "1" }
             .await;
             if required {
                 assert_eq!(result.unwrap_err().code(), "credential_slot_missing");
-                assert!(with_rooms(&state, |store| store.get(&key))
+                assert!(state
+                    .rooms
+                    .read(|store| store.get(&key))
                     .unwrap()
                     .unwrap()
                     .transcript
@@ -16081,7 +16359,9 @@ env = { FIXTURE = "1" }
             )
             .unwrap();
             assert_eq!(body, json!({"ok":false,"error":"invalid_workspace_root"}));
-            assert!(with_rooms(&state, |store| store.get(&RoomKey::new(&key)))
+            assert!(state
+                .rooms
+                .read(|store| store.get(&RoomKey::new(&key)))
                 .unwrap()
                 .is_none());
         }
@@ -16105,7 +16385,9 @@ env = { FIXTURE = "1" }
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::CREATED);
-            let stored = with_rooms(&state, |store| store.get(&RoomKey::new(key)))
+            let stored = state
+                .rooms
+                .read(|store| store.get(&RoomKey::new(key)))
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -16251,7 +16533,7 @@ env = { FIXTURE = "1" }
             RoomParticipantKind::Human,
             "Owner",
         );
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .bootstrap_local_room_agent(
                     &key,
@@ -16279,7 +16561,10 @@ env = { FIXTURE = "1" }
 
         // The ledger is untouched: this slice fixes the read, not the record, and
         // `crates/ocean-store/AGENTS.md` rules the audit rows records-not-prose.
-        let stored = with_rooms(&state, |store| store.transcript(&key, None)).expect("transcript");
+        let stored = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .expect("transcript");
         assert!(
             stored.iter().any(|message| {
                 message.kind == RoomMessageKind::System && message.body.contains(POISON_OWNER)
@@ -16502,19 +16787,21 @@ env = { FIXTURE = "1" }
         std::env::set_var("OCEAN_AGENTS_DIR", &agents);
         create_mention_room(&state, &key);
         join_human(&state, &key);
-        with_rooms(&state, |store| {
-            store.add_agent_participant_with_owner(
-                &key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                "human",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.add_agent_participant_with_owner(
+                    &key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    "human",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         authorize_room_agent_fixture(
             &state,
             &key,
@@ -16591,10 +16878,10 @@ env = { FIXTURE = "1" }
 
         // 2. The seeded row is in the authorized history page this turn's
         //    binding may read, exactly as posted.
-        let page = with_rooms(&state, |store| {
-            store.authorized_room_history_page(&key, "helper", 1, None, 25)
-        })
-        .unwrap();
+        let page = state
+            .rooms
+            .read(|store| store.authorized_room_history_page(&key, "helper", 1, None, 25))
+            .unwrap();
         let row = page
             .messages
             .iter()
@@ -16605,24 +16892,26 @@ env = { FIXTURE = "1" }
 
         // 3. A suspended binding loses that same page: authority is checked
         //    at read time, not only at admission.
-        with_rooms(&state, |store| {
-            store.set_room_agent_binding_status(
-                &key,
-                "helper",
-                ocean_store::SetAgentBindingStatusInput {
-                    status: ocean_store::AgentBindingStatus::Suspended,
-                    actor: "operator:fixture".into(),
-                    decision_id: "history-policy-suspend".into(),
-                    request_digest: "sha256:history-policy-suspend".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
-        assert!(with_rooms(&state, |store| {
-            store.authorized_room_history_page(&key, "helper", 1, None, 25)
-        })
-        .is_err());
+        state
+            .rooms
+            .write(|store| {
+                store.set_room_agent_binding_status(
+                    &key,
+                    "helper",
+                    ocean_store::SetAgentBindingStatusInput {
+                        status: ocean_store::AgentBindingStatus::Suspended,
+                        actor: "operator:fixture".into(),
+                        decision_id: "history-policy-suspend".into(),
+                        request_digest: "sha256:history-policy-suspend".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        assert!(state
+            .rooms
+            .read(|store| { store.authorized_room_history_page(&key, "helper", 1, None, 25) })
+            .is_err());
 
         clear_turn_captures();
         assert_eq!(state.turn_limiter.available_permits(), total);
@@ -16663,19 +16952,21 @@ env = { FIXTURE = "1" }
         std::env::set_var("OCEAN_AGENTS_DIR", &agents);
         create_mention_room(&state, &key);
         join_human(&state, &key);
-        with_rooms(&state, |store| {
-            store.add_agent_participant_with_owner(
-                &key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                "human",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.add_agent_participant_with_owner(
+                    &key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    "human",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         authorize_room_agent_fixture(
             &state,
             &key,
@@ -16745,28 +17036,30 @@ env = { FIXTURE = "1" }
 
         // The triggering mention is a reply in the FIRST thread.
         let root = root.expect("the first exchange is the thread root");
-        let trigger = with_rooms(&state, |store| {
-            store.append_message_threaded(
-                &key,
-                "human",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "@helper and what was question 0 about?",
-                Utc::now(),
-                Some(root),
-                None,
-            )
-        })
-        .expect("the mention is stored as a thread reply");
+        let trigger = state
+            .rooms
+            .write(|store| {
+                store.append_message_threaded(
+                    &key,
+                    "human",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "@helper and what was question 0 about?",
+                    Utc::now(),
+                    Some(root),
+                    None,
+                )
+            })
+            .expect("the mention is stored as a thread reply");
         publish_room_wake(&state, &key, &trigger);
         // The transcript this turn inherits: every seeded exchange plus the
         // mention itself. The turn under test appends exactly four rows after
         // it (asserted below), so the post-terminal count proves no other
         // writer touched the room while the convene ran.
-        let rows_at_trigger = with_rooms(&state, |store| {
-            store.transcript(&key, None).map(|rows| rows.len())
-        })
-        .unwrap();
+        let rows_at_trigger = state
+            .rooms
+            .read(|store| store.transcript(&key, None).map(|rows| rows.len()))
+            .unwrap();
 
         let queued = spawn_room_agent_turn(
             state.clone(),
@@ -16809,7 +17102,7 @@ env = { FIXTURE = "1" }
         // admission audit lands first: registration writes it before the
         // footprint's notice is appended. Audits are identified by their
         // parsed `type`, never by a prefix of the stored body.
-        let after_trigger = with_rooms(&state, |store| {
+        let after_trigger = state.rooms.read(|store| {
             store
                 .transcript(&key, None)
                 .unwrap()
@@ -16875,10 +17168,10 @@ env = { FIXTURE = "1" }
                 && *reply_seq < *output_seq,
             "admission audit, notice, reply, output audit is the convene's write order: {after_trigger:?}"
         );
-        let rows_after_turn = with_rooms(&state, |store| {
-            store.transcript(&key, None).map(|rows| rows.len())
-        })
-        .unwrap();
+        let rows_after_turn = state
+            .rooms
+            .read(|store| store.transcript(&key, None).map(|rows| rows.len()))
+            .unwrap();
         assert_eq!(
             rows_after_turn,
             rows_at_trigger + 4,

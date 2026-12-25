@@ -486,7 +486,7 @@ The pictures of one request may have 15 MB together, and 5 MB through a login hu
 
 Six SQLite databases and the files of rooms live beside the sessions:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
+- `rooms.db` — persistent room store (`RoomWriter`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 - `memory.sqlite` — what agents remember.

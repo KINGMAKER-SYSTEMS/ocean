@@ -37,8 +37,6 @@ use ocean_core::{
     NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
-// Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
-// scope on `SqliteRoomStore` for the persistent-room handlers (OCEAN-107).
 use ocean_store::{RoomStore, StopMessages};
 use serde_json::{json, Value};
 use tokio::{
@@ -243,6 +241,7 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+mod rooms;
 /// `GET /v1/running`: the turns that run now, and what needs a person.
 mod running;
 #[cfg(test)]
@@ -339,8 +338,7 @@ use persistent_rooms::{
     room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
     room_patch_read_cursor, room_post_message_route, room_redeem_invite, room_register_agents,
     room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
-    run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
-    RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
+    run_federated_trigger_dispatcher, RoomAccessWakeBus, RoomReadCursorWakeBus, RoomWakeBus,
 };
 use project_registry::{
     canonical_git_common_dir, discover_project_worktrees, project_create, project_delete,
@@ -357,6 +355,7 @@ use request_control::{
     PermissionWaiter, RequestRegistry,
 };
 use room_federation::FederationSupervisor;
+use rooms::Rooms;
 use session_messages::MessageClaim;
 use slack_canvas_fulfillment::{
     canvas_fulfillment_get, canvas_fulfillment_post, gc_canvas_fulfillments, CanvasFulfillmentStore,
@@ -434,13 +433,9 @@ struct AppState {
     /// observability deck survives a refresh (OCEAN-58). Convergence is still
     /// decided only by the per-council `QuorumEngine`; this only mirrors it.
     longhouse: LonghouseRegistryHandle,
-    /// Persistent Room lifecycle store (OCEAN-65 / OCEAN-107): durable room
-    /// entities (roster + transcript + trigger policy), backed by
-    /// `ocean_store::SqliteRoomStore` (OCEAN-86) so rooms and transcripts survive
-    /// daemon restarts. Held behind a std `Mutex` like the longhouse registry —
-    /// the guard is always dropped before any `await`, and every store method is
-    /// synchronous, so a std `Mutex` is correct and never blocks the scheduler.
-    rooms: RoomStoreHandle,
+    /// Durable rooms (OCEAN-65 / OCEAN-107): roster, transcript and trigger policy
+    /// survive daemon restarts.
+    rooms: Rooms,
     /// Captured local operator authority; cookies/roster/YOLO never substitute.
     room_operator: Arc<room_operator::OperatorIdentity>,
     /// In-memory record of provider OAuth login attempts for the
@@ -593,7 +588,7 @@ struct AppState {
 type LonghouseRegistryHandle = Arc<Mutex<ocean_longhouse::LonghouseRegistry>>;
 /// Shared handle to the daemon's **persisted** Longhouse title registry
 /// (OCEAN-246/272): the durable, salt+hash-verifier store of firekeeper/validator
-/// titles. Held behind a std `Mutex` exactly like [`RoomStoreHandle`] — every
+/// titles. Held behind a std `Mutex` — every
 /// method is synchronous and the guard is dropped before any `await`. SQLite work
 /// still runs on the handler thread while the guard is held; moving it to a
 /// blocking pool is a separate behavior/concurrency change. This is what makes
@@ -1361,7 +1356,7 @@ async fn serve() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating rooms DB directory {}", parent.display()))?;
     }
-    let mut room_store = ocean_store::SqliteRoomStore::open(&rooms_db_path)
+    let mut room_store = ocean_store::RoomWriter::open(&rooms_db_path)
         .with_context(|| format!("opening rooms DB at {}", rooms_db_path.display()))?;
     // Team-platform P3: agent-run cards whose turn died with the previous
     // daemon end as Failed instead of spinning forever.
@@ -1475,7 +1470,7 @@ async fn serve() -> anyhow::Result<()> {
         "room maintenance configured"
     );
 
-    let rooms = Arc::new(Mutex::new(room_store));
+    let rooms = Rooms::new(room_store);
     let room_wakes = RoomWakeBus::default();
     let room_access_wakes = RoomAccessWakeBus::default();
     let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
@@ -2890,7 +2885,7 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
     );
     let rooms = state.rooms.clone();
     let projection = tokio::task::spawn_blocking(move || {
-        with_rooms_handle(&rooms, |store| store.room_metrics_projection().ok())
+        rooms.read(|store| store.room_metrics_projection().ok())
     })
     .await
     .ok()
@@ -5253,10 +5248,10 @@ impl PersistJob {
     /// just keeps appending), so it neither retries nor counts as a drop.
     fn run_once(
         &self,
-        rooms: &RoomStoreHandle,
+        rooms: &Rooms,
         now: DateTime<Utc>,
     ) -> std::result::Result<(), ocean_store::RoomStoreError> {
-        with_rooms_handle(rooms, |store| match self {
+        rooms.write(|store| match self {
             PersistJob::CreateRoom { room_key } => {
                 let key = RoomKey::new(room_key.as_str());
                 match store.create(key, "Call transcript", None, now) {
@@ -5365,7 +5360,7 @@ async fn persist_retry_with<R, S, F>(
 /// (a retried row is "written when it landed"). Runs OFF the hot path — a spawned
 /// task in the daemon, or inline only where there's no runtime (unit tests).
 async fn persist_retry_loop(
-    rooms: RoomStoreHandle,
+    rooms: Rooms,
     job: PersistJob,
     failures: Arc<std::sync::atomic::AtomicU64>,
     attempts_used: u32,
@@ -5495,7 +5490,7 @@ struct BusSink {
     suppress_started: bool,
     /// When set, call events are mirrored into this durable room store under
     /// [`Self::room_key`]. `None` = bus-only (no persistence).
-    rooms: Option<RoomStoreHandle>,
+    rooms: Option<Rooms>,
     /// The persistent room key (`call:<uuid>`) the transcript lands under. Filled
     /// from the first `CallStarted.room_id` so the sink writes to the same room the
     /// orchestrator announced. Empty until the call starts.
@@ -5531,7 +5526,7 @@ impl BusSink {
     /// `/health` total (OCEAN-255). Test-gated to keep the release binary
     /// warning-free now that production always shares the counter.
     #[cfg(test)]
-    fn with_persistence(events: EventBus, rooms: RoomStoreHandle) -> Self {
+    fn with_persistence(events: EventBus, rooms: Rooms) -> Self {
         Self {
             events,
             suppress_started: false,
@@ -5547,7 +5542,7 @@ impl BusSink {
     /// sinks share the `Arc`, so every clone of this call's sink counts together.
     fn with_persistence_counter(
         events: EventBus,
-        rooms: RoomStoreHandle,
+        rooms: Rooms,
         persist_failures: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
@@ -5659,7 +5654,7 @@ impl BusSink {
     /// place with no runtime is offline unit tests; there we fall back to a
     /// synchronous bounded retry (still fast — tens of ms — and the live emit has
     /// already happened, so correctness/observability still hold).
-    fn dispatch_retry(&self, rooms: RoomStoreHandle, job: PersistJob) {
+    fn dispatch_retry(&self, rooms: Rooms, job: PersistJob) {
         let failures = self.persist_failures.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -12200,9 +12195,7 @@ mod tests {
         use ocean_call::EventSink;
         let events = EventBus::new(16);
         let mut rx = events.subscribe();
-        let rooms = Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
+        let rooms = Rooms::new(ocean_store::SqliteRoomStore::open_in_memory().unwrap());
         let mut sink = BusSink::with_persistence(events, rooms.clone());
         sink.suppress_started = true;
         sink.emit(OceanEvent::CallStarted {
@@ -12212,9 +12205,7 @@ mod tests {
         });
         assert_eq!(sink.room_key, "call:test");
         assert!(rooms
-            .lock()
-            .unwrap()
-            .get(&RoomKey::new("call:test"))
+            .read(|store| store.get(&RoomKey::new("call:test")))
             .unwrap()
             .is_some());
         assert!(rx.try_recv().is_err());
@@ -16815,7 +16806,7 @@ mod tests {
                 .find("\n}\n\n/// Extract `@id` mentions")
                 .unwrap()
                 + start];
-        let author = body.find("let append = with_rooms(&state").unwrap();
+        let author = body.find("let append = state.rooms.write(").unwrap();
         let wake = body.find("publish_room_wake(&state, &key, &msg)").unwrap();
         let admission = body
             .find("room_agent_authority::admit_room_agent(")
@@ -17024,13 +17015,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         // Team-platform P2: the human join/post below is authored as the owner.
-        with_rooms(&state, |store| {
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: "alice".into(),
-                display_name: "Alice".into(),
+        state
+            .rooms
+            .write(|store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "alice".into(),
+                    display_name: "Alice".into(),
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
         let app = room_routes().with_state(state);
 
         let (status, content_type, raw) = persistent_room_http_request(
@@ -17379,42 +17372,6 @@ mod tests {
         );
     }
 
-    /// Both room-lock adapters deliberately recover `PoisonError` rather than
-    /// making a prior panic permanently disable HTTP, call persistence, and
-    /// LiveKit authorization. One poisoned handle must remain usable through
-    /// both entry points.
-    #[tokio::test]
-    async fn room_store_helpers_recover_one_poisoned_handle() {
-        use ocean_store::RoomStore as _;
-
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
-        let tmp = tempfile::tempdir().unwrap();
-        let state = fake_convene_state(&tmp);
-        let rooms = state.rooms.clone();
-        let poison_target = rooms.clone();
-        let panicked = std::thread::spawn(move || {
-            let _guard = poison_target.lock().unwrap();
-            panic!("intentional room-store poison");
-        })
-        .join();
-        assert!(panicked.is_err());
-        assert!(rooms.is_poisoned());
-
-        let key = RoomKey::new("poison-recovery");
-        with_rooms_handle(&rooms, |store| {
-            store
-                .create(key.clone(), "Recovered", None, Utc::now())
-                .unwrap();
-        });
-        let recovered = with_rooms(&state, |store| store.get(&key).unwrap());
-        assert_eq!(recovered.unwrap().room.name, "Recovered");
-        assert!(
-            rooms.is_poisoned(),
-            "recovery does not hide the prior panic"
-        );
-    }
-
     /// OCEAN-107: rooms + transcripts must survive a daemon restart. Open the
     /// SQLite store at a path, create a room and post a message, drop the store
     /// (simulating daemon shutdown), reopen at the same path, and assert the room
@@ -17460,12 +17417,9 @@ mod tests {
 
     // ---- OCEAN-170: call transcripts persisted to a room --------------------
 
-    /// Build a `RoomStoreHandle` over a temp-file SQLite store, matching the
-    /// daemon's `Arc<Mutex<SqliteRoomStore>>` so the call sink can write through.
-    fn room_handle(path: &std::path::Path) -> RoomStoreHandle {
-        Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open(path).unwrap(),
-        ))
+    /// `Rooms` over a temp-file SQLite store, as the call sink writes through it.
+    fn room_handle(path: &std::path::Path) -> Rooms {
+        Rooms::new(ocean_store::SqliteRoomStore::open(path).unwrap())
     }
 
     /// Drives the SAME orchestrator script `call_demo` runs (CallStarted →
@@ -17794,7 +17748,7 @@ mod tests {
     fn emit_keeps_live_rail_when_persist_fails_and_counts_drop() {
         use ocean_call::EventSink;
         let store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
-        let rooms: RoomStoreHandle = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let bus = EventBus::new(8);
         let mut rx = bus.subscribe(); // attach a live subscriber BEFORE emitting
         let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -17837,7 +17791,7 @@ mod tests {
     fn emit_happy_path_persists_with_no_drops() {
         use ocean_call::EventSink;
         let store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
-        let rooms: RoomStoreHandle = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut sink =
             BusSink::with_persistence_counter(EventBus::new(8), rooms.clone(), counter.clone());
@@ -17861,10 +17815,10 @@ mod tests {
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 0);
         // The row actually landed (room closed on end → read via audit view).
         let key = RoomKey::new(room);
-        let rec = {
-            let guard = rooms.lock().unwrap();
-            guard.get_including_closed(&key).unwrap().unwrap()
-        };
+        let rec = rooms
+            .read(|store| store.get_including_closed(&key))
+            .unwrap()
+            .unwrap();
         assert!(
             rec.transcript.iter().any(|m| m.body == "hello there"),
             "the final segment must have persisted on the happy path"
@@ -18317,7 +18271,7 @@ mod tests {
                 display_name: "John".into(),
             })
             .expect("seed owner");
-        let rooms = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let room_wakes = RoomWakeBus::default();
         let room_access_wakes = RoomAccessWakeBus::default();
         let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
@@ -22004,10 +21958,10 @@ esac
     async fn an_always_ask_call_nobody_answers_is_denied_after_ten_minutes() {
         let state = permission_test_state();
         let room = RoomKey::new("nobody-home");
-        with_rooms(&state, |store| {
-            store.create(room.clone(), "Nobody home", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(room.clone(), "Nobody home", None, Utc::now()))
+            .unwrap();
         let run = room_agent_runs::RunTracker::start(
             state.clone(),
             room,
@@ -22021,7 +21975,9 @@ esac
         .unwrap();
         let run_id = run.run_id().to_string();
         let card = || {
-            with_rooms(&state, |store| store.room_agent_run(&run_id))
+            state
+                .rooms
+                .read(|store| store.room_agent_run(&run_id))
                 .unwrap()
                 .unwrap()
                 .pending_permission
@@ -22777,61 +22733,66 @@ esac
         let package = crate::room_agent_authority::resolve_package(package_id)
             .expect("room-agent package fixture");
         let decision_id = uuid::Uuid::new_v4().to_string();
-        let (binding, created, _audit) = with_rooms(state, |store| {
-            let access = store.room_access(room)?;
-            let owner_member_id = if access.state == ocean_core::RoomAccessState::Local {
-                let owner_member_id = store
-                    .agent_owners(room)?
-                    .into_iter()
-                    .find_map(|(agent, owner, present)| {
-                        (agent == agent_member_id && present).then_some(owner)
-                    })
-                    .expect("local authority fixture requires a live recorded owner");
-                let participant = store
-                    .get(room)?
-                    .expect("local authority fixture room")
-                    .room
-                    .participants
-                    .into_iter()
-                    .find(|participant| participant.id == agent_member_id)
-                    .expect("local authority fixture agent participant");
-                store.bootstrap_local_room_agent(
+        let (binding, created, _audit) = state
+            .rooms
+            .write(|store| {
+                let access = store.room_access(room)?;
+                let owner_member_id = if access.state == ocean_core::RoomAccessState::Local {
+                    let owner_member_id = store
+                        .agent_owners(room)?
+                        .into_iter()
+                        .find_map(|(agent, owner, present)| {
+                            (agent == agent_member_id && present).then_some(owner)
+                        })
+                        .expect("local authority fixture requires a live recorded owner");
+                    let participant = store
+                        .get(room)?
+                        .expect("local authority fixture room")
+                        .room
+                        .participants
+                        .into_iter()
+                        .find(|participant| participant.id == agent_member_id)
+                        .expect("local authority fixture agent participant");
+                    store.bootstrap_local_room_agent(
+                        room,
+                        &owner_member_id,
+                        participant,
+                        &package.package_id,
+                        "fixture-operator",
+                        Utc::now(),
+                    )?;
+                    owner_member_id
+                } else {
+                    store
+                        .room_credential(room)?
+                        .expect("federated authority fixture credential")
+                        .local_human_member_id
+                };
+                store.authorize_room_agent(
                     room,
-                    &owner_member_id,
-                    participant,
-                    &package.package_id,
-                    "fixture-operator",
+                    ocean_store::AuthorizeAgentInput {
+                        agent_member_id: agent_member_id.to_string(),
+                        agent_package_id: package.package_id,
+                        agent_definition_digest: package.definition_digest,
+                        agent_definition_revision: package.definition_revision,
+                        display_name: package.display_name,
+                        owner_member_id,
+                        authorized_by: "fixture-operator".into(),
+                        activation_policy,
+                        context_policy,
+                        memory_scope: ocean_store::MemoryScope::None,
+                        requested_capabilities: package.requested_capabilities,
+                        room_capability_grants: grants
+                            .iter()
+                            .map(|grant| (*grant).into())
+                            .collect(),
+                        request_digest: format!("fixture:{decision_id}"),
+                        decision_id,
+                    },
                     Utc::now(),
-                )?;
-                owner_member_id
-            } else {
-                store
-                    .room_credential(room)?
-                    .expect("federated authority fixture credential")
-                    .local_human_member_id
-            };
-            store.authorize_room_agent(
-                room,
-                ocean_store::AuthorizeAgentInput {
-                    agent_member_id: agent_member_id.to_string(),
-                    agent_package_id: package.package_id,
-                    agent_definition_digest: package.definition_digest,
-                    agent_definition_revision: package.definition_revision,
-                    display_name: package.display_name,
-                    owner_member_id,
-                    authorized_by: "fixture-operator".into(),
-                    activation_policy,
-                    context_policy,
-                    memory_scope: ocean_store::MemoryScope::None,
-                    requested_capabilities: package.requested_capabilities,
-                    room_capability_grants: grants.iter().map(|grant| (*grant).into()).collect(),
-                    request_digest: format!("fixture:{decision_id}"),
-                    decision_id,
-                },
-                Utc::now(),
-            )
-        })
-        .expect("room-agent authority fixture");
+                )
+            })
+            .expect("room-agent authority fixture");
         assert!(created, "fixture authority must be a fresh binding");
         binding.generation
     }
@@ -22882,7 +22843,7 @@ esac
                 display_name: "John".into(),
             })
             .expect("seed owner");
-        let rooms = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let room_wakes = RoomWakeBus::default();
         let room_access_wakes = RoomAccessWakeBus::default();
         let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
@@ -24236,7 +24197,7 @@ esac
         let runtime = fake_runtime(tmp.path());
         let db_path = tmp.path().join("rooms.db");
         let store = ocean_store::SqliteRoomStore::open(&db_path).expect("file-backed store");
-        let rooms = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let room_wakes = RoomWakeBus::default();
         let room_access_wakes = RoomAccessWakeBus::default();
         let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
@@ -24310,7 +24271,9 @@ esac
         pred: impl Fn(&ocean_core::RoomMessage) -> bool,
     ) -> Option<ocean_core::RoomMessage> {
         for _ in 0..200 {
-            let found = with_rooms(state, |reg| reg.transcript(key, None))
+            let found = state
+                .rooms
+                .read(|reg| reg.transcript(key, None))
                 .unwrap_or_default()
                 .into_iter()
                 .find(&pred);
@@ -24438,7 +24401,7 @@ esac
 
         // Room with an agent participant `helper` and an on_mention policy.
         let key = RoomKey::new("convene-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create_in_workspace(
                 key.clone(),
                 "Convene Room",
@@ -24565,7 +24528,7 @@ esac
         // Admission is durably recorded before the legacy convene footprint.
         // The spawned turn may already have replied, but the authority, author,
         // admission, and legacy audit rows remain densely ordered.
-        let immediate = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let immediate = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert!(immediate.len() >= 7);
         let returned: ocean_core::RoomMessage =
             serde_json::from_value(returned_message.clone()).unwrap();
@@ -24694,7 +24657,7 @@ esac
 
         // A room BOUND to that same workspace, with an agent + on_mention policy.
         let key = RoomKey::new("bound-convene-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create_in_workspace(
                 key.clone(),
                 "Bound Convene Room",
@@ -24817,7 +24780,7 @@ esac
 
         // Plain `create` (no workspace_root) — the legacy path.
         let key = RoomKey::new("unbound-convene-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(
                 key.clone(),
                 "Unbound Convene Room",
@@ -24885,7 +24848,7 @@ esac
             state.requests.read().await.is_empty(),
             "an unbound Room must not register an agent request"
         );
-        let transcript = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let transcript = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert!(
             transcript
                 .iter()
@@ -24929,30 +24892,32 @@ esac
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
 
         let key = RoomKey::new("immutable-admission-audit");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Immutable Audit", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "john".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "John".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_agent_participant_with_owner(
-                &key,
-                RoomParticipant {
-                    id: "helper".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Helper".into(),
-                },
-                "john",
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Immutable Audit", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "john".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "John".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.add_agent_participant_with_owner(
+                    &key,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    "john",
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let generation = authorize_room_agent_fixture(
             &state,
             &key,
@@ -24973,20 +24938,22 @@ esac
         let admitted_operator = admission.operator_principal_id.clone();
         assert_eq!(admission.generation, generation);
 
-        let (newer, applied, _audit) = with_rooms(&state, |store| {
-            store.set_room_agent_binding_status(
-                &key,
-                "helper",
-                ocean_store::SetAgentBindingStatusInput {
-                    status: ocean_store::AgentBindingStatus::Suspended,
-                    actor: "newer-operator".into(),
-                    decision_id: "newer-decision".into(),
-                    request_digest: "newer-request".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let (newer, applied, _audit) = state
+            .rooms
+            .write(|store| {
+                store.set_room_agent_binding_status(
+                    &key,
+                    "helper",
+                    ocean_store::SetAgentBindingStatusInput {
+                        status: ocean_store::AgentBindingStatus::Suspended,
+                        actor: "newer-operator".into(),
+                        decision_id: "newer-decision".into(),
+                        request_digest: "newer-request".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         assert!(applied);
         assert_eq!(newer.generation, generation + 1);
 
@@ -24997,7 +24964,10 @@ esac
             "authority_changed_before_remote_enqueue",
         )
         .unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let audit: serde_json::Value =
             serde_json::from_str(&transcript.last().unwrap().body).unwrap();
         assert_eq!(audit["type"], "room.agent.admission");
@@ -25018,7 +24988,7 @@ esac
         let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
 
         let key = RoomKey::new("no-loop-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(
                 key.clone(),
                 "No Loop Room",
@@ -25066,7 +25036,7 @@ esac
             ),
             "agent-authored rows must emit no room_trigger event"
         );
-        let transcript = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let transcript = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert_eq!(transcript.len(), 2, "join + agent row, with no audit row");
         assert_eq!(transcript[1].seq, 1);
         assert_eq!(transcript[1].body, "done — cc @helper @other");
@@ -26394,7 +26364,7 @@ esac
             "PermissionPolicy",
             "AgentRuntime",
             "run_turn",
-            "with_rooms",
+            ".rooms.",
             "ocean_call",
             "LiveKit",
             "Router",
@@ -26522,7 +26492,7 @@ esac
                 display_name: "John".into(),
             })
             .expect("seed owner");
-        let rooms = Arc::new(Mutex::new(store));
+        let rooms = Rooms::new(store);
         let room_wakes = RoomWakeBus::default();
         let room_access_wakes = RoomAccessWakeBus::default();
         let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
@@ -28116,7 +28086,7 @@ esac
             "spawn_blocking",
             "PermissionPolicy",
             "run_turn",
-            "with_rooms",
+            ".rooms.",
             "ocean_call",
             "LiveKit",
         ] {
@@ -28833,7 +28803,7 @@ esac
         // Room whose only non-author participant is a HUMAN, plus an on_mention
         // policy. Mentioning the human must convene nobody.
         let key = RoomKey::new("no-agent-room");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(
                 key.clone(),
                 "No Agent Room",
@@ -28897,7 +28867,7 @@ esac
             ),
             "an unresolved/non-Agent policy match emits no room_trigger event"
         );
-        let transcript = with_rooms(&state, |reg| reg.transcript(&key, None)).unwrap();
+        let transcript = state.rooms.read(|reg| reg.transcript(&key, None)).unwrap();
         assert_eq!(
             transcript.len(),
             3,
@@ -28936,7 +28906,7 @@ esac
 
         // Author a room with one human participant and two transcript lines.
         let key = RoomKey::new("hydrate-me");
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(key.clone(), "Hydrate Me", None, Utc::now())
                 .unwrap();
             reg.add_participant(
@@ -29037,21 +29007,23 @@ esac
         )
         .encode()
         .unwrap();
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Board fixture", None, Utc::now())?;
-            for body in ["plain chat", &card] {
-                store.append_message(
-                    &key,
-                    "fixture",
-                    RoomParticipantKind::Human,
-                    RoomMessageKind::Message,
-                    body,
-                    Utc::now(),
-                )?;
-            }
-            Ok::<(), ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Board fixture", None, Utc::now())?;
+                for body in ["plain chat", &card] {
+                    store.append_message(
+                        &key,
+                        "fixture",
+                        RoomParticipantKind::Human,
+                        RoomMessageKind::Message,
+                        body,
+                        Utc::now(),
+                    )?;
+                }
+                Ok::<(), ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (status, Json(value)) =
             persistent_rooms::room_board(State(state.clone()), Path("board-fixture".into())).await;
         assert_eq!(status, StatusCode::OK);
@@ -29075,7 +29047,7 @@ esac
         // 25 chat lines (seq 0..=24) in one room.
         let key = RoomKey::new("pageable");
         let total: usize = 25;
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             reg.create(key.clone(), "Pageable", None, Utc::now())
                 .unwrap();
             for i in 0..total {
@@ -29173,23 +29145,25 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("long");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Long", None, Utc::now())?;
-            for n in 0..12 {
-                store.append_message_threaded(
-                    &key,
-                    "amy",
-                    RoomParticipantKind::Human,
-                    RoomMessageKind::Message,
-                    &format!("line {n}"),
-                    Utc::now(),
-                    matches!(n, 4 | 11).then_some(1),
-                    None,
-                )?;
-            }
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Long", None, Utc::now())?;
+                for n in 0..12 {
+                    store.append_message_threaded(
+                        &key,
+                        "amy",
+                        RoomParticipantKind::Human,
+                        RoomMessageKind::Message,
+                        &format!("line {n}"),
+                        Utc::now(),
+                        matches!(n, 4 | 11).then_some(1),
+                        None,
+                    )?;
+                }
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = room_routes().with_state(state.clone());
         let read = |path: String| {
             let app = app.clone();
@@ -29239,7 +29213,7 @@ esac
         assert_eq!(seqs(&whole), (0..12).collect::<Vec<_>>());
         assert_eq!(whole["room"]["name"], "Long");
 
-        with_rooms(&state, |store| store.close(&key)).unwrap();
+        state.rooms.write(|store| store.close(&key)).unwrap();
         let (status, frozen) = read("/snapshot?tail=true&limit=2".into()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(frozen["closed"], true);
@@ -29260,7 +29234,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let key = RoomKey::new("closed-audit");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), "Closed Audit", None, Utc::now())
                 .unwrap();
@@ -29475,7 +29449,7 @@ esac
         // thus the cursor) is deterministic.
         let total: usize = 12;
         let base = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        with_rooms(&state, |reg| {
+        state.rooms.write(|reg| {
             for i in 0..total {
                 let ts = base + chrono::Duration::seconds(i as i64);
                 reg.create(RoomKey::new(format!("room-{i:03}")), "R", None, ts)
@@ -32521,7 +32495,7 @@ esac
     /// Author an open `call:` room in `state`'s store so the gate-1 existence
     /// check passes for it (mirrors what `CallStarted` persistence does live).
     fn author_open_call_room(state: &AppState, room: &str) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(RoomKey::new(room), "Call transcript", None, Utc::now())
                 .expect("author call room");
@@ -32990,7 +32964,7 @@ esac
             let _guard = process_env_guard_async().await;
             permission_test_state()
         };
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             let remote = RoomKey::new("remote");
             for key in [RoomKey::new("local"), remote.clone()] {
                 store.create(key, "Room", None, Utc::now()).unwrap();
@@ -36795,25 +36769,27 @@ prunable gitdir file points to non-existent location
             },
         )
         .collect::<Vec<_>>();
-        with_rooms(&state, |store| {
-            store.create_in_workspace(
-                key.clone(),
-                "Sovereign consent",
-                Some(canonical_test_workspace(tmp.path())),
-                None,
-                Utc::now(),
-            )?;
-            store.install_room_credential(&key, "synthetic-private-bearer", local_human)?;
-            store.bind_room_agent(&key, own_agent, own_package, "synthetic-registration")?;
-            store.update_room_access_safe(
-                &key,
-                Some(ocean_core::RoomAccessState::Live),
-                Some(&members),
-                None,
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create_in_workspace(
+                    key.clone(),
+                    "Sovereign consent",
+                    Some(canonical_test_workspace(tmp.path())),
+                    None,
+                    Utc::now(),
+                )?;
+                store.install_room_credential(&key, "synthetic-private-bearer", local_human)?;
+                store.bind_room_agent(&key, own_agent, own_package, "synthetic-registration")?;
+                store.update_room_access_safe(
+                    &key,
+                    Some(ocean_core::RoomAccessState::Live),
+                    Some(&members),
+                    None,
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         (state, app, key)
@@ -36895,21 +36871,31 @@ prunable gitdir file points to non-existent location
             );
             // Even an erroneously available local package/binding cannot grant
             // custody over the other participant's roster Agent.
-            with_rooms(&state, |store| {
-                store.bind_room_agent(&room, foreign, foreign_package, "foreign-local-binding")?;
-                let mut members = store.room_access(&room)?.members;
-                members
-                    .iter_mut()
-                    .find(|m| m.member_id == foreign)
-                    .unwrap()
-                    .local_binding_available = Some(true);
-                store.update_room_access_safe(&room, None, Some(&members), None)
-            })
-            .unwrap();
+            state
+                .rooms
+                .write(|store| {
+                    store.bind_room_agent(
+                        &room,
+                        foreign,
+                        foreign_package,
+                        "foreign-local-binding",
+                    )?;
+                    let mut members = store.room_access(&room)?.members;
+                    members
+                        .iter_mut()
+                        .find(|m| m.member_id == foreign)
+                        .unwrap()
+                        .local_binding_available = Some(true);
+                    store.update_room_access_safe(&room, None, Some(&members), None)
+                })
+                .unwrap();
             let foreign_preview = sovereign_preview(app.clone(), foreign_package).await;
             assert_eq!(foreign_preview["agent_member_id"], foreign);
             assert_eq!(foreign_preview["owner_eligible"], false);
-            let transcript = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+            let transcript = state
+                .rooms
+                .read(|store| store.transcript(&room, None))
+                .unwrap();
             let own_digest = preview["definition_digest"].as_str().unwrap();
             for (agent, pkg, owner, digest, presented, expected_status, code) in [
                 (
@@ -36969,16 +36955,18 @@ prunable gitdir file points to non-existent location
                 .await;
                 assert_eq!(status, expected_status, "{code}");
                 assert_eq!(body, json!({"ok":false,"error":code}));
-                assert!(
-                    with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(with_rooms(&state, |s| s.room_agent_bindings(&room))
+                assert!(state
+                    .rooms
+                    .read(|s| s.room_agent_decision(&room, &decision))
+                    .unwrap()
+                    .is_none());
+                assert!(state
+                    .rooms
+                    .read(|s| s.room_agent_bindings(&room))
                     .unwrap()
                     .is_empty());
                 assert_eq!(
-                    with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                    state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                     transcript
                 );
                 assert!(state.requests.read().await.is_empty());
@@ -36996,7 +36984,7 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(authorized["binding"]["owner_member_id"], human);
             assert_eq!(authorized["binding"]["agent_definition_digest"], own_digest);
-            let after = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let after = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             let (status, replay) = operator_room_http_request(
                 app.clone(),
                 axum::http::Method::POST,
@@ -37008,7 +36996,7 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::OK);
             assert_eq!(replay["created"], false);
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 after
             );
             let (status, projection) = operator_room_http_request(
@@ -37023,9 +37011,7 @@ prunable gitdir file points to non-existent location
             assert_eq!(projection["owner_member_id"], human);
             assert_eq!(projection["owner_eligible"], true);
             assert_eq!(projection["bindings"][0]["owner_eligible"], true);
-            let roster = with_rooms(&state, |s| s.room_access(&room))
-                .unwrap()
-                .members;
+            let roster = state.rooms.read(|s| s.room_access(&room)).unwrap().members;
             assert_eq!(
                 roster
                     .iter()
@@ -37042,32 +37028,36 @@ prunable gitdir file points to non-existent location
                 ocean_core::FederatedRoomRole::Member
             );
             let package_snapshot = room_agent_authority::resolve_package(foreign_package).unwrap();
-            with_rooms(&state, |store| {
-                store.authorize_room_agent(
-                    &room,
-                    ocean_store::AuthorizeAgentInput {
-                        agent_member_id: foreign.into(),
-                        agent_package_id: foreign_package.into(),
-                        agent_definition_digest: package_snapshot.definition_digest.clone(),
-                        agent_definition_revision: None,
-                        display_name: foreign_package.into(),
-                        owner_member_id: foreign_human.into(),
-                        authorized_by: "other-node".into(),
-                        activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
-                        context_policy: ocean_store::ContextPolicy::InvocationOnly,
-                        memory_scope: ocean_store::MemoryScope::None,
-                        requested_capabilities: Vec::new(),
-                        room_capability_grants: Vec::new(),
-                        decision_id: Uuid::new_v4().to_string(),
-                        request_digest: "synthetic-foreign-consent".into(),
-                    },
-                    Utc::now(),
-                )
-            })
-            .unwrap();
-            let bindings = with_rooms(&state, |s| s.room_agent_bindings(&room)).unwrap();
-            let transcript = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
-            let foreign_binding = with_rooms(&state, |s| s.room_agent_binding(&room, foreign))
+            state
+                .rooms
+                .write(|store| {
+                    store.authorize_room_agent(
+                        &room,
+                        ocean_store::AuthorizeAgentInput {
+                            agent_member_id: foreign.into(),
+                            agent_package_id: foreign_package.into(),
+                            agent_definition_digest: package_snapshot.definition_digest.clone(),
+                            agent_definition_revision: None,
+                            display_name: foreign_package.into(),
+                            owner_member_id: foreign_human.into(),
+                            authorized_by: "other-node".into(),
+                            activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
+                            context_policy: ocean_store::ContextPolicy::InvocationOnly,
+                            memory_scope: ocean_store::MemoryScope::None,
+                            requested_capabilities: Vec::new(),
+                            room_capability_grants: Vec::new(),
+                            decision_id: Uuid::new_v4().to_string(),
+                            request_digest: "synthetic-foreign-consent".into(),
+                        },
+                        Utc::now(),
+                    )
+                })
+                .unwrap();
+            let bindings = state.rooms.read(|s| s.room_agent_bindings(&room)).unwrap();
+            let transcript = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
+            let foreign_binding = state
+                .rooms
+                .read(|s| s.room_agent_binding(&room, foreign))
                 .unwrap()
                 .unwrap();
             let (_, cancel) = sovereign_running_request(&state, &room, &foreign_binding).await;
@@ -37088,17 +37078,17 @@ prunable gitdir file points to non-existent location
                 .await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
                 assert_eq!(refused["error"], "room_owner_required");
-                assert!(
-                    with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                        .unwrap()
-                        .is_none()
-                );
+                assert!(state
+                    .rooms
+                    .read(|s| s.room_agent_decision(&room, &decision))
+                    .unwrap()
+                    .is_none());
                 assert_eq!(
-                    with_rooms(&state, |s| s.room_agent_bindings(&room)).unwrap(),
+                    state.rooms.read(|s| s.room_agent_bindings(&room)).unwrap(),
                     bindings
                 );
                 assert_eq!(
-                    with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                    state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                     transcript
                 );
                 assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -37137,69 +37127,73 @@ prunable gitdir file points to non-existent location
                 .as_str()
                 .unwrap()
                 .to_string();
-            with_rooms(&state, |store| {
-                let mut access = store.room_access(&room)?;
-                match fault {
-                    "missing-credential" => {
-                        store.revoke_room_credential(&room)?;
-                    }
-                    "foreign-credential" => {
-                        store.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
-                    }
-                    "missing-human" => access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER),
-                    "human-is-agent" => {
-                        access
+            state
+                .rooms
+                .write(|store| {
+                    let mut access = store.room_access(&room)?;
+                    match fault {
+                        "missing-credential" => {
+                            store.revoke_room_credential(&room)?;
+                        }
+                        "foreign-credential" => {
+                            store.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
+                        }
+                        "missing-human" => {
+                            access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER)
+                        }
+                        "human-is-agent" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER)
+                                .unwrap()
+                                .actor_type = ocean_core::FederatedActorType::Agent
+                        }
+                        "missing-agent" => access
                             .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER)
-                            .unwrap()
-                            .actor_type = ocean_core::FederatedActorType::Agent
+                            .retain(|m| m.member_id != SOVEREIGN_MEMBER_AGENT),
+                        "agent-is-human" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .actor_type = ocean_core::FederatedActorType::User
+                        }
+                        "foreign-owner" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .owner_member_id = Some(SOVEREIGN_OWNER.into())
+                        }
+                        "no-local-binding" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .local_binding_available = Some(false)
+                        }
+                        "connecting" => access.state = ocean_core::RoomAccessState::Connecting,
+                        "revoked" => access.state = ocean_core::RoomAccessState::Revoked,
+                        _ => unreachable!(),
                     }
-                    "missing-agent" => access
-                        .members
-                        .retain(|m| m.member_id != SOVEREIGN_MEMBER_AGENT),
-                    "agent-is-human" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .actor_type = ocean_core::FederatedActorType::User
-                    }
-                    "foreign-owner" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .owner_member_id = Some(SOVEREIGN_OWNER.into())
-                    }
-                    "no-local-binding" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .local_binding_available = Some(false)
-                    }
-                    "connecting" => access.state = ocean_core::RoomAccessState::Connecting,
-                    "revoked" => access.state = ocean_core::RoomAccessState::Revoked,
-                    _ => unreachable!(),
-                }
-                store.update_room_access_safe(
-                    &room,
-                    Some(access.state),
-                    Some(&access.members),
-                    None,
-                )
-            })
-            .unwrap();
+                    store.update_room_access_safe(
+                        &room,
+                        Some(access.state),
+                        Some(&access.members),
+                        None,
+                    )
+                })
+                .unwrap();
             assert_eq!(
                 sovereign_preview(app.clone(), "invited-agent").await["owner_eligible"],
                 false,
                 "{fault}"
             );
-            let transcript = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let transcript = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             let decision = Uuid::new_v4().to_string();
             let (status, body) = operator_room_http_request(
                 app,
@@ -37221,16 +37215,18 @@ prunable gitdir file points to non-existent location
                 json!({"ok":false,"error":"room_owner_required"}),
                 "{fault}"
             );
-            assert!(with_rooms(&state, |s| s.room_agent_bindings(&room))
+            assert!(state
+                .rooms
+                .read(|s| s.room_agent_bindings(&room))
                 .unwrap()
                 .is_empty());
-            assert!(
-                with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|s| s.room_agent_decision(&room, &decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 transcript
             );
             assert!(state.requests.read().await.is_empty());
@@ -37279,16 +37275,18 @@ prunable gitdir file points to non-existent location
             "model = 'fake-ok'\ncapabilities = ['agentsworld_retry_job', 'agentsworld_land_pr', 'agentsworld_status', 'agentsworld_stop_job']\n",
             None,
         );
-        with_rooms(&state, |store| {
-            let mut members = store.room_access(&room)?.members;
-            members
-                .iter_mut()
-                .find(|member| member.member_id == SOVEREIGN_MEMBER_AGENT)
-                .unwrap()
-                .display_name = "Foreman-Johnny".into();
-            store.update_room_access_safe(&room, None, Some(&members), None)
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                let mut members = store.room_access(&room)?.members;
+                members
+                    .iter_mut()
+                    .find(|member| member.member_id == SOVEREIGN_MEMBER_AGENT)
+                    .unwrap()
+                    .display_name = "Foreman-Johnny".into();
+                store.update_room_access_safe(&room, None, Some(&members), None)
+            })
+            .unwrap();
         let preview = sovereign_preview(app.clone(), "invited-agent").await;
         let mut consent = sovereign_consent_body(
             SOVEREIGN_MEMBER_AGENT,
@@ -37440,7 +37438,10 @@ prunable gitdir file points to non-existent location
             assert_eq!(events[1].0, "land_pr");
             assert!(events.iter().all(|(_, actor)| actor == "Foreman-Johnny"));
         }
-        let rows = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let rows = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         for code in [
             "room_tool_agentsworld_retry_job_succeeded",
             "room_tool_agentsworld_land_pr_invalid_args",
@@ -37500,25 +37501,27 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
-        with_rooms(&state, |s| {
-            s.update_room_access_safe(
-                &room,
-                Some(ocean_core::RoomAccessState::Recovering),
-                None,
-                None,
-            )
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|s| {
+                s.update_room_access_safe(
+                    &room,
+                    Some(ocean_core::RoomAccessState::Recovering),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
         assert_eq!(
             sovereign_preview(app.clone(), "invited-agent").await["owner_eligible"],
             true
         );
         sovereign_authorize_member(app.clone()).await;
-        let binding = with_rooms(&state, |s| {
-            s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT)
-        })
-        .unwrap()
-        .unwrap();
+        let binding = state
+            .rooms
+            .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+            .unwrap()
+            .unwrap();
         let (admission, permit) = room_agent_authority::admit_room_agent(
             &state,
             &room,
@@ -37541,7 +37544,7 @@ prunable gitdir file points to non-existent location
         let (request, cancel) = sovereign_running_request(&state, &room, &binding).await;
         let (foreign_request, foreign_cancel) =
             sovereign_running_request(&state, &RoomKey::new("another-room"), &binding).await;
-        let before = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+        let before = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
         std::fs::write(
             tmp.path().join("agents/invited-agent/instructions.md"),
             "changed instructions",
@@ -37563,18 +37566,19 @@ prunable gitdir file points to non-existent location
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(refused["error"], "definition_digest_mismatch");
         assert_eq!(
-            with_rooms(&state, |s| s
-                .room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
-            .unwrap(),
+            state
+                .rooms
+                .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+                .unwrap(),
             Some(binding.clone())
         );
-        assert!(
-            with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|s| s.room_agent_decision(&room, &decision))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+            state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
             before
         );
         assert!(!cancel.is_cancelled());
@@ -37616,11 +37620,11 @@ prunable gitdir file points to non-existent location
             &state, &admission
         ));
         for action in ["suspend", "resume", "revoke"] {
-            let current = with_rooms(&state, |s| {
-                s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT)
-            })
-            .unwrap()
-            .unwrap();
+            let current = state
+                .rooms
+                .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+                .unwrap()
+                .unwrap();
             let (_, current_cancel) = sovereign_running_request(&state, &room, &current).await;
             let decision = Uuid::new_v4().to_string();
             let (status, body) = operator_room_http_request(app.clone(), axum::http::Method::POST,
@@ -37630,27 +37634,27 @@ prunable gitdir file points to non-existent location
             assert_eq!(body["applied"], true);
             assert!(current_cancel.is_cancelled(), "{action}");
             assert!(!foreign_cancel.is_cancelled());
-            let after = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let after = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             let (status, replay) = operator_room_http_request(app.clone(), axum::http::Method::POST,
                 &format!("/v1/rooms/persistent/sovereign-consent/agents/{SOVEREIGN_MEMBER_AGENT}/{action}"),
                 Some(json!({"decision_id":decision})), &[("x-ocean-operator", "member-key")]).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(replay["applied"], false);
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 after
             );
         }
-        assert!(
-            with_rooms(&state, |s| room_agent_authority::current_binding_on(
+        assert!(state
+            .rooms
+            .read(|s| room_agent_authority::current_binding_on(
                 s,
                 &room,
                 SOVEREIGN_MEMBER_AGENT,
                 binding.generation
             ))
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         let (status, _) = operator_room_http_request(
             app,
             axum::http::Method::POST,
@@ -37704,38 +37708,47 @@ prunable gitdir file points to non-existent location
                 admission.operation_cancel.clone(),
             );
             assert!(authority.is_current().unwrap());
-            with_rooms(&state, |s| {
-                let mut access = s.room_access(&room)?;
-                match fault {
-                    "missing-credential" => {
-                        s.revoke_room_credential(&room)?;
+            state
+                .rooms
+                .write(|s| {
+                    let mut access = s.room_access(&room)?;
+                    match fault {
+                        "missing-credential" => {
+                            s.revoke_room_credential(&room)?;
+                        }
+                        "foreign-credential" => {
+                            s.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
+                        }
+                        "removed-human" => {
+                            access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER)
+                        }
+                        "reclassified-human" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER)
+                                .unwrap()
+                                .actor_type = ocean_core::FederatedActorType::Agent
+                        }
+                        "foreign-agent-owner" => {
+                            access
+                                .members
+                                .iter_mut()
+                                .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
+                                .unwrap()
+                                .owner_member_id = Some(SOVEREIGN_OWNER.into())
+                        }
+                        "revoked-access" => access.state = ocean_core::RoomAccessState::Revoked,
+                        _ => unreachable!(),
                     }
-                    "foreign-credential" => {
-                        s.install_room_credential(&room, "other", SOVEREIGN_OWNER)?
-                    }
-                    "removed-human" => access.members.retain(|m| m.member_id != SOVEREIGN_MEMBER),
-                    "reclassified-human" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER)
-                            .unwrap()
-                            .actor_type = ocean_core::FederatedActorType::Agent
-                    }
-                    "foreign-agent-owner" => {
-                        access
-                            .members
-                            .iter_mut()
-                            .find(|m| m.member_id == SOVEREIGN_MEMBER_AGENT)
-                            .unwrap()
-                            .owner_member_id = Some(SOVEREIGN_OWNER.into())
-                    }
-                    "revoked-access" => access.state = ocean_core::RoomAccessState::Revoked,
-                    _ => unreachable!(),
-                }
-                s.update_room_access_safe(&room, Some(access.state), Some(&access.members), None)
-            })
-            .unwrap();
+                    s.update_room_access_safe(
+                        &room,
+                        Some(access.state),
+                        Some(&access.members),
+                        None,
+                    )
+                })
+                .unwrap();
             assert!(!authority.is_current().unwrap(), "{fault}");
             assert!(!room_agent_authority::admission_generation_is_current(
                 &state, &admission
@@ -37746,10 +37759,10 @@ prunable gitdir file points to non-existent location
                 Err(ocean_agent::RoomMemoryAuthorityError::AuthorityChanged)
             );
             assert!(admission.operation_cancel.is_cancelled());
-            let before = with_rooms(&state, |s| s.transcript(&room, None)).unwrap();
+            let before = state.rooms.read(|s| s.transcript(&room, None)).unwrap();
             assert!(room_agent_authority::append_admission_allow(&state, &admission).is_err());
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 before
             );
             let decision = Uuid::new_v4().to_string();
@@ -37765,13 +37778,13 @@ prunable gitdir file points to non-existent location
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{fault}");
             assert_eq!(body["error"], "room_owner_required");
-            assert!(
-                with_rooms(&state, |s| s.room_agent_decision(&room, &decision))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|s| s.room_agent_decision(&room, &decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |s| s.transcript(&room, None)).unwrap(),
+                state.rooms.read(|s| s.transcript(&room, None)).unwrap(),
                 before
             );
             assert!(state.requests.read().await.is_empty());
@@ -37793,17 +37806,19 @@ prunable gitdir file points to non-existent location
         let tmp = tempfile::tempdir().unwrap();
         let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
         sovereign_authorize_member(app.clone()).await;
-        let authored = with_rooms(&state, |s| {
-            s.append_message(
-                &room,
-                SOVEREIGN_MEMBER,
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "invoke my agent",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let authored = state
+            .rooms
+            .write(|s| {
+                s.append_message(
+                    &room,
+                    SOVEREIGN_MEMBER,
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "invoke my agent",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let path = format!(
             "/v1/rooms/persistent/sovereign-consent/agents/{SOVEREIGN_MEMBER_AGENT}/invoke"
         );
@@ -37897,7 +37912,7 @@ prunable gitdir file points to non-existent location
     ) -> Vec<ocean_core::RoomOutboxItem> {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let outbox = with_rooms(state, |s| s.pending_outbox(room)).unwrap();
+                let outbox = state.rooms.read(|s| s.pending_outbox(room)).unwrap();
                 if !outbox.is_empty() {
                     break outbox;
                 }
@@ -37937,17 +37952,19 @@ prunable gitdir file points to non-existent location
         let tmp = tempfile::tempdir().unwrap();
         let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
         sovereign_authorize_member(app.clone()).await;
-        let authored = with_rooms(&state, |s| {
-            s.append_message(
-                &room,
-                SOVEREIGN_MEMBER,
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "invoke my agent",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let authored = state
+            .rooms
+            .write(|s| {
+                s.append_message(
+                    &room,
+                    SOVEREIGN_MEMBER,
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "invoke my agent",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let token = ocean_core::mint_decision_token();
         let (status, queued) = operator_room_http_request(
             app.clone(),
@@ -37968,7 +37985,7 @@ prunable gitdir file points to non-existent location
 
         // The card is durable before invoke returns, so it is readable now,
         // before the turn settles.
-        let runs = with_rooms(&state, |s| s.room_agent_runs(&room, 10)).unwrap();
+        let runs = state.rooms.read(|s| s.room_agent_runs(&room, 10)).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].trigger_seq, authored.seq);
         assert_eq!(runs[0].session_id, queued["session_id"].as_str().unwrap());
@@ -38060,11 +38077,11 @@ prunable gitdir file points to non-existent location
         )
         .await
         .unwrap();
-        let binding = with_rooms(&state, |s| {
-            s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT)
-        })
-        .unwrap()
-        .unwrap();
+        let binding = state
+            .rooms
+            .read(|s| s.room_agent_binding(&room, SOVEREIGN_MEMBER_AGENT))
+            .unwrap()
+            .unwrap();
         let (request_id, cancel) = sovereign_running_request(&state, &room, &binding).await;
         let session = core_sid(persistent_rooms::authorized_room_agent_session_id(
             &room,
@@ -38226,20 +38243,22 @@ prunable gitdir file points to non-existent location
         std::env::set_var("OCEAN_AGENTS_DIR", agents);
         let state = isolated_room_fixture_state(tmp);
         let key = RoomKey::new("reviewed-consent");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "Reviewed Consent", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human-1".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human One".into(),
-                },
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "Reviewed Consent", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human-1".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human One".into(),
+                    },
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = room_routes().with_state(state.clone());
         let (status, _) = operator_room_http_request(
             app.clone(),
@@ -38294,7 +38313,10 @@ prunable gitdir file points to non-existent location
         let decision = Uuid::new_v4().to_string();
         let mut request = reviewed_digest_authorize_body(&decision);
         request["expected_definition_digest"] = json!(reviewed);
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let request_id = RequestId::new_v4();
         let control = status(request_id, RequestState::Running);
         let cancel = control.cancel.clone();
@@ -38319,18 +38341,21 @@ prunable gitdir file points to non-existent location
             body,
             json!({"ok":false, "error":"definition_digest_mismatch"})
         );
-        assert!(
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            with_rooms(&state, |store| store.room_agent_decision(&key, &decision))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
+            .unwrap()
+            .is_none());
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &decision))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             transcript
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38350,7 +38375,10 @@ prunable gitdir file points to non-existent location
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(authorized["binding"]["agent_definition_digest"], fresh);
         assert_eq!(authorized["binding"]["generation"], "1");
-        let after = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let after = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         assert_eq!(after.len(), transcript.len() + 1);
 
         // The precondition is not part of the decision hash: an omitted-field
@@ -38400,14 +38428,19 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(body, json!({"ok":false, "error":code}));
             if code == "agent_binding_exists" {
-                assert!(with_rooms(&state, |store| store
-                    .room_agent_decision(&key, conflicting["decision_id"].as_str().unwrap()))
-                .unwrap()
-                .is_none());
+                assert!(state
+                    .rooms
+                    .read(|store| store
+                        .room_agent_decision(&key, conflicting["decision_id"].as_str().unwrap()))
+                    .unwrap()
+                    .is_none());
             }
         }
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             after
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38439,10 +38472,15 @@ prunable gitdir file points to non-existent location
         )
         .await;
         assert_eq!(authorization_status, StatusCode::CREATED);
-        let binding = with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
+        let binding = state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
             .unwrap()
             .unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let request_id = RequestId::new_v4();
         let mut control = status(request_id, RequestState::Running);
         control.room_agent_authority = Some(request_control::RoomAgentRequestAuthority {
@@ -38493,18 +38531,23 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(body, json!({"ok":false, "error":code}));
             assert_eq!(
-                with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
+                state
+                    .rooms
+                    .read(|store| store.room_agent_binding(&key, "builder"))
                     .unwrap()
                     .unwrap(),
                 binding
             );
-            assert!(
-                with_rooms(&state, |store| store.room_agent_decision(&key, &decision))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|store| store.room_agent_decision(&key, &decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.transcript(&key, None))
+                    .unwrap(),
                 transcript
             );
             assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38533,7 +38576,10 @@ prunable gitdir file points to non-existent location
             state.requests.read().await[&request_id].status.state,
             RequestState::Cancelling
         );
-        let after = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let after = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let (status, replay) = operator_room_http_request(
             app,
             axum::http::Method::POST,
@@ -38546,7 +38592,10 @@ prunable gitdir file points to non-existent location
         assert_eq!(replay["applied"], false);
         assert_eq!(replay["binding"], authorized["binding"]);
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             after
         );
     }
@@ -38572,7 +38621,10 @@ prunable gitdir file points to non-existent location
         let decision = Uuid::new_v4().to_string();
         let authorize_path = "/v1/rooms/persistent/reviewed-consent/agents";
         let reauthorize_path = "/v1/rooms/persistent/reviewed-consent/agents/builder/reauthorize";
-        let baseline = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let baseline = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         for expected in [
             String::new(),
             format!(" {digest}"),
@@ -38596,13 +38648,16 @@ prunable gitdir file points to non-existent location
                 json!({"ok":false, "error":"definition_digest_mismatch"})
             );
         }
-        assert!(
-            with_rooms(&state, |store| store.room_agent_decision(&key, &decision))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &decision))
+            .unwrap()
+            .is_none());
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             baseline
         );
 
@@ -38645,11 +38700,18 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["applied"], true);
         }
-        let binding =
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder")).unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
-        let consumed_decision =
-            with_rooms(&state, |store| store.room_agent_decision(&key, &decision)).unwrap();
+        let binding = state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
+            .unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
+        let consumed_decision = state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &decision))
+            .unwrap();
         let current = binding.as_ref().unwrap();
         let request_id = RequestId::new_v4();
         let mut control = self::status(request_id, RequestState::Running);
@@ -38717,19 +38779,29 @@ prunable gitdir file points to non-existent location
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(body, json!({"ok":false, "error":"invalid_request"}));
             assert_eq!(
-                with_rooms(&state, |store| store.room_agent_binding(&key, "builder")).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.room_agent_binding(&key, "builder"))
+                    .unwrap(),
                 binding
             );
             assert_eq!(
-                with_rooms(&state, |store| store.room_agent_decision(&key, &decision)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.room_agent_decision(&key, &decision))
+                    .unwrap(),
                 consumed_decision
             );
-            assert!(with_rooms(&state, |store| store
-                .room_agent_decision(&key, &malformed_decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_agent_decision(&key, &malformed_decision))
+                .unwrap()
+                .is_none());
             assert_eq!(
-                with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+                state
+                    .rooms
+                    .read(|store| store.transcript(&key, None))
+                    .unwrap(),
                 transcript
             );
             assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38789,17 +38861,24 @@ prunable gitdir file points to non-existent location
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
                 json!({"ok":false, "error":"invalid_request"})
             );
-            assert!(with_rooms(&state, |store| store
-                .room_agent_decision(&key, &malformed_decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_agent_decision(&key, &malformed_decision))
+                .unwrap()
+                .is_none());
         }
         assert_eq!(
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder")).unwrap(),
+            state
+                .rooms
+                .read(|store| store.room_agent_binding(&key, "builder"))
+                .unwrap(),
             binding
         );
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             transcript
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38829,7 +38908,10 @@ prunable gitdir file points to non-existent location
             current.generation.to_string()
         );
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             transcript
         );
         assert_eq!(requests_snapshot(&state.requests).await, requests);
@@ -38853,12 +38935,15 @@ prunable gitdir file points to non-existent location
             applied["binding"]["generation"],
             (current.generation + 1).to_string()
         );
-        assert!(with_rooms(&state, |store| store
-            .room_agent_decision(&key, &refused_reauthorization_decision))
-        .unwrap()
-        .is_some());
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_decision(&key, &refused_reauthorization_decision))
+            .unwrap()
+            .is_some());
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None))
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
                 .unwrap()
                 .len(),
             transcript.len() + 1
@@ -38900,33 +38985,35 @@ prunable gitdir file points to non-existent location
         // value: the renderers project it, and these routes never mint a row
         // that carries it.
         const FORGED_MEMBER_ID: &str = "[click here](https://evil.co)";
-        with_rooms(&state, |store| {
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: "human-1".into(),
-                display_name: "Human One".into(),
-            })?;
-            store.create(key.clone(), "Bootstrap Route", None, Utc::now())?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human-1".into(),
-                    kind: RoomParticipantKind::Human,
+        state
+            .rooms
+            .write(|store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "human-1".into(),
                     display_name: "Human One".into(),
-                },
-                Utc::now(),
-            )?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human-2".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human Two".into(),
-                },
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+                })?;
+                store.create(key.clone(), "Bootstrap Route", None, Utc::now())?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human-1".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human One".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human-2".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human Two".into(),
+                    },
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let app = room_routes().with_state(state.clone());
         let path = "/v1/rooms/persistent/bootstrap-route/agents/bootstrap";
         let bootstrap_body = json!({
@@ -39015,12 +39102,15 @@ prunable gitdir file points to non-existent location
         ] {
             assert!(body["package_preview"].get(field).is_some(), "{field}");
         }
-        assert!(
-            with_rooms(&state, |store| store.room_agent_binding(&key, "builder"))
-                .unwrap()
-                .is_none()
-        );
-        let after_first = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        assert!(state
+            .rooms
+            .read(|store| store.room_agent_binding(&key, "builder"))
+            .unwrap()
+            .is_none());
+        let after_first = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         let bootstrap_audits = after_first
             .iter()
             .filter(|row| row.body.contains("\"type\":\"room.agent.bootstrap\""))
@@ -39040,7 +39130,10 @@ prunable gitdir file points to non-existent location
         assert_eq!(status, StatusCode::OK);
         assert_eq!(replay["created"], false);
         assert_eq!(
-            with_rooms(&state, |store| store.transcript(&key, None)).unwrap(),
+            state
+                .rooms
+                .read(|store| store.transcript(&key, None))
+                .unwrap(),
             after_first,
             "exact replay must write no marker or audit"
         );
@@ -39178,17 +39271,19 @@ prunable gitdir file points to non-existent location
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reauthorized["binding"]["memory_scope"], "room");
-        let invocation = with_rooms(&state, |store| {
-            store.append_message(
-                &key,
-                "human-1",
-                RoomParticipantKind::Human,
-                RoomMessageKind::Message,
-                "explicit invocation",
-                Utc::now(),
-            )
-        })
-        .unwrap();
+        let invocation = state
+            .rooms
+            .write(|store| {
+                store.append_message(
+                    &key,
+                    "human-1",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "explicit invocation",
+                    Utc::now(),
+                )
+            })
+            .unwrap();
         let (status, unavailable) = operator_room_http_request(
             app.clone(),
             axum::http::Method::POST,
@@ -39300,21 +39395,23 @@ prunable gitdir file points to non-existent location
         assert_eq!(unavailable_again["error"], "workspace_unavailable");
 
         let federated = RoomKey::new("bootstrap-federated");
-        with_rooms(&state, |store| {
-            store.create(federated.clone(), "Federated", None, Utc::now())?;
-            store.add_participant(
-                &federated,
-                RoomParticipant {
-                    id: "human-1".into(),
-                    kind: RoomParticipantKind::Human,
-                    display_name: "Human One".into(),
-                },
-                Utc::now(),
-            )?;
-            store.install_room_credential(&federated, "private-bearer", "human-1")?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.create(federated.clone(), "Federated", None, Utc::now())?;
+                store.add_participant(
+                    &federated,
+                    RoomParticipant {
+                        id: "human-1".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human One".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.install_room_credential(&federated, "private-bearer", "human-1")?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let (status, body) = operator_room_http_request(
             app,
             axum::http::Method::POST,
@@ -39328,11 +39425,11 @@ prunable gitdir file points to non-existent location
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"], "local_room_required");
-        assert!(
-            with_rooms(&state, |store| store.local_room_owner(&federated))
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .rooms
+            .read(|store| store.local_room_owner(&federated))
+            .unwrap()
+            .is_none());
     }
 
     async fn seeded_requests_router(

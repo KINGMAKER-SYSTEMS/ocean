@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
 
-use crate::persistent_rooms::with_rooms;
 use crate::room_agent_authority::{
     authorized_github_pin, current_binding_on, GITHUB_READ_CAPABILITY as TOOL,
 };
@@ -36,7 +35,7 @@ pub(crate) fn tool_for(b: &RoomTurnBinding, origin: &str) -> SharedTool {
 
 fn live(b: &RoomTurnBinding) -> Option<(GithubPin, ocean_store::RoomProfile)> {
     let room = &b.admission.room;
-    with_rooms(&b.state, |store| {
+    b.state.rooms.read(|store| {
         let binding = current_binding_on(
             store,
             room,
@@ -317,36 +316,38 @@ mod tests {
         std::env::set_var("OCEAN_AGENTS_DIR", &agents);
         let state = isolated_room_fixture_state(&tmp);
         let key = RoomKey::new("github-read");
-        with_rooms(&state, |store| {
-            store.create(key.clone(), "GitHub read", None, Utc::now())?;
-            store.replace_owner_identity(&ocean_store::OwnerIdentity {
-                participant_id: "human".into(),
-                display_name: "Human".into(),
-            })?;
-            store.add_participant(
-                &key,
-                RoomParticipant {
-                    id: "human".into(),
-                    kind: RoomParticipantKind::Human,
+        state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), "GitHub read", None, Utc::now())?;
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "human".into(),
                     display_name: "Human".into(),
-                },
-                Utc::now(),
-            )?;
-            store.bootstrap_local_room_agent(
-                &key,
-                "human",
-                RoomParticipant {
-                    id: "doer".into(),
-                    kind: RoomParticipantKind::Agent,
-                    display_name: "Doer".into(),
-                },
-                "doer",
-                "fixture-operator",
-                Utc::now(),
-            )?;
-            Ok::<_, ocean_store::RoomStoreError>(())
-        })
-        .unwrap();
+                })?;
+                store.add_participant(
+                    &key,
+                    RoomParticipant {
+                        id: "human".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Human".into(),
+                    },
+                    Utc::now(),
+                )?;
+                store.bootstrap_local_room_agent(
+                    &key,
+                    "human",
+                    RoomParticipant {
+                        id: "doer".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Doer".into(),
+                    },
+                    "doer",
+                    "fixture-operator",
+                    Utc::now(),
+                )?;
+                Ok::<_, ocean_store::RoomStoreError>(())
+            })
+            .unwrap();
         let input = ocean_store::PutRoomProfileInput {
             repos: vec![ocean_store::RepoRef {
                 alias: "src".into(),
@@ -370,9 +371,9 @@ mod tests {
             decision_id: uuid::Uuid::new_v4().to_string(),
             request_digest: uuid::Uuid::new_v4().to_string(),
         };
-        with_rooms(&state, |store| {
-            store.put_room_profile(&key, input, Utc::now()).unwrap()
-        });
+        state
+            .rooms
+            .write(|store| store.put_room_profile(&key, input, Utc::now()).unwrap());
         let mut headers = HeaderMap::new();
         headers.insert(OPERATOR_HEADER, "test-room-operator".parse().unwrap());
         let (status, json) = room_agent_authorize(

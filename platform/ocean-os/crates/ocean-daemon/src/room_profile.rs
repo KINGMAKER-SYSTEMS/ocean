@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::persistent_rooms::{publish_room_wake, with_rooms};
+use crate::persistent_rooms::publish_room_wake;
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
@@ -712,7 +712,7 @@ pub(super) async fn room_profile_get(
     if room.as_str().is_empty() {
         return ApiError::bad_request("invalid_room_key").response();
     }
-    match with_rooms(&state, |store| store.room_profile(&room)) {
+    match state.rooms.read(|store| store.room_profile(&room)) {
         Ok(profile) => {
             let (profile, slots) = profile_with_slots(&state, profile.as_ref()).await;
             (
@@ -747,11 +747,13 @@ pub(super) async fn room_profile_put(
             agent_defaults: &validated.agent_defaults,
             agent_mention_convening: validated.agent_mention_convening,
         })?;
-        let created_before = with_rooms(&state, |store| store.room_profile(&room))
+        let created_before = state
+            .rooms
+            .read(|store| store.room_profile(&room))
             .map_err(ApiError::from)?
             .is_none();
         let local_human = crate::persistent_rooms::daemon_owner(&state).map_err(ApiError::from)?;
-        let (profile, changed, audit) = with_rooms(&state, |store| -> Result<_, ApiError> {
+        let (profile, changed, audit) = state.rooms.write(|store| -> Result<_, ApiError> {
             let current = store.room_profile(&room).map_err(ApiError::from)?;
             // Fresh pin creation, retention, replacement AND removal require
             // the room owner, not merely this node's operator credential.
@@ -855,7 +857,7 @@ pub(super) async fn blocking_slot(
     state: &AppState,
     room: &RoomKey,
 ) -> Result<Option<String>, RoomStoreError> {
-    let Some(profile) = with_rooms(state, |store| store.room_profile(room))? else {
+    let Some(profile) = state.rooms.read(|store| store.room_profile(room))? else {
         return Ok(None);
     };
     Ok(
@@ -936,7 +938,7 @@ mod tests {
             }], "outbox": [],
         }))
         .unwrap();
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             *store = SqliteRoomStore::open(&path).unwrap();
             store.create(room.clone(), "Pin", None, Utc::now()).unwrap();
             store
@@ -950,7 +952,7 @@ mod tests {
         let (status, rejected) = put_profile_route(app.clone(), &room, body.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(rejected["error"], "room_owner_required");
-        with_rooms(&state, |store| {
+        state.rooms.read(|store| {
             assert!(store.room_profile(&room).unwrap().is_none());
             assert!(store
                 .room_profile_decision(&room, body["decision_id"].as_str().unwrap())
@@ -958,7 +960,10 @@ mod tests {
                 .is_none());
         });
         access.members[0].role_in_room = FederatedRoomRole::Owner;
-        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        state
+            .rooms
+            .write(|store| store.replace_room_access(&room, &access))
+            .unwrap();
         let (status, created) = put_profile_route(app.clone(), &room, body.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         assert_eq!(
@@ -979,7 +984,7 @@ mod tests {
                 "name": "GITHUB", "required": true, "status": "resolved",
             }])
         );
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             *store = SqliteRoomStore::open(&path).unwrap();
             let stored = store.room_profile(&room).unwrap().unwrap();
             assert_eq!(stored.repos[0].github_repository_id, Some(12345));
@@ -999,7 +1004,10 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let fetched: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(fetched["profile"], created["profile"]);
-        let transcript = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         // Check entire GET/PUT bodies and audit, not only the repo or statuses.
         for serialized in [
             created.to_string(),
@@ -1059,10 +1067,11 @@ mod tests {
             let (status, rejected) = put_profile_route(app.clone(), &room, invalid).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {rejected}");
             assert_eq!(rejected["error"], error);
-            assert!(with_rooms(&state, |store| store
-                .room_profile_decision(&room, &decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_profile_decision(&room, &decision))
+                .unwrap()
+                .is_none());
         }
         for duplicate in [false, true] {
             let mut invalid = pinned_profile_body();
@@ -1084,13 +1093,17 @@ mod tests {
                     "invalid_github_repository_pin"
                 }
             );
-            assert!(with_rooms(&state, |store| store
-                .room_profile_decision(&room, &decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_profile_decision(&room, &decision))
+                .unwrap()
+                .is_none());
         }
         access.members[0].role_in_room = FederatedRoomRole::Member;
-        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        state
+            .rooms
+            .write(|store| store.replace_room_access(&room, &access))
+            .unwrap();
         // Retain, replace and remove by omission all need a fresh owner decision.
         for id in [Some(12345), Some(54321), None] {
             let mut fresh = pinned_profile_body();
@@ -1103,10 +1116,11 @@ mod tests {
             let (status, rejected) = put_profile_route(app.clone(), &room, fresh).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(rejected["error"], "room_owner_required");
-            assert!(with_rooms(&state, |store| store
-                .room_profile_decision(&room, &decision))
-            .unwrap()
-            .is_none());
+            assert!(state
+                .rooms
+                .read(|store| store.room_profile_decision(&room, &decision))
+                .unwrap()
+                .is_none());
         }
         // Consumed decisions still resolve replay before mutable owner checks.
         let (status, replay) = put_profile_route(app.clone(), &room, body.clone()).await;
@@ -1116,7 +1130,7 @@ mod tests {
         mismatch["repos"][0]["github_repository_id"] = json!(54321);
         let (status, _) = put_profile_route(app.clone(), &room, mismatch).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        with_rooms(&state, |store| {
+        state.rooms.read(|store| {
             assert_eq!(
                 profile_projection(&store.room_profile(&room).unwrap().unwrap()),
                 created["profile"]
@@ -1124,7 +1138,10 @@ mod tests {
             assert_eq!(store.transcript(&room, None).unwrap(), transcript);
         });
         access.members[0].role_in_room = FederatedRoomRole::Owner;
-        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        state
+            .rooms
+            .write(|store| store.replace_room_access(&room, &access))
+            .unwrap();
         let mut replacement = pinned_profile_body();
         replacement["repos"][0]["github_repository_id"] = json!(54321);
         let (status, replaced) = put_profile_route(app.clone(), &room, replacement).await;
@@ -1163,15 +1180,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
         let room = RoomKey::new("convening-policy");
-        with_rooms(&state, |store| {
-            store.create(room.clone(), "Policy", None, Utc::now())
-        })
-        .unwrap();
+        state
+            .rooms
+            .write(|store| store.create(room.clone(), "Policy", None, Utc::now()))
+            .unwrap();
         let app = crate::room_routes().with_state(state.clone());
         let decision = uuid::Uuid::new_v4().to_string();
         // Base serializer's digest: no policy field, including when false.
-        with_rooms(&state, |store| {
-            store.put_room_profile(
+        state
+            .rooms
+            .write(|store| {
+                store.put_room_profile(
                 &room,
                 PutRoomProfileInput {
                     repos: vec![],
@@ -1188,8 +1207,8 @@ mod tests {
                 },
                 Utc::now(),
             )
-        })
-        .unwrap();
+            })
+            .unwrap();
         let (status, default) =
             put_profile_route(app.clone(), &room, json!({"decision_id": decision})).await;
         assert_eq!(status, StatusCode::OK);
@@ -1259,7 +1278,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), expected);
-            with_rooms(&state, |store| {
+            state.rooms.read(|store| {
                 assert!(!store.room_agent_mention_convening(&room).unwrap());
                 assert!(store
                     .room_profile_decision(&room, &refused_decision)
@@ -1276,15 +1295,18 @@ mod tests {
             }], "outbox": [],
         }))
         .unwrap();
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .install_room_credential(&room, "test-bearer", "invited")
                 .unwrap();
             store.replace_room_access(&room, &access).unwrap();
         });
         let refused = uuid::Uuid::new_v4().to_string();
-        let before = with_rooms(&state, |store| store.room_profile(&room)).unwrap();
-        let transcript = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let before = state.rooms.read(|store| store.room_profile(&room)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         let (status, _) = put_profile_route(
             app.clone(),
             &room,
@@ -1294,7 +1316,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        with_rooms(&state, |store| {
+        state.rooms.read(|store| {
             assert_eq!(store.room_profile(&room).unwrap(), before);
             assert_eq!(store.transcript(&room, None).unwrap(), transcript);
             assert!(store
@@ -1303,7 +1325,10 @@ mod tests {
                 .is_none());
         });
         access.members[0].role_in_room = FederatedRoomRole::Owner;
-        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        state
+            .rooms
+            .write(|store| store.replace_room_access(&room, &access))
+            .unwrap();
         let (status, enabled) = put_profile_route(
             app.clone(),
             &room,
@@ -1315,7 +1340,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(enabled["profile"]["agent_mention_convening"], true);
         access.members[0].role_in_room = FederatedRoomRole::Member;
-        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        state
+            .rooms
+            .write(|store| store.replace_room_access(&room, &access))
+            .unwrap();
         for policy in [false, true] {
             let refused = uuid::Uuid::new_v4().to_string();
             let (status, _) = put_profile_route(
@@ -1327,11 +1355,11 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(
-                with_rooms(&state, |store| store.room_profile_decision(&room, &refused))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(state
+                .rooms
+                .read(|store| store.room_profile_decision(&room, &refused))
+                .unwrap()
+                .is_none());
         }
         let response = app
             .oneshot(
@@ -1345,9 +1373,9 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let fetched: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(fetched["profile"]["agent_mention_convening"], true);
-        with_rooms(&state, |store| {
-            assert!(store.room_agent_mention_convening(&room).unwrap())
-        });
+        state
+            .rooms
+            .read(|store| assert!(store.room_agent_mention_convening(&room).unwrap()));
     }
 
     #[cfg(unix)]
@@ -1372,7 +1400,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
         let room = RoomKey::new("rt-hq");
-        with_rooms(&state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(room.clone(), "GitHub login", None, Utc::now())
                 .unwrap();
@@ -1469,7 +1497,7 @@ printf '%s' fixture-secret >&2
         let state = isolated_room_fixture_state(&tmp);
         let room = RoomKey::new("profile-replay-route");
         let grant_decision = uuid::Uuid::new_v4().to_string();
-        let grant = with_rooms(&state, |store| {
+        let grant = state.rooms.write(|store| {
             store
                 .create(room.clone(), "Profile replay", None, Utc::now())
                 .unwrap();
@@ -1507,21 +1535,26 @@ printf '%s' fixture-secret >&2
         assert_eq!(status, StatusCode::CREATED, "{original}");
         assert_eq!(original["changed"], true);
 
-        with_rooms(&state, |store| {
-            store.set_room_resource_status(
-                &room,
-                &grant.resource_id,
-                SetResourceStatusInput {
-                    status: ResourceStatus::Revoked,
-                    actor: "fixture-operator".into(),
-                    decision_id: uuid::Uuid::new_v4().to_string(),
-                    request_digest: "fixture-revoke".into(),
-                },
-                Utc::now(),
-            )
-        })
-        .unwrap();
-        let before = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        state
+            .rooms
+            .write(|store| {
+                store.set_room_resource_status(
+                    &room,
+                    &grant.resource_id,
+                    SetResourceStatusInput {
+                        status: ResourceStatus::Revoked,
+                        actor: "fixture-operator".into(),
+                        decision_id: uuid::Uuid::new_v4().to_string(),
+                        request_digest: "fixture-revoke".into(),
+                    },
+                    Utc::now(),
+                )
+            })
+            .unwrap();
+        let before = state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
 
         let (status, retry) = put_profile_route(app.clone(), &room, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{retry}");
@@ -1546,7 +1579,7 @@ printf '%s' fixture-secret >&2
         let (status, rejected) = put_profile_route(app, &room, fresh).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
         assert_eq!(rejected["error"], "resource_not_found");
-        with_rooms(&state, |store| {
+        state.rooms.read(|store| {
             assert!(store
                 .room_profile_decision(&room, &fresh_decision)
                 .unwrap()

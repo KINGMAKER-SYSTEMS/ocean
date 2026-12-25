@@ -589,19 +589,22 @@ impl DeviceToolBinding {
             admission.generation,
         );
         let digest = admission.package.definition_digest.as_str();
-        let current = crate::persistent_rooms::with_rooms(&self.state, |store| {
-            // Checked again under the store guard: a cancel that landed while
-            // this call waited for the room-store mutex must not slip through
-            // to a binding that still reads as current.
-            if admission.operation_cancel.is_cancelled() {
-                return None;
-            }
-            crate::room_agent_authority::current_binding_on(store, room, member, generation)
-                .ok()
-                .flatten()
-                .filter(|binding| binding.agent_definition_digest == digest)
-        })
-        .ok_or(changed)?;
+        let current = self
+            .state
+            .rooms
+            .read(|store| {
+                // Checked again under the store guard: a cancel that landed while
+                // this call waited for the room-store mutex must not slip through
+                // to a binding that still reads as current.
+                if admission.operation_cancel.is_cancelled() {
+                    return None;
+                }
+                crate::room_agent_authority::current_binding_on(store, room, member, generation)
+                    .ok()
+                    .flatten()
+                    .filter(|binding| binding.agent_definition_digest == digest)
+            })
+            .ok_or(changed)?;
         if !current
             .effective_capabilities()
             .iter()
@@ -747,7 +750,7 @@ impl DeviceToolBinding {
 
     /// Ledger first, then the room line, then the wake. All best-effort: the
     /// decision was already made, and a closed room must not turn it into an
-    /// error. The wake is published only after `with_rooms` has returned, so
+    /// error. The wake is published only after `Rooms::write` has returned, so
     /// the allocating transaction has committed and the store guard is released.
     fn record(&self, record: &DeviceActionRecord) {
         if let Some(state_dir) = &self.state_dir {
@@ -760,19 +763,22 @@ impl DeviceToolBinding {
         };
         let line = record.room_line();
         let room = &admission.room;
-        let committed = crate::persistent_rooms::with_rooms(&self.state, |store| {
-            store.append_message_threaded(
-                room,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                &line,
-                Utc::now(),
-                None,
-                None,
-            )
-        })
-        .ok();
+        let committed = self
+            .state
+            .rooms
+            .write(|store| {
+                store.append_message_threaded(
+                    room,
+                    "system",
+                    RoomParticipantKind::System,
+                    RoomMessageKind::System,
+                    &line,
+                    Utc::now(),
+                    None,
+                    None,
+                )
+            })
+            .ok();
         if let Some(message) = committed {
             crate::persistent_rooms::publish_room_wake(&self.state, room, &message);
         }
@@ -1457,60 +1463,62 @@ mod tests {
                     .expect("registry");
                 let package = crate::room_agent_authority::resolve_package(agent).expect("package");
                 let room = RoomKey::new("garden-room");
-                crate::persistent_rooms::with_rooms(&state, |store| {
-                    store.create_in_workspace(
-                        room.clone(),
-                        "Garden",
-                        Some(crate::tests::canonical_test_workspace(tmp.path())),
-                        None,
-                        Utc::now(),
-                    )?;
-                    let member = RoomParticipant {
-                        id: agent.into(),
-                        kind: RoomParticipantKind::Agent,
-                        display_name: "Florist".into(),
-                    };
-                    for participant in [
-                        RoomParticipant {
-                            id: "human".into(),
-                            kind: RoomParticipantKind::Human,
-                            display_name: "Human".into(),
-                        },
-                        member.clone(),
-                    ] {
-                        store.add_participant(&room, participant, Utc::now())?;
-                    }
-                    store.bootstrap_local_room_agent(
-                        &room,
-                        "human",
-                        member,
-                        agent,
-                        "fixture-operator",
-                        Utc::now(),
-                    )?;
-                    store.authorize_room_agent(
-                        &room,
-                        ocean_store::AuthorizeAgentInput {
-                            agent_member_id: agent.into(),
-                            agent_package_id: agent.into(),
-                            agent_definition_digest: package.definition_digest.clone(),
-                            agent_definition_revision: None,
+                state
+                    .rooms
+                    .write(|store| {
+                        store.create_in_workspace(
+                            room.clone(),
+                            "Garden",
+                            Some(crate::tests::canonical_test_workspace(tmp.path())),
+                            None,
+                            Utc::now(),
+                        )?;
+                        let member = RoomParticipant {
+                            id: agent.into(),
+                            kind: RoomParticipantKind::Agent,
                             display_name: "Florist".into(),
-                            owner_member_id: "human".into(),
-                            authorized_by: "fixture-operator".into(),
-                            activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
-                            context_policy: ocean_store::ContextPolicy::InvocationOnly,
-                            memory_scope: ocean_store::MemoryScope::None,
-                            requested_capabilities: package.requested_capabilities.clone(),
-                            room_capability_grants: grants.map(str::to_string).to_vec(),
-                            decision_id: "authorize-device".into(),
-                            request_digest: "authorize-device-digest".into(),
-                        },
-                        Utc::now(),
-                    )?;
-                    Ok::<_, ocean_store::RoomStoreError>(())
-                })
-                .expect("room-agent authority fixture");
+                        };
+                        for participant in [
+                            RoomParticipant {
+                                id: "human".into(),
+                                kind: RoomParticipantKind::Human,
+                                display_name: "Human".into(),
+                            },
+                            member.clone(),
+                        ] {
+                            store.add_participant(&room, participant, Utc::now())?;
+                        }
+                        store.bootstrap_local_room_agent(
+                            &room,
+                            "human",
+                            member,
+                            agent,
+                            "fixture-operator",
+                            Utc::now(),
+                        )?;
+                        store.authorize_room_agent(
+                            &room,
+                            ocean_store::AuthorizeAgentInput {
+                                agent_member_id: agent.into(),
+                                agent_package_id: agent.into(),
+                                agent_definition_digest: package.definition_digest.clone(),
+                                agent_definition_revision: None,
+                                display_name: "Florist".into(),
+                                owner_member_id: "human".into(),
+                                authorized_by: "fixture-operator".into(),
+                                activation_policy: ocean_store::ActivationPolicy::ExplicitOnly,
+                                context_policy: ocean_store::ContextPolicy::InvocationOnly,
+                                memory_scope: ocean_store::MemoryScope::None,
+                                requested_capabilities: package.requested_capabilities.clone(),
+                                room_capability_grants: grants.map(str::to_string).to_vec(),
+                                decision_id: "authorize-device".into(),
+                                request_digest: "authorize-device-digest".into(),
+                            },
+                            Utc::now(),
+                        )?;
+                        Ok::<_, ocean_store::RoomStoreError>(())
+                    })
+                    .expect("room-agent authority fixture");
                 let (admission, permit) = crate::room_agent_authority::admit_room_agent(
                     &state,
                     &room,
@@ -1626,14 +1634,14 @@ mod tests {
             }
 
             fn room_lines(&self) -> Vec<String> {
-                crate::persistent_rooms::with_rooms(&self.state, |store| {
-                    store.transcript(&self.room, None)
-                })
-                .expect("transcript")
-                .into_iter()
-                .map(|row| row.body)
-                .filter(|body| body.starts_with("device action "))
-                .collect()
+                self.state
+                    .rooms
+                    .read(|store| store.transcript(&self.room, None))
+                    .expect("transcript")
+                    .into_iter()
+                    .map(|row| row.body)
+                    .filter(|body| body.starts_with("device action "))
+                    .collect()
             }
         }
 
@@ -1961,20 +1969,23 @@ mod tests {
             let garden = Garden::new(AGENT, fake).await;
             let revoke = async {
                 garden.fake.ready().await;
-                crate::persistent_rooms::with_rooms(&garden.state, |store| {
-                    store.set_room_agent_binding_status(
-                        &garden.room,
-                        AGENT,
-                        ocean_store::SetAgentBindingStatusInput {
-                            status: ocean_store::AgentBindingStatus::Revoked,
-                            actor: "fixture-operator".into(),
-                            decision_id: "revoke-device".into(),
-                            request_digest: "revoke-device-digest".into(),
-                        },
-                        Utc::now(),
-                    )
-                })
-                .expect("revoked");
+                garden
+                    .state
+                    .rooms
+                    .write(|store| {
+                        store.set_room_agent_binding_status(
+                            &garden.room,
+                            AGENT,
+                            ocean_store::SetAgentBindingStatusInput {
+                                status: ocean_store::AgentBindingStatus::Revoked,
+                                actor: "fixture-operator".into(),
+                                decision_id: "revoke-device".into(),
+                                request_digest: "revoke-device-digest".into(),
+                            },
+                            Utc::now(),
+                        )
+                    })
+                    .expect("revoked");
                 std::fs::write(garden.fake.folder().join("revoked"), "").unwrap();
             };
             let (refused, ()) = tokio::join!(garden.call("heater"), revoke);

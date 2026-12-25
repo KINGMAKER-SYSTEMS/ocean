@@ -32,7 +32,7 @@ use super::{
     ReauthorizeAgentBody, ResolvedPackage, GITHUB_READ_CAPABILITY,
 };
 use crate::device_actions::DeviceRegistry;
-use crate::persistent_rooms::{publish_room_wake, with_rooms};
+use crate::persistent_rooms::publish_room_wake;
 use crate::AppState;
 
 /// What an agent may do in one room.
@@ -124,7 +124,7 @@ pub(super) fn renew(
         memory_scope: rights.memory.as_str(),
         room_capability_grants: &rights.grants,
     })?;
-    let (binding, applied, audit) = with_rooms(state, |store| -> Result<_, ApiError> {
+    let (binding, applied, audit) = state.rooms.write(|store| -> Result<_, ApiError> {
         let pin = grant_pin(store, &room, &rights.grants)?;
         let request_digest = bind_github_pin(digest, pin.as_ref())?;
         let consumed = store
@@ -256,25 +256,27 @@ impl RoomOfAgent {
 
 fn rooms_of(state: &AppState, package: &ResolvedPackage) -> Result<Vec<RoomOfAgent>, ApiError> {
     let packages = Packages::from([(package.package_id.clone(), Ok(package.clone()))]);
-    with_rooms(state, |store| {
-        store
-            .rooms_of_agent_package(&package.package_id)?
-            .into_iter()
-            .map(|room| {
-                let digest = room.binding.agent_definition_digest.clone();
-                let profile = store.room_profile(&room.binding.room_id)?;
-                let facts = BindingFacts::read(store, room.binding, room.open)?;
-                Ok(RoomOfAgent {
-                    name: room.name,
-                    state: facts.state(&state.runtime, &packages),
-                    facts,
-                    profile,
-                    approved_files: store.agent_definition_files(&digest)?,
+    state
+        .rooms
+        .read(|store| {
+            store
+                .rooms_of_agent_package(&package.package_id)?
+                .into_iter()
+                .map(|room| {
+                    let digest = room.binding.agent_definition_digest.clone();
+                    let profile = store.room_profile(&room.binding.room_id)?;
+                    let facts = BindingFacts::read(store, room.binding, room.open)?;
+                    Ok(RoomOfAgent {
+                        name: room.name,
+                        state: facts.state(&state.runtime, &packages),
+                        facts,
+                        profile,
+                        approved_files: store.agent_definition_files(&digest)?,
+                    })
                 })
-            })
-            .collect::<Result<_, ocean_store::RoomStoreError>>()
-    })
-    .map_err(ApiError::from)
+                .collect::<Result<_, ocean_store::RoomStoreError>>()
+        })
+        .map_err(ApiError::from)
 }
 
 /// `GET /v1/rooms/agents/{package_id}/renewal` — what changed in the folder of an

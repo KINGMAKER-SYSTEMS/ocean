@@ -61,16 +61,18 @@ impl Fixture {
     /// A room with the agent in it, approved to read files and answer mentions.
     async fn room(&self, name: &str) -> RoomKey {
         let key = RoomKey::new(name);
-        with_rooms(&self.state, |store| {
-            store.create(key.clone(), name, None, Utc::now())?;
-            let ann = RoomParticipant {
-                id: "ann".into(),
-                kind: RoomParticipantKind::Human,
-                display_name: "Ann".into(),
-            };
-            store.add_participant(&key, ann, Utc::now())
-        })
-        .unwrap();
+        self.state
+            .rooms
+            .write(|store| {
+                store.create(key.clone(), name, None, Utc::now())?;
+                let ann = RoomParticipant {
+                    id: "ann".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Ann".into(),
+                };
+                store.add_participant(&key, ann, Utc::now())
+            })
+            .unwrap();
         let path = format!("/v1/rooms/persistent/{name}/agents");
         let (status, body) = self
             .call(
@@ -114,11 +116,11 @@ impl Fixture {
     }
 
     fn binding(&self, room: &RoomKey) -> RoomAgentBinding {
-        with_rooms(&self.state, |store| {
-            store.room_agent_binding(room, "helper")
-        })
-        .unwrap()
-        .unwrap()
+        self.state
+            .rooms
+            .read(|store| store.room_agent_binding(room, "helper"))
+            .unwrap()
+            .unwrap()
     }
 }
 
@@ -150,7 +152,7 @@ async fn an_agent_shows_the_state_it_is_in_now() {
     );
     let binding = fixture.binding(&RoomKey::new("one"));
     let package = resolve_package("helper").unwrap();
-    with_rooms(&fixture.state, |store| {
+    fixture.state.rooms.read(|store| {
         let approved = RoomAgentBinding {
             agent_definition_digest: package.definition_digest.clone(),
             ..binding
@@ -175,7 +177,11 @@ async fn the_first_mention_after_an_edit_says_why_nobody_answers() {
     let room = fixture.room("one").await;
     fixture.folder("\"room_post\"", "Be long.");
     for _ in 0..2 {
-        let before = with_rooms(&fixture.state, |store| store.transcript(&room, None)).unwrap();
+        let before = fixture
+            .state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         let refused = super::super::admit_room_agent(
             &fixture.state,
             &room,
@@ -185,7 +191,11 @@ async fn the_first_mention_after_an_edit_says_why_nobody_answers() {
         )
         .await;
         assert!(refused.is_err());
-        let after = with_rooms(&fixture.state, |store| store.transcript(&room, None)).unwrap();
+        let after = fixture
+            .state
+            .rooms
+            .read(|store| store.transcript(&room, None))
+            .unwrap();
         let new: Vec<_> = after[before.len()..]
             .iter()
             .map(|row| {
@@ -250,10 +260,11 @@ async fn an_edited_agent_is_renewed_in_all_its_rooms_at_once() {
         )
         .await;
     assert_eq!(status, 200);
-    with_rooms(&fixture.state, |store| {
-        store.close_with_marker(&closed, RoomCloser::Member("ann"), Utc::now())
-    })
-    .unwrap();
+    fixture
+        .state
+        .rooms
+        .write(|store| store.close_with_marker(&closed, RoomCloser::Member("ann"), Utc::now()))
+        .unwrap();
 
     let path = "/v1/rooms/agents/helper/renewal";
     fixture.folder("\"room_post\", \"file_issue\"", "Be long.");
@@ -310,10 +321,11 @@ async fn an_edited_agent_is_renewed_in_all_its_rooms_at_once() {
     );
 
     // One room whose owner is gone does not keep the other one waiting.
-    with_rooms(&fixture.state, |store| {
-        store.remove_participant(&two, "ann", Utc::now())
-    })
-    .unwrap();
+    fixture
+        .state
+        .rooms
+        .write(|store| store.remove_participant(&two, "ann", Utc::now()))
+        .unwrap();
     let (status, renewed) = fixture.call("POST", path, body.clone(), true).await;
     assert_eq!(status, 200, "{renewed}");
     assert_eq!(
@@ -380,10 +392,11 @@ async fn a_renewal_does_not_move_a_grant_to_another_repository() {
             decision_id: Uuid::new_v4().to_string(),
             request_digest: Uuid::new_v4().to_string(),
         };
-        with_rooms(&fixture.state, |store| {
-            store.put_room_profile(&room, profile, Utc::now())
-        })
-        .unwrap();
+        fixture
+            .state
+            .rooms
+            .write(|store| store.put_room_profile(&room, profile, Utc::now()))
+            .unwrap();
     };
     repository(1);
     let reauthorize = "/v1/rooms/persistent/one/agents/helper/reauthorize";

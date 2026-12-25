@@ -10,7 +10,6 @@ use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
 
 use super::{agentsworld_url, truncate_chars};
-use crate::persistent_rooms::with_rooms;
 use crate::room_agent_authority::{self, current_binding_on, RoomAgentAdmission};
 use crate::AppState;
 
@@ -117,7 +116,7 @@ impl FloorLever {
         if self.admission.operation_cancel.is_cancelled() {
             return None;
         }
-        with_rooms(&self.state, |store| {
+        self.state.rooms.read(|store| {
             let binding = current_binding_on(
                 store,
                 &self.admission.room,

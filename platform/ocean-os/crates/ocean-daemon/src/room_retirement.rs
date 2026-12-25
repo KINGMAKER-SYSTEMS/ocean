@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::persistent_rooms::{publish_room_wake, with_rooms};
+use crate::persistent_rooms::publish_room_wake;
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
@@ -65,7 +65,7 @@ pub(super) struct AliasProjection {
 }
 
 pub(super) fn aliases_projection(
-    store: &mut ocean_store::SqliteRoomStore,
+    store: &ocean_store::RoomReader,
     room: &RoomKey,
 ) -> Result<AliasProjection, RoomStoreError> {
     let page = store.room_participant_aliases(room)?;
@@ -109,7 +109,7 @@ pub(super) async fn room_participant_retire(
             from_id: &from_id,
             successor_id: &successor_id,
         })?;
-        let outcome = with_rooms(&state, |store| {
+        let outcome = state.rooms.write(|store| {
             store.retire_participant(
                 &room,
                 RetireParticipantInput {
@@ -145,12 +145,14 @@ pub(super) async fn room_participant_retire(
         if let Some(audit) = audit.as_ref() {
             publish_room_wake(&state, &room, audit);
         }
-        let (owner, alias_projection) = with_rooms(&state, |store| {
-            let owner = store.local_room_owner(&room)?.map(|o| o.member_id);
-            let aliases = aliases_projection(store, &room)?;
-            Ok::<_, RoomStoreError>((owner, aliases))
-        })
-        .map_err(ApiError::from)?;
+        let (owner, alias_projection) = state
+            .rooms
+            .read(|store| {
+                let owner = store.local_room_owner(&room)?.map(|o| o.member_id);
+                let aliases = aliases_projection(store, &room)?;
+                Ok::<_, RoomStoreError>((owner, aliases))
+            })
+            .map_err(ApiError::from)?;
         Ok((
             StatusCode::OK,
             json!({
