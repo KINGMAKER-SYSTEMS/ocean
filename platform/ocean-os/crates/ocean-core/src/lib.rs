@@ -12,6 +12,7 @@ pub mod extensions;
 mod inspect;
 mod permission;
 mod permission_card;
+pub mod private_files;
 pub mod speech;
 pub mod usage;
 pub mod usage_answers;

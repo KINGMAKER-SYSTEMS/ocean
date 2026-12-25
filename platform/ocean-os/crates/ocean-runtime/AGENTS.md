@@ -113,6 +113,22 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   a part, the marker stays as it was. Do not wrap these tools in `SpillingTool`:
   it shows whole lines only, and their results are often one line of JSON.
   Tests: `--lib agent_loop::tests::a_cut_result`.
+- A cut print of one source file of more than 400 lines (`read`, or a `bash` call
+  that only runs `cat`, `head`, `tail`, `nl` or `sed`) ends with the file's outline,
+  as a text of its own, once per chat and file version. `SpillingTool` adds it,
+  because it sees what `BashTool` cut and cuts the rest itself; do not add a second
+  place. `src/source_outline.rs` holds the limits, `tools/bash/printed.rs` finds the
+  file, and the session's `ArtifactStore` remembers which outlines it gave. Tests:
+  `--test source_outlines`, `--lib source_outline` and `--lib tools::bash::printed`.
+- `read` shows the text of a PDF or notebook and the entries of a zip file; the path
+  of a zip file plus `/` and a name reads one entry. `src/documents.rs` hands the open
+  file to a child, the daemon's program in the role `--read-document`
+  (`documents/reader.rs`), which has no environment, cannot open files or connections
+  or start programs, and ends at 512 MB or 10 seconds. Everything that takes such a
+  file apart (`documents/formats.rs`) runs there and nowhere else. A program that does
+  not call `documents::run_if_reader` at its start opens no PDF or zip files. The
+  shown text never becomes a hashline snapshot. Tests: `--lib documents` and
+  `cargo test --locked -p ocean-daemon --test documents`.
 - Browser tool schemas are frozen and always registered. On a local or
   small-context route `ocean-agent` leaves out the tools whose provider sets
   `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
@@ -436,8 +452,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     concerns only the chats of its own project.
   - Tests use a temporary home with temporary projects, never a real one.
     Validate with `cargo test --locked -p ocean-runtime --lib undo`.
-- `src/private_files.rs` says which files and folders hold credentials, for the
-  daemon's file routes and for the undo record. The daemon passes its own folders to
+- `src/private_files.rs` says which folders hold credentials, and
+  `ocean_core::private_files` which files, for the daemon's file routes and for the
+  undo record. The daemon passes its own folders to
   both (`filesystem::own_folders`: config and state). Its tests are the daemon's
   `filesystem` tests.
 - On Unix, `BashTool` starts every command with `ocean_spawn::Group::start` in a fresh Unix session (`setsid`), without a controlling terminal, and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Find the tree by its session: a process keeps that when it makes a process group, as `timeout` and `set -m` do, and when its parent has ended. Look again until nothing is left: a process can start another one until it has ended, and macOS does not kill a group in one step. On macOS ask for the short process record only: the system refuses the long one for a set-user-id program such as `top`, which would then go on. Disarm the cleanup only after the leader is reaped, because its id is the session's; what it left in the background may then go on. Reap it once the pipes have closed or, for a background process that keeps them open, when the call returns, without an await in between: a halt stops either everything or nothing. Start commands only with `Group::start`, which also puts them on the list for `ocean_spawn::kill_running_commands`. A daemon that ends without dropping its turns calls that first. A runner is not on that list, on purpose: a job outlives a daemon that is forced to end. From then on no command starts and no call of the tool returns (`stay_if_the_process_ends` in `execute_reporting`, which the loop calls), because the turn would go on with its next step, so the process has to end. No lock that other commands need may be held while one starts: a start hangs in a folder on a disk that does not answer. Deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.

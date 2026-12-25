@@ -93,7 +93,7 @@ fn only_reads(words: &[Word]) -> bool {
     let Some((program, args)) = words.split_first() else {
         return false;
     };
-    match fixed(program) {
+    match program.fixed() {
         Some("find") => {
             let is_number = |option: &str| option[1..].starts_with(|c: char| c.is_ascii_digit());
             has_only(args, |o| is_number(o) || FIND_OPTIONS.contains(&o))
@@ -108,10 +108,10 @@ fn only_reads(words: &[Word]) -> bool {
 fn git_only_reads(args: &[Word]) -> bool {
     let mut args = args.iter();
     loop {
-        match args.next().and_then(fixed) {
+        match args.next().and_then(Word::fixed) {
             Some("--no-pager") => {}
             // The folder must be one word. `c*` can become `c1 commit`.
-            Some("-C") if args.next().and_then(fixed).is_some() => {}
+            Some("-C") if args.next().and_then(Word::fixed).is_some() => {}
             Some(command) if GIT_COMMANDS.contains(&command) => break,
             _ => return false,
         }
@@ -119,11 +119,6 @@ fn git_only_reads(args: &[Word]) -> bool {
     // Git also takes the beginning of an option.
     let is_output = |name: &str| name.len() > 2 && "--output".starts_with(name);
     has_only(args.as_slice(), |option| !is_output(name(option)))
-}
-
-/// The word, if bash leaves it as it is.
-fn fixed(word: &Word) -> Option<&str> {
-    word.pattern.is_none().then_some(&*word.text)
 }
 
 /// Whether each argument is an accepted option or none at all. A file can be named

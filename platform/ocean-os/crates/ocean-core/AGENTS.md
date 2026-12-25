@@ -39,6 +39,9 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   answered. Whether to ask, and which tool to use, is said by the base prompt and
   the tools. Change a text together with the client it describes. The terminal's
   list of components has a test in `ocean-tui`; the other lists are kept by hand.
+- `src/private_files.rs` says which files hold credentials by their names, for every
+  crate that serves, copies or indexes files. Folders are the business of
+  `ocean_runtime::private_files`.
 - Session synchronization uses a bounded `SessionSyncSnapshot` plus opaque
   boot-local `SessionEventFence`; it carries the persisted monotonic
   legacy-default-zero model `config_revision`, excludes raw messages, tool

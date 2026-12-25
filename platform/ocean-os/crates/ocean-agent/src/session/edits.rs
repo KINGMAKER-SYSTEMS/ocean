@@ -90,7 +90,7 @@ impl SessionWork {
 }
 
 /// `path` without symbolic links, as far as it exists.
-fn settled(path: &Path) -> PathBuf {
+pub(super) fn settled(path: &Path) -> PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
     }

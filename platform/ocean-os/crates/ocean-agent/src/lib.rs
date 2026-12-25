@@ -40,7 +40,7 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    BadEnding, FileEdits, Session as StoredSession, SessionGoalError, SessionOverview,
+    BadEnding, FileEdits, SavedJob, Session as StoredSession, SessionGoalError, SessionOverview,
     SessionWindow, SessionWork, TitleSource, SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;

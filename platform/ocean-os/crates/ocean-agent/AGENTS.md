@@ -371,6 +371,9 @@ transcripts by session id.
   says that an earlier version dropped older rows. A session stored without the
   two gets both from the rows it has left, and `/diff` then says that the record
   may have a gap.
+- `src/session/saved_job.rs` reads a factory job from its session file for
+  `src/bin/ocean-code-replay.rs`, which measures a starting pack of `ocean-code`
+  (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,

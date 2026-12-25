@@ -1,6 +1,7 @@
 use super::query_flag_truthy;
 use axum::{extract::Query, http::StatusCode, Json};
-use ocean_runtime::private_files::{is_private_path, PrivateFolders};
+use ocean_core::private_files::is_private_path;
+use ocean_runtime::private_files::PrivateFolders;
 use serde_json::json;
 
 /// Expand a leading `~` to `$HOME`. Returns the literal path unchanged when
