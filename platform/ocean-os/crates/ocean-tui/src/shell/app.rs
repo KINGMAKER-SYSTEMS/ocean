@@ -1842,11 +1842,13 @@ impl App {
         }
         if self.launch_open {
             match evt {
-                CrosstermEvent::Key(k) => self.launch_key(k),
-                CrosstermEvent::Mouse(m) => self.launch_mouse(m),
-                _ => {}
+                // Whoever types or pastes here writes a message.
+                CrosstermEvent::Paste(_) => self.launch_open = false,
+                CrosstermEvent::Key(k) if starts_a_message(&k) => self.launch_open = false,
+                CrosstermEvent::Key(k) => return self.launch_key(k),
+                CrosstermEvent::Mouse(m) => return self.launch_mouse(m),
+                _ => return,
             }
-            return;
         }
         // `/permissions` is a daemon-owned modal picker. No input leaks to the
         // composer while the current mode is loading or a selection is saving.
@@ -5802,11 +5804,9 @@ impl App {
 
     fn launch_key(&mut self, k: crossterm::event::KeyEvent) {
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.launch_open = false,
-            KeyCode::Up | KeyCode::Char('k') => self.launch_sel = self.launch_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1)
-            }
+            KeyCode::Esc => self.launch_open = false,
+            KeyCode::Up => self.launch_sel = self.launch_sel.saturating_sub(1),
+            KeyCode::Down => self.launch_sel = (self.launch_sel + 1).min(Self::LAUNCH_ROWS - 1),
             KeyCode::Enter | KeyCode::Char(' ') => self.launch_apply(),
             _ => {}
         }
@@ -9067,6 +9067,13 @@ fn truncate_cells(raw: &str, max_width: usize) -> String {
     out
 }
 
+/// Whether this key on the start card is the beginning of a message. A space is not: it
+/// opens the chosen line.
+fn starts_a_message(key: &crossterm::event::KeyEvent) -> bool {
+    let shortcut = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+    matches!(key.code, KeyCode::Char(c) if c != ' ') && !key.modifiers.intersects(shortcut)
+}
+
 /// Does `pos` (col, row) fall inside `r`?
 fn rect_has(r: Rect, pos: (u16, u16)) -> bool {
     let (x, y) = pos;
@@ -12188,6 +12195,27 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn whoever_types_on_the_start_card_writes_a_message() {
+        let mut typed = launch_app();
+        for ch in "just /go".chars() {
+            typed.on_crossterm(key_event(KeyCode::Char(ch)));
+        }
+        assert!(!typed.launch_open);
+        assert_eq!(typed.chat.composer_text(), "just /go");
+
+        let mut pasted = launch_app();
+        pasted.on_crossterm(CrosstermEvent::Paste("a pasted line".into()));
+        assert!(!pasted.launch_open);
+        assert_eq!(pasted.chat.composer_text(), "a pasted line");
+
+        let mut chosen = launch_app();
+        chosen.on_crossterm(key_event(KeyCode::Down));
+        chosen.on_crossterm(key_event(KeyCode::Char(' ')));
+        assert!(chosen.resume_open, "a space opens the chosen line");
+        assert_eq!(chosen.chat.composer_text(), "");
     }
 
     #[test]
