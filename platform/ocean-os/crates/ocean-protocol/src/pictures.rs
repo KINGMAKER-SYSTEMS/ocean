@@ -37,7 +37,10 @@ pub(crate) fn within_limits<'a>(model: &Model, context: &'a Context) -> Cow<'a, 
     } else {
         MAX_PICTURE_BYTES
     };
-    let old = too_heavy(pictures.iter().map(|data| data.len()), limit);
+    // Both limits leave room for one that is a little heavier.
+    let alone = limit / 4 * 5;
+    let sizes = pictures.iter().map(|data| data.len());
+    let old = too_heavy(sizes.map(|size| if size > alone { 0 } else { size }), limit);
     let side = model.id.contains("claude").then(|| {
         if pictures.len() - old > MANY_PICTURES {
             MAX_PICTURE_SIDE
@@ -55,6 +58,15 @@ pub(crate) fn within_limits<'a>(model: &Model, context: &'a Context) -> Cow<'a, 
                      ones. If it matters now, look at it again or ask for it.]"
                         .into(),
                 );
+            }
+            if data.len() > alone {
+                let megabytes = |base64: usize| base64 as f64 * 0.75 / 1e6;
+                return Some(format!(
+                    "[A picture of {:.1} MB was here. It is saved but not sent: one picture may \
+                     have {:.1} MB. A smaller copy can be sent.]",
+                    megabytes(data.len()),
+                    megabytes(alone)
+                ));
             }
             note_for(data, side?)
         })
@@ -306,6 +318,16 @@ mod tests {
             [6_000_000],
             "nothing newer needs its room"
         );
+
+        // One that no request has room for costs the others nothing.
+        let mut heavy = chat(photo(2), 0);
+        heavy.messages.extend(chat(photo(8), 0).messages);
+        assert_eq!(weights(&hub, &heavy), [2_000_000, 0]);
+        assert_eq!(weights(&direct, &heavy), [2_000_000, 8_000_000]);
+        heavy.messages.extend(chat(photo(2), 0).messages);
+        assert_eq!(weights(&hub, &heavy), [2_000_000, 0, 2_000_000]);
+        let words = serde_json::to_string(&within_limits(&hub, &heavy).messages).unwrap();
+        assert!(words.contains("A picture of 6.0 MB was here"), "{words}");
     }
 
     #[test]
