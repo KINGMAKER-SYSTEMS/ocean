@@ -702,8 +702,8 @@ launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 A daemon that runs on but no longer answers does not exit, so its supervisor
 does not restart it. The daemon therefore asks itself `/health` every 30
 seconds. After four misses in a row it writes down what each of its threads is
-doing, logs an error, kills the shell commands that its turns wait for, and exits
-with code 75. Its supervisor starts it again.
+doing, logs an error, kills the shell commands that its turns wait for and the
+`git` of the undo record, and exits with code 75. Its supervisor starts it again.
 The report is `~/.local/state/ocean/logs/hang-<UTC time>.txt`. Five are kept.
 
 A round does not count if the computer slept, or if its load is above 8 per
@@ -1496,7 +1496,8 @@ What is in source today, and what is not:
 3. **Room, roster, and the agent package.** Create or choose the room, join
    the owner as a Human, and register the assistant package as an Agent
    participant owned by that human. The package is a folder under the
-   daemon's agents root (`$OCEAN_AGENTS_DIR`, else `agents/`) and declares
+   daemon's agents root (`$OCEAN_AGENTS_DIR`, else `agents/` in the config
+   folder) and declares
    the agent; scope, credentials, and approver are room configuration and
    never package content.
 
@@ -1766,7 +1767,7 @@ Inspect stderr/stdout and the footer. As of OCEAN-189 the CLI exits non-zero on 
 The turn names an agent folder that is missing or does not load. The error says why: a wrong name comes with the installed agents, a broken `agent.toml` with the line and, for an unknown key, the nearest known one. Nothing was saved, so correct it and send the turn again. To check every folder at once:
 
 ```bash
-OCEAN_AGENTS_DIR="$HOME/.config/ocean-rs/agents" ocean-rs agents lint
+ocean-rs agents lint
 ```
 
 ### Permission/tool action stalls

@@ -42,14 +42,19 @@ pub(crate) fn open() -> Option<Arc<UndoStore>> {
 /// Ends the calls that a stopped daemon left open, then drops old data once a
 /// day until `cancel`.
 pub(crate) async fn run_upkeep(store: Arc<UndoStore>, cancel: CancellationToken) {
-    let upkeep = async {
+    let recover = || async {
         if let Err(error) = store.recover().await {
             tracing::warn!(%error, "calls that were left open could not be ended");
         }
+    };
+    let upkeep = async {
+        recover().await;
         let mut delay = FIRST_CLEAN;
         loop {
             tokio::time::sleep(delay).await;
             delay = CLEAN_EVERY;
+            // What a killed Git had locked at the start can be ended by now.
+            recover().await;
             match store.clean(LIMIT).await {
                 Ok(bytes) => tracing::info!(bytes, "undo data cleaned"),
                 Err(error) => tracing::warn!(%error, "undo data could not be cleaned"),
