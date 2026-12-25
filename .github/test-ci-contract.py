@@ -220,11 +220,19 @@ class BuildWorkflowContract(unittest.TestCase):
         # The desktop app is its own workspace, so its commands name no package.
         self.assertEqual(commands(self.jobs["surface"], "cargo")[-2:], ["cargo build --locked", "cargo test --locked --no-fail-fast"])
 
-    def test_no_step_is_conditional_or_allowed_to_fail(self):
+    def test_no_step_is_conditional_and_only_the_score_may_fail(self):
         for name, job in self.jobs.items():
             # Steps sit at six spaces; the job's own `if:` is at four.
             self.assertIsNone(re.search(r"^ {6,}(?:- )?if:", job, re.M), name)
-        self.assertNotIn("continue-on-error", self.text)
+        # The score reports and judges nothing: it takes three minutes at most, and comes
+        # before the tests, so that a build that fails them has one too.
+        steps = self.jobs["daemon"].split("      - name: ")
+        reports = [step for step in steps if "continue-on-error" in step]
+        self.assertEqual([step.splitlines()[0] for step in reports], ["Score on the old faults", "Keep the score"])
+        self.assertEqual(reports, steps[2:4])
+        self.assertTrue(steps[1].startswith("Build the five programs\n"))
+        self.assertLessEqual(sum(int(re.search(r"timeout-minutes: (\d+)", step)[1]) for step in reports), 3)
+        self.assertEqual(self.text.count("continue-on-error"), 2)
         self.assertNotIn("|| true", self.text)
 
     def test_every_job_is_bounded_and_read_only(self):

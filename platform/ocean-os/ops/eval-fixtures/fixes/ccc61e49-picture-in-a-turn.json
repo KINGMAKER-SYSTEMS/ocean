@@ -1,0 +1,15 @@
+{
+  "fix": "ccc61e49",
+  "fault": "A picture counted as long as its bytes, twenty times too much, so one screenshot pushed the earlier steps of the turn out.",
+  "prompt": "Do the task.",
+  "model": "openai-compatible/small",
+  "env": {"OCEAN_YOLO": "1", "OCEAN_LOCAL_CONTEXT_WINDOWS": "{\"openai-compatible/small\": 40000}", "OCEAN_LOCAL_VISION": "{\"openai-compatible/small\": true}"},
+  "settings": "[[mcp.server]]\nname = \"eval\"\ncommand = \"python3\"\nargs = [\"$fixtures/tool_server.py\", \"picture\"]\n",
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo FIRST; seq 10000 11000"}}]}},
+    {"reply": {"calls": [{"name": "search_tools", "arguments": {"query": "picture"}}]}},
+    {"reply": {"calls": [{"name": "mcp__eval__picture", "arguments": {}}]}},
+    {"expect": {"bytes": {"min": 100000}, "text": {"has": ["Do the task.", "FIRST"]}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

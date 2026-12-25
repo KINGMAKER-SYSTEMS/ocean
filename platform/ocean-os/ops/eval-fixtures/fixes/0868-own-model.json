@@ -1,0 +1,14 @@
+{
+  "fix": "#868",
+  "fault": "The agent did not know which model it was, and guessed when somebody asked.",
+  "prompt": "Which model are you?",
+  "model": "glm/glm-5.4",
+  "logins": ["glm", "anthropic"],
+  "steps": [
+    {"expect": {"system": {"has": ["glm", "glm-5.4"], "lacks": "claude-opus-5"}}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"model_id": "anthropic/claude-opus-5"}},
+    {"expect": {"provider": "anthropic", "system": {"has": ["anthropic", "claude-opus-5"], "lacks": "glm-5.4"}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

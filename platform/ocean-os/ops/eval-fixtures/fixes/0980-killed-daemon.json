@@ -1,0 +1,15 @@
+{
+  "fix": "#980",
+  "fault": "A turn that was running when the daemon ended was lost, and nobody was told.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran >> ran.txt"}}]}},
+    {"expect": {"messages.-1.role": "tool"}, "reply": {"end": "hold"}},
+    {"http": "GET /v1/sessions/$session", "expect": {"session.messages.-1.role": "toolResult"}},
+    {"restart": "kill"},
+    {"expect": {"text": {"has": ["Do the task.", "echo ran"]}, "messages.-1.role": "user"}, "reply": "Done."}
+  ],
+  "test": ["sh", "-ec", "test \"$(cat ran.txt)\" = ran"]
+}

@@ -1,0 +1,19 @@
+{
+  "fix": "#1539",
+  "fault": "A limit that Claude gives without an end was forgotten, so every turn tried the refused login again before it went on.",
+  "prompt": "Do the task.",
+  "model": "anthropic/claude-opus-5",
+  "logins": ["anthropic", "anthropic#2"],
+  "env": {"OCEAN_RETRY_MAX_ATTEMPTS": "1"},
+  "steps": [
+    {"expect": {"login": "anthropic"}, "reply": {"status": 429, "body": {"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}}}},
+    {"expect": {"login": "anthropic#2"}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"prompt": "Another task."}},
+    {"expect": {"login": "anthropic#2"}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"prompt": "A third task."}},
+    {"expect": {"login": "anthropic#2"}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

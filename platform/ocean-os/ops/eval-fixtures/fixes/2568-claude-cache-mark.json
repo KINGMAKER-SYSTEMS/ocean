@@ -1,0 +1,13 @@
+{
+  "fix": "#2568",
+  "fault": "The mark for Claude's cache stood one message too early, so the newest message was paid in full and then once more.",
+  "prompt": "Do the task.",
+  "model": "anthropic/claude-opus-5",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"expect": {"body.messages.-1.content.-1.cache_control.type": "ephemeral"},
+     "reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran"}}]}},
+    {"expect": {"messages.-1.role": "tool", "body.messages.-1.content.-1.cache_control.type": "ephemeral"}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

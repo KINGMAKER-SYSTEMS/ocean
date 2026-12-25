@@ -1,0 +1,10 @@
+# Changes for the worse that somebody wanted. `ocean_eval.py compare` fails without a line
+# here when a case is lost, or takes over 10% more requests or bytes than in the old score.
+#
+#   [[accepted]]
+#   since = "046ce520c2f1"      # `revision` of the old score. Against a newer one the line is
+#                               # dead, and can be deleted.
+#   case = "1047-step-limit"    # Without it, the line is for every case.
+#   bytes = 25                  # How much more there may be, in percent; `rounds` for requests,
+#                               # or `lost = true` for a case that fails or is gone.
+#   reason = "The tools now say how to use them."
