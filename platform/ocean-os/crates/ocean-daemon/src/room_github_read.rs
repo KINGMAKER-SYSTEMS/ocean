@@ -297,7 +297,7 @@ mod tests {
     /// the admission permit and config dir that keep it alive.
     struct Fixture {
         binding: RoomTurnBinding,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        _permit: crate::turn_limiter::TurnPermit,
         _tmp: tempfile::TempDir,
     }
 

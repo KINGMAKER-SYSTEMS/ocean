@@ -217,21 +217,36 @@ fn change_list(copy: &Path, change: impl FnOnce(&mut List)) {
     write_list(copy, &list).unwrap();
 }
 
+/// Gives `ocean.toml` in a copy another name.
+fn rename(copy: &Path, to: &str) {
+    change_list(copy, |list| {
+        let entry = list.files.remove("ocean.toml").unwrap();
+        list.files.insert(to.to_owned(), entry);
+    });
+    let to = packed(copy, to);
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::rename(packed(copy, "ocean.toml"), to).unwrap();
+}
+
 #[test]
-fn a_copy_with_impossible_or_unknown_names_is_refused() {
-    let rename = |to: &'static str| {
-        move |copy: &Path| {
-            change_list(copy, |list| {
-                let entry = list.files.remove("ocean.toml").unwrap();
-                list.files.insert(to.to_owned(), entry);
-            });
-            let to = packed(copy, to);
-            fs::create_dir_all(to.parent().unwrap()).unwrap();
-            fs::rename(packed(copy, "ocean.toml"), to).unwrap();
-        }
-    };
-    refused(rename("sessions/../out.toml"), "is not the name of a file");
-    refused(rename("later.toml"), "use the newer Ocean");
+fn a_copy_with_an_impossible_name_is_refused() {
+    let out = "sessions/../out.toml";
+    refused(|copy| rename(copy, out), "is not the name of a file");
+}
+
+/// Whoever goes back to an older Ocean needs the newest copies too.
+#[test]
+fn what_only_a_newer_ocean_knows_is_named_and_left_out() {
+    let (ocean, copy) = copied();
+    rename(&copy, "later.toml");
+    ocean.write("later.toml", "present", 10);
+    let places = Ocean::places(ocean.folder.path());
+    let ready = Restore::new(&places).unwrap().prepare("1").unwrap();
+    assert_eq!(ready.unknown, ["later.toml"]);
+    assert!(ready.items().iter().all(|item| item.name != "later.toml"));
+    ready.put_back().unwrap();
+    assert_eq!(fs::read(ocean.data("later.toml")).unwrap(), b"present");
+    assert!(put_back(&ocean, "1").is_ok(), "nothing is left in the way");
 }
 
 #[test]

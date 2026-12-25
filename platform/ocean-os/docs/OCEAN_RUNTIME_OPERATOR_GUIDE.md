@@ -635,7 +635,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -758,7 +758,7 @@ offshore and device tools. A private browser goes on until the next start ends i
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
-The daemon limits how many agent turns can run simultaneously via a bounded semaphore. When the pool is full, `POST /v1/agent/turns` returns HTTP 429. The lower-level `POST /v1/requests` compatibility route returns its normal HTTP 200 envelope with `ok:false`; neither route queues the turn. Default: **24**. Set `OCEAN_MAX_CONCURRENT_TURNS` to a positive integer to override; a `0` or non-numeric value falls back to the default rather than shutting off intake.
+The daemon limits how many agent turns can run simultaneously via a bounded semaphore. When the pool is full, `POST /v1/agent/turns` returns HTTP 429. The lower-level `POST /v1/requests` compatibility route returns its normal HTTP 200 envelope with `ok:false`; neither route queues the turn. Work that Ocean itself queues for a session leaves the last 4 slots to people; with a limit of 5 or less it starts only while no other turn runs. Default: **24**. Set `OCEAN_MAX_CONCURRENT_TURNS` to a positive integer to override; a `0` or non-numeric value falls back to the default rather than shutting off intake.
 
 ```bash
 (cd "$HOME" && OCEAN_MAX_CONCURRENT_TURNS=8 "$OCEAN_DAEMON_BIN")
@@ -986,6 +986,8 @@ GET    /metrics                           Prometheus text (v0.0.4); Content-Type
 POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, agent, message_id, on_restart, title, ... }; an agent that does not resolve is refused; a repeated message_id returns the first turn; title names the chat unless a person has
 GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
 GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
+POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
+POST   /v1/messages/cancel                stop all that a session has running or waiting, and all beneath {session_id}; answers with what it stopped
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -1060,7 +1062,7 @@ POST   /v1/extensions/{id}/update         replace a disabled package, same body 
 DELETE /v1/extensions/{id}                remove a disabled package {expected_state_revision, purge_state}; its data stays unless purge_state is true
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
+POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests

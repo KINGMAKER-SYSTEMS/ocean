@@ -574,9 +574,19 @@ pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     admitted_request: std::sync::Mutex<Option<RequestId>>,
-    /// The turn that ended under this lease. Fields are dropped in this order,
-    /// so its hooks run after the lane is free.
+    /// Fields are dropped in this order, so these two follow once the lane is
+    /// free: whoever waits for that is told, and the hooks run of a turn that
+    /// ended under this lease.
+    _freed: NotifyOnDrop,
     ended: std::sync::Mutex<Option<turn_hooks::Ended>>,
+}
+
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 #[derive(Debug)]
@@ -628,11 +638,12 @@ impl Drop for SteeringRegistration {
 }
 
 impl SessionOperationLease {
-    fn new(id: SessionId, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+    fn new(id: SessionId, guard: tokio::sync::OwnedMutexGuard<()>, freed: NotifyOnDrop) -> Self {
         Self {
             id,
             _guard: guard,
             admitted_request: Default::default(),
+            _freed: freed,
             ended: Default::default(),
         }
     }
@@ -738,6 +749,8 @@ pub struct AgentRuntime {
     /// created on demand and kept for the process lifetime (one cheap Arc<Mutex>
     /// per session ever touched — negligible).
     session_locks: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// See [`AgentRuntime::session_freed`].
+    session_freed: Arc<tokio::sync::Notify>,
     /// Open mid-turn steering inboxes, one per session whose operator turn is
     /// running (see [`AgentRuntime::open_steering`]). Entries live exactly as
     /// long as the turn's [`SteeringRegistration`].
@@ -852,6 +865,7 @@ impl AgentRuntime {
             undo: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_freed: Default::default(),
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
@@ -1093,7 +1107,16 @@ impl AgentRuntime {
 
     /// Acquire the shared mutation lane for a durable queued internal operation.
     pub async fn session_operation(&self, id: SessionId) -> SessionOperationLease {
-        SessionOperationLease::new(id, self.session_lock(id).lock_owned().await)
+        // A caller that gives up may have been handed the lane at that moment.
+        let freed = NotifyOnDrop(Arc::clone(&self.session_freed));
+        let guard = self.session_lock(id).lock_owned().await;
+        SessionOperationLease::new(id, guard, freed)
+    }
+
+    /// Wait until some session was given up since the last call. For one caller
+    /// that looks at the sessions it waits for each time.
+    pub async fn session_freed(&self) {
+        self.session_freed.notified().await;
     }
 
     /// Open a steering inbox for the operator turn about to run on
@@ -1149,7 +1172,10 @@ impl AgentRuntime {
     ) -> Result<SessionOperationLease, SessionOperationBusy> {
         self.session_lock(id)
             .try_lock_owned()
-            .map(|guard| SessionOperationLease::new(id, guard))
+            .map(|guard| {
+                let freed = NotifyOnDrop(Arc::clone(&self.session_freed));
+                SessionOperationLease::new(id, guard, freed)
+            })
             .map_err(|_| SessionOperationBusy)
     }
 
@@ -3274,8 +3300,7 @@ impl AgentRuntime {
         &self,
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
-        let guard = self.session_lock(id).lock_owned().await;
-        let lease = SessionOperationLease::new(id, guard);
+        let lease = self.session_operation(id).await;
         self.compact_session_with_lease(&lease).await
     }
 
@@ -3968,11 +3993,12 @@ impl AgentRuntime {
         // The session goal follows the flag: it changes between turns, so it
         // belongs in the new message, not in the cached system prompt. A replay
         // keeps the message, and the goal in it, that was already accepted. What
-        // an undo changed since the last turn comes next, once.
+        // an undo changed since the last turn comes next, once. Where the turn
+        // works comes last, on every turn: any older message can be hidden.
         let notes = if reuse_accepted_user {
             String::new()
         } else {
-            session.next_goal_block() + &session.next_undone_block()
+            session.next_goal_block() + &session.next_undone_block() + &session.workspace_line()
         };
         let user_text = {
             let flag = client.flag;
@@ -4272,7 +4298,8 @@ impl AgentRuntime {
         if !tools_disabled {
             known_tools.extend(tools.iter().map(|tool| tool.name().to_owned()));
             // Offered by the runtime loop itself rather than assembled here.
-            known_tools.insert("search_tools".to_owned());
+            known_tools
+                .extend(["search_tools", ocean_protocol::call_tool::CALL_TOOL].map(str::to_owned));
             if checkpoint_tools {
                 use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
                 known_tools.extend([CHECKPOINT, REWIND].map(str::to_owned));
@@ -4366,6 +4393,10 @@ impl AgentRuntime {
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
         cfg.undo = undo;
+        // Without `read` the model could not follow a link into the store.
+        if cfg.tools.iter().any(|tool| tool.name() == "read") {
+            cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);
+        }
         cfg.checkpoint_tools = checkpoint_tools;
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
@@ -6929,16 +6960,19 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    mod call_tool;
     #[cfg(unix)]
     mod chat_titles;
     mod client_names;
     mod compact_session;
     mod context_checkpoint;
+    mod cut_results;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
     mod session_goal;
     mod session_inspect;
+    mod steady_prompt;
     #[cfg(unix)]
     mod tool_servers;
     #[cfg(unix)]
@@ -7315,7 +7349,11 @@ mod tests {
         )));
         assert!(!system.contains("gpt-5.6-sol"));
         assert!(!system.contains("token=private"));
-        assert_eq!(users, &[format!("[?] {question}")]);
+        let [asked] = users.as_slice() else {
+            panic!("expected one message: {users:?}");
+        };
+        let asked = session_goal::without_workspace_line(asked);
+        assert_eq!(asked, format!("[?] {question}"));
     }
 
     /// Folder-as-agent rules ride in the system prompt, rebuilt every turn, and
@@ -7484,6 +7522,8 @@ mod tests {
         }
 
         let mut runtime = provider_refusal_runtime("tool-discovery-ceiling", provider_env(&[]));
+        // A search result defines the tools only where the window has room for it.
+        runtime.state.write().unwrap().model.context_window = 1_000_000;
         let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
         runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(SearchProvider(
             contexts.clone(),
@@ -7529,14 +7569,11 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            ["search_tools", "read"]
+            ["search_tools", "call_tool", "read"]
         );
         assert_eq!(
-            second.tools[2..]
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            allowed[..8],
+            serde_json::to_value(&second.tools).unwrap(),
+            serde_json::to_value(&first.tools).unwrap()
         );
         let results: Vec<Value> = second
             .messages
@@ -7549,7 +7586,22 @@ mod tests {
             })
             .collect();
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
+        let found = results[0]["matches"].as_array().unwrap().iter();
+        let found: Vec<_> = found
+            .map(|entry| {
+                (
+                    entry["name"].as_str().unwrap(),
+                    entry["parameters"].is_object(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            allowed[..8]
+                .iter()
+                .map(|name| (*name, true))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(results[1]["matches"], serde_json::json!([]));
         std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }
@@ -12458,6 +12510,7 @@ done
             undo: None,
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_freed: Default::default(),
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             settings,
@@ -13088,6 +13141,21 @@ done
             temp_config_dir(name),
             provider_config(ProviderId::Fake, "fake-ok", false),
         )
+    }
+
+    #[tokio::test]
+    async fn a_lane_given_to_a_caller_that_gave_up_is_free_and_says_so() {
+        let rt = lock_runtime("lock-given-up");
+        let id = SessionId::new_v4();
+        let lease = rt.try_session_operation(id).unwrap();
+        let mut waiting = Box::pin(rt.session_operation(id));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(lease);
+        rt.session_freed().await;
+        assert!(rt.try_session_operation(id).is_err(), "it went to the next");
+        drop(waiting);
+        assert!(futures::poll!(std::pin::pin!(rt.session_freed())).is_ready());
+        assert!(rt.try_session_operation(id).is_ok());
     }
 
     // OCEAN-182 (Fix 1): a panic inside a guarded section poisons the std Mutex

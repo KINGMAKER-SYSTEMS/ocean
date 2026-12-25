@@ -1255,7 +1255,8 @@ impl Harness {
             loop {
                 let (status, message) = self.get_message(id).await;
                 assert_eq!(status, 200, "{message}");
-                if message["state"] != "running" {
+                let state = message["state"].as_str().expect("state");
+                if !["queued", "running", "waiting"].contains(&state) {
                     return message;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1263,6 +1264,18 @@ impl Harness {
         })
         .await
         .expect("the turn never ended")
+    }
+
+    /// Post to a route that takes no body.
+    pub async fn post(&self, path: &str) -> Value {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .expect("daemon answer");
+        response.json().await.expect("daemon answer JSON")
     }
 
     /// Read one JSON route of the daemon.
