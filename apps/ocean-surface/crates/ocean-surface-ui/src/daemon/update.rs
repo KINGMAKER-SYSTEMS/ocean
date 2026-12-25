@@ -26,7 +26,7 @@ const HAD: &str = "ocean.app.had";
 
 /// While one of these is on the page, a person is busy with something that a reload
 /// would end: an open question or setting, an upload, a chosen file, voice or a call.
-const BUSY: &str = "dialog[open], [role='dialog'], [aria-busy='true'], \
+const BUSY: &str = "dialog[open], [role='dialog']:not([hidden] *), [aria-busy='true'], \
                     .ocean-composer__attachment, .voice-plan, .voice-orb.is-recording, \
                     .voice-orb.is-transcribing, .voice-orb.is-live, .ocean-call, .ocean-livekit";
 

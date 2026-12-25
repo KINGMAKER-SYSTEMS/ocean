@@ -510,7 +510,8 @@ outlines without a browser or canvas.
   version that way only once, so two Oceans behind one name cannot make a loop.
   Otherwise `UpdateNotice` shows a line with "Reload". Nothing happens until all files
   of the other version are here. Anything new on the page that a reload would end must
-  count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. Nothing else may
+  count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. A closed dialog
+  that stays on the page needs `hidden`, or no update loads by itself. Nothing else may
   reload the page, also not a new `sw.js`.
 - `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
   reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
