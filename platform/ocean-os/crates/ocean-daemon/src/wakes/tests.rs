@@ -605,7 +605,8 @@ async fn a_wake_runs_on_the_model_of_the_turn_before() {
     std::env::set_var("ANTHROPIC_API_KEY", "synthetic");
     std::env::set_var("OPENAI_API_KEY", "synthetic");
     fixture.state.runtime.set_model(CLAUDE).unwrap();
-    let web = |model: Option<&str>| json!({ "client_type": "surface-web", "model_id": model });
+    // With a title, or a small model is asked for one.
+    let web = |model: Option<&str>| json!({ "client_type": "surface-web", "model_id": model, "title": "work" });
     for (first, second) in [(None, GPT), (Some(GPT), CLAUDE)] {
         fixture.chat = SessionId::new_v4();
         fixture.say(web(first)).await;
