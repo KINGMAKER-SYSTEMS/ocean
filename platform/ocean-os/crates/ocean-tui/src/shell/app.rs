@@ -4032,6 +4032,7 @@ impl App {
             // Stale-generation board traffic (A→B→A room switch) is dropped at
             // the app boundary; current traffic falls through to the component.
             Action::BoardRoomMessage { generation, .. }
+            | Action::BoardUnsent { generation, .. }
             | Action::BoardStreamGap { generation }
             | Action::BoardPostFinished { generation, .. } => {
                 if *generation != self.board_generation {
@@ -4059,6 +4060,22 @@ impl App {
                     }
                     .await;
                     let _ = tx.send(Action::BoardPostFinished { generation, result });
+                });
+            }
+            Action::BoardSettleUnsent {
+                client_event_id,
+                settle,
+            } => {
+                let Some(room_key) = self.board.room_key().map(str::to_string) else {
+                    return;
+                };
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                let (id, settle) = (client_event_id.clone(), *settle);
+                tokio::spawn(async move {
+                    if let Err(error) = client.settle_unsent(&room_key, &id, settle).await {
+                        let _ = tx.send(Action::Status(error));
+                    }
                 });
             }
             Action::BoardOpFailed {
@@ -16538,6 +16555,44 @@ mod tests {
             .await
             .expect("timed out waiting for the app's next action")
             .expect("actions channel open")
+    }
+
+    /// The board's key for a refused message asks the daemon for that one message.
+    #[tokio::test]
+    async fn a_message_that_was_not_sent_is_settled_by_its_id() {
+        use crate::shell::action::Settle;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = offline_app();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        app.client = DaemonClient::new(&base).unwrap();
+        app.board.begin("a room".into(), 1);
+        for (settle, path) in [(Settle::Retry, "retry"), (Settle::Discard, "discard")] {
+            app.dispatch(Action::BoardSettleUnsent {
+                client_event_id: "client-1".into(),
+                settle,
+            });
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the daemon is asked")
+                .unwrap();
+            let (line, body) = read_json_request(&mut socket).await;
+            assert_eq!(
+                line,
+                format!("POST /v1/rooms/persistent/a%20room/outbox/{path} HTTP/1.1")
+            );
+            assert_eq!(body, serde_json::json!({ "client_event_id": "client-1" }));
+            let refusal = r#"{"ok": false, "error": "it was sent"}"#;
+            socket
+                .write_all(http_json("409 Conflict", refusal).as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                next_action(&mut app).await,
+                Action::Status(message) if message == "it was sent"
+            ));
+        }
     }
 
     /// Whatever the length of the room, `/board` asks three times and then follows

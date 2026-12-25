@@ -3677,7 +3677,6 @@ dependencies = [
  "chromiumoxide",
  "chrono",
  "clap",
- "eventsource-stream",
  "flate2",
  "fs2",
  "futures",

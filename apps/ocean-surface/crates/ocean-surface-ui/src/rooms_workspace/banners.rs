@@ -3,7 +3,7 @@
 
 use leptos::prelude::*;
 
-use crate::rooms::{OutboxItemState, RoomAccessState, Rooms};
+use crate::rooms::{OutboxItemState, OutboxSettle, RoomAccessState, Rooms};
 
 /// "Join shared room?" prompt for an invitation link opened in this Ocean.
 #[component]
@@ -170,7 +170,8 @@ pub(super) fn InviteResult(
 }
 
 /// Federation outbox, explicitly outside the confirmed transcript. Pending
-/// items are informational; only failed items can retry.
+/// items are informational; only failed items can be sent again or discarded, and
+/// a revoked room takes nothing any more.
 #[component]
 pub(super) fn OutboxPanel(rooms: Rooms) -> impl IntoView {
     move || {
@@ -195,11 +196,31 @@ pub(super) fn OutboxPanel(rooms: Rooms) -> impl IntoView {
                         key=|item| item.client_event_id.clone()
                         children=move |item| {
                             let failed = item.state == OutboxItemState::Failed;
+                            let revoked = rooms.access.with_untracked(|access| {
+                                access.as_ref().is_some_and(|access| {
+                                    access.state == RoomAccessState::Revoked
+                                })
+                            });
                             let body = item.payload.get("body")
                                 .and_then(|body| body.as_str())
                                 .unwrap_or("Message awaiting confirmation")
                                 .to_string();
                             let event_id = item.client_event_id.clone();
+                            let button = move |label, hint, settle| {
+                                let event_id = event_id.clone();
+                                view! {
+                                    <button
+                                        class="rooms-workspace__outbox-action"
+                                        type="button"
+                                        aria-label=hint
+                                        on:click=move |_| {
+                                            rooms.settle_outbox(event_id.clone(), settle)
+                                        }
+                                    >
+                                        {label}
+                                    </button>
+                                }
+                            };
                             view! {
                                 <div
                                     class="rooms-workspace__outbox-item"
@@ -211,26 +232,23 @@ pub(super) fn OutboxPanel(rooms: Rooms) -> impl IntoView {
                                     <span class="rooms-workspace__outbox-body">
                                         {body}
                                     </span>
-                                    {if failed {
-                                        view! {
-                                            <button
-                                                class="rooms-workspace__outbox-retry"
-                                                type="button"
-                                                aria-label="Retry failed message"
-                                                on:click=move |_| rooms.retry_outbox(event_id.clone())
-                                            >
-                                                "Retry"
-                                            </button>
-                                        }.into_any()
-                                    } else {
-                                        ().into_any()
-                                    }}
+                                    {(failed && !revoked).then(|| button(
+                                        "Retry",
+                                        "Retry failed message",
+                                        OutboxSettle::Retry,
+                                    ))}
+                                    {failed.then(|| button(
+                                        "Discard",
+                                        "Discard failed message",
+                                        OutboxSettle::Discard,
+                                    ))}
                                 </div>
                             }
                         }
                     />
                 </div>
-            }.into_any()
+            }
+            .into_any()
         }
     }
 }

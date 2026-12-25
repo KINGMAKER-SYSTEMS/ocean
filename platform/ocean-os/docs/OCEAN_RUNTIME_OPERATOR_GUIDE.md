@@ -636,6 +636,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
@@ -1107,7 +1108,7 @@ POST   /v1/rooms/persistent/{key}/resources/{resource_id}/read  operator preview
 POST   /v1/rooms/persistent/{key}/summarize      one bounded model turn folded into the room's summary artifact (amends in place)
 GET    /v1/rooms/persistent/{key}/profile        room profile and credential-slot status (never a value)
 PUT    /v1/rooms/persistent/{key}/profile        replace the room profile (operator decision, replay-safe)
-POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq? }; a human post is always authored by the daemon owner (author_id ignored)
+POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq?, message_id? }; a human post is always authored by the daemon owner (author_id ignored)
 GET    /v1/rooms/persistent/{key}/board                   the room's card board + last_seq (then /events?after_seq=)
 GET    /v1/rooms/persistent/{key}/transcript              read one page, oldest row first (?limit=M): ?after_seq=N for the rows after N, ?before_seq=N for the newest ones before N, ?tail=true for the newest of all; next_seq / prev_seq lead on and back; ?thread=N reads the thread that starts at row N
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
@@ -1128,6 +1129,7 @@ GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room
 GET    /v1/rooms/persistent/{key}/read-cursor             fetch the daemon-owned read cursor projection for Local/Live rooms; closed/pending/revoked return typed unsupported
 PATCH  /v1/rooms/persistent/{key}/read-cursor             advance the daemon-owned read cursor { read_seq }; Local/Live only, monotonic, publishes room_read_cursor wake on success
 POST   /v1/rooms/persistent/{key}/outbox/retry            retry a locally-authored federated event awaiting Bedrock confirmation { client_event_id }; 202 on success, 403 revoked, 404 unknown room/item, 409 pending/local, 400 malformed body, 500 sanitized store error
+POST   /v1/rooms/persistent/{key}/outbox/discard          delete a refused federated event { client_event_id }; 200 on success, 404 unknown room/item, 409 pending/local, 400 malformed body
 POST   /v1/rooms/persistent/{key}/invites                 bootstrap owner if Local, then mint invite { recipient_name?, ttl_minutes? }; raw InviteResponse 201
 POST   /v1/rooms/persistent/invites/redeem                restart-safe redeem/self-join { code }; raw RoomAccessProjection 200
 POST   /v1/rooms/persistent/{key}/members/agents          register safe local agent descriptors { agent_names }; raw RoomAccessProjection 200

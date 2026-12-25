@@ -36,7 +36,7 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
-use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
+use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 
 #[derive(Clone, serde::Deserialize)]
@@ -2268,12 +2268,40 @@ impl DaemonClient {
         ok_or_payload_error(&payload)
     }
 
+    /// `POST /v1/rooms/persistent/{key}/outbox/{retry,discard}`. The change of the
+    /// outbox arrives over the events tail.
+    pub async fn settle_unsent(
+        &self,
+        room_key: &str,
+        client_event_id: &str,
+        settle: Settle,
+    ) -> Result<(), String> {
+        let mut url = self.room_url(room_key, "outbox")?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(match settle {
+                Settle::Retry => "retry",
+                Settle::Discard => "discard",
+            });
+        }
+        let payload = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({ "client_event_id": client_event_id }))
+            .send()
+            .await
+            .map_err(|e| format!("the message could not reach the daemon: {e}"))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("the answer about the message was not valid JSON: {e}"))?;
+        ok_or_payload_error(&payload)
+    }
+
     /// `GET /v1/rooms/persistent/{key}/events?after_seq=` — the room's live
     /// tail. Mirrors [`Self::spawn_event_stream`]: the default total timeout
     /// would silently kill a long-lived SSE body, so the request overrides it;
     /// reconnects resume from `Last-Event-ID` (the daemon replays strictly
-    /// after it — no gaps, no duplicates). `room_access` frames are roster
-    /// projections the board view does not consume.
+    /// after it — no gaps, no duplicates). A `room_access` frame has the messages
+    /// that are not sent.
     pub fn spawn_room_event_stream(
         &self,
         room_key: String,
@@ -2320,15 +2348,8 @@ impl DaemonClient {
                             if let Some(id) = parse_sse_id(&frame) {
                                 last_event_id = Some(id);
                             }
-                            if parse_sse_event(&frame) != Some("room_message") {
-                                continue;
-                            }
-                            if let Some(message) = parse_sse_data::<ocean_core::RoomMessage>(&frame)
-                            {
-                                let _ = actions.send(Action::BoardRoomMessage {
-                                    generation,
-                                    message: Box::new(message),
-                                });
+                            if let Some(action) = board_action(&frame, generation) {
+                                let _ = actions.send(action);
                             }
                         }
                         if buf.len() > 1024 * 1024 || actions.is_closed() {
@@ -2342,6 +2363,21 @@ impl DaemonClient {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         })
+    }
+}
+
+/// What one frame of a room's events means for its board.
+fn board_action(frame: &str, generation: u64) -> Option<Action> {
+    match parse_sse_event(frame)? {
+        "room_message" => Some(Action::BoardRoomMessage {
+            generation,
+            message: Box::new(parse_sse_data(frame)?),
+        }),
+        "room_access" => Some(Action::BoardUnsent {
+            generation,
+            items: parse_sse_data::<ocean_core::RoomAccessProjection>(frame)?.outbox,
+        }),
+        _ => None,
     }
 }
 
@@ -2640,6 +2676,22 @@ pub(crate) mod tests {
             client.steer_session("session-1", "use tabs", None).await,
             Err(SteerError::Transport)
         );
+    }
+
+    #[test]
+    fn a_board_hears_of_messages_and_of_what_is_not_sent() {
+        let access = r#"{"state":"live","outbox":[{"client_event_id":"a","source_id":"s",
+            "source_sequence":1,"author_member_id":"ann","event_type":"message",
+            "payload":{"body":"hi"},"mention_member_ids":[],"state":"failed"}]}"#
+            .replace('\n', "");
+        let action = board_action(&format!("event: room_access\ndata: {access}"), 7);
+        assert!(matches!(
+            action,
+            Some(Action::BoardUnsent { generation: 7, items }) if items[0].client_event_id == "a"
+        ));
+        let sent = board_action("event: room_access\ndata: {\"state\":\"live\"}", 7);
+        assert!(matches!(sent, Some(Action::BoardUnsent { items, .. }) if items.is_empty()));
+        assert!(board_action("event: room_agent_run\ndata: {}", 7).is_none());
     }
 
     #[test]

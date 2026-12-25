@@ -13,7 +13,8 @@
 //! key.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use ocean_board::{Board, BoardEvent, CardEnvelope, CardOp, EventClock};
+use ocean_board::{Board, BoardEvent, CardEnvelope, CardOp, Decoded, EventClock};
+use ocean_core::{OutboxItemState, RoomOutboxItem};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -23,7 +24,10 @@ use ratatui::{
 };
 
 use crate::shell::{
-    action::Action, component::Component, components::chat::sanitize_line, panel, theme,
+    action::{Action, Settle},
+    component::Component,
+    components::chat::sanitize_line,
+    panel, theme,
 };
 
 /// `clock` follows the library's ordering rule: Bedrock `global_sequence` when
@@ -38,6 +42,20 @@ fn board_event(message: &ocean_core::RoomMessage) -> BoardEvent<'_> {
         author_id: &message.author_id,
         body: &message.body,
     }
+}
+
+/// One message that is not sent, in a few words.
+fn describe(item: &RoomOutboxItem) -> String {
+    let body = item.payload["body"].as_str().unwrap_or_default();
+    let words = match ocean_board::decode(body) {
+        Decoded::Card(card) => match card.op {
+            CardOp::Create { title, .. } | CardOp::Retitle { title } => format!("card {title}"),
+            CardOp::Comment { text } => format!("comment {text}"),
+            _ => "a change of a card".to_string(),
+        },
+        Decoded::NotCardEvent | Decoded::Unsupported => body.to_string(),
+    };
+    sanitize_line(&words)
 }
 
 /// What the one-line input mode is collecting.
@@ -82,6 +100,8 @@ pub struct BoardComponent {
     /// Draft committed and awaiting its POST outcome; restored on failure so
     /// nothing typed is lost.
     pending_draft: Option<(InputKind, String)>,
+    /// Messages of this room that the other members do not have.
+    unsent: Vec<RoomOutboxItem>,
     pub focused: bool,
 }
 
@@ -100,6 +120,22 @@ impl BoardComponent {
         self.detail = false;
         self.input = None;
         self.pending_draft = None;
+        self.unsent.clear();
+    }
+
+    /// The messages that the room refused, oldest first.
+    fn failed(&self) -> impl Iterator<Item = &RoomOutboxItem> {
+        self.unsent
+            .iter()
+            .filter(|item| item.state == OutboxItemState::Failed)
+    }
+
+    /// Retry or discard the message that the board names.
+    fn settle(&self, settle: Settle) -> Option<Action> {
+        self.failed().next().map(|item| Action::BoardSettleUnsent {
+            client_event_id: item.client_event_id.clone(),
+            settle,
+        })
     }
 
     /// The room this board is bound to (the app posts card ops here).
@@ -355,6 +391,8 @@ impl Component for BoardComponent {
             }
             KeyCode::Char('H') => return self.move_selected(-1),
             KeyCode::Char('L') => return self.move_selected(1),
+            KeyCode::Char('R') => return self.settle(Settle::Retry),
+            KeyCode::Char('D') => return self.settle(Settle::Discard),
             _ => {}
         }
         None
@@ -381,6 +419,9 @@ impl Component for BoardComponent {
                 self.board.apply(board_event(message));
                 self.tail_gap = false;
                 self.clamp_selection();
+            }
+            Action::BoardUnsent { generation, items } if *generation == self.generation => {
+                self.unsent.clone_from(items);
             }
             Action::BoardStreamGap { generation } if *generation == self.generation => {
                 self.tail_gap = true;
@@ -413,11 +454,13 @@ impl Component for BoardComponent {
             return;
         }
         self.clamp_selection();
+        let failed = self.failed().count();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
+                Constraint::Length(failed.min(1) as u16),
                 Constraint::Length(1),
             ])
             .split(area);
@@ -448,6 +491,13 @@ impl Component for BoardComponent {
             header.push(Span::styled(
                 " · tail reconnecting",
                 Style::default().fg(theme::YELLOW),
+            ));
+        }
+        let sending = self.unsent.len() - failed;
+        if sending > 0 {
+            header.push(Span::styled(
+                format!(" · {sending} sending"),
+                Style::default().fg(theme::COMMENT),
             ));
         }
         if self.board.unsupported_events > 0 {
@@ -581,6 +631,19 @@ impl Component for BoardComponent {
             }
         }
 
+        if let Some(item) = self.failed().next() {
+            let count = format!("{failed} not sent · R again · D discard · ");
+            let room = usize::from(chunks[2].width).saturating_sub(count.chars().count());
+            let line = Line::from(vec![
+                Span::styled(count, Style::default().fg(theme::ORANGE)),
+                Span::styled(
+                    panel::fit_cells(&describe(item), room),
+                    Style::default().fg(theme::FG),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(line), chunks[2]);
+        }
+
         // Footer: input prompt while collecting, else the key legend.
         let footer = if let Some((kind, text)) = &self.input {
             Line::from(vec![
@@ -602,7 +665,7 @@ impl Component for BoardComponent {
                 Style::default().fg(theme::COMMENT),
             ))
         };
-        frame.render_widget(Paragraph::new(footer), chunks[2]);
+        frame.render_widget(Paragraph::new(footer), chunks[3]);
     }
 }
 
@@ -936,6 +999,81 @@ mod tests {
         assert_eq!(card.column, "doing", "close preserves the card's column");
         assert_eq!(card.comments.len(), 1, "chat bodies never become comments");
         assert_eq!(via_tail.unsupported_events, 0);
+    }
+
+    /// The room refused two messages and has not confirmed a third: the board names
+    /// the oldest refused one, and its two keys act on that one only.
+    #[test]
+    fn a_message_that_was_not_sent_is_shown_and_can_be_sent_again_or_discarded() {
+        let item = |id: &str, body: String, state| RoomOutboxItem {
+            client_event_id: id.into(),
+            source_id: "source".into(),
+            source_sequence: 1,
+            author_member_id: "ann".into(),
+            event_type: "message".into(),
+            payload: serde_json::json!({ "body": body }),
+            mention_member_ids: vec![],
+            state,
+        };
+        let create = CardOp::Create {
+            title: "Ship it".into(),
+            column: "backlog".into(),
+        };
+        let card = CardEnvelope::new(TODO_CARD, create).encode().unwrap();
+        let mut component = BoardComponent::default();
+        component.begin("studio".into(), 1);
+        component.update(&Action::BoardHydrated {
+            generation: 1,
+            room_key: "studio".into(),
+            board: Box::default(),
+            last_seq: None,
+        });
+        let press = |component: &mut BoardComponent, key| {
+            component.handle_key(KeyEvent::new(
+                KeyCode::Char(key),
+                crossterm::event::KeyModifiers::NONE,
+            ))
+        };
+        let screen = |component: &mut BoardComponent| {
+            let backend = ratatui::backend::TestBackend::new(100, 12);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| component.draw(frame, frame.area()))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        assert!(press(&mut component, 'R').is_none());
+        assert!(!screen(&mut component).contains("not sent"));
+
+        let (pending, failed) = (OutboxItemState::Pending, OutboxItemState::Failed);
+        let items = vec![
+            item("a", "on its way".into(), pending),
+            item("b", card, failed),
+            item("c", "second".into(), failed),
+        ];
+        for (generation, shown) in [(2, false), (1, true)] {
+            let items = items.clone();
+            component.update(&Action::BoardUnsent { generation, items });
+            let screen = screen(&mut component);
+            assert_eq!(screen.contains("1 sending"), shown, "{screen}");
+            assert_eq!(
+                screen.contains("2 not sent · R again · D discard · card Ship it"),
+                shown,
+                "{screen}"
+            );
+        }
+        for (key, expected) in [('R', Settle::Retry), ('D', Settle::Discard)] {
+            assert!(matches!(
+                press(&mut component, key),
+                Some(Action::BoardSettleUnsent { client_event_id, settle })
+                    if client_event_id == "b" && settle == expected
+            ));
+        }
+        component.update(&Action::BoardUnsent {
+            generation: 1,
+            items: vec![],
+        });
+        assert!(!screen(&mut component).contains("not sent"));
     }
 
     /// A tagged envelope this build cannot apply is counted, never folded into

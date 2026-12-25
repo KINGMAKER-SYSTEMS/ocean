@@ -1225,8 +1225,8 @@ ships today and are updated slice by slice.
   roster and mention id comes only from the safe access member projection.
   Composer writes are enabled only for `Local` and `Live` access.
 - Federated outbox items render outside the confirmed transcript. Pending items
-  are informational; only failed items expose the daemon retry action, and the
-  returned access projection applies immediately behind the room-generation
+  are informational; only failed items expose the daemon retry and discard
+  actions (no retry in a revoked room), and the returned access projection applies immediately behind the room-generation
   guard before any duplicate SSE projection arrives.
 - Invite creation and redemption use daemon-owned outbound routes. Native
   `ocean://room/{key}/join?code={code}` links are strict attacker-triggerable

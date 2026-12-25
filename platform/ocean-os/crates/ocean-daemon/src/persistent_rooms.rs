@@ -22,7 +22,7 @@ use ocean_core::{
 };
 #[cfg(test)]
 use ocean_core::{OutboxItemState, RoomOutboxItem};
-use ocean_store::{ContextPolicy, RoomStore, ThreadAppendError};
+use ocean_store::{ContextPolicy, PostedOnce, RoomStore, ThreadAppendError};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -130,6 +130,7 @@ use crate::room_agent_authority::{
 };
 use crate::room_federation::{
     AgentRegistrationInput, FederatedTriggerDispatch, FederatedTriggerKind, IntentError,
+    QueuedMessage,
 };
 use crate::room_summary;
 use crate::turn_limiter::TurnPermit;
@@ -928,6 +929,7 @@ pub(super) fn room_store_error_response(
         // re-read makes it right until somebody closes the room — a conflict
         // with the room's state, not a malformed request.
         RoomNotClosed(_) => StatusCode::CONFLICT,
+        MessageIdTaken { .. } => StatusCode::CONFLICT,
         // Rooms Phase 1. Asking about a binding that was never authorized is a
         // 404, not a 403: the caller is inspecting, and there is nothing there.
         // Admission refusal on an absent binding is a separate path that never
@@ -2799,6 +2801,10 @@ pub(super) struct RoomMessageRequest {
     /// threads). `None` for top-level messages.
     #[serde(default)]
     pub(super) thread_parent_seq: Option<u64>,
+    /// An id of the sender's own. A repeat with the same id is the same post.
+    /// `room_messages` in `/health` says that it is known here.
+    #[serde(default)]
+    pub(super) message_id: Option<Uuid>,
     // NOTE (G3): there is deliberately NO `session_id` field. Session
     // attribution is derived by the daemon from the path that produced the row
     // — `room_agent_session_id` for a convened agent reply (see
@@ -2941,17 +2947,51 @@ pub(super) async fn room_post_message_route(
         }
         return match state
             .room_federation
-            .enqueue_operator_authorized_federated_agent_message(&key, &req.author_id, &req.body)
+            .enqueue_operator_authorized_federated_agent_message(
+                &key,
+                &req.author_id,
+                req.message_id,
+                &req.body,
+            )
             .await
         {
-            Ok(access) => (
-                StatusCode::ACCEPTED,
-                Json(json!({ "ok": true, "access": access })),
-            ),
+            Ok(queued) => queued_response(queued, req.thread_parent_seq),
             Err(error) => intent_error_response(error),
         };
     }
     room_post_message(State(state), Path(key), Json(req)).await
+}
+
+/// Level of what a post in a room may carry, for `/health`: `1` or more when
+/// `message_id` is honoured. The route refuses a field that it does not know.
+pub(super) const ROOM_MESSAGES: u32 = 1;
+
+/// A shared room has no threads: the answer says when a reply lost its place.
+fn queued_response(
+    queued: QueuedMessage,
+    thread_parent_seq: Option<u64>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut answer = json!({ "ok": true, "access": queued.access });
+    if queued.repeated {
+        answer["repeated"] = true.into();
+    }
+    if thread_parent_seq.is_some() {
+        answer["thread_dropped"] = true.into();
+    }
+    (StatusCode::ACCEPTED, Json(answer))
+}
+
+/// What became of a post under the one lock of the rooms.
+enum Post {
+    /// The room is shared, so the message goes to the outbox.
+    Shared,
+    Repeat(RoomMessage),
+    New {
+        message: RoomMessage,
+        policy: Option<RoomTriggerPolicy>,
+        roster: Vec<RoomParticipant>,
+        root_author: Option<String>,
+    },
 }
 
 pub(super) async fn room_post_message(
@@ -2973,7 +3013,7 @@ pub(super) async fn room_post_message(
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()).into());
         }
         if reg.room_credential(&key)?.is_some() {
-            return Ok(None);
+            return Ok(Post::Shared);
         }
         if reg.room_access(&key)?.state != RoomAccessState::Local {
             return Err(ocean_store::RoomStoreError::FederationCorruption(
@@ -3008,19 +3048,35 @@ pub(super) async fn room_post_message(
             Some(parent_seq) => thread_root_author(reg, &key, parent_seq)?,
             None => None,
         };
-        let msg = match reg.append_message_threaded(
-            &key,
-            canonical_author_id,
-            req.author_kind,
-            RoomMessageKind::Message,
-            &req.body,
-            Utc::now(),
-            req.thread_parent_seq,
-            // G3: session attribution is daemon-derived, never client-supplied.
-            // An HTTP post has no owning daemon session.
-            None,
-        ) {
-            Ok(msg) => msg,
+        let now = Utc::now();
+        let appended = match req.message_id {
+            Some(id) => reg.append_message_once(
+                &key,
+                &id.to_string(),
+                canonical_author_id,
+                req.author_kind,
+                &req.body,
+                now,
+                req.thread_parent_seq,
+            ),
+            None => reg
+                .append_message_threaded(
+                    &key,
+                    canonical_author_id,
+                    req.author_kind,
+                    RoomMessageKind::Message,
+                    &req.body,
+                    now,
+                    req.thread_parent_seq,
+                    // G3: session attribution is daemon-derived, never client-supplied.
+                    // An HTTP post has no owning daemon session.
+                    None,
+                )
+                .map(PostedOnce::New),
+        };
+        let message = match appended {
+            Ok(PostedOnce::New(message)) => message,
+            Ok(PostedOnce::Repeat(message)) => return Ok(Post::Repeat(message)),
             // A bad parent is a client mistake, not a server fault: keep it a
             // typed 400 instead of collapsing onto `RoomStoreError::Encode`.
             Err(ThreadAppendError::InvalidThreadParent { .. }) => {
@@ -3029,27 +3085,44 @@ pub(super) async fn room_post_message(
             Err(ThreadAppendError::Store(e)) => return Err(LocalPostError::Store(e)),
         };
         let policy = reg.trigger_policy(&key)?;
-        Ok::<_, LocalPostError>(Some((msg, policy, roster, root_author)))
+        Ok::<_, LocalPostError>(Post::New {
+            message,
+            policy,
+            roster,
+            root_author,
+        })
     });
 
     let (msg, policy, roster, root_author) = match append {
-        Ok(Some(local)) => local,
-        Ok(None) => {
+        Ok(Post::New {
+            message,
+            policy,
+            roster,
+            root_author,
+        }) => (message, policy, roster, root_author),
+        // The first post has woken whom it named.
+        Ok(Post::Repeat(message)) => {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "message": message, "repeated": true })),
+            )
+        }
+        Ok(Post::Shared) => {
             return match state
                 .room_federation
-                .enqueue_federated_message(&key, None, &req.body)
+                .enqueue_federated_message(&key, None, req.message_id, &req.body)
                 .await
             {
-                Ok(access) => (
-                    StatusCode::ACCEPTED,
-                    Json(json!({ "ok": true, "access": access })),
-                ),
+                Ok(queued) => queued_response(queued, req.thread_parent_seq),
                 Err(error) => intent_error_response(error),
             };
         }
         Err(LocalPostError::Rejected(rejection)) => return post_rejection_response(rejection),
         Err(LocalPostError::Store(ocean_store::RoomStoreError::UnknownRoom(_))) => {
             return intent_error_response(IntentError::NotFound)
+        }
+        Err(LocalPostError::Store(ocean_store::RoomStoreError::MessageIdTaken { .. })) => {
+            return intent_error_response(IntentError::MessageIdTaken)
         }
         Err(LocalPostError::Store(ocean_store::RoomStoreError::FederationCorruption(_))) => {
             return intent_error_response(IntentError::Store)
@@ -3488,6 +3561,8 @@ pub(super) fn intent_error_response(error: IntentError) -> (StatusCode, Json<ser
         IntentError::Invalid => (StatusCode::BAD_REQUEST, "invalid_request"),
         IntentError::NotFound => (StatusCode::NOT_FOUND, "room_not_found"),
         IntentError::Conflict => (StatusCode::CONFLICT, "federation_conflict"),
+        IntentError::MessageIdTaken => (StatusCode::CONFLICT, "message_id_conflict"),
+        IntentError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "message_too_large"),
         IntentError::Forbidden => (StatusCode::FORBIDDEN, "federation_forbidden"),
         IntentError::InviteForbidden => (StatusCode::FORBIDDEN, "invite_forbidden"),
         IntentError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "federation_unavailable"),
@@ -6126,14 +6201,13 @@ async fn run_room_read_cursor_tail(
     }
 }
 
-// ── S2-P1 outbox retry endpoint ─────────────────────────────────────────────
+// ── S2-P1 outbox retry and discard endpoints ────────────────────────────────
 
+/// One failed outbox item. The id must be non-empty.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RetryOutboxRequest {
-    /// Outbox item to retry, identified by client_event_id. Must be non-empty;
-    /// empty string is rejected at the handler level.
-    pub(super) client_event_id: String,
+struct OutboxItemRequest {
+    client_event_id: String,
 }
 
 /// Map a `RetryOutboxError` to an HTTP status + typed JSON body.
@@ -6169,50 +6243,75 @@ fn retry_outbox_error_response(
 /// 404 (room or item not found), 409 (not federated / item not in Failed state), 500 (store).
 pub(super) async fn room_retry_outbox(
     State(state): State<AppState>,
-    Path(raw_key): Path<String>,
+    Path(key): Path<String>,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let req: RetryOutboxRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(
-                    json!({ "ok": false, "code": "invalid_retry_request", "error": e.to_string() }),
-                ),
-            );
-        }
+    let (key, item) = match outbox_item(&key, &body, "invalid_retry_request") {
+        Ok(item) => item,
+        Err(refusal) => return refusal,
     };
-    // Reject whitespace-only ids, but pass the original nonempty opaque id.
-    let trimmed_id = req.client_event_id.trim();
-    if trimmed_id.is_empty() {
-        return (
+    let retried = with_rooms(&state, |store| store.retry_failed_outbox(&key, &item));
+    let answer = settled_outbox_response(&state, &key, StatusCode::ACCEPTED, retried);
+    state.room_federation.wake_sender(&key).await;
+    answer
+}
+
+/// `POST /v1/rooms/persistent/{key}/outbox/discard` — delete a failed outbox item,
+/// which nobody but this Ocean has. A pending one may have been sent: 409. Answers
+/// 200 with the updated access projection, and otherwise like a retry, except that
+/// a revoked room allows it.
+pub(super) async fn room_discard_outbox(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (key, item) = match outbox_item(&key, &body, "invalid_discard_request") {
+        Ok(item) => item,
+        Err(refusal) => return refusal,
+    };
+    let discarded = with_rooms(&state, |store| store.discard_failed_outbox(&key, &item));
+    settled_outbox_response(&state, &key, StatusCode::OK, discarded)
+}
+
+/// The room and the item that a request names, or the refusal.
+fn outbox_item(
+    key: &str,
+    body: &[u8],
+    code: &str,
+) -> Result<(RoomKey, String), (StatusCode, Json<serde_json::Value>)> {
+    let refusal = |error: String| {
+        (
             StatusCode::BAD_REQUEST,
-            Json(
-                json!({ "ok": false, "code": "invalid_retry_request", "error": "client_event_id must be non-empty" }),
-            ),
-        );
+            Json(json!({ "ok": false, "code": code, "error": error })),
+        )
+    };
+    let item: OutboxItemRequest =
+        serde_json::from_slice(body).map_err(|error| refusal(error.to_string()))?;
+    if item.client_event_id.trim().is_empty() {
+        return Err(refusal("client_event_id must be non-empty".into()));
     }
-    let trimmed = raw_key.trim();
-    if trimmed.is_empty() {
-        return (
+    let key = key.trim();
+    if key.is_empty() {
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "invalid room key; must be non-empty" })),
-        );
+        ));
     }
-    let key = RoomKey::new(trimmed);
-    let result = with_rooms(&state, |store| {
-        store.retry_failed_outbox(&key, &req.client_event_id)
-    });
-    match result {
-        Ok(proj) => {
-            publish_room_access_wake(&state, &key);
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({ "ok": true, "access": proj })),
-            )
+    Ok((RoomKey::new(key), item.client_event_id))
+}
+
+fn settled_outbox_response(
+    state: &AppState,
+    key: &RoomKey,
+    status: StatusCode,
+    settled: Result<RoomAccessProjection, ocean_store::RetryOutboxError>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match settled {
+        Ok(access) => {
+            publish_room_access_wake(state, key);
+            (status, Json(json!({ "ok": true, "access": access })))
         }
-        Err(e) => retry_outbox_error_response(e),
+        Err(error) => retry_outbox_error_response(error),
     }
 }
 
@@ -6324,6 +6423,7 @@ mod tests {
         );
     }
 
+    mod posts;
     mod saved_history;
     /// The room wire contract the Surface decodes, pinned as regenerable JSON
     /// fixtures under `tests/fixtures/room-wire/` (see the module header).
@@ -8414,6 +8514,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "too early".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -8450,6 +8551,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "hello".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -8772,6 +8874,7 @@ mod tests {
                     author_kind: RoomParticipantKind::Human,
                     body: format!("still me ({member})"),
                     thread_parent_seq: None,
+                    message_id: None,
                 }),
             )
             .await;
@@ -8824,6 +8927,7 @@ mod tests {
             author_kind: RoomParticipantKind::Agent,
             body: "must not persist".into(),
             thread_parent_seq: None,
+            message_id: None,
         };
         let (status, body) = room_post_message_route(
             State(state.clone()),
@@ -8879,6 +8983,7 @@ mod tests {
                     author_kind,
                     body: "must not persist".into(),
                     thread_parent_seq: None,
+                    message_id: None,
                 }),
             )
             .await;
@@ -8901,6 +9006,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "valid post".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -8922,6 +9028,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "orphan reply".into(),
                 thread_parent_seq: Some(u64::MAX),
+                message_id: None,
             }),
         )
         .await;
@@ -8950,6 +9057,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "thread root".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -8963,6 +9071,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "first reply".into(),
                 thread_parent_seq: Some(root_seq),
+                message_id: None,
             }),
         )
         .await;
@@ -8979,6 +9088,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "nested reply".into(),
                 thread_parent_seq: Some(reply_seq),
+                message_id: None,
             }),
         )
         .await;
@@ -9069,6 +9179,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper following up".into(),
                 thread_parent_seq: Some(root.seq),
+                message_id: None,
             }),
         )
         .await;
@@ -9386,6 +9497,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Agent,
                 body: "federated intent".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -9420,6 +9532,7 @@ mod tests {
             author_kind: RoomParticipantKind::Human,
             body: "intent".into(),
             thread_parent_seq: None,
+            message_id: None,
         };
 
         let (status, Json(body)) = room_post_message(
@@ -9508,6 +9621,7 @@ mod tests {
                         author_kind: RoomParticipantKind::Human,
                         body: "conversion race".into(),
                         thread_parent_seq: None,
+                        message_id: None,
                     }),
                 )
                 .await
@@ -10225,6 +10339,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "first".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -10244,6 +10359,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "second".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -10418,6 +10534,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper report".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -11272,6 +11389,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Human,
                 body: "@phantom report".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -11357,6 +11475,7 @@ mod tests {
                 author_kind: RoomParticipantKind::Service,
                 body: "@human build finished".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -11463,6 +11582,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "@bound-agent report".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -11571,6 +11691,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "@data-only report".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -11654,6 +11775,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper fix the thing".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -12296,6 +12418,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "@asker paint the shed".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -12358,6 +12481,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "blue".into(),
                 thread_parent_seq: Some(trigger_seq),
+                message_id: None,
             }),
         )
         .await;
@@ -12461,6 +12585,7 @@ env = { FIXTURE = "1" }
                     author_kind: RoomParticipantKind::Human,
                     body: body.into(),
                     thread_parent_seq: Some(root),
+                    message_id: None,
                 }),
             )
         };
@@ -12614,6 +12739,7 @@ env = { FIXTURE = "1" }
                     author_kind: RoomParticipantKind::Human,
                     body: body.into(),
                     thread_parent_seq: Some(root),
+                    message_id: None,
                 }),
             )
         };
@@ -13049,6 +13175,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "@helper fix the thing".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -13556,6 +13683,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "cannot post as retired identity".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -15091,6 +15219,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "before the close".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -15207,6 +15336,7 @@ env = { FIXTURE = "1" }
                 author_kind: RoomParticipantKind::Human,
                 body: "after the close".into(),
                 thread_parent_seq: None,
+                message_id: None,
             }),
         )
         .await;
@@ -16218,7 +16348,9 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/places.rs"),
             include_str!("../../ocean-store/src/room_cards.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
+            include_str!("../../ocean-store/src/room_damage.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
+            include_str!("../../ocean-store/src/room_message_ids.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),

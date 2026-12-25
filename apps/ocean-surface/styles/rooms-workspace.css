@@ -835,7 +835,7 @@
   white-space: nowrap;
 }
 
-.rooms-workspace__outbox-retry {
+.rooms-workspace__outbox-action {
   appearance: none;
   flex: 0 0 auto;
   padding: 3px 7px;
@@ -847,7 +847,7 @@
   cursor: pointer;
 }
 
-.rooms-workspace__outbox-retry:hover {
+.rooms-workspace__outbox-action:hover {
   border-color: var(--border-strong);
   color: var(--fg);
 }

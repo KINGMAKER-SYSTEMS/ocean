@@ -107,6 +107,13 @@ pub struct CompactFailure {
     pub transcript_may_have_changed: bool,
 }
 
+/// What to do with a message that a shared room refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    Retry,
+    Discard,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// Redraw requested (coalesced with the render tick).
@@ -600,6 +607,17 @@ pub enum Action {
     BoardRoomMessage {
         generation: u64,
         message: Box<ocean_core::RoomMessage>,
+    },
+    /// The messages of the board's room that the other members do not have yet, or
+    /// will not get.
+    BoardUnsent {
+        generation: u64,
+        items: Vec<ocean_core::RoomOutboxItem>,
+    },
+    /// Send a failed message again, or delete it for good.
+    BoardSettleUnsent {
+        client_event_id: String,
+        settle: Settle,
     },
     /// The board's room SSE stream dropped. The client task reconnects from
     /// the last event id; the component shows a truthful "reconnecting" state

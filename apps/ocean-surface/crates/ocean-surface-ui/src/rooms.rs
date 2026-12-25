@@ -664,22 +664,44 @@ struct PostMessageBody<'a> {
     thread_parent_seq: Option<u64>,
 }
 
-#[allow(dead_code)]
+/// What to do with a message that a shared room refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxSettle {
+    Retry,
+    Discard,
+}
+
+impl OutboxSettle {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::Discard => "discard",
+        }
+    }
+
+    fn url(self, base: &str, key: &str) -> String {
+        match self {
+            Self::Retry => format!("{base}/v1/rooms/persistent/{}/outbox/retry", encode(key)),
+            Self::Discard => {
+                format!("{base}/v1/rooms/persistent/{}/outbox/discard", encode(key))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
-struct RetryOutboxBody<'a> {
+struct SettleOutboxBody<'a> {
     client_event_id: &'a str,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
-struct RetryOutboxSuccess {
+struct SettleOutboxSuccess {
     ok: bool,
     access: RoomAccessProjection,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
-struct RetryOutboxErrorResponse {
+struct SettleOutboxErrorResponse {
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
@@ -2836,9 +2858,9 @@ impl Rooms {
         });
     }
 
-    /// Retry a failed outbox item (`POST …/outbox/retry`).
-    #[allow(dead_code)]
-    pub fn retry_outbox(&self, client_event_id: String) {
+    /// Send a message that was not sent again, or delete it
+    /// (`POST …/outbox/{retry,discard}`).
+    pub fn settle_outbox(&self, client_event_id: String, settle: OutboxSettle) {
         let Some(key) = self.open_key.get_untracked() else {
             return;
         };
@@ -2846,25 +2868,23 @@ impl Rooms {
         let me = *self;
         let generation_id = self.generation.get_untracked();
         spawn_local(async move {
-            let payload = RetryOutboxBody {
+            let action = settle.action();
+            let payload = SettleOutboxBody {
                 client_event_id: &client_event_id,
             };
-            let post_url = format!("{base}/v1/rooms/persistent/{}/outbox/retry", encode(&key));
-            let result = match Request::post(&post_url)
+            let result = match Request::post(&settle.url(&base, &key))
                 .header("content-type", "application/json")
                 .json(&payload)
             {
                 Ok(req) => match req.send().await {
-                    Ok(resp) if resp.status() == 202 => {
-                        match resp.json::<RetryOutboxSuccess>().await {
-                            Ok(r) if r.ok => Ok(r.access),
-                            Ok(_) => Err("retry response invalid".into()),
-                            Err(err) => Err(format!("retry decode error: {err}")),
-                        }
-                    }
+                    Ok(resp) if resp.ok() => match resp.json::<SettleOutboxSuccess>().await {
+                        Ok(r) if r.ok => Ok(r.access),
+                        Ok(_) => Err(format!("{action} response invalid")),
+                        Err(err) => Err(format!("{action} decode error: {err}")),
+                    },
                     Ok(resp) => {
                         let http_status = resp.status();
-                        match resp.json::<RetryOutboxErrorResponse>().await {
+                        match resp.json::<SettleOutboxErrorResponse>().await {
                             Ok(r) => {
                                 let detail = match (r.code, r.error) {
                                     (Some(code), Some(error)) => format!("{code}: {error}"),
@@ -2872,14 +2892,14 @@ impl Rooms {
                                     (None, Some(error)) => error,
                                     (None, None) => format!("HTTP {http_status}"),
                                 };
-                                Err(format!("retry failed: {detail}"))
+                                Err(format!("{action} failed: {detail}"))
                             }
-                            Err(err) => Err(format!("retry failed: HTTP {http_status} ({err})")),
+                            Err(err) => Err(format!("{action} failed: HTTP {http_status} ({err})")),
                         }
                     }
-                    Err(err) => Err(format!("retry post error: {err}")),
+                    Err(err) => Err(format!("{action} post error: {err}")),
                 },
-                Err(err) => Err(format!("retry encode error: {err}")),
+                Err(err) => Err(format!("{action} encode error: {err}")),
             };
             if !me.room_is_current(generation_id, &key) {
                 return;
@@ -2887,7 +2907,7 @@ impl Rooms {
             match result {
                 Ok(access) => {
                     apply_access_projection(&me.access, access);
-                    me.status.set("retry queued".into());
+                    me.status.set(String::new());
                 }
                 Err(error) => me.status.set(error),
             }
@@ -6356,24 +6376,33 @@ mod tests {
     }
 
     #[test]
-    fn retry_wire_requires_exact_body_and_success_access_envelope() {
+    fn settle_wire_requires_exact_body_and_success_access_envelope() {
+        for settle in [OutboxSettle::Retry, OutboxSettle::Discard] {
+            assert_eq!(
+                settle.url("http://ocean", "a room"),
+                format!(
+                    "http://ocean/v1/rooms/persistent/a%20room/outbox/{}",
+                    settle.action()
+                )
+            );
+        }
         assert_eq!(
-            serde_json::to_value(RetryOutboxBody {
+            serde_json::to_value(SettleOutboxBody {
                 client_event_id: "client-1"
             })
             .unwrap(),
             serde_json::json!({ "client_event_id": "client-1" })
         );
 
-        let success: RetryOutboxSuccess = serde_json::from_value(serde_json::json!({
+        let success: SettleOutboxSuccess = serde_json::from_value(serde_json::json!({
             "ok": true,
             "access": { "state": "live" }
         }))
-        .expect("202 envelope should decode");
+        .expect("envelope should decode");
         assert!(success.ok);
         assert_eq!(success.access.state, RoomAccessState::Live);
         assert!(
-            serde_json::from_value::<RetryOutboxSuccess>(serde_json::json!({ "ok": true }))
+            serde_json::from_value::<SettleOutboxSuccess>(serde_json::json!({ "ok": true }))
                 .is_err()
         );
     }

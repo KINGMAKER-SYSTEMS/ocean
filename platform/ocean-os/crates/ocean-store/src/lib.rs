@@ -101,7 +101,9 @@ mod database_version;
 pub mod places;
 mod room_cards;
 mod room_connection;
+mod room_damage;
 mod room_mail_drafts;
+mod room_message_ids;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
@@ -110,12 +112,14 @@ pub mod snapshot;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
 pub use room_cards::RoomCards;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
+pub use room_damage::DamagedEvent;
 pub use room_mail_drafts::{
     card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,
     ReservedRoomMail, RoomMailDraftDecisionRecord, RoomMailDraftInput, RoomMailDraftVersion,
     MAIL_BODY_MAX_CHARS, MAIL_DRAFT_MAX_VERSIONS, MAIL_RECIPIENT_MAX_CHARS,
     MAIL_SOURCE_THREAD_MAX_CHARS, MAIL_SUBJECT_MAX_CHARS,
 };
+pub use room_message_ids::PostedOnce;
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
@@ -560,6 +564,9 @@ pub enum RoomStoreError {
         draft: String,
         cap: u64,
     },
+    /// A post carried the id of another message of this room or, in a shared one,
+    /// of the same member. Nothing was written.
+    MessageIdTaken { room: RoomKey, message_id: String },
     /// An underlying SQLite error.
     Db(rusqlite::Error),
     /// A stored value could not be (de)serialized.
@@ -714,6 +721,10 @@ impl std::fmt::Display for RoomStoreError {
                     "mail draft '{draft}' in room '{room}' reached its version cap ({cap})"
                 )
             }
+            Self::MessageIdTaken { room, message_id } => write!(
+                f,
+                "room '{room}' already has another message with the id '{message_id}'"
+            ),
             Self::Db(e) => write!(f, "sqlite error: {e}"),
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
@@ -739,7 +750,8 @@ impl From<rusqlite::Error> for RoomStoreError {
 
 // ── S2-P1 retry-outbox error (inherent API, never widened on RoomStore) ────
 
-/// Errors specific to [`SqliteRoomStore::retry_failed_outbox`] (S2-P1).
+/// Errors specific to [`SqliteRoomStore::retry_failed_outbox`] (S2-P1) and
+/// [`SqliteRoomStore::discard_failed_outbox`].
 ///
 /// This is a separate type — not widened onto [`RoomStoreError`] — so the
 /// daemon's exhaustive match on `RoomStoreError` is never broken.
@@ -749,7 +761,7 @@ pub enum RetryOutboxError {
     RoomNotFound(RoomKey),
     /// The room exists but has no access projection (local room, not federated).
     RoomNotFederated(RoomKey),
-    /// The room's access state is `Revoked` — retry is forbidden.
+    /// The room's access state is `Revoked`: nothing can be sent there.
     RoomAccessRevoked(RoomKey),
     /// No outbox item exists for the given `client_event_id` in this room.
     OutboxItemNotFound {
@@ -2466,6 +2478,8 @@ impl SqliteRoomStore {
             "#,
         )?;
         self.conn.execute_batch(&room_cards::ddl())?;
+        self.conn
+            .execute_batch(room_message_ids::ROOM_MESSAGE_IDS_DDL)?;
         // Rooms Phase 2b tables (idempotent; see `room_profile.rs`).
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
@@ -5278,26 +5292,33 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
         }
-        if let Some(parent_seq) = thread_parent_seq {
-            Self::validate_thread_parent_on(&tx, key, parent_seq)?;
-        }
-        let msg = Self::insert_message_on(
-            &tx,
-            key,
-            MessageDraft {
-                author_id,
-                author_kind,
-                kind,
-                body,
-                thread_parent_seq,
-                session_id,
-                attachment_id: None,
-            },
-            now,
-        )?;
-        Self::touch_on(&tx, key, now)?;
+        let draft = MessageDraft {
+            author_id,
+            author_kind,
+            kind,
+            body,
+            thread_parent_seq,
+            session_id,
+            attachment_id: None,
+        };
+        let msg = Self::append_on(&tx, key, draft, now)?;
         tx.commit()?;
         Ok(msg)
+    }
+
+    /// The writes of an append, for a transaction that has seen the room open.
+    fn append_on(
+        conn: &Connection,
+        key: &RoomKey,
+        draft: MessageDraft<'_>,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<RoomMessage, ThreadAppendError> {
+        if let Some(parent_seq) = draft.thread_parent_seq {
+            Self::validate_thread_parent_on(conn, key, parent_seq)?;
+        }
+        let message = Self::insert_message_on(conn, key, draft, now)?;
+        Self::touch_on(conn, key, now)?;
+        Ok(message)
     }
 
     fn authorized_room_agent_binding_on(
@@ -5966,25 +5987,52 @@ impl SqliteRoomStore {
         })
     }
 
-    /// Retry a failed outbox item (S2-P1).
-    ///
-    /// One transaction, six distinct outcomes:
+    /// Send a failed outbox item again (S2-P1): only its state changes, `Failed`
+    /// → `Pending`. A revoked room refuses it, because nothing can be sent there.
+    pub fn retry_failed_outbox(
+        &mut self,
+        key: &RoomKey,
+        client_event_id: &str,
+    ) -> std::result::Result<RoomAccessProjection, RetryOutboxError> {
+        self.settle_failed_outbox(
+            key,
+            client_event_id,
+            false,
+            "UPDATE outbox SET state = 'pending' WHERE room_id = ?1 AND client_event_id = ?2",
+        )
+    }
+
+    /// Delete a failed outbox item for good, also in a revoked room. A pending
+    /// item may have been sent, so it is refused.
+    pub fn discard_failed_outbox(
+        &mut self,
+        key: &RoomKey,
+        client_event_id: &str,
+    ) -> std::result::Result<RoomAccessProjection, RetryOutboxError> {
+        self.settle_failed_outbox(
+            key,
+            client_event_id,
+            true,
+            "DELETE FROM outbox WHERE room_id = ?1 AND client_event_id = ?2",
+        )
+    }
+
+    /// Run `change` on one outbox item that is `Failed` and return the full
+    /// ordered projection. No network calls.
     ///
     /// | Condition | Error |
     /// |---|---|
     /// | Room does not exist | `RoomNotFound` |
     /// | Room exists, no access row | `RoomNotFederated` |
-    /// | Access state is `Revoked` | `RoomAccessRevoked` |
+    /// | Access state is `Revoked` | `RoomAccessRevoked`, unless `in_revoked_room` |
     /// | Outbox item not found | `OutboxItemNotFound` |
     /// | Item exists but state != `Failed` | `OutboxItemNotFailed` |
-    /// | Success | Full ordered projection |
-    ///
-    /// Only the `state` column is changed (`Failed` → `Pending`); every other
-    /// field is preserved. No network calls.
-    pub fn retry_failed_outbox(
+    fn settle_failed_outbox(
         &mut self,
         key: &RoomKey,
         client_event_id: &str,
+        in_revoked_room: bool,
+        change: &str,
     ) -> std::result::Result<RoomAccessProjection, RetryOutboxError> {
         // One IMMEDIATE transaction from the start — all reads, checks, and
         // mutation happen inside it so no interleaving writer can change state.
@@ -6025,10 +6073,9 @@ impl SqliteRoomStore {
             RoomAccessState::Local => {
                 return Err(RetryOutboxError::RoomNotFederated(key.clone()));
             }
-            RoomAccessState::Revoked => {
+            RoomAccessState::Revoked if !in_revoked_room => {
                 return Err(RetryOutboxError::RoomAccessRevoked(key.clone()));
             }
-            // Connecting / Live / Recovering → retry is allowed.
             _ => {}
         }
         // 3. Outbox item must exist and be in Failed state.
@@ -6061,12 +6108,8 @@ impl SqliteRoomStore {
                 current_state: item_state_raw.trim_matches('"').to_string(),
             });
         }
-        // 4. Mutate only the state column.
-        tx.execute(
-            "UPDATE outbox SET state = 'pending' WHERE room_id = ?1 AND client_event_id = ?2",
-            params![key.as_str(), client_event_id],
-        )
-        .map_err(|e| RetryOutboxError::Store(e.into()))?;
+        tx.execute(change, params![key.as_str(), client_event_id])
+            .map_err(|e| RetryOutboxError::Store(e.into()))?;
         tx.commit().map_err(|e| RetryOutboxError::Store(e.into()))?;
         // Return full ordered projection.
         Ok(self.room_access(key)?)
@@ -9128,7 +9171,7 @@ impl SqliteRoomStore {
         payload: serde_json::Value,
         mention_member_ids: Vec<String>,
     ) -> Result<RoomOutboxItem> {
-        let instance_id = Self::federation_instance_id_on(conn)?;
+        let source_id = Self::producer_source_id_on(conn, key, author_member_id)?;
         let cur: Option<String> = conn
             .query_row(
                 "SELECT next_sequence FROM producer_counters
@@ -9158,12 +9201,7 @@ impl SqliteRoomStore {
         )?;
         let item = RoomOutboxItem {
             client_event_id: client_event_id.to_string(),
-            source_id: format!(
-                "room:{}:member:{}:producer:{}",
-                key.as_str(),
-                author_member_id,
-                instance_id
-            ),
+            source_id,
             source_sequence: next,
             author_member_id: author_member_id.to_string(),
             event_type: event_type.to_string(),
@@ -9173,6 +9211,19 @@ impl SqliteRoomStore {
         };
         Self::insert_outbox_item_on(conn, key, &item, pos as usize)?;
         Ok(item)
+    }
+
+    /// The producer stream of one member's messages from this Ocean.
+    fn producer_source_id_on(
+        conn: &Connection,
+        key: &RoomKey,
+        author_member_id: &str,
+    ) -> Result<String> {
+        let instance_id = Self::federation_instance_id_on(conn)?;
+        Ok(format!(
+            "room:{}:member:{author_member_id}:producer:{instance_id}",
+            key.as_str()
+        ))
     }
 
     pub fn allocate_outbox_pending(
@@ -9315,6 +9366,38 @@ impl SqliteRoomStore {
         Ok(n > 0)
     }
 
+    /// The number of the ledger that the room has reached: the later of the last
+    /// indexed row and the cursor of the access row, which recovery can set ahead
+    /// of the index. A room without an access row is not federated.
+    ///
+    /// The last row is found by `local_seq`, as a single seek on
+    /// `idx_federated_events_room_local_seq`. Never ORDER/MAX the canonical-decimal
+    /// TEXT column: lexicographic is not numeric.
+    fn confirmed_position_on(conn: &Connection, key: &RoomKey) -> Result<Option<u64>> {
+        let cursor: Option<Option<String>> = conn
+            .query_row(
+                "SELECT confirmed_sequence FROM room_access WHERE room_id = ?1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cursor) = cursor else {
+            return Err(RoomStoreError::RoomNotFederated(key.clone()));
+        };
+        let last_indexed: Option<String> = conn
+            .query_row(
+                "SELECT global_sequence FROM federated_events
+                 WHERE room_id = ?1 ORDER BY local_seq DESC LIMIT 1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let number = |text: Option<String>| text.as_deref().map(parse_canonical_u64_text);
+        Ok(number(cursor)
+            .transpose()?
+            .max(number(last_indexed).transpose()?))
+    }
+
     /// Atomically ingest one Bedrock-confirmed row (P2-A) — the ONLY writer
     /// of federated transcript rows. One `IMMEDIATE` transaction performs,
     /// in order:
@@ -9376,24 +9459,8 @@ impl SqliteRoomStore {
             ));
         }
 
-        // The access row is the federation marker: no row ⇒ not federated ⇒
-        // fail closed before any write. Its persisted cursor also joins the
-        // ordering baseline below (recovery/bootstrap can set it ahead of the
-        // local index).
-        let access_cursor: Option<Option<String>> = tx
-            .query_row(
-                "SELECT confirmed_sequence FROM room_access WHERE room_id = ?1",
-                params![key.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(cursor_txt) = access_cursor else {
-            return Err(RoomStoreError::RoomNotFederated(key.clone()));
-        };
-        let cursor = match cursor_txt {
-            None => None,
-            Some(t) => Some(parse_canonical_u64_text(&t)?),
-        };
+        // No access row ⇒ not federated ⇒ fail closed before any write.
+        let position = Self::confirmed_position_on(&tx, key)?;
 
         let meta = FederatedMessageMeta {
             ledger_event_id: event.ledger_event_id.clone(),
@@ -9507,29 +9574,8 @@ impl SqliteRoomStore {
             )));
         }
 
-        // 2. Strict monotonic global sequence against BOTH baselines: the
-        //    last indexed row (found by ORDER BY local_seq — never ORDER/MAX
-        //    the canonical-decimal TEXT column, lexicographic ≠ numeric — as a
-        //    single seek on idx_federated_events_room_local_seq) and
-        //    the persisted access cursor. A cursor set ahead of the local
-        //    index (bootstrap/recovery) must reject stale lower sequences.
-        let last_gs: Option<String> = tx
-            .query_row(
-                "SELECT global_sequence FROM federated_events
-                 WHERE room_id = ?1 ORDER BY local_seq DESC LIMIT 1",
-                params![key.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let last_indexed = match last_gs {
-            None => None,
-            Some(t) => Some(parse_canonical_u64_text(&t)?),
-        };
-        let baseline = match (last_indexed, cursor) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(last) = baseline {
+        // 2. Strict monotonic global sequence.
+        if let Some(last) = position {
             if event.global_sequence <= last {
                 return Err(RoomStoreError::FederationCorruption(format!(
                     "global sequence {} not after last confirmed {last}",
@@ -17668,6 +17714,42 @@ mod tests {
             .unwrap();
         let err = s.retry_failed_outbox(&key, "no-such-item").unwrap_err();
         assert!(matches!(err, RetryOutboxError::OutboxItemNotFound { .. }));
+    }
+
+    #[test]
+    fn discard_deletes_a_failed_item_and_nothing_that_may_have_been_sent() {
+        let mut s = store();
+        let key = RoomKey::new("r-discard");
+        s.create(key.clone(), "Discard", None, now()).unwrap();
+        for state in [RoomAccessState::Live, RoomAccessState::Revoked] {
+            let proj = RoomAccessProjection {
+                local_member_id: None,
+                state,
+                last_confirmed_global_sequence: Some(3),
+                members: vec![],
+                caller_member_id: None,
+                outbox: vec![
+                    outbox_item("evt-pending", OutboxItemState::Pending),
+                    outbox_item("evt-failed", OutboxItemState::Failed),
+                    outbox_item("evt-other", OutboxItemState::Failed),
+                ],
+            };
+            s.replace_room_access(&key, &proj).unwrap();
+
+            assert!(matches!(
+                s.discard_failed_outbox(&key, "evt-pending"),
+                Err(RetryOutboxError::OutboxItemNotFailed { .. })
+            ));
+            let left = s.discard_failed_outbox(&key, "evt-failed").unwrap();
+
+            let ids: Vec<_> = left.outbox.iter().map(|i| &i.client_event_id[..]).collect();
+            assert_eq!(ids, ["evt-pending", "evt-other"]);
+            assert_eq!(left.last_confirmed_global_sequence, Some(3));
+            assert!(matches!(
+                s.discard_failed_outbox(&key, "evt-failed"),
+                Err(RetryOutboxError::OutboxItemNotFound { .. })
+            ));
+        }
     }
 
     #[test]

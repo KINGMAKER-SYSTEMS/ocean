@@ -38,6 +38,13 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   an older Ocean included. The read names the index and fails without it. `(room_id,
   seq)` is the primary key of `messages`: do not add a second index on it. Verify
   with `cargo test --locked -p ocean-store --lib room_cards`.
+- `src/room_damage.rs` owns `step_past_damaged_event`: the System line for a confirmed
+  message that cannot be shown and the new cursor, both or neither. Verify with
+  `cargo test --locked -p ocean-store --lib room_damage`.
+- `src/room_message_ids.rs` owns ids that senders give their posts: `room_message_ids`
+  for local rooms, and `client_event_id` within one producer's stream for shared ones.
+  The same id with another text is `MessageIdTaken`. Verify with `cargo test --locked
+  -p ocean-store --lib room_message_ids`.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`, and per message that Ocean queues. It holds a request hash,
   the turn's state and its result, never a token. `body` has the request, and is
