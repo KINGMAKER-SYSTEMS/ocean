@@ -1,12 +1,16 @@
 //! Runs the program of one hook to its end.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 
 use anyhow::Context;
-use serde::Serialize;
+use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, Command},
     time,
 };
 
@@ -48,26 +52,44 @@ const BASIC_ENVIRONMENT: [&str; 24] = [
     "TMP",
 ];
 
-/// Start the program, give it `payload` as JSON on stdin and return what it
-/// printed. It runs in a process group of its own, which is gone afterwards.
+/// How the program of a hook ended, and what it printed.
+pub(crate) struct Finished {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Start the program and give it `payload` on stdin. It runs in a session of its
+/// own, which is gone afterwards.
 pub(crate) async fn run(
     hook: &HookCommand,
     event: HookEvent,
     cwd: &str,
-    payload: &impl Serialize,
-) -> anyhow::Result<String> {
-    let payload = serde_json::to_vec(payload).context("serialize hook payload")?;
+    payload: &[u8],
+) -> anyhow::Result<Finished> {
+    let finished = run_to_the_end(hook, event, cwd, payload).await;
+    // A daemon that is ending kills its hooks. That is no answer, and nothing may
+    // happen because of it.
+    stay_if_the_process_ends().await;
+    finished
+}
+
+async fn run_to_the_end(
+    hook: &HookCommand,
+    event: HookEvent,
+    cwd: &str,
+    payload: &[u8],
+) -> anyhow::Result<Finished> {
     // `Stop` hooks are older than these limits: they get the whole environment
     // and may leave a program running.
     let limited = event != HookEvent::Stop;
 
-    let mut command = Command::new(hook.program()?);
+    let mut command: Command = command(hook.program()?, Purpose::Hook).into();
     command
         .args(&hook.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     // The turn may have removed its own folder.
     if Path::new(cwd).is_dir() {
         command.current_dir(cwd);
@@ -80,23 +102,19 @@ pub(crate) async fn run(
             .env_clear()
             .envs(names.filter_map(|name| Some((name, std::env::var_os(name)?))));
     }
-    #[cfg(unix)]
-    command.process_group(0);
+    command.env("CLAUDE_PROJECT_DIR", cwd);
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("spawn hook `{}`", hook.command))?;
-    let mut group = Group(child.id());
+    let (mut child, mut group) = Group::start(&mut command).context("it did not start")?;
     let limit = Duration::from_secs(hook.timeout_secs.max(1));
 
     let mut child_stdin = child.stdin.take().expect("hook stdin is piped");
     let child_stdout = child.stdout.take().expect("hook stdout is piped");
     let child_stderr = child.stderr.take().expect("hook stderr is piped");
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let ended = {
+    let in_time = {
         let write = async move {
             // A program that does not read its stdin has not failed.
-            let _ = child_stdin.write_all(&payload).await;
+            let _ = child_stdin.write_all(payload).await;
         };
         let pipes = async {
             tokio::join!(
@@ -108,33 +126,49 @@ pub(crate) async fn run(
         tokio::pin!(pipes);
         let ended = time::timeout(limit, async {
             tokio::select! {
-                status = child.wait() => (status, false),
-                () = &mut pipes => (child.wait().await, true),
+                () = has_ended(&mut child, &group) => false,
+                () = &mut pipes => {
+                    has_ended(&mut child, &group).await;
+                    true
+                }
             }
         })
         .await;
-        if let Ok((_, false)) = ended {
+        if let Ok(false) = ended {
             let _ = time::timeout(LAST_OUTPUT, pipes).await;
         }
-        ended
+        ended.is_ok()
     };
-    let Ok((status, _)) = ended else {
-        drop(group);
-        child.kill().await.context("stop timed-out hook")?;
-        anyhow::bail!("timed out after {}s", limit.as_secs());
-    };
-    if !limited {
-        group.0 = None;
+    if limited || !in_time {
+        group.kill();
     }
+    if !in_time {
+        // Without Unix sessions the group has killed nothing.
+        let _ = child.start_kill();
+    }
+    let status = child.wait().await.context("wait for hook")?;
+    group.disarm();
+    anyhow::ensure!(in_time, "timed out after {}s", limit.as_secs());
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Finished {
+        status,
+        stdout: text(stdout),
+        stderr: text(stderr),
+    })
+}
 
-    let status = status.context("wait for hook")?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        let stderr = stderr.trim();
-        let separator = if stderr.is_empty() { "" } else { ": " };
-        anyhow::bail!("exited with status {status}{separator}{stderr}");
+/// Returns once the program has ended. On Unix it is not reaped by that, because
+/// its id says which processes it left running.
+async fn has_ended(child: &mut Child, group: &Group) {
+    if cfg!(unix) {
+        let mut pause = Duration::from_millis(1);
+        while !group.leader_has_ended() {
+            time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
+    } else {
+        let _ = child.wait().await;
     }
-    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 /// Read to the end and keep the first [`MAX_OUTPUT`] bytes.
@@ -143,34 +177,5 @@ async fn collect(mut pipe: impl AsyncRead + Unpin, output: &mut Vec<u8>) {
     while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
         let room = MAX_OUTPUT - output.len();
         output.extend_from_slice(&chunk[..count.min(room)]);
-    }
-}
-
-/// Ends the process group of a hook, whose number is that of the hook.
-struct Group(Option<u32>);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        #[cfg(not(unix))]
-        let _ = self.0; // `kill_on_drop` ends the program alone.
-        #[cfg(unix)]
-        if let Some(group) = self.0.and_then(|id| i32::try_from(id).ok()) {
-            // macOS misses a process that starts at the same moment, so this goes on
-            // there until the group is gone, for 0.1 seconds at most. It does not
-            // count what has ended already. Linux does, but misses nothing.
-            let pauses: &[u64] = if cfg!(target_os = "macos") {
-                &[0, 1, 2, 4, 8, 16, 32, 64]
-            } else {
-                &[0]
-            };
-            for &pause in pauses {
-                std::thread::sleep(Duration::from_millis(pause));
-                // SAFETY: kill only takes numbers. The group is the one that
-                // `process_group(0)` made for our child.
-                if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
-                    break;
-                }
-            }
-        }
     }
 }

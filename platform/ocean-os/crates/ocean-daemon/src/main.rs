@@ -3792,6 +3792,7 @@ fn build_prompt_control_inner(
     PromptControl::new(control)
         .with_cancel(cancel)
         .with_notices(notices)
+        .with_permission_mode(mode)
 }
 
 #[async_trait]

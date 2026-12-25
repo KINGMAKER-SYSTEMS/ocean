@@ -1,10 +1,13 @@
-//! What `TurnEnd` and `Notification` hooks are told, and what they may do.
+//! The hooks that nobody waits for: what they are told, and how each program runs.
 #![cfg(unix)]
 
+mod common;
+
+use common::{ends, payload, shell};
 use ocean_core::SessionKind;
 use ocean_hooks::{
-    turn::{tell, News, Outcome, TurnPayload, Waiting},
-    HookCommand, HooksConfig, PAYLOAD_VERSION,
+    payload::{News, Outcome, Payload, Waiting},
+    run, HookCommand, HookEvent, HooksConfig,
 };
 use serde_json::json;
 use std::{
@@ -12,62 +15,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn payload(news: News, cwd: &Path) -> TurnPayload {
-    TurnPayload {
-        version: PAYLOAD_VERSION,
-        news,
-        cwd: cwd.display().to_string(),
-        session_id: "session".into(),
-        session_title: "Fix the build".into(),
-        turn_id: "turn".into(),
-        client_type: Some("tui".into()),
-        kind: SessionKind::Chat,
-        agent: None,
-        model: "model".into(),
-        duration_ms: 90_000,
-    }
-}
-
-fn ended(outcome: Outcome, cwd: &Path) -> TurnPayload {
-    payload(News::TurnEnd { outcome }, cwd)
-}
-
-fn shell(script: &str) -> HookCommand {
-    HookCommand {
-        args: vec!["-c".into(), script.into()],
-        ..HookCommand::new("/bin/sh")
-    }
+fn ended(outcome: Outcome, cwd: &Path) -> Payload {
+    let duration_ms = 90_000;
+    payload(
+        News::TurnEnd {
+            outcome,
+            duration_ms,
+        },
+        cwd,
+    )
 }
 
 fn on_turn_end(hooks: Vec<HookCommand>) -> HooksConfig {
-    HooksConfig {
-        turn_end: hooks,
-        ..HooksConfig::default()
-    }
+    [(HookEvent::TurnEnd, hooks)].into()
 }
 
-/// Whether the process is there. One that is only waiting to be reaped is not.
-fn runs(pid: &str) -> bool {
-    let state = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()
-        .unwrap();
-    let state = String::from_utf8_lossy(&state.stdout);
-    !matches!(state.trim().chars().next(), None | Some('Z'))
+/// Run the hooks and return what went wrong.
+async fn tell(config: &HooksConfig, payload: &Payload) -> Vec<String> {
+    let verdict = run(config, payload).await;
+    // Nobody waits for these hooks, so there is nothing that they could change.
+    assert_eq!((verdict.block, verdict.ask), (None, None));
+    assert_eq!(verdict.context, Vec::<String>::new());
+    verdict.reports
 }
 
 #[tokio::test]
 async fn a_hook_reads_the_event_and_its_own_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let config = HooksConfig {
-        turn_end: vec![shell("cat > end.json")],
-        notification: vec![shell("cat > waiting.json")],
-        ..HooksConfig::default()
-    };
+    let config = HooksConfig::from([
+        (HookEvent::TurnEnd, vec![shell("cat > end.json")]),
+        (HookEvent::Notification, vec![shell("cat > waiting.json")]),
+    ]);
     let end = ended(Outcome::MaxTurns, dir.path());
     let waiting = payload(
         News::Notification {
             notification_type: Waiting::PermissionPrompt,
+            duration_ms: 1,
         },
         dir.path(),
     );
@@ -94,7 +77,7 @@ async fn a_hook_reads_the_event_and_its_own_fields() {
         })
     );
     for (name, payload) in [("end.json", end), ("waiting.json", waiting)] {
-        let back: TurnPayload = serde_json::from_slice(&read(name)).unwrap();
+        let back: Payload = serde_json::from_slice(&read(name)).unwrap();
         assert_eq!(back, payload);
     }
 }
@@ -133,6 +116,14 @@ async fn filters_choose_outcome_kind_and_length() {
             ..hook("other-kind")
         },
         HookCommand {
+            projects: vec![dir.path().display().to_string()],
+            ..hook("project")
+        },
+        HookCommand {
+            projects: vec![dir.path().join("app").display().to_string()],
+            ..hook("other-project")
+        },
+        HookCommand {
             min_secs: 91,
             ..hook("longer")
         },
@@ -148,7 +139,7 @@ async fn filters_choose_outcome_kind_and_length() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     ran.sort();
-    assert_eq!(ran, ["all", "chat", "outcome"]);
+    assert_eq!(ran, ["all", "chat", "outcome", "project"]);
 }
 
 #[tokio::test]
@@ -158,9 +149,12 @@ async fn an_interrupted_turn_is_long_enough_for_any_hook() {
         min_secs: 60,
         ..shell("cat >> told")
     }]);
-    for outcome in Outcome::ALL {
-        let mut end = ended(outcome, dir.path());
-        end.duration_ms = 0;
+    for &outcome in Outcome::ALL {
+        let news = News::TurnEnd {
+            outcome,
+            duration_ms: 0,
+        };
+        let end = payload(news, dir.path());
         assert_eq!(tell(&config, &end).await, Vec::<String>::new());
     }
     let told = std::fs::read(dir.path().join("told")).unwrap();
@@ -181,7 +175,8 @@ async fn hooks_run_side_by_side_and_one_failure_stays_alone() {
     };
     let config = on_turn_end(vec![
         meet("a", "b"),
-        shell("echo no >&2; exit 3"),
+        // Exit code 2 stops nothing here, and neither does the output.
+        shell("echo '{\"decision\": \"block\"}'; echo no >&2; exit 2"),
         meet("b", "a"),
         HookCommand::new("/nowhere/at/all"),
     ]);
@@ -208,13 +203,7 @@ async fn a_program_that_a_hook_leaves_behind_is_stopped() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("timed out after 1s"), "{warnings:?}");
     for name in ["left", "late"] {
-        let pid = std::fs::read_to_string(dir.path().join(name)).unwrap();
-        let mut waited = 0;
-        while runs(pid.trim()) {
-            assert!(waited < 100, "{name} still runs");
-            waited += 1;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        ends(&dir.path().join(name)).await;
     }
 }
 
@@ -245,7 +234,7 @@ async fn a_hook_need_not_read_and_the_folder_may_be_gone() {
         ..HookCommand::new("touch")
     }]);
     let mut payload = ended(Outcome::Completed, &dir.path().join("removed"));
-    payload.session_title = "x".repeat(1024 * 1024);
+    payload.about.session_title = "x".repeat(1024 * 1024);
     assert_eq!(tell(&config, &payload).await, Vec::<String>::new());
     assert!(mark.exists());
 }

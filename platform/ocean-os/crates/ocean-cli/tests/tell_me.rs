@@ -4,8 +4,8 @@
 
 use ocean_core::SessionKind;
 use ocean_hooks::{
-    turn::{tell, News, Outcome, TurnPayload, Waiting},
-    HooksConfig,
+    payload::{About, News, Outcome, Payload, Waiting},
+    HookEvent, HooksConfig,
 };
 use std::{
     fs,
@@ -72,7 +72,7 @@ impl Home {
 
     /// Show the alert for a payload and return the lines the stand-in got after
     /// the fixed ones.
-    fn notify(&self, payload: &TurnPayload) -> Vec<String> {
+    fn notify(&self, payload: &Payload) -> Vec<String> {
         let shown = self.path().join("shown");
         let _ = fs::remove_file(&shown);
         let mut child = self
@@ -90,10 +90,8 @@ impl Home {
     }
 }
 
-fn payload(news: News, title: &str) -> TurnPayload {
-    TurnPayload {
-        version: 1,
-        news,
+fn payload(news: News, title: &str) -> Payload {
+    let about = About {
         cwd: "/".into(),
         session_id: "session".into(),
         session_title: title.into(),
@@ -102,6 +100,14 @@ fn payload(news: News, title: &str) -> TurnPayload {
         kind: SessionKind::Chat,
         agent: None,
         model: "model".into(),
+        permission_mode: None,
+    };
+    Payload::new(news, about)
+}
+
+fn ended(outcome: Outcome) -> News {
+    News::TurnEnd {
+        outcome,
         duration_ms: 125_000,
     }
 }
@@ -116,11 +122,11 @@ fn one_command_adds_both_hooks_and_one_removes_them() {
         assert!(added.status.success(), "{added:?}");
     }
     let config = home.config();
-    let [other, end] = &config.turn_end[..] else {
-        panic!("{:?}", config.turn_end);
+    let [other, end] = config.commands_for(HookEvent::TurnEnd) else {
+        panic!("{config:?}");
     };
-    let [waiting] = &config.notification[..] else {
-        panic!("{:?}", config.notification);
+    let [waiting] = config.commands_for(HookEvent::Notification) else {
+        panic!("{config:?}");
     };
     assert_eq!(other.name.as_deref(), Some("other"));
     assert_eq!((end.min_secs, waiting.min_secs), (60, 0));
@@ -153,8 +159,10 @@ fn a_computer_without_alerts_gets_no_hook() {
 #[test]
 fn an_alert_says_which_chat_and_what_happened() {
     let home = Home::new();
-    let ended = |outcome| News::TurnEnd { outcome };
-    let waits = |notification_type| News::Notification { notification_type };
+    let waits = |notification_type| News::Notification {
+        notification_type,
+        duration_ms: 125_000,
+    };
     for (news, message) in [
         (ended(Outcome::Completed), "Finished after 2 min"),
         (ended(Outcome::Failed), "Failed after 2 min"),
@@ -187,11 +195,9 @@ async fn the_added_hook_shows_the_alert() {
         "PATH",
         format!("{}/bin:/usr/bin:/bin", home.path().display()),
     );
-    let news = News::TurnEnd {
-        outcome: Outcome::Completed,
-    };
-    let warnings = tell(&home.config(), &payload(news, "Fix the build")).await;
-    assert_eq!(warnings, Vec::<String>::new());
+    let told = payload(ended(Outcome::Completed), "Fix the build");
+    let verdict = ocean_hooks::run(&home.config(), &told).await;
+    assert_eq!(verdict, Default::default());
     let shown = fs::read_to_string(home.path().join("shown")).unwrap();
     assert!(shown.ends_with("--\nFix the build\nFinished after 2 min\n"));
 }

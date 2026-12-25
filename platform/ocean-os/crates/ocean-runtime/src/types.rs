@@ -601,6 +601,8 @@ pub struct AgentConfig {
     /// the files a tool returned beside it. Set it only when the run's `read`
     /// resolves `artifact://` against this store: the result links to it.
     pub artifacts: Option<SharedArtifacts>,
+    /// Hears of every tool call and can refuse one.
+    pub tool_hooks: Option<Arc<dyn crate::ToolHooks>>,
 }
 
 impl AgentConfig {
@@ -630,6 +632,7 @@ impl AgentConfig {
             mutation_sink: None,
             undo: None,
             artifacts: None,
+            tool_hooks: None,
         }
     }
 

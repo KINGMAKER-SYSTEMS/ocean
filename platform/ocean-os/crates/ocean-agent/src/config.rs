@@ -874,9 +874,11 @@ mod tests {
         assert_eq!(cfg.mcp.server.len(), 1);
         assert_eq!(cfg.mcp.server[0].name, "brave");
         assert_eq!(cfg.mcp.server[0].env, vec!["BRAVE_API_KEY".to_string()]);
-        assert_eq!(cfg.hooks.stop.len(), 1);
-        assert_eq!(cfg.hooks.stop[0].command, "/tmp/stop-hook.sh");
-        assert_eq!(cfg.hooks.stop[0].timeout_secs, 9);
+        let [stop] = cfg.hooks.commands_for(ocean_hooks::HookEvent::Stop) else {
+            panic!("{:?}", cfg.hooks);
+        };
+        assert_eq!(stop.command, "/tmp/stop-hook.sh");
+        assert_eq!(stop.timeout_secs, 9);
     }
 
     #[test]
