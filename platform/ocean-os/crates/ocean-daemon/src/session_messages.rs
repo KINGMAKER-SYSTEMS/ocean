@@ -87,7 +87,7 @@ use super::{
     jobs::{Jobs, Place},
     pending_permissions_snapshot,
     people::Proven,
-    provider_wait::{Shown, Wait},
+    provider_wait::{self, Shown, Wait},
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
 };
@@ -495,6 +495,9 @@ pub(crate) struct SessionMessages {
     stopping: Mutex<Vec<AgentTurnId>>,
     /// What clients were told last about the chats that wait for a provider.
     pub(crate) told: Mutex<HashMap<SessionId, Shown>>,
+    /// What waited when the last daemon ended, until the dispatcher has looked at it:
+    /// the hooks hear of what ran out of time meanwhile.
+    pub(crate) waited_before: Mutex<Vec<(SessionId, Shown)>>,
     /// Wakes the held requests when a turn has started or ended or its permissions
     /// change, and when a job has ended.
     changed: Arc<Notify>,
@@ -530,6 +533,7 @@ impl SessionMessages {
             interrupted_sessions: Mutex::default(),
             stopping: Mutex::default(),
             told: Mutex::default(),
+            waited_before: Mutex::default(),
             changed,
             news: Notify::new(),
             legacy_calls: AtomicU64::new(0),
@@ -577,6 +581,10 @@ impl SessionMessages {
                 tracing::warn!(message_id = %turn_id, %error, "could not clear the continuation of a message");
             }
         }
+        let waits = messages.provider_waits().await;
+        let waits = waits.context("reading what waits for a provider")?;
+        let chat = |row: &SessionMessage| Some((row.to_session?, provider_wait::shown(row)?));
+        *lock(&messages.waited_before) = waits.iter().filter_map(chat).collect();
         // What ran out of time meanwhile does not go on.
         let due = messages.due().await;
         due.context("reading the deadlines of session messages")?;
