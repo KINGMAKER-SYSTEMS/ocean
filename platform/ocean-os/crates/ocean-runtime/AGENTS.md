@@ -348,7 +348,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
   - Several daemons can share one store, and any of them can stop at any time.
-    Replace an index only by a finished one, and end each open call.
+    Replace an index only by a finished one, and end each open call. `recover`
+    removes the locks that a killed Git left.
+  - Start Git with `Group::start`, and give no result back before
+    `stay_if_the_process_ends`: a daemon that is forced to end kills it, and the
+    step that waits for the record must not come after that.
   - `plan.rs` decides and writes nothing into the project. `take_back.rs` makes the
     plan again and carries it out only when the digest is the same and every file
     is still what the plan was made for. It puts all new files into a folder in the

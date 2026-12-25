@@ -69,13 +69,14 @@ pub(crate) fn write(
 
     let active = session.active_messages();
     let (summary, recent) = split_summary(session, &active);
+    let is_answer = |message: &&Message| {
+        matches!(message, Message::Assistant(_)) && !text(message).trim().is_empty()
+    };
     // Paths from the root are shorter, and only those can be checked again.
     let answer = recent
         .iter()
-        .rev()
-        .filter(|message| matches!(message, Message::Assistant(_)))
+        .rfind(is_answer)
         .map(text)
-        .find(|text| !text.trim().is_empty())
         .unwrap_or_default()
         .replace(&format!("{}/", root.display()), "");
     let answer = clip(&answer, MAX_ANSWER_BYTES);
@@ -109,11 +110,22 @@ pub(crate) fn write(
         .as_ref()
         .filter(|goal| goal.status == SessionGoalStatus::Active)
         .map_or("", |goal| goal.text.as_str());
-    let mut undone = session.undone_files();
+    // A request can have told the model already, but that answer does not know it.
+    let since = recent
+        .iter()
+        .rev()
+        .take_while(|message| !is_answer(message));
+    let mut undone: Vec<String> = since
+        .filter_map(session::undone_files_in)
+        .map(String::from)
+        .chain([session.undone_files()])
+        .filter(|files| !files.is_empty())
+        .collect();
     if !undone.is_empty() {
-        undone.push_str(
-            "\n\nThe user took changes back with Ocean's undo, or put them back again. Do not \
-             redo what was taken back unless they ask for it.",
+        undone.push(
+            "\nThe user took changes back with Ocean's undo, or put them back again. Do not \
+             redo what was taken back unless they ask for it."
+                .into(),
         );
     }
     for (title, body) in [
@@ -121,7 +133,10 @@ pub(crate) fn write(
         ("Goal", goal),
         ("Open tasks", &open_tasks(&session.messages)),
         ("Changed files", &changed_files(changes)),
-        ("Changed by an undo since the last answer", &undone),
+        (
+            "Changed by an undo since the last answer",
+            &undone.join("\n"),
+        ),
         ("What the user asked for", &requests),
         (
             "Summary of the earlier part",

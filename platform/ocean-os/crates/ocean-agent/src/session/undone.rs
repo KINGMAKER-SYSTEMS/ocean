@@ -1,10 +1,13 @@
 //! Tells the model which files an undo has changed behind its back. Like the
 //! session goal, the note is one framed block in the next user message.
 
+use ocean_protocol::{Content, Message};
+
 use super::goal::quoted;
 use super::Session;
 
 const HEADER: &str = "[undone changes]\n";
+const FILES: &str = "\nFiles: ";
 const FOOTER: &str = "\n[end undone changes]\n\n";
 /// More files are only counted.
 const NAMED: usize = 50;
@@ -39,9 +42,20 @@ impl Session {
             "{HEADER}Since your last turn the user took changes in this project back with \
              Ocean's undo, or put them back again. These files are not as you left them. Read \
              them again before you rely on them, and do not redo what was taken back unless \
-             the user asks for it.\nFiles: {files}{FOOTER}"
+             the user asks for it.{FILES}{files}{FOOTER}"
         )
     }
+}
+
+/// The files that the note in a user message names, as [`Session::undone_files`]
+/// wrote them.
+pub(crate) fn undone_files_in(message: &Message) -> Option<&str> {
+    let Message::User { content, .. } = message else {
+        return None;
+    };
+    let text = content.iter().find_map(Content::as_text)?;
+    let (note, _) = text.split_once(HEADER)?.1.split_once(FOOTER)?;
+    note.split_once(FILES).map(|(_, files)| files)
 }
 
 /// Drops a leading note, for display. See [`super::strip_injected_turn_prep`].

@@ -14,6 +14,7 @@ pub(crate) use edits::EditRecord;
 pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
+pub(crate) use undone::undone_files_in;
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
 

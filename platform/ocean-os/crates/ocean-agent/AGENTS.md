@@ -335,8 +335,9 @@ transcripts by session id.
   may have a gap.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
-  call: the user's requests word for word, the last answer, open tasks, the goal
-  and the changed files, each with a size limit. A request without a row yet is
+  call: the user's requests word for word, the last answer, open tasks, the goal,
+  the changed files and those that an undo changed since that answer, each with a
+  size limit. A request without a row yet is
   taken from `durable_turn`, and only a real compaction counts as a summary of
   the earlier part. A runtime note and the daemon's continuation of a turn are
   no requests. A room session is refused, because a Room's words stay in the

@@ -514,9 +514,24 @@ fn a_handover_names_what_an_undo_changed_after_the_last_answer() {
     let mut stored = session::load(&rt.config_dir, id).unwrap();
     stored.note_undone(["src/x.rs".to_string()]);
     session::save(&rt.config_dir, &stored).unwrap();
-    let text = handover(&rt, id);
     let section = "## Changed by an undo since the last answer\n\n\"src/x.rs\"\n";
+    let text = handover(&rt, id);
     assert!(text.contains(section), "{text}");
+
+    // The next request tells the model, but somebody stops it before it answers.
+    let note = stored.next_undone_block();
+    stored
+        .messages
+        .push(Message::user_text(format!("[TUI] {note}now y")));
+    session::save(&rt.config_dir, &stored).unwrap();
+    let text = handover(&rt, id);
+    assert!(text.contains(section), "{text}");
+    assert!(text.contains("> now y\n"), "{text}");
+
+    let answer = Message::Assistant(scripted_assistant("Added y."));
+    stored.messages.push(answer);
+    session::save(&rt.config_dir, &stored).unwrap();
+    assert!(!handover(&rt, id).contains("undo"));
 }
 
 fn handover(rt: &AgentRuntime, id: SessionId) -> String {

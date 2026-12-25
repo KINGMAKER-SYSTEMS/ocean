@@ -1108,6 +1108,31 @@ async fn a_call_that_a_stopped_process_left_open_is_unsure() {
 }
 
 #[tokio::test]
+async fn the_locks_of_a_killed_git_do_not_stay() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let chat = Uuid::new_v4();
+    std::mem::forget(world.turn(chat).before("bash", "1").await.unwrap());
+    let call = world.store.calls(chat).await.unwrap().remove(0);
+    let repository = world.repository().path;
+    let lock = |name: &str, minutes: u64| {
+        let path = repository.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let created = SystemTime::now() - Duration::from_secs(minutes * 60);
+        File::create(&path).unwrap().set_modified(created).unwrap();
+        path
+    };
+    let of_the_call = format!("refs/undo/{chat}/{}/{}.lock", call.turn, call.n);
+    let old = [&of_the_call, "packed-refs.lock", "packed-refs.new"].map(|name| lock(name, 11));
+    let in_use = lock("refs/folders/other.lock", 1);
+
+    let next = open(&world.home);
+    next.recover().await.unwrap();
+    assert!(next.calls(chat).await.unwrap()[0].has_ended());
+    assert!(old.iter().all(|lock| !lock.exists()));
+    assert!(in_use.exists());
+}
+
+#[tokio::test]
 async fn an_undo_that_a_stopped_process_left_open_is_cleared_away() {
     let world = World::new(&[("a.txt", "one\n")]);
     let chat = Uuid::new_v4();
