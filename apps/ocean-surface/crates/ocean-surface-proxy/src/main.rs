@@ -3111,6 +3111,14 @@ mod tests {
                 "only the daemon's door for connected devices has it, and the app asks only there",
             ),
             (
+                "/v1/devices/self/alerts",
+                "as /v1/devices/self: alerts are for connected devices",
+            ),
+            (
+                "/v1/running",
+                "the app asks for open forms and choices only on a connected device",
+            ),
+            (
                 "/v1/voice/stt",
                 "no-proxy route: with a proxy present the surface calls /api/stt",
             ),
