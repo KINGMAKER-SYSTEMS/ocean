@@ -3804,14 +3804,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "libc",
  "ocean-core",
+ "ocean-spawn",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml 0.8.23",
- "tracing",
 ]
 
 [[package]]

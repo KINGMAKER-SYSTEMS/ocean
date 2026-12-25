@@ -355,6 +355,7 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
+- `hooks.rs` serves `GET /v1/hooks`: the hooks, the mistakes in their settings and the last runs, all from `AgentRuntime::hooks`. It is readable without the owner's key, so it must never carry a command, an argument or the output of a hook. Validate with `cargo test --locked -p ocean-daemon --test step_hooks`.
 - `tool_servers.rs` serves `GET /v1/mcp/servers`, the read-only list of tool servers (MCP) with state, reason, next try and tool names, and the `settings_problems` of their part of `ocean.toml`. The state lives in `ocean_mcp::McpServers` behind `AgentRuntime::tool_servers`; the daemon holds none. It must never carry a command, the value of a variable or header, or more of an address than its host. The other `/v1/mcp` routes (reload, test, login, logout) need the owner's key, checked before `ocean.toml` is read or anything starts. They hold no state either: a sign-in lives in `McpServers`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon tool_servers`.
 - A tool with an `explicit_permission_preview` needs a person who saw that
   preview, in every approval mode. `check_explicit` marks the question
@@ -493,9 +494,9 @@ target.
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
 - `startup::load_settings` reads `ocean.toml` once at the start, and later code
   takes the values from `runtime.settings()`. Only project grants and approvals,
-  the `[[mcp.server]]` entries, and the `TurnEnd` and `Notification` hooks, are
-  read again. `/health` lists what is not in effect as `settings_problems`: that
-  of the start, but for the tool servers that of the last turn. Verify with
+  the `[[mcp.server]]` entries and the hooks are read again, for each turn. `/health`
+  lists what is not in effect as `settings_problems`: that of the start, but for the
+  tool servers and the hooks that of the last turn. Verify with
   `cargo test --locked -p ocean-daemon --test settings_problems`.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,

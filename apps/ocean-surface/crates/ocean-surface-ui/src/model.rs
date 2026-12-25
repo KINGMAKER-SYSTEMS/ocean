@@ -63,6 +63,8 @@ pub enum Block {
         kind: String,
         props: Value,
     },
+    /// One line from Ocean itself, which the model did not write.
+    Notice(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

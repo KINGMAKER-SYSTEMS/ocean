@@ -523,3 +523,81 @@ fn reasoning_belongs_to_one_provider() {
         assert_eq!(kept, expected, "{reader:?}");
     }
 }
+
+/// One turn, three providers: every step is told once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_turn_that_moves_tells_its_hooks_nothing_twice() {
+    let turn = Turn::new(vec![
+        refused("deepseek", 429, SPENT),
+        wrote("glm", "First.", "one.txt"),
+        refused("glm", 402, "pay"),
+        wrote("anthropic", "Second.", "two.txt"),
+        said("anthropic", "Done."),
+    ]);
+    let told = turn.home.path().join("told");
+    let settings = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+    ]
+    .map(|event| {
+        format!(
+            "[[hooks.{event}]]\ncommand = '/bin/sh'\nargs = ['-c', '(cat; echo) >> {}']\n",
+            told.display()
+        )
+    });
+    std::fs::create_dir_all(&turn.runtime.config_dir).unwrap();
+    let file = turn.runtime.config_dir.join("ocean.toml");
+    std::fs::write(file, settings.concat()).unwrap();
+
+    let control =
+        PromptControl::yolo(true).with_permission_mode(ocean_core::PermissionMode::SkipAll);
+    let (response, moves) = turn.run(control).await;
+    assert!(response.ok, "{}", response.stderr);
+    assert_eq!(moves.len(), 2);
+    let told: Vec<serde_json::Value> = std::fs::read_to_string(told)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let steps: Vec<_> = told
+        .iter()
+        .map(|told| {
+            let field = |name: &str| told[name].as_str().unwrap_or_default();
+            [
+                field("hook_event_name"),
+                field("tool_use_id"),
+                field("model"),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ["SessionStart", "", "deepseek-v4-pro"],
+            ["UserPromptSubmit", "", "deepseek-v4-pro"],
+            ["PreToolUse", "call-one.txt", "glm-5.4"],
+            ["PostToolUse", "call-one.txt", "glm-5.4"],
+            ["PreToolUse", "call-two.txt", "claude-haiku-4-5"],
+            ["PostToolUse", "call-two.txt", "claude-haiku-4-5"],
+            ["Stop", "", "claude-haiku-4-5"],
+        ]
+    );
+    let cwd = &turn.request.cwd;
+    for told in &told {
+        assert_eq!(told["cwd"], json!(cwd));
+        assert_eq!(told["permission_mode"], "bypassPermissions");
+        assert_eq!(told["session_id"], json!(turn.request.session_id));
+    }
+    assert_eq!(told[1]["prompt"], "the task");
+    assert_eq!(
+        told[2]["tool_input"],
+        json!({"path": "one.txt", "content": "x\n", "file_path": format!("{cwd}/one.txt")})
+    );
+    assert_eq!(told[3]["tool_name"], "Write");
+    assert!(told[3]["tool_response"].is_string());
+    assert_eq!(told[6]["last_assistant_message"], "Done.");
+}

@@ -130,7 +130,9 @@ fn reduce_live_activity(
     match tail.blocks.last() {
         Some(Block::Thinking { .. }) => LiveActivity::Reasoning,
         Some(Block::Text(_)) => LiveActivity::Responding,
-        Some(Block::ToolCall { .. }) | Some(Block::Component { .. }) => LiveActivity::Working,
+        Some(Block::ToolCall { .. } | Block::Component { .. } | Block::Notice(_)) => {
+            LiveActivity::Working
+        }
         None => LiveActivity::GettingStarted,
     }
 }
@@ -1245,6 +1247,10 @@ fn BlockView(
                 <ComponentView component_id kind kind_props=props daemon />
             }
             .into_any(),
+
+            Some(Block::Notice(line)) => {
+                view! { <div class="block block--notice">{line}</div> }.into_any()
+            }
 
             Some(Block::Thinking { .. }) | None => ().into_any(),
         }

@@ -358,8 +358,9 @@ curl -s http://127.0.0.1:4780/health | jq .settings_problems
 ```
 
 The list never quotes the file. It is from the last start, except that problems
-with `mcp.server` are those the last turn found. `[]` means that everything is in
-effect.
+with `mcp.server` are those the last turn found, and problems with `hooks` those that
+the last turn or the last `GET /v1/hooks` found. `[]` means that everything
+is in effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
@@ -369,15 +370,14 @@ effect.
   not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
   Without a copy none of the settings are in effect. The daemon renews the copy at
   each start and each turn, in Ocean's state folder under `settings/`.
-- `on_failure = "block"` on a hook says that no turn may run without it. This
-  version has no hook that can enforce that, so such an entry refuses every turn
-  with `policy_hook_broken` and the reason, before any model or tool runs. The
-  turn is saved as failed. The same holds for one with a
-  misspelled event, and for a file that is not TOML and has an `on_failure` that
-  the last good copy does not have. Correct the file and restart the daemon.
+- `on_failure = "block"` on a hook says that nothing may happen without it. While
+  such an entry has a mistake or a misspelled event, every turn is refused with
+  `policy_hook_broken` and the reason, before any model or tool runs, and saved as
+  failed. So it is while the file is not TOML and has an `on_failure` that the last
+  good copy does not have. Correct the file; the next turn starts again.
 
-`TurnEnd` and `Notification` hooks and `[[mcp.server]]` entries are read again
-each time they are needed, so a change to them counts without a restart.
+Hooks and `[[mcp.server]]` entries are read again for each turn, so a change to them
+counts without a restart.
 [Hooks](HOOKS.md) and [Tool servers](#tool-servers-mcp) describe them.
 
 ### Browser backend
@@ -597,8 +597,10 @@ ocean extension list [--project-id UUID]
 ocean extension status ID
 ocean extension install|trust|enable|disable|update|remove ...
 ocean extension init|validate|inspect|doctor ...
+ocean hooks list|log
 ocean hooks add tell-me
 ocean hooks remove <name>
+ocean hooks test <name> [--with JSON]
 ```
 
 See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
@@ -785,12 +787,12 @@ plugins and browsers.
 
 A second signal while the daemon waits for its turns ends it at once with code 75,
 and so does a stage 2 that takes too long all the same. The daemon first kills the
-shell commands that its turns wait for and the `git` of the undo record, so that
-none of them goes on beside a second try. A [job](SESSION_MESSAGES.md#jobs) goes on,
-also when a call still waits for it: the next daemon tells the chat that it runs. Every
-other program goes on until it ends
-by itself: what a command had left running in the background, the program of a hook,
-the program of a turn on a native command-line agent, and `git` and `ssh` of the
+shell commands that its turns wait for, the `git` of the undo record and the programs
+of hooks, so that none of them goes on beside a second try. A
+[job](SESSION_MESSAGES.md#jobs) goes on, also when a call still waits for it: the next
+daemon tells the chat that it runs. Every other program goes on until it ends by itself:
+what a command had left running in the background, the program of a turn on a native
+command-line agent, and `git` and `ssh` of the
 offshore and device tools. A private browser goes on until the next start ends it.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
@@ -1258,6 +1260,7 @@ GET    /v1/models/pull/{id}                read Ollama download progress and out
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
+GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
 POST   /v1/mcp/reload                     read ocean.toml, try the servers that are not ready, answer the list (X-Ocean-Operator)
 POST   /v1/mcp/servers/{name}/test        have a tool server list its tools now (X-Ocean-Operator)

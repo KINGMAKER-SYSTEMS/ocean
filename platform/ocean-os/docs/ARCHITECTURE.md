@@ -67,19 +67,17 @@ First-party surfaces create or select a session before steering it:
 5. runtime emits text, tool, permission, component, and completion events
 6. daemon streams the session-scoped projection to attached clients
 7. ocean-agent persists the completed session/history
-8. configured `[[hooks.Stop]]` commands run; a `block` decision continues the
-   session with the hook's reason before the turn is released
+8. `Stop` hooks can send the model back to work before the turn is released
 ```
 
-Step 8 is the `ocean-hooks` seam. Each hook gets `{cwd, session_id,
-stop_hook_active}` on stdin; `{"decision":"block","reason":…}` runs the reason as
-the next user message, and continuation turns re-fire the hooks with
-`stop_hook_active: true` so a well-behaved hook self-limits. Continuations run
-under the same session lock, so they are part of the originating turn's
-transaction, and are capped independently of hook behavior. The posture is
-fail-open throughout: spawn errors, non-zero exits, bad JSON, and timeouts become
-warnings on stderr and never fail an already-completed turn. With no hooks
-configured the path costs nothing.
+The owner's hooks are told about most of these steps, and some can stop one. `ocean-hooks`
+says what a hook is and runs it. `ocean-agent` knows when something happens:
+`step_hooks.rs` has the hooks that a turn waits for, and `turn_hooks.rs` those that nobody
+waits for. The runtime loop calls them through its `ToolHooks` trait, next to the
+permission policy. A turn reads its hooks from `ocean.toml` once, when it starts. What a
+`Stop` hook adds runs under the same session lock and is a part of the same turn. Without
+hooks, none of this costs anything but the look at the file. `hook_log.rs` keeps the last
+runs for `GET /v1/hooks`. See [Hooks](HOOKS.md).
 
 `AgentTurnRequest` is defined in `ocean-agent-sdk`. Its current optional controls
 include project binding, named agent selection, model/role, thinking level,
@@ -237,7 +235,7 @@ Both routes share the model selection routes' middleware. The daemon holds one
 active job per endpoint and refreshes model discovery before publishing the job's
 final state. Finished jobs stay in memory for one hour.
 
-The canonical `app_router` currently registers 205 explicit method/path pairs, 64 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
+The canonical `app_router` currently registers 206 explicit method/path pairs, 64 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
 
 ## Clients
 

@@ -35,10 +35,28 @@ transcripts by session id.
   turn too and never come from the copy.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
-  `policy_hook_broken`, before any provider call or tool. The daemon has saved
+  `policy_hook_broken`, before any provider call or tool, and every summary. It is the
+  file as it is when the turn starts. The daemon has saved
   the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
-- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd` and `Notification` hooks, always in a
-  task of their own. A turn's ending is noted where it is saved
+- `src/step_hooks.rs` has the hooks that a turn waits for. `prompt_inner` reads them once
+  and puts them on the `PromptControl`, so all attempts of the turn share them:
+  `open_turn` runs once before the first attempt, the runtime tells every tool call
+  through `ToolHooks`, and `Stop` runs after the last. Never run one in
+  `dispatch_turn` or `run_prompt`, which can run several times for a turn. A stopped turn
+  ends its hook. A hook can stop or ask, but nothing may let it allow. What it tells
+  the model goes through `turn_notes::hook_context`, which keeps it in its frame and out
+  of the transcript view. Verify with `cargo test --locked -p ocean-agent --lib -- step_hooks carry_on`
+  and `cargo test --locked -p ocean-daemon --test step_hooks`.
+- `src/hook_log.rs` keeps the last 200 runs in memory, for `GET /v1/hooks`. Both kinds of
+  hooks are noted there, and `StepHooks::show` sends `AgentEvent::HookRan` for one that
+  blocked or failed. Connected devices and the log of the daemon get these, so use only
+  the fields of `ocean_hooks::HookRun`: a command, an argument or what a hook printed must
+  not get in. `Verdict::reports` can quote that, and goes only to whoever sent the prompt.
+- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd`, `Notification` and
+  `SessionEnd` hooks, always in a task of their own. A chat ends when no turn has started in
+  it for `CHAT_IDLE`; the waiting chats are only in memory, and without one the last
+  message tells whether a chat starts again. A chat that has ended stays so (`is_over`)
+  until `prompt_inner` has opened a turn in it, also when turns before that fail. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
   `interrupt_unfinished_turns` tells the turns that a restart cut off. These

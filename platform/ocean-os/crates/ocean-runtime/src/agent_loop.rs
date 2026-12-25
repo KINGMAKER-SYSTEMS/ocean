@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use ocean_agent_sdk::turn_notes;
@@ -27,6 +28,7 @@ use crate::progress::ToolProgress;
 use crate::request_measure::RequestMeasure;
 use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
+use crate::tool_hooks::{BeforeTool, HookedCall, HookedResult};
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, GoesOn, PermissionDecision,
     ProviderProjection, RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
@@ -1957,7 +1959,21 @@ pub async fn run_agent_with_history(
                     continue;
                 }
             };
-            let needs_perm = (context_tool || tool_obj.is_some())
+            let exists = context_tool || tool_obj.is_some();
+            // A hook reads what a person would be shown, if the tool shows that.
+            let mut shown = explicit_preview
+                .as_ref()
+                .and_then(|preview| Some(over(&args, preview.as_object()?)));
+            let mut said = BeforeTool::default();
+            if let Some(hooks) = config.tool_hooks.as_ref().filter(|_| exists) {
+                let call = HookedCall {
+                    id: &id,
+                    name: &name,
+                    args: shown.as_ref().unwrap_or(&args),
+                };
+                said = hooks.before(call).await;
+            }
+            let needs_perm = exists
                 && config.permission.should_check(
                     &name,
                     &args,
@@ -1967,35 +1983,49 @@ pub async fn run_agent_with_history(
                             .is_some_and(|tool| tool.requires_permission()),
                 )
                 && !session_allowed.contains(&name);
-            if explicit_preview.is_some() || needs_perm {
-                let decision = match &explicit_preview {
-                    Some(preview) => config.permission.check_explicit(&name, preview).await,
+            let for_person = match said.ask.take() {
+                Some(why) => {
+                    let mut action = explicit_preview.unwrap_or_else(|| args.clone());
+                    say_who_asks(&mut action, why);
+                    Some(action)
+                }
+                None => explicit_preview,
+            };
+            let refusal = if said.refusal.is_some() {
+                said.refusal
+            } else if for_person.is_some() || needs_perm {
+                let decision = match &for_person {
+                    Some(action) => config.permission.check_explicit(&name, action).await,
                     None => config.permission.check(&name, &args).await,
                 };
                 match decision {
-                    PermissionDecision::Allow => {}
+                    PermissionDecision::Allow => None,
                     PermissionDecision::AllowSession => {
-                        if explicit_preview.is_none() {
+                        if for_person.is_none() {
                             session_allowed.insert(name.clone());
                         }
+                        None
                     }
-                    PermissionDecision::Deny { reason } => {
-                        emit(
-                            &events,
-                            AgentEvent::PermissionDenied {
-                                session_id: sid.clone(),
-                                tool_name: name.clone(),
-                                reason: reason.clone(),
-                            },
-                        );
-                        gated.push(Gated::Denied {
-                            id,
-                            wire_name,
-                            reason,
-                        });
-                        continue;
-                    }
+                    PermissionDecision::Deny { reason } => Some(reason),
                 }
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                emit(
+                    &events,
+                    AgentEvent::PermissionDenied {
+                        session_id: sid.clone(),
+                        tool_name: name.clone(),
+                        reason: reason.clone(),
+                    },
+                );
+                gated.push(Gated::Denied {
+                    id,
+                    wire_name,
+                    reason,
+                });
+                continue;
             }
             let shared = tool_obj
                 .as_ref()
@@ -2008,13 +2038,19 @@ pub async fn run_agent_with_history(
                 args,
                 tool: tool_obj,
                 shared,
+                hooked: (exists && config.tool_hooks.is_some()).then(|| Hooked {
+                    shown: shown.take(),
+                    context: said.context,
+                }),
             });
         }
 
         // Phase 2 — execute in original order, fanning out consecutive Shared
         // runs into one concurrent segment each.
-        // Time spent running tools; a slow round is waiting, not looping.
+        // Time spent running tools; a slow round is waiting, not looping. A slow hook
+        // says nothing about that.
         let tools_started = tokio::time::Instant::now();
+        let mut hooks_took = Duration::ZERO;
         let mut any_terminate = false;
         let mut context_change = None;
         // Set when a command goes on without having been asked to.
@@ -2072,6 +2108,7 @@ pub async fn run_agent_with_history(
                     wire_name,
                     name,
                     args,
+                    hooked,
                     ..
                 } if checkpoint_tools
                     && matches!(name.as_str(), CHECKPOINT | REWIND)
@@ -2093,7 +2130,7 @@ pub async fn run_agent_with_history(
                         }
                         Err(error) => (error.into(), true),
                     };
-                    let outcome = Outcome {
+                    let mut outcome = Outcome {
                         content: vec![Content::text(text)],
                         is_error,
                         terminate: false,
@@ -2102,9 +2139,14 @@ pub async fn run_agent_with_history(
                         output_meta: None,
                         goes_on: None,
                         projection: None,
+                        hooks_say: Vec::new(),
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
                     record_mutations(config, &outcome);
+                    let call = HookedCall { id, name, args };
+                    let hooks_started = tokio::time::Instant::now();
+                    hear_hooks(config, call, hooked, &mut outcome, Duration::ZERO).await;
+                    hooks_took += hooks_started.elapsed();
                     finalize_outcome(
                         &mut messages,
                         &mut provider_overrides,
@@ -2210,11 +2252,12 @@ pub async fn run_agent_with_history(
                         Some(undo) => undo.before(&name, &id).await,
                         None => None,
                     };
+                    let started = tokio::time::Instant::now();
                     let mut outcome = run.await;
                     if let Some(hint) = hint {
                         outcome.content.push(Content::text(hint));
                     }
-                    (outcome, recorded)
+                    (outcome, recorded, started.elapsed())
                 });
             }
             // Run the segment with LIVE completion events: each member's End
@@ -2231,6 +2274,9 @@ pub async fn run_agent_with_history(
             }
             let mut outcomes: Vec<Option<Outcome>> = Vec::new();
             outcomes.resize_with(segment.len(), || None);
+            // Open until the hooks have run, so that an undo also takes back what a
+            // formatter did to a file.
+            let mut finished = Vec::new();
             let mut segment_cancelled = false;
             loop {
                 let next = tokio::select! {
@@ -2241,7 +2287,7 @@ pub async fn run_agent_with_history(
                     },
                     next = futures::StreamExt::next(&mut in_flight) => next,
                 };
-                let Some((k, (outcome, recorded))) = next else {
+                let Some((k, (outcome, recorded, took))) = next else {
                     break;
                 };
                 let Gated::Run { id, name, .. } = &segment[k] else {
@@ -2262,10 +2308,30 @@ pub async fn run_agent_with_history(
                         drop(running);
                     });
                 }
-                drop(recorded);
+                finished.push((k, took, recorded));
                 outcomes[k] = Some(outcome);
             }
             drop(in_flight);
+            let ran = segment.iter().zip(&mut outcomes);
+            let hooks = ran.enumerate().filter_map(|(k, (call, outcome))| {
+                let (_, took, _) = finished.iter().find(|(ran, ..)| *ran == k)?;
+                let Gated::Run {
+                    id,
+                    name,
+                    args,
+                    hooked,
+                    ..
+                } = call
+                else {
+                    unreachable!("segment holds only Run entries");
+                };
+                let call = HookedCall { id, name, args };
+                Some(hear_hooks(config, call, hooked, outcome.as_mut()?, *took))
+            });
+            let hooks_started = tokio::time::Instant::now();
+            futures::future::join_all(hooks).await;
+            hooks_took += hooks_started.elapsed();
+            drop(finished);
 
             if segment_cancelled {
                 // Close every emitted Start and make the current segment
@@ -2386,7 +2452,8 @@ pub async fn run_agent_with_history(
             context_history.record_rewind(rewind.clone());
         }
         round_message_end = messages.len();
-        let waited = tools_started.elapsed() >= crate::repeat_guard::WAITING_ROUND;
+        let tools_took = tools_started.elapsed().saturating_sub(hooks_took);
+        let waited = tools_took >= crate::repeat_guard::WAITING_ROUND;
         if !forced_synthesis
             && repeat_guard.observe(&messages[..round_message_end], waited)
                 >= crate::repeat_guard::SYNTHESIZE_AFTER
@@ -2582,7 +2649,16 @@ enum Gated {
         args: Value,
         tool: Option<Arc<dyn AgentTool>>,
         shared: bool,
+        hooked: Option<Hooked>,
     },
+}
+
+/// What a run with hooks remembers of a call until it has run.
+struct Hooked {
+    /// The arguments that the hooks read, if they are not those of the call.
+    shown: Option<Value>,
+    /// What a hook said before the call, for the model.
+    context: Option<String>,
 }
 
 /// The result of executing one tool call, assembled back into the transcript in
@@ -2602,6 +2678,8 @@ struct Outcome {
     goes_on: Option<GoesOn>,
     /// Sealed minimizer M2 provider-only projection, never emitted.
     projection: Option<ProviderProjection>,
+    /// What the hooks add for the model. The tool did not say it.
+    hooks_say: Vec<String>,
 }
 
 fn cancelled_tool_outcome(message: &str) -> Outcome {
@@ -2614,6 +2692,7 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
         output_meta: None,
         goes_on: None,
         projection: None,
+        hooks_say: Vec::new(),
     }
 }
 
@@ -2687,6 +2766,7 @@ async fn run_one(
                         output_meta: output,
                         goes_on,
                         projection,
+                        hooks_say: Vec::new(),
                     }
                 }
                 Err(e) => Outcome {
@@ -2698,6 +2778,7 @@ async fn run_one(
                     output_meta: None,
                     goes_on: None,
                     projection: None,
+                    hooks_say: Vec::new(),
                 },
             }
         }
@@ -2710,8 +2791,52 @@ async fn run_one(
             output_meta: None,
             goes_on: None,
             projection: None,
+            hooks_say: Vec::new(),
         },
     }
+}
+
+/// `args` with the `fields` of what its tool will do.
+fn over(args: &Value, fields: &serde_json::Map<String, Value>) -> Value {
+    let mut all = args.as_object().cloned().unwrap_or_default();
+    all.extend(fields.clone());
+    Value::Object(all)
+}
+
+/// Add who wants the person to decide, and why, to what the person reads. It hides
+/// no field of the action.
+fn say_who_asks(action: &mut Value, why: String) {
+    if let Some(fields) = action.as_object_mut() {
+        let mut name = "hook".to_owned();
+        while fields.contains_key(&name) {
+            name.push('_');
+        }
+        fields.insert(name, why.into());
+    }
+}
+
+/// Tell the hooks what came out of a call, and put what they say beside it.
+async fn hear_hooks(
+    config: &AgentConfig,
+    call: HookedCall<'_>,
+    hooked: &Option<Hooked>,
+    outcome: &mut Outcome,
+    took: Duration,
+) {
+    let (Some(hooks), Some(hooked)) = (&config.tool_hooks, hooked) else {
+        return;
+    };
+    let call = HookedCall {
+        args: hooked.shown.as_ref().unwrap_or(call.args),
+        ..call
+    };
+    let result = HookedResult {
+        content: &outcome.content,
+        is_error: outcome.is_error,
+        took,
+    };
+    let after = hooks.after(call, result).await;
+    outcome.hooks_say = hooked.context.clone().into_iter().chain(after).collect();
 }
 
 /// Completion-time half of outcome handling: emit `ToolExecutionEnd` (with the
@@ -2902,12 +3027,15 @@ fn finalize_outcome(
         terminate,
         output_meta,
         projection,
+        hooks_say,
         ..
     } = outcome;
     // A producer that bounded its result has shown a part of it already, and its
     // footer says how to get the rest; that part is not the full output.
     let store = artifacts.filter(|_| output_meta.is_none());
     let save = |text: String| store?.lock().ok()?.put_capture(name, text.into_bytes());
+    // It would hide what the hooks say.
+    let projection = projection.filter(|_| hooks_say.is_empty());
     let tr = ToolResultMessage {
         tool_call_id: id.to_string(),
         tool_name: wire_name.to_string(),
@@ -2916,7 +3044,11 @@ fn finalize_outcome(
         // survives). The cap stays as the backstop for everything the runtime
         // did not bound — artifact reads, producers without metadata, and
         // spill-profile-off turns.
-        content: cap_and_save(with_output_footer(content, output_meta.as_ref()), save),
+        content: separate_texts(
+            cap_and_save(with_output_footer(content, output_meta.as_ref()), save)
+                .into_iter()
+                .chain(hooks_say.into_iter().map(Content::text)),
+        ),
         is_error,
         timestamp: ocean_protocol::now_ms(),
     };
@@ -5755,6 +5887,7 @@ mod tests {
                 output_meta: None,
                 goes_on: None,
                 projection: None,
+                hooks_say: Vec::new(),
             };
             emit_outcome_events(&events, &sid, &call_id, "stress_tool", &outcome);
             let terminate = finalize_outcome(

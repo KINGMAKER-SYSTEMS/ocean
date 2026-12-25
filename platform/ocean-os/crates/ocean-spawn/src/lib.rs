@@ -39,6 +39,8 @@ pub enum Purpose {
     Shell,
     /// A program and arguments that a model chose, without a shell.
     Program,
+    /// A hook: a program that the owner wants to run when something happens.
+    Hook,
     /// A question that Ocean itself has, such as where a program is.
     Probe,
     /// Git for the undo record: it reads a project and writes to Ocean's own data.

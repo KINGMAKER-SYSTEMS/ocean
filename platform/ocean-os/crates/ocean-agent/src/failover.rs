@@ -162,14 +162,8 @@ impl AgentRuntime {
             state = next;
         };
 
-        // Stop hooks (the ocean-hooks seam): the turn completed and persisted;
-        // before releasing it, give configured `[[hooks.Stop]]` subprocesses a
-        // chance to block the stop and continue the session with new input —
-        // the generic "reply before you sleep" engagement gate external
-        // channels (stitchpad pads, review queues, notifiers) plug into
-        // without Ocean core knowing them. Still under the session lock, so
-        // continuation turns are part of this turn's transaction. No hooks
-        // configured → zero cost, identical behavior.
+        // The turn is complete and saved, and its session still belongs to it, so what
+        // a `Stop` hook adds is a part of the same turn.
         Ok(self
             .run_stop_hook_continuations(turn, &req, &control, &state)
             .await)

@@ -153,6 +153,7 @@ mod filesystem;
 mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
+mod hooks;
 /// Daemon-wide Host allowlist against DNS rebinding.
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
@@ -1078,6 +1079,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/hooks", get(hooks::list))
         .route("/v1/mcp/servers", get(tool_servers::list))
         .route("/v1/mcp/reload", post(tool_servers::reload))
         .route("/v1/mcp/servers/{name}/test", post(tool_servers::test))
@@ -2348,6 +2350,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "GET /v1/hooks",
         "GET /v1/mcp/servers",
         "POST /v1/mcp/reload",
         "POST /v1/mcp/servers/{name}/test",
@@ -2569,6 +2572,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
+            "GET /v1/hooks",
             "GET /v1/mcp/servers",
             "POST /v1/mcp/reload",
             "POST /v1/mcp/servers/{name}/test",
@@ -3847,6 +3851,7 @@ fn build_prompt_control_inner(
     PromptControl::new(control)
         .with_cancel(cancel)
         .with_notices(notices)
+        .with_permission_mode(mode)
 }
 
 #[async_trait]
@@ -8044,6 +8049,22 @@ pub(crate) async fn agent_turn_admission(
                         ahead,
                     });
                 }
+                AgentEvent::HookRan {
+                    hook,
+                    event,
+                    result,
+                    message,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::HookRan {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        hook,
+                        event,
+                        result,
+                        message,
+                    });
+                }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     if delta.is_empty() {
                         continue;
@@ -12107,6 +12128,7 @@ mod tests {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }
@@ -35586,7 +35608,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 205 = 158 (through local background Ollama preloading, #1026) plus
+        // 206 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -35595,11 +35617,11 @@ esac
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
         // two message reads, the two message cancels, the three routes of jobs,
-        // the two undo routes, the one that discards a refused room message and
-        // the two of an agent's renewal.
+        // the two undo routes, the one that discards a refused room message, the
+        // two of an agent's renewal and the list of hooks.
         assert_eq!(
             banner.len(),
-            205,
+            206,
             "route baseline changed; review the manifest"
         );
 

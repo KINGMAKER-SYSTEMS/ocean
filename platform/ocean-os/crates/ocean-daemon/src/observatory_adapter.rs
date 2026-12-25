@@ -233,6 +233,8 @@ impl ObservatoryAdapter {
             // Account switches have no Observatory schema yet; the turn event
             // stream and daemon log carry them.
             | AgentTurnEvent::AccountSwitched { .. }
+            // `GET /v1/hooks` keeps the runs of hooks.
+            | AgentTurnEvent::HookRan { .. }
             // Forbidden content variants: text/thinking deltas, tool output
             // chunks, and arbitrary extension/component/canvas payloads never
             // cross this boundary.

@@ -66,15 +66,18 @@ mod durable;
 pub use durable::replace as replace_file;
 mod failover;
 mod handoff;
+mod hook_log;
 pub use handoff::HandoffError;
+pub use hook_log::{Hooks, NotedRun};
 mod memory_tools;
 pub mod settings_file;
+mod step_hooks;
 mod turn_hooks;
 mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
-pub use ocean_hooks::turn::Outcome as TurnEnding;
+pub use ocean_hooks::payload::Outcome as TurnEnding;
 pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
 pub use turn_hooks::{TurnNotices, TurnSigns};
@@ -707,15 +710,6 @@ pub struct AgentRuntime {
     steering: SteeringRegistry,
     titles: Arc<session::Titles>,
     /// `<config_dir>/ocean.toml` as it was when the runtime was built.
-    ///
-    /// Its `[[hooks.Stop]]` are the plugin-agnostic wake/engagement seam: at
-    /// turn end the runtime fires the configured `Stop` hook subprocesses (ocean-hooks contract —
-    /// `{cwd, session_id, stop_hook_active}` on stdin, optional
-    /// `{"decision":"block","reason":…}` on stdout) and a blocking decision
-    /// continues the turn with `reason` as the next user message. Ocean core
-    /// knows nothing about any specific consumer (stitchpad, notifiers, audit
-    /// loggers); those live entirely in operator config. Empty config → zero
-    /// cost, zero behavior change.
     settings: Arc<Settings>,
     turn_hooks: TurnHooks,
     /// Test-only override for the per-turn environment snapshot used by provider
@@ -1556,24 +1550,29 @@ impl AgentRuntime {
         let mut req = req;
         req.request_id = Some(request_id);
 
-        if let Some(reason) = self.settings.refusal() {
-            tracing::error!(%reason, "turn refused");
-            return PromptResponse {
-                request_id: Some(request_id),
-                ok: false,
-                session_id: req.session_id,
-                code: Some(403),
-                stop_reason: "policy_hook_broken".into(),
-                model_rounds: 0,
-                wall_ms: 0,
-                stdout: String::new(),
-                terminal_error: None,
-                stderr: reason,
-                cwd: req.cwd,
-                usage: TokenUsage::default(),
-                tool_activity: String::new(),
-            };
-        }
+        let hooks = self.step_hooks(&req, request_id, lease.id, &control).await;
+        let (hooks, source) = match hooks {
+            Ok(Some((hooks, source))) => (Some(Arc::new(hooks)), source),
+            Ok(None) => (None, None),
+            Err(reason) => {
+                tracing::error!(%reason, "turn refused");
+                return PromptResponse {
+                    request_id: Some(request_id),
+                    ok: false,
+                    session_id: req.session_id,
+                    code: Some(403),
+                    stop_reason: "policy_hook_broken".into(),
+                    model_rounds: 0,
+                    wall_ms: 0,
+                    stdout: String::new(),
+                    terminal_error: None,
+                    stderr: reason,
+                    cwd: req.cwd,
+                    usage: TokenUsage::default(),
+                    tool_activity: String::new(),
+                };
+            }
+        };
 
         let start = Instant::now();
         // Report the turn/session cwd the daemon resolved from the client request,
@@ -1750,20 +1749,39 @@ impl AgentRuntime {
             tried.push(requested);
         }
 
+        let opened = match &hooks {
+            Some(hooks) => {
+                let model = &effective.model;
+                hooks.runs_on(&model.id);
+                let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
+                let outside = (model.api == "native-cli").then_some(model.provider.as_str());
+                hooks.open_turn(source, prompt, outside).await
+            }
+            None => Ok(()),
+        };
+        if opened.is_ok() {
+            self.turn_hooks.started(lease.id);
+        }
+        control.hooks = hooks.clone();
         let mut failure = FailedTurnOutput::default();
-        let result = self
-            .run_turn_with_failover(
-                req.clone(),
-                control,
-                effective,
-                tried,
-                &env,
-                lease,
-                &mut failure,
-            )
-            .await;
+        let result = match opened {
+            Ok(()) => {
+                let req = req.clone();
+                self.run_turn_with_failover(
+                    req,
+                    control,
+                    effective,
+                    tried,
+                    &env,
+                    lease,
+                    &mut failure,
+                )
+                .await
+            }
+            Err(refused) => Err(refused),
+        };
 
-        let response = match result {
+        let mut response = match result {
             Ok((session_id, stdout, stderr, usage, stop_reason, model_rounds, activity)) => {
                 // Bounded view of the tool calls the completed turn made, for
                 // the daemon's post-turn advisor observer (OMP/AD01). Only a
@@ -1816,6 +1834,9 @@ impl AgentRuntime {
                 }
             }
         };
+        if let Some(hooks) = hooks {
+            response.stderr.insert_str(0, &hooks.take_reports());
+        }
         // Publish only after the dispatch path, including terminal errors.
         // The persistence helper still requires the matching unfinished identity.
         if let Err(error) = self.record_turn_completed_with_lease(lease, &response) {
@@ -1824,18 +1845,13 @@ impl AgentRuntime {
         response
     }
 
-    /// Fire `Stop` hooks for a just-completed turn and run bounded continuation
-    /// turns while a hook blocks the stop.
+    /// Ask the `Stop` hooks about a turn that went well, and go on with the turn while
+    /// one of them does not let it stop.
     ///
-    /// Contract (mirrors the de-facto local-agent Stop-hook protocol):
-    /// - each hook gets `{cwd, session_id, stop_hook_active}` on stdin;
-    /// - `{"decision":"block","reason":…}` continues the session with `reason`
-    ///   as the next user message; anything else stops normally;
-    /// - continuation turns fire the hooks again with `stop_hook_active: true`,
-    ///   so a well-behaved hook (e.g. stitchpad's) self-limits to one block;
-    /// - a hard iteration bound protects against a hook that always blocks;
-    /// - everything is fail-open: hook warnings and continuation failures are
-    ///   appended to stderr and never fail the already-completed turn.
+    /// - The hook's reason is the next user message of the session.
+    /// - A turn that goes on tells its hooks `stop_hook_active: true`, so that a
+    ///   sensible hook asks for more only once.
+    /// - What fails here never fails the turn, which is saved already.
     async fn run_stop_hook_continuations(
         &self,
         turn: TurnOutcome,
@@ -1843,17 +1859,17 @@ impl AgentRuntime {
         control: &PromptControl,
         state: &RuntimeState,
     ) -> TurnOutcome {
-        use ocean_hooks::{HookEvent, HookOutcome};
-
-        /// Hard upper bound on hook-driven continuation turns per operator
-        /// prompt, independent of hook behavior — a misconfigured hook that
-        /// blocks unconditionally must not spin the session forever.
+        /// How often a turn can go on. A hook that always objects must not keep it at
+        /// work forever.
         const MAX_STOP_HOOK_CONTINUATIONS: usize = 4;
 
-        let hooks = &self.settings.config.hooks;
-        if hooks.count_for(HookEvent::Stop) == 0 {
+        let Some(hooks) = control
+            .hooks
+            .as_ref()
+            .filter(|hooks| hooks.listen_to_stop())
+        else {
             return turn;
-        }
+        };
         let (
             session_id,
             mut stdout,
@@ -1864,19 +1880,10 @@ impl AgentRuntime {
             mut activity,
         ) = turn;
         let turn_budget = effective_max_turns(req.max_turns);
-        let context = ocean_hooks::HookContext::new(req.cwd.clone(), session_id.to_string());
-        let mut stop_hook_active = false;
-        for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
-            let result =
-                ocean_hooks::run_hooks(hooks, HookEvent::Stop, &context, stop_hook_active).await;
-            for warning in result.warnings {
-                tracing::warn!(%session_id, %warning, "stop hook warning");
-                stderr.push_str(&format!("stop-hook: {warning}\n"));
-            }
-            let reason = match result.outcome {
-                HookOutcome::Continue => break,
-                HookOutcome::Block { reason } if reason.trim().is_empty() => break,
-                HookOutcome::Block { reason } => reason,
+        for round in 0..MAX_STOP_HOOK_CONTINUATIONS {
+            let said = self.last_reply(session_id);
+            let Some(reason) = hooks.stop(round > 0, &said).await else {
+                break;
             };
             let remaining = turn_budget.saturating_sub(model_rounds);
             if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
@@ -1902,8 +1909,6 @@ impl AgentRuntime {
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
             follow.max_turns = Some(remaining);
-            // Continuations fire the hooks with `stop_hook_active: true`.
-            stop_hook_active = true;
             match self
                 .dispatch_turn(follow, control.clone(), state, None)
                 .await
@@ -1980,6 +1985,9 @@ impl AgentRuntime {
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
+        if let Some(hooks) = &control.hooks {
+            hooks.runs_on(&snapshot.model.id);
+        }
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
         #[cfg(test)]
         self.test_dispatch_attempts
@@ -2994,8 +3002,8 @@ impl AgentRuntime {
                 replaced_tokens,
             ))
         };
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let limit = std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS);
+        let mut deadline = tokio::time::Instant::now() + limit;
         let mut plan = plan_for(snapshot.model.context_window);
         if plan.is_some() {
             // The summary needs the model anyway, and its window is known for
@@ -3029,6 +3037,13 @@ impl AgentRuntime {
         if let Some(reason) = Self::preflight_error_for(&snapshot) {
             return Ok(fail(reason, &start));
         }
+        let hooks_started = tokio::time::Instant::now();
+        let (wishes, notices) = match self.before_summary(&session).await {
+            Ok(said) => said,
+            Err(reason) => return Ok(fail(format!("compact: {reason}"), &start)),
+        };
+        // The hooks have limits of their own.
+        deadline += hooks_started.elapsed();
 
         // Shape the transcript for the one-shot summarize call exactly like a
         // real turn would: strip stored assistant thinking on routes that must
@@ -3047,9 +3062,8 @@ impl AgentRuntime {
             "Summarize the conversation above now, following the system instructions.",
         ));
 
-        let ctx = Context {
-            system_prompt: Some(
-                "You summarize a conversation between a user and an AI agent, so that the \
+        let mut instructions =
+            "You summarize a conversation between a user and an AI agent, so that the \
                  agent can go on with the work from your summary and the newest messages. \
                  Include, as far as the conversation has them: the user's goal; the user's \
                  instructions that are still in force; decisions and their reasons; the files \
@@ -3058,8 +3072,12 @@ impl AgentRuntime {
                  summary. Be concise, but keep exact names, paths, numbers and error messages. \
                  Do not continue the work and do not answer the user. Output plain text \
                  without markdown formatting."
-                    .into(),
-            ),
+                .to_owned();
+        if !wishes.is_empty() {
+            instructions += &format!("\n\nThe user also wants this from the summary:\n{wishes}");
+        }
+        let ctx = Context {
+            system_prompt: Some(instructions),
             messages: summarize_messages,
             tools: Vec::new(),
             dynamic_tool_declarations: Vec::new(),
@@ -3172,7 +3190,7 @@ impl AgentRuntime {
             session_id: id,
             wall_ms: start.elapsed().as_millis() as u64,
             elided_messages: elided_messages as u64,
-            stderr: String::new(),
+            stderr: notices,
             sync: Some(sync),
             fence: None,
         })
@@ -3384,7 +3402,8 @@ impl AgentRuntime {
         let turn_start = match carried {
             Some(_) => session.turn_start()?,
             None => {
-                session.messages.push(Message::user_text(req.prompt));
+                let message = hook_context_of(&control) + &req.prompt;
+                session.messages.push(Message::user_text(message));
                 session.messages.len()
             }
         };
@@ -3618,7 +3637,10 @@ impl AgentRuntime {
         let notes = if carried.is_some() {
             String::new()
         } else {
-            session.next_goal_block() + &session.next_undone_block() + &session.workspace_line()
+            session.next_goal_block()
+                + &session.next_undone_block()
+                + &hook_context_of(&control)
+                + &session.workspace_line()
         };
         let user_text = {
             let flag = client.flag;
@@ -3798,6 +3820,8 @@ impl AgentRuntime {
             reroute_reason: _,
             steering,
             notices,
+            permission_mode: _,
+            hooks,
             jobs,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
@@ -4044,6 +4068,9 @@ impl AgentRuntime {
         cfg.undo = undo;
         cfg.jobs = jobs.clone();
         cfg.rounds_done = earlier_rounds;
+        cfg.tool_hooks = hooks
+            .filter(|hooks| hooks.listen_to_tools())
+            .map(|hooks| hooks as _);
         // Without `read` the model could not follow a link into the store.
         if cfg.tools.iter().any(|tool| tool.name() == "read") {
             cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);
@@ -4542,6 +4569,9 @@ fn take_turn_failure(err: anyhow::Error, output: &mut FailedTurnOutput) -> anyho
 }
 
 fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
+    if error.is::<step_hooks::Refused>() {
+        return (403, "hook_blocked");
+    }
     match error.downcast_ref::<AgentError>() {
         Some(AgentError::Cancelled) => (1, "cancelled"),
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
@@ -4798,8 +4828,18 @@ pub struct PromptControl {
     /// Tells the `Notification` hooks when this turn needs a person. `None` for
     /// direct callers.
     notices: Option<TurnNotices>,
+    /// How the turn asks for approval, for the hooks. The policy decides about it.
+    permission_mode: Option<ocean_core::PermissionMode>,
+    /// The hooks that the turn waits for, if there are any.
+    hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+}
+
+/// What the hooks add to the message that starts a turn.
+fn hook_context_of(control: &PromptControl) -> String {
+    let hooks = control.hooks.as_ref();
+    hooks.map_or_else(String::new, |hooks| hooks.take_context())
 }
 
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
@@ -5116,8 +5156,16 @@ impl PromptControl {
             reroute_reason: None,
             steering: None,
             notices: None,
+            permission_mode: None,
+            hooks: None,
             jobs: None,
         }
+    }
+
+    /// Tell the hooks how this turn asks for approval.
+    pub fn with_permission_mode(mut self, mode: ocean_core::PermissionMode) -> Self {
+        self.permission_mode = Some(mode);
+        self
     }
 
     /// Tell this turn about the jobs of its chat, and let its commands be jobs if they
@@ -6502,6 +6550,8 @@ mod tests {
     mod session_goal;
     mod session_inspect;
     mod steady_prompt;
+    #[cfg(unix)]
+    mod step_hooks;
     #[cfg(unix)]
     mod tool_servers;
     #[cfg(unix)]
@@ -8078,23 +8128,14 @@ mod tests {
         build_capability_registry(config_dir, &settings, None, &OwnedPlugins::default()).await
     }
 
-    /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
-    /// process has just written directly can fail with ETXTBSY on Linux while
-    /// another test forks, and a hook that fails to start is ignored.
-    fn stop_hook(script: &Path, args: &[&Path]) -> Arc<Settings> {
-        let mut settings = Settings::default();
-        settings.config.hooks = ocean_hooks::HooksConfig {
-            stop: vec![ocean_hooks::HookCommand {
-                args: std::iter::once(&script)
-                    .chain(args)
-                    .map(|path| path.display().to_string())
-                    .collect(),
-                timeout_secs: 10,
-                ..ocean_hooks::HookCommand::new("/bin/sh")
-            }],
-            ..Default::default()
-        };
-        Arc::new(settings)
+    /// Settings with a Stop hook that runs `script` through `/bin/sh`. Running a
+    /// script this process has just written directly can fail with ETXTBSY on Linux
+    /// while another test forks, and a hook that fails to start is ignored.
+    fn write_stop_hook(config_dir: &Path, script: &Path, args: &[&Path]) {
+        let args: Vec<_> = std::iter::once(&script).chain(args).collect();
+        let hook =
+            format!("[[hooks.Stop]]\ncommand = '/bin/sh'\nargs = {args:?}\ntimeout_secs = 10\n");
+        std::fs::write(config_dir.join("ocean.toml"), hook).unwrap();
     }
 
     /// Build a `Some(ttl)` from a day count for the GC tests. The GC takes its
@@ -9434,7 +9475,7 @@ mod tests {
                 config_dir.clone(),
                 provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
             );
-            runtime.settings = stop_hook(&hook_path, &[&hook_log]);
+            write_stop_hook(&config_dir, &hook_path, &[&hook_log]);
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9733,7 +9774,7 @@ mod tests {
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
         );
-        runtime.settings = stop_hook(&hook_path, &[]);
+        write_stop_hook(&config_dir, &hook_path, &[]);
 
         let round = |content: Vec<Content>, stop_reason, total_tokens: u64| {
             ocean_protocol::AssistantMessage {
@@ -13367,7 +13408,7 @@ done
     async fn a_policy_hook_that_is_not_in_effect_refuses_the_turn() {
         let config_dir = temp_config_dir("policy-hook-broken");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let mut runtime = runtime(
+        let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
@@ -13379,7 +13420,6 @@ done
 
         let rule = "[[hooks.Stopp]]\ncommand = 'check'\non_failure = 'block'\n";
         std::fs::write(config_dir.join("ocean.toml"), rule).unwrap();
-        runtime.settings = Arc::new(Settings::load(&config_dir));
         let refused = runtime.prompt(request(), control()).await;
         assert!(!refused.ok);
         assert_eq!(refused.stop_reason, "policy_hook_broken");
@@ -13412,11 +13452,11 @@ done
         )
         .unwrap();
 
-        let mut runtime = runtime(
+        let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
-        runtime.settings = stop_hook(&hook_path, &[]);
+        write_stop_hook(&config_dir, &hook_path, &[]);
 
         let res = runtime
             .prompt(

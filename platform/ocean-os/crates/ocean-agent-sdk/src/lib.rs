@@ -1011,6 +1011,22 @@ pub enum AgentTurnEvent {
         steer_id: String,
         text: String,
     },
+    /// One of the owner's hooks (docs/HOOKS.md) stopped something in this turn or
+    /// failed. The same failure is told once per turn. Show `message`, a whole line
+    /// such as "Hook `block-rm` stopped Bash". It holds neither the hook's command nor
+    /// anything that its program printed. Hooks that nobody waits for, such as those
+    /// of `TurnEnd`, are only in `GET /v1/hooks`.
+    HookRan {
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        /// The hook's name, or its event and place such as `Stop#1`.
+        hook: String,
+        /// Such as `PreToolUse`.
+        event: String,
+        /// `blocked` or `failed`.
+        result: String,
+        message: String,
+    },
     /// Catch-all for unexpected or extension events (e.g. Longhouse council
     /// events). Includes the raw payload and an optional session scope.
     ///
@@ -1063,6 +1079,7 @@ impl AgentTurnEvent {
             | AgentTurnEvent::BrowserActivity { session_id, .. }
             | AgentTurnEvent::SurfacePatch { session_id, .. }
             | AgentTurnEvent::SlackCanvas { session_id, .. }
+            | AgentTurnEvent::HookRan { session_id, .. }
             | AgentTurnEvent::SteeringDelivered { session_id, .. } => Some(*session_id),
             AgentTurnEvent::Extension { scope, .. } => *scope,
         }
@@ -1751,6 +1768,14 @@ mod tests {
                 steer_id: "steer-1".into(),
                 text: "also check the tests".into(),
             },
+            AgentTurnEvent::HookRan {
+                session_id: sid,
+                turn_id: tid,
+                hook: "block-rm".into(),
+                event: "PreToolUse".into(),
+                result: "blocked".into(),
+                message: "Hook `block-rm` stopped Bash".into(),
+            },
             // Session-config RPC v1: a config pin announced on the session's
             // stream — scoped like every other session-bearing event.
             AgentTurnEvent::SessionConfigChanged {
@@ -1791,6 +1816,7 @@ mod tests {
                 | AgentTurnEvent::SurfacePatch { .. }
                 | AgentTurnEvent::SlackCanvas { .. }
                 | AgentTurnEvent::SteeringDelivered { .. }
+                | AgentTurnEvent::HookRan { .. }
                 | AgentTurnEvent::Extension { .. } => {}
             }
         }

@@ -637,6 +637,8 @@ pub struct AgentConfig {
     /// the files a tool returned beside it. Set it only when the run's `read`
     /// resolves `artifact://` against this store: the result links to it.
     pub artifacts: Option<SharedArtifacts>,
+    /// Hears of every tool call and can refuse one.
+    pub tool_hooks: Option<Arc<dyn crate::ToolHooks>>,
 }
 
 impl AgentConfig {
@@ -667,6 +669,7 @@ impl AgentConfig {
             jobs: None,
             undo: None,
             artifacts: None,
+            tool_hooks: None,
         }
     }
 
@@ -938,6 +941,15 @@ pub enum AgentEvent {
         /// or the queue folder is shared across users.
         ahead: Option<String>,
     },
+    /// A hook that the turn waited for stopped something or failed. `message` says so
+    /// in one line, without what the hook runs or printed.
+    HookRan {
+        session_id: Option<String>,
+        hook: String,
+        event: String,
+        result: String,
+        message: String,
+    },
     /// The agent wants the client to mount or update an interactive component.
     /// Clients maintain a component registry per session.
     Render {
@@ -1005,6 +1017,7 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
+            | AgentEvent::HookRan { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -1046,6 +1059,7 @@ impl AgentEvent {
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }
