@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
+use ocean_protocol::call_tool::{self, CALL_TOOL};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
     ToolResultMessage, Usage,
@@ -17,6 +18,7 @@ use tokio::task::unconstrained;
 use tracing::{instrument, Instrument};
 
 use crate::artifacts::SharedArtifacts;
+use crate::called_tools;
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
@@ -74,13 +76,13 @@ impl ProviderOverrides {
     }
 }
 
-const DYNAMIC_SEARCH_TOOL: &str = "search_tools";
+pub(crate) const DYNAMIC_SEARCH_TOOL: &str = "search_tools";
 const MAX_DYNAMIC_TOOLS: usize = 16;
 const MAX_DYNAMIC_SEARCH_RESULTS: usize = 8;
 const MAX_DYNAMIC_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_DYNAMIC_SEARCH_TEXT_CHARS: usize = 4_096;
 const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
-const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
 /// Shortest quiet limit for a delegated native CLI. An HTTP stream sends
 /// keep-alive bytes while a model thinks; a CLI can print nothing until its
@@ -129,7 +131,7 @@ fn essential_tool(name: &str) -> bool {
     matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
 }
 
-fn search_tool_def() -> ocean_protocol::Tool {
+pub(crate) fn search_tool_def() -> ocean_protocol::Tool {
     ocean_protocol::Tool {
         name: DYNAMIC_SEARCH_TOOL.into(),
         description: "Search available Ocean tools by keyword. Matches marked loaded are callable in the next round.".into(),
@@ -548,12 +550,19 @@ fn latest_user_text(messages: &[Message]) -> String {
         .unwrap_or_default()
 }
 
-fn search_dynamic_tools(
-    catalog: &[SearchableTool<'_>],
-    loaded: &mut LoadedDynamicTools,
+/// What a search found, the best match first, each with whether the request names
+/// it and its score.
+pub(crate) struct FoundTools<'a> {
+    /// Empty when the model gave none and the user's words were searched.
+    pub(crate) query: String,
+    pub(crate) ranked: Vec<((bool, u32), &'a ocean_protocol::Tool)>,
+}
+
+fn find_tools<'a>(
+    catalog: &[SearchableTool<'a>],
     args: &Value,
     request: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<FoundTools<'a>, String> {
     const NEEDS_QUERY: &str =
         r#"search_tools requires a non-empty string `query`, for example {"query":"browser"}"#;
     let query = match args.get("query") {
@@ -619,7 +628,22 @@ fn search_dynamic_tools(
     if blank && ranked.is_empty() {
         return Err(NEEDS_QUERY.into());
     }
+    Ok(FoundTools {
+        query: query.to_owned(),
+        ranked,
+    })
+}
 
+/// Loads what a search finds, for the routes where a match is declared or listed
+/// in the next round.
+fn search_dynamic_tools(
+    catalog: &[SearchableTool<'_>],
+    loaded: &mut LoadedDynamicTools,
+    args: &Value,
+    request: &str,
+) -> std::result::Result<String, String> {
+    let FoundTools { query, ranked } = find_tools(catalog, args, request)?;
+    let blank = query.is_empty();
     let mut matches = Vec::with_capacity(ranked.len());
     let mut excluded_count = 0usize;
     let matched: HashSet<&str> = ranked.iter().map(|(_, tool)| tool.name.as_str()).collect();
@@ -702,38 +726,61 @@ pub async fn run_agent(
     run_agent_with_history(config, vec![initial_prompt], events).await
 }
 
-/// Whether a run declares its tools in messages (Kimi K3), and whether it lists
-/// only the essential ones and lets the model search for the rest.
-fn tool_discovery(config: &AgentConfig) -> (bool, bool) {
-    let kimi_declarations = config.model.supports_dynamic_tools() && !config.tools.is_empty();
-    let top_level_discovery = config.tool_discovery
-        && !kimi_declarations
+/// Whether the two OpenAI routes run searched tools through `call_tool` too. Off
+/// until a live call on the ChatGPT login route has shown that `arguments` arrive
+/// whole there. Then turn this on, and delete [`Discovery::Listed`] and its tests.
+const CALL_TOOL_ON_OPENAI: bool = false;
+
+/// How the model gets at the tools that a request does not list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    /// There are none: every tool is listed.
+    Off,
+    /// Kimi K3: messages declare the tools that a search loaded.
+    Declared,
+    /// The next round lists the tools that a search loaded.
+    Listed,
+    /// The search result holds the definitions, and `call_tool` runs them. The
+    /// list never changes. See [`called_tools`].
+    Called,
+}
+
+fn tool_discovery(config: &AgentConfig) -> Discovery {
+    if config.model.supports_dynamic_tools() && !config.tools.is_empty() {
+        return Discovery::Declared;
+    }
+    let eligible = config.tool_discovery
         && !config
             .tools
             .iter()
-            .any(|tool| tool.name() == DYNAMIC_SEARCH_TOOL)
+            .any(|tool| matches!(tool.name(), DYNAMIC_SEARCH_TOOL | CALL_TOOL))
         && config.max_turns >= 3
         && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
-            .contains(&config.tools.len())
-        && matches!(
-            config.model.api.as_str(),
-            "anthropic-messages"
-                | "openai-completions"
-                | "openai-responses"
-                | "codex-responses"
-                | "google-generative-ai"
-        );
-    (kimi_declarations, top_level_discovery)
+            .contains(&config.tools.len());
+    match config.model.api.as_str() {
+        _ if !eligible => Discovery::Off,
+        "openai-responses" | "codex-responses" if !CALL_TOOL_ON_OPENAI => Discovery::Listed,
+        "anthropic-messages"
+        | "openai-completions"
+        | "openai-responses"
+        | "codex-responses"
+        | "google-generative-ai" => Discovery::Called,
+        _ => Discovery::Off,
+    }
 }
 
 /// The estimated tokens of a run's first request without its messages: the
 /// system prompt and the tools that it lists.
 pub(crate) fn prompt_and_tools_estimate(config: &AgentConfig) -> usize {
-    let (kimi_declarations, top_level_discovery) = tool_discovery(config);
+    let discovery = tool_discovery(config);
     let tools = config
         .tools
         .iter()
-        .filter(|tool| !kimi_declarations && (!top_level_discovery || essential_tool(tool.name())))
+        .filter(|tool| match discovery {
+            Discovery::Off => true,
+            Discovery::Declared => false,
+            Discovery::Listed | Discovery::Called => essential_tool(tool.name()),
+        })
         .map(|tool| estimate_tokens_json(&crate::types::tool_def(tool.as_ref())));
     estimate_tokens_json(&config.system_prompt) + tools.sum::<usize>()
 }
@@ -800,20 +847,24 @@ pub async fn run_agent_with_history(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"
         )));
     }
-    let (kimi_declarations, top_level_discovery) = tool_discovery(config);
-    let discovery = kimi_declarations || top_level_discovery;
+    let discovery = tool_discovery(config);
+    let kimi_declarations = discovery == Discovery::Declared;
     // One system prompt for the whole turn: every message comes after it, so a
     // change would cost the provider's cache of the conversation. A turn of one
     // or two rounds has none left to use what a search finds, so it gets no hint.
-    let system_prompt = if discovery && config.max_turns >= 3 {
-        format!(
-            "{}\n\n[Ocean runtime: call search_tools with a capability or domain keyword to \
+    let hint = match discovery {
+        _ if config.max_turns < 3 => None,
+        Discovery::Off => None,
+        Discovery::Declared | Discovery::Listed => Some(
+            "[Ocean runtime: call search_tools with a capability or domain keyword to \
              find tools absent from this request. Use matches marked loaded starting in the \
              next round.]",
-            config.system_prompt
-        )
-    } else {
-        config.system_prompt.clone()
+        ),
+        Discovery::Called => Some(called_tools::HINT),
+    };
+    let system_prompt = match hint {
+        Some(hint) => format!("{}\n\n{hint}", config.system_prompt),
+        None => config.system_prompt.clone(),
     };
     // A hub passes the request on: what counts is the API behind it.
     let wire_api = config
@@ -957,25 +1008,26 @@ pub async fn run_agent_with_history(
         // The synthesis round was reached by the repeat guard, not the step limit.
         let loop_synthesis = final_answer_round && forced_synthesis && turn < config.max_turns;
         let can_discover = turn < config.max_turns.saturating_sub(1);
-        let mut round_tools = if kimi_declarations {
-            vec![search_tool_def()]
-        } else if top_level_discovery {
-            std::iter::once(search_tool_def())
-                .chain(
-                    tool_defs
-                        .iter()
-                        .filter(|tool| essential_tool(&tool.name))
-                        .cloned(),
-                )
+        let essentials = tool_defs
+            .iter()
+            .filter(|tool| essential_tool(&tool.name))
+            .cloned();
+        let mut round_tools: Vec<ocean_protocol::Tool> = match discovery {
+            Discovery::Off => tool_defs.clone(),
+            Discovery::Declared => vec![search_tool_def()],
+            Discovery::Listed => std::iter::once(search_tool_def())
+                .chain(essentials)
                 .chain(
                     loaded_state
                         .names
                         .iter()
                         .map(|name| tool_defs_by_name[name.as_str()].clone()),
                 )
-                .collect()
-        } else {
-            tool_defs.clone()
+                .collect(),
+            Discovery::Called => called_tools::listed(wire_api == "google-generative-ai")
+                .into_iter()
+                .chain(essentials)
+                .collect(),
         };
         if checkpoint_tools {
             round_tools.extend(context_checkpoint::definitions());
@@ -1071,6 +1123,18 @@ pub async fn run_agent_with_history(
         } else {
             Vec::new()
         };
+        local_trim.fit_tool_results(
+            &mut trimmed_messages,
+            &system_prompt,
+            trim_window,
+            trim_reply,
+        );
+        // Read from the request itself: an older search may have been trimmed away.
+        let mut visible_definitions = if discovery == Discovery::Called {
+            called_tools::visible(&trimmed_messages, &tool_defs_by_name)
+        } else {
+            HashSet::new()
+        };
         // The last round sends the same tools and declarations as any other, but
         // none of them can run.
         let offered_this_round: HashSet<String> =
@@ -1083,14 +1147,9 @@ pub async fn run_agent_with_history(
                     .chain(dynamic_tool_declarations.iter().flat_map(|declaration| {
                         declaration.tools.iter().map(|tool| tool.name.clone())
                     }))
+                    .chain(visible_definitions.iter().cloned())
                     .collect()
             };
-        local_trim.fit_tool_results(
-            &mut trimmed_messages,
-            &system_prompt,
-            trim_window,
-            trim_reply,
-        );
         let request_estimate =
             local_trim.request_estimate(&system_prompt, tools_estimate, &trimmed_messages);
         let ctx = Context {
@@ -1589,7 +1648,7 @@ pub async fn run_agent_with_history(
         for (_, name, _) in &tool_calls {
             loaded_state.touch(name);
         }
-        for (id, name, args) in tool_calls {
+        for (id, wire_name, args) in tool_calls {
             if final_answer_round {
                 // Never run a tool on the synthesis round, whatever the model
                 // asked for: answer the call so the transcript stays valid and
@@ -1597,7 +1656,7 @@ pub async fn run_agent_with_history(
                 extra_synthesis_rounds = MAX_EXTRA_SYNTHESIS_ROUNDS;
                 gated.push(Gated::ReadyResult {
                     id,
-                    name,
+                    wire_name,
                     content: BUDGET_EXHAUSTED_TOOL_RESULT.to_string(),
                     is_error: true,
                 });
@@ -1609,37 +1668,73 @@ pub async fn run_agent_with_history(
             // fall through to the checks below unchanged.
             if let Some(content) = ocean_protocol::tool_args::invalid_tool_arguments_message(&args)
             {
-                tracing::warn!(tool_name = %name, tool_call_id = %id, "tool call refused: invalid arguments");
+                tracing::warn!(tool_name = %wire_name, tool_call_id = %id, "tool call refused: invalid arguments");
                 gated.push(Gated::ReadyResult {
                     id,
-                    name,
+                    wire_name,
                     content,
                     is_error: true,
                 });
                 continue;
             }
-            if discovery && !offered_this_round.contains(&name) {
+            // From here on everything sees the tool that runs: checks, approval,
+            // events, hooks and the undo record. Only the saved row keeps the name
+            // that the model called, which providers pair results by.
+            let through_call_tool = discovery == Discovery::Called && wire_name == CALL_TOOL;
+            let target = if through_call_tool {
+                call_tool::target(&args).and_then(|(name, args)| {
+                    if tool_index.contains_key(&name) || !offered_this_round.contains(&name) {
+                        Ok((name, args))
+                    } else {
+                        Err(format!(
+                            "tool `{name}` not run: call it directly, not through {CALL_TOOL}"
+                        ))
+                    }
+                })
+            } else {
+                Ok((wire_name.clone(), args))
+            };
+            let (name, args) = match target {
+                Ok(target) => target,
+                Err(content) => {
+                    gated.push(Gated::ReadyResult {
+                        id,
+                        wire_name,
+                        content,
+                        is_error: true,
+                    });
+                    continue;
+                }
+            };
+            if discovery != Discovery::Off && !offered_this_round.contains(&name) {
+                let content = if discovery == Discovery::Called {
+                    called_tools::not_visible(&name)
+                } else {
+                    format!(
+                        "tool `{name}` was not offered in this provider round; call search_tools first and wait for the next round"
+                    )
+                };
                 gated.push(Gated::ReadyResult {
                     id,
-                    name: name.clone(),
-                    content: format!(
-                        "tool `{name}` was not offered in this provider round; call search_tools first and wait for the next round"
-                    ),
+                    wire_name,
+                    content,
                     is_error: true,
                 });
                 continue;
             }
-            if discovery && name == DYNAMIC_SEARCH_TOOL {
+            if discovery != Discovery::Off && name == DYNAMIC_SEARCH_TOOL {
                 let result = if can_discover {
                     let catalog = search_catalog.get_or_insert_with(|| {
-                        SearchableTool::catalog(&tool_defs, top_level_discovery)
+                        SearchableTool::catalog(&tool_defs, !kimi_declarations)
                     });
-                    search_dynamic_tools(
-                        catalog,
-                        &mut loaded_state,
-                        &args,
-                        &latest_user_text(&messages),
-                    )
+                    let request = latest_user_text(&messages);
+                    if discovery == Discovery::Called {
+                        find_tools(catalog, &args, &request).map(|found| {
+                            called_tools::search_result(&found, &mut visible_definitions)
+                        })
+                    } else {
+                        search_dynamic_tools(catalog, &mut loaded_state, &args, &request)
+                    }
                 } else {
                     Err("search_tools needs another tool-use round to activate matches".into())
                 };
@@ -1649,7 +1744,7 @@ pub async fn run_agent_with_history(
                 };
                 gated.push(Gated::ReadyResult {
                     id,
-                    name,
+                    wire_name,
                     content,
                     is_error,
                 });
@@ -1659,7 +1754,7 @@ pub async fn run_agent_with_history(
             if context_tool && !singleton {
                 gated.push(Gated::ReadyResult {
                     id,
-                    name,
+                    wire_name,
                     content: "checkpoint and rewind must each be the only tool call in their batch"
                         .into(),
                     is_error: true,
@@ -1676,7 +1771,7 @@ pub async fn run_agent_with_history(
                 gated.push(Gated::ReadyResult {
                     content: crate::tool_hints::missing_required_message(&name, &missing),
                     id,
-                    name,
+                    wire_name,
                     is_error: true,
                 });
                 continue;
@@ -1690,7 +1785,7 @@ pub async fn run_agent_with_history(
                 Err(content) => {
                     gated.push(Gated::ReadyResult {
                         id,
-                        name,
+                        wire_name,
                         content,
                         is_error: true,
                     });
@@ -1728,7 +1823,11 @@ pub async fn run_agent_with_history(
                                 reason: reason.clone(),
                             },
                         );
-                        gated.push(Gated::Denied { id, name, reason });
+                        gated.push(Gated::Denied {
+                            id,
+                            wire_name,
+                            reason,
+                        });
                         continue;
                     }
                 }
@@ -1739,6 +1838,7 @@ pub async fn run_agent_with_history(
                 .unwrap_or(false);
             gated.push(Gated::Run {
                 id,
+                wire_name,
                 name,
                 args,
                 tool: tool_obj,
@@ -1758,10 +1858,14 @@ pub async fn run_agent_with_history(
             // dynamic-search results still land in place so the transcript
             // remains call/result-paired.
             match &gated[i] {
-                Gated::Denied { id, name, reason } => {
+                Gated::Denied {
+                    id,
+                    wire_name,
+                    reason,
+                } => {
                     messages.push(Message::ToolResult(ToolResultMessage {
                         tool_call_id: id.clone(),
-                        tool_name: name.clone(),
+                        tool_name: wire_name.clone(),
                         content: vec![Content::text(format!("permission denied: {reason}"))],
                         is_error: true,
                         timestamp: ocean_protocol::now_ms(),
@@ -1771,13 +1875,13 @@ pub async fn run_agent_with_history(
                 }
                 Gated::ReadyResult {
                     id,
-                    name,
+                    wire_name,
                     content,
                     is_error,
                 } => {
                     messages.push(Message::ToolResult(ToolResultMessage {
                         tool_call_id: id.clone(),
-                        tool_name: name.clone(),
+                        tool_name: wire_name.clone(),
                         content: vec![Content::text(content.clone())],
                         is_error: *is_error,
                         timestamp: ocean_protocol::now_ms(),
@@ -1785,10 +1889,15 @@ pub async fn run_agent_with_history(
                     i += 1;
                     continue;
                 }
-                Gated::Run { id, name, args, .. }
-                    if checkpoint_tools
-                        && matches!(name.as_str(), CHECKPOINT | REWIND)
-                        && !is_cancelled(config) =>
+                Gated::Run {
+                    id,
+                    wire_name,
+                    name,
+                    args,
+                    ..
+                } if checkpoint_tools
+                    && matches!(name.as_str(), CHECKPOINT | REWIND)
+                    && !is_cancelled(config) =>
                 {
                     emit(
                         &events,
@@ -1822,6 +1931,7 @@ pub async fn run_agent_with_history(
                         &mut provider_overrides,
                         config.artifacts.as_ref(),
                         id,
+                        wire_name,
                         name,
                         outcome,
                     );
@@ -1876,7 +1986,7 @@ pub async fn run_agent_with_history(
                 // the name is never rewritten); add an advisory line naming close
                 // offered tools when there are any.
                 let hint = if tool.is_none() {
-                    if discovery {
+                    if discovery != Discovery::Off {
                         crate::tool_hints::unknown_tool_hint(
                             name,
                             offered_this_round.iter().map(String::as_str),
@@ -1985,7 +2095,13 @@ pub async fn run_agent_with_history(
 
             // Assemble the transcript in index order, deterministically.
             for (g, outcome) in segment.iter().zip(outcomes) {
-                let Gated::Run { id, name, .. } = g else {
+                let Gated::Run {
+                    id,
+                    wire_name,
+                    name,
+                    ..
+                } = g
+                else {
                     unreachable!("segment holds only Run entries");
                 };
                 let outcome = outcome.expect("every segment member completed");
@@ -1994,6 +2110,7 @@ pub async fn run_agent_with_history(
                     &mut provider_overrides,
                     config.artifacts.as_ref(),
                     id,
+                    wire_name,
                     name,
                     outcome,
                 ) {
@@ -2007,10 +2124,14 @@ pub async fn run_agent_with_history(
                 // omitting their results would persist an invalid orphan batch.
                 for pending in &gated[i..] {
                     match pending {
-                        Gated::Denied { id, name, reason } => {
+                        Gated::Denied {
+                            id,
+                            wire_name,
+                            reason,
+                        } => {
                             messages.push(Message::ToolResult(ToolResultMessage {
                                 tool_call_id: id.clone(),
-                                tool_name: name.clone(),
+                                tool_name: wire_name.clone(),
                                 content: vec![Content::text(format!(
                                     "permission denied: {reason}"
                                 ))],
@@ -2020,19 +2141,24 @@ pub async fn run_agent_with_history(
                         }
                         Gated::ReadyResult {
                             id,
-                            name,
+                            wire_name,
                             content,
                             is_error,
                         } => {
                             messages.push(Message::ToolResult(ToolResultMessage {
                                 tool_call_id: id.clone(),
-                                tool_name: name.clone(),
+                                tool_name: wire_name.clone(),
                                 content: vec![Content::text(content.clone())],
                                 is_error: *is_error,
                                 timestamp: ocean_protocol::now_ms(),
                             }));
                         }
-                        Gated::Run { id, name, .. } => {
+                        Gated::Run {
+                            id,
+                            wire_name,
+                            name,
+                            ..
+                        } => {
                             let cancelled =
                                 cancelled_tool_outcome("cancelled before tool execution started");
                             let _ = finalize_outcome(
@@ -2040,6 +2166,7 @@ pub async fn run_agent_with_history(
                                 &mut provider_overrides,
                                 config.artifacts.as_ref(),
                                 id,
+                                wire_name,
                                 name,
                                 cancelled,
                             );
@@ -2242,20 +2369,24 @@ async fn record_outside_program(config: &AgentConfig) -> Option<crate::undo::Ope
 /// OCEAN-60); run calls carry the resolved tool handle (`None` for an unknown
 /// tool name — it still runs the error path and emits Start/End) and whether the
 /// tool opted into [`Concurrency::Shared`](crate::types::Concurrency::Shared).
+///
+/// `wire_name` is the name the model called, for the saved row. `name` is the tool
+/// that runs, which differs for a call through `call_tool`.
 enum Gated {
     Denied {
         id: String,
-        name: String,
+        wire_name: String,
         reason: String,
     },
     ReadyResult {
         id: String,
-        name: String,
+        wire_name: String,
         content: String,
         is_error: bool,
     },
     Run {
         id: String,
+        wire_name: String,
         name: String,
         args: Value,
         tool: Option<Arc<dyn AgentTool>>,
@@ -2563,6 +2694,7 @@ fn finalize_outcome(
     overrides: &mut ProviderOverrides,
     artifacts: Option<&SharedArtifacts>,
     id: &str,
+    wire_name: &str,
     name: &str,
     outcome: Outcome,
 ) -> bool {
@@ -2580,7 +2712,7 @@ fn finalize_outcome(
     let save = |text: String| store?.lock().ok()?.put_capture(name, text.into_bytes());
     let tr = ToolResultMessage {
         tool_call_id: id.to_string(),
-        tool_name: name.to_string(),
+        tool_name: wire_name.to_string(),
         // TH02: a bounded result carries its continuation/recovery footer on
         // the transcript copy (at most `MAX_FOOTER_BYTES`, so it always
         // survives). The cap stays as the backstop for everything the runtime
@@ -3953,6 +4085,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_openai_routes_wait_for_call_tool() {
+        let config = |model| {
+            AgentConfig::new(model, "")
+                .with_tools(crate::tools::default_tools())
+                .with_tool_discovery(true)
+        };
+        let compat = |provider, url| {
+            ocean_protocol::Model::openai_compat(provider, "m", url, 100_000, 8_192)
+        };
+        for model in [
+            ocean_protocol::Model::anthropic_claude_sonnet_4_6(),
+            ocean_protocol::Model::gemini("gemini-4-pro", 1_000_000, 65_536),
+            compat("deepseek", "https://api.deepseek.com"),
+            compat("ollama", "http://127.0.0.1:11434/v1"),
+        ] {
+            assert_eq!(tool_discovery(&config(model)), Discovery::Called);
+        }
+        let waiting = match CALL_TOOL_ON_OPENAI {
+            true => Discovery::Called,
+            false => Discovery::Listed,
+        };
+        for model in [
+            ocean_protocol::Model::codex("gpt-6.2", 272_000, 128_000),
+            ocean_protocol::Model::openai_responses("gpt-6.2", "https://a.test", 272_000, 128_000),
+        ] {
+            assert_eq!(tool_discovery(&config(model)), waiting);
+        }
+    }
+
+    #[test]
     fn a_blank_tool_search_uses_the_users_words() {
         let tool = |name: &str, description: &str| ocean_protocol::Tool {
             name: name.into(),
@@ -5219,6 +5381,7 @@ mod tests {
             artifacts,
             "call",
             "export",
+            "export",
             outcome,
         );
         let [Message::ToolResult(result)] = &messages[..] else {
@@ -5383,6 +5546,7 @@ mod tests {
                 &mut ProviderOverrides::default(),
                 None,
                 &call_id,
+                "stress_tool",
                 "stress_tool",
                 outcome,
             );

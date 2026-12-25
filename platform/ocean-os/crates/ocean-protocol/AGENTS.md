@@ -25,6 +25,14 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `max_attempts` in the request can lower the hub's own number of attempts. Verify with
   `cargo test -p ocean-protocol hub`.
 
+- `call_tool.rs` defines `call_tool`, through which a model runs a tool that its
+  request does not list, and reads its calls. `codex.rs` sends it, and no other
+  tool, with `"strict": false`: OpenAI otherwise makes the schema strict, and a
+  strict `arguments` without listed properties can only be `{}`. Gemini gets
+  `arguments` as a string. Saved rows keep the name `call_tool`; whoever shows or
+  examines them uses `with_targets`. Verify with
+  `cargo test --locked -p ocean-protocol --lib call_tool`.
+
 - `session_goal.rs` defines the frame of the session goal block that
   ocean-agent puts in user messages, and finds it for code that shortens or
   measures old messages. `providers/native_prompt.rs` (Antigravity, Grok and

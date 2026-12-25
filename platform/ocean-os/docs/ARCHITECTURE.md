@@ -126,7 +126,10 @@ were not actually offered in that round, so a model cannot search and execute a
 newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other
 models retain the static tool request shape and fail closed if given K3-only
-dynamic declarations.
+dynamic declarations. With nine or more tools they get six essential ones,
+`search_tools` and `call_tool`: a search result in the conversation holds the
+definitions, and `call_tool` runs them, so the cached start of a request stays the
+same. The two OpenAI routes still list what a search found in the next round.
 
 Mutating tools are gated by default. A client may carry a per-turn decision
 token so approvals cannot be replayed by an unrelated localhost observer.

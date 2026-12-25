@@ -2,6 +2,7 @@ use super::*;
 use ocean_agent_sdk::turn_notes;
 use ocean_core::{clients::ClientProfile, ContextBreakdown, SessionGoal, SessionId};
 use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
+use ocean_protocol::call_tool::with_targets;
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
 use std::io::{Read, Write};
 
@@ -1466,10 +1467,12 @@ pub(crate) fn session_display_title(session: &Session) -> String {
 }
 
 pub(crate) fn session_detail(session: Session) -> SessionDetail {
-    let messages = session.messages.iter();
-    let transcript = messages.clone().map(transcript_entry).collect();
-    let tool_context = messages.clone().flat_map(tool_context_entries).collect();
-    let messages = messages
+    let shown = with_targets(&session.messages);
+    let transcript = shown.iter().map(transcript_entry).collect();
+    let tool_context = shown.iter().flat_map(tool_context_entries).collect();
+    let messages = session
+        .messages
+        .iter()
         .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
         .collect();
     SessionDetail {

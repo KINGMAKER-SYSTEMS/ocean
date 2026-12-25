@@ -1710,6 +1710,14 @@ async fn manual_policy_can_check_every_tool_call() {
 }
 
 // ===========================================================================
+/// An OpenAI route, where the next round lists what a search found until
+/// `call_tool` is turned on there.
+fn listed_config(provider: Arc<MockProvider>) -> AgentConfig {
+    let mut config = base_config(provider);
+    config.model = Model::codex("gpt-6.2", 272_000, 128_000);
+    config
+}
+
 fn search_call(id: &str, query: &str) -> Content {
     tool_call(id, "search_tools", serde_json::json!({ "query": query }))
 }
@@ -1732,7 +1740,7 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
     let eager = Arc::new(MockProvider::new(vec![done_round.clone()]));
     let prompt = Message::user_text("find an Ocean tool");
     ocean_runtime::run_agent(
-        &base_config(eager.clone())
+        &listed_config(eager.clone())
             .with_tools(tools.clone())
             .with_tool_discovery(true)
             .with_max_turns(2),
@@ -1774,7 +1782,7 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
     let (policy, checks) = ScriptedPolicy::new(PermissionDecision::Deny {
         reason: "fixture".into(),
     });
-    let config = base_config(provider.clone())
+    let config = listed_config(provider.clone())
         .with_tools(tools)
         .with_tool_discovery(true)
         .with_max_turns(4)
@@ -1897,7 +1905,7 @@ async fn a_search_with_a_full_tool_list_keeps_the_tool_called_beside_it() {
         )],
         vec![done(vec![Content::text("done")], StopReason::Stop)],
     ]));
-    let config = base_config(provider.clone())
+    let config = listed_config(provider.clone())
         .with_tools(tools)
         .with_tool_discovery(true)
         .with_max_turns(5);
@@ -1930,7 +1938,7 @@ async fn a_blank_tool_search_activates_the_tool_the_user_named() {
         )],
         vec![done(vec![Content::text("done")], StopReason::Stop)],
     ]));
-    let config = base_config(provider.clone())
+    let config = listed_config(provider.clone())
         .with_tools(tools)
         .with_tool_discovery(true)
         .with_max_turns(4);
@@ -1992,7 +2000,7 @@ async fn tool_discovery_rebuilds_schema_metadata_on_same_session_after_upgrade()
             )],
             vec![done(vec![Content::text("done")], StopReason::Stop)],
         ]));
-        let cfg = base_config(provider.clone())
+        let cfg = listed_config(provider.clone())
             .with_tools(tools.clone())
             .with_tool_discovery(true);
         history = ocean_runtime::run_agent_with_history(&cfg, history, None)

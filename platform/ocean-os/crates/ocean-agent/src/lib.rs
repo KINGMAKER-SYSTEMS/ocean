@@ -4273,7 +4273,8 @@ impl AgentRuntime {
         if !tools_disabled {
             known_tools.extend(tools.iter().map(|tool| tool.name().to_owned()));
             // Offered by the runtime loop itself rather than assembled here.
-            known_tools.insert("search_tools".to_owned());
+            known_tools
+                .extend(["search_tools", ocean_protocol::call_tool::CALL_TOOL].map(str::to_owned));
             if checkpoint_tools {
                 use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
                 known_tools.extend([CHECKPOINT, REWIND].map(str::to_owned));
@@ -6934,6 +6935,7 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    mod call_tool;
     #[cfg(unix)]
     mod chat_titles;
     mod client_names;
@@ -7540,14 +7542,11 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            ["search_tools", "read"]
+            ["search_tools", "call_tool", "read"]
         );
         assert_eq!(
-            second.tools[2..]
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            allowed[..8],
+            serde_json::to_value(&second.tools).unwrap(),
+            serde_json::to_value(&first.tools).unwrap()
         );
         let results: Vec<Value> = second
             .messages
@@ -7560,7 +7559,22 @@ mod tests {
             })
             .collect();
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
+        let found = results[0]["matches"].as_array().unwrap().iter();
+        let found: Vec<_> = found
+            .map(|entry| {
+                (
+                    entry["name"].as_str().unwrap(),
+                    entry["parameters"].is_object(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            allowed[..8]
+                .iter()
+                .map(|name| (*name, true))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(results[1]["matches"], serde_json::json!([]));
         std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }

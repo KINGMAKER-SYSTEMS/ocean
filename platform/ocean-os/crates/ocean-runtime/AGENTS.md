@@ -461,26 +461,44 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Blocking await boundaries in the agent loop (provider stream read, tool execution, retry backoff) must race the cancel token pre-yield via a biased `tokio::select!` on `cancelled(config)`. At a tool cancellation boundary, checkpoint the entire assistant tool-call batch with ordered real or conservative results, including not-yet-started barrier calls; completed side effects must never disappear into replayable history. However a cancel surfaces, the run ends as `AgentError::Cancelled`: `AgentError::from` tells the provider's own `Error::Cancelled` apart from a failure, so never wrap a provider error in `AgentError::Provider` directly, and a permission denied because of the cancel is one too. The daemon resumes or reports a turn by this.
 - Every provider round in a bound agent session must copy `AgentConfig::session_id` into `StreamOptions::session_id`; providers use that stable identity for cross-round prompt caching and request correlation.
 - Standard model routes can use bounded `search_tools` when Agent enables
-  discovery, the permitted catalog has 9–4,096 definitions, and the turn has
-  a budget of at least three rounds. Keep permitted
-  `read`, `bash`, `edit`, `write`, `glob`, and `grep` visible, and rank
-  deferred tools by name, description, and top-level argument keys. Search
-  metadata is cached only for the run's schema snapshot. Activation appends
-  definitions in selection order, takes effect in the following round, and
-  persists through clean round retries. The next turn builds a fresh catalog.
-  The exact offered set gates calls before the normal permission check.
-  Each search returns up to eight matches and shares the schema budgets below.
-  When the list is full, a new match replaces the loaded tools that were called
-  or found longest ago (of one search, the weakest match first), never another
-  match of the same search; the result names them in `unloaded`. A match that
-  scores under half of the best one only takes a free place. Kimi K3 never drops one: its list is rebuilt from the
-  transcript, where loaded tools stay declared.
-  A search requires one more tool-use round before final synthesis; a later one
-  gets an error that says so. The search hint in the system prompt is there for
-  the whole turn, or not at all in a turn of one or two rounds.
-  When `query` is missing or blank, search the newest user message instead,
-  with the tools it names first; the result says so in `note` and never copies
-  the message. Only already permitted tools can match.
+  discovery, the permitted catalog has 9–4,096 definitions, no real tool is named
+  `search_tools` or `call_tool`, and the turn has a budget of at least three
+  rounds. `tool_discovery` decides for the turn (`Discovery`).
+  The request lists `search_tools`, `call_tool` and the permitted `read`, `bash`,
+  `edit`, `write`, `glob` and `grep`, and nothing is ever added: the list and the
+  system prompt come before the conversation in what a provider caches.
+  - A search ranks deferred tools by name, description, and top-level argument
+    keys, from the run's schema snapshot, and returns up to eight matches with
+    their whole definitions (`called_tools.rs`). It stays under 24 KiB: a match that
+    does not fit gets `loaded:false` and `excluded_reason:"result_budget"`. Only the
+    best match may be longer (up to 128 KiB), or no search could give it.
+  - Nothing is remembered beside the conversation. Each round reads from the
+    messages it sends which definitions the model can see. A tool counts while the
+    newest definition there equals the current one, in this turn or a later one, and
+    a visible one comes back as `already_loaded` without its definition. Never keep
+    a second record of loaded tools.
+  - Phase 1 turns a `call_tool` call into its target, after the last-round refusal
+    and the check for unreadable arguments. The visible definitions, the required
+    arguments, approval, events, live output, hooks and the undo record all see the
+    target. Only the saved call and its `ToolResult.tool_name` keep `call_tool`:
+    Gemini pairs them by name. A direct call by the name of a visible tool runs too.
+    Read saved messages through `ocean_protocol::call_tool::with_targets`.
+  - The two OpenAI routes still list what a search found in the next round
+    (`Discovery::Listed`), until a live call has shown that arguments arrive whole
+    there and `CALL_TOOL_ON_OPENAI` is turned on. On them activation appends
+    definitions in selection order and persists through clean round retries, and
+    each search shares the schema budgets below. When the list is full, a new match
+    replaces the loaded tools that were called or found longest ago (of one search,
+    the weakest match first), never another match of the same search; the result
+    names them in `unloaded`. A match that scores under half of the best one only
+    takes a free place. Kimi K3 never drops one: its list is rebuilt from the
+    transcript, where loaded tools stay declared.
+  - A search requires one more tool-use round before final synthesis; a later one
+    gets an error that says so. The search hint in the system prompt is there for
+    the whole turn, or not at all in a turn of one or two rounds.
+  - When `query` is missing or blank, search the newest user message instead,
+    with the tools it names first; the result says so in `note` and never copies
+    the message. Only already permitted tools can match.
 - Turns on a model of the `kimi` K3 series use bounded dynamic tool discovery:
   expose only the synthetic permission-free `search_tools` globally and return at
   most eight deterministic matches per search. Durable search results persist
@@ -587,7 +605,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `cargo test --locked -p ocean-runtime --test agent_loop_e2e` and
   `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
-  declarations.
+  declarations. `cargo test --locked -p ocean-runtime --test call_tool` covers the
+  constant tool list and calls through `call_tool`.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
   streams, idle stalls, mid-body socket drops, errors sent inside a stream, and
   waits for a limit or an outage to pass, with checkpointed tool results carried

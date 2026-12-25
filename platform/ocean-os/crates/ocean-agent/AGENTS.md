@@ -107,6 +107,10 @@ transcripts by session id.
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production
   assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
+- Saved rows name `call_tool` where the model ran a searched tool through it. The
+  transcript, the tool context, the edit record, a handoff and the advisor show the
+  tool that ran, so clients need no rule for it; `SessionDetail::messages` stays as
+  saved. Verify with `cargo test --locked -p ocean-agent --lib tests::call_tool`.
 - `src/tool_servers.rs` starts the `[[mcp.server]]` entries in the background and
   applies a changed `ocean.toml` at the start of each turn that may use tools. It
   takes the entries, checked, from `Settings` (`McpSection`): what cannot be used

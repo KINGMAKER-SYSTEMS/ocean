@@ -62,10 +62,11 @@ Source: `packages/coding-agent/src/tools/` · behavior contracts in `prompts/too
   name/label/description/schema-keys and activated per-session via `search_tool_bm25(query)`.
   Huge context savings. → ocean-daemon. Trivial port.
   **TH01 implementation:** Agent applies the permission ceilings, and the runtime keeps
-  permitted essentials plus `search_tools` visible on eligible routes. Ocean extends
-  its existing Kimi keyword scorer to include argument keys, and standard routes
-  append activated schemas to the next request's tool list for the rest of the turn,
-  or until a later search needs the room.
+  permitted essentials plus `search_tools` and `call_tool` visible on eligible routes. Ocean extends
+  its existing Kimi keyword scorer to include argument keys. On standard routes a
+  search result holds the definitions and one fixed `call_tool` runs them, so the tool
+  list never changes. The two OpenAI routes still append them to the next request's
+  list, until a live check there has passed.
   See the [runtime contract](../../crates/ocean-runtime/AGENTS.md) and
   [donor revision](../../NOTICE.md#oh-my-pi).
 - **resolve / preview-accept** (`tools/resolve.ts`) — any tool stages a preview (diff/plan) +
