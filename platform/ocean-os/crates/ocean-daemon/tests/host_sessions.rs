@@ -2,6 +2,8 @@
 //! answer, but not a caller behind a front, the daemon's log or its stores.
 #![cfg(unix)]
 
+mod loopback;
+
 use std::{
     fs::{self, File},
     path::Path,
@@ -50,9 +52,7 @@ async fn the_titles_of_host_sessions_stay_in_the_answer() {
                       "message": {"role": "user", "content": TITLE}});
     fs::write(project.join("c-1.jsonl"), format!("{line}\n")).unwrap();
 
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    let address = loopback::free_address();
     let log = File::create(written.join("daemon.log")).unwrap();
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_ocean-daemon"))

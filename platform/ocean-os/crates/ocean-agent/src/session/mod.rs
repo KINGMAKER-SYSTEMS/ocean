@@ -2393,7 +2393,7 @@ mod title_tests {
         parent.client_type = Some("tui".into());
         let id = SessionId::new_v4();
         let child = Session::new_continuation_with_route(
-            id.clone(),
+            id,
             "route-model".into(),
             "route-provider".into(),
             &parent,

@@ -27,9 +27,8 @@ Ocean OS is the Cargo workspace at `platform/ocean-os/` (Rust pin `1.97.0` in
 
 | Group | Crates | Notes |
 | --- | --- | --- |
-| Built and tested by CI | `ocean-daemon`, `ocean-tui` | `cargo build` plus their full test suites in `Build Ocean`. |
-| Built by CI | `ocean-cli`, `ocean-acp`, `ocean-mcp`, and their transitive dependencies | Includes `ocean-core`, `ocean-protocol`, `ocean-runtime`, `ocean-providers`, `ocean-store`, `ocean-longhouse`, `ocean-call` and the rest of the default members. |
-| Other default members | `ocean-lsp`, `ocean-agent`, `ocean-agent-sdk`, `ocean-heartbeat`, `ocean-dap`, `ocean-browser`, `ocean-extension`, `ocean-plugin`, `ocean-hooks`, `ocean-context`, `ocean-memory`, `ocean-hashline`, `ocean-oauth`, `ocean-observatory` | Test one with `-p`; bare `cargo test` covers all default members. |
+| Programs CI also builds by name | `ocean-daemon`, `ocean-tui`, `ocean-cli`, `ocean-acp`, `ocean-mcp` | `--workspace` joins features and can hide a program that does not build alone. |
+| Other default members | `ocean-core`, `ocean-protocol`, `ocean-providers`, `ocean-runtime`, `ocean-spawn`, `ocean-store`, `ocean-longhouse`, `ocean-call`, `ocean-lsp`, `ocean-agent`, `ocean-agent-sdk`, `ocean-heartbeat`, `ocean-dap`, `ocean-browser`, `ocean-extension`, `ocean-plugin`, `ocean-hooks`, `ocean-context`, `ocean-memory`, `ocean-hashline`, `ocean-oauth`, `ocean-observatory` | Test one with `-p`; bare `cargo test` covers all default members. |
 | Not default | `ocean-ast`, `ocean-minimizer`, `ocean-walker`, `ocean-search`, `ocean-hands`, `xtask` | The first four are built through `ocean-runtime`. Name them with `-p` to run their own tests. |
 
 Surface is the workspace at `apps/ocean-surface/`:
@@ -71,29 +70,28 @@ The floor's steady-state backlog is small, single-function test issues, titled
 
 ## CI seats and the CI contract
 
-Routine CI is `.github/workflows/ci.yml`; `.github/AGENTS.md` owns it. A pull
-request occupies at most three seats:
-
-| Seat | Check name | Runner | Timeout | Runs |
-| --- | --- | --- | --- | --- |
-| Scope | `Build scope` | `ubuntu-latest` | 5 min | `build-scope.py` selects changed components. |
-| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then the `ocean-tui`, `ocean-daemon`, `ocean-agent`, `ocean-runtime`, `ocean-protocol`, `ocean-providers`, `ocean-hands` and `ocean-surface-ui` test suites. |
-| Surface | `Build Surface` | `macos-latest` | 60 min | Trunk web bundle, proxy, Tauri shell and VSCode extension builds, and the `ocean-surface-ui` and `ocean-surface-proxy` test suites. |
+Routine CI is `.github/workflows/ci.yml`; `.github/AGENTS.md` owns it and lists
+its jobs. A pull request that can affect both components occupies up to seven
+runners side by side. GitHub runs five Mac jobs at a time for the whole
+organization, so the daemon's Mac job runs only for about every fifth change to
+Ocean: near code for one system, and for dependencies. The desktop app's runs for
+each change to Surface.
 
 Contract:
 
-- Small: development profiles, locked dependencies, read-only
-  permissions, bounded jobs, and same-ref cancellation (a newer push cancels
-  the older run). No separate test, lint, audit, MSRV or feature-matrix jobs.
-  The only tests are the suites listed above, inside the two build jobs.
-- Scope selection: changes under `platform/ocean-os/` build Ocean; under
-  `apps/ocean-surface/` build Surface; `.github/`, `.cargo/` and non-Markdown
-  root files build both. Documentation-only changes (repository docs, `AGENTS.md`,
-  `events.md`) skip both build jobs but keep the required status names.
-  Markdown embedded under source directories counts as code.
-- The daemon step skips by exact name only tests that failed on its Linux
-  runner (issue #687). A name leaves the list when its test passes there and is
-  never added to make a pull request pass.
+- Every package of the Ocean workspace is tested on Linux. `ocean-daemon`,
+  `ocean-runtime`, `ocean-hands` and `ocean-spawn` are tested on a Mac too when a
+  change may differ there. Development profiles, locked dependencies, read-only
+  permissions and bounded jobs.
+- Scope selection: changes under `platform/ocean-os/` run the Ocean jobs; under
+  `apps/ocean-surface/` the Surface jobs; what one compiles from the other, both.
+  `.github/`, `.cargo/` and non-Markdown root files run everything.
+  Documentation-only changes (repository docs, `AGENTS.md`, `events.md`) run only
+  the rules. Markdown that a test reads, or that lies in a source directory,
+  counts as code.
+- The required checks `Build Ocean` and `Build Surface` judge the other jobs and
+  are never skipped.
+- No test is skipped to make a pull request pass.
 - Release packaging, signing and publishing are separate manual workflows
   (`release.yml`), outside this runbook.
 

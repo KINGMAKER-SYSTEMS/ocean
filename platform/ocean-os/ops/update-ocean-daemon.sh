@@ -330,11 +330,9 @@ if any(name not in reported for name in required):
     print("pending"); sys.exit(0)
 if any(run.get("status") != "completed" for run in runs):
     print("pending"); sys.exit(0)
-# CI intentionally skips builds for unaffected components.
+# CI skips the jobs a change cannot affect. The required two always run and answer for them.
 for run in runs:
-    allowed = ("success", "skipped")
-    if run.get("name") not in required:
-        allowed += ("neutral",)
+    allowed = ("success",) if run.get("name") in required else ("success", "skipped", "neutral")
     if run.get("conclusion") not in allowed:
         print("failed"); sys.exit(0)
 print("green")

@@ -122,6 +122,7 @@ cargo xtask docs-check
 ```
 
 The check validates active repository-local Markdown targets, package/index
-parity, non-default-member rationale, and archive boundaries. It does not prove
-heading fragments or behavioral claims; inspect referenced source and run the
-owning crate's checks when those change.
+parity, non-default-member rationale, archive boundaries, and that
+[`ignored-tests.txt`](ignored-tests.txt) names every ignored test and why. It does
+not prove heading fragments or behavioral claims; inspect referenced source and run
+the owning crate's checks when those change.

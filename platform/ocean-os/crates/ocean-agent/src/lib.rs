@@ -7672,7 +7672,7 @@ mod tests {
             Some(session_id.to_string().as_str())
         );
 
-        let contexts = enabled_contexts.lock().unwrap();
+        let contexts = enabled_contexts.lock().unwrap().clone();
         let [first, second] = contexts.as_slice() else {
             panic!("expected 2 rounds, got {}", contexts.len());
         };
@@ -8328,7 +8328,7 @@ mod tests {
         let control = PromptControl::yolo(false).with_room_history(history.clone());
         let mut bare = control.clone();
         bare.room_mail = None;
-        assert!(bare.room_reader_tool_names().is_empty() == false);
+        assert!(!bare.room_reader_tool_names().is_empty());
         assert_eq!(bare.room_reader_tool_names(), vec!["room_history"]);
 
         // Attaching the handle turns operator memory off like the other Room

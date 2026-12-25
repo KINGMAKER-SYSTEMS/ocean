@@ -74,12 +74,12 @@ Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui run_
 
 ## CI ownership
 
-Automatic monorepo checks are `Build Ocean` and `Build Surface`, owned by the
-repository-root `.github/workflows/ci.yml`. `Build Surface` runs the native
-`ocean-surface-ui` and `ocean-surface-proxy` tests. `Build Ocean` also runs the
-`ocean-surface-ui` tests, because they read the daemon's source. CI does not run
-the `ocean-tauri` or Node tests, or Clippy. This component's `.github/workflows/ci.yml` is historical
-standalone-repository configuration; GitHub does not load nested workflows.
+The required checks are `Build Ocean` and `Build Surface`, owned by the
+repository-root `.github/workflows/ci.yml`. A Linux job tests `ocean-surface-ui`
+and `ocean-surface-proxy` and builds and tests the Chrome and VSCode extensions,
+also for daemon changes, because those tests read the daemon's source. A macOS
+job builds the web bundle, tests the proxy, and builds and tests `ocean-tauri`.
+CI does not run Clippy here. GitHub does not load workflows from this folder.
 Run the relevant local checks documented below for the actual change.
 
 ## Platform Contract (binding — web + desktop + mobile)
@@ -671,6 +671,7 @@ Web surface session UI:
   `EventSource`, no stale anchor). A plain transport error stays with gloo's
   handling. `tests/unheld_agent_stream_reset.rs` pins that wiring; its table
   records which mutations the compiler holds and which only the guard does.
+  `tests/agent_feed_scope.rs` checks that the page always asks for one session.
 - Token telemetry consumes the daemon's additive `TurnFinished` provider
   footprint and cache-read/cache-write breakdowns. The provider total is
   authoritative; cache buckets may already be included in input and total, so

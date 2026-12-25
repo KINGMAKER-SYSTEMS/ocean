@@ -331,7 +331,7 @@ async fn voice_stt_falls_back_to_openai_env_key_when_xai_auth_lookup_stalls() {
     let rx = Arc::new(Mutex::new(Some(rx)));
     let xai = xai_srv(StatusCode::OK, r#"{"text":"from xai"}"#).await;
     let oai = oai_srv(StatusCode::OK, r#"{"text":"from openai env"}"#).await;
-    let started = std::time::Instant::now();
+    // The lookup stays stalled until `tx` is dropped, after the answer.
     let (st, j, logs) = post_with(
         (&xai.url, &oai.url),
         "audio/wav",
@@ -352,7 +352,6 @@ async fn voice_stt_falls_back_to_openai_env_key_when_xai_auth_lookup_stalls() {
         (StatusCode::OK, json!({"text": "from openai env"}))
     );
     assert_eq!((xai.hits(), oai.hits()), (0, 1));
-    assert!(started.elapsed() < Duration::from_millis(500));
     assert!(logs.contains("provider=\"openai\""), "logs: {logs}");
 }
 

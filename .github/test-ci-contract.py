@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Offline contract checks for automatic root workflows.
+"""Offline contract checks for the automatic root workflows.
 
-Automatic (event-triggered) CI stays small: the Build workflow selects
-changed components and runs the two named build jobs, each of which builds
-its component and then runs the test suites listed here, nothing else. The
-AUTOMATIC_TRIGGERS allowlist below is the single authorization source for
-automatic triggers. It encodes the root AGENTS.md "Automatic Actions"
-contract (changed-component selection, development profiles, read-only
-permissions, bounded timeouts, same-ref cancellation) and the trigger
-allowlist decided on issue #712. Release workflows keep their own
-manual/tag/schedule authority documented in .github/AGENTS.md Ownership.
+The owner's plan of 2026-12-22 replaced the older rule of two build
+jobs without separate tests, lint or audit: every package is tested on every
+pull request that can affect it, side by side, and two last jobs with the
+required names say whether all of it passed. The AUTOMATIC_TRIGGERS allowlist below is the single
+authorization source for automatic triggers (issue #712). Release workflows keep
+their own manual, tag and schedule authority, documented in .github/AGENTS.md.
 Add an entry only with a recorded authorization decision.
 """
 
-import importlib.util
+import json
+import os
 import pathlib
 import re
+import subprocess
+import sys
+import textwrap
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -31,20 +32,10 @@ AUTOMATIC_TRIGGERS = {
     "auto-release.yml": {"schedule"},
 }
 
-# The test commands each build job runs, exactly and in order. None filters or
-# skips a test: fix a failing test instead.
-OCEAN_SUITES = [
-    "cargo test --locked -p ocean-tui",
-    "cargo test --locked -p ocean-daemon",
-    "cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers -p ocean-spawn",
-    # Decided in the computer-control plan, 2026-12-22: a safety rule or a speed
-    # that gets worse must fail a check.
-    "cargo test --locked -p ocean-hands",
-    "cargo test --locked -p ocean-surface-ui",
-]
-SURFACE_SUITES = [
-    "cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy",
-]
+# Required check -> the output of `scope` that says whether a change can affect it.
+REQUIRED = {"build-ocean": "ocean", "build-surface": "surface"}
+# The one job with an output of its own, which is false more often.
+RARER = {"mac-daemon": ("mac", "ocean")}
 
 
 def source(name: str) -> str:
@@ -92,18 +83,14 @@ def job_blocks(text: str) -> dict:
     return {name: "\n".join(body) for name, body in jobs.items()}
 
 
-def cargo_tests(job: str) -> list:
-    """Every `cargo test` command in a job, with continued lines joined."""
-    joined = re.sub(r"\\\n\s*", "", job)
-    return [m.group(1).strip()
-            for m in re.finditer(r"^\s*(?:- )?(?:run: )?(cargo test\b.*)$", joined, re.M)]
+def value(job: str, key: str) -> str:
+    """The value of a job's own one-line key."""
+    return re.search(rf"^ {{4}}{key}: (.+)$", job, re.M)[1]
 
 
-def load_scope():
-    spec = importlib.util.spec_from_file_location("scope", HERE / "build-scope.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def commands(job: str, program: str) -> list:
+    """Every line of a job's steps that starts with `program`."""
+    return re.findall(rf"^ {{6,}}(?:- )?(?:run: )?({program}\b.*)$", job, re.M)
 
 
 class AutomaticTriggerAllowlist(unittest.TestCase):
@@ -129,42 +116,107 @@ class BuildWorkflowContract(unittest.TestCase):
     def setUp(self):
         self.text = source("ci.yml")
         self.jobs = job_blocks(self.text)
+        # YAML aliases of one-line values, such as `if: *ocean`.
+        anchors = dict(re.findall(r": &([\w-]+) (\S.*)$", self.text, re.M))
+        self.conditions = {name: value(job, "if") for name, job in self.jobs.items() if name != "scope"}
+        for name, condition in self.conditions.items():
+            alias = condition.split()[0].lstrip("&*")
+            self.conditions[name] = anchors.get(alias, condition)
+        self.needs = {name: set(value(self.jobs[name], "needs").strip("[]").split(", ")) for name in REQUIRED}
 
-    def test_keeps_the_scope_job_and_the_two_build_jobs(self):
-        self.assertEqual(
-            set(self.jobs), {"scope", "ocean-os", "ocean-surface"},
-            "the automatic Build workflow must stay one scope job plus two build jobs",
-        )
-        for job, label in (
-            ("scope", "name: Build scope"),
-            ("ocean-os", "name: Build Ocean"),
-            ("ocean-surface", "name: Build Surface"),
-        ):
-            self.assertIn(label, self.jobs[job], job)
+    def test_the_required_names_are_the_last_jobs_and_always_run(self):
+        self.assertEqual(value(self.jobs["build-ocean"], "name"), "Build Ocean")
+        self.assertEqual(value(self.jobs["build-surface"], "name"), "Build Surface")
+        for name, component in REQUIRED.items():
+            self.assertEqual(self.conditions[name], "always()")
+            self.assertIn(f"COMPONENT: {component}\n", self.jobs[name])
+            self.assertIn("NEEDS: ${{ toJSON(needs) }}", self.jobs[name])
+            self.assertRegex(self.jobs[name], r"steps: [&*]verdict\b")
 
-    def test_manual_dispatch_and_main_push_survive(self):
-        on = on_section(self.text)
-        self.assertIn("workflow_dispatch:", on)
-        self.assertIn("branches: [main]", on)
+    def test_each_last_job_needs_every_job_its_component_selects(self):
+        for name, component in REQUIRED.items():
+            selected = {job for job, condition in self.conditions.items()
+                        if f"needs.scope.outputs.{component} != 'false'" in condition}
+            selected |= {job for job, (_, wider) in RARER.items() if wider == component}
+            self.assertEqual(self.needs[name], selected | {"scope", "rules"})
+        self.assertEqual(set.union(set(REQUIRED), *self.needs.values()), set(self.jobs),
+                         "a job that no required check needs can fail unseen")
 
-    def test_build_jobs_stay_conditional_on_scope_selection(self):
-        self.assertIn("python3 .github/build-scope.py", self.jobs["scope"])
-        self.assertIn("fetch-depth: 0", self.jobs["scope"])
-        self.assertIn("needs: scope", self.jobs["ocean-os"])
-        self.assertIn("needs: scope", self.jobs["ocean-surface"])
-        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.ocean == 'true'",
-                      self.jobs["ocean-os"])
-        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.surface == 'true'",
-                      self.jobs["ocean-surface"])
+    def test_only_a_change_that_cannot_affect_a_job_leaves_it_out(self):
+        self.assertEqual(self.conditions["rules"], "${{ !cancelled() }}")
+        for name in set(self.jobs) - set(REQUIRED) - {"scope", "rules"}:
+            output = RARER[name][0] if name in RARER else "(ocean|surface)"
+            self.assertRegex(self.conditions[name], re.compile(
+                r"^\$\{\{ !cancelled\(\) && \(needs\.scope\.result != 'success'"
+                rf"( \|\| needs\.scope\.outputs\.{output} != 'false')+\) \}}\}}$"), name)
 
-    def test_build_ocean_builds_once_then_runs_the_listed_suites(self):
-        runs = [line.strip() for line in self.jobs["ocean-os"].splitlines()
-                if line.strip().startswith("- run:")]
-        self.assertEqual(runs, [
-            "- run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli "
-            "-p ocean-acp -p ocean-mcp",
-        ], "Build Ocean must stay a single locked build step")
-        self.assertEqual(cargo_tests(self.jobs["ocean-os"]), OCEAN_SUITES)
+    def verdict(self, component, scope="success", output="true", mac="true", **results):
+        """Exit status of the last job's real script for these job results."""
+        script = textwrap.dedent(re.search(r"run: \|\n((?: {10}.*\n)+)", self.text[self.text.index("&verdict"):])[1])
+        needs = {job: {"result": "success", "outputs": {}} for job in self.needs[f"build-{component}"]}
+        needs["scope"] = {"result": scope, "outputs": {component: output, "mac": mac}}
+        for job, result in results.items():
+            needs[job.replace("_", "-")]["result"] = result
+        return subprocess.run(["bash", "-e", "-c", script], stdout=subprocess.DEVNULL,
+                              env={**os.environ, "COMPONENT": component, "NEEDS": json.dumps(needs)}).returncode
+
+    def test_the_verdict_is_green_only_for_success_or_an_unaffected_component(self):
+        self.assertEqual(self.verdict("ocean"), 0)
+        self.assertEqual(self.verdict("ocean", output="false", daemon="skipped", packages="skipped"), 0)
+        self.assertEqual(self.verdict("surface", output="false", surface="skipped"), 0)
+        self.assertEqual(self.verdict("ocean", scope="failure", output=""), 0, "everything ran and passed")
+        for result in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(self.verdict("ocean", daemon=result), 0, result)
+            self.assertNotEqual(self.verdict("surface", surface=result), 0, result)
+            self.assertNotEqual(self.verdict("ocean", output="false", rules=result), 0, result)
+            self.assertNotEqual(self.verdict("ocean", scope="failure", output="false", daemon=result), 0, result)
+            self.assertNotEqual(self.verdict("ocean", output="", daemon=result), 0, result)
+        for result in ("failure", "cancelled", ""):
+            self.assertNotEqual(self.verdict("ocean", output="false", daemon=result), 0, result)
+        self.assertEqual(self.verdict("ocean", mac="false", mac_daemon="skipped"), 0)
+        self.assertNotEqual(self.verdict("ocean", mac="false", daemon="skipped"), 0, "only the Mac is left out")
+        for mac, scope, result in (("true", "success", "skipped"), ("", "success", "skipped"),
+                                   ("false", "failure", "skipped"), ("false", "success", "failure")):
+            self.assertNotEqual(self.verdict("ocean", scope=scope, mac=mac, mac_daemon=result), 0, (mac, scope, result))
+
+    def test_every_package_of_the_workspace_is_tested_whole(self):
+        manifest = (HERE.parent / "platform/ocean-os/Cargo.toml").read_text()
+        members = {pathlib.PurePosixPath(path).name
+                   for path in re.findall(r'"([^"]+)"', re.search(r"^members = \[(.*?)^\]", manifest, re.M | re.S)[1])}
+        tested = set()
+        for name, job in self.jobs.items():
+            for command in commands(job, "cargo test"):
+                self.assertRegex(command, r"^cargo test --locked --no-fail-fast(( -p| --exclude) [\w-]+| --workspace)*$",
+                                 "no suite filters or skips a test: fix a failing test instead")
+                # The macOS suites repeat some packages; Linux has to cover all of them.
+                if "ubuntu-latest" in job:
+                    if "--workspace" in command:
+                        tested |= members - set(re.findall(r"--exclude ([\w-]+)", command))
+                    tested |= set(re.findall(r"-p ([\w-]+)", command))
+        self.assertEqual(tested - {"ocean-surface-ui", "ocean-surface-proxy"}, members)
+
+    def test_the_parts_no_package_test_covers(self):
+        for job, command in {
+            "rules": ["cargo xtask docs-check", 'cd "$package" && cargo fmt --all --check',
+                      "platform/ocean-os apps/ocean-surface apps/ocean-surface/crates/ocean-tauri",
+                      "run-script-tests.py rules ", "'installers'"],
+            "daemon": ["cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp",
+                       "run-script-tests.py daemon"],
+            "mac-daemon": ["cargo test --locked --no-fail-fast -p ocean-daemon -p ocean-runtime -p ocean-hands -p ocean-spawn",
+                           "swift test --package-path integrations/ocean-buddy",
+                           "swift test --package-path integrations/ocean-imessage"],
+            "lint": ["cargo clippy --locked --workspace --all-targets -- -D warnings\n",
+                     "cargo deny check ${{ github.event_name == 'pull_request' && 'bans licenses sources' || '' }}\n",
+                     "cargo check --locked -p ocean-daemon --features legacy-chromium"],
+            "surface-linux": ["cargo test --locked --no-fail-fast -p ocean-surface-ui -p ocean-surface-proxy",
+                              "scripts/build-extension.sh", "npm run package", "run-script-tests.py extensions"],
+            "surface": ["trunk build --locked", "cargo build --locked -p ocean-surface-proxy",
+                        "cargo test --locked --no-fail-fast -p ocean-surface-proxy"],
+        }.items():
+            for part in command:
+                self.assertIn(part, self.jobs[job], job)
+        # The desktop app is its own workspace, so its commands name no package.
+        self.assertEqual(commands(self.jobs["surface"], "cargo")[-2:], ["cargo build --locked", "cargo test --locked --no-fail-fast"])
 
     def test_no_step_is_conditional_or_allowed_to_fail(self):
         for name, job in self.jobs.items():
@@ -173,61 +225,32 @@ class BuildWorkflowContract(unittest.TestCase):
         self.assertNotIn("continue-on-error", self.text)
         self.assertNotIn("|| true", self.text)
 
-    def test_surface_tests_run_whichever_side_changes(self):
-        """Surface's native tests read the daemon's source, so a change on
-        either side must select a job that runs them, and a daemon change must
-        not wait for the macOS build."""
-        build_scope = load_scope().build_scope
-        for path, job, runner in (
-            ("platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs", "ocean-os", "ubuntu-latest"),
-            ("apps/ocean-surface/crates/ocean-surface-ui/src/daemon.rs", "ocean-surface", "macos-latest"),
-        ):
-            with self.subTest(path=path):
-                selected = [name for name, chosen
-                            in zip(("ocean-os", "ocean-surface"), build_scope([path])) if chosen]
-                self.assertEqual(selected, [job])
-                self.assertIn(f"runs-on: {runner}", self.jobs[job])
-                self.assertTrue(any("-p ocean-surface-ui" in command
-                                    for command in cargo_tests(self.jobs[job])))
+    def test_every_job_is_bounded_and_read_only(self):
+        for name, job in self.jobs.items():
+            self.assertLessEqual(int(value(job, "timeout-minutes")), 60, name)
+        self.assertIn("permissions:\n  contents: read\n", self.text)
+        self.assertEqual(re.findall(r"^ +(?!contents)[\w-]+: (?:read|write)$", self.text, re.M), ["      actions: read"])
+        self.assertNotIn(": write", self.text)
+        self.assertNotIn("secrets.", self.text)
+        self.assertEqual(self.text.count("persist-credentials: false"), self.text.count("actions/checkout@"))
 
-    def test_build_surface_builds_real_artifacts_and_runs_the_listed_suites(self):
-        surface = self.jobs["ocean-surface"]
-        for command in (
-            "trunk build --locked",
-            "cargo build -p ocean-surface-proxy --locked",
-            "cargo build --locked",
-            "npm ci",
-            "npm run package",
-        ):
-            self.assertIn(command, surface, command)
-        self.assertEqual(cargo_tests(surface), SURFACE_SUITES)
-        self.assertNotIn("npm test", self.text)
-        self.assertNotIn("npm run test", self.text)
+    def test_main_keeps_every_run_and_alone_saves_the_cache(self):
+        self.assertIn("group: build-${{ github.event_name == 'push' && github.sha || github.ref }}", self.text)
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", self.text)
+        self.assertIn("    branches: [main]\n", on_section(self.text))
+        self.assertEqual(self.text.count("uses: Swatinem/rust-cache@"),
+                         self.text.count("save-if: ${{ github.ref == 'refs/heads/main' }}"))
 
-    def test_timeouts_keep_the_authorized_bounds(self):
-        self.assertTrue(re.search(r"^\s*timeout-minutes: 5$", self.jobs["scope"], re.M))
-        self.assertTrue(re.search(r"^\s*timeout-minutes: 60$", self.jobs["ocean-os"], re.M))
-        self.assertTrue(re.search(r"^\s*timeout-minutes: 60$", self.jobs["ocean-surface"], re.M))
-
-    def test_read_only_permissions_and_same_ref_cancellation(self):
-        self.assertIn("permissions:\n  contents: read", self.text)
-        self.assertIn("group: build-${{ github.workflow }}-${{ github.ref }}", self.text)
-        self.assertIn("cancel-in-progress: true", self.text)
-        self.assertEqual(self.text.count("persist-credentials: false"),
-                         self.text.count("actions/checkout@"))
+    def test_a_release_waits_for_the_required_names(self):
+        sys.path.insert(0, str(HERE.parent / "platform/ocean-os/ops"))
+        from auto_release import REQUIRED_JOBS
+        self.assertEqual(REQUIRED_JOBS, {value(self.jobs[name], "name") for name in ("scope", *REQUIRED)})
 
 
 class DevlogAlignment(unittest.TestCase):
-    def test_github_devlog_states_the_build_and_test_contract(self):
+    def test_the_github_devlog_names_every_job(self):
         agents = (HERE / "AGENTS.md").read_text()
-        normalized = " ".join(agents.split())
-        self.assertIn(
-            "one inexpensive scope job plus the two conditional build jobs",
-            normalized,
-        )
-        for suite in OCEAN_SUITES + SURFACE_SUITES:
-            self.assertIn(f"`{suite}`", normalized)
-        self.assertIn("test-ci-contract.py", agents)
+        self.assertEqual([name for name in job_blocks(source("ci.yml")) if f"`{name}`" not in agents], [])
 
 
 if __name__ == "__main__":

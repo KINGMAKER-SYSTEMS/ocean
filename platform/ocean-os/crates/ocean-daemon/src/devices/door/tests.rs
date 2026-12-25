@@ -100,16 +100,31 @@ impl Default for Door {
 }
 
 /// A free port that no other test gets, also while its door is closed: the ports
-/// that the system hands out by itself are higher.
+/// that the system hands out by itself are higher. This binds nothing, because a
+/// closed socket can live on for a moment; see [`Door::listen`].
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let first = std::process::id() as u16 % 100 * 100;
     loop {
         let port = 20_000 + (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
-        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        if std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
             return port;
         }
     }
+}
+
+/// Another program that has the port.
+async fn take(port: u16) -> TcpListener {
+    let address = (Ipv4Addr::LOCALHOST, port);
+    let taken = async {
+        loop {
+            match TcpListener::bind(address).await {
+                Ok(listener) => return listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    timeout(SOON, taken).await.expect("the port gets free")
 }
 
 /// An Ocean whose door uses a free port and the fake `tailscale`.
@@ -186,9 +201,12 @@ impl Ocean {
         std::fs::create_dir(self.folder.path().join("device-door.tmp")).unwrap();
     }
 
+    /// Whether somebody answers. The copy of a closed socket that a starting program
+    /// has takes connections as well. On macOS the program can even keep it.
     async fn is_open(&self) -> bool {
-        let address = (Ipv4Addr::LOCALHOST, self.port);
-        tokio::net::TcpStream::connect(address).await.is_ok()
+        let url = format!("http://127.0.0.1:{}/", self.port);
+        let answer = self.client.get(url).timeout(SOON).send().await;
+        answer.is_ok()
     }
 
     /// What `tailscale` was told since the last time, with `P` for the port.
@@ -431,7 +449,7 @@ async fn whatever_stands_in_the_way_changes_nothing() {
     }
 
     let ocean = Ocean::new();
-    let _taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ocean.port)).unwrap();
+    let _taken = take(ocean.port).await;
     let answer = ocean.access(true).await;
     refused(answer, StatusCode::CONFLICT, "port_in_use", "a program");
     assert!(ocean.tailnet.serve.lock().unwrap().is_null());
@@ -504,7 +522,7 @@ async fn it_closes_even_if_nothing_else_works() {
     // It must not lead to a program that took the port while Ocean was off.
     let mut ocean = Ocean::open().await;
     ocean.state.door.close().await;
-    let _taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ocean.port)).unwrap();
+    let _taken = take(ocean.port).await;
     ocean.restart().await;
     assert_eq!(ocean.shown().await["problem"]["error"], "port_in_use");
     let (_, answer) = ocean.access(false).await;
@@ -538,7 +556,7 @@ async fn only_an_open_door_opens_again_with_ocean() {
 
     // Somebody took the port while Ocean was off.
     ocean.state.door.close().await;
-    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ocean.port)).unwrap();
+    let taken = take(ocean.port).await;
     ocean.restart().await;
     let shown = ocean.shown().await;
     assert_eq!(shown["on"], false);
@@ -554,6 +572,19 @@ async fn only_an_open_door_opens_again_with_ocean() {
     std::fs::write(file, "{\"open\": {\"address\"").unwrap();
     ocean.restart().await;
     assert!(!ocean.is_open().await);
+}
+
+#[tokio::test]
+async fn the_door_waits_a_moment_for_its_port() {
+    let ocean = Ocean::new();
+    let taken = take(ocean.port).await;
+    let freed = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(taken);
+    };
+    let ((status, answer), ()) = tokio::join!(ocean.access(true), freed);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(ocean.is_open().await);
 }
 
 #[test]

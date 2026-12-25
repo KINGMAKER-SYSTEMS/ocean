@@ -72,10 +72,16 @@ class CheckTests(unittest.TestCase):
             for name in sorted(REQUIRED_JOBS)
         ]
 
-    def test_green_including_conditional_build_skip(self):
+    def test_a_job_that_a_change_cannot_affect_may_be_skipped(self):
+        self.jobs.append(dict(name="Daemon", status="completed", conclusion="skipped"))
         self.assertTrue(main_head_green(self.head, self.run, self.jobs))
-        next(job for job in self.jobs if job["name"] == "Build Surface")["conclusion"] = "skipped"
-        self.assertTrue(main_head_green(self.head, self.run, self.jobs))
+
+    def test_a_skipped_build_is_not_releasable(self):
+        for job in self.jobs:
+            with self.subTest(job=job["name"]):
+                job["conclusion"] = "skipped"
+                self.assertFalse(main_head_green(self.head, self.run, self.jobs))
+                job["conclusion"] = "success"
 
     def test_pending_and_red_run_or_job(self):
         for result in (self.run, self.jobs[0]):
