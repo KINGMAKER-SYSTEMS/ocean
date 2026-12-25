@@ -72,6 +72,11 @@ pub fn jobs(state: &Path, config: &Path) -> Result<PathBuf> {
     of_one_ocean(state, "jobs", config)
 }
 
+/// What the walls of one Ocean recorded.
+pub fn walls(state: &Path, config: &Path) -> Result<PathBuf> {
+    of_one_ocean(state, "walls", config)
+}
+
 /// Several Oceans share the state folder, so what belongs to one of them is in a
 /// folder that is named after the path of its config folder without links.
 fn of_one_ocean(state: &Path, kind: &str, config: &Path) -> Result<PathBuf> {
@@ -106,7 +111,7 @@ pub(crate) fn assistants(config: &Path) -> PathBuf {
 }
 
 /// `$OCEAN_SKILLS_DIR`, else `skills` in the config folder.
-pub(crate) fn skills(config: &Path) -> PathBuf {
+pub fn skills(config: &Path) -> PathBuf {
     set("OCEAN_SKILLS_DIR").unwrap_or_else(|| config.join("skills"))
 }
 

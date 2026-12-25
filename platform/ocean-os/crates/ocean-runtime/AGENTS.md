@@ -504,9 +504,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     concerns only the chats of its own project.
   - Tests use a temporary home with temporary projects, never a real one.
     Validate with `cargo test --locked -p ocean-runtime --lib undo`.
-- `src/private_files.rs` says which folders hold credentials, and
-  `ocean_core::private_files` which files, for the daemon's file routes and for the
-  undo record. The daemon passes its own folders to
+- `src/private_files.rs` says whether a path leads into a folder that holds
+  credentials, for the daemon's file routes and for the undo record;
+  `ocean_core::private_files` names these folders and files. The daemon passes its own folders to
   both (`filesystem::own_folders`: config and state). Its tests are the daemon's
   `filesystem` tests.
 - On Unix, `BashTool` starts every command with `ocean_spawn::Group::start` in a fresh Unix session (`setsid`), without a controlling terminal, and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Find the tree by its session: a process keeps that when it makes a process group, as `timeout` and `set -m` do, and when its parent has ended. Look again until nothing is left: a process can start another one until it has ended, and macOS does not kill a group in one step. On macOS ask for the short process record only: the system refuses the long one for a set-user-id program such as `top`, which would then go on. Disarm the cleanup only after the leader is reaped, because its id is the session's; what it left in the background may then go on. Reap it once the pipes have closed or, for a background process that keeps them open, when the call returns, without an await in between: a halt stops either everything or nothing. Start commands only with `Group::start`, which also puts them on the list for `ocean_spawn::kill_running_commands`. A daemon that ends without dropping its turns calls that first. A runner is not on that list, on purpose: a job outlives a daemon that is forced to end. From then on no command starts and no call of the tool returns (`stay_if_the_process_ends` in `execute_reporting`, which the loop calls), because the turn would go on with its next step, so the process has to end. No lock that other commands need may be held while one starts: a start hangs in a folder on a disk that does not answer. Deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.

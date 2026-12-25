@@ -3,10 +3,9 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    path::Path,
+    path::Component,
 };
 
-use ocean_context::{FileExistsResolver, Resolution, Resolver, WORKTREE};
 use uuid::Uuid;
 
 use super::*;
@@ -14,6 +13,7 @@ use crate::lifecycle::validate_text;
 
 mod lessons;
 mod list;
+pub use lessons::lessons_in;
 pub use list::ListedNote;
 
 const DAY: i64 = 24 * 60 * 60;
@@ -107,8 +107,48 @@ pub struct NoteQuery<'a> {
     pub limit: usize,
     /// Leave out what has only one of several words, and a common one.
     pub only_fitting: bool,
-    /// The working copy in which a file that a note names has to be.
-    pub root: Option<&'a Path>,
+}
+
+/// What a search finds before somebody has looked for the files that these notes name.
+/// Their disk may not answer, so nobody may hold the store meanwhile: all chats use it.
+#[derive(Debug)]
+pub struct Candidates {
+    /// The best first, and more than were asked for, because any of them can come last.
+    notes: Vec<Candidate>,
+    limit: usize,
+}
+
+#[derive(Debug)]
+struct Candidate {
+    note: FoundNote,
+    files: Vec<String>,
+    shelf: Shelf,
+    used_at: i64,
+}
+
+impl Candidates {
+    pub fn name_files(&self) -> bool {
+        self.notes.iter().any(|found| !found.files.is_empty())
+    }
+
+    /// Which of the files that these notes name are gone, by their paths in the working
+    /// copy of the chat. It asks for each once, and only while that matters: the best note
+    /// first, until enough of them are not in doubt.
+    pub fn gone(&self, is_gone: impl Fn(&str) -> bool) -> HashSet<String> {
+        let mut known: HashMap<&String, bool> = HashMap::new();
+        let mut open = self.limit;
+        for found in &self.notes {
+            if open == 0 {
+                break;
+            }
+            let mut files = found.files.iter();
+            let in_doubt = found.note.doubt.is_some()
+                || files.any(|file| *known.entry(file).or_insert_with(|| is_gone(file)));
+            open -= usize::from(!in_doubt);
+        }
+        let gone = known.into_iter().filter(|(_, is_gone)| *is_gone);
+        gone.map(|(file, _)| file.clone()).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,14 +306,14 @@ impl SqliteMemoryStore {
     }
 
     /// The notes that fit best: those with more of the words first, and of two with
-    /// as many that of the project before the operator's own. One that may no longer
-    /// be true comes after all others.
+    /// as many that of the project before the operator's own. [`Self::take_notes`] has
+    /// the last word on them.
     pub fn find_notes(
-        &mut self,
+        &self,
         reach: &NoteReach,
         query: &NoteQuery<'_>,
         now: i64,
-    ) -> Result<Vec<FoundNote>> {
+    ) -> Result<Candidates> {
         let limit = clamp_page_limit(Some(query.limit));
         let mut hits = match query.words {
             [] => self.newest(reach, limit)?,
@@ -290,15 +330,36 @@ impl SqliteMemoryStore {
                 .then_with(|| a.rank.total_cmp(&b.rank))
         });
         hits.truncate(CANDIDATES.max(limit));
-        let mut found = Vec::new();
+        let mut notes = Vec::new();
         for hit in hits {
-            if let Some((note, used_at)) = self.look_at(&hit, query.root, now)? {
-                found.push((note, used_at, hit.shelf));
-            }
+            notes.extend(self.look_at(&hit, now)?);
         }
-        found.sort_by_key(|(note, ..)| note.doubt.is_some());
-        found.truncate(limit);
-        for (note, used_at, shelf) in &found {
+        Ok(Candidates { notes, limit })
+    }
+
+    /// The best of these, which count as used now. One that may no longer be true comes
+    /// after all others: one that names a file which is `gone`, or that nobody has used.
+    pub fn take_notes(
+        &self,
+        found: &Candidates,
+        gone: &HashSet<String>,
+        now: i64,
+    ) -> Result<Vec<FoundNote>> {
+        let mut notes = Vec::new();
+        for candidate in &found.notes {
+            let file = candidate.files.iter().find(|file| gone.contains(*file));
+            let doubt = file.cloned().map(Doubt::FileGone);
+            notes.push((candidate, doubt.or_else(|| candidate.note.doubt.clone())));
+        }
+        notes.sort_by_key(|(_, doubt)| doubt.is_some());
+        notes.truncate(found.limit);
+        for (candidate, _) in &notes {
+            let Candidate {
+                note,
+                shelf,
+                used_at,
+                ..
+            } = candidate;
             // Once a day is enough, and a full disk must not stop the search.
             if now - used_at >= DAY {
                 let _ = self.conn.execute(
@@ -309,7 +370,11 @@ impl SqliteMemoryStore {
                 );
             }
         }
-        Ok(found.into_iter().map(|(note, ..)| note).collect())
+        let notes = notes.into_iter().map(|(candidate, doubt)| FoundNote {
+            doubt,
+            ..candidate.note.clone()
+        });
+        Ok(notes.collect())
     }
 
     fn newest<'a>(&self, reach: &'a NoteReach, limit: usize) -> Result<Vec<Hit<'a>>> {
@@ -390,13 +455,7 @@ impl SqliteMemoryStore {
         Ok(hits)
     }
 
-    /// The note itself, and when somebody has last used it.
-    fn look_at(
-        &self,
-        hit: &Hit<'_>,
-        root: Option<&Path>,
-        now: i64,
-    ) -> Result<Option<(FoundNote, i64)>> {
+    fn look_at(&self, hit: &Hit<'_>, now: i64) -> Result<Option<Candidate>> {
         let mut row = self.conn.prepare_cached(
             "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq,
                     substr(json_extract(m.body, '$.text'), 1, ?5),
@@ -437,16 +496,18 @@ impl SqliteMemoryStore {
         let Some((mut note, provenance, used_at)) = found.optional()? else {
             return Ok(None);
         };
+        note.doubt = (now - used_at > UNUSED).then_some(Doubt::Unused);
         // The chats of a Room, or of the operator, work in different folders.
         let in_project = matches!(hit.shelf.scope, SessionMemoryScope::Project(_));
-        note.doubt = match (root, provenance) {
-            (Some(root), Some(from)) if in_project => missing_file(root, &from),
-            _ => None,
-        };
-        if now - used_at > UNUSED {
-            note.doubt.get_or_insert(Doubt::Unused);
-        }
-        Ok(Some((note, used_at)))
+        let from = provenance.filter(|_| in_project);
+        let anchors = from.map_or_else(Vec::new, |from| from.anchors);
+        let files = anchors.into_iter().filter_map(|anchor| anchor.file);
+        Ok(Some(Candidate {
+            note,
+            files: files.filter(|file| is_in_folder(file)).collect(),
+            shelf: hit.shelf.clone(),
+            used_at,
+        }))
     }
 
     /// Save a note, unless the chat can already use one that says it.
@@ -578,18 +639,11 @@ fn read_kind(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryKind> {
     MemoryKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)
 }
 
-fn missing_file(root: &Path, provenance: &Provenance) -> Option<Doubt> {
-    let files = FileExistsResolver {
-        repo_root: root.to_owned(),
-    };
-    // To look for one without a folder, the resolver would start Git.
-    let mut named = provenance.anchors.iter().filter_map(|anchor| {
-        let file = anchor.file.as_ref().filter(|file| file.contains('/'))?;
-        Some((anchor, file))
-    });
-    let (_, gone) =
-        named.find(|(anchor, _)| files.resolve(anchor, WORKTREE) == Resolution::Dead)?;
-    Some(Doubt::FileGone(gone.clone()))
+/// Whether this can name a file by its path from the root of a working copy, with a
+/// folder: a bare name can be anywhere below.
+pub fn is_in_folder(file: &str) -> bool {
+    let mut parts = Path::new(file).components();
+    file.contains('/') && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
 /// Whether they share four fifths of their words.

@@ -56,6 +56,18 @@ impl Listeners {
         Ok(Self { open, awaited })
     }
 
+    /// Each port of this daemon once, also of an address that is not there yet.
+    pub(crate) fn ports(&self) -> Vec<u16> {
+        let open = self.open.iter().filter_map(|it| it.local_addr().ok());
+        let mut ports: Vec<u16> = open
+            .chain(self.awaited.iter().copied())
+            .map(|address| address.port())
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
     /// Serve `app` on every address until `shutdown`, and then until its connections end.
     pub(crate) async fn serve(
         self,

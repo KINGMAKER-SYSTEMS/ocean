@@ -76,6 +76,7 @@ pub struct DaemonConfig {
     /// itself does not use it.
     pub alerts: Option<AlertsSection>,
     pub code: CodeSection,
+    pub walls: WallsSection,
 }
 
 /// The `[code]` table.
@@ -136,6 +137,25 @@ impl Default for AlertsSection {
             desktop: true,
         }
     }
+}
+
+/// The `[walls]` table: around whose commands Ocean puts a wall.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WallsSection {
+    /// The commands of AgentsWorld's factory.
+    pub factory: Walls,
+}
+
+/// Blocking is not here yet: until everything that a model starts goes through a wall,
+/// one that blocks would promise too much.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Walls {
+    #[default]
+    Off,
+    /// Count what a wall would have blocked, and block nothing.
+    Record,
 }
 
 /// The `[copies]` table.

@@ -629,7 +629,7 @@ cargo run -p ocean-cli -- --help
 `ocean` and `ocean-rs` support:
 
 ```text
-ocean doctor [--json]
+ocean doctor [walls] [--json]
 ocean restore [<copy>] [--use]
 ocean health
 ocean prompt [--yolo] [--max-turns N] <prompt...>

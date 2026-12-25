@@ -291,6 +291,8 @@ mod voice_stt_fallback_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/tts_chain.rs"]
 mod voice_tts_chain_tests;
+/// The wall that records what the commands of the factory do.
+mod walls;
 /// Ends a supervised daemon that hangs, so that its supervisor starts a new one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod watchdog;
@@ -1345,6 +1347,7 @@ async fn serve() -> anyhow::Result<()> {
     .await;
     let undo_store = undo::open();
     let usage = usage::Usage::start(&session_config_dir);
+    let walls = walls::Recorder::new(&settings, &session_config_dir, listeners.ports());
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
@@ -1357,7 +1360,8 @@ async fn serve() -> anyhow::Result<()> {
             .with_code_indexes(
                 ocean_providers::default_state_dir()
                     .map(|state| ocean_store::places::code_indexes(&state)),
-            ),
+            )
+            .with_factory_wall(walls.as_ref().map(walls::Recorder::wall)),
     );
     // Reconcile before intake, under listener and session-store custody.
     for error in runtime.interrupt_unfinished_turns() {
@@ -1622,6 +1626,7 @@ async fn serve() -> anyhow::Result<()> {
         undo_store.clone(),
         state.shutdown.clone(),
     ));
+    let recording = walls.map(walls::Recorder::start);
 
     // Per-session browsers stay up after the turn that opened them. Reap idle
     // ones until shutdown so a quiet session does not keep Chrome or its temp
@@ -1884,6 +1889,9 @@ async fn serve() -> anyhow::Result<()> {
         ocean_agent::finish_login_renewals(SHUTDOWN_LOGIN_WAIT)
     );
     usage.finish().await;
+    if let Some(recording) = recording {
+        recording.finish().await;
+    }
     // Last, because the connections to tool servers go on until now.
     ocean_mcp::finish_login_renewals(SHUTDOWN_LOGIN_WAIT).await;
     plugins?;
@@ -3144,7 +3152,7 @@ async fn prompt(
         }
     };
 
-    req.cwd = match state.runtime.resolve_cwd_for_turn(req.project_id, &req.cwd) {
+    req.cwd = match cwd_for_turn(&state.runtime, req.project_id, &req.cwd).await {
         Ok(cwd) => cwd,
         Err(error) => {
             return (
@@ -3331,7 +3339,7 @@ async fn create_request(
         }
     };
 
-    req.cwd = match state.runtime.resolve_cwd_for_turn(req.project_id, &req.cwd) {
+    req.cwd = match cwd_for_turn(&state.runtime, req.project_id, &req.cwd).await {
         Ok(cwd) => cwd,
         Err(error) => {
             return Json(RequestCreateResponse {
@@ -9185,10 +9193,7 @@ async fn agent_sessions_create(
     // Resolve the working directory with the same precedence the turn path uses:
     // a non-empty workspace_root wins; else the project's workspace_root; else an
     // explicit error — never the daemon's own launch dir.
-    let cwd = match state
-        .runtime
-        .resolve_cwd_for_turn(project_id, &workspace_root)
-    {
+    let cwd = match cwd_for_turn(&state.runtime, project_id, &workspace_root).await {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(%error, "agent_sessions_create: cwd resolution failed");
@@ -9205,7 +9210,14 @@ async fn agent_sessions_create(
         }
     };
 
-    let lifecycle_project_id = match resolved_lifecycle_project_id(&state, project_id, &cwd) {
+    let (admission, folder) = (state.clone(), cwd.clone());
+    let owner = tokio::task::spawn_blocking(move || {
+        resolved_lifecycle_project_id(&admission, project_id, &folder)
+    });
+    let owner = owner
+        .await
+        .unwrap_or_else(|_| Err("project resolution failed".into()));
+    let lifecycle_project_id = match owner {
         Ok(project_id) => project_id,
         Err(error) => {
             tracing::warn!(%error, "agent_sessions_create: project/workspace mismatch");
@@ -10129,8 +10141,10 @@ async fn validate_voice_planner_context(
     runtime: &AgentRuntime,
     context: &voice_realtime::VoicePlannerContext,
 ) -> Result<ValidatedPlannerContext, String> {
-    let project = runtime
-        .find_project(context.project_id)
+    let (projects, id) = (runtime.clone(), context.project_id);
+    let found = tokio::task::spawn_blocking(move || projects.find_project(id)).await;
+    let project = found
+        .unwrap_or_else(|error| Err(error.into()))
         .map_err(|e| format!("project lookup failed: {e}"))?
         .ok_or_else(|| "unknown project_id".to_string())?;
     if context.workspace_root.trim().is_empty() {
@@ -10144,32 +10158,27 @@ async fn validate_voice_planner_context(
     {
         return Err("workspace_root is too long for planner minting".into());
     }
-    let project_root = std::fs::canonicalize(&project.workspace_root)
-        .map_err(|_| "registered project root is unavailable".to_string())?;
-    if !project_root.is_dir() {
-        return Err("registered project root is not a directory".into());
-    }
-    let requested = std::fs::canonicalize(context.workspace_root.trim())
-        .map_err(|_| "workspace_root is missing or inaccessible".to_string())?;
-    if !requested.is_dir() {
-        return Err("workspace_root is not a directory".into());
-    }
+    let (root, named) = (&project.workspace_root, context.workspace_root.trim());
+    let look = |named| project_registry::folders_now(runtime, named);
+    let mut folders = look(vec![root.clone(), named.to_owned()]).await;
+    let requested = folders
+        .get(named)
+        .map(|folder| folder.path.clone())
+        .ok_or_else(|| "workspace_root is missing or inaccessible".to_string());
+    let folder = folders
+        .remove(root)
+        .ok_or_else(|| "registered project root is unavailable".to_string())?;
+    let (project_root, requested) = (folder.path, requested?);
 
     let mut allowed = vec![project_root.clone()];
-    let (is_git, _) = ocean_agent::git_head_info(&project_root);
-    if is_git {
+    if folder.is_checkout {
         // Failure is acceptable only for the always-allowed registered main
         // root. A non-main request fails closed.
         match discover_project_worktrees(&project_root.to_string_lossy()).await {
             Ok(worktrees) => {
-                for wt in worktrees {
-                    if wt.prunable {
-                        continue;
-                    }
-                    if let Ok(path) = std::fs::canonicalize(&wt.path) {
-                        allowed.push(path);
-                    }
-                }
+                let live = worktrees.into_iter().filter(|wt| !wt.prunable);
+                let live = look(live.map(|wt| wt.path).collect()).await;
+                allowed.extend(live.into_values().map(|folder| folder.path));
             }
             Err(err) if requested != project_root => return Err(err),
             Err(_) => {}
@@ -10943,6 +10952,19 @@ async fn voice_tts_inner(
 // Conversion helpers — bridge between core SessionId/Uuid and SDK wrappers
 // ---------------------------------------------------------------------------
 
+/// [`AgentRuntime::resolve_cwd_for_turn`], which can wait for a disk.
+async fn cwd_for_turn(
+    runtime: &AgentRuntime,
+    project: Option<Uuid>,
+    named: &str,
+) -> anyhow::Result<String> {
+    let (runtime, named) = (runtime.clone(), named.to_owned());
+    let resolve = move || runtime.resolve_cwd_for_turn(project, &named);
+    let resolved = tokio::task::spawn_blocking(resolve).await;
+    resolved.unwrap_or_else(|error| Err(error.into()))
+}
+
+/// Waits for the disk, so not for an async thread.
 fn resolved_lifecycle_project_id(
     state: &AppState,
     explicit: Option<Uuid>,

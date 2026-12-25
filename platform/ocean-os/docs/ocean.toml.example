@@ -147,6 +147,11 @@ timeout_secs = 15
 # protect = ["~/important"]      # nothing in it can be deleted
 # keep_children = ["~/projects"] # every item directly in it is kept
 
+# Count what a wall around the commands of AgentsWorld's factory would have blocked,
+# and block nothing. Only on macOS; see "Walls around commands" in docs/OPERATIONS.md.
+# [walls]
+# factory = "record"
+
 # Once a day, the newest copy of Ocean's data also goes to a folder on another
 # disk, a separate one for each Ocean; see "Copies" in docs/OPERATIONS.md.
 # [copies]
