@@ -3,7 +3,7 @@
 use ocean_search::{
     search_path, visit_path_matches, ContentMatch, FileContentMatch, FileCount, IgnoreRules,
     Interruption, LineRule, OutputMode, PathEvent, PathOptions, PathOutput, PathVisitResult,
-    SearchError, SearchLimits, SearchOptions, SkipCounters,
+    SearchError, SearchLimits, SearchOptions, SkipCounters, Wanted,
 };
 use std::{
     fs,
@@ -44,22 +44,25 @@ fn visit(options: &PathOptions) -> Visited {
     let mut rows = Vec::<FileContentMatch>::new();
     let mut files = Vec::new();
     let mut finished = 0;
-    let result = visit_path_matches(options, &|| Ok(()), |event| match event {
-        PathEvent::Match { file, matched } => rows.push(FileContentMatch {
-            file: file.clone(),
-            matched,
-        }),
-        PathEvent::FileDone { file, matches } => {
-            if options.search.output_mode == OutputMode::Content {
-                assert_eq!(rows.len() - finished, matches as usize);
-                assert!(rows[finished..].iter().all(|row| row.file == *file));
-            }
-            finished = rows.len();
-            files.push(FileCount {
+    let result = visit_path_matches(options, &|| Ok(()), |event| {
+        match event {
+            PathEvent::Match { file, matched } => rows.push(FileContentMatch {
                 file: file.clone(),
-                count: matches,
-            });
+                matched,
+            }),
+            PathEvent::FileDone { file, matches } => {
+                if options.search.output_mode == OutputMode::Content {
+                    assert_eq!(rows.len() - finished, matches as usize);
+                    assert!(rows[finished..].iter().all(|row| row.file == *file));
+                }
+                finished = rows.len();
+                files.push(FileCount {
+                    file: file.clone(),
+                    count: matches,
+                });
+            }
         }
+        Wanted::AsRequested
     })
     .unwrap();
     assert_eq!(rows.len(), finished);
@@ -165,12 +168,12 @@ fn a_visit_delivers_what_search_path_returns() {
         ("b/a", "miss\n"),
         ("b/windows", "miss\r\nhit\r\nmiss\r\n"),
         ("b.txt", "hit"),
-        ("binary", "hit\0"),
         ("ignored", "hit\n"),
         ("node_modules/a", "hit\n"),
         ("oversized", &"hit\n".repeat(100)),
         ("z", "miss\nhit\n"),
     ]);
+    fs::write(temp.path().join("binary"), b"hit\0\xff").unwrap();
     #[cfg(not(unix))]
     let (roots, left_out) = (["b/windows", "b/../b"], (0, 0));
     #[cfg(unix)]
@@ -338,6 +341,47 @@ fn count_mode_is_exact_and_files_mode_names_each_file_once() {
     }
 }
 
+/// With `b` read a second time, `c` in the same window and `d` in the next.
+#[test]
+fn a_visitor_can_switch_to_counts_after_any_file() {
+    let temp = tree(&[
+        ("a", "hit\n"),
+        ("b", &"hit\n".repeat(100)),
+        ("c", "hit\nmiss\nhit\n"),
+        ("d", &"hit\n".repeat(50)),
+    ]);
+    let mut options = hits(temp.path());
+    options.search.limits.max_matches_per_file = 2;
+    options.search.limits.path_window = 3;
+    let files = [("a", 1), ("b", 100), ("c", 2), ("d", 50)];
+    for (last, (last_with_rows, _)) in files.iter().enumerate() {
+        let mut rows = 0;
+        let mut done = Vec::new();
+        let result = visit_path_matches(&options, &|| Ok(()), |event| {
+            match event {
+                PathEvent::Match { .. } => rows += 1,
+                PathEvent::FileDone { file, matches } => {
+                    done.push((file.display_relative.clone(), matches));
+                }
+            }
+            if done.len() > last {
+                Wanted::Counts
+            } else {
+                Wanted::AsRequested
+            }
+        })
+        .unwrap();
+        let expected: u64 = files[..=last].iter().map(|(_, matches)| matches).sum();
+        assert_eq!(rows, expected, "{last_with_rows}");
+        assert!(done
+            .iter()
+            .map(|(file, matches)| (file.as_str(), *matches))
+            .eq(files));
+        assert_eq!(result.summary.matches_seen, 153);
+        assert_eq!(result.summary.files_searched, 4);
+    }
+}
+
 #[test]
 fn an_interruption_at_any_heartbeat_is_an_error() {
     let (_temp, mut options) = limited_to_two();
@@ -349,7 +393,7 @@ fn an_interruption_at_any_heartbeat_is_an_error() {
             beat if beat == stop => Err(Interruption(format!("beat {beat}"))),
             _ => Ok(()),
         };
-        visit_path_matches(&options, &heartbeat, |_| {})
+        visit_path_matches(&options, &heartbeat, |_| Wanted::AsRequested)
     };
     stop_at(u64::MAX).unwrap();
     let total = beats.load(Ordering::SeqCst);
@@ -373,11 +417,14 @@ fn an_interruption_ends_a_second_read() {
         _ => Ok(()),
     };
     let mut done = Vec::new();
-    let result = visit_path_matches(&options, &heartbeat, |event| match event {
-        PathEvent::Match { .. } => {
-            delivered.fetch_add(1, Ordering::SeqCst);
+    let result = visit_path_matches(&options, &heartbeat, |event| {
+        match event {
+            PathEvent::Match { .. } => {
+                delivered.fetch_add(1, Ordering::SeqCst);
+            }
+            PathEvent::FileDone { file, .. } => done.push(file.display_relative.clone()),
         }
-        PathEvent::FileDone { file, .. } => done.push(file.display_relative.clone()),
+        Wanted::AsRequested
     });
     assert!(matches!(result, Err(SearchError::Interrupted(_))));
     // The match of `a` and 50 of `b`: rows are passed on as they are found.
@@ -391,18 +438,21 @@ fn a_second_read_checks_the_file_again() {
     let visit_changed = |change: &dyn Fn(&Path)| {
         let (temp, options) = limited_to_two();
         let mut events = Vec::new();
-        let result = visit_path_matches(&options, &|| Ok(()), |event| match event {
-            PathEvent::Match { file, matched } => {
-                events.push(format!("{} {}", file.display_relative, matched.line.text));
-            }
-            PathEvent::FileDone { file, matches } => {
-                events.push(format!("{} done {matches}", file.display_relative));
-                if file.display_relative == "a" {
-                    let b = temp.path().join("b");
-                    fs::remove_file(&b).unwrap();
-                    change(&b);
+        let result = visit_path_matches(&options, &|| Ok(()), |event| {
+            match event {
+                PathEvent::Match { file, matched } => {
+                    events.push(format!("{} {}", file.display_relative, matched.line.text));
+                }
+                PathEvent::FileDone { file, matches } => {
+                    events.push(format!("{} done {matches}", file.display_relative));
+                    if file.display_relative == "a" {
+                        let b = temp.path().join("b");
+                        fs::remove_file(&b).unwrap();
+                        change(&b);
+                    }
                 }
             }
+            Wanted::AsRequested
         });
         (events.join(", "), result.unwrap().summary)
     };

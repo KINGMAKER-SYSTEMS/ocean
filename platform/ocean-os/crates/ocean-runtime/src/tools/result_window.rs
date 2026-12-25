@@ -53,10 +53,20 @@ impl ResultWindow {
         self.capture = None;
     }
 
-    /// `raw` is kept for recovery. Only a record that can go on the page needs a
-    /// `preview`.
-    pub(super) fn push<S: AsRef<str>>(&mut self, raw: &str, preview: impl FnOnce() -> S) {
+    /// `raw` is kept for recovery, and `preview` goes on the page. A record that
+    /// goes nowhere is only counted: a pattern can match millions of lines.
+    pub(super) fn push<R: AsRef<str>, S: AsRef<str>>(
+        &mut self,
+        raw: impl FnOnce() -> R,
+        preview: impl FnOnce() -> S,
+    ) {
         self.total += 1;
+        let on_page = self.total >= self.offset && self.shown < self.limit && !self.blocked;
+        if !on_page && self.capture.is_none() {
+            return;
+        }
+        let raw = raw();
+        let raw = raw.as_ref();
         if let Some(bytes) = &mut self.capture {
             if raw.len() <= MAX_DURABLE_ENTRY_BYTES - bytes.len() {
                 bytes.extend_from_slice(raw.as_bytes());
@@ -64,7 +74,7 @@ impl ResultWindow {
                 self.fail("capture_quota");
             }
         }
-        if self.total >= self.offset && self.shown < self.limit && !self.blocked {
+        if on_page {
             let preview = preview();
             let preview = preview.as_ref();
             if preview.len() <= PREVIEW_BYTES - self.preview.len() {
@@ -75,6 +85,18 @@ impl ResultWindow {
                 self.blocked = true;
             }
         }
+    }
+
+    /// The records to come are neither shown nor saved.
+    pub(super) fn only_counts(&self) -> bool {
+        self.capture.is_none() && (self.blocked || self.shown >= self.limit)
+    }
+
+    /// Add records without writing them out, which is enough after `only_counts`.
+    pub(super) fn count(&mut self, records: u64) {
+        self.total = self
+            .total
+            .saturating_add(usize::try_from(records).unwrap_or(usize::MAX));
     }
 
     pub(super) fn finish(
@@ -180,8 +202,8 @@ mod tests {
     #[test]
     fn unbounded_result_has_no_footer_or_recovery() {
         let mut window = ResultWindow::new(0, usize::MAX, false);
-        window.push("one\n", || "one\n");
-        window.push("two\n", || "two\n");
+        window.push(|| "one\n", || "one\n");
+        window.push(|| "two\n", || "two\n");
 
         let result = window.finish("ls", None, "", "empty");
         assert!(result.output_meta().unwrap().complete);
@@ -196,7 +218,7 @@ mod tests {
     fn overflowing_page_resumes_at_exclusive_end() {
         let mut window = ResultWindow::new(2, 2, false);
         for row in ["one\n", "two\n", "three\n", "four\n"] {
-            window.push(row, || row);
+            window.push(|| row, || row);
         }
 
         let result = window.finish("grep", None, "", "empty");
@@ -216,7 +238,7 @@ mod tests {
             let mut window = ResultWindow::new(1, 1, false);
             window.note("(first)");
             for row in rows {
-                window.push(row, || row);
+                window.push(|| row, || row);
             }
             window.note("(second)");
             let result = window.finish("grep", None, "", "(no matches)");
@@ -231,7 +253,7 @@ mod tests {
     #[test]
     fn zero_limit_retries_same_record_with_positive_limit() {
         let mut window = ResultWindow::new(1, 0, false);
-        window.push("one", || "one");
+        window.push(|| "one", || "one");
 
         let result = window.finish("glob", None, "", "empty");
         let records = &result.details["records"];
@@ -244,23 +266,46 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_is_not_on_the_page_needs_no_preview() {
+    fn a_record_that_goes_nowhere_is_only_counted() {
+        let before = || -> &str { panic!("before the page") };
+        let after = || -> &str { panic!("after the page") };
         let mut window = ResultWindow::new(2, 1, false);
-        window.push("one\n", || -> &str { panic!("before the page") });
-        window.push("two\n", || "two\n");
-        window.push("three\n", || -> &str { panic!("after the page") });
+        window.push(before, before);
+        window.push(|| "two\n", || "two\n");
+        window.push(after, after);
         let result = window.finish("grep", None, "", "empty");
         let text = result.content[0].as_text().unwrap();
         assert!(text.starts_with("two\n\n[records 2..3 (1-based, end exclusive) of 3;"));
     }
 
     #[test]
+    fn only_counts_once_no_record_can_be_shown_or_saved() {
+        let large = "x".repeat(MAX_DURABLE_ENTRY_BYTES);
+        let mut window = ResultWindow::new(2, 1, true);
+        window.push(|| &large, || "one");
+        window.push(|| "two\n", || "two\n");
+        // The second did not fit into the capture.
+        assert!(window.only_counts());
+        window.count(3);
+        let result = window.finish("grep", None, "", "empty");
+        assert_eq!(result.details["records"]["total"], 5);
+        assert_eq!(result.details["records"]["next_offset"], 3);
+
+        let mut window = ResultWindow::new(2, 1, false);
+        window.push(|| "one\n", || "one\n");
+        assert!(!window.only_counts(), "the page is still to come");
+        let mut window = ResultWindow::new(1, 1, true);
+        window.push(|| "one\n", || "one\n");
+        assert!(!window.only_counts(), "the capture has room");
+    }
+
+    #[test]
     fn oversized_first_record_blocks_later_rows_and_cannot_resume() {
         let mut window = ResultWindow::new(1, 2, false);
         let row = "x".repeat(PREVIEW_BYTES + 1);
-        window.push(&row, || &row);
+        window.push(|| &row, || &row);
         assert!(window.blocked);
-        window.push("two", || "two");
+        window.push(|| "two", || "two");
 
         let result = window.finish("ls", None, "", "empty");
         let records = &result.details["records"];
@@ -272,8 +317,8 @@ mod tests {
     #[test]
     fn walk_failure_reports_observed_count_as_lower_bound() {
         let mut window = ResultWindow::new(1, 1, true);
-        window.push("one", || "one");
-        window.push("two", || "two");
+        window.push(|| "one", || "one");
+        window.push(|| "two", || "two");
         window.fail("walk_io");
 
         let result = window.finish("ls", None, "", "empty");
@@ -290,8 +335,8 @@ mod tests {
     #[test]
     fn bounded_result_explains_disabled_artifacts() {
         let mut window = ResultWindow::new(2, 1, false);
-        window.push("one", || "one");
-        window.push("two", || "two");
+        window.push(|| "one", || "one");
+        window.push(|| "two", || "two");
 
         let result = window.finish("ls", None, "", "empty");
         assert!(!result.output_meta().unwrap().complete);
@@ -304,12 +349,12 @@ mod tests {
     #[test]
     fn capture_quota_discards_partial_capture_even_outside_page() {
         let mut window = ResultWindow::new(1, 1, true);
-        window.push(&"x".repeat(MAX_DURABLE_ENTRY_BYTES), || "x");
+        window.push(|| "x".repeat(MAX_DURABLE_ENTRY_BYTES), || "x");
         assert_eq!(
             window.capture.as_ref().unwrap().len(),
             MAX_DURABLE_ENTRY_BYTES
         );
-        window.push("y", || "y");
+        window.push(|| "y", || "y");
         assert!(window.capture.is_none());
 
         let result = window.finish("grep", None, "", "empty");
