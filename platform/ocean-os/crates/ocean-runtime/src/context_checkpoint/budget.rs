@@ -41,7 +41,7 @@ impl ContextHistory {
     /// this model is sent them, and `is_request` tells what a person wrote. The
     /// rows from `turn_start` on are the turn's own: there are some when it goes
     /// on with another model, which gets the newest round and every request of the
-    /// turn. A checkpoint lasts one run, so none can be open here.
+    /// turn. A checkpoint that is hidden here is not open any more.
     pub fn hide_oldest(
         &mut self,
         saved: &[Message],
