@@ -49,6 +49,9 @@ For a different bind address:
 (cd "$HOME" && OCEAN_BIND=127.0.0.1:4781 "$OCEAN_DAEMON_BIN")
 ```
 
+`OCEAN_BIND` takes several addresses, separated by commas. The first one has to be
+there; the daemon waits for the others and serves them when they come up.
+
 Keep `OCEAN_BIND` loopback-only unless the operator has explicitly approved remote exposure and a security layer. CORS is now restricted to a localhost whitelist by default (see [Trust boundary](#trust-boundary-permissions--cors)); the daemon should still be treated as local-only.
 
 ## Configuration
@@ -257,11 +260,16 @@ Use `local` or a configured Ollama mesh peer name as the endpoint. Model names
 can also use the `hf.co/` form. `context` is optional: omit it or send null for
 a plain download, `"max"` for the model's trained context, or a positive token
 count, capped at the trained maximum when Ollama reports one. Any other value
-returns 400. A running job on the endpoint returns 409.
+returns 400. A server gets one download at a time, and further ones wait in line. A
+download beyond sixteen waiting ones returns 409.
 
 A successful start returns 202 with `{"ok":true,"job":"<id>"}`. Poll
 `GET /v1/models/pull/{id}` for `pulling`, `creating`, `done`, or `failed` and
-the total and completed bytes. The response includes tool capability, a warning
+the total and completed bytes. A job that waits in line is `pulling` with the model
+before it in `waits_behind`. `DELETE` on that path stops a job, which ends as `failed`
+with the error `cancelled`; `x` does it in the terminal's model list. Ocean asks Ollama
+again for a download that got no new byte for 60 seconds, and Ollama goes on with what
+it has. After five times in a row without a new byte the job fails. The response includes tool capability, a warning
 when the model cannot call tools, an error on failure, and `long_context_model`.
 After a pull, a model with tools whose served context is below the target gets a
 copy named `<base>:long-context` (tag and `hf.co/<org>/` removed, lower case),
@@ -325,10 +333,10 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 | A spent quota or balance, a rejected login, a model outside the plan, refused content, or a busy local model | Never |
 | An idle stall, a dropped stream or the per-attempt ceiling; a rate limit or an overload after visible output | Once per round, after `500` ms |
 | A rate limit, an overload or a failed connection before any output | After `500` ms and `1` s, unless the request helper has already given up |
-| The same, when the turn has a finished round and the route is not `native-cli` | Also after `30`, `60` and `60` s, with one request each time |
+| The same, when the turn has a finished round or [has waited](OPERATIONS.md#when-a-provider-stops), and the route is not `native-cli` | Also after `30`, `60` and `60` s, with one request each time |
 | Any other failure, in the last round of a turn | After `500` ms and `1` s |
 
-A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has no finished round. A new provider has to read the whole conversation again without its cache, so a turn with finished rounds waits longer before it moves. After the wait [another provider](OPERATIONS.md#when-a-provider-stops) takes the round. Halt ends a wait at once.
+A longer wait that the provider states takes the place of any of these. One round waits at most 300 seconds in all, or 60 seconds when the turn has neither a finished round nor waited. A new provider has to read the whole conversation again without its cache, so a turn with finished rounds waits longer before it moves. After the wait [another provider](OPERATIONS.md#when-a-provider-stops) takes the round. Halt ends a wait at once.
 
 With a login hub the same rule applies, because the hub reports what the provider's refusal means and how long to wait, also inside a reply, and passes a broken reply on as a broken one. After a long wait the hub sends one request too. A hub that shuts down counts as an overload, or as a dropped stream when a reply was already under way. A hub older than this rule reports every refusal as an overload, and a reply that fails behind it is not sent again, so update the hub first.
 
@@ -380,10 +388,13 @@ is in effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
-  so a mistake cannot send work or text somewhere else.
+  so a mistake cannot send work or text somewhere else. Without a readable
+  `[storage]` there is no [limit](OPERATIONS.md#disk-space), and so there is none when
+  an unknown section may stand for it.
 - Two servers with one `name`, or two grants for one `root`, are both left out.
 - A file that is not TOML when the daemon starts: it uses the last good copy, but
-  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
+  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries, nor its
+  `[storage]`.
   Without a copy none of the settings are in effect. The daemon renews the copy at
   each start and each turn, in Ocean's state folder under `settings/`.
 - `on_failure = "block"` on a hook says that nothing may happen without it. While
@@ -418,7 +429,7 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 - `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`. `/v1/browser/screencast` and `/v1/browser/input` take an optional `session_id` and attach only to that session's Chrome; omit it and they follow the most recently active session. A session with no live browser answers `no-browser`. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; locally it is copied into each session's private profile, without the files of a running Chrome, and is never written to, so every session starts with its logins; an everyday Chrome profile is refused. On the remote backend it names a profile on the pool host.
 - `remote` (always per session; `local_mode` is ignored): the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back `release_after_turn_secs` after the session's last turn finished (Ocean has no "session ended" event, so this stands in for it; a later turn simply leases again), when the browser idles out, or when the daemon stops. `/v1/browser/screencast` and `/v1/browser/input` report `no-browser` in this mode, even if a Chrome from an earlier shared-mode run is still open. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}` (`api_key` also works); it is never set in `ocean.toml`.
 - With `remote`, every session turn also gets the `desktop_*` tools (screenshot, click, move, drag, type, key, scroll) for the whole leased computer, not only its browser page; with `phones = true` it also gets the `phone_*` tools, and the phone is leased the first time one runs. They are plain HTTP to the pool and work in default builds. Their errors start with `desktop_` or `phone_` followed by `host_unavailable:`, `busy:`, `invalid_request:`, `action_failed:` or `operator_control:`. The phone, and a computer only the `desktop_*` tools used, are given back after `idle_secs` unused or `release_after_turn_secs` after the session's last turn, and at daemon shutdown. The pool must be new enough to have these routes: against an older pool the tools answer `desktop_host_unavailable:` / `phone_host_unavailable:` and say to update the pool.
-- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser. An agent copies a file that is to stay: the folder is part of the state folder, so it cannot move or delete files there, the file routes do not open them, and the copies of Ocean's data leave them out. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
+- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser, or sooner when Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space). An agent copies a file that is to stay: the folder is part of the state folder, so it cannot move or delete files there, the file routes do not open them, and the copies of Ocean's data leave them out. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
@@ -489,7 +500,7 @@ Six SQLite databases and the files of rooms live beside the sessions:
 - `rooms.db` — persistent room store (`RoomWriter`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs that a restart may resume, because a person wrote it or it was sent with `on_restart: "resume"`, it holds the request too.
 - `room-attachments/` — the files attached in rooms, always in the folder of `rooms.db`, which has only their names and sizes.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
-- `memory.sqlite` — what agents remember.
+- `memory.sqlite` — what agents remember; see [Saved notes](OPERATIONS.md#saved-notes).
 - `observatory.db` — the recorded events behind the Observatory.
 - `usage.db` — what each request to a model used and cost; see [What requests use](OPERATIONS.md#what-requests-use).
 - `session-index.db` — what listing and searching sessions need from the session files, so neither opens them again. It is only a copy, so it is left out of Ocean's copies, and if it is lost, damaged or from another version, the next list or search builds it again. It repeats what your sessions say, so protect it as you protect them. A session you delete leaves it on the next list or search.
@@ -605,7 +616,7 @@ cargo run -p ocean-cli -- --help
 `ocean` and `ocean-rs` support:
 
 ```text
-ocean doctor [--json]
+ocean doctor [walls] [--json]
 ocean restore [<copy>] [--use]
 ocean health
 ocean prompt [--yolo] [--max-turns N] <prompt...>
@@ -684,12 +695,13 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: what a person wrote is resumed after a restart without `on_restart`). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: what a person wrote is resumed after a restart without `on_restart`; `6`: the turn of a person waits for a provider that is at its limit). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `legacy_prompt_calls_total` counts the calls of `POST /v1/prompt` and `POST /v1/requests` since the daemon started. Both are deprecated and go once it stays at `0`.
 - `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
-  [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
-  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
+  [the list of codes](OPERATIONS.md#codes-for-what-is-wrong). Empty is healthy. Mistakes in
+  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml). `GET /v1/status`
+  answers with both, and with what takes up the [disk space](OPERATIONS.md#disk-space).
 - `usage_rows` is the level of [what requests use](OPERATIONS.md#what-requests-use)
   (`1`: `GET /v1/usage` and `GET /v1/limits` answer).
 - `usage_rows_lost` counts requests to a model that are missing in `usage.db`
@@ -859,7 +871,7 @@ The daemon cannot tell a front from a local terminal when it forwards plain TCP,
 such as `socat`, or when it sends a loopback `Host` and none of those headers, such
 as nginx without further settings. Behind one of these only the operator key keeps
 other machines out. Do not put one before a daemon whose operator key other
-machines have, such as a [login hub](OPERATIONS.md#login-hub).
+machines have. A [login hub](OPERATIONS.md#login-hub) gives them keys of their own.
 
 ```bash
 # Copy a folder and record it. This grants nothing and runs nothing.
@@ -1046,7 +1058,8 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
-GET    /v1/running                       the turns that run now, and what needs a person (see Running turns below)
+GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); storage null until the first look
+GET    /v1/running                       the turns that run now or wait for a provider, and what needs a person (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
@@ -1136,7 +1149,8 @@ POST   /v1/extensions/{id}/update         replace a disabled package, same body 
 DELETE /v1/extensions/{id}                remove a disabled package {expected_state_revision, purge_state}; its data stays unless purge_state is true
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       deprecated: start an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting, except for jobs; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
+POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting, except for jobs; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart or for a provider
+POST   /v1/requests/{id}/start            let a turn that waits for a provider go on now { model_id: optional }; 404 not_waiting, 400 model_unavailable
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
@@ -1199,8 +1213,8 @@ PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room a
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
 GET    /v1/rooms/inbox                                    ?limit= mentions of and thread replies to the local owner across the 50 most recently active open rooms, newest first (limit 1..100, default 30)
 GET    /v1/rooms/changes                                  SSE: ready, then room_change {key, last_seq, read_seq, room} with the row of the room list, at most once a second per room; room is null once it left the list
-GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted}; local only, never federated
-PUT    /v1/rooms/persistent/{key}/prefs                   replace per-room owner prefs ({"muted":bool})
+GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted, archived, local_only}; never federated
+PUT    /v1/rooms/persistent/{key}/prefs                   change per-room owner prefs ({"muted":bool,"archived":bool,"local_only":bool})
 GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; ?list=true adds the events of /v1/rooms/changes; open non-call rooms only
 GET    /v1/rooms/persistent/{key}/read-cursor             fetch the daemon-owned read cursor projection for Local/Live rooms; closed/pending/revoked return typed unsupported
 PATCH  /v1/rooms/persistent/{key}/read-cursor             advance the daemon-owned read cursor { read_seq }; Local/Live only, monotonic, publishes room_read_cursor wake on success
@@ -1238,7 +1252,7 @@ POST   /v1/auth/providers/{provider}/login start a login: attempt id + authorize
 GET    /v1/auth/providers/{provider}/login/{attempt_id} poll login state
 DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
 POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block (?account=<label>: a backup login)
-POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
+POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider logins (bearer: a hub key, or on this machine the operator key; ndjson events)
 
 # Connected devices (X-Ocean-Operator)
 GET    /v1/devices                        list connected devices and machines, the one that waits for a yes, and access
@@ -1289,9 +1303,13 @@ POST   /v1/models/load                    preload a listed local Ollama model in
 GET    /v1/models                         available models plus non-secret provider account readiness
 POST   /v1/models/pull                    start a background Ollama download, 202 with job ID
 GET    /v1/models/pull/{id}                read Ollama download progress and outcome
+DELETE /v1/models/pull/{id}                stop an Ollama download, or take it out of the line
 
 # Memory and workspace intelligence
-GET    /v1/memory                         list retained long-term memories
+GET    /v1/memory                         search saved notes, yours and those of all projects (?q=; without it the newest)
+POST   /v1/memory                         owner key: save a note { text, cwd } for the project of a folder, or without cwd for all
+POST   /v1/memory/{id}/forget             owner key: forget a note { revision }; 409 if its text has changed since
+POST   /v1/memory/outcome                 owner key: what became of a job's work { session_id, result: merged | dropped | reverted, url, commit }; other chats get its lessons only when merged; 409 session_busy while its chat works
 GET    /v1/lsp                            list language-server readiness for a workspace
 GET    /v1/hooks                          list hooks, mistakes in their settings and the last 200 runs
 GET    /v1/mcp/servers                    list tool servers (MCP): state, reason, next try, tools
@@ -1401,9 +1419,13 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 }
 ```
 
-Both lists have the newest entry first. All times are milliseconds since 1970.
+Both lists have the newest entry first; the chats that wait come after the turns that
+run. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
-of `GET /v1/requests`. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
+of `GET /v1/requests`, or `waiting`. Such a turn does not run: no provider can serve it
+now, and it [goes on by itself](OPERATIONS.md#when-a-provider-stops). It has a field
+`waiting` with `provider` and `model`, `until_ms`, the `turn` that stopped and the
+`message`, whose id cancels it or starts it now. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
 its first words. A field that is not known is `null`; a title that is not known is
 empty.
 
@@ -1434,7 +1456,8 @@ start a turn for it. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what st
 job.
 
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
-`/stop` kills all of them when no turn runs. Zed and the Surface clients cannot show or
+`/stop` kills all of them when no turn runs. In a chat that waits for its provider, the
+first `/stop` ends only that. Zed and the Surface clients cannot show or
 stop them yet: their Stop ends only the running turn, and the command goes on for up to
 six hours. Ask the agent there, or use the terminal or these routes:
 
@@ -1453,7 +1476,8 @@ higher than what you asked for, the part between is no longer kept.
 The output is in `jobs` below the state folder, `~/.local/state/ocean` or
 `$XDG_STATE_HOME/ocean`, and only the owner can read it. Each Ocean has a folder of its
 own there. `out` and `err` have the first 64 MiB, and files such as `out-67108864` the
-last one or two MiB. They are deleted after seven days.
+last one or two MiB. They are deleted after seven days, or sooner once the chat has read
+the result and Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space).
 
 Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
 systemd otherwise kills everything that a service started; launchd leaves them alone.

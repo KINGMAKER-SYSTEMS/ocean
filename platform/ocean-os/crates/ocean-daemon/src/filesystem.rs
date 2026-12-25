@@ -412,7 +412,7 @@ fn fs_file_error_body(message: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_runtime::private_files::PRIVATE_FOLDERS;
+    use ocean_core::private_files::PRIVATE_FOLDERS;
 
     #[test]
     fn resolve_errors_preserve_messages_and_endpoint_statuses() {

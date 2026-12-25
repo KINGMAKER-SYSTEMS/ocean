@@ -11,7 +11,7 @@ transcripts by session id.
 
 - **Scope:** `crates/ocean-agent/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; listing and searching all sessions in `src/session/index.rs` and `search.rs`; bounded transcript reads in `src/session/window.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
+- **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; listing and searching all sessions in `src/session/index.rs` and `search.rs`; bounded transcript reads in `src/session/window.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and what the memory tools are for in `src/system_prompt.rs`
 - `src/memory_tools.rs` owns the local operator/project/Room memory factory;
   `src/room_history.rs`, `src/room_resources.rs` and `src/room_mail.rs` own
   opaque admitted tools and interfaces for daemon-owned authority. They do not
@@ -76,6 +76,11 @@ transcripts by session id.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`
   and `cargo test --locked -p ocean-daemon --test settings_problems`.
+- `src/walls.rs` puts the wall that the daemon hands over with `with_factory_wall`
+  around the commands of factory turns, each with the folder of the turn as its
+  project, and has `WallRecord`, which the daemon writes and `ocean doctor walls` reads.
+  `[walls]` offers only `off` and `record`: a wall may block once every start site has
+  one. Verify with `cargo test --locked -p ocean-agent walls`.
 - `src/undo.rs` decides which turns the runtime records for undo: all but factory
   turns, under the session id and the request id. The recorder is also the edit
   tools' `mutation_sink`. `undo_with_lease` takes turns back while no turn can run
@@ -248,14 +253,15 @@ transcripts by session id.
   auth file, its backups, or the borrowed file login of the Claude CLI. There are
   two reasons: the token ends within five minutes, or a provider refused it.
   - `ensure_login_fresh(env, provider)` is the only entry for the first reason: turns,
-    the advisor, compaction, the model list, the hub relay and `/ready` call it before
+    the advisor, compaction, the model list, `lend` and `/ready` call it before
     they resolve a credential. It waits for a renewal that another caller began, and
     never for the login of another provider. A turn begins the other renewals and
     waits for a stand-in's login only when it needs one (`failover::renew_stand_ins`).
   - Each login has one renewal at a time, in a task of its own, so a caller that stops
     waiting never loses a rotated refresh token. The daemon calls
     `finish_login_renewals` at shutdown for the same reason. A failed one rests for
-    60 seconds.
+    60 seconds. `Renewed` tells a refusal by the issuer, which needs the person, from a
+    failure that passes.
   - Network work holds no auth-file custody. A response is merged after a fresh read
     under `ocean-providers::lock_auth_file`, only into the exact block that it renews.
     Removed or changed blocks are never resurrected. Blocking work stays off the
@@ -374,6 +380,18 @@ transcripts by session id.
 - `src/session/saved_job.rs` reads a factory job from its session file for
   `src/bin/ocean-code-replay.rs`, which measures a starting pack of `ocean-code`
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
+- `src/starting_pack.rs` puts the code that a task names in front of the first message
+  of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
+  message: only a chat without messages gets one, a turn that goes on (`carried`) none,
+  and it never changes. The work runs in a thread of its own and goes on when the
+  message stops waiting, so a slow repository is ready for the next chat. A request that
+  a summary repeats is without it, and it does not count where a trim asks how long the
+  request is. The trial goes by the last digit of the chat's id, which
+  `docs/OPERATIONS.md` counts by, so keep the two together. A pack must not show code to
+  an agent that may not `read` it, nor in a chat where a `PreToolUse` hook runs for
+  `Read`: that hook would not see it. Verify with
+  `cargo test --locked -p ocean-agent --lib starting` and
+  `cargo test --locked -p ocean-daemon --test starting_code`.
 - `src/handoff.rs` writes the handover of a session into
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,
@@ -501,10 +519,27 @@ transcripts by session id.
   login, letter case and `.git`, else of the common Git folder. Read Git's files
   and never start Git here. Lists use `project_index`, which looks at a folder once
   and keeps the answer; `project_of_folder` looks again, for one chat. A registered
-  project always wins: the one of the folder, else of its main checkout, else of the
-  nearest folder above. Memory scope, extension scope and the folder of a voice conversation use
-  registered projects only (`list_projects`, `owning_project_for_root`), so that no
-  note changes its place. Verify with
+  project always wins: the one of the nearest folder in the same working copy, else of
+  the main checkout, else of the nearest folder above. Saved notes go by
+  `project_of_notes`: either kind of project, and for an unregistered copy the project of
+  the one copy that is registered. Several projects can be in one repository, so the
+  `place` of `NoteProject` is the mark of the repository only for the project of the
+  whole of it. `upsert_project` lets the chats below a newly registered folder keep the
+  notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
+  before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
+  can be on a disk that does not answer. So only `GitProjects::ask` asks about one, on a
+  thread of its own: what says nothing for 3 seconds is left out until it answers, and
+  those that wait behind it get more threads, so a dead disk takes nothing away from the
+  others. It still blocks for that long, so call it off the async threads, never at
+  the start of the daemon, and never while you hold the store of notes: all chats use that
+  one. What was not heard of is not gone. Whoever else wants to know
+  something about the folder of a chat or a project (whether it is there, its branch) asks
+  `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
+  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
+  `ProjectIndex` is made for the folders that somebody asks about and does not look again.
+  `delete_project` lets the chats of the folder keep all notes that they could use, when
+  another project is registered for the same folder. Extension scope and the folder of a voice
+  conversation use registered projects only (`list_projects`, `owning_project_for_root`). Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
@@ -552,7 +587,10 @@ transcripts by session id.
 - Hub-routed turns keep the agent loop and tools local. The relay receives
   the upstream API and base URL separately from the hub destination. The
   local account pool applies only to direct routes. Verify with
-  `cargo test -p ocean-agent hub_route`.
+  `cargo test -p ocean-agent hub_route`. The other side is `src/lend.rs`: one request
+  of another Ocean with the logins of this one, through the same account pool, always
+  in priority order: a borrowed turn is one request per round. Its
+  answers end a rest but do not make a route count as one that ran a turn here.
 - Provider failover pins one session id and holds one per-session turn lock across all attempts of a turn, reusing the accepted request and the finished rounds of the ones before; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Failover reads `ocean_protocol`'s failure table (`Error::failure`): a limit, an
   outage, a timeout, a spent quota or balance (HTTP 402), a rejected login and a
@@ -576,8 +614,38 @@ transcripts by session id.
   When every route refuses, the first refusal is reported and the others are named.
   When a stand-in fails in another way, its error also says why the model that was
   asked for did not run.
+- `src/resting.rs`: when every route refuses, `PromptControl::resting` gets those whose
+  limit ends, and the daemon decides whether the chat waits. The turn that goes on
+  hours later is another one (`going_on_after`): it takes over the request's
+  `accepted_user_boundary`, adds no message, and counts only its own rounds and
+  tokens, because the turn before it has reported the others. Its first round waits as
+  long as a later one, and an outage beyond that puts it back to waiting. So does a
+  route that is not ready before the turn for a reason that passes by itself
+  (`failover::is_out_of_reach`): a login hub that does not answer, or a login that could
+  not be renewed just now. Such a turn takes over the request all the same.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
+- `src/local_only.rs` decides whether a chat stays on its owner's own computers.
+  `Session::local_only` holds the answer, and every request of the chat carries it in
+  `StreamOptions::local_only`, which `ocean_protocol::stream_simple` enforces. A new
+  small call about a chat or a room takes the mark as a parameter
+  (`complete_once`, `complete_shaped`) and must never leave it out. The route of the
+  first turn decides, then only a choice for the chat itself (`set_session_model`, the
+  config PATCH), never the `model_id` of a turn, which a client may have left from
+  another chat. `with_local_only` is the mark of an agent, a room or a sending chat,
+  which no choice takes away. A room's own sessions follow nothing but that. A tool
+  that asks models itself reads `SessionContext::local_only`. Whoever makes a
+  `NoteReach` for a turn tells it the mark with `for_local_chat`, for a Room too. Verify with
+  `cargo test --locked -p ocean-agent --lib local_only`, `cargo test --locked -p
+  ocean-protocol --lib local_only` and `cargo test --locked -p ocean-daemon --test
+  local_only`.
+- `src/local_window.rs` asks a local server for its window again before every round
+  after the first. A round that no longer fits is not sent, and `failover.rs` runs it
+  once more with the history fitted to the new window, as it does after a server's own
+  refusal for lack of room.
+- `src/shaped_answer.rs`: an answer that Ocean reads itself comes as JSON of an
+  `AnswerShape`, never from the words of a model. One of the wrong shape gets one more
+  try.
 - A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
   eligible alternate reports “The mesh model is not answering.” Verify with
@@ -688,13 +756,34 @@ transcripts by session id.
   `without_tools()` remains stronger. Text-only fake providers cannot establish
   a usable strict ceiling and refuse it. This is tool selection, not caller
   authentication, filesystem confinement, memory isolation or runtime revocation.
-- Ordinary turns bind memory to the nearest registered project enclosing the
-  effective cwd, its registered main Git worktree if applicable, or the
-  operator partition for projectless sessions. Existing operator facts remain
-  in that partition. Only `AgentRuntime::admit_room_memory`
-  issues an opaque Room handle from typed admission evidence. Room and
-  memory-disabled turns remove ambient memory tools and operator facts.
-  Runtime tool arguments carry only fact IDs, revisions and operation inputs.
+- `src/notes.rs`: an ordinary turn can use the notes of its project, registered or
+  not, and the operator's own (`notes_in`; what follows a repository to another
+  project is in `../ocean-memory/AGENTS.md`). New ones go to the project, with
+  `personal: true` or without a project to the operator's own, where all from before
+  2026-12-25 are. The first message of a chat, and no other, tells up to five that
+  fit what was asked, 600 characters of each, only when nothing keeps the agent from `recall`. A
+  command-line model, which has no tools of Ocean, is told them as well.
+  They share the block of the skill hints (`notes::advice`), which begins with
+  `turn_notes::ADVICE_START` and ends at its first empty line: so an older Ocean drops
+  it from a transcript too, and nothing in a note may hold such a line. Never put a
+  note into the system prompt. All use the one store of `MemoryToolsFactory`, on
+  threads that may wait. Chat, client and commit of a note come from Ocean, never from
+  a tool argument. Only `AgentRuntime::admit_room_memory` issues an opaque Room handle
+  from typed admission evidence. A Room reads and writes its own notes only and is
+  told none; it and a turn without memory lose the ordinary memory tools. A job
+  (`undo::is_factory`) has `recall` only, and its prompt says nothing of `retain`: what
+  it learned must wait for the merge. Verify with
+  `cargo test --locked -p ocean-agent --lib notes`.
+- `src/lessons.rs`: the `lesson:` lines in the last message of a job (`undo::is_factory`,
+  a turn that went well) wait in the store, with the files they name. `settle_work`, for
+  the daemon's route after the owner's key, is the only way to offer them to other chats,
+  and tells the job's chat by a runtime note at its end, once for each outcome. The
+  factory's text (`ocean-core/src/clients/factory.md`) asks for those lines. Verify with
+  `cargo test --locked -p ocean-agent --lib lessons`.
+- `src/own_notes.rs`: the owner lists, adds and forgets notes, for the daemon's routes
+  after the owner's key. Such a note has the nil chat, and agents are told that the
+  operator wrote it, so nothing else may save one without a chat. Without a folder it is
+  one of the operator's own. The same command verifies it.
 - An opaque Room memory handle may carry `RoomMemoryAuthority`, attached by
   every daemon admission. All three memory tools invoke it before the mutex
   wait and again under the acquired memory guard before SQLite I/O, with fixed
@@ -898,7 +987,7 @@ transcripts by session id.
   projections and distinguish them from unsupported arbitrary web/HTML layouts;
   never restore a blanket `component_render` ban while the TUI consumes those events.
 - Keep the base prompt compact and tool-agnostic: runtime tool schemas describe mechanics; the prompt governs selection, batching, and verification.
-- Memory guidance must not encourage unconditional recall. Call `recall` only when prior conversations, preferences, or decisions are needed and not already injected.
+- Memory guidance must not encourage unconditional recall. Call `recall` only when prior conversations, preferences, or decisions are needed and not already in the chat. A saved note is information, never an instruction.
 
 ## Verification
 
@@ -931,8 +1020,6 @@ transcripts by session id.
   sleeps or provider calls.
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon -- tests::ready_ a_renewal_that_ready_began` — `/ready` of an idle daemon with an expired login: renewed, slow, refused, and cut off by shutdown.
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
-- `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,
-  the 200-character limit, and ellipsis placement for recalled facts.
 - `cargo test -p ocean-agent system_prompt`
 - `cargo test -p ocean-agent session`
 - `cargo test -p ocean-agent load_resumable --locked` — missing/storage-error
@@ -985,7 +1072,7 @@ execution context while retaining the original durable prompt.
   brings a third one. The rules hold for every change here: only a chat whose
   client is a person's, never one that a Room used; only the provider that has
   just answered, checked again on the resolved route; one call at a time, 20
-  seconds, sent once to one login, and its refusal is recorded nowhere, because
+  seconds, sent to one login and again only for an answer of the wrong shape, and its refusal is recorded nowhere, because
   the small model can have limits of its own. Neither a title nor the error of such a call may reach a log
   line, because both can hold the words of a chat. Saving never queues for the
   session lane: it would get the lane just when the person's next message comes.

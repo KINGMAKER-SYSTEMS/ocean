@@ -3649,6 +3649,7 @@ dependencies = [
  "ocean-code",
  "ocean-context",
  "ocean-core",
+ "ocean-hashline",
  "ocean-hooks",
  "ocean-longhouse",
  "ocean-lsp",
@@ -3762,7 +3763,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "fs2",
  "libc",
  "ocean-agent",
  "ocean-agent-sdk",
@@ -3793,6 +3793,7 @@ dependencies = [
  "anyhow",
  "ocean-ast",
  "ocean-core",
+ "ocean-hashline",
  "ocean-spawn",
  "rusqlite",
  "sha2",
@@ -3851,6 +3852,7 @@ dependencies = [
  "ocean-browser",
  "ocean-call",
  "ocean-cli",
+ "ocean-code",
  "ocean-core",
  "ocean-dap",
  "ocean-extension",
@@ -4044,7 +4046,6 @@ version = "0.1.0"
 dependencies = [
  "ocean-context",
  "ocean-core",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4145,6 +4146,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "fs2",
+ "getrandom 0.3.4",
  "libc",
  "ocean-core",
  "ocean-observatory",
@@ -4234,6 +4236,7 @@ name = "ocean-spawn"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ocean-core",
  "tempfile",
  "tokio",
 ]

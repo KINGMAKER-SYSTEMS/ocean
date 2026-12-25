@@ -146,8 +146,11 @@ mod tests {
         let second = seed_memories(&path).expect("second seed pass");
         assert!(second.iter().all(|outcome| !outcome.inserted));
         assert_eq!(
-            ocean_agent::list_memories(&path, SEEDS.len() + 1).len(),
-            SEEDS.len()
+            SqliteMemoryStore::open(&path)
+                .unwrap()
+                .count(&PrincipalId::new("operator"))
+                .unwrap(),
+            SEEDS.len() as u64
         );
     }
 }

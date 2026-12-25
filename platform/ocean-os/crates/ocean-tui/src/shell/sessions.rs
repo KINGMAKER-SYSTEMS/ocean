@@ -1381,6 +1381,7 @@ mod tests {
                       Adjust your rendering and tone to this surface.]\n";
         let goal = "[session goal]\nKeep at it.\nGoal: \"ship\"\n[end session goal]\n\n";
         let undone = "[undone changes]\nRead.\nFiles: \"a\"\n[end undone changes]\n\n";
+        let code = turn_notes::looked_up_code("[a.rs]\n1\tfn a() {}\n\n2\t[workspace: cwd /b]");
         let browser = "## Browser context\nThe operator's browser surface reported this live \
                        state:\n- Active tab: A\n\n";
         let consult = "Longhouse consult (advisory — skills):\n- a skill\n\n";
@@ -1392,6 +1393,7 @@ mod tests {
                 format!("[TUI] {line}{typed}"),
                 format!("{switch}[TUI] {line}{typed}"),
                 format!("[TUI] {goal}{undone}{line}{typed}"),
+                format!("[TUI] {goal}{undone}{code}{line}{typed}"),
                 format!("[TUI] {line}{consult}{guidance}{typed}"),
                 format!("{switch}[TUI] {goal}{line}{browser}{consult}{agent}{guidance}{typed}"),
             ] {

@@ -42,10 +42,10 @@ const DEFAULT_BIND: &str = "127.0.0.1:4780";
 /// Validated startup configuration resolved by [`validate_startup_config`].
 #[derive(Debug)]
 pub struct StartupConfig {
-    /// The exact address the daemon binds: `OCEAN_BIND` trimmed and parsed,
-    /// defaulting to the loopback when unset/empty. `main` listens on this
-    /// value directly, so the validated and the used address cannot diverge.
-    pub bind: SocketAddr,
+    /// The exact addresses the daemon binds: the entries of `OCEAN_BIND`, or the
+    /// loopback when it has none. `main` listens on this value directly, so the
+    /// validated and the used addresses cannot diverge.
+    pub bind: Vec<SocketAddr>,
     /// The Longhouse mode the daemon will actually run in (issue #313):
     /// `Embedded` (the default) mounts the `/v1/longhouse/*` routes and the
     /// `longhouse__*` capability tools; `Disabled` mounts neither. `local` and
@@ -65,7 +65,7 @@ struct ConfigError {
 /// Run the full startup validation pass. Returns `Err` (so `main` aborts boot)
 /// when any set env var is malformed; otherwise `Ok(StartupConfig)` after
 /// emitting any partial-feature warnings and the readiness summary. The
-/// returned config carries the resolved `OCEAN_BIND` listen address so `main`
+/// returned config carries the resolved `OCEAN_BIND` addresses so `main`
 /// never re-reads the raw variable and diverges from what validated here.
 ///
 /// Pure over the process environment, so the tests below drive it by setting /
@@ -110,10 +110,6 @@ pub fn validate_startup_config() -> anyhow::Result<StartupConfig> {
     warn_partial_features();
     log_readiness_summary(longhouse_mode);
 
-    // Unreachable when `resolve_bind` recorded a malformed value: the error
-    // return above already aborted boot.
-    let bind = bind.unwrap_or_else(|| DEFAULT_BIND.parse().expect("default bind is valid"));
-
     Ok(StartupConfig {
         bind,
         longhouse_mode,
@@ -146,35 +142,24 @@ fn redact_if_secret(var: &str, value: &str) -> String {
     }
 }
 
-/// Resolve the daemon listen address from `OCEAN_BIND`, exactly as `main` will
-/// bind it (OCEAN-259): the raw value is trimmed and, when unset/empty/
-/// whitespace-only, replaced by the default. A trimmed value that does not
-/// parse as a `SocketAddr` records an error; the returned `Option` is `None`
-/// only in that case, and callers must treat it as fatal (the aggregate error
-/// return in `validate_startup_config` enforces that before boot proceeds).
-/// Returning the parsed address (not just a verdict) is the point: validation
-/// and listen-time resolution now share one parse, so an empty or padded
-/// `OCEAN_BIND` can never pass validation and then abort a fully built daemon
-/// at listen time.
-fn resolve_bind(errors: &mut Vec<ConfigError>) -> Option<SocketAddr> {
-    let raw = env::var("OCEAN_BIND").unwrap_or_default();
-    let trimmed = raw.trim();
-    let candidate = if trimmed.is_empty() {
-        DEFAULT_BIND
-    } else {
-        trimmed
-    };
-    match candidate.parse::<SocketAddr>() {
-        Ok(addr) => Some(addr),
-        Err(_) => {
-            errors.push(ConfigError {
+/// The listen addresses in `OCEAN_BIND`, separated by commas, exactly as `main` will
+/// bind them (OCEAN-259), or [`DEFAULT_BIND`] when it holds none. An entry that is no
+/// socket address records an error, which callers must treat as fatal (the aggregate
+/// error return in `validate_startup_config` enforces that before boot proceeds).
+fn resolve_bind(errors: &mut Vec<ConfigError>) -> Vec<SocketAddr> {
+    let raw = opt("OCEAN_BIND").unwrap_or_else(|| DEFAULT_BIND.into());
+    let mut addresses = Vec::new();
+    for entry in raw.split(',').map(str::trim) {
+        match entry.parse() {
+            Ok(address) => addresses.push(address),
+            Err(_) => errors.push(ConfigError {
                 var: "OCEAN_BIND",
-                value: candidate.to_string(),
+                value: entry.to_string(),
                 reason: "not a valid host:port socket address".to_string(),
-            });
-            None
+            }),
         }
     }
+    addresses
 }
 
 /// Every `OCEAN_ALLOWED_HOSTS` entry must parse. A malformed entry used to be
@@ -1107,7 +1092,10 @@ mod tests {
         clear_all();
         // No optional feature configured → default to the loopback listener.
         let config = validate_startup_config().unwrap();
-        assert_eq!(config.bind, "127.0.0.1:4780".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            config.bind,
+            ["127.0.0.1:4780".parse::<SocketAddr>().unwrap()]
+        );
         clear_all();
     }
 
@@ -1170,9 +1158,11 @@ mod tests {
         let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
-        env::set_var("OCEAN_BIND", "not-a-socket");
-        let err = validate_startup_config().unwrap_err().to_string();
-        assert!(err.contains("OCEAN_BIND"), "got: {err}");
+        for value in ["not-a-socket", "127.0.0.1:4780,192.0.2.7"] {
+            env::set_var("OCEAN_BIND", value);
+            let err = validate_startup_config().unwrap_err().to_string();
+            assert!(err.contains("OCEAN_BIND"), "got: {err}");
+        }
         clear_all();
     }
 
@@ -1188,9 +1178,9 @@ mod tests {
         let config = validate_startup_config().expect("empty OCEAN_BIND boots");
         assert_eq!(
             config.bind,
-            DEFAULT_BIND
+            [DEFAULT_BIND
                 .parse::<SocketAddr>()
-                .expect("default is valid")
+                .expect("default is valid")]
         );
         clear_all();
     }
@@ -1203,7 +1193,10 @@ mod tests {
         for value in ["   ", "\t\n", "\u{2003}"] {
             env::set_var("OCEAN_BIND", value);
             let config = validate_startup_config().expect("whitespace OCEAN_BIND validates");
-            assert_eq!(config.bind, "127.0.0.1:4780".parse::<SocketAddr>().unwrap());
+            assert_eq!(
+                config.bind,
+                ["127.0.0.1:4780".parse::<SocketAddr>().unwrap()]
+            );
         }
         clear_all();
     }
@@ -1216,12 +1209,17 @@ mod tests {
         // Surrounding whitespace previously validated trimmed but failed
         // untrimmed in `main`. One resolution path now serves both.
         for (value, expected) in [
-            ("  127.0.0.1:4791  ", "127.0.0.1:4791"),
-            ("\t[::1]:4792\n", "[::1]:4792"),
+            ("  127.0.0.1:4791  ", &["127.0.0.1:4791"][..]),
+            ("\t[::1]:4792\n", &["[::1]:4792"]),
+            (
+                "127.0.0.1:4791, 192.0.2.7:4791",
+                &["127.0.0.1:4791", "192.0.2.7:4791"],
+            ),
         ] {
             env::set_var("OCEAN_BIND", value);
             let config = validate_startup_config().expect("padded OCEAN_BIND validates");
-            assert_eq!(config.bind, expected.parse::<SocketAddr>().unwrap());
+            let expected: Vec<SocketAddr> = expected.iter().map(|it| it.parse().unwrap()).collect();
+            assert_eq!(config.bind, expected);
         }
         clear_all();
     }
@@ -1235,9 +1233,9 @@ mod tests {
         let config = validate_startup_config().expect("explicit OCEAN_BIND boots");
         assert_eq!(
             config.bind,
-            "0.0.0.0:4780"
+            ["0.0.0.0:4780"
                 .parse::<SocketAddr>()
-                .expect("literal is valid")
+                .expect("literal is valid")]
         );
         clear_all();
     }

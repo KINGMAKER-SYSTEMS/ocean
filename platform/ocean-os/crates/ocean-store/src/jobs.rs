@@ -325,6 +325,15 @@ impl SessionMessageStore {
     pub fn old_jobs(&self, before_ms: i64) -> Result<Vec<Job>> {
         self.select_jobs("WHERE finished_ms < ?1", [before_ms])
     }
+
+    /// Those of [`old_jobs`](Self::old_jobs) whose results their chats have read.
+    pub fn read_jobs(&self, before_ms: i64) -> Result<Vec<Job>> {
+        self.select_jobs(
+            "WHERE finished_ms < ?1
+             AND id NOT IN (SELECT id FROM session_messages WHERE reply = 'owed')",
+            [before_ms],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +410,8 @@ mod tests {
         assert_eq!(store.jobs(Some(CHAT), 10).unwrap(), [saved]);
         let news = store.job_news(CHAT).unwrap();
         assert_eq!(ended(&news), [1]);
+        assert_eq!(store.old_jobs(3_000).unwrap().len(), 1);
+        assert_eq!(store.read_jobs(3_000).unwrap(), []);
         assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
         assert_eq!(
             store.job_news(SessionId::from_u128(8)).unwrap(),
@@ -416,6 +427,8 @@ mod tests {
 
         assert_eq!(store.old_jobs(2_000).unwrap(), []);
         assert_eq!(store.old_jobs(2_001).unwrap().len(), 1);
+        assert_eq!(store.read_jobs(2_000).unwrap(), []);
+        assert_eq!(store.read_jobs(2_001).unwrap().len(), 1);
         store.delete_job(job.id).unwrap();
         assert!(
             create(&store, 2, None).number > job.number,

@@ -93,6 +93,11 @@ pub(super) enum SummarizeOutcome {
     /// is authored by the daemon's own convene path, never by a client claiming
     /// its identity — the same rule `room_create_artifact` applies.
     ForgedAuthor,
+    /// The room stays on its owner's own computers, and the model for summaries runs
+    /// elsewhere. Another one does not take its place.
+    RunsElsewhere {
+        alias: String,
+    },
     ProviderError,
     Timeout,
     Store(RoomStoreError),
@@ -130,16 +135,26 @@ pub(super) async fn summarize(
 ) -> Option<SummarizeOutcome> {
     let _turn_permit = state.turn_limiter.clone().try_acquire_owned().ok()?;
     let (provider, model) = state.runtime.current_model();
+    let alias = resolve_summary_alias(&state.roles, &provider, &model);
+    let local_only = match state.rooms.read(|store| store.room_local_only(key)) {
+        Ok(local_only) => local_only,
+        Err(error) => return Some(SummarizeOutcome::Store(error)),
+    };
+    if local_only && state.runtime.runs_elsewhere(&alias) {
+        tracing::warn!(room = %key, %alias, "room summary: the room stays here, and the model runs elsewhere");
+        return Some(SummarizeOutcome::RunsElsewhere { alias });
+    }
     let input = SummarizeInput {
         key: key.clone(),
         requested_by,
-        alias: resolve_summary_alias(&state.roles, &provider, &model),
+        alias,
         timeout: ROOM_SUMMARY_TIMEOUT,
     };
     let runtime = state.runtime.clone();
     let outcome = summarize_room(&state.rooms, input, |alias, system, user| async move {
         let asker = Asker::new(Purpose::Summary);
-        runtime.complete_once(&alias, &system, &user, asker).await
+        let answer = runtime.complete_once(&alias, &system, &user, local_only, asker);
+        answer.await
     })
     .await;
     // Post-commit only: the store adapter has returned, so the artifact and the

@@ -646,6 +646,16 @@ fn find_workspace_line(message: &Message) -> Option<&str> {
         .find_map(turn_notes::find_workspace_line)
 }
 
+/// What the starting code in `message` costs.
+fn looked_up_code_tokens(message: &Message) -> usize {
+    let Message::User { content, .. } = message else {
+        return 0;
+    };
+    let mut texts = content.iter().filter_map(Content::as_text);
+    let code = texts.find_map(turn_notes::find_looked_up_code);
+    code.map_or(0, |code| estimate_tokens_json(&code))
+}
+
 /// Text of the newest user message that has any, steering included.
 fn latest_user_text(messages: &[Message]) -> String {
     messages
@@ -1233,9 +1243,9 @@ pub async fn run_agent_with_history(
             .flatten()
             .any(|index| !kept.contains(&index))
         {
-            // A summary and a session goal inside the instruction do not count
-            // toward the margin: they have size limits of their own, and a long
-            // goal must not cost the model both the goal and the task. The
+            // A summary, and a session goal or looked-up code inside the instruction,
+            // do not count toward the margin: they have size limits of their own, and
+            // none of them must cost the model the task. The
             // quarter-window bound keeps the whole message from crowding out the
             // tool output.
             let window = trim_window as usize;
@@ -1247,7 +1257,8 @@ pub async fn run_agent_with_history(
                     let goal =
                         ocean_protocol::session_goal::newest(&provider_history[index..=index])
                             .map_or(0, |(_, block)| estimate_tokens_json(&block));
-                    (Some(index) == summary || cost.saturating_sub(goal) <= window / 20)
+                    let notes = goal + looked_up_code_tokens(&provider_history[index]);
+                    (Some(index) == summary || cost.saturating_sub(notes) <= window / 20)
                         && cost <= window / 4
                 })
                 .collect();
@@ -1399,7 +1410,8 @@ pub async fn run_agent_with_history(
             &config.model.provider,
             &local_base_url,
         );
-        let mut retry = RoundRetry::new(turn > 1 && !native, final_answer_round);
+        let work_at_stake = (turn > 1 || config.goes_on) && !native;
+        let mut retry = RoundRetry::new(work_at_stake, final_answer_round);
         loop {
             streamed_text.clear();
             let mut visible = false;

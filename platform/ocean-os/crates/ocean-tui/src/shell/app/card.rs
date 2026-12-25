@@ -1,5 +1,5 @@
-//! The popup of `/connect`, `/devices` and `/logout`: a card that asks a person something,
-//! and what makes a key press an answer to it.
+//! The popup of `/connect`, `/devices`, `/logout` and `/memory`: a card that asks a person
+//! something, and what makes a key press an answer to it.
 
 use std::time::{Duration, Instant};
 
@@ -65,8 +65,9 @@ impl App {
     pub(super) fn attentions(&mut self) -> impl Iterator<Item = &mut Attention> {
         let connect = self.connect.iter_mut().map(|view| &mut view.attention);
         let devices = self.devices.iter_mut().map(|view| &mut view.attention);
+        let forget = self.forget.iter_mut().map(|view| &mut view.attention);
         let logout = self.logout.iter_mut().map(|view| &mut view.attention);
-        let cards = connect.chain(devices).chain(logout);
+        let cards = connect.chain(devices).chain(logout).chain(forget);
         cards.chain(self.editor.question())
     }
 

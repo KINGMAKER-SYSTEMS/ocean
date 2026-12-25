@@ -27,9 +27,10 @@ use toml_edit::{
 
 use crate::{
     config::{
-        AlertsSection, BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection,
-        GithubSection, McpSection, OffshoreSection, ProjectCompatibility, ProjectMcpApproval,
-        TitlesSection, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
+        AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
+        DeleteGuardSection, GithubSection, McpSection, OffshoreSection, ProjectCompatibility,
+        ProjectMcpApproval, StorageSection, TitlesSection, VoiceSection, VoiceSttConfig,
+        VoiceTtsConfig, WallsSection, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -37,9 +38,10 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 16] = [
+const SECTIONS: [&str; 19] = [
     "alerts",
     "browser",
+    "code",
     "copies",
     "delete_guard",
     "github",
@@ -51,8 +53,10 @@ const SECTIONS: [&str; 16] = [
     "provider_retry",
     "provider_round_timeout_secs",
     "roles",
+    "storage",
     "titles",
     "voice",
+    "walls",
     "web_search",
 ];
 const MCP_SERVER: &str = "mcp.server";
@@ -161,6 +165,8 @@ impl Settings {
         settings.state_dir = state_dir.map(Path::to_owned);
         settings.config.project_compatibility.clear();
         settings.config.project_mcp.clear();
+        // The file may ask for a higher limit, and what is deleted does not come back.
+        settings.config.storage = None;
         for problem in &mut settings.problems {
             problem.line = None; // of the copy
         }
@@ -275,7 +281,7 @@ struct Reader<'d> {
 
 impl<'d> Reader<'d> {
     fn config(&mut self) -> DaemonConfig {
-        self.check_names(TOP_LEVEL, &SECTIONS);
+        let spelled = self.check_names(TOP_LEVEL, &SECTIONS);
         self.check_names("hooks", &HookEvent::ALL.map(HookEvent::as_str));
         self.check_names("mcp", &["server"]);
         self.check_names("delete_guard", &["protect", "keep_children"]);
@@ -348,7 +354,19 @@ impl<'d> Reader<'d> {
                 .table("github", |_: &GithubSection| Ok(()))
                 .unwrap_or_default(),
             titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
+            // Another name may stand for the missing `[storage]`, with a higher limit.
+            storage: if spelled || self.find("storage").is_some() {
+                self.table_or_default("storage", |_: &StorageSection| Ok(()))
+            } else {
+                None
+            },
             alerts: self.table_or_default("alerts", |_: &AlertsSection| Ok(())),
+            code: self
+                .table("code", |_: &CodeSection| Ok(()))
+                .unwrap_or_default(),
+            walls: self
+                .table("walls", |_: &WallsSection| Ok(()))
+                .unwrap_or_default(),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -625,6 +643,7 @@ fn plain(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StartingPack;
 
     const GOOD: &str = r#"
 [[hooks.Stop]]
@@ -790,6 +809,7 @@ match = ["silent"]
             ("[voice]\nspeech = 1", "voice"),
             ("[offshore]\nssh_host = \"h\"", "offshore"),
             ("[web_search]\nproviders = 1", "web_search"),
+            ("[walls]\nfactory = \"block\"", "walls"),
             ("[[hooks.Stop]]\ncommand = \" \"", "hooks.Stop"),
             ("[[hooks.Stopp]]\ncommand = \"x\"", "hooks"),
             ("[[hooks.Stop]]\ncommand = \"./x\"", "hooks.Stop"),
@@ -815,7 +835,9 @@ match = ["silent"]
             ("[copies]\nsecond_disc = '/backup'", "copies"),
             ("[github]\nuse_gh = 'yes'", "github"),
             ("[titles]\nautomatic = 'no'", "titles"),
+            ("[storage]\nlimit_gb = 0", "storage"),
             ("[alerts]\nbel = false", "alerts"),
+            ("[code]\nstarting_pack = 'sometimes'", "code"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -836,7 +858,29 @@ match = ["silent"]
         let off = parsed("[titles]\nautomatic = false\n");
         assert!(!off.config.titles.unwrap().automatic);
         assert!(!off.config.github.use_gh);
+        let pack = |text| parsed(text).config.code.starting_pack;
+        assert_eq!(pack(""), StartingPack::Off);
+        assert_eq!(pack("[code]\nstarting_pack = 'yes'\n"), StartingPack::Off);
+        assert_eq!(
+            pack("[code]\nstarting_pack = 'trial'\n"),
+            StartingPack::Trial
+        );
         assert!(parsed("[github]\nuse_gh = true\n").config.github.use_gh);
+        // A limit that Ocean cannot read may have been meant to be higher.
+        let limit = |text| Some(parsed(text).config.storage?.limit_bytes());
+        assert_eq!(limit(""), Some(10_000_000_000));
+        assert_eq!(limit("[storage]\nlimit_gb = 40\n"), Some(40_000_000_000));
+        assert_eq!(limit("[storage]\nlimit_gb = '40'\n"), None);
+        assert_eq!(limit("[storge]\nlimit_gb = 40\n"), None);
+        assert_eq!(
+            limit("[storge]\nlimit_gb = 1\n[storage]\nlimit_gb = 40\n"),
+            Some(40_000_000_000)
+        );
+        let folders = Folders::new();
+        assert!(folders.start().config.storage.is_some());
+        folders.start_with("[storage]\nlimit_gb = 5\n");
+        let broken = folders.start_with("[storage]\nlimit_gb = 40GB\n");
+        assert!(broken.config.storage.is_none());
         assert!(parsed("[titles]\nautomatc = false\n")
             .config
             .titles

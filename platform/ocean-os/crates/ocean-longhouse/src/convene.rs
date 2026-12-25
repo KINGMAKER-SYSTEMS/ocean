@@ -69,6 +69,8 @@ pub struct ConveneRequest {
     /// call budget of `(max_rounds - 1) * seated_workers`; legacy net-weight
     /// mode retains one static reassertion pass per remaining round.
     pub max_rounds: usize,
+    /// The question is from a chat that stays on its owner's own computers.
+    pub local_only: bool,
     /// Where the row of each request to a model goes, if anywhere.
     pub meter: Option<MeterSink>,
     /// The chat that asked for the council.
@@ -96,6 +98,7 @@ impl ConveneRequest {
             quorum: QuorumConfig::default(),
             deadline_ms_from_now: 120_000,
             max_rounds: 4,
+            local_only: false,
             meter: None,
             session: None,
         })
@@ -254,12 +257,14 @@ where
     F: FnMut(LonghouseEvent),
 {
     let meter = req.meter.clone();
+    let local_only = req.local_only;
     let asker = Asker {
         session: req.session.clone(),
         ..Asker::new(Purpose::Council)
     };
     convene_with_resolver(req, clock, emit, |alias| {
-        ModelHandle::resolve(alias, meter.clone(), &asker)
+        let handle = ModelHandle::resolve(alias, meter.clone(), &asker)?;
+        Ok(handle.with_local_only(local_only))
     })
     .await
 }
@@ -1936,6 +1941,7 @@ mod tests {
             },
             deadline_ms_from_now,
             max_rounds,
+            local_only: false,
             meter: None,
             session: None,
         }

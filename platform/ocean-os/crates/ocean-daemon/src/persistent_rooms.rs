@@ -822,6 +822,8 @@ pub(super) struct ResolvedAgent {
     pub(super) capability_limit: Option<Vec<String>>,
     /// `Some(false)` keeps the turn out of skip-all permissions.
     pub(super) yolo: Option<bool>,
+    /// Only models on the owner's own computers may serve the turn.
+    pub(super) local_only: bool,
 }
 
 #[cfg(test)]
@@ -834,6 +836,7 @@ struct RoomTurnCapture {
     tools_disabled: bool,
     /// No call asks for a permission.
     skips_permissions: bool,
+    local_only: bool,
     model: Option<String>,
     subprocess_caps: Option<(
         std::path::PathBuf,
@@ -866,6 +869,7 @@ fn capture_room_turn(
         tool_allowlist: control.tool_allowlist.clone(),
         tools_disabled: control.tools_disabled,
         skips_permissions: request.yolo,
+        local_only: control.is_local_only(),
         model: control.agent_model.clone(),
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
@@ -907,6 +911,7 @@ pub(super) fn resolve_named_agent(
         subprocess_caps,
         capability_limit,
         yolo: def.config.yolo,
+        local_only: def.config.local_only,
     })
 }
 
@@ -1634,17 +1639,28 @@ pub(super) async fn room_prefs_get(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    match state.rooms.read(|store| store.room_prefs(&key)) {
+    match state.rooms.read(|store| room_prefs_json(store, &key)) {
         Ok(prefs) => (StatusCode::OK, Json(json!({ "ok": true, "prefs": prefs }))),
         Err(e) => room_store_error_response(e),
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+fn room_prefs_json(
+    store: &ocean_store::RoomReader,
+    key: &RoomKey,
+) -> Result<serde_json::Value, ocean_store::RoomStoreError> {
+    let mut prefs = json!(store.room_prefs(key)?);
+    prefs["local_only"] = store.room_local_only(key)?.into();
+    Ok(prefs)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoomPrefsUpdate {
     muted: Option<bool>,
     archived: Option<bool>,
+    /// Use only models on the owner's own computers for this room.
+    local_only: Option<bool>,
 }
 
 /// `PUT /v1/rooms/persistent/{key}/prefs` — update owner-local preferences.
@@ -1663,14 +1679,17 @@ pub(super) async fn room_prefs_put(
     match state.rooms.write(|store| {
         let current = store.room_prefs(&key)?;
         let prefs = RoomPrefs {
-            // An empty legacy PUT cleared mute. Archive-only updates retain it.
-            muted: update
-                .muted
-                .unwrap_or(update.archived.is_some() && current.muted),
+            // An empty legacy PUT cleared mute. Updates of something else retain it.
+            muted: update.muted.unwrap_or(
+                (update.archived.is_some() || update.local_only.is_some()) && current.muted,
+            ),
             archived: update.archived.unwrap_or(current.archived),
         };
         store.put_room_prefs(&key, &prefs)?;
-        Ok(prefs)
+        if let Some(local_only) = update.local_only {
+            store.set_room_local_only(&key, local_only)?;
+        }
+        room_prefs_json(store, &key)
     }) {
         Ok(prefs) => {
             state.rooms.wakes().listing(&key);
@@ -2465,6 +2484,17 @@ fn summarize_response(
                 "ok": false,
                 "code": "forged_artifact_author",
                 "error": "an agent's artifact is authored by the daemon, not by a client claiming its identity",
+            })),
+        ),
+        RunsElsewhere { alias } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "local_only",
+                "error": format!(
+                    "this room stays on your own computers, and {alias} runs elsewhere: name a \
+                     model on them as `summarize` in [roles]"
+                ),
             })),
         ),
         ProviderError => (
@@ -4170,6 +4200,8 @@ pub(super) async fn spawn_room_agent_turn(
             crate::room_agent_runs::permission_wait_hook(tracker.clone()),
         )
         .with_event_sink(run_sink);
+        let local_only = state.rooms.read(|store| store.room_local_only(&room));
+        let control = control.with_local_only(local_only.unwrap_or(true));
         let control =
             room_agent_authority::apply_admission_to_control(control, &admission, &state.runtime);
         let control = room_agent_authority::attach_operation_authority(
@@ -6816,7 +6848,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            json!({ "ok": true, "prefs": { "muted": false, "archived": false } })
+            json!({
+                "ok": true,
+                "prefs": { "muted": false, "archived": false, "local_only": false },
+            })
         );
 
         let (status, Json(body)) = room_prefs_put(
@@ -6824,14 +6859,17 @@ mod tests {
             path(),
             Ok(Json(RoomPrefsUpdate {
                 muted: Some(true),
-                archived: None,
+                ..Default::default()
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            json!({ "ok": true, "prefs": { "muted": true, "archived": false } })
+            json!({
+                "ok": true,
+                "prefs": { "muted": true, "archived": false, "local_only": false },
+            })
         );
         let (_, Json(body)) = room_prefs_get(State(state.clone()), path()).await;
         assert_eq!(body["prefs"]["muted"], json!(true));
@@ -6844,7 +6882,7 @@ mod tests {
             Path("p6-none".into()),
             Ok(Json(RoomPrefsUpdate {
                 muted: Some(true),
-                archived: None,
+                ..Default::default()
             })),
         )
         .await;
@@ -10779,6 +10817,15 @@ env = { FIXTURE = "1" }
         let capture = dispatch_data_only_agent("").await;
         assert!(!capture.tools_disabled);
         assert!(capture.skips_permissions, "as the fixture daemon does");
+        assert!(!capture.local_only);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_or_its_room_can_be_kept_on_the_owners_computers() {
+        let capture = dispatch_data_only_agent("local_only = true\n").await;
+        assert!(capture.local_only);
+        let capture = dispatch_data_only_agent_in("", true).await;
+        assert!(capture.local_only);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10801,6 +10848,11 @@ env = { FIXTURE = "1" }
     /// Mention a room agent whose whole package is `agent_toml` and return the
     /// turn that reached runtime dispatch.
     async fn dispatch_data_only_agent(agent_toml: &str) -> RoomTurnCapture {
+        dispatch_data_only_agent_in(agent_toml, false).await
+    }
+
+    /// The same in a room that has the `local_only` mark or not.
+    async fn dispatch_data_only_agent_in(agent_toml: &str, local_only: bool) -> RoomTurnCapture {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&[
             "OCEAN_AUTH_FILE",
@@ -10819,6 +10871,15 @@ env = { FIXTURE = "1" }
         let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
         let key = RoomKey::new("data-only-profile");
         create_mention_room(&state, &key);
+        let update = RoomPrefsUpdate {
+            local_only: Some(local_only),
+            ..Default::default()
+        };
+        let path = Path(key.as_str().to_string());
+        let (status, Json(prefs)) =
+            room_prefs_put(State(state.clone()), path, Ok(Json(update))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(prefs["prefs"]["local_only"], json!(local_only));
         join_human(&state, &key);
 
         let (join_status, _) = room_join(
@@ -15377,6 +15438,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_connection.rs"),
             include_str!("../../ocean-store/src/room_context.rs"),
             include_str!("../../ocean-store/src/room_damage.rs"),
+            include_str!("../../ocean-store/src/room_local_only.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_message_ids.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),
@@ -15384,6 +15446,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_retirement.rs"),
             include_str!("../../ocean-store/src/session_messages.rs"),
             include_str!("../../ocean-store/src/snapshot.rs"),
+            include_str!("../../ocean-store/src/storage.rs"),
             include_str!("../../ocean-store/src/usage.rs"),
         ];
         let store_modules =

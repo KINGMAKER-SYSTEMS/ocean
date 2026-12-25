@@ -2829,6 +2829,20 @@ async fn a_tight_window_never_costs_the_turn_its_workspace_line() {
     }
 }
 
+/// The code before a task counts for nothing where the trim asks how long the task is.
+#[tokio::test]
+async fn looked_up_code_does_not_cost_the_turn_its_task() {
+    let folder = std::path::Path::new("/work/ocean");
+    let line = ocean_agent_sdk::turn_notes::workspace_line(folder, folder, Some("main"), None);
+    let code = ocean_agent_sdk::turn_notes::looked_up_code(&"1\tlet a = 1;\n".repeat(300));
+    let prompt = format!("[?] {code}{line}Read with bulk three times.");
+    let contexts = window_requests(&prompt, 22_000, 16_384).await;
+    assert!(tool_results(contexts.last().unwrap()) < 3);
+    for context in &contexts {
+        assert_eq!(user_texts(context), vec![prompt.clone()]);
+    }
+}
+
 /// The longest goal ocean-agent accepts, on a local model's default window: the
 /// turn's request and the goal stay in every round.
 #[tokio::test]

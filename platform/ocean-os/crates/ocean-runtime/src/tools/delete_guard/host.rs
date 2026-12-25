@@ -17,12 +17,11 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::program::{
-    self, account_home, find_real, open_record, Settings, CLAIMS, GUARDS, MARKER, RECORD, SETTINGS,
-    TEST_FOLDER,
+    self, account_home, find_real, open_record, Settings, MARKER, SETTINGS, TEST_FOLDER,
 };
 use super::record::{Record, Refusals};
 use super::rules::{Program, Protected};
-use super::{GuardConfig, GuardState, GuardStatus, OFF_SWITCH};
+use super::{GuardConfig, GuardState, GuardStatus, CLAIMS, GUARDS, OFF_SWITCH, RECORD};
 use crate::jobs::Folder;
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;

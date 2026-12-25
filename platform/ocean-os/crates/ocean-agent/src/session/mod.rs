@@ -166,6 +166,10 @@ pub struct Session {
     /// Files that an undo changed since the last turn. The next prompt names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) undone: Vec<String>,
+    /// Whether no request of this chat leaves its owner's own computers. `None` until
+    /// a turn decides it, also after an Ocean without this field has saved the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_only: Option<bool>,
     /// What people were told between the messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notices: Vec<notices::Notice>,
@@ -243,6 +247,8 @@ struct SessionWire {
     rows_dropped: bool,
     #[serde(default, deserialize_with = "read_stored")]
     edits: Option<EditRecord>,
+    #[serde(default)]
+    local_only: Option<bool>,
 }
 
 impl SessionWire {
@@ -341,6 +347,7 @@ impl From<SessionWire> for Session {
             rows_dropped,
             edits,
             undone: raw.undone,
+            local_only: raw.local_only,
             notices: raw.notices.unwrap_or_default(),
         };
         session.settle_room_use();
@@ -413,6 +420,7 @@ impl Session {
             rows_dropped: false,
             edits: EditRecord::default(),
             undone: Vec::new(),
+            local_only: None,
             notices: Vec::new(),
         }
     }
@@ -503,6 +511,11 @@ impl Session {
         self.updated_ms = ocean_protocol::now_ms();
     }
 
+    /// Whether every request of this chat has to stay on its owner's computers.
+    pub(crate) fn stays_local(&self) -> bool {
+        self.local_only.unwrap_or_default()
+    }
+
     /// Mint a continuation session from `parent`, preserving the parent's route,
     /// workspace/surface metadata, and display title + [`TitleSource`].
     pub fn new_continuation(id: SessionId, parent: &Session) -> Self {
@@ -524,6 +537,7 @@ impl Session {
         session.git_branch = parent.git_branch.clone();
         session.git_commit = parent.git_commit.clone();
         session.client_type = parent.client_type.clone();
+        session.local_only = parent.local_only;
         session.inherit_title_from(parent);
         session
     }
@@ -670,8 +684,11 @@ pub fn workspace_slug(root: &Path) -> String {
 
 pub(crate) fn probe_git(cwd: &Path) -> (Option<String>, Option<String>) {
     let branch = git_output(cwd, &["--abbrev-ref", "HEAD"]).filter(|s| s != "HEAD");
-    let commit = git_output(cwd, &["--short", "HEAD"]);
-    (branch, commit)
+    (branch, probe_commit(cwd))
+}
+
+pub(crate) fn probe_commit(cwd: &Path) -> Option<String> {
+    git_output(cwd, &["--short", "HEAD"])
 }
 
 pub fn sessions_dir(config_dir: &Path) -> PathBuf {
@@ -1204,7 +1221,7 @@ fn strip_surface_flag(text: &str) -> &str {
 /// line is followed by the next layer the daemon stacks after Longhouse (the
 /// folder-agent frame or operator guidance), the block is taken to end there.
 fn strip_longhouse_block(text: &str) -> &str {
-    const MARKER: &str = "Longhouse consult (advisory";
+    const MARKER: &str = turn_notes::ADVICE_START;
     const NEXT_LAYERS: &[&str] = &[
         "\n\n[folder-agent instructions]\n",
         "\n\nOperator guidance for this turn:",
@@ -1873,6 +1890,7 @@ mod history_search_tests {
             rows_dropped: false,
             edits: EditRecord::default(),
             undone: Vec::new(),
+            local_only: None,
             notices: Vec::new(),
         }
     }

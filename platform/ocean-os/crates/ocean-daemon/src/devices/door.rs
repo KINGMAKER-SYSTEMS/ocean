@@ -125,6 +125,7 @@ const SEND: &[&str] = &[
     "PATCH /v1/agent/sessions/{id}/config",
     "POST /v1/agent/sessions/{id}/messages",
     "POST /v1/agent/sessions/{id}/steer",
+    "POST /v1/requests/{id}/start",
     "POST /v1/component/event",
     "POST /v1/rooms/persistent/{key}/messages",
     "POST /v1/rooms/persistent/{key}/attachments",

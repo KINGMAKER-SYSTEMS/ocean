@@ -8,15 +8,15 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use ocean_agent::SavedJob;
-use ocean_code::{Index, Pack};
+use ocean_code::{Index, Pack, Task, PACK_TIME_LIMIT};
 
 /// Below this share of packs with a file that the job changed, packs are not worth
-/// their tokens.
+/// their tokens. A job that only made new files does not count: no pack can hold them.
 const ENOUGH_PERCENT: usize = 60;
 
 #[derive(Parser)]
@@ -41,16 +41,26 @@ struct Counts {
     without_commit: usize,
     failed: usize,
     compared: usize,
-    only_new_files: usize,
     packs: usize,
+    only_new_files: usize,
     hits: usize,
     definitions: usize,
     outlines: usize,
     tests: usize,
     related: usize,
+    cut_short: usize,
     tokens: Vec<usize>,
-    milliseconds: Vec<usize>,
+    times: Vec<Duration>,
+    /// Of each part, in the order of [`PARTS`].
+    parts: [Vec<Duration>; 4],
 }
+
+const PARTS: [&str; 4] = [
+    "to find what the task names",
+    "to read its code",
+    "to find its tests",
+    "to find what changes with it",
+];
 
 fn main() -> Result<()> {
     // The message of a panic can quote the text it failed on.
@@ -120,11 +130,15 @@ impl Counts {
                     self.compared += 1;
                     let there = job.changed.iter().filter(|path| files.contains(path));
                     let there: BTreeSet<&String> = there.collect();
-                    self.only_new_files += usize::from(there.is_empty());
                     let start = Instant::now();
-                    match index.pack(&files, task) {
+                    let task = Task {
+                        text: task,
+                        tagged: true,
+                        until: start + PACK_TIME_LIMIT,
+                    };
+                    match index.pack(&files, &task) {
                         Ok(Some(pack)) => {
-                            self.milliseconds.push(start.elapsed().as_millis() as usize);
+                            self.times.push(start.elapsed());
                             self.judge(&pack, &there);
                         }
                         Ok(None) => {}
@@ -140,7 +154,14 @@ impl Counts {
 
     fn judge(&mut self, pack: &Pack, changed: &BTreeSet<&String>) {
         self.packs += 1;
+        self.only_new_files += usize::from(changed.is_empty());
+        self.cut_short += usize::from(pack.is_cut_short);
         self.tokens.push(pack.tokens());
+        let times = pack.times;
+        let times = [times.names, times.code, times.tests, times.related];
+        for (part, time) in self.parts.iter_mut().zip(times) {
+            part.push(time);
+        }
         let mut hit = false;
         for (shown, count) in [
             (&pack.definitions, &mut self.definitions),
@@ -162,12 +183,14 @@ impl Counts {
         println!("  start commit in no repository: {}", self.without_commit);
         println!("  failed: {}", self.failed);
         println!("jobs compared: {}", self.compared);
+        println!("packs: {}", self.packs);
         println!(
-            "  changed only files that were new: {}",
+            "  for a job that only made new files: {}",
             self.only_new_files
         );
-        println!("packs: {}", self.packs);
-        let percent = self.hits * 100 / self.packs.max(1);
+        let others = self.packs - self.only_new_files;
+        let percent = self.hits * 100 / others.max(1);
+        println!("  for the other jobs: {others}");
         println!(
             "  with a file that the job changed: {} ({percent}%)",
             self.hits
@@ -176,9 +199,17 @@ impl Counts {
         println!("    among the outlines: {}", self.outlines);
         println!("    among the tests: {}", self.tests);
         println!("    among the related files: {}", self.related);
+        println!("  cut short for lack of time: {}", self.cut_short);
         print_spread("tokens of a pack, about", &mut self.tokens);
-        print_spread("milliseconds for a pack", &mut self.milliseconds);
-        let verdict = match self.packs > 0 && percent >= ENOUGH_PERCENT {
+        let print_times = |what: &str, times: &[Duration]| {
+            let mut times: Vec<_> = times.iter().map(|t| t.as_millis() as usize).collect();
+            print_spread(what, &mut times);
+        };
+        print_times("milliseconds for a pack", &self.times);
+        for (part, times) in PARTS.iter().zip(&self.parts) {
+            print_times(&format!("  {part}"), times);
+        }
+        let verdict = match others > 0 && percent >= ENOUGH_PERCENT {
             true => "yes",
             false => "no",
         };

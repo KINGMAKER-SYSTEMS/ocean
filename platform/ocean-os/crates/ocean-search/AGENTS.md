@@ -33,7 +33,8 @@ Own the bounded typed in-memory and trusted-root filesystem search engine over
   loses its stored rows, and everything reported about it comes from the second
   read, which holds one match at a time. Never deliver rows from both reads, and
   never end a visit at a result limit.
-- Centralize NUL classification before all modes and bound result allocation
+- A file is binary when it holds a zero byte and is not valid UTF-8. Decide that
+  in one place before all modes, and bound result allocation
   before worker staging as well as through validated finite maxima and ordered commit.
 - Treat the supplied root as explicit: descendant hidden/ignore/pruning policy
   must not silently reject a direct file root. Zero output limits admit no candidates.

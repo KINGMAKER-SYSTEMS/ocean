@@ -136,13 +136,28 @@ timeout_secs = 15
 # bell = false
 # desktop = false
 
+# A chat can begin with the code that its task names. "trial" does that for half of
+# the factory's jobs, "on" for every chat; see "Starting code" in docs/OPERATIONS.md.
+# [code]
+# starting_pack = "off"
+
 # The delete guard keeps bash commands from deleting protected folders. These
 # lists only add protection; see "Delete guard" in docs/OPERATIONS.md.
 # [delete_guard]
 # protect = ["~/important"]      # nothing in it can be deleted
 # keep_children = ["~/projects"] # every item directly in it is kept
 
+# Count what a wall around the commands of AgentsWorld's factory would have blocked,
+# and block nothing. Only on macOS; see "Walls around commands" in docs/OPERATIONS.md.
+# [walls]
+# factory = "record"
+
 # Once a day, the newest copy of Ocean's data also goes to a folder on another
 # disk, a separate one for each Ocean; see "Copies" in docs/OPERATIONS.md.
 # [copies]
 # second_disk = "/Volumes/Backup/ocean"
+
+# What Ocean deletes by itself, such as old copies, undo data and downloads, may take
+# up this many GB together; see "Disk space" in docs/OPERATIONS.md.
+# [storage]
+# limit_gb = 10

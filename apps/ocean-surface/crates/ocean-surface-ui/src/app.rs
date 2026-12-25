@@ -3162,6 +3162,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         // Blocking permission prompts sit just above the composer
                         // so a gated mutating turn can't be missed or scrolled past.
                         <PermissionPrompts daemon=daemon_for_perms.get_value() />
+                        <crate::turn_waiting::TurnWaitingBar daemon=daemon_for_perms.get_value() />
+                        <crate::chat_model::StaysLocalBar daemon=daemon_for_perms.get_value() />
 
                         <Show
                             when=may_send

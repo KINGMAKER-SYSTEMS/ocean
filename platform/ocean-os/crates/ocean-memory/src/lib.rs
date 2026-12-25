@@ -1,13 +1,10 @@
 //! `ocean-memory` — the typed memory primitive for Ocean agents.
 //!
-//! Memory is a queryable, provenance-bearing SQLite store at three scopes:
+//! Memory is a queryable, provenance-bearing SQLite store at two scopes:
 //!
 //! - [`MemoryScope::Agent`]    — one per agent; recursive learning, private.
 //! - [`MemoryScope::Operator`] — portable, one per coworker (the "dossier");
 //!   travels into sessions and is mounted queryable when ported into a room.
-//! - [`MemoryScope::Shared`]   — ocean-bedrock, git-backed; inferrable by all
-//!   (not stored here — the `Shared` arm exists so the typed vocabulary is
-//!   complete, but this store owns only `Agent` and `Operator` rows).
 //!
 //! A memory row *is* an attested claim: provenance, anchors, and the trust
 //! lifecycle (`Verified`/`Stale`/`Dead`) are reused verbatim from
@@ -24,21 +21,25 @@
 //! [`ocean_context::ClaimEvent`]s; [`ocean_context::reverify`] still validates
 //! drift against ground truth on load.
 
-pub mod ingest;
 mod lifecycle;
-pub use lifecycle::{MemoryEdit, RetainedFact, MAX_FACT_CHARS, MAX_FACT_ID_BYTES};
+mod notes;
+mod text_index;
+pub use lifecycle::{MemoryEdit, NoteSource, RetainedFact, MAX_FACT_CHARS, MAX_FACT_ID_BYTES};
+pub use notes::{
+    is_in_folder, lessons_in, Candidates, Doubt, FoundNote, ListedNote, NoteQuery, NoteReach,
+    Retained, MAX_WORDS,
+};
 use std::path::Path;
 
 use ocean_context::{ClaimEvent, ClaimStatus, Provenance};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 // ===========================================================================
 // Scopes, access, kinds
 // ===========================================================================
 
-/// Scope of a memory store. Determines lifetime, portability, and default
-/// access — see [`MemoryAccess`], the security boundary.
+/// Scope of a memory store. Determines lifetime and portability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryScope {
@@ -46,8 +47,6 @@ pub enum MemoryScope {
     Agent,
     /// Portable, one per operator — the dossier; mounts queryable in a room.
     Operator,
-    /// Shared (ocean-bedrock). Not stored here; inferrable only.
-    Shared,
 }
 
 impl MemoryScope {
@@ -55,7 +54,6 @@ impl MemoryScope {
         match self {
             MemoryScope::Agent => "agent",
             MemoryScope::Operator => "operator",
-            MemoryScope::Shared => "shared",
         }
     }
 
@@ -63,25 +61,9 @@ impl MemoryScope {
         Some(match s {
             "agent" => MemoryScope::Agent,
             "operator" => MemoryScope::Operator,
-            "shared" => MemoryScope::Shared,
             _ => return None,
         })
     }
-}
-
-/// What a turn may do with a memory store — **the security boundary**.
-///
-/// `Infer` is the default for [`MemoryScope::Shared`] and for any operator db
-/// not granted to the caller: read summaries / semantic search, no raw `SELECT`.
-/// `Query` is granted only by ownership or by a room convene — a ported
-/// operator db mounted live for the session's lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MemoryAccess {
-    /// Infer about others from summaries / semantic search. No raw SELECT.
-    Infer,
-    /// A ported operator db mounted in this room/session: direct SELECT.
-    Query,
 }
 
 /// The kind of fact a memory row holds.
@@ -172,6 +154,12 @@ impl std::fmt::Display for PrincipalId {
 /// before partitions existed remain in the same logical namespace.
 const OPERATOR_PARTITION: &str = "operator:v1";
 
+/// What the partition of a project begins with, before its id.
+const PROJECT_PARTITION: &str = "project:v1:";
+
+/// The owner of the operator's own notes and of those of projects.
+const LOCAL_OWNER: &str = "operator";
+
 /// Stable owner inside every room partition. The partition carries the exact
 /// room identity; this shared owner makes room memory room-wide instead of
 /// accidentally creating one silo per admitted agent.
@@ -239,7 +227,7 @@ pub struct ProjectMemoryScope(String);
 pub enum SessionMemoryScope {
     /// Existing operator/global memory.
     Operator,
-    /// Memory isolated to a registered project.
+    /// Memory isolated to one project.
     Project(ProjectMemoryScope),
     /// Memory is unavailable for this session. Every scoped operation fails
     /// closed and leaves the database untouched.
@@ -249,9 +237,9 @@ pub enum SessionMemoryScope {
 }
 
 impl SessionMemoryScope {
-    /// Bind a project ID already resolved by the runtime from session metadata.
+    /// The notes of one project, registered or not, by the ID that Ocean gives it.
     pub fn for_project(id: uuid::Uuid) -> Self {
-        Self::Project(ProjectMemoryScope(format!("project:v1:{id}")))
+        Self::Project(ProjectMemoryScope(format!("{PROJECT_PARTITION}{id}")))
     }
 
     /// Stable partition principal used for persistence and audit. `None` means
@@ -492,35 +480,6 @@ impl SqliteMemoryStore {
         })
     }
 
-    /// Deterministic newest-first substring search inside the operator
-    /// partition for one owner. An empty query returns the newest rows.
-    ///
-    /// This is the operator-partition mirror of [`ScopedMemoryStore::search`]:
-    /// the partition, owner and content predicates are inseparable in SQL, and
-    /// the match runs before the limit so no bounded page scan can hide older
-    /// rows from a query.
-    pub fn search(
-        &self,
-        owner: &PrincipalId,
-        query: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<Memory>> {
-        let limit = clamp_page_limit(limit);
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope, owner, kind, body, provenance, trust, seq,
-                    written_at, updated_at, history
-             FROM memories
-             WHERE partition = ?1 AND owner = ?2 AND deleted_at IS NULL
-                   AND (?3 = '' OR instr(lower(body), lower(?3)) > 0)
-             ORDER BY seq DESC LIMIT ?4",
-        )?;
-        let mapped = stmt.query_map(
-            params![OPERATOR_PARTITION, owner.0, query, limit as i64],
-            decode_row,
-        )?;
-        Ok(mapped.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
     /// Prepare this database for opening with a pre-partition Ocean binary.
     ///
     /// This is an explicit operator rollback operation, not an automatic
@@ -538,6 +497,8 @@ impl SqliteMemoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Nobody would keep it up to date. The next start makes it anew.
+        text_index::drop_from(&tx)?;
         tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS {ROOM_ROLLBACK_ARCHIVE} (
                 id          TEXT NOT NULL,
@@ -777,8 +738,31 @@ impl SqliteMemoryStore {
                 session_id TEXT NOT NULL,
                 changed_at INTEGER NOT NULL,
                 PRIMARY KEY (partition, owner, id)
-             );",
+             );
+             -- When somebody last found or was told a note.
+             CREATE TABLE IF NOT EXISTS memory_uses (
+                partition TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                id TEXT NOT NULL,
+                used_at INTEGER NOT NULL,
+                PRIMARY KEY (partition, owner, id)
+             );
+             -- The projects whose notes the chats of a place have used. Theirs is the
+             -- one without `until_seq`; of the others they keep the notes up to there.
+             CREATE TABLE IF NOT EXISTS memory_homes (
+                place TEXT NOT NULL,
+                project BLOB NOT NULL,
+                until_seq INTEGER,
+                PRIMARY KEY (place, project)
+             );
+             -- What projects had when this store got the table above. It is filled as
+             -- it is made and never again; see `add_older`.
+             CREATE TABLE IF NOT EXISTS memories_before_places AS
+                SELECT partition, MAX(seq) AS until_seq FROM memories
+                WHERE partition LIKE 'project:v1:%' AND owner = 'operator'
+                GROUP BY partition;",
         )?;
+        text_index::keep(conn)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -966,6 +950,62 @@ pub struct ScopedMemoryStore<'a> {
     owner: PrincipalId,
 }
 
+/// Insert a row under its next sequence number. With `hidden_at` it is one that nobody
+/// finds, like a deleted one.
+fn insert(
+    tx: &Transaction<'_>,
+    partition: &str,
+    mem: &mut Memory,
+    hidden_at: Option<i64>,
+) -> Result<()> {
+    mem.seq = tx
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1
+             FROM memories
+             WHERE partition = ?1 AND owner = ?2",
+            params![partition, mem.owner.0],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value.max(0) as u64)?;
+    let inserted = tx.execute(
+        "INSERT INTO memories
+            (id, partition, scope, owner, kind, body, provenance, trust, seq,
+             written_at, updated_at, history, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            mem.id.0,
+            partition,
+            mem.scope.as_str(),
+            mem.owner.0,
+            mem.kind.as_str(),
+            serde_json::to_string(&mem.body)?,
+            serde_json::to_string(&mem.provenance)?,
+            trust_to_str(mem.trust),
+            mem.seq as i64,
+            mem.written_at,
+            mem.updated_at,
+            serde_json::to_string(&mem.history)?,
+            hidden_at,
+        ],
+    );
+    if let Err(error) = inserted {
+        if matches!(
+            error,
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::ConstraintViolation,
+                    ..
+                },
+                _
+            )
+        ) {
+            return Err(MemoryError::BadInput("memory id is unavailable".into()));
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl ScopedMemoryStore<'_> {
     /// The fixed owner for this capability handle.
     pub fn owner(&self) -> &PrincipalId {
@@ -1003,59 +1043,11 @@ impl ScopedMemoryStore<'_> {
             ));
         }
 
-        let body = serde_json::to_string(&mem.body)?;
-        let provenance = serde_json::to_string(&mem.provenance)?;
-        let history = serde_json::to_string(&mem.history)?;
-        let trust = trust_to_str(mem.trust);
         let tx = self
             .store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next_seq: u64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1
-                 FROM memories
-                 WHERE partition = ?1 AND owner = ?2",
-                params![partition, self.owner.0],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|value| value.max(0) as u64)?;
-        mem.seq = next_seq;
-        let inserted = tx.execute(
-            "INSERT INTO memories
-                (id, partition, scope, owner, kind, body, provenance, trust, seq,
-                 written_at, updated_at, history)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                mem.id.0,
-                partition,
-                mem.scope.as_str(),
-                self.owner.0,
-                mem.kind.as_str(),
-                body,
-                provenance,
-                trust,
-                next_seq as i64,
-                mem.written_at,
-                mem.updated_at,
-                history,
-            ],
-        );
-        if let Err(error) = inserted {
-            if matches!(
-                error,
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error {
-                        code: rusqlite::ErrorCode::ConstraintViolation,
-                        ..
-                    },
-                    _
-                )
-            ) {
-                return Err(MemoryError::BadInput("memory id is unavailable".into()));
-            }
-            return Err(error.into());
-        }
+        insert(&tx, &partition, &mut mem, None)?;
         tx.commit()?;
         Ok(mem)
     }
@@ -1155,29 +1147,6 @@ impl ScopedMemoryStore<'_> {
         )?;
         Ok(count.max(0) as u64)
     }
-
-    /// Deterministic newest-first substring search inside the fixed partition
-    /// and owner. An empty query returns the newest rows.
-    ///
-    /// Search is performed by SQLite so the partition and owner predicates are
-    /// inseparable from the content match; callers never scan an unscoped page.
-    pub fn search(&self, query: &str, limit: Option<usize>) -> Result<Vec<Memory>> {
-        let partition = self.partition()?;
-        let limit = clamp_page_limit(limit);
-        let mut stmt = self.store.conn.prepare(
-            "SELECT id, scope, owner, kind, body, provenance, trust, seq,
-                    written_at, updated_at, history
-             FROM memories
-             WHERE partition = ?1 AND owner = ?2 AND deleted_at IS NULL
-                   AND (?3 = '' OR instr(lower(body), lower(?3)) > 0)
-             ORDER BY seq DESC LIMIT ?4",
-        )?;
-        let mapped = stmt.query_map(
-            params![partition, self.owner.0, query, limit as i64],
-            decode_row,
-        )?;
-        Ok(mapped.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
 }
 
 // ===========================================================================
@@ -1274,7 +1243,6 @@ fn boxed<E: std::fmt::Display>(e: E) -> rusqlite::Error {
 mod tests {
     use super::*;
     use ocean_context::Anchor;
-    use serde_json::json;
 
     #[test]
     fn project_scope_uses_versioned_uuid_partition() {
@@ -1386,11 +1354,7 @@ mod tests {
 
     #[test]
     fn scope_round_trips_all_variants() {
-        for scope in [
-            MemoryScope::Agent,
-            MemoryScope::Operator,
-            MemoryScope::Shared,
-        ] {
+        for scope in [MemoryScope::Agent, MemoryScope::Operator] {
             assert_eq!(MemoryScope::parse(scope.as_str()), Some(scope));
         }
     }
@@ -1471,48 +1435,6 @@ mod tests {
     }
 
     #[test]
-    fn operator_search_filters_and_ignores_size_of_the_store() {
-        let mut store = SqliteMemoryStore::open_in_memory().unwrap();
-        let old = store
-            .put(sample_memory("a", "the oldest matching fact"))
-            .unwrap();
-        // More rows than any historical client-side page-scan cap.
-        for i in 0..600 {
-            store
-                .put(sample_memory("a", &format!("filler row {i}")))
-                .unwrap();
-        }
-        let hits = store
-            .search(&PrincipalId::new("a"), "OLDEST MATCHING", Some(8))
-            .unwrap();
-        assert_eq!(
-            hits.iter().map(|m| &m.id).collect::<Vec<_>>(),
-            vec![&old.id],
-            "match must not depend on row count or age"
-        );
-        assert_eq!(
-            hits.iter().map(|m| &m.seq).collect::<Vec<_>>(),
-            vec![&old.seq]
-        );
-
-        // Empty query returns the newest rows, newest first, bounded by limit.
-        let newest = store.search(&PrincipalId::new("a"), "", Some(3)).unwrap();
-        assert_eq!(newest.len(), 3);
-        assert!(newest[0].seq > newest[1].seq);
-        assert_eq!(newest[0].body["note"], json!("filler row 599"));
-
-        // Another owner's rows are invisible.
-        assert!(store
-            .search(&PrincipalId::new("b"), "oldest matching", Some(8))
-            .unwrap()
-            .is_empty());
-        assert!(store
-            .search(&PrincipalId::new("b"), "filler row", Some(8))
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
     fn delete_is_soft_and_counted() {
         let mut store = SqliteMemoryStore::open_in_memory().unwrap();
         let m = store.put(sample_memory("a", "x")).unwrap();
@@ -1573,7 +1495,6 @@ mod tests {
         let mut scoped = store.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
         assert_eq!(scoped.get(&stored.id).unwrap(), Some(legacy));
         assert_eq!(scoped.count().unwrap(), 1);
-        assert_eq!(scoped.search("GLOBAL", Some(8)).unwrap().len(), 1);
 
         let second = scoped
             .put(sample_memory("operator", "another global fact"))
@@ -1596,7 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn room_partitions_cannot_cross_read_write_delete_list_count_or_search() {
+    fn room_partitions_cannot_cross_read_write_delete_list_or_count() {
         let mut store = SqliteMemoryStore::open_in_memory().unwrap();
         let owner = room_memory_owner();
         let room_a = room_scope(&store, "room:a");
@@ -1635,14 +1556,6 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![&a.id]
             );
-            assert!(scoped_a
-                .search("beta-room-secret", Some(100))
-                .unwrap()
-                .is_empty());
-            assert!(scoped_a
-                .search("global-only-secret", Some(100))
-                .unwrap()
-                .is_empty());
 
             // Guessed ids in other partitions are not deleted. Reusing the
             // same logical id creates an independent row in Room A; it neither
@@ -1803,7 +1716,6 @@ mod tests {
             assert_eq!(scoped.get(&alice_memory.id).unwrap(), None);
             assert_eq!(scoped.count().unwrap(), 0);
             assert!(scoped.list_page(None, None).unwrap().memories.is_empty());
-            assert!(scoped.search("alice secret", None).unwrap().is_empty());
             scoped.delete(&alice_memory.id, 1_780_000_111).unwrap();
             assert!(matches!(
                 scoped.put(sample_memory("alice", "wrong owner")),
@@ -1894,10 +1806,6 @@ mod tests {
             assert!(matches!(disabled.count(), Err(MemoryError::Disabled)));
             assert!(matches!(
                 disabled.list_page(None, None),
-                Err(MemoryError::Disabled)
-            ));
-            assert!(matches!(
-                disabled.search("baseline", None),
                 Err(MemoryError::Disabled)
             ));
             assert!(matches!(

@@ -596,6 +596,8 @@ class LauncherEnvFileContract(unittest.TestCase):
                               "printf 'federation=%s\\n' \"${OCEAN_FEDERATION_URL-<unset>}\"\n"
                               "printf 'hub_url=%s\\n' \"${OCEAN_LOGIN_HUB_URL-<unset>}\"\n"
                               "printf 'hub_key=%s\\n' \"${OCEAN_LOGIN_HUB_KEY-<unset>}\"\n"
+                              "printf 'bind=%s\\n' \"${OCEAN_BIND-<unset>}\"\n"
+                              "printf 'hosts=%s\\n' \"${OCEAN_ALLOWED_HOSTS-<unset>}\"\n"
                               "printf 'other=%s\\n' \"${OCEAN_YOLO_EXTRA-<unset>}\"\n")
             binary.chmod(0o755)
             run_env = {"HOME": str(home), "PATH": "/usr/bin:/bin",
@@ -611,6 +613,12 @@ class LauncherEnvFileContract(unittest.TestCase):
     def test_mesh_env_supplies_the_peers(self):
         values, _ = self.launch({"mesh.env": (f"# peers\nOCEAN_MESH_PEERS={self.PEERS}\n", 0o600)})
         self.assertEqual(values["peers"], self.PEERS)
+
+    def test_mesh_env_says_where_a_login_hub_listens(self):
+        values, _ = self.launch({"mesh.env": ("OCEAN_BIND=127.0.0.1:4780,192.0.2.1:4780\n"
+                                              "OCEAN_ALLOWED_HOSTS=mini.invalid\n", 0o600)})
+        self.assertEqual(values["bind"], "127.0.0.1:4780,192.0.2.1:4780")
+        self.assertEqual(values["hosts"], "mini.invalid")
 
     def test_a_value_already_set_wins_over_the_file(self):
         values, _ = self.launch({"mesh.env": (f"OCEAN_MESH_PEERS={self.PEERS}\n", 0o600)},
@@ -654,7 +662,7 @@ class LauncherEnvFileContract(unittest.TestCase):
         self.assertEqual(values["other"], "<unset>")
         self.assertEqual(values["hub_url"], "<unset>")
         self.assertEqual(values["hub_key"], "<unset>")
-        self.assertIn("not OCEAN_MESH_PEERS or OCEAN_LOGIN_HUB_URL or OCEAN_LOGIN_HUB_KEY=value", stderr)
+        self.assertIn("not OCEAN_MESH_PEERS, OCEAN_LOGIN_HUB_URL, OCEAN_LOGIN_HUB_KEY, OCEAN_BIND or OCEAN_ALLOWED_HOSTS=value", stderr)
         self.assertIn("not OCEAN_FEDERATION_*=value", stderr)
 
     def test_a_group_writable_mesh_env_is_ignored(self):

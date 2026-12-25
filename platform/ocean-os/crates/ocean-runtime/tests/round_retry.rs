@@ -942,6 +942,27 @@ async fn a_limit_after_a_finished_round_is_waited_out() {
     }
 }
 
+/// The first round of a turn that has waited for its provider counts like a later one:
+/// the network of a computer that wakes up may need a moment.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_goes_on_waits_out_an_outage_at_its_start() {
+    let outage = || (0..4).map(|_| Reply::Unreachable).chain([answer()]);
+    let mut goes_on = turn_of(40);
+    goes_on.goes_on = true;
+    let turn = take(goes_on, None, outage().collect()).await;
+    assert!(turn.run.is_ok() && turn.left == 0, "{:?}", turn.waits);
+    assert_eq!(
+        turn.waits[2..],
+        [
+            "round: connection failed, 30000",
+            "round: connection failed, 60000"
+        ]
+    );
+
+    let turn = take(turn_of(40), None, outage().take(3).collect()).await;
+    turn.error();
+}
+
 /// An outage usually cuts off a reply and then refuses every connection.
 #[tokio::test(start_paused = true)]
 async fn an_outage_after_a_finished_round_is_waited_out() {

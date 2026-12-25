@@ -12,6 +12,7 @@ description = "What a Git repository defines, kept once per file content, and th
 anyhow.workspace = true
 ocean-ast = { path = "../ocean-ast" }
 ocean-core.workspace = true
+ocean-hashline = { path = "../ocean-hashline" }
 ocean-spawn = { path = "../ocean-spawn" }
 rusqlite.workspace = true
 sha2.workspace = true
