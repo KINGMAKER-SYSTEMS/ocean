@@ -271,6 +271,17 @@ fn a_removed_server_takes_its_login_along_unless_another_uses_it() {
     assert!(said.contains("login is forgotten"), "{said}");
     assert_eq!(left(), json!({b: {}}));
 
+    // Also if Ocean refuses the entry, or the other one with this address.
+    fs::write(&logins, json!({a: {}, b: {}}).to_string()).unwrap();
+    let file = home.path().join("ocean.toml");
+    let refused =
+        |name| format!("\n[[mcp.server]]\nname = \"{name}\"\nurl = \"{a}\"\ntimeout_secs = 0\n");
+    fs::write(&file, home.settings() + &refused("one") + &refused("two")).unwrap();
+    home.says(&["remove", "one"]);
+    assert_eq!(left(), json!({a: {}, b: {}}));
+    home.says(&["remove", "two"]);
+    assert_eq!(left(), json!({b: {}}));
+
     // A sign-in may end well just before the daemon hears of the removal.
     let mut home = home;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

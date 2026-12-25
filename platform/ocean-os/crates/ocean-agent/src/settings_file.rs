@@ -4,13 +4,28 @@
 use std::path::Path;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use serde::{de::IntoDeserializer as _, Deserialize as _, Serialize};
+use serde::{
+    de::{DeserializeOwned, IntoDeserializer as _},
+    Deserialize as _, Serialize,
+};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::{
     durable,
     settings::{self, entries, FILE},
 };
+
+/// The entries of a list such as `mcp.server` that fit `T`, also those that Ocean
+/// refuses for something else.
+pub fn read<T: DeserializeOwned>(config_dir: &Path, list: &str) -> Result<Vec<T>> {
+    let text = settings::read(config_dir)?;
+    let document: DocumentMut = std::str::from_utf8(&text)?.parse()?;
+    let list = list.split('.').try_fold(document.as_item(), |item, key| {
+        item.as_table_like()?.get(key)
+    });
+    let values = entries(list).filter_map(plain);
+    Ok(values.filter_map(|value| value.try_into().ok()).collect())
+}
 
 /// Write `entry` into a list such as `mcp.server`, in place of the entry with
 /// the same `name` if there is one. An entry that Ocean could not use, or that
