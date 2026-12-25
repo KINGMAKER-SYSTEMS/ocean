@@ -11,6 +11,7 @@
 //! Scoped event streams reconnect from Last-Event-ID. Synchronized session
 //! replacement restarts the stream strictly after the daemon-issued fence.
 
+mod logins;
 mod owner;
 
 use std::{
@@ -42,6 +43,7 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
+pub use self::logins::{ProviderLogins, SignedOut};
 pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
@@ -100,6 +102,13 @@ pub struct DaemonClient {
     permissions_wanted: Arc<Notify>,
 }
 
+/// Where the settings and the owner's key of this account are.
+pub(super) fn config_dir() -> PathBuf {
+    // A test must not find those of whoever runs it.
+    let config = ocean_providers::default_config_dir().filter(|_| !cfg!(test));
+    config.unwrap_or_else(|| PathBuf::from(".ocean-rs"))
+}
+
 impl DaemonClient {
     pub fn new(base_url: &str) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
@@ -123,14 +132,11 @@ impl DaemonClient {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .build()?;
-        // A test must not find the key of whoever runs it.
-        let config = ocean_providers::default_config_dir().filter(|_| !cfg!(test));
-        let config = config.unwrap_or_else(|| PathBuf::from(".ocean-rs"));
         Ok(Self {
             http,
             turn_http,
             direct,
-            owner_key: config.join(ocean_providers::OPERATOR_KEY_FILE),
+            owner_key: config_dir().join(ocean_providers::OPERATOR_KEY_FILE),
             base: base_url.trim_end_matches('/').to_string(),
             permissions_wanted: Arc::default(),
         })
@@ -671,9 +677,42 @@ impl DaemonClient {
         &self,
         session_id: AgentSessionId,
     ) -> Result<SessionSyncResponse, CompactFailure> {
+        self.synchronize(session_id, &[("limit", SESSION_PAGE)])
+            .await
+    }
+
+    /// What a chat holds that is being opened. While a turn runs in it, the answer
+    /// is not `ok` and has a `window` and no snapshot.
+    pub async fn open_session(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<SessionSyncResponse, CompactFailure> {
+        self.synchronize(session_id, &[("limit", SESSION_PAGE), ("running", "true")])
+            .await
+    }
+
+    /// The messages of a session before the one that `before` names.
+    pub async fn session_page(
+        &self,
+        session_id: AgentSessionId,
+        before: ocean_core::TranscriptCursor,
+    ) -> Result<ocean_core::SessionDetail, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/sessions/{}", self.base, session_id.0))
+            .query(&[("limit", SESSION_PAGE), ("before", &String::from(before))]);
+        self.ask("PageUp", request, "/session").await
+    }
+
+    async fn synchronize(
+        &self,
+        session_id: AgentSessionId,
+        query: &[(&str, &str)],
+    ) -> Result<SessionSyncResponse, CompactFailure> {
         let response = self
             .http
             .get(format!("{}/v1/sessions/{}/sync", self.base, session_id.0))
+            .query(query)
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -689,11 +728,15 @@ impl DaemonClient {
                 message: format!("session sync failed: {error}"),
                 transcript_may_have_changed: true,
             })?;
-        if sync.session_id != session_id.0 {
+        let window = sync.window.as_ref().map(|window| window.id);
+        if sync.session_id != session_id.0 || window.is_some_and(|id| id != session_id.0) {
             return Err(CompactFailure {
                 message: "session sync response named a different session".into(),
                 transcript_may_have_changed: true,
             });
+        }
+        if status == reqwest::StatusCode::CONFLICT && window.is_some() {
+            return Ok(sync);
         }
         if !status.is_success() || !sync.ok {
             return Err(CompactFailure {
@@ -912,15 +955,10 @@ impl DaemonClient {
     pub async fn permission_decision(
         &self,
         permission_id: PermissionId,
-        allow: bool,
+        decision: PermissionDecision,
         by_person: bool,
         decision_token: Option<String>,
     ) -> Result<(), String> {
-        let decision = if allow {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Deny { reason: None }
-        };
         let body = PermissionDecisionRequest {
             permission_id,
             decision,
@@ -1510,6 +1548,8 @@ fn refused_turn(status: reqwest::StatusCode, reason: Option<String>) -> TurnSubm
     })
 }
 
+/// How many messages a chat opens with, and reads back at a time.
+const SESSION_PAGE: &str = "200";
 const UNREADABLE: &str = "could not read the daemon's answer";
 
 fn too_old(command: &str) -> String {
@@ -3963,7 +4003,12 @@ pub(crate) mod tests {
 
         let refused = DaemonClient::new(&format!("http://{address}"))
             .unwrap()
-            .permission_decision(permission_id, true, true, Some("token".into()))
+            .permission_decision(
+                permission_id,
+                PermissionDecision::Allow,
+                true,
+                Some("token".into()),
+            )
             .await;
 
         assert_eq!(refused.unwrap_err(), "A person has to answer this.");

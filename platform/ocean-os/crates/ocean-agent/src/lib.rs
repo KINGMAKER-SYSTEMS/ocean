@@ -1897,9 +1897,9 @@ impl AgentRuntime {
         let turn_budget = effective_max_turns(req.max_turns);
         for round in 0..MAX_STOP_HOOK_CONTINUATIONS {
             let said = self.last_reply(session_id);
-            let Some(reason) = hooks.stop(round > 0, &said).await else {
+            if !hooks.goes_on(round > 0, &said).await {
                 break;
-            };
+            }
             let remaining = turn_budget.saturating_sub(model_rounds);
             if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
                 tracing::info!(
@@ -1915,12 +1915,13 @@ impl AgentRuntime {
             }
             tracing::info!(
                 %session_id,
-                reason_len = reason.len(),
                 remaining_rounds = remaining,
                 "stop hook blocked turn release; continuing session with hook reason"
             );
             let mut follow = req.clone();
-            follow.prompt = reason;
+            // The person has said nothing. The hook's words are in the context of the
+            // hooks, which is a part of the message.
+            follow.prompt = String::new();
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
             follow.max_turns = Some(remaining);
@@ -1969,6 +1970,7 @@ impl AgentRuntime {
                 }
             }
         }
+        self.keep_last_lines(session_id, hooks);
         (
             session_id,
             stdout,
@@ -2432,7 +2434,8 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
         let lease = self.session_operation(id).await;
-        self.sync_session_with_lease(&lease)
+        let synced = self.sync_session_with_lease(&lease, None)?;
+        Ok(synced.map(|(snapshot, _)| snapshot))
     }
 
     /// Persist admission for an existing session before handing off execution.
@@ -2844,15 +2847,22 @@ impl AgentRuntime {
             .unwrap_or(0))
     }
 
-    /// Read a synchronized public snapshot while the caller retains the
-    /// matching operation lease across daemon-side fence capture.
+    /// Read a synchronized public snapshot, and a window of the same state if
+    /// asked, while the caller retains the matching operation lease across
+    /// daemon-side fence capture.
     pub fn sync_session_with_lease(
         &self,
         lease: &SessionOperationLease,
-    ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
-        Ok(session::load_resumable(&self.config_dir, lease.id)?
-            .as_ref()
-            .map(session::session_sync_snapshot))
+        window: Option<SessionWindow>,
+    ) -> anyhow::Result<Option<(ocean_core::SessionSyncSnapshot, Option<SessionDetail>)>> {
+        let session = session::load_resumable(&self.config_dir, lease.id)?;
+        Ok(session.map(|session| {
+            let snapshot = session::session_sync_snapshot(&session);
+            (
+                snapshot,
+                window.map(|window| session::session_window(session, window)),
+            )
+        }))
     }
 
     /// Let a model-written summary stand for the older messages of a session in
@@ -3255,7 +3265,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
-        anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
+        ensure_words(&req, &control)?;
 
         let session_id = req.session_id.unwrap_or_else(SessionId::new_v4);
 
@@ -3428,7 +3438,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
-        anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
+        ensure_words(&req, &control)?;
 
         // Session label for a first-turn (the daemon-supplied pre-composition
         // prompt). Read before `control` is destructured for the toolset below so
@@ -3591,7 +3601,8 @@ impl AgentRuntime {
                 + &hook_context_of(&control)
                 + &session.workspace_line()
         };
-        let skill_hint = if carried.is_none() && !native_cli && control.wants_skill_hints() {
+        let is_asked = carried.is_none() && !req.prompt.is_empty();
+        let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
             let asked = display_title.as_deref().unwrap_or(&req.prompt);
             skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
@@ -3669,6 +3680,10 @@ impl AgentRuntime {
         }
 
         session.mark_request_accepted();
+        if let Some(notice) = control.reroute_notice.clone() {
+            session.add_notice(notice);
+        }
+        keep_hook_lines(&mut session, control.hooks.as_deref());
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -3780,6 +3795,7 @@ impl AgentRuntime {
             requested_model: _,
             requested_provider: _,
             reroute_reason: _,
+            reroute_notice: _,
             steering,
             notices,
             permission_mode: _,
@@ -4032,6 +4048,7 @@ impl AgentRuntime {
         cfg.jobs = jobs.clone();
         cfg.rounds_done = earlier_rounds;
         cfg.tool_hooks = hooks
+            .clone()
             .filter(|hooks| hooks.listen_to_tools())
             .map(|hooks| hooks as _);
         // Without `read` the model could not follow a link into the store.
@@ -4185,6 +4202,20 @@ impl AgentRuntime {
                     session.context =
                         Some(context_record::measured(&request, rules, &snapshot.model));
                 }
+                AgentEvent::AccountSwitched {
+                    provider,
+                    from,
+                    to,
+                    reason,
+                    ..
+                } => {
+                    use ocean_agent_sdk::notices::account_switched;
+                    session.add_notice(account_switched(&provider, &from, &to, &reason));
+                    // The round can still fail, and then nothing else saves it.
+                    if let Err(error) = session::save(&self.config_dir, &session) {
+                        tracing::warn!(%session_id, %error, "a switch of login was not saved");
+                    }
+                }
                 AgentEvent::NativeUsage { usage, .. } => {
                     // A program that used tokens has worked, seen or not.
                     streamed_output |= usage.input + usage.output > 0;
@@ -4270,6 +4301,7 @@ impl AgentRuntime {
                     session.edits.add(&messages, Path::new(&req.cwd));
                     let rows = messages.len();
                     session.messages.extend(messages);
+                    keep_hook_lines(&mut session, hooks.as_deref());
                     session.model_rounds = base_model_rounds.saturating_add(completed_model_rounds);
                     session.updated_ms = ocean_protocol::now_ms();
                     let saved =
@@ -4801,6 +4833,8 @@ pub struct PromptControl {
     /// reroute-created session to the requested ROUTE, not the substitute.
     pub requested_provider: Option<String>,
     pub reroute_reason: Option<String>,
+    /// What the chat says about the last move, until a dispatch has saved it.
+    reroute_notice: Option<String>,
     /// Mid-turn steering inbox for this operator turn (see
     /// `ocean_runtime::AgentConfig::steering`). The daemon owns it: it creates
     /// one per turn, registers it for its steer route, and closes it when the
@@ -4817,6 +4851,22 @@ pub struct PromptControl {
     hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+}
+
+/// A message needs words: those of whoever sent it, or of a hook that makes the turn go
+/// on.
+fn ensure_words(req: &PromptRequest, control: &PromptControl) -> anyhow::Result<()> {
+    let goes_on = control.hooks.as_ref().is_some_and(|hooks| hooks.went_on());
+    let has_words = goes_on || !req.prompt.trim().is_empty();
+    anyhow::ensure!(has_words, "prompt cannot be empty");
+    Ok(())
+}
+
+/// Keep what the chat has shown about hooks since the last save.
+fn keep_hook_lines(session: &mut session::Session, hooks: Option<&step_hooks::StepHooks>) {
+    for line in hooks.into_iter().flat_map(|hooks| hooks.take_lines()) {
+        session.add_notice(line);
+    }
 }
 
 /// What the hooks add to the message that starts a turn.
@@ -5139,6 +5189,7 @@ impl PromptControl {
             requested_model: None,
             requested_provider: None,
             reroute_reason: None,
+            reroute_notice: None,
             steering: None,
             notices: None,
             permission_mode: None,

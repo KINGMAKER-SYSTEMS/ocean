@@ -251,6 +251,7 @@ mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
 mod session_messages;
+mod session_sync;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
 /// Tool servers (MCP) and their states, read-only.
@@ -1004,7 +1005,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
-        .route("/v1/sessions/{id}/sync", get(session_sync))
+        .route("/v1/sessions/{id}/sync", get(session_sync::session_sync))
         .route("/v1/sessions/{id}/changes", get(undo::changes))
         .route("/v1/sessions/{id}/undo", post(undo::undo))
         .route("/v1/sessions/{id}/diff", get(session_inspect::diff))
@@ -5941,70 +5942,6 @@ async fn compact_session(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(fail("internal server error".into())),
-            )
-        }
-    }
-}
-
-/// Refresh-only synchronized public transcript. Fence capture precedes the
-/// lease-protected read; clients replace from the snapshot and replay after the
-/// fence, with typed reset-required recovery if the global ring evicted it.
-async fn session_sync(
-    State(state): State<AppState>,
-    Path(session_id): Path<SessionId>,
-) -> (StatusCode, Json<ocean_core::SessionSyncResponse>) {
-    let lease = match state.runtime.try_session_operation(session_id) {
-        Ok(lease) => lease,
-        Err(_) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ocean_core::SessionSyncResponse {
-                    ok: false,
-                    session_id,
-                    snapshot: None,
-                    fence: None,
-                    error: Some("session has an active operation; try again shortly".into()),
-                }),
-            );
-        }
-    };
-    let fence = state
-        .agent_events
-        .emit_session_fence(AgentSessionId(session_id));
-    let runtime = state.runtime.clone();
-    let read = tokio::task::spawn_blocking(move || runtime.sync_session_with_lease(&lease));
-    match read.await.unwrap_or_else(|error| Err(error.into())) {
-        Ok(Some(snapshot)) => (
-            StatusCode::OK,
-            Json(ocean_core::SessionSyncResponse {
-                ok: true,
-                session_id,
-                snapshot: Some(snapshot),
-                fence: Some(fence),
-                error: None,
-            }),
-        ),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(ocean_core::SessionSyncResponse {
-                ok: false,
-                session_id,
-                snapshot: None,
-                fence: None,
-                error: Some("session not found".into()),
-            }),
-        ),
-        Err(error) => {
-            tracing::warn!(%session_id, error = %error, "session sync failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ocean_core::SessionSyncResponse {
-                    ok: false,
-                    session_id,
-                    snapshot: None,
-                    fence: None,
-                    error: Some("internal server error".into()),
-                }),
             )
         }
     }
@@ -15001,6 +14938,7 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             is_error: None,
+            call: None,
         }
     }
 
@@ -21351,7 +21289,9 @@ esac
         assert_eq!(compact.sync.as_ref().unwrap().session_id, session_id);
         assert!(compact.fence.unwrap().event_id.is_some());
 
-        let (status, Json(sync)) = session_sync(State(state), Path(session_id)).await;
+        let (status, Json(sync)) =
+            session_sync::session_sync(State(state), Path(session_id), Query(Default::default()))
+                .await;
         assert_eq!(status, StatusCode::OK);
         assert!(sync.ok);
         assert_eq!(sync.snapshot.unwrap().session_id, session_id);

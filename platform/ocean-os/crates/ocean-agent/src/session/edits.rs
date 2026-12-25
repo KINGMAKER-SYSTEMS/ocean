@@ -5,8 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use ocean_agent_sdk::turn_notes::is_hook_context;
-
 use super::*;
 
 /// How often the edit tools wrote each file, by its whole path.
@@ -115,26 +113,15 @@ fn edits_in(rows: &[Message]) -> Vec<(String, String)> {
 pub(crate) fn successful_calls(rows: &[Message]) -> Vec<(SessionToolContext, String)> {
     let mut unanswered: HashMap<String, VecDeque<SessionToolContext>> = HashMap::new();
     let mut answered = Vec::new();
-    for message in with_targets(rows).iter() {
-        for row in tool_context_entries(message) {
-            let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
-            if row.kind == "call" {
-                calls.push_back(row);
-            } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
-                answered.push((call, said_by_tool(message)));
-            }
+    for row in with_targets(rows).iter().flat_map(tool_context_entries) {
+        let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
+        if row.kind == "call" {
+            calls.push_back(row);
+        } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
+            answered.push((call, row.text));
         }
     }
     answered
-}
-
-/// The text of a result without what hooks added to it.
-fn said_by_tool(message: &Message) -> String {
-    let Message::ToolResult(result) = message else {
-        return String::new();
-    };
-    let texts = result.content.iter().filter_map(Content::as_text);
-    texts.filter(|text| !is_hook_context(text)).collect()
 }
 
 /// The files a successful call wrote, each with the change as lines of a diff.

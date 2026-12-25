@@ -112,11 +112,29 @@ Permission decisions remain bound to the submitting turn's `decision_token`
 `skip_all` mode; otherwise the daemon rejects it up front rather than hanging on
 a prompt the spoken interface cannot answer.
 
+#### Answer a question
+
+The card in the terminal says what the call does and shows all of it: the whole
+command, or the change as a diff.
+
+- `Ctrl-Y` allows this one call.
+- `Ctrl-R` allows every call of the tool until the run ends. The card offers it only
+  where it counts: not in `manual` mode, not for the launch of a native CLI and not
+  for [calls that need a person](#calls-that-need-a-person).
+- `Ctrl-N` denies it. You can add a sentence, which the agent reads. `Enter` sends
+  the no, and `Esc` goes back to the question.
+
+A yes first moves through a card that is longer than the window. It counts once all
+of the card has been on screen for a second. Your editor offers the same three
+answers, without the sentence.
+
+While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
+
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
-applying a structural edit, and the room tools that stop, answer, land or pause
-AgentsWorld work. For such a call:
+applying a structural edit, the room tools that stop, answer, land or pause AgentsWorld
+work, and any call for which a [hook](HOOKS.md) answers `ask`. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
   full card of the web client, the room card, `ocean prompt` and the question
@@ -127,9 +145,6 @@ AgentsWorld work. For such a call:
   compact card and a parent agent cannot allow it. Without a terminal,
   `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
-
-In the terminal, `Ctrl-Y` first moves through a card that is longer than the
-window, and allows the call once all of it has been on screen for a second.
 
 A client that does not know this rule yet gets `409` with
 `"error": "needs_person"` for its Allow, and the call keeps waiting. Update or
@@ -376,8 +391,8 @@ is in effect.
   failed. So it is while the file is not TOML and has an `on_failure` that the last
   good copy does not have. Correct the file; the next turn starts again.
 
-Hooks and `[[mcp.server]]` entries are read again for each turn, so a change to them
-counts without a restart.
+Hooks and `[[mcp.server]]` entries are read again for each turn, and `[alerts]` for
+each question, so a change to them counts without a restart.
 [Hooks](HOOKS.md) and [Tool servers](#tool-servers-mcp) describe them.
 
 ### Browser backend
@@ -939,13 +954,15 @@ Primary controls:
 
 - `Enter` — submit the chat composer or resume the selected session
 - `Ctrl-J` — insert a composer newline
-- `Ctrl-R` — search prompt history
+- `Ctrl-R` — search prompt history; while a question waits, allow the tool until the run ends
 - `Ctrl-O` — expand/collapse tool drawers
-- `Ctrl-Y` / `Ctrl-N` — allow/deny the approval on screen, or scroll to one that waits
+- `Ctrl-Y` / `Ctrl-N` — [allow/deny](#answer-a-question) the approval on screen, or scroll to one that waits
 - `Tab` — complete an active slash/file picker, otherwise cycle focus
 - bottom navigation buttons — sessions, chat, editor, graph, terminal, files
 - `/new` — start a fresh daemon session in the active project
-- `/models`, `/thinking`, `/login`, `/settings` — runtime controls
+- `/models`, `/thinking`, `/login`, `/logout`, `/settings` — runtime controls
+- `Ctrl-S` in the editor — save; if an agent changed the file meanwhile, Ocean writes
+  nothing and asks: `r` reload, `k` keep yours, `d` show both
 
 Bare `/login` separates **Agent models** from **Voice models**. Agent rows keep
 their existing OAuth/API-key behavior. Voice keys are entered in the same masked
@@ -1202,7 +1219,7 @@ GET    /v1/limits                         what each login's provider last said i
 GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
-GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence
+GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence (409 busy); ?limit=N adds the newest messages with their tool calls as `window`, with &running=true also to the 409
 GET    /v1/sessions/{id}/changes          what each turn changed in the project, newest first
 POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed)
 GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at

@@ -9,9 +9,16 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context};
-use ocean_hooks::payload::{News, Outcome, Payload, Waiting};
+use ocean_agent::Settings;
+use ocean_core::SessionKind;
+use ocean_hooks::{
+    payload::{About, News, Outcome, Payload, Waiting},
+    HookCommand, HookEvent,
+};
 
 const MAX_TITLE: usize = 100;
+/// The arguments of a hook that shows an alert.
+pub(crate) const HOOK_ARGS: [&str; 1] = ["notify"];
 
 /// The program that shows an alert.
 #[cfg(target_os = "macos")]
@@ -51,6 +58,75 @@ pub(crate) fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How the terminal calls somebody who looks away from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub bell: bool,
+    /// The text of a desktop alert, on one line.
+    pub desktop: Option<String>,
+}
+
+/// The chat whose tool waits, as far as the settings of a hook ask.
+#[derive(Debug, Clone)]
+pub struct AskingChat {
+    pub kind: SessionKind,
+    pub cwd: String,
+    /// For how long its turn has run.
+    pub ran_ms: u64,
+}
+
+/// The terminal's call for a tool that waits for a permission, as `[alerts]` in
+/// `ocean.toml` says now.
+///
+/// One question makes one alert. A hook that runs `ocean notify` alerts for every
+/// screen, so there is no call from the terminal when one hears of this question.
+/// `told` is `None` when the alert of a hook would appear on another computer than the
+/// one the person sits at.
+pub fn call_for_permission(
+    config_dir: &Path,
+    title: &str,
+    told: Option<AskingChat>,
+) -> Option<Call> {
+    let config = Settings::load(config_dir).config;
+    let told = told.map(payload_for);
+    let speaks = |hook: &HookCommand| {
+        hook.args == HOOK_ARGS && told.as_ref().is_some_and(|told| hook.wants(told))
+    };
+    let hooks = config.hooks.commands_for(HookEvent::Notification);
+    if hooks.iter().any(speaks) {
+        return None;
+    }
+    let alerts = config.alerts?;
+    let desktop = alerts.desktop.then(|| match one_line(title) {
+        title if title.is_empty() => "Ocean needs you".into(),
+        title => format!("Ocean needs you: {title}"),
+    });
+    (alerts.bell || alerts.desktop).then_some(Call {
+        bell: alerts.bell,
+        desktop,
+    })
+}
+
+/// What the hooks for a question of this chat hear, without what none of them asks for.
+fn payload_for(chat: AskingChat) -> Payload {
+    let news = News::Notification {
+        notification_type: Waiting::PermissionPrompt,
+        duration_ms: chat.ran_ms,
+    };
+    let about = About {
+        cwd: chat.cwd,
+        session_id: String::new(),
+        session_title: String::new(),
+        turn_id: String::new(),
+        client_type: None,
+        kind: chat.kind,
+        agent: None,
+        model: String::new(),
+        permission_mode: None,
+    };
+    Payload::new(news, about)
+}
+
 /// Whether this computer can show an alert.
 pub(crate) fn check() -> anyhow::Result<()> {
     ensure!(
@@ -68,15 +144,21 @@ pub(crate) fn on_path(program: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// One line of ordinary characters.
 fn title(title: &str) -> String {
+    match one_line(title) {
+        line if line.is_empty() => "Ocean".into(),
+        line => line,
+    }
+}
+
+/// One line of ordinary characters.
+fn one_line(title: &str) -> String {
     let words: Vec<_> = title
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect();
     let line = words.join(" ");
     match line.char_indices().nth(MAX_TITLE) {
-        _ if line.is_empty() => "Ocean".into(),
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line,
     }

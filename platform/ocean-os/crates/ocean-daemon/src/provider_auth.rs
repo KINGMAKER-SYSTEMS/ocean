@@ -623,16 +623,22 @@ pub(crate) async fn logout_inner(
     let logout = async move { ocean_oauth::logout(provider, account.as_deref(), auth_file).await };
     let outcome = spawn_logout_with_custody(operation, logout)
         .await
-        .map_err(|_| ApiError::internal("logout_failed").response())?
+        .map_err(|_| logout_failed())?
         .map_err(|_| {
             tracing::warn!(
                 provider = provider.label(),
                 classification = "logout_failed",
                 "provider logout failed"
             );
-            ApiError::internal("logout_failed").response()
+            logout_failed()
         })?;
     Ok((StatusCode::OK, Json(logout_response(provider, &outcome))))
+}
+
+fn logout_failed() -> (StatusCode, Json<Value>) {
+    ApiError::internal("logout_failed")
+        .saying("Ocean could not remove the login from its file.")
+        .response()
 }
 
 fn spawn_logout_with_custody(
@@ -975,6 +981,19 @@ mod tests {
         let (_, value) = body(list_inner(&operator(), &logins, &authed()).await);
         assert_eq!(value["providers"][0]["status"], "signed_out");
         assert_eq!(value["providers"][0]["login"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_login_that_cannot_be_removed_is_said_in_words() {
+        let (_dir, logins) = logins(Some("no JSON"));
+        let (status, value) =
+            body(logout_inner(&operator(), &logins, &authed(), "claude", None).await);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(value["error"], "logout_failed");
+        assert_eq!(
+            value["message"],
+            "Ocean could not remove the login from its file."
+        );
     }
 
     #[tokio::test]

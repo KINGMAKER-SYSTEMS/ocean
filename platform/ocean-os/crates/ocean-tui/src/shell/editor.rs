@@ -5,6 +5,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod on_disk;
+
+pub use on_disk::Conflict;
+
 /// "812 B", "11.3 KiB" or "2.0 MiB".
 pub(crate) fn size_label(bytes: u64) -> String {
     if bytes < 1024 {
@@ -44,15 +48,16 @@ pub struct EditorTab {
     // line(s); a full pass runs once you pause (fixes multi-line constructs).
     needs_full_hl: bool,
     last_edit: Option<Instant>,
+    on_disk: on_disk::OnDisk,
+    /// Why the file could not be saved or read again.
+    pub problem: Option<String>,
+    pub conflict: Option<Conflict>,
 }
 
 impl EditorTab {
     pub fn open(path: PathBuf, hl: &Highlighter) -> std::io::Result<Self> {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err),
-        };
+        let (text, on_disk) = on_disk::read_text(&path)?;
+        let text = text.unwrap_or_default();
         let lines: Vec<String> = if text.is_empty() {
             vec![String::new()]
         } else {
@@ -84,6 +89,9 @@ impl EditorTab {
             git_lines: HashMap::new(),
             needs_full_hl: false,
             last_edit: None,
+            on_disk,
+            problem: None,
+            conflict: None,
         })
     }
 
@@ -114,6 +122,9 @@ impl EditorTab {
             git_lines: HashMap::new(),
             needs_full_hl: false,
             last_edit: None,
+            on_disk: on_disk::OnDisk::default(),
+            problem: None,
+            conflict: None,
         })
     }
 
@@ -204,9 +215,22 @@ impl EditorTab {
         true
     }
 
+    fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// Show another text, with the cursor where it was as far as that is possible.
+    fn set_text(&mut self, text: &str, hl: &Highlighter) {
+        self.lines = text.split('\n').map(str::to_string).collect();
+        let last = self.lines.len() - 1;
+        self.cursor_row = self.cursor_row.min(last);
+        self.scroll = self.scroll.min(last);
+        self.clamp_col();
+        self.rehighlight(hl);
+    }
+
     fn rehighlight(&mut self, hl: &Highlighter) {
-        let text = self.lines.join("\n");
-        self.highlighted = hl.highlight(&text, &self.ext());
+        self.highlighted = hl.highlight(&self.text(), &self.ext());
         self.highlighted.resize(self.lines.len().max(1), Vec::new());
         self.needs_full_hl = false;
     }
@@ -247,12 +271,6 @@ impl EditorTab {
         } else {
             false
         }
-    }
-
-    pub fn save(&mut self) -> std::io::Result<()> {
-        std::fs::write(&self.path, self.lines.join("\n"))?;
-        self.dirty = false;
-        Ok(())
     }
 
     /// Load per-line git gutter marks for this file from `git diff HEAD`.
@@ -518,7 +536,8 @@ mod tests {
         fs::write(&path, text).unwrap();
         let mut tab = EditorTab::open(path.clone(), &Highlighter::new()).unwrap();
 
-        tab.save().unwrap();
+        tab.save();
+        assert_eq!(tab.problem, None);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 

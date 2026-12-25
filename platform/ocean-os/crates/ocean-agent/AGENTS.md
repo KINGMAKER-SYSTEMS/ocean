@@ -669,6 +669,12 @@ transcripts by session id.
   therefore names a message by row and time, and clients send it back unread. Windows that meet repeat nothing, miss
   nothing, and agree on which components are on screen. Verify with
   `cargo test --locked -p ocean-agent --lib session::window`.
+- What a chat tells people about itself is one line in the live chat and the same
+  line when it is read again. `ocean_agent_sdk::notices` words it for both, and
+  `src/session/notices.rs` puts it before the row it belongs to, in windows only.
+  A switch of model or login and what hooks stopped are saved once in `Session.notices`;
+  jobs, summaries and changes that `/rewind` made follow from rows that are saved anyway. Verify with
+  `cargo test --locked -p ocean-agent --lib notice`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
   Legacy `with_tool_allowlist` ignores an empty list and never widens; an
   unknown name in either allowlist refuses the turn.

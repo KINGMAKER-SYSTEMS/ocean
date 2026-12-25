@@ -4,7 +4,10 @@
 
 use std::{
     path::Path,
-    sync::{Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, PoisonError,
+    },
     time::Instant,
 };
 
@@ -63,6 +66,10 @@ pub(crate) struct StepHooks {
     events: Option<UnboundedSender<AgentEvent>>,
     /// The problems that were told already, as runs without a subject and a length.
     known: Mutex<Vec<HookRun>>,
+    /// What everybody was shown and the session does not have yet.
+    lines: Mutex<Vec<String>>,
+    /// A hook did not let the turn stop.
+    went_on: AtomicBool,
 }
 
 fn take<T: Default>(mutex: &Mutex<T>) -> T {
@@ -88,6 +95,8 @@ impl StepHooks {
             log,
             events,
             known: Mutex::default(),
+            lines: Mutex::default(),
+            went_on: AtomicBool::new(false),
         }
     }
 
@@ -166,7 +175,10 @@ impl StepHooks {
         let notice = run
             .notice()
             .filter(|_| is_new || run.result == RunResult::Blocked);
-        if let (Some(message), Some(events)) = (notice, &self.events) {
+        let Some(message) = notice else { return };
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.push(message.clone());
+        if let Some(events) = &self.events {
             let _ = events.send(AgentEvent::HookRan {
                 session_id: Some(self.about.session_id.clone()),
                 hook: run.hook.clone(),
@@ -182,6 +194,12 @@ impl StepHooks {
         if !reports.iter().any(|known| known == report) {
             reports.push(report.to_owned());
         }
+    }
+
+    /// The lines that the session has to keep now, so that the chat has them when it is
+    /// opened again.
+    pub(crate) fn take_lines(&self) -> Vec<String> {
+        take(&self.lines)
     }
 
     /// The reports so far, as lines for the output of the turn.
@@ -237,14 +255,25 @@ impl StepHooks {
         take(&self.context)
     }
 
-    /// What the turn has to go on with, if a hook does not let it stop.
-    pub(crate) async fn stop(&self, active: bool, last_message: &str) -> Option<String> {
+    /// Whether a hook does not let the turn stop. The next message then has its reason.
+    pub(crate) async fn goes_on(&self, active: bool, last_message: &str) -> bool {
         let news = News::Stop {
             stop_hook_active: active,
             last_assistant_message: last_message.to_owned(),
             duration_ms: millis(self.started.elapsed()),
         };
-        self.tell(news).await?.block
+        let Some(reason) = self.tell(news).await.and_then(|verdict| verdict.block) else {
+            return false;
+        };
+        let reason = format!("The turn goes on, because a hook of the owner says:\n{reason}");
+        *self.context.lock().unwrap_or_else(PoisonError::into_inner) = hook_context(&[reason]);
+        self.went_on.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether the turn goes on for a hook, without a word from the person.
+    pub(crate) fn went_on(&self) -> bool {
+        self.went_on.load(Ordering::Relaxed)
     }
 
     /// The call as each file that it changes shows it.
@@ -435,6 +464,23 @@ impl AgentRuntime {
         }
         let notices: Vec<_> = verdict.runs.iter().filter_map(HookRun::notice).collect();
         Ok((verdict.context.join("\n\n"), notices.join("\n")))
+    }
+
+    /// Keep what the last hooks of a turn showed, which has no later message to stand
+    /// before.
+    pub(crate) fn keep_last_lines(&self, id: SessionId, hooks: &StepHooks) {
+        let lines = hooks.take_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let kept = session::load_resumable(&self.config_dir, id).and_then(|session| {
+            let mut session = session.context("the session is gone")?;
+            lines.into_iter().for_each(|line| session.add_notice(line));
+            session::save(&self.config_dir, &session)
+        });
+        if let Err(error) = kept {
+            tracing::warn!(session_id = %id, %error, "a line about a hook was not saved");
+        }
     }
 
     /// The last thing the model said in a chat.

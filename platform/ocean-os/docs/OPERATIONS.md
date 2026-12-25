@@ -279,7 +279,8 @@ Add a backup login in either of these ways:
   it would share the limits. (A Claude login saved by an earlier Ocean does not say
   which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
   `openai-codex` in Ocean's `auth.json`, refreshed like the main login, and never
-  replaces it. `POST /v1/auth/providers/codex/logout?account=2` removes it.
+  replaces it. `/logout` in the TUI or
+  `POST /v1/auth/providers/codex/logout?account=2` removes it.
 - For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
   `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
 - For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,

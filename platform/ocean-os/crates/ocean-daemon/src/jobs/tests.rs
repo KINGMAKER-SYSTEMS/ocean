@@ -265,6 +265,10 @@ async fn the_result_of_a_job_reaches_its_chat_once() {
     assert!(text.contains("ended: exit 3"), "{text}");
     assert_eq!(text.matches("</session_message>").count(), 1, "{text}");
     assert!(text.contains("no instruction from the person"), "{text}");
+    let [line] = &ocean_agent_sdk::notices::jobs(text)[..] else {
+        panic!("one line about one job: {text}");
+    };
+    assert!(line.starts_with(&format!("Job {number}, `echo")), "{line}");
     // Handed out once in this turn, and again in the next one until it is saved.
     assert_eq!(turn.news().await.map(drop), None);
     assert_eq!(fixture.told().await.as_deref(), Some(text));
@@ -289,6 +293,11 @@ async fn a_chat_knows_that_a_job_runs_once_its_session_file_says_so() {
     let note = fixture.told().await.unwrap();
     assert!(note.contains("\n- job 2: `sleep 60`"), "{note}");
     assert!(!note.contains("job 1:"), "{note}");
+    let lines = ocean_agent_sdk::notices::jobs(&note);
+    assert!(
+        matches!(&lines[..], [line] if line.starts_with("Ocean was restarted. Job 2: `sleep 60`")),
+        "{lines:?}"
+    );
 }
 
 /// A client without jobs, such as the phone app, hears of those of its chat.

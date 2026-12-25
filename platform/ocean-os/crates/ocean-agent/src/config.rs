@@ -70,6 +70,9 @@ pub struct DaemonConfig {
     /// `None` → no model names a chat. A file without the table gets the default
     /// one, which lets it.
     pub titles: Option<TitlesSection>,
+    /// `None` → the terminal is quiet, because the table is broken. The daemon
+    /// itself does not use it.
+    pub alerts: Option<AlertsSection>,
 }
 
 /// The `[github]` table.
@@ -92,6 +95,25 @@ pub struct TitlesSection {
 impl Default for TitlesSection {
     fn default() -> Self {
         Self { automatic: true }
+    }
+}
+
+/// The `[alerts]` table: how the terminal calls somebody who looks away while a
+/// call waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsSection {
+    pub bell: bool,
+    /// An alert of the desktop, in the terminals that can show one.
+    pub desktop: bool,
+}
+
+impl Default for AlertsSection {
+    fn default() -> Self {
+        Self {
+            bell: true,
+            desktop: true,
+        }
     }
 }
 

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::{DaemonClient, TURN_LIMIT};
 
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
 /// The daemon runs `tailscale` up to four times, for at most 20 seconds each.
 const ACCESS_LIMIT: Duration = Duration::from_secs(90);
 
@@ -160,7 +160,7 @@ impl DaemonClient {
         }
     }
 
-    async fn ask_owner<T: DeserializeOwned>(
+    pub(super) async fn ask_owner<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,

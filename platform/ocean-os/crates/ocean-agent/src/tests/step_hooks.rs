@@ -148,6 +148,17 @@ impl Fixture {
         texts.concat()
     }
 
+    /// Who says what in the chat when it is opened again.
+    fn shown(&self, session_id: Option<SessionId>) -> Vec<(String, String)> {
+        let session = session::load(&self.runtime.config_dir, session_id.unwrap()).unwrap();
+        let all = session::SessionWindow {
+            limit: Some(99),
+            ..Default::default()
+        };
+        let rows = session::session_window(session, all).transcript.into_iter();
+        rows.map(|row| (row.role, row.text)).collect()
+    }
+
     /// An entry that writes what it is told as one line of the file `told`.
     fn listener(&self, event: &str) -> String {
         let told = self.folder.path().join("told");
@@ -325,7 +336,8 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
     let response = fixture.prompt("go", None).await;
     assert!(response.ok, "{}", response.stderr);
     assert_eq!(response.model_rounds, 5);
-    assert!(fixture.last_message().ends_with("test it"));
+    let wants = "because a hook of the owner says:\ntest it\n[end hook context]";
+    assert!(fixture.last_message().contains(wants));
     let stops = std::fs::read_to_string(fixture.project().join("stops")).unwrap();
     let stops: Vec<Value> = serde_json::Deserializer::from_str(&stops)
         .into_iter()
@@ -334,6 +346,41 @@ async fn a_stop_hook_sends_the_model_back_four_times_at_most() {
     let active: Vec<_> = stops.iter().map(|stop| &stop["stop_hook_active"]).collect();
     assert_eq!(active, [false, true, true, true]);
     assert_eq!(stops[0]["last_assistant_message"], "Done.");
+
+    // The chat shows what it showed live, and no words that the person did not write.
+    let shown = fixture.shown(response.session_id);
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|(role, text)| (&**role, &**text))
+        .collect();
+    let round = [
+        ("user", ""),
+        ("notice", "Hook `Stop#1` asked the model to go on"),
+        ("assistant", "Done."),
+    ];
+    let expected = [
+        &[("user", "go"), ("assistant", "Done.")][..],
+        &round.repeat(4),
+    ]
+    .concat();
+    assert_eq!(shown, expected);
+    let session = session::load(&fixture.runtime.config_dir, response.session_id.unwrap());
+    let messages = session.unwrap().messages;
+    let requests = messages
+        .iter()
+        .filter(|message| session::is_request(message));
+    assert_eq!(requests.count(), 1);
+}
+
+#[tokio::test]
+async fn the_chat_keeps_a_line_that_comes_after_its_last_message() {
+    let settings = "[[hooks.Stop]]\ncommand = 'false'\n";
+    let fixture = Fixture::new(settings, vec![vec![Content::text("Done.")]]);
+    let response = fixture.prompt("go", None).await;
+    let shown = fixture.shown(response.session_id);
+    let (role, line) = shown.last().unwrap();
+    assert_eq!(role, "notice");
+    assert!(line.starts_with("Hook `Stop#1` for Stop failed"), "{line}");
 }
 
 #[tokio::test]
@@ -688,6 +735,11 @@ async fn a_hook_that_stops_something_or_fails_shows_one_line_and_every_run_is_ke
             blocked,
         ]
     );
+    let again = fixture.shown(response.session_id).into_iter();
+    let again = again.filter(|(role, _)| role == "notice");
+    let again: Vec<_> = again.map(|(_, line)| line).collect();
+    let live: Vec<_> = shown.iter().map(|(_, _, line)| *line).collect();
+    assert_eq!(again, live);
 
     let hooks = fixture.runtime.hooks().await;
     let names: Vec<_> = hooks.hooks.iter().map(|hook| &*hook.name).collect();

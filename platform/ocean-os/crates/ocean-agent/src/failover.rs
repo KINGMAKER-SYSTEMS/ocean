@@ -162,6 +162,9 @@ impl AgentRuntime {
             state = next;
         };
 
+        // A continuation is no further move, and the chat has the line of this one.
+        control.reroute_notice = None;
+
         // The turn is complete and saved, and its session still belongs to it, so what
         // a `Stop` hook adds is a part of the same turn.
         Ok(self
@@ -189,11 +192,15 @@ impl PromptControl {
             (Some(model), Some(provider)) => (model.clone(), provider.clone()),
             _ => (from.model.clone(), from.provider.as_str().to_string()),
         };
+        let requested = reroute_event_route(&model, &provider, &to.model);
+        let effective = reroute_event_route(&to.model, to.provider.as_str(), &model);
+        let notice = ocean_agent_sdk::notices::model_rerouted(&requested, &effective, reason);
+        self.reroute_notice = Some(notice);
         if let Some(sink) = &self.event_sink {
             let _ = sink.send(AgentEvent::ModelRerouted {
                 session_id: session_id.map(|id| id.to_string()),
-                requested: reroute_event_route(&model, &provider, &to.model),
-                effective: reroute_event_route(&to.model, to.provider.as_str(), &model),
+                requested,
+                effective,
                 reason: reason.to_string(),
             });
         }

@@ -241,6 +241,49 @@ async fn a_refused_round_goes_to_the_third_route_with_the_finished_ones() {
     assert!(private(5, "anthropic") && !private(5, "deepseek"));
 }
 
+/// The chat says once that the turn moved, however often a Stop hook sends the
+/// model on, as the clients heard it once.
+#[tokio::test]
+async fn a_move_is_said_once_when_stop_hooks_go_on() {
+    let turn = Turn::new(vec![
+        refused("deepseek", 429, SPENT),
+        said("glm", "Done."),
+        said("glm", "Again."),
+        said("glm", "Again."),
+        said("glm", "Again."),
+        said("glm", "Again."),
+    ]);
+    let hook = turn.home.path().join("hook.sh");
+    std::fs::write(
+        &hook,
+        "cat >/dev/null\nprintf '{\"decision\":\"block\",\"reason\":\"go on\"}\\n'\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&turn.runtime.config_dir).unwrap();
+    write_stop_hook(&turn.runtime.config_dir, &hook, &[]);
+
+    let (response, moves) = turn.run(PromptControl::yolo(true)).await;
+    assert!(response.ok, "{}", response.stderr);
+    assert_eq!(moves.len(), 1);
+    let window = session::SessionWindow {
+        limit: Some(99),
+        ..Default::default()
+    };
+    let shown = session::session_window(turn.session(), window).transcript;
+    let texts = |role: &str| -> Vec<&str> {
+        let rows = shown.iter().filter(|row| row.role == role);
+        let texts = rows.map(|row| row.text.as_str());
+        texts.filter(|text| !text.is_empty()).collect()
+    };
+    let said = "deepseek-v4-pro: usage limit reached. The turn goes on with glm-5.4";
+    let hook = "Hook `Stop#1` asked the model to go on";
+    assert_eq!(
+        texts(ocean_core::NOTICE_ROLE),
+        [said, hook, hook, hook, hook]
+    );
+    assert_eq!(texts("user"), ["the task"]);
+}
+
 /// Hands out one note for each question, and keeps those that it hears were saved.
 struct Jobs {
     notes: Mutex<VecDeque<Option<&'static str>>>,
