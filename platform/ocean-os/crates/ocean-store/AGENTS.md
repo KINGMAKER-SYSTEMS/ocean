@@ -193,6 +193,9 @@ transaction; top-level scheduled output still enforces the daily post cap.
 that a restore brings back, so a new file or database of the config folder belongs
 there, unless it holds logins or keys, opens a door or can be made again. What stays
 out is named in the table of `docs/OPERATIONS.md`. The daemon's `copies.rs` says when to copy.
+A restore names and skips what it does not know, but Oceans from before
+25 December 2026 refuse the whole copy. So a new item waits until none of those is
+in use; `needs-you-seen.json` does.
 
 - A copy exists only after its final rename, and nothing changes it afterwards:
   a file that did not change is one hard-linked file in many copies.
