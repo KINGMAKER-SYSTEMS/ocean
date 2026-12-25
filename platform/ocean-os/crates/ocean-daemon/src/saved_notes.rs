@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use ocean_agent::{AgentRuntime, MemoryError, WorkOutcome};
+use ocean_agent::{AgentRuntime, FolderError, MemoryError, WorkOutcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -66,14 +66,6 @@ pub(super) async fn save(
 ) -> Answer {
     operator(&state, &headers)?;
     let NewNote { text, cwd } = fields(body)?;
-    // The note of a mistyped folder would count everywhere.
-    if cwd
-        .as_ref()
-        .is_some_and(|cwd| !cwd.is_absolute() || !cwd.is_dir())
-    {
-        return Err(ApiError::bad_request("folder_not_found")
-            .saying("Nothing is saved: Ocean does not find that folder on its computer."));
-    }
     let saved = with_notes(state, move |runtime| {
         runtime.save_memory(&text, cwd.as_deref())
     });
@@ -135,6 +127,17 @@ async fn with_notes<T: Send + 'static>(
 }
 
 fn refusal(error: anyhow::Error) -> ApiError {
+    match error.downcast_ref::<FolderError>() {
+        Some(FolderError::NotFound) => {
+            return ApiError::bad_request("folder_not_found")
+                .saying("Nothing is saved: Ocean does not find that folder on its computer.");
+        }
+        Some(FolderError::NoAnswer) => {
+            return ApiError::service_unavailable("folder_does_not_answer")
+                .saying("Nothing is saved: the disk with that folder does not answer.");
+        }
+        None => {}
+    }
     match error.downcast_ref::<MemoryError>() {
         Some(MemoryError::NotFound) => {
             ApiError::not_found("note_not_found").saying("This note is gone already.")

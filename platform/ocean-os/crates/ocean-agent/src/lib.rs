@@ -103,7 +103,7 @@ pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
 #[cfg(any(test, feature = "test-observe"))]
 pub use git_project::dead_disk;
-pub use git_project::Folder;
+pub use git_project::{Folder, FolderError};
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -3645,10 +3645,15 @@ impl AgentRuntime {
         } else {
             None
         };
+        let note_chat = notes::NoteChat {
+            session_id,
+            client: req.client_type.clone(),
+            root: session.workspace_root.clone(),
+            disk: self.git_projects.clone(),
+        };
         let note_hint = match (&saved_notes, &self.memory_factory) {
             (Some(reach), Some(store)) if session.messages.is_empty() && control.may_recall() => {
-                let (root, client) = (session.workspace_root.clone(), req.client_type.as_deref());
-                notes::tell(store, reach, root, client, asked).await
+                notes::tell(store, reach, &note_chat, asked).await
             }
             _ => None,
         };
@@ -3890,11 +3895,6 @@ impl AgentRuntime {
                 tools.push(tool);
             }
         }
-        let note_chat = notes::NoteChat {
-            session_id,
-            client: req.client_type.clone(),
-            root: session.workspace_root.clone(),
-        };
         let has_notes = saved_notes.is_some();
         let is_job = undo::is_factory(&session, &req.cwd);
         if let (Some(store), PromptMemory::Operator) = (&self.memory_factory, &memory) {
