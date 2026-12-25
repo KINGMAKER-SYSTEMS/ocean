@@ -349,7 +349,9 @@ provider, the two account labels, the reason and when the refused login is
 expected back, and a daemon log line. `GET /v1/auth/providers` lists every
 login and whether it is ready, resting or rejected. Failover only uses the logins in this
 daemon's own provider setup. `OCEAN_CODEX_BASE_URL` points the Codex route at
-another server, for a local stand-in when testing this.
+another server, for a local stand-in when testing this; `OCEAN_ANTHROPIC_BASE_URL`
+(for both Claude logins), `OCEAN_GOOGLE_BASE_URL` and `OCEAN_DEEPSEEK_BASE_URL` do so
+for Claude, Gemini and DeepSeek.
 
 ### Login hub
 

@@ -8,6 +8,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Computer-control parts for Ocean OS: the command lines a model writes to act on a screen"
 
+[package.metadata]
+# `cargo xtask unused` says it, for as long as no program has this package.
+unused = "computer use on a Mac will call it"
+
 [lints.rust]
 warnings = "deny"
 

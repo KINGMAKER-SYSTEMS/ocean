@@ -1,0 +1,15 @@
+{
+  "fix": "#1047",
+  "fault": "A turn ignored the step limit that its sender gave, and did not say when it hit one.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"turn": {"max_turns": 3}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo one"}}]}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo two"}}]}},
+    {"reply": "Both ran."},
+    {"event": {"type": "turn_finished", "status": "completed", "stop_reason": "max_turns", "model_rounds": 3}}
+  ],
+  "test": ["true"]
+}

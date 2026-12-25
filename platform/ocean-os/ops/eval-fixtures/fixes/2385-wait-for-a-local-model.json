@@ -1,0 +1,11 @@
+{
+  "fix": "#2385",
+  "fault": "While a local model loaded or worked for somebody else, a chat only seemed to hang.",
+  "prompt": "Do the task.",
+  "model": "openai-compatible/local",
+  "steps": [
+    {"reply": {"text": "Done.", "delay": 0.5}},
+    {"event": {"type": "provider_waiting"}}
+  ],
+  "test": ["true"]
+}

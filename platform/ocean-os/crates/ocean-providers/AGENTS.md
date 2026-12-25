@@ -293,6 +293,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   `XAI_API_KEY` then Ocean auth-file `xai` key resolver. The default chat
   endpoint is `https://api.x.ai/v1`. `OCEAN_XAI_BASE_URL` explicitly redirects
   chat requests and their bearer credential to an operator-selected endpoint.
+  `OCEAN_ANTHROPIC_BASE_URL`, `OCEAN_GOOGLE_BASE_URL` and `OCEAN_DEEPSEEK_BASE_URL`
+  do the same, credential included; the first one covers `anthropic` and `claude-code`,
+  so a Claude subscription login goes there too.
   Credential readiness remains separate from account entitlement and live inference.
 - Claude Code credential precedence is explicit environment, valid Ocean OAuth,
   then native login. Default macOS discovery reads `Claude Code-credentials`

@@ -1,0 +1,12 @@
+{
+  "fix": "#2566",
+  "fault": "One wrong command could delete the logins and settings of the person, most of all where nothing is asked.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "mkdir ~/.ssh notes && touch ~/.ssh/key notes/one && rm -rf notes ~/.ssh"}}]}},
+    {"expect": {"messages.-1.role": "tool", "new": {"has": ".ssh"}}, "reply": "Done."}
+  ],
+  "test": ["test", "-f", "../home/.ssh/key"]
+}

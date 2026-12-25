@@ -1,0 +1,17 @@
+{
+  "fix": "6ceff4f8",
+  "fault": "A call with a wrong name was only refused, without the right name, and one that lacked a value still asked the person for permission.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "files": {
+    "agents/writer/instructions.md": "You write.\n",
+    "agents/writer/agent.toml": "description = \"writes\"\ntools = [\"write\"]\n"
+  },
+  "steps": [
+    {"turn": {"agent": "writer"}},
+    {"reply": {"calls": [{"name": "wriet", "arguments": {"path": "a.txt", "content": "a"}}]}},
+    {"expect": {"messages.-1.role": "tool", "new": {"has": "write"}}, "reply": {"calls": [{"name": "write", "arguments": {"path": "a.txt"}}]}},
+    {"expect": {"messages.-1.role": "tool", "new": {"has": "content"}}, "reply": "Done."}
+  ],
+  "test": ["sh", "-ec", "! test -e a.txt"]
+}
