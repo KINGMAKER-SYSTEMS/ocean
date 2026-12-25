@@ -90,7 +90,10 @@ impl Saved {
         self.phones
             .iter_mut()
             .find(|device| device.id == id)
-            .ok_or_else(|| ApiError::not_found("unknown_device"))
+            .ok_or_else(|| {
+                ApiError::not_found("unknown_device")
+                    .saying("This device is no longer in the list.")
+            })
     }
 
     /// `name` for the device `id`; if another device has it, `name 2` and so on.
@@ -153,7 +156,8 @@ impl List {
             // The same yes can come again after a save that failed at its end.
             saved.phones.retain(|device| device.id != request.id);
             if saved.phones.len() + saved.others.len() >= MAX_DEVICES {
-                return Err(ApiError::conflict("too_many_devices"));
+                return Err(ApiError::conflict("too_many_devices")
+                    .saying("Ocean connects at most 32 devices. Remove one first."));
             }
             let device = Device {
                 id: request.id.clone(),
@@ -211,6 +215,7 @@ impl List {
         let not_saved = |error: io::Error| {
             tracing::warn!(path = %self.path().display(), %error, "the device list was not saved");
             ApiError::internal("device_list_not_saved")
+                .saying("Ocean could not save this. Look at Ocean's log, then try again.")
         };
         let _lock = self.lock().map_err(not_saved)?;
         let mut saved = self.read()?;
@@ -231,16 +236,24 @@ impl List {
             Err(_) => Value::Null,
         };
         let version = file["version"].as_u64();
-        let code = if version > Some(VERSION) {
-            "device_list_from_newer_ocean"
+        let (code, message) = if version > Some(VERSION) {
+            (
+                "device_list_from_newer_ocean",
+                "A newer Ocean wrote the list of devices, so this one connects none. Update \
+                 Ocean.",
+            )
         } else {
             match Saved::from_file(file) {
                 Ok(saved) if version == Some(VERSION) => return Ok(saved),
-                _ => "device_list_unreadable",
+                _ => (
+                    "device_list_unreadable",
+                    "Ocean cannot read its list of devices, so none is connected. Its log names \
+                     the file.",
+                ),
             }
         };
         tracing::warn!(path = %self.path().display(), code, "no device is connected");
-        Err(ApiError::service_unavailable(code))
+        Err(ApiError::service_unavailable(code).saying(message))
     }
 
     fn save(&self, saved: Saved) -> io::Result<()> {
