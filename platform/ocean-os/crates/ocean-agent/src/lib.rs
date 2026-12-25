@@ -1897,9 +1897,9 @@ impl AgentRuntime {
         let turn_budget = effective_max_turns(req.max_turns);
         for round in 0..MAX_STOP_HOOK_CONTINUATIONS {
             let said = self.last_reply(session_id);
-            let Some(reason) = hooks.stop(round > 0, &said).await else {
+            if !hooks.goes_on(round > 0, &said).await {
                 break;
-            };
+            }
             let remaining = turn_budget.saturating_sub(model_rounds);
             if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
                 tracing::info!(
@@ -1915,12 +1915,13 @@ impl AgentRuntime {
             }
             tracing::info!(
                 %session_id,
-                reason_len = reason.len(),
                 remaining_rounds = remaining,
                 "stop hook blocked turn release; continuing session with hook reason"
             );
             let mut follow = req.clone();
-            follow.prompt = reason;
+            // The person has said nothing. The hook's words are in the context of the
+            // hooks, which is a part of the message.
+            follow.prompt = String::new();
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
             follow.max_turns = Some(remaining);
@@ -1967,6 +1968,17 @@ impl AgentRuntime {
                     stderr.push_str(&format!("stop-hook continuation failed: {e}\n"));
                     break;
                 }
+            }
+        }
+        // What the last hooks showed has no later message to stand before.
+        let lines = hooks.take_lines();
+        if !lines.is_empty() {
+            let kept = session::load(&self.config_dir, session_id).and_then(|mut session| {
+                lines.into_iter().for_each(|line| session.add_notice(line));
+                session::save(&self.config_dir, &session)
+            });
+            if let Err(error) = kept {
+                tracing::warn!(%session_id, %error, "a line about a hook was not saved");
             }
         }
         (
@@ -3263,7 +3275,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
-        anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
+        ensure_words(&req, &control)?;
 
         let session_id = req.session_id.unwrap_or_else(SessionId::new_v4);
 
@@ -3436,7 +3448,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
-        anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
+        ensure_words(&req, &control)?;
 
         // Session label for a first-turn (the daemon-supplied pre-composition
         // prompt). Read before `control` is destructured for the toolset below so
@@ -3599,7 +3611,8 @@ impl AgentRuntime {
                 + &hook_context_of(&control)
                 + &session.workspace_line()
         };
-        let skill_hint = if carried.is_none() && !native_cli && control.wants_skill_hints() {
+        let is_asked = carried.is_none() && !req.prompt.is_empty();
+        let skill_hint = if is_asked && !native_cli && control.wants_skill_hints() {
             let client = req.client_type.as_deref();
             let asked = display_title.as_deref().unwrap_or(&req.prompt);
             skills::hint(&self.config_dir, &req.cwd, client, asked, &session).await
@@ -3680,6 +3693,7 @@ impl AgentRuntime {
         if let Some(notice) = control.reroute_notice.clone() {
             session.add_notice(notice);
         }
+        keep_hook_lines(&mut session, control.hooks.as_deref());
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -4044,6 +4058,7 @@ impl AgentRuntime {
         cfg.jobs = jobs.clone();
         cfg.rounds_done = earlier_rounds;
         cfg.tool_hooks = hooks
+            .clone()
             .filter(|hooks| hooks.listen_to_tools())
             .map(|hooks| hooks as _);
         // Without `read` the model could not follow a link into the store.
@@ -4296,6 +4311,7 @@ impl AgentRuntime {
                     session.edits.add(&messages, Path::new(&req.cwd));
                     let rows = messages.len();
                     session.messages.extend(messages);
+                    keep_hook_lines(&mut session, hooks.as_deref());
                     session.model_rounds = base_model_rounds.saturating_add(completed_model_rounds);
                     session.updated_ms = ocean_protocol::now_ms();
                     let saved =
@@ -4845,6 +4861,22 @@ pub struct PromptControl {
     hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+}
+
+/// A message needs words: those of whoever sent it, or of a hook that makes the turn go
+/// on.
+fn ensure_words(req: &PromptRequest, control: &PromptControl) -> anyhow::Result<()> {
+    let goes_on = control.hooks.as_ref().is_some_and(|hooks| hooks.went_on());
+    let has_words = goes_on || !req.prompt.trim().is_empty();
+    anyhow::ensure!(has_words, "prompt cannot be empty");
+    Ok(())
+}
+
+/// Keep what the chat has shown about hooks since the last save.
+fn keep_hook_lines(session: &mut session::Session, hooks: Option<&step_hooks::StepHooks>) {
+    for line in hooks.into_iter().flat_map(|hooks| hooks.take_lines()) {
+        session.add_notice(line);
+    }
 }
 
 /// What the hooks add to the message that starts a turn.

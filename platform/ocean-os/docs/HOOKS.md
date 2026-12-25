@@ -144,7 +144,9 @@ works here and not there, compare the `PATH`: an absolute path as `command` alwa
 
 In the terminal, in the web app and in editors, a line in the chat says when a hook
 stopped something or failed. It names the hook, not what the hook printed. The same failure
-is told once per turn. A `PreCompact` hook has its line below the finished summary.
+is told once per turn. The line is there again when the chat is opened again. A `PreCompact`
+hook has its line below the finished summary, and a message that a hook stopped has it in the
+failure of its turn, both only once.
 
 `ocean hooks log` shows the last 200 runs since the daemon started, the newest at the end:
 
@@ -385,7 +387,8 @@ unless it says `native = "allow"`.
 ## `Stop`
 
 A `Stop` hook keeps the model at work: its reason is the next message of the turn. So is
-its `additionalContext`.
+its `additionalContext`. The message says that a hook wants it, and the chat shows only the
+line that the hook asked the model to go on.
 
 ```json
 {"decision": "block", "reason": "Run the tests first."}

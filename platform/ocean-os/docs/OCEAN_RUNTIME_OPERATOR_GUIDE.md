@@ -133,8 +133,8 @@ While you look away, the terminal [calls you](HOOKS.md#the-terminals-own-alert).
 #### Calls that need a person
 
 A few calls wait for a person who saw what they would do, in every approval mode:
-applying a structural edit, and the room tools that stop, answer, land or pause
-AgentsWorld work. For such a call:
+applying a structural edit, the room tools that stop, answer, land or pause AgentsWorld
+work, and any call for which a [hook](HOOKS.md) answers `ask`. For such a call:
 
 - Every screen that can allow it shows all of its fields: the terminal card, the
   full card of the web client, the room card, `ocean prompt` and the question
@@ -145,7 +145,6 @@ AgentsWorld work. For such a call:
   compact card and a parent agent cannot allow it. Without a terminal,
   `ocean prompt` denies it at once.
 - It is denied when nobody answers within ten minutes.
-
 
 A client that does not know this rule yet gets `409` with
 `"error": "needs_person"` for its Allow, and the call keeps waiting. Update or

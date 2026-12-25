@@ -1106,8 +1106,8 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>
 
 /// Whether a person asked for this, as far as the latest request goes that a
 /// handover, a compaction and a hide step repeat. Advice from the runtime, the
-/// notice of an earlier compaction and the daemon's continuation of a turn are no
-/// requests, except a continuation that holds the only copy of one.
+/// notice of an earlier compaction, the daemon's continuation of a turn and that of a
+/// hook are no requests, except a continuation that holds the only copy of one.
 pub(crate) fn is_request(message: &Message) -> bool {
     let Message::User { content, .. } = message else {
         return false;
@@ -1115,8 +1115,10 @@ pub(crate) fn is_request(message: &Message) -> bool {
     let text = content.first().and_then(Content::as_text);
     let text = text.unwrap_or_default();
     let asked = strip_injected_turn_prep(text);
+    let shows = |part: &Content| matches!(part, Content::Image { .. });
     !message.is_runtime_note()
         && text != COMPACTED_NOTICE
+        && (!asked.trim().is_empty() || content.iter().any(shows))
         && (!asked.starts_with(CONTINUATION_MARKER) || asked.contains(CONTINUATION_IN_FULL))
 }
 

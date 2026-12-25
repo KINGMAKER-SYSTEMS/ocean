@@ -270,12 +270,18 @@ async fn a_move_is_said_once_when_stop_hooks_go_on() {
         ..Default::default()
     };
     let shown = session::session_window(turn.session(), window).transcript;
-    let notices = shown
-        .iter()
-        .filter(|row| row.role == ocean_core::NOTICE_ROLE);
-    let notices: Vec<_> = notices.map(|row| row.text.as_str()).collect();
+    let texts = |role: &str| -> Vec<&str> {
+        let rows = shown.iter().filter(|row| row.role == role);
+        let texts = rows.map(|row| row.text.as_str());
+        texts.filter(|text| !text.is_empty()).collect()
+    };
     let said = "deepseek-v4-pro: usage limit reached. The turn goes on with glm-5.4";
-    assert_eq!(notices, [said]);
+    let hook = "Hook `Stop#1` asked the model to go on";
+    assert_eq!(
+        texts(ocean_core::NOTICE_ROLE),
+        [said, hook, hook, hook, hook]
+    );
+    assert_eq!(texts("user"), ["the task"]);
 }
 
 /// Hands out one note for each question, and keeps those that it hears were saved.

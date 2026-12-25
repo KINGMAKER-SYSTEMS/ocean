@@ -241,23 +241,38 @@ fn takes_labels(old: &Path, new: &fs::File) -> io::Result<bool> {
     Ok(result == 0)
 }
 
-/// Whether `new` has the access list and other labels of the file at `old`. Only the
-/// system itself puts any on a new file.
+/// Whether `new` has the access list and other labels of the file at `old`. The system
+/// puts some on every new file, such as those that the folder hands down.
 #[cfg(target_os = "linux")]
 fn takes_labels(old: &Path, new: &fs::File) -> io::Result<bool> {
-    use std::os::fd::AsRawFd as _;
-    let names = |file: &fs::File| {
-        let mut names = vec![0u8; 64 * 1024];
-        // SAFETY: the buffer is as long as the call is told.
-        let length =
-            unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+    use std::{collections::BTreeMap, ffi::CString, os::fd::AsRawFd as _};
+    /// More than the system lets a file have, of names and of one value.
+    const MOST: usize = 64 * 1024;
+    let read = |call: &dyn Fn(*mut libc::c_void, usize) -> isize| {
+        let mut bytes = vec![0u8; MOST];
+        let length = call(bytes.as_mut_ptr().cast(), bytes.len());
         // A file system without labels refuses the question.
-        names.truncate(usize::try_from(length).unwrap_or(0));
-        let mut names: Vec<_> = names.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect();
-        names.sort();
-        names
+        bytes.truncate(usize::try_from(length).unwrap_or(0));
+        bytes
     };
-    Ok(names(&fs::File::open(old)?) == names(new))
+    let labels = |file: &fs::File| -> BTreeMap<CString, Vec<u8>> {
+        let file = file.as_raw_fd();
+        // SAFETY: the buffer is as long as the call is told.
+        let names = read(&|bytes, length| unsafe { libc::flistxattr(file, bytes.cast(), length) });
+        let names = names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty());
+        let labels = names.filter_map(|name| {
+            let name = CString::new(name).ok()?;
+            // SAFETY: the same, and the name ends with a zero.
+            let value = read(&|bytes, length| unsafe {
+                libc::fgetxattr(file, name.as_ptr(), bytes, length)
+            });
+            Some((name, value))
+        });
+        labels.collect()
+    };
+    Ok(labels(&fs::File::open(old)?) == labels(new))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

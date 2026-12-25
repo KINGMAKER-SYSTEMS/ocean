@@ -8426,6 +8426,17 @@ fn turns_from_session_transcript(
                 });
                 turns.push(turn);
             }
+            // A line that the chat says about itself, as it was live.
+            "notice" => match turns.last_mut() {
+                Some(turn) if turn.role == Role::Assistant => {
+                    turn.blocks.push(Block::Notice(entry.text));
+                }
+                _ => {
+                    let mut turn = Turn::assistant(format!("snapshot-notice-{}", turns.len()));
+                    turn.blocks.push(Block::Notice(entry.text));
+                    turns.push(turn);
+                }
+            },
             _ => {}
         }
     }
@@ -15098,6 +15109,37 @@ mod tests {
             tool_args_preview("browser_navigate", &json!({ "url": long_url }))
         );
         assert_eq!(preview.chars().count(), 60);
+    }
+
+    /// Such as a hook that stopped something, or a move to another model.
+    #[test]
+    fn a_line_that_the_chat_says_about_itself_is_there_again() {
+        let said = |role: &str, text: &str| SessionTranscriptEntry {
+            role: role.into(),
+            text: text.into(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: None,
+        };
+        let entries = vec![
+            said("user", "go"),
+            said("notice", "moved"),
+            said("assistant", "Done."),
+            said("notice", "Hook `a` stopped Write"),
+        ];
+        let (turns, _) = turns_from_session_transcript(entries, &[], &[]);
+        let shown: Vec<_> = turns.iter().map(|turn| &turn.blocks[..]).collect();
+        assert!(
+            matches!(
+                shown[..],
+                [
+                    [Block::Text(_)],
+                    [Block::Notice(moved)],
+                    [Block::Text(_), Block::Notice(stopped)]
+                ] if moved == "moved" && stopped == "Hook `a` stopped Write"
+            ),
+            "{turns:?}"
+        );
     }
 
     // -- session persistence (should_restore_session pure helper) --

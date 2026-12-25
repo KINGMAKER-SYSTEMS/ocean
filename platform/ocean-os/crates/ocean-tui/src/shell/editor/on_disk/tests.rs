@@ -316,6 +316,23 @@ mod unix {
         assert!(access());
     }
 
+    /// As with an access list that the folder hands down to every new file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_label_of_the_same_name_can_say_something_else() {
+        let (folder, path, ..) = tab("one\n");
+        let new = folder.path().join("new.txt");
+        fs::write(&new, "").unwrap();
+        if !label(&path, b"kept") {
+            return;
+        }
+        for (value, same) in [(&b"handed down"[..], false), (b"kept", true)] {
+            assert!(label(&new, value));
+            let taken = takes_labels(&path, &fs::File::open(&new).unwrap());
+            assert_eq!(taken.unwrap(), same);
+        }
+    }
+
     #[test]
     fn a_file_is_saved_where_the_folder_takes_no_new_one() {
         let (folder, path, mut tab, hl) = tab("one and more");

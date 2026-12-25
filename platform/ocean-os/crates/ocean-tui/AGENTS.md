@@ -680,8 +680,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - The editor never writes over a file that somebody else changed
   (`shell/editor/on_disk.rs`). A tab remembers size, time and hash of its file. Saving
   writes a new file beside it, looks once more and renames; where the folder refuses that,
-  or the file has another owner or a second name, it writes in place. If the file is not the
-  known one, it writes nothing and the tab asks (`shell/components/editor/question.rs`), by the
+  or the file has another owner, a second name, or an access list or other labels that the
+  new one cannot get, it writes in place. If the file is not the known one, it writes nothing and the tab asks (`shell/components/editor/question.rs`), by the
   rules of the cards above, so that typing on answers nothing. A failure stays above the
   text and the tab stays unsaved. The tab on the screen looks at its file once a second
   and reloads it, unless it has changes of its own.
