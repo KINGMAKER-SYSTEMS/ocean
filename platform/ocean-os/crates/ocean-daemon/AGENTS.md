@@ -479,9 +479,9 @@ target.
   `ocean_core::clients::VERSION`, the level of client names this daemon knows.
 - `startup::load_settings` reads `ocean.toml` once at the start, and later code
   takes the values from `runtime.settings()`. Only project grants and approvals,
-  the `[[mcp.server]]` entries, and the `TurnEnd` and `Notification` hooks, are
-  read again. `/health` lists what is not in effect as `settings_problems`: that
-  of the start, but for the tool servers that of the last turn. Verify with
+  the `[[mcp.server]]` entries and the hooks are read again, for each turn. `/health`
+  lists what is not in effect as `settings_problems`: that of the start, but for the
+  tool servers and the hooks that of the last turn. Verify with
   `cargo test --locked -p ocean-daemon --test settings_problems`.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,

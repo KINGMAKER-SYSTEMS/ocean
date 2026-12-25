@@ -35,10 +35,22 @@ transcripts by session id.
   turn too and never come from the copy.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
-  `policy_hook_broken`, before any provider call or tool. The daemon has saved
+  `policy_hook_broken`, before any provider call or tool, and every summary. It is the
+  file as it is when the turn starts. The daemon has saved
   the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
-- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd` and `Notification` hooks, always in a
-  task of their own. A turn's ending is noted where it is saved
+- `src/step_hooks.rs` has the hooks that a turn waits for. `prompt_inner` reads them once
+  and puts them on the `PromptControl`, so all attempts of the turn share them:
+  `open_turn` runs once before the first attempt, the runtime tells every tool call
+  through `ToolHooks`, and `Stop` runs after the last. Never run one in
+  `dispatch_turn` or `run_prompt`, which can run several times for a turn. A stopped turn
+  ends its hook. A hook can stop or ask, but nothing may let it allow. What it tells
+  the model goes through `turn_notes::hook_context`, which keeps it in its frame and out
+  of the transcript view. Verify with `cargo test --locked -p ocean-agent --lib -- step_hooks carry_on`
+  and `cargo test --locked -p ocean-daemon --test step_hooks`.
+- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd`, `Notification` and
+  `SessionEnd` hooks, always in a task of their own. A chat ends when no turn has started in
+  it for `CHAT_IDLE`; the waiting chats are only in memory, and `step_hooks` tells from the
+  last message whether a chat starts again. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
   `interrupt_unfinished_turns` tells the turns that a restart cut off. These
