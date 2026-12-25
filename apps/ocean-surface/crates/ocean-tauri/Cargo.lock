@@ -2815,6 +2815,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "fs2",
+ "getrandom 0.3.4",
  "libc",
  "ocean-observatory",
  "reqwest 0.12.28",
