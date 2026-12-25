@@ -1,8 +1,8 @@
 //! Ranks the display text kept by the session index against one search.
 
-use super::index::summary;
+use super::index::decoded;
 use crate::{HistoryMatchKind, HistorySearchHit};
-use ocean_core::SessionId;
+use ocean_core::{SessionId, SessionSummary};
 use rusqlite::Connection;
 use std::{cmp::Ordering, ops::Range};
 
@@ -88,7 +88,7 @@ impl Found {
                  WHERE entries.id = ?1",
             )?
             .query_row([self.entry], |row| {
-                let session = summary(row, 2)?;
+                let session: SessionSummary = decoded(row, 2)?;
                 Ok(HistorySearchHit {
                     hit_id: format!("{}:{}", self.session, self.message),
                     session_id: self.session,

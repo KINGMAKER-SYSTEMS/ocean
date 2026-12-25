@@ -97,7 +97,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
   | `rules` | Linux | always | rustfmt, `cargo xtask docs-check`, the script tests |
   | `daemon` | Linux | Ocean | builds the five programs by name, tests ocean-daemon |
   | `packages` | Linux | Ocean | tests every other package of the workspace |
-  | `mac-daemon` | macOS | Ocean, where a Mac may differ | tests ocean-daemon, ocean-runtime, ocean-hands, ocean-spawn and both Swift integrations |
+  | `mac-daemon` | macOS | Ocean, where a Mac may differ | tests ocean-daemon, ocean-runtime, ocean-hands, ocean-spawn, ocean-walker and both Swift integrations, compiles ocean-tui |
   | `lint` | Linux | Ocean | Clippy with denied warnings, `cargo deny`, the feature `legacy-chromium` |
   | `surface-linux` | Linux | either | tests the web client and the proxy, builds the Chrome and VSCode extensions |
   | `surface` | macOS | Surface | web bundle, proxy and desktop app |
@@ -105,9 +105,9 @@ Root GitHub Actions builds for the public Ocean monorepo.
 
 - GitHub runs five Mac jobs at a time for the whole organization, and this one
   takes about 17 minutes. So `scope` asks for it only when a change touches the
-  Swift integrations, ocean-hands, ocean-spawn or the workspace's dependencies, or
-  is within 30 lines of Rust code for one system (`target_os`). That was one in
-  five of the last 138 merges into Ocean. A pull request with another reason to
+  Swift integrations, ocean-hands, ocean-spawn, ocean-walker or the workspace's
+  dependencies, or is within 30 lines of Rust code for one system (`target_os`).
+  That was one in five of the last 138 merges into Ocean. A pull request with another reason to
   need a Mac can be run by hand with `gh workflow run ci.yml --ref <branch>`, which
   leaves nothing out.
 - The two required checks do nothing but judge the other jobs. They are green

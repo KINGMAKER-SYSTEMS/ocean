@@ -39,8 +39,8 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    FileEdits, Session as StoredSession, SessionGoalError, SessionWindow, SessionWork, TitleSource,
-    SESSION_GOAL_MAX_BYTES,
+    BadEnding, FileEdits, Session as StoredSession, SessionGoalError, SessionOverview,
+    SessionWindow, SessionWork, TitleSource, SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,7 @@ pub mod advisor_activity;
 pub mod agentdir;
 mod context_record;
 mod durable;
+pub use durable::replace as replace_file;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -73,9 +74,10 @@ mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
+pub use ocean_hooks::turn::Outcome as TurnEnding;
 pub use ocean_memory::{RoomMemoryAdmission, SCHEMA_VERSION as MEMORY_SCHEMA_VERSION};
 use turn_hooks::TurnHooks;
-pub use turn_hooks::TurnNotices;
+pub use turn_hooks::{TurnNotices, TurnSigns};
 mod oauth_refresh;
 pub use oauth_refresh::ensure_native_claude_fresh;
 /// Refresh an expiring provider OAuth block before a provider-specific
@@ -161,6 +163,38 @@ fn readiness_observer(
             .record(&account, scope, refusal, now)
             .map_err(std::io::Error::other)
     })
+}
+
+/// The whole text of one reply, and what it used.
+async fn read_reply(
+    mut stream: ocean_protocol::AssistantMessageEventStream,
+) -> anyhow::Result<(String, Usage)> {
+    use futures::StreamExt as _;
+    use ocean_protocol::AssistantMessageEvent;
+
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        match event? {
+            AssistantMessageEvent::TextDelta { delta, .. } => text.push_str(&delta),
+            AssistantMessageEvent::Done { message, .. } => {
+                // Some providers emit only a terminal message.
+                if text.is_empty() {
+                    text = message
+                        .content
+                        .iter()
+                        .filter_map(Content::as_text)
+                        .collect();
+                }
+                return Ok((text, message.usage));
+            }
+            AssistantMessageEvent::Error { error, .. } => {
+                let reason = error.content.iter().find_map(Content::as_text);
+                anyhow::bail!("provider error: {}", reason.unwrap_or("no reason given"));
+            }
+            _ => {}
+        }
+    }
+    Ok((text, Usage::default()))
 }
 
 #[derive(Debug, Default)]
@@ -708,6 +742,7 @@ pub struct AgentRuntime {
     /// running (see [`AgentRuntime::open_steering`]). Entries live exactly as
     /// long as the turn's [`SteeringRegistration`].
     steering: SteeringRegistry,
+    titles: Arc<session::Titles>,
     /// `<config_dir>/ocean.toml` as it was when the runtime was built.
     ///
     /// Its `[[hooks.Stop]]` are the plugin-agnostic wake/engagement seam: at
@@ -818,6 +853,7 @@ impl AgentRuntime {
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
+            titles: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
             settings: Arc::new(settings),
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
@@ -1114,6 +1150,19 @@ impl AgentRuntime {
         self.session_lock(id)
             .try_lock_owned()
             .map(|guard| SessionOperationLease::new(id, guard))
+            .map_err(|_| SessionOperationBusy)
+    }
+
+    /// [`Self::try_session_operation`] for a message to the chat. A save that
+    /// holds the lane for a moment, such as that of a title, does not refuse it;
+    /// a turn does.
+    pub async fn session_operation_soon(
+        &self,
+        id: SessionId,
+    ) -> Result<SessionOperationLease, SessionOperationBusy> {
+        const A_MOMENT: std::time::Duration = std::time::Duration::from_millis(500);
+        tokio::time::timeout(A_MOMENT, self.session_operation(id))
+            .await
             .map_err(|_| SessionOperationBusy)
     }
 
@@ -1420,16 +1469,12 @@ impl AgentRuntime {
         system_prompt: &str,
         user_text: &str,
     ) -> anyhow::Result<(String, String)> {
-        use futures::StreamExt as _;
-
         let state = self.resolve_state_for_model(model_spec)?;
         if state.provider_config.hub.is_some() {
             if let Some(reason) = Self::preflight_error_for(&state) {
                 anyhow::bail!("{reason}");
             }
         }
-        let model_id = state.model.id.clone();
-
         let ctx = ocean_protocol::Context {
             system_prompt: Some(system_prompt.to_string()),
             messages: vec![Message::user_text(user_text)],
@@ -1437,14 +1482,19 @@ impl AgentRuntime {
             dynamic_tool_declarations: Vec::new(),
             tool_choice: ocean_protocol::ToolChoice::Auto,
         };
+        let options = self.request_options(&state);
+        let stream = ocean_protocol::stream_simple(&state.model, &ctx, &options).await?;
+        let (text, _usage) = read_reply(stream).await?;
+        Ok((text, state.model.id))
+    }
 
+    /// The address and credentials of a request outside the agent loop.
+    fn request_options(&self, state: &RuntimeState) -> ocean_protocol::StreamOptions {
+        let provider = &state.provider_config.selection.provider;
         let mut options = ocean_protocol::StreamOptions {
             api_key: state.api_key.clone(),
-            readiness_provider: Some(state.provider_config.selection.provider.as_str().into()),
-            readiness_observer: Some(readiness_observer(
-                &self.config_dir,
-                state.provider_config.selection.provider.clone(),
-            )),
+            readiness_provider: Some(provider.as_str().into()),
+            readiness_observer: Some(readiness_observer(&self.config_dir, provider.clone())),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             hub_upstream_api: state.hub_upstream_api.clone(),
             auth: AuthMethod::of(state.provider_config.credential.as_ref()),
@@ -1455,41 +1505,7 @@ impl AgentRuntime {
                 .headers
                 .insert("chatgpt-account-id".into(), account_id.clone());
         }
-
-        let mut stream = ocean_protocol::stream_simple(&state.model, &ctx, &options).await?;
-        let mut text = String::new();
-        while let Some(ev) = stream.next().await {
-            match ev? {
-                ocean_protocol::AssistantMessageEvent::TextDelta { delta, .. } => {
-                    text.push_str(&delta);
-                }
-                ocean_protocol::AssistantMessageEvent::Done { message, .. } => {
-                    // Fall back to the finalized message text if no deltas were
-                    // observed (some providers emit only a terminal message).
-                    if text.is_empty() {
-                        for c in &message.content {
-                            if let Content::Text { text: t } = c {
-                                text.push_str(t);
-                            }
-                        }
-                    }
-                    break;
-                }
-                ocean_protocol::AssistantMessageEvent::Error { error, .. } => {
-                    let msg = error
-                        .content
-                        .iter()
-                        .find_map(|c| match c {
-                            Content::Text { text } => Some(text.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "provider error".to_string());
-                    anyhow::bail!("advisor provider error: {msg}");
-                }
-                _ => {}
-            }
-        }
-        Ok((text, model_id))
+        options
     }
 
     pub async fn prompt(&self, req: PromptRequest, control: PromptControl) -> PromptResponse {
@@ -2411,6 +2427,11 @@ impl AgentRuntime {
         self.session_index.list(workspace_root, after)
     }
 
+    /// The sessions with these ids, and every one whose last turn ended badly.
+    pub fn session_overview(&self, ids: &[SessionId]) -> anyhow::Result<SessionOverview> {
+        self.session_index.overview(ids)
+    }
+
     /// Test-only observation: how often the session index and the resume load
     /// have read each session file in this runtime's store. Compiled only for
     /// this crate's own tests or under the `test-observe` feature, which
@@ -2760,27 +2781,6 @@ impl AgentRuntime {
         session.set_model(model, provider);
         session::save(&self.config_dir, &session)?;
         Ok(Some(session::session_detail(session)))
-    }
-
-    /// Set a persisted session's user-authored display title (session-config
-    /// RPC v1, `PATCH /v1/agent/sessions/{id}/config`). Load-mutate-persist
-    /// under the same per-session lock as the run path, so a concurrent turn's
-    /// load→run→save can never clobber the title (or vice versa). Marks the
-    /// stored title [`session::TitleSource::User`] so automatic titling never
-    /// replaces it. Returns `Ok(false)` when no such session exists — the
-    /// caller maps that to 404.
-    pub fn set_session_title_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        title: &str,
-    ) -> anyhow::Result<bool> {
-        let id = lease.id;
-        let Some(mut session) = session::load_resumable(&self.config_dir, id)? else {
-            return Ok(false);
-        };
-        session.set_user_title(title);
-        session::save(&self.config_dir, &session)?;
-        Ok(true)
     }
 
     /// Set, complete or clear a persisted session's goal (session-config RPC v1).
@@ -3219,8 +3219,14 @@ impl AgentRuntime {
         );
         session.last_turn_error = result.saved_failure();
         session.last_turn_model_rounds = Some(result.model_rounds);
+        let title = (result.ok && self.writes_titles())
+            .then(|| session::TitleCall::due(&mut session))
+            .flatten();
         session::save(&self.config_dir, &session)?;
         *lease.ended.lock().unwrap() = self.turn_hooks.ended(&session, now);
+        if let Some(call) = title {
+            self.write_title(call);
+        }
         Ok(())
     }
 
@@ -3289,7 +3295,7 @@ impl AgentRuntime {
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         use futures::StreamExt as _;
         let id = lease.id;
-        use ocean_protocol::{stream_simple, AssistantMessageEvent, Context, StreamOptions};
+        use ocean_protocol::{stream_simple, AssistantMessageEvent, Context};
         let start = std::time::Instant::now();
         let fail = |stderr: String, start: &std::time::Instant| ocean_core::CompactResponse {
             ok: false,
@@ -3439,29 +3445,10 @@ impl AgentRuntime {
             ));
         }
 
-        // Full credential wiring, mirroring `complete_once`: api key, provider
-        // base URL, auth method, and the codex account header when present.
-        // `session_id` keeps provider prompt-cache routing stable for the
-        // session being compacted.
-        let mut options = StreamOptions {
-            max_tokens: Some(summary_max_tokens),
-            api_key: snapshot.api_key.clone(),
-            readiness_provider: Some(snapshot.provider_config.selection.provider.as_str().into()),
-            readiness_observer: Some(readiness_observer(
-                &self.config_dir,
-                snapshot.provider_config.selection.provider.clone(),
-            )),
-            base_url: Some(snapshot.provider_config.selection.base_url.clone()),
-            hub_upstream_api: snapshot.hub_upstream_api.clone(),
-            auth: AuthMethod::of(snapshot.provider_config.credential.as_ref()),
-            session_id: Some(id.to_string()),
-            ..Default::default()
-        };
-        if let Some(account_id) = &snapshot.provider_config.account_id {
-            options
-                .headers
-                .insert("chatgpt-account-id".into(), account_id.clone());
-        }
+        let mut options = self.request_options(&snapshot);
+        options.max_tokens = Some(summary_max_tokens);
+        // Keeps provider prompt-cache routing stable for the session.
+        options.session_id = Some(id.to_string());
 
         // One-shot, no-tools, bounded by the same wall-clock budget as a
         // provider round in a real turn. Provider trouble of any kind returns
@@ -6942,6 +6929,8 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod chat_titles;
     mod client_names;
     mod compact_session;
     mod context_checkpoint;
@@ -12470,6 +12459,7 @@ done
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
+            titles: Arc::default(),
             settings,
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             login_renewal: Arc::default(),

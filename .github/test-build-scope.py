@@ -52,7 +52,7 @@ class Selection(unittest.TestCase):
         self.assertSelects('platform/ocean-os/Cargo.toml', 'ocean', 'surface', 'mac')
 
     def test_what_may_differ_on_a_mac_selects_one(self):
-        for path in ('crates/ocean-hands/src/lib.rs', 'crates/ocean-spawn/src/lib.rs', 'Cargo.lock',
+        for path in ('crates/ocean-hands/src/lib.rs', 'crates/ocean-spawn/src/lib.rs', 'crates/ocean-walker/src/lib.rs', 'Cargo.lock',
                      'integrations/ocean-buddy/Package.swift'):
             self.assertIn('mac', {name for name, on in scope.build_scope([f'platform/ocean-os/{path}']).items() if on}, path)
 

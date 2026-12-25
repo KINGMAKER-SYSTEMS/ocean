@@ -34,6 +34,7 @@ mod rail;
 // installed ocean binary only after the terminal guard drops.
 mod restart;
 mod resume;
+mod running;
 mod sessions;
 mod slash;
 mod spatial;

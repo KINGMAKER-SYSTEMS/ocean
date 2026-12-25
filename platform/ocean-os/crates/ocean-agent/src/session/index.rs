@@ -10,10 +10,15 @@ use super::{
     count_real_user_messages, metadata_if_present, read_session, read_session_file, search,
     session_display_title, sessions_dir, transcript_entry, Session,
 };
-use crate::HistorySearchHit;
+use crate::{turn_hooks, HistorySearchHit};
 use anyhow::{anyhow, Context};
-use ocean_core::{SessionId, SessionSummary};
-use rusqlite::{ffi, params, types::Type, Connection, Row, Transaction, TransactionBehavior};
+use ocean_core::{RequestId, SessionId, SessionSummary};
+use ocean_hooks::turn::Outcome;
+use rusqlite::{
+    ffi, params, types::Type, Connection, OptionalExtension as _, Row, Transaction,
+    TransactionBehavior,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::HashMap,
@@ -28,8 +33,8 @@ use std::{
 const INDEX_FILE: &str = "session-index.db";
 
 /// Raise this when a column changes, or a rule that fills one: display titles,
-/// user-message counting, transcript text, the restart flags.
-const VERSION: i64 = 2;
+/// user-message counting, transcript text, the restart flags, bad endings.
+const VERSION: i64 = 3;
 
 /// `sessions` holds one copy per session, ranked as the resume loader ranks
 /// them. A file that holds no session keeps a row without a summary, so it is
@@ -49,6 +54,7 @@ CREATE TABLE files (
     messages          INTEGER,
     unfinished        INTEGER,
     owes_continuation INTEGER,
+    bad_ending        TEXT,
     summary           TEXT,
     UNIQUE (session, folder)
 );
@@ -71,6 +77,25 @@ WHERE summary IS NOT NULL AND NOT EXISTS (
         > (file.updated_ms, file.messages, file.folder)
 );
 ";
+
+/// A last turn that ended without doing what it was asked, and that nobody
+/// stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadEnding {
+    pub turn: RequestId,
+    pub outcome: Outcome,
+    /// What `last_turn_error` of the session says.
+    pub error: Option<String>,
+    pub ended_ms: i64,
+}
+
+/// What a list of the running turns needs to know about their sessions, and
+/// about those where nothing runs any more.
+#[derive(Debug, Default)]
+pub struct SessionOverview {
+    pub sessions: HashMap<SessionId, SessionSummary>,
+    pub bad_endings: Vec<(SessionSummary, BadEnding)>,
+}
 
 /// Some filesystems move file times in steps of up to two seconds. A time that
 /// close to now may hide a second change made in the same step, so it is not
@@ -106,8 +131,8 @@ impl SessionIndex {
     ) -> anyhow::Result<Vec<SessionSummary>> {
         let summaries = |index: &Connection| {
             let mut statement = index.prepare_cached("SELECT summary FROM sessions")?;
-            let summaries = statement.query_map([], |row| summary(row, 0))?;
-            summaries.collect::<rusqlite::Result<Vec<_>>>()
+            let summaries = statement.query_map([], |row| decoded(row, 0))?;
+            summaries.collect::<rusqlite::Result<Vec<SessionSummary>>>()
         };
         let continued = after.and_then(|after| {
             let sessions = summaries(self.index().as_ref()?).ok()?;
@@ -129,6 +154,29 @@ impl SessionIndex {
             )
         });
         Ok(sessions)
+    }
+
+    /// The sessions with these ids, and every one whose last turn ended badly.
+    pub(crate) fn overview(&self, ids: &[SessionId]) -> anyhow::Result<SessionOverview> {
+        self.read(|index, _| {
+            let mut one =
+                index.prepare_cached("SELECT summary FROM sessions WHERE session = ?1")?;
+            let mut sessions = HashMap::new();
+            for id in ids {
+                let summary = one.query_row([id], |row| decoded(row, 0)).optional()?;
+                sessions.extend(summary.map(|summary| (*id, summary)));
+            }
+            let bad_endings = index
+                .prepare_cached(
+                    "SELECT summary, bad_ending FROM sessions WHERE bad_ending IS NOT NULL",
+                )?
+                .query_map([], |row| Ok((decoded(row, 0)?, decoded(row, 1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(SessionOverview {
+                sessions,
+                bad_endings,
+            })
+        })
     }
 
     /// The best `limit` transcript entries for `query`.
@@ -492,11 +540,16 @@ impl Pass<'_> {
             .as_ref()
             .map(|session| serde_json::to_string(&summarize(session)))
             .transpose()?;
+        let bad_ending = session
+            .as_ref()
+            .and_then(bad_ending)
+            .map(|ending| serde_json::to_string(&ending))
+            .transpose()?;
         self.index
             .prepare_cached(
                 "INSERT INTO files (session, folder, stamp, bytes, updated_ms, messages,
-                                    unfinished, owes_continuation, summary)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    unfinished, owes_continuation, bad_ending, summary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?
             .execute(params![
                 id,
@@ -507,6 +560,7 @@ impl Pass<'_> {
                 session.as_ref().map(|session| session.messages.len()),
                 session.as_ref().map(is_unfinished),
                 session.as_ref().map(owes_continuation),
+                bad_ending,
                 summary,
             ])?;
         let file = self.index.last_insert_rowid();
@@ -581,6 +635,20 @@ fn owes_continuation(session: &Session) -> bool {
     session.pending_continuation.is_some()
 }
 
+fn bad_ending(session: &Session) -> Option<BadEnding> {
+    let outcome = turn_hooks::outcome(session)?;
+    if matches!(outcome, Outcome::Completed | Outcome::Cancelled) {
+        return None;
+    }
+    let turn = session.durable_turn.as_ref()?;
+    Some(BadEnding {
+        turn: turn.request_id,
+        outcome,
+        error: session.last_turn_error.clone(),
+        ended_ms: turn.finished_ms?,
+    })
+}
+
 fn summarize(session: &Session) -> SessionSummary {
     SessionSummary {
         id: session.id,
@@ -596,8 +664,8 @@ fn summarize(session: &Session) -> SessionSummary {
     }
 }
 
-/// Decode a stored summary. One that does not decode is a fault in the index.
-pub(super) fn summary(row: &Row<'_>, column: usize) -> rusqlite::Result<SessionSummary> {
+/// Decode a stored value. One that does not decode is a fault in the index.
+pub(super) fn decoded<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
     serde_json::from_str(row.get_ref(column)?.as_str()?).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
     })
@@ -956,7 +1024,58 @@ mod tests {
                 (4, "user".into(), 6, CONTINUATION_MARKER.into()),
             ]
         );
-        assert_eq!(VERSION, 2);
+        assert_eq!(VERSION, 3);
+    }
+
+    #[test]
+    fn the_last_turn_of_a_session_says_whether_it_ended_badly() {
+        let store = Store::new();
+        let index = store.index();
+        let (mut session, _) = store.save("/w/a", "Paint the stripes");
+        let mut turn: ocean_core::DurableSessionTurn = serde_json::from_value(json!({
+            "request_id": session.id, "started_ms": 1, "prompt": "Paint the stripes"
+        }))
+        .unwrap();
+        turn.finished_ms = Some(7);
+        session.durable_turn = Some(turn);
+        let mut ending = |status: &str, error: Option<&str>| {
+            session.last_turn_status = Some(status.into());
+            session.last_turn_error = error.map(str::to_owned);
+            save(store.0.path(), &session).unwrap();
+            let overview = index.overview(&[]).unwrap();
+            assert!(overview.sessions.is_empty(), "nobody asked for one");
+            overview.bad_endings.into_iter().next()
+        };
+        for status in ["interrupted", "max_turns", "repeat", "failed"] {
+            let (summary, ending) = ending(status, Some("why")).unwrap();
+            assert_eq!(summary.title, "Paint the stripes");
+            assert_eq!(ending.outcome.as_str(), status);
+            assert_eq!(ending.error.as_deref(), Some("why"));
+            assert_eq!((ending.turn, ending.ended_ms), (summary.id, 7));
+        }
+        assert!(ending("completed", None).is_none());
+        assert!(ending("failed", Some("cancelled")).is_none());
+        assert!(ending("running", None).is_none());
+
+        let ids = [session.id, SessionId::new_v4()];
+        let sessions = index.overview(&ids).unwrap().sessions;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[&session.id].title, "Paint the stripes");
+    }
+
+    /// The words of the first message are saved with its turn, before the
+    /// message itself.
+    #[test]
+    fn a_first_turn_that_just_began_names_its_session() {
+        let store = Store::new();
+        let (mut session, _) = store.save("/w/a", "");
+        session.messages.clear();
+        assert_eq!(session_display_title(&session), "");
+        session.durable_turn = serde_json::from_value(json!({
+            "request_id": session.id, "started_ms": 1, "prompt": "Paint  the\nstripes"
+        }))
+        .unwrap();
+        assert_eq!(session_display_title(&session), "Paint the stripes");
     }
 
     #[cfg(unix)]

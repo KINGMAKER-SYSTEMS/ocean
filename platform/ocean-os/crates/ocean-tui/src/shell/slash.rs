@@ -117,6 +117,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "workspace",
     },
     SlashCommand {
+        name: "/flow",
+        desc: "what is running and what needs you",
+        group: "workspace",
+    },
+    SlashCommand {
         name: "/graph",
         desc: "open the graph view",
         group: "workspace",

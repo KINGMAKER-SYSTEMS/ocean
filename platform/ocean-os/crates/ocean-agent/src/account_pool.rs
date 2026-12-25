@@ -48,9 +48,17 @@ const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
 /// credential, so replacing a token under the same label restores eligibility.
 #[derive(Default)]
 pub(crate) struct AccountCooldowns {
-    until: Mutex<HashMap<(String, String), Instant>>,
+    resting: Mutex<HashMap<(String, String), Rest>>,
     next_start: Mutex<HashMap<String, usize>>,
     rejected: Mutex<HashSet<(String, [u8; 32])>>,
+}
+
+/// Why and how long a login is left alone.
+struct Rest {
+    until: Instant,
+    since_ms: i64,
+    until_ms: i64,
+    plan_spent: bool,
 }
 
 /// The daemon-wide account state shared by every turn.
@@ -79,11 +87,15 @@ pub struct CoolingAccount {
     pub provider: String,
     pub account: String,
     pub resets_in_secs: u64,
+    pub since_ms: i64,
+    pub until_ms: i64,
+    /// The plan is used up. Otherwise it was only asked too often.
+    pub plan_spent: bool,
 }
 
 impl AccountCooldowns {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Instant>> {
-        self.until
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Rest>> {
+        self.resting
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -105,11 +117,13 @@ impl AccountCooldowns {
     fn cooling_for(&self, provider: &str, account: &str, now: Instant) -> Option<Duration> {
         self.lock()
             .get(&(provider.to_string(), account.to_string()))
-            .and_then(|until| until.checked_duration_since(now))
+            .and_then(|rest| rest.until.checked_duration_since(now))
             .filter(|left| !left.is_zero())
     }
 
-    /// Record a refusal and return how long the login now rests.
+    /// Record a refusal and return how long the login now rests. A login that
+    /// rests already can be asked again; while its plan stays used up, that
+    /// changes only the end of its rest and not the start.
     fn note_limited(
         &self,
         provider: &str,
@@ -124,14 +138,45 @@ impl AccountCooldowns {
             stated.unwrap_or_default().max(BURST_COOLDOWN)
         }
         .min(MAX_COOLDOWN);
-        self.lock()
-            .insert((provider.to_string(), account.to_string()), now + wait);
+        let plan_spent = limit.quota_exhausted;
+        let now_ms = ocean_protocol::now_ms();
+        let login = (provider.to_string(), account.to_string());
+        let mut resting = self.lock();
+        let since_ms = resting
+            .get(&login)
+            .filter(|rest| plan_spent && rest.plan_spent && rest.until > now)
+            .map_or(now_ms, |rest| rest.since_ms);
+        let rest = Rest {
+            until: now + wait,
+            since_ms,
+            until_ms: now_ms + wait.as_millis() as i64,
+            plan_spent,
+        };
+        resting.insert(login, rest);
         wait
     }
 
     fn clear(&self, provider: &str, account: &str) {
         self.lock()
             .remove(&(provider.to_string(), account.to_string()));
+    }
+
+    /// `options` with the first login that neither rests nor was rejected, for a
+    /// request that nothing here learns from. `None` when there is no such login.
+    pub(crate) fn options_for_ready(
+        &self,
+        provider: &str,
+        accounts: Vec<ProviderAccount>,
+        options: &StreamOptions,
+    ) -> Option<StreamOptions> {
+        let mut accounts = accounts.into_iter().map(PoolAccount::from);
+        let ready = accounts.find(|account| self.is_ready(provider, account, Instant::now()))?;
+        Some(ready.options(options))
+    }
+
+    fn is_ready(&self, provider: &str, account: &PoolAccount, now: Instant) -> bool {
+        !self.is_rejected(provider, account.fingerprint)
+            && self.cooling_for(provider, &account.label, now).is_none()
     }
 
     fn reserve_start(&self, provider: &str, accounts: &[PoolAccount], now: Instant) -> usize {
@@ -142,11 +187,7 @@ impl AccountCooldowns {
         let cursor = next_starts.get(provider).copied().unwrap_or(0) % accounts.len();
         let selected = (0..accounts.len())
             .map(|offset| (cursor + offset) % accounts.len())
-            .find(|&index| {
-                let account = &accounts[index];
-                !self.is_rejected(provider, account.fingerprint)
-                    && self.cooling_for(provider, &account.label, now).is_none()
-            })
+            .find(|&index| self.is_ready(provider, &accounts[index], now))
             .unwrap_or(0);
         next_starts.insert(provider.to_string(), (selected + 1) % accounts.len());
         selected
@@ -157,12 +198,15 @@ impl AccountCooldowns {
         let mut out: Vec<CoolingAccount> = self
             .lock()
             .iter()
-            .filter_map(|((provider, account), until)| {
-                let left = until.checked_duration_since(now)?;
+            .filter_map(|((provider, account), rest)| {
+                let left = rest.until.checked_duration_since(now)?;
                 (!left.is_zero()).then(|| CoolingAccount {
                     provider: provider.clone(),
                     account: account.clone(),
                     resets_in_secs: left.as_secs().max(1),
+                    since_ms: rest.since_ms,
+                    until_ms: rest.until_ms,
+                    plan_spent: rest.plan_spent,
                 })
             })
             .collect();
@@ -178,6 +222,34 @@ struct PoolAccount {
     fingerprint: [u8; 32],
     auth: AuthMethod,
     account_id: Option<String>,
+}
+
+impl From<ProviderAccount> for PoolAccount {
+    fn from(account: ProviderAccount) -> Self {
+        Self {
+            label: account.label,
+            secret: account.credential.secret.expose().to_owned(),
+            fingerprint: Sha256::digest(account.credential.secret.expose()).into(),
+            auth: AuthMethod::of(Some(&account.credential)),
+            account_id: account.account_id,
+        }
+    }
+}
+
+impl PoolAccount {
+    /// `base` with this login in it.
+    fn options(&self, base: &StreamOptions) -> StreamOptions {
+        let mut options = base.clone();
+        options.api_key = Some(self.secret.clone());
+        options.auth = self.auth;
+        options.headers.remove(CHATGPT_ACCOUNT_HEADER);
+        if let Some(id) = &self.account_id {
+            options
+                .headers
+                .insert(CHATGPT_ACCOUNT_HEADER.into(), id.clone());
+        }
+        options
+    }
 }
 
 /// Provider wrapper for one turn: every request walks the logins from the
@@ -227,16 +299,7 @@ impl AccountPoolProvider {
         if accounts.len() < 2 {
             return None;
         }
-        let accounts: Vec<PoolAccount> = accounts
-            .into_iter()
-            .map(|account| PoolAccount {
-                label: account.label,
-                secret: account.credential.secret.expose().to_owned(),
-                fingerprint: Sha256::digest(account.credential.secret.expose()).into(),
-                auth: AuthMethod::of(Some(&account.credential)),
-                account_id: account.account_id,
-            })
-            .collect();
+        let accounts: Vec<PoolAccount> = accounts.into_iter().map(PoolAccount::from).collect();
         let start_index = if spread {
             cooldowns.reserve_start(provider, &accounts, Instant::now())
         } else {
@@ -300,19 +363,6 @@ impl AccountPoolProvider {
             reason: reason.to_string(),
             resets_in_secs,
         });
-    }
-
-    fn options_for(&self, base: &StreamOptions, account: &PoolAccount) -> StreamOptions {
-        let mut options = base.clone();
-        options.api_key = Some(account.secret.clone());
-        options.auth = account.auth;
-        options.headers.remove(CHATGPT_ACCOUNT_HEADER);
-        if let Some(id) = &account.account_id {
-            options
-                .headers
-                .insert(CHATGPT_ACCOUNT_HEADER.into(), id.clone());
-        }
-        options
     }
 
     async fn open(
@@ -414,7 +464,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                 refusal.get_or_insert_with(|| (Duration::MAX, rejected_error()));
                 continue;
             }
-            let mut options = self.options_for(options, account);
+            let mut options = account.options(options);
             // It most likely refuses again, and another provider may be free.
             if ready > 0 && index == ready {
                 options.send_once();
@@ -1260,6 +1310,59 @@ mod tests {
         }
     }
 
+    /// What a person has seen is known by the start of the rest.
+    #[test]
+    fn a_used_up_plan_keeps_its_start_when_it_is_asked_again() {
+        let cooldowns = AccountCooldowns::default();
+        let start = Instant::now();
+        let refused = |quota_exhausted, after| {
+            // The next start is another millisecond.
+            std::thread::sleep(Duration::from_millis(5));
+            let limit = AccountLimit {
+                quota_exhausted,
+                resets_in_secs: Some(60),
+            };
+            let now = start + Duration::from_secs(after);
+            cooldowns.note_limited("test-provider", "main", limit, now);
+            cooldowns.cooling(now).remove(0)
+        };
+        let first = refused(true, 0);
+        let again = refused(true, 30);
+        assert_eq!(again.since_ms, first.since_ms);
+        assert!(again.until_ms > first.until_ms);
+        assert_eq!(again.resets_in_secs, 60);
+
+        let back_and_used_up_again = refused(true, 120);
+        assert!(back_and_used_up_again.since_ms > first.since_ms);
+        let asked_too_often = refused(false, 121);
+        let used_up = refused(true, 122);
+        assert!(used_up.since_ms > asked_too_often.since_ms);
+    }
+
+    #[test]
+    fn a_request_of_its_own_gets_the_first_ready_login() {
+        let cooldowns = AccountCooldowns::default();
+        let logins = || vec![account("main", "main-token"), account("2", "two-token")];
+        let ready = || {
+            let base = StreamOptions::default();
+            let options = cooldowns.options_for_ready("test-provider", logins(), &base)?;
+            Some((
+                options.api_key?,
+                options.headers[CHATGPT_ACCOUNT_HEADER].clone(),
+            ))
+        };
+        let login = |token: &str, id: &str| Some((token.to_owned(), id.to_owned()));
+        assert_eq!(ready(), login("main-token", "acct-main"));
+        let limit = AccountLimit {
+            quota_exhausted: false,
+            resets_in_secs: None,
+        };
+        cooldowns.note_limited("test-provider", "main", limit, Instant::now());
+        assert_eq!(ready(), login("two-token", "acct-2"));
+        cooldowns.note_rejected("test-provider", Sha256::digest("two-token").into());
+        assert_eq!(ready(), None);
+    }
+
     #[test]
     fn cooling_accounts_reads_daemon_wide_cooldowns() {
         let provider = format!(
@@ -1283,6 +1386,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].account, "shared-login");
+        assert!(!matching[0].plan_spent, "it was only asked too often");
+        assert_eq!(matching[0].until_ms - matching[0].since_ms, 60_000);
     }
 
     #[test]
