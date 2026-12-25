@@ -1462,33 +1462,20 @@ fn config_payload(state: &AppState) -> Value {
 }
 
 /// Reverse-proxy POST /v1/agent/turns to the local daemon.
-async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
-    let Some(url) = upstream_url(&state.daemon_url, "/v1/agent/turns", None) else {
-        return upstream_path_rewritten();
-    };
-    match state
-        .http_json
-        .post(url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
-    }
+///
+/// The operator key shows the daemon that a person waits for this turn, so it goes
+/// ahead of jobs. It allows nothing else there, and a turn without it only waits
+/// longer: an unreadable key does not stop it.
+async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let operator_key = owner_operator_key(&state).ok().flatten();
+    proxy_send_json_as(
+        &state,
+        reqwest::Method::POST,
+        "/v1/agent/turns",
+        body,
+        operator_key,
+    )
+    .await
 }
 
 /// Reverse-proxy POST /v1/agent/sessions to the local daemon.
@@ -1620,7 +1607,7 @@ async fn proxy_send_json(
 }
 
 /// [`proxy_send_json`], attaching the Room operator credential when the
-/// caller resolved one for an owner mutation.
+/// caller resolved one.
 async fn proxy_send_json_as(
     state: &AppState,
     method: reqwest::Method,
@@ -3690,10 +3677,11 @@ mod tests {
     }
 
     /// Owner mutations through the authenticated proxy carry the daemon's Room
-    /// operator key from its mode-0600 file; nothing else does, a browser
-    /// cannot supply its own, and a proxy without login attaches nothing.
+    /// operator key from its mode-0600 file, and so do turns, for their place ahead
+    /// of jobs; nothing else does, a browser cannot supply its own, and a proxy
+    /// without login attaches nothing.
     #[tokio::test]
-    async fn owner_mutations_carry_the_operator_key_only_for_the_logged_in_session() {
+    async fn owner_mutations_and_turns_carry_the_operator_key_only_for_the_logged_in_session() {
         for login in [true, false] {
             let fixture = request_status_fixture(StatusCode::OK, "{}").await;
             let mut state = auth_test_state();
@@ -3723,6 +3711,8 @@ mod tests {
                     "/v1/rooms/persistent/r1/agents/helper/settings",
                     true,
                 ),
+                (Method::POST, "/v1/agent/turns", true),
+                (Method::POST, "/v1/agent/sessions", false),
                 (Method::POST, "/v1/rooms/persistent/r1/messages", false),
                 (
                     Method::POST,
@@ -3798,6 +3788,26 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(fixture.received.lock().unwrap().is_empty());
+
+        // A turn goes on without it.
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/agent/turns")
+                    .header(header::COOKIE, "ocean_session=test-session")
+                    .header("x-ocean-operator", "browser-forged-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = fixture.received.lock().unwrap().pop().expect("forwarded");
+        assert!(!received.headers.contains_key("x-ocean-operator"));
     }
 
     #[tokio::test]
