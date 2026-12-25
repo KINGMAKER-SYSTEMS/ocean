@@ -1138,13 +1138,12 @@ impl AgentRuntime {
         &self,
         id: SessionId,
     ) -> Result<SessionOperationLease, SessionOperationBusy> {
-        self.session_lock(id)
-            .try_lock_owned()
-            .map(|guard| {
-                let freed = NotifyOnDrop(Arc::clone(&self.session_freed));
-                SessionOperationLease::new(id, guard, freed)
-            })
-            .map_err(|_| SessionOperationBusy)
+        // A refused try looks for a moment as if it used the session, see
+        // [`Self::is_in_use`]. So it tells its end too.
+        let freed = NotifyOnDrop(Arc::clone(&self.session_freed));
+        let guard = self.session_lock(id).try_lock_owned();
+        let guard = guard.map_err(|_| SessionOperationBusy)?;
+        Ok(SessionOperationLease::new(id, guard, freed))
     }
 
     /// [`Self::try_session_operation`] for a message to the chat. A save that

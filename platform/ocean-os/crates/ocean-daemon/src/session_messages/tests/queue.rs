@@ -878,12 +878,12 @@ async fn the_dispatcher_sleeps_while_a_chat_and_a_slot_are_taken() {
     assert_eq!(fixture.over(other).await.state, done);
 }
 
-/// One chat goes on, and the person gives the other one up.
+/// One chat goes on, the person gives another one up, and the time of the third ran out
+/// while no daemon was there.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_hooks_hear_once_how_a_chat_ended_that_waited() {
     let mut fixture = Fixture::new().await;
-    fixture.model(ALL);
     let file = fixture.dir.path().join("told");
     let settings = format!(
         "[[hooks.TurnEnd]]\ncommand = '/bin/sh'\nargs = ['-c', '(cat; echo) >> {}']\n",
@@ -891,9 +891,15 @@ async fn the_hooks_hear_once_how_a_chat_ended_that_waited() {
     );
     let toml = fixture.state.runtime.config_dir().join("ocean.toml");
     std::fs::write(toml, settings).unwrap();
-    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let [first, second, third] = [(); 3].map(|()| Uuid::new_v4());
     let goes_on = fixture.waiting(first, in_ms(1000), None).await;
     let given_up = fixture.waiting(second, in_ms(3_600_000), None).await;
+    let late = fixture.waiting(third, in_ms(-1000), None).await;
+    fixture.sql(&format!(
+        "UPDATE session_messages SET deadline_ms = 1 WHERE id = '{third}'"
+    ));
+    fixture.restart().await;
+    fixture.model(ALL);
     fixture.dispatch();
     wait_for(async || (fixture.told().len() == 2).then_some(())).await;
     let cancel = format!("/v1/requests/{second}/cancel");
@@ -907,12 +913,17 @@ async fn the_hooks_hear_once_how_a_chat_ended_that_waited() {
             (told["session_id"].clone(), told["outcome"].clone())
         });
         let mut told: Vec<_> = told.collect();
-        told.sort_by_key(|(session, _)| *session != json!(goes_on));
-        (told.len() >= 2).then_some(told)
+        let order = [goes_on, given_up, late].map(|session| json!(session));
+        told.sort_by_key(|(session, _)| order.iter().position(|it| it == session));
+        (told.len() >= 3).then_some(told)
     };
     wait_for(async || told().await.map(drop)).await;
     fixture.falls_asleep().await;
-    let ends = [(goes_on, "completed"), (given_up, "cancelled")];
+    let ends = [
+        (goes_on, "completed"),
+        (given_up, "cancelled"),
+        (late, "failed"),
+    ];
     let ends = ends.map(|(session, outcome)| (json!(session), json!(outcome)));
     assert_eq!(told().await.unwrap(), ends);
 }

@@ -382,7 +382,8 @@ pub(crate) async fn look(state: &AppState) -> anyhow::Result<Due> {
     let rows = messages.provider_waits().await?;
     let chat = |row: &SessionMessage| Some((row.to_session?, shown(row)?));
     let waiting: HashMap<_, _> = rows.iter().filter_map(chat).collect();
-    let mut ended = Vec::new();
+    let mut ended = std::mem::take(&mut *lock(&messages.waited_before));
+    ended.retain(|(session_id, _)| !waiting.contains_key(session_id));
     {
         let mut told = lock(&messages.told);
         told.retain(|session_id, shown| {
