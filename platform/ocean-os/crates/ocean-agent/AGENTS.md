@@ -467,6 +467,16 @@ transcripts by session id.
   publication. Independently opened handles serialize both threads and processes;
   never unlink the lock file. Publish through unique create-new temp siblings,
   and keep lock-free readers on complete atomic snapshots.
+- `src/git_project.rs`: the Git repository of a chat is a project that nobody has
+  to register. It is held in memory, marked `implicit`, and never written to
+  `projects.json`; its id is a UUIDv5 of the `origin` address without scheme,
+  login, letter case and `.git`, else of the common Git folder. Read Git's files
+  and never start Git here. Lists use `project_index`, which looks at a folder once
+  and keeps the answer; `project_of_folder` looks again, for one chat. A registered
+  project always wins. Memory scope, extension scope and the folder of a voice conversation use
+  registered projects only (`list_projects`, `owning_project_for_root`), so that no
+  note changes its place. Verify with
+  `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same

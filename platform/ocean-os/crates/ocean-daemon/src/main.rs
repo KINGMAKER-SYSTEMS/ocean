@@ -1684,7 +1684,7 @@ async fn main() -> anyhow::Result<()> {
     .collect();
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
-    let github_service = github::GitHubService::new()?;
+    let github_service = github::GitHubService::new(&state.runtime.settings().config.github)?;
     let app = app_router(
         BrowserOrigins::new(extra_origins),
         allowed_hosts,
@@ -5705,16 +5705,15 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
     }
 
     // Session→project binding (OCEAN-228): map the session's bound
-    // `workspace_root` back to the project that claims that directory, so a
-    // client viewing this session sees the project it belongs to. This is the
-    // reverse of the project→sessions map `GET /v1/projects/{id}` already uses;
-    // resolving it on read (rather than storing a project id on the session)
-    // means a renamed/rebound project is always reflected without rewriting
-    // session files. A project-less workspace simply leaves this `None`; a
-    // lookup error is logged and treated as "no project" so it can never fail a
-    // session read.
+    // `workspace_root` back to the project that claims that directory or its main
+    // checkout, or else to its repository, so a client viewing this session sees
+    // the project it belongs to. Resolving it on read (rather than storing a
+    // project id on the session) means a renamed/rebound project is always
+    // reflected without rewriting session files. A folder in no repository simply
+    // leaves this `None`; a lookup error is logged and treated as "no project" so
+    // it can never fail a session read.
     session.owning_project = session.workspace_root.as_deref().and_then(|root| {
-        match state.runtime.project_for_workspace(root) {
+        match state.runtime.project_of_folder(root) {
             Ok(found) => found.map(ProjectRef::from),
             Err(error) => {
                 tracing::warn!(%error, workspace_root = root, "owning-project lookup failed");
@@ -8896,8 +8895,29 @@ async fn agent_sessions(
 ) -> Json<AgentSessionsResponse> {
     let runtime = state.runtime.clone();
     let page = tokio::task::spawn_blocking(move || {
-        q.sessions(&runtime)
-            .map(|(_, sessions)| q.page(q.choose(sessions)))
+        let (_, sessions) = q.sessions(&runtime)?;
+        let page = q.page(q.choose(sessions));
+        // One index for the whole page: it reads `projects.json` once and looks at
+        // each folder once, not for every row and every list.
+        let index = runtime.project_index().ok();
+        let project = |session: &ocean_core::SessionSummary| {
+            let project = index
+                .as_ref()?
+                .project_of(session.workspace_root.as_deref()?)?;
+            Some(AgentOwningProject {
+                id: project.id.to_string(),
+                name: project.name,
+            })
+        };
+        anyhow::Ok(ocean_agent::Page {
+            items: page
+                .items
+                .into_iter()
+                .map(|session| (project(&session), session))
+                .collect(),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+        })
     })
     .await
     .ok()
@@ -8914,15 +8934,10 @@ async fn agent_sessions(
         let guard = state.requests.read().await;
         guard.values().map(|ctl| ctl.status.clone()).collect()
     };
-    // Resolve owning projects from a SINGLE projects.json read: the old per-row
-    // `owning_project_for_root` spawned a `git` subprocess for every session
-    // that was not an exact project root — hundreds of spawns, ~10s to list a
-    // few hundred sessions. Exact-root lookups cover the panel's grouping.
-    let project_index = state.runtime.owning_project_index().unwrap_or_default();
     let summaries: Vec<AgentSessionSummary> = page
         .items
         .into_iter()
-        .map(|s| {
+        .map(|(owning_project, s)| {
             let (active_turn, active_state) = active_request_for_session(&requests, s.id)
                 .map(|(id, state)| (Some(id), Some(state)))
                 .unwrap_or((None, None));
@@ -8946,14 +8961,7 @@ async fn agent_sessions(
                 turn_count: s.turns,
                 workspace_root: s.workspace_root.clone(),
                 git_branch: s.git_branch.clone(),
-                owning_project: s
-                    .workspace_root
-                    .as_deref()
-                    .and_then(|root| project_index.get(root))
-                    .map(|p| AgentOwningProject {
-                        id: p.id.to_string(),
-                        name: p.name.clone(),
-                    }),
+                owning_project,
                 client_type: s.client_type.clone(),
                 session_kind: Some(grouping.kind.as_str().to_string()),
                 session_group: grouping.sub_group,
@@ -10814,6 +10822,10 @@ fn resolved_lifecycle_project_id(
         .find_project(explicit)
         .map_err(|_| "project identity could not be resolved".to_string())?
         .ok_or_else(|| "unknown project_id".to_string())?;
+    // A repository that nobody registered has no scope of its own.
+    if declared.implicit {
+        return Ok(authoritative.map(|project| project.id));
+    }
     if authoritative
         .as_ref()
         .is_some_and(|project| project.id != explicit)
@@ -20600,6 +20612,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -20614,6 +20627,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 2,
                     updated_ms: 2,
+                    implicit: false,
                 },
                 2,
             )
@@ -24523,6 +24537,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: now_ms,
                     updated_ms: now_ms,
+                    implicit: false,
                 },
                 now_ms,
             )
@@ -29401,6 +29416,7 @@ esac
                 config: ProjectConfig::default(),
                 created_ms: 1000 + i,
                 updated_ms: 1000 + i,
+                implicit: false,
             };
             state.runtime.upsert_project(p, 1000 + i).unwrap();
         }
@@ -35747,6 +35763,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 2000,
             updated_ms: 2000,
+            implicit: false,
         };
         let broken = Project {
             id: uuid::Uuid::new_v4(),
@@ -35755,6 +35772,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         state.runtime.upsert_project(good.clone(), 2000).unwrap();
         state.runtime.upsert_project(broken.clone(), 1000).unwrap();
@@ -35838,6 +35856,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
         let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
@@ -35901,6 +35920,7 @@ esac
             config: original_config.clone(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
 
@@ -35995,6 +36015,7 @@ esac
             config: ProjectConfig::default(),
             created_ms: 1000,
             updated_ms: 1000,
+            implicit: false,
         };
         let project = state.runtime.upsert_project(project, 1000).unwrap();
         let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
@@ -36153,6 +36174,7 @@ esac
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )
@@ -36363,6 +36385,7 @@ prunable gitdir file points to non-existent location
                     config: ProjectConfig::default(),
                     created_ms: 1,
                     updated_ms: 1,
+                    implicit: false,
                 },
                 1,
             )

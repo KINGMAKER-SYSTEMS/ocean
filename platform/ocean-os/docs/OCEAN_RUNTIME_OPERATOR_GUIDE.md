@@ -1177,22 +1177,24 @@ PATCH  /v1/devices/{device}               change { send?, name? }
 DELETE /v1/devices/{device}               remove a device
 
 # Projects (named directory-bound workspaces)
-GET    /v1/projects                       list registered projects
+GET    /v1/projects                       list registered projects, then the Git repositories of the chats (implicit: true)
 POST   /v1/projects                       create a project bound to a directory
 GET    /v1/projects/{id}                  project detail
-PATCH  /v1/projects/{id}                  update name and/or config (partial)
+PATCH  /v1/projects/{id}                  update name and/or config (partial); 409 for an implicit project
 DELETE /v1/projects/{id}                  delete a project (sessions become project-less)
 
-# GitHub repository projection (public repositories only; read-only, no PAT or Authorization header)
+# GitHub repository projection (read-only; private repositories only with [github] use_gh = true)
 GET    /v1/repo/github/{project_id}/pulls                         list pull requests (?state=open|closed|all&page=1&per_page=10; max 25)
 GET    /v1/repo/github/{project_id}/pulls/{number}                pull request detail
 GET    /v1/repo/github/{project_id}/head-sha/{sha}/checks         checks for one admitted full 40-hex head SHA
 GET    /v1/repo/github/{project_id}/pulls/{number}/reviews        list pull reviews (?page=1&per_page=10; max 25)
 GET    /v1/repo/github/{project_id}/commits                       list commits (?sha=main&page=1&per_page=10; max 25)
 
-These routes resolve only a registered project's workspace-root `origin` and
-accept only exact public GitHub remote forms. They never accept or forward a PAT,
-never send an `Authorization` header, and expose no aggregate or write route.
+These routes resolve only a project's workspace-root `origin` and accept only
+exact GitHub remote forms. They never accept or forward a PAT, never send an
+`Authorization` header, and expose no aggregate or write route. With
+`use_gh`, the GitHub CLI asks instead, with its own login; see
+[Projects](OPERATIONS.md#projects).
 
 # Filesystem and browser surface support
 GET    /v1/fs/dirs                        list home-sandboxed directories

@@ -50,7 +50,7 @@ mod account_pool;
 pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
-    DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
+    DaemonConfig, DeleteGuardSection, GithubSection, McpSection, OffshoreSection, SearchAdapter,
     SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 mod settings;
@@ -66,6 +66,8 @@ mod context_record;
 mod durable;
 pub use durable::replace as replace_file;
 mod folder_rules;
+mod git_project;
+pub use git_project::ProjectIndex;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -724,6 +726,7 @@ pub struct AgentRuntime {
     config_dir: PathBuf,
     /// Answers for the whole session store without reading every file.
     session_index: Arc<session::SessionIndex>,
+    git_projects: Arc<git_project::GitProjects>,
     state: Arc<RwLock<RuntimeState>>,
     /// Source of tools for every turn. Built-ins plus any MCP/skill providers,
     /// flattened per turn through `tools_for_session`. The agent loop never
@@ -856,6 +859,7 @@ impl AgentRuntime {
         let runtime = Self {
             config_dir: config_dir.clone(),
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
+            git_projects: Arc::default(),
             state: Arc::new(RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(builtin_provider(
                 &config_dir,
@@ -2499,8 +2503,9 @@ impl AgentRuntime {
 
     /// Every registered project, newest-first (`updated_ms DESC, id DESC`).
     ///
-    /// The on-disk index is an unordered array; this returns it in a stable,
-    /// deterministic order so clients (and the cursor in [`Self::list_projects_page`])
+    /// Without the repositories that nobody registered. The on-disk index is an
+    /// unordered array; this returns it in a stable, deterministic order so
+    /// clients (and the cursor in [`Self::list_projects_page`])
     /// see a consistent sequence rather than filesystem/insertion order.
     pub fn list_projects(&self) -> anyhow::Result<Vec<Project>> {
         let mut projects = project::load_all(&self.config_dir)?;
@@ -2508,29 +2513,8 @@ impl AgentRuntime {
         Ok(projects)
     }
 
-    /// One bounded page of projects (OCEAN-250).
-    ///
-    /// Projects are ordered newest-first (`updated_ms DESC, id DESC`) — the same
-    /// stable order [`Self::list_projects`] returns — then sliced by the `after`
-    /// cursor (a project id) and capped via [`clamp_list_limit`]. The returned
-    /// [`Page`] carries `next_cursor` (the last returned project's id) and
-    /// `has_more`; page to the end by repeating with `after = next_cursor`.
-    pub fn list_projects_page(
-        &self,
-        after: Option<&str>,
-        limit: Option<usize>,
-    ) -> anyhow::Result<Page<Project>> {
-        let all = self.list_projects()?;
-        Ok(paginate_by_id(all, after, limit, |p| p.id.to_string()))
-    }
-
-    /// One project by id.
-    pub fn find_project(&self, id: ProjectId) -> anyhow::Result<Option<Project>> {
-        project::find_by_id(&self.config_dir, id)
-    }
-
-    /// The project that owns a given workspace directory, if any project claims
-    /// it. This is the reverse of [`Self::find_project`] → `workspace_root`: it
+    /// The project registered for a given workspace directory, if any claims it.
+    /// This is the reverse of [`Self::find_project`] → `workspace_root`: it
     /// maps a session's bound `workspace_root` back to its owning project, so a
     /// client viewing a session can see (and link to) the project it belongs to
     /// without scanning the project list itself. `None` ⇒ the directory is not a
@@ -2539,7 +2523,7 @@ impl AgentRuntime {
         project::find_by_workspace(&self.config_dir, workspace_root)
     }
 
-    /// Resolve the project that owns a session's workspace, following git
+    /// Resolve the registered project that owns a session's workspace, following git
     /// worktrees back to their main checkout. First tries an exact stored-root
     /// match, then compares canonical roots (so macOS `/var` ↔ `/private/var`
     /// aliases do not lose ownership), and finally resolves the git common-dir's
@@ -2585,38 +2569,8 @@ impl AgentRuntime {
             }
         }
 
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(workspace_root)
-            .arg("rev-parse")
-            .arg("--path-format=absolute")
-            .arg("--git-common-dir")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-
-        let common_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if common_dir.is_empty() {
-            return None;
-        }
-
-        let common_dir = PathBuf::from(common_dir);
-        let common_dir = if common_dir.is_absolute() {
-            common_dir
-        } else {
-            Path::new(workspace_root).join(common_dir)
-        };
-        let common_dir = common_dir.canonicalize().ok()?;
-        let main_root = common_dir.parent()?.canonicalize().ok()?;
-        let main_root_str = main_root.to_string_lossy();
-        let main_root_str = main_root_str.trim_end_matches(std::path::MAIN_SEPARATOR);
-        if main_root_str.is_empty() {
-            return None;
-        }
-
-        exact_owner(main_root_str).or_else(|| canonical_owner(&main_root))
+        let main_root = git_project::Checkout::of(&workspace_canonical)?.root;
+        canonical_owner(&main_root)
     }
 
     fn local_memory_scope(&self, cwd: &str) -> ocean_memory::SessionMemoryScope {
@@ -2628,29 +2582,6 @@ impl AgentRuntime {
             .map_or(SessionMemoryScope::Operator, |project| {
                 SessionMemoryScope::for_project(project.id)
             })
-    }
-
-    /// A cheap owning-project index: each project's `workspace_root` → the
-    /// project, first-match-wins in stored order (mirrors
-    /// [`Self::project_for_workspace`]'s exact-root semantics). Built from ONE
-    /// `projects.json` read so a caller resolving many sessions' owners does a
-    /// single load + O(1) lookups instead of one disk read AND a `git` spawn
-    /// per session — the fix for `GET /v1/agent/sessions` taking ~10s to list
-    /// a few hundred sessions (the per-row `owning_project_for_root` spawned a
-    /// `git rev-parse` for every session that was not an exact project root).
-    /// Exact-root grouping is all the session panel needs; worktree→main-repo
-    /// resolution stays in the single-session detail path.
-    pub fn owning_project_index(&self) -> anyhow::Result<HashMap<String, Project>> {
-        let mut index: HashMap<String, Project> = HashMap::new();
-        for project in project::load_all(&self.config_dir)? {
-            if project.workspace_root.is_empty() {
-                continue;
-            }
-            index
-                .entry(project.workspace_root.clone())
-                .or_insert(project);
-        }
-        Ok(index)
     }
 
     /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`.
@@ -7005,6 +6936,7 @@ mod tests {
     mod context_checkpoint;
     mod cut_results;
     mod folder_rules;
+    mod git_projects;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;
@@ -8469,6 +8401,7 @@ mod tests {
             config: Default::default(),
             created_ms: 0,
             updated_ms: 0,
+            implicit: false,
         };
         assert_eq!(
             runtime.local_memory_scope(workspace_root),
@@ -12539,6 +12472,7 @@ done
         let settings = Arc::new(Settings::load(&config_dir));
         AgentRuntime {
             session_index: Arc::new(session::SessionIndex::new(&config_dir)),
+            git_projects: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir.clone(), &settings),
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
@@ -17019,6 +16953,7 @@ done
             config: ProjectConfig::default(),
             created_ms: 0,
             updated_ms: updated,
+            implicit: false,
         };
         let mut projects = vec![mk(100), mk(300), mk(200)];
         sort_projects_newest_first(&mut projects);
@@ -17104,6 +17039,7 @@ done
                     config: ocean_core::ProjectConfig::default(),
                     created_ms: 10,
                     updated_ms: 10,
+                    implicit: false,
                 },
                 20,
             )
@@ -17134,11 +17070,10 @@ done
     }
 
     #[test]
-    fn owning_project_index_maps_each_distinct_root_to_its_project() {
-        // Two projects at distinct roots → the index holds both, each root keyed
-        // to its own project by id. No git is involved: owning_project_index
-        // reads projects.json once (the perf fix for the sessions endpoint).
-        let config_dir = temp_config_dir("owning-project-index-distinct");
+    fn project_index_keeps_first_stored_project_for_a_duplicate_root() {
+        // Two projects claim the SAME workspace_root. The index and
+        // project_for_workspace, which rooms use, must name the same owner.
+        let config_dir = temp_config_dir("project-index-duplicate-root");
         let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
@@ -17151,55 +17086,7 @@ done
             config: ocean_core::ProjectConfig::default(),
             created_ms: ts,
             updated_ms: ts,
-        };
-
-        let alpha_id = uuid::Uuid::new_v4();
-        let beta_id = uuid::Uuid::new_v4();
-        // upsert appends distinct-id projects in insertion order.
-        runtime
-            .upsert_project(mk(alpha_id, "alpha", "/srv/alpha", 100), 100)
-            .unwrap();
-        runtime
-            .upsert_project(mk(beta_id, "beta", "/srv/beta", 200), 200)
-            .unwrap();
-
-        let index = runtime.owning_project_index().unwrap();
-        assert_eq!(index.len(), 2, "both distinct-root projects are present");
-        assert_eq!(
-            index.get("/srv/alpha").map(|p| p.id),
-            Some(alpha_id),
-            "alpha's root maps to alpha"
-        );
-        assert_eq!(
-            index.get("/srv/beta").map(|p| p.id),
-            Some(beta_id),
-            "beta's root maps to beta"
-        );
-
-        let _ = std::fs::remove_dir_all(config_dir);
-    }
-
-    #[test]
-    fn owning_project_index_keeps_first_stored_project_for_a_duplicate_root() {
-        // Two projects claim the SAME workspace_root. owning_project_index walks
-        // projects in stored order and is first-match-wins (entry().or_insert),
-        // exactly mirroring project_for_workspace / find_by_workspace
-        // (load_all().into_iter().find). The batch path and the per-session
-        // detail path MUST resolve a duplicate root to the same owner, so we
-        // assert agreement between the two here.
-        let config_dir = temp_config_dir("owning-project-index-duplicate-root");
-        let runtime = runtime(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-        );
-
-        let mk = |id: uuid::Uuid, name: &str, root: &str, ts: i64| Project {
-            id,
-            name: name.into(),
-            workspace_root: root.into(),
-            config: ocean_core::ProjectConfig::default(),
-            created_ms: ts,
-            updated_ms: ts,
+            implicit: false,
         };
 
         let shared_root = "/srv/shared";
@@ -17213,38 +17100,30 @@ done
             .upsert_project(mk(second_id, "second", shared_root, 200), 200)
             .unwrap();
 
-        let index = runtime.owning_project_index().unwrap();
-        assert_eq!(
-            index.len(),
-            1,
-            "a duplicate root collapses to a single entry"
-        );
-        let indexed = index
-            .get(shared_root)
-            .expect("the shared root is present once");
+        let index = runtime.project_index().unwrap();
+        let indexed = index.project_of(shared_root).unwrap();
         assert_eq!(
             indexed.id, first_id,
             "the first-stored project wins for a duplicate root"
         );
 
-        // Consistency: the single-root lookup the detail path uses agrees.
         let lookup = runtime
             .project_for_workspace(shared_root)
             .unwrap()
             .expect("project_for_workspace resolves the shared root");
         assert_eq!(
             lookup.id, first_id,
-            "project_for_workspace and owning_project_index agree on duplicate roots"
+            "project_for_workspace and project_index agree on duplicate roots"
         );
 
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
     #[test]
-    fn owning_project_index_skips_empty_root_and_misses_unregistered_roots() {
+    fn project_index_skips_empty_root_and_misses_unregistered_roots() {
         // A project whose workspace_root is the empty string is skipped (never
         // keyed), and a root no project claims is simply absent from the map.
-        let config_dir = temp_config_dir("owning-project-index-empty-and-miss");
+        let config_dir = temp_config_dir("project-index-empty-and-miss");
         let runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
@@ -17260,6 +17139,7 @@ done
                     config: ocean_core::ProjectConfig::default(),
                     created_ms: 100,
                     updated_ms: 100,
+                    implicit: false,
                 },
                 100,
             )
@@ -17273,29 +17153,22 @@ done
                     config: ocean_core::ProjectConfig::default(),
                     created_ms: 200,
                     updated_ms: 200,
+                    implicit: false,
                 },
                 200,
             )
             .unwrap();
 
-        let index = runtime.owning_project_index().unwrap();
+        let index = runtime.project_index().unwrap();
+        assert!(index.project_of("").is_none(), "an empty root owns nothing");
         assert_eq!(
-            index.len(),
-            1,
-            "only the project with a non-empty root is indexed"
-        );
-        assert!(
-            !index.contains_key(""),
-            "an empty workspace_root is never a key"
-        );
-        assert_eq!(
-            index.get("/srv/claimed").map(|p| p.id),
+            index.project_of("/srv/claimed").map(|p| p.id),
             Some(claimed_id),
             "the claimed root maps to its project"
         );
         assert!(
-            !index.contains_key("/srv/nobody-claims-this"),
-            "an unregistered root is absent"
+            index.project_of("/srv/nobody-claims-this").is_none(),
+            "a folder in no repository has no project"
         );
 
         let _ = std::fs::remove_dir_all(config_dir);
@@ -17318,6 +17191,7 @@ done
                 config: ocean_core::ProjectConfig::default(),
                 created_ms: 1000 + i,
                 updated_ms: 1000 + i,
+                implicit: false,
             };
             runtime.upsert_project(p, 1000 + i).unwrap();
         }

@@ -336,6 +336,34 @@ this into `<config_dir>/ocean.toml` and restart the daemon:
 automatic = false
 ```
 
+## Projects
+
+The Git repository of a chat is a project by itself. It is known in every client,
+in its worktrees and in a second clone, because its id comes from the address of
+`origin`, or from its folder when it has none. `GET /v1/projects` lists such
+projects after the registered ones, with `implicit: true`. Ocean finds them in
+the folders of its chats and writes nothing down for them.
+
+Registering a folder (`POST /v1/projects`) still has a use. Only a registered
+project has a name of your choice, settings, extensions of its own and memories
+apart from the rest. It takes the place of the implicit one and gets a new id.
+
+The list of chats looks at each folder once. When a repository gets another
+`origin`, open one of its chats or restart the daemon.
+
+The GitHub views of a project show public repositories. To let them ask the
+GitHub CLI, and so show every repository that its login can read, write this into
+`<config_dir>/ocean.toml` and restart the daemon:
+
+```toml
+[github]
+use_gh = true
+```
+
+`gh` then answers for public repositories too. It is only asked to read, gets 30
+seconds, and uses the login of `gh auth login` for github.com; Ocean never sees a
+token, and `GH_TOKEN` in the daemon's environment does not count.
+
 ## Permissions
 
 Mutating tools are gated unless the operator explicitly enables a trusted mode.

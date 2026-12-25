@@ -66,9 +66,19 @@ pub struct DaemonConfig {
     pub delete_guard: DeleteGuardSection,
     /// `None` → the copies of the data stay on one disk.
     pub copies: Option<CopiesSection>,
+    pub github: GithubSection,
     /// `None` → no model names a chat. A file without the table gets the default
     /// one, which lets it.
     pub titles: Option<TitlesSection>,
+}
+
+/// The `[github]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubSection {
+    /// Whether the GitHub views ask `gh`, with the login that the owner gave it,
+    /// and so also show private repositories.
+    pub use_gh: bool,
 }
 
 /// The `[titles]` table.

@@ -181,6 +181,10 @@ pub struct Project {
     pub config: ProjectConfig,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Nobody registered it: it is the Git repository of some chats. Registering
+    /// its folder puts a project with an id of its own in its place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit: bool,
 }
 
 /// Response for `GET /v1/projects`.

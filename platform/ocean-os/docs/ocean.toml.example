@@ -103,6 +103,12 @@ timeout_secs = 15
 # glm = 1800
 # "glm/glm-5.4" = 2400
 
+# The GitHub views show public repositories. To also show those that you can see
+# with the GitHub CLI, let them ask `gh` with its login. It only reads, and Ocean
+# holds no token; see "Projects" in docs/OPERATIONS.md.
+# [github]
+# use_gh = true
+
 # A small model of the chat's own provider names the chats that you lead, with two
 # calls per chat at most; see "Chat titles" in docs/OPERATIONS.md. To stop that:
 # [titles]
