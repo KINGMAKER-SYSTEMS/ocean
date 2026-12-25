@@ -31,7 +31,11 @@ def play_all(runner, daemon, suite, folder):
     command = [sys.executable, "-IB", runner, "run", "--daemon", daemon, "--suite", suite]
     cases = play(command, [path.stem for path in suite.glob("*.json")], AT_ONCE, folder / "together", end)
     slow = [name for name, case in cases.items() if case["status"] == "timeout"]
-    cases.update(play(command, slow, 1, folder / "alone", end))
+    again = play(command, slow, 1, folder / "alone", end)
+    for case in again.values():
+        if case["status"] == "unfinished":
+            case["error"] = "it took too long, and there was no time to play it again"
+    cases.update(again)
     return dict(sorted(cases.items()))
 
 

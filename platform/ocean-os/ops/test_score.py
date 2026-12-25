@@ -106,6 +106,7 @@ class ScoreTest(unittest.TestCase):
                 (run / "results.json").write_text('{"cases": [{"status": "timeout", "error": "too long"}]}')
             ''', "slow")
         self.assertEqual(result["cases"]["slow"]["status"], "unfinished")
+        self.assertIn("it took too long", result["cases"]["slow"]["error"])
 
     def test_the_time_for_a_score_ends(self):
         cases = [f"case-{n}" for n in range(score.AT_ONCE + 2)]

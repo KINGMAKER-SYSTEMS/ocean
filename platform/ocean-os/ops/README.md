@@ -249,10 +249,11 @@ tests has one too: the result is in the summary of the run, and the file is its 
 `compare` returns 1 when a case that passed in the old score does not pass in the new one or
 is gone, or when a case takes over 10% more requests or bytes. A case that is `unfinished` in
 one of the two says nothing about the build: `compare` names it and, when nothing is worse,
-returns 2, no verdict. Take that score again. Compare scores of the same kind of build,
-because its features decide which tools a request holds. A change for the worse that is wanted
-gets a line in [`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old
-score.
+returns 2, no verdict. Take that score again. When the second one gives no verdict either,
+and says that cases took too long, the build hangs. Only 0 means that nothing got worse.
+Compare scores of the same kind of build, because its features decide which tools a request
+holds. A change for the worse that is wanted gets a line in
+[`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_stand_in.py
