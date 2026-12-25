@@ -127,7 +127,7 @@ pub(crate) async fn run_typed(
     line: &str,
     say: &(dyn Fn(String) + Send + Sync),
 ) -> anyhow::Result<()> {
-    let words = shell_words::split(line).context("a quote is not closed")?;
+    let words = shell_words::split(line)?;
     let command = match <Typed as clap::Parser>::try_parse_from(words) {
         Ok(typed) => typed.command.unwrap_or(McpCommand::List),
         Err(usage) => bail!("{usage}"),

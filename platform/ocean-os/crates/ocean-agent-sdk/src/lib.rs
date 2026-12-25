@@ -2199,6 +2199,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/context",
     "/diff",
     "/lsp",
+    "/mcp",
     "/rules",
     "/memory",
     "/goal",

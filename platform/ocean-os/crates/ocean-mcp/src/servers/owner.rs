@@ -134,9 +134,10 @@ impl McpServers {
             (server.retry(), server.state.clone())
         };
         attempt.await;
-        let error = match state.borrow().client(name) {
-            Err(_) => None,
-            Ok(client) => {
+        let client = state.borrow().client(name).ok();
+        let error = match client {
+            None => None,
+            Some(client) => {
                 let deadline = Instant::now() + CONNECT_TIMEOUT;
                 let list = |client: Arc<McpClient>| async move { client.list_tools().await };
                 let listed = send(&state, name, client.clone(), deadline, list).await;

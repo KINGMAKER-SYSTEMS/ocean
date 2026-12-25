@@ -160,7 +160,7 @@ async fn mcp_shows_what_the_command_says_and_its_end_as_a_notice() {
     app.on_crossterm(key_event(KeyCode::Esc));
     settle(&mut app).await;
     settle(&mut app).await;
-    assert_eq!(app.status, "a quote is not closed");
+    assert_eq!(app.status, "missing closing quote");
     assert!(app.inspect.is_none());
 
     app.dispatch(Action::Mcp("forget notes".into()));
