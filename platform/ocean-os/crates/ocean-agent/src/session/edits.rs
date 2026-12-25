@@ -103,21 +103,29 @@ fn settled(path: &Path) -> PathBuf {
 /// The successful edits in `rows`: the file as the tool named it, and the change
 /// as lines of a diff.
 fn edits_in(rows: &[Message]) -> Vec<(String, String)> {
+    let calls = successful_calls(rows).into_iter();
+    calls
+        .flat_map(|(call, result)| written_by(&call, &result))
+        .collect()
+}
+
+/// Each call in `rows` that succeeded, with the text of its result.
+pub(crate) fn successful_calls(rows: &[Message]) -> Vec<(SessionToolContext, String)> {
     let mut unanswered: HashMap<String, VecDeque<SessionToolContext>> = HashMap::new();
-    let mut edits = Vec::new();
+    let mut answered = Vec::new();
     for row in with_targets(rows).iter().flat_map(tool_context_entries) {
         let calls = unanswered.entry(row.tool_call_id.clone()).or_default();
         if row.kind == "call" {
             calls.push_back(row);
         } else if let Some(call) = calls.pop_front().filter(|_| row.is_error != Some(true)) {
-            edits.extend(written_by(&call, &row.text));
+            answered.push((call, row.text));
         }
     }
-    edits
+    answered
 }
 
 /// The files a successful call wrote, each with the change as lines of a diff.
-fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String, String)> {
+pub(crate) fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String, String)> {
     let argument = |name: &str| {
         let value = call.arguments.as_ref().and_then(|args| args[name].as_str());
         value.unwrap_or_default().to_string()

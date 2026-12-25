@@ -881,6 +881,14 @@ If both enabled fallbacks exist in a directory without `AGENTS.md`, Ocean
 skips that directory's imports and logs the two source names. Pi guidance
 can be migrated to native `AGENTS.md`.
 
+In a Git checkout, an agent also gets the rules of the folders below or beside
+the turn directory when it reads or writes a file there: the parts of their
+instruction files that name the file or its folder, each once in a chat, and
+again after a summary. If no part names it, the agent is told that the file with
+the rules exists. Ocean sends about 1,500 tokens of rules at most before each
+answer, less to a model with a small window, and the rest before the next one.
+Files that Git ignores, `node_modules` and nested repositories bring no rules.
+
 Remove a source or its entire entry to revoke it for subsequent turns,
 including resumed sessions. Invalid daemon configuration disables
 compatibility imports while native guidance remains available. Project-local

@@ -65,6 +65,7 @@ pub mod agentdir;
 mod context_record;
 mod durable;
 pub use durable::replace as replace_file;
+mod folder_rules;
 mod handoff;
 pub use handoff::HandoffError;
 mod memory_tools;
@@ -4398,6 +4399,10 @@ impl AgentRuntime {
             cfg.artifacts = self.capabilities.artifacts_for(&tool_ctx);
         }
         cfg.checkpoint_tools = checkpoint_tools;
+        let window = snapshot.model.context_window;
+        let rules_of_folders =
+            folder_rules::FolderRules::listener(&req.cwd, &self.config_dir, window);
+        cfg.listeners.push(rules_of_folders);
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
         }
@@ -6967,6 +6972,7 @@ mod tests {
     mod compact_session;
     mod context_checkpoint;
     mod cut_results;
+    mod folder_rules;
     mod saved_history;
     #[cfg(unix)]
     mod search_engine;

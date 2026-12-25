@@ -44,6 +44,8 @@ ocean-protocol.workspace = true
 # `complete_once` advisor path needs `StreamExt::next` (same 0.3 line the
 # protocol crate already pulls in).
 futures = "0.3"
+# Reads a project's .gitignore files for one path (`src/folder_rules.rs`).
+ignore.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

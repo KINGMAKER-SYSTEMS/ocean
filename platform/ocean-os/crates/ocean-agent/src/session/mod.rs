@@ -14,7 +14,7 @@ mod search;
 mod undone;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
-pub(crate) use edits::EditRecord;
+pub(crate) use edits::{successful_calls, written_by, EditRecord};
 pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;

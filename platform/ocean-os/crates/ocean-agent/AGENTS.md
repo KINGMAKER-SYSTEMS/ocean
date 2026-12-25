@@ -407,6 +407,19 @@ transcripts by session id.
   sources. Read regular files through link-safe paths, retaining at most 64 KiB
   of content per file and 192 KiB of instruction text per prompt.
   Diagnostics name the source and path without including file contents.
+- `src/folder_rules.rs` tells the rules of a folder that is not on the way from
+  the turn's folder to the root, once a tool read or wrote a file there. It is a
+  `RoundListener` of ocean-runtime, so its text joins the runtime note after the
+  tool results. It keeps no state: what was used and told is read from the
+  messages the model still sees. That is why a restart repeats nothing and a
+  summary brings a piece again; never replace it by a list kept in memory.
+  It picks the file and reads it like the system prompt, so a folder's text never
+  gets more trust than the root's: links, a missing grant, an ignored file,
+  `node_modules`, a nested repository and a folder outside Git bring nothing. Each
+  line of a project's text is quoted with `> `. Names such as `lib.rs` or
+  `src` match only with a folder that says which one is meant. A new tool that
+  names its file in `path` counts by itself; another one belongs in `used_by`.
+  Verify with `cargo test --locked -p ocean-agent --lib folder_rules`.
 - OMP context comes from the context assembler and rules/config discovery
   mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
   at audited revision `03c48d073bd4849726cc14750b5aecfa310bdf26`.
