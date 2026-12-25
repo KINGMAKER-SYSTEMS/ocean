@@ -33,7 +33,8 @@ impl World {
         let home = folder.path().canonicalize().unwrap().join("home");
         let project = home.join("dev/project");
         std::fs::create_dir_all(&project).unwrap();
-        let person = "[user]\nname = Person\nemail = p@localhost\n";
+        // After a commit Git would go on in the background and change `.git`.
+        let person = "[user]\nname = Person\nemail = p@localhost\n[maintenance]\nauto = false\n";
         std::fs::write(home.join(".gitconfig"), person).unwrap();
         let world = Self {
             store: open(&home),
@@ -196,7 +197,10 @@ type Stored = (String, Vec<u8>);
 /// The files below `folder`, without its Git data.
 fn files(folder: &Path) -> BTreeMap<String, Stored> {
     let mut files = BTreeMap::new();
-    for (path, (mode, _, bytes)) in everything(folder) {
+    let entries = std::fs::read_dir(folder).unwrap();
+    let entries = entries.map(|entry| entry.unwrap().path());
+    let project = entries.filter(|path| !path.ends_with(".git"));
+    for (path, (mode, _, bytes)) in project.flat_map(|path| everything(&path)) {
         let path = path.strip_prefix(folder).unwrap();
         let mode = match mode & 0o170000 {
             0o120000 => "120000",
@@ -204,10 +208,8 @@ fn files(folder: &Path) -> BTreeMap<String, Stored> {
             0o100000 => "100644",
             _ => continue,
         };
-        if !path.starts_with(".git") {
-            let path = path.to_str().unwrap().to_string();
-            files.insert(path, (mode.to_string(), bytes));
-        }
+        let path = path.to_str().unwrap().to_string();
+        files.insert(path, (mode.to_string(), bytes));
     }
     files
 }

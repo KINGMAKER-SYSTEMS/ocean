@@ -91,8 +91,9 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
 through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
-page that the door serves, `routes.rs` the owner's routes. They are not the machines in `devices.toml`, which Ocean acts on over SSH (see Device
-actions). Both use paths under `/v1/devices` and the folder `devices/` in the
+page that the door serves, `web/bundle.rs` how the app is packed, `routes.rs` the
+owner's routes. They are not the machines in `devices.toml`, which Ocean acts on
+over SSH (see Device actions). Both use paths under `/v1/devices` and the folder `devices/` in the
 state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 `known_hosts/` to device actions.
 
@@ -109,6 +110,10 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `Devices::remove` first takes the entry out of the list and then cancels the
   device's token. It holds the lock that `Devices::check` takes, so no request
   can get a token in between.
+- `GET /v1/devices/access` shows the name that opening the door makes public, before
+  the owner agrees to it. It must not change anything.
+- A refusal that the owner reads has a sentence (`ApiError::saying`), which the
+  terminal shows as it is.
 - The door is a listener of its own on `127.0.0.1:4783`. Only the owner opens it,
   with `POST /v1/devices/access`. A start opens it again only if
   `device-door.json` in the config directory says that it was open. That file is
@@ -131,6 +136,11 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
   the first check alone. A device opens these before it is connected, so nothing
   private may be in them. A request is looked up among the loaded files and never
   becomes a path on the disk.
+- `build.rs` puts the app from the folder `OCEAN_WEB_BUNDLE` inside the program,
+  and stops if anything in it is wrong; without the variable there is no app.
+  `packaging/build-web-bundle.sh` makes the folder. The door packs `OCEAN_WEB_DIR`
+  with the same code. `web_app` in `/health` says whether there is an app.
+  `bundle.rs` is compiled into `build.rs` too, so it can use nothing but `flate2`.
 - Each of these answers has one content security policy. It lets run what the door
   serves as a file and, by its hash, each script inside `index.html`, and nothing
   that an agent wrote. Do not add an inline script to `connect.html`, an outside
