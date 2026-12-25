@@ -443,7 +443,7 @@ Sessions are currently JSON-backed. Same-session load, run, and save is serializ
 
 A session keeps every message. When a long one outgrows its model, a turn hides the oldest messages from the model in one step, with a note in their place that repeats the latest request among them; they stay in the file and in every client. A step leaves about a third of the budget: the smallest of 75% of the window without the reply, 300,000 tokens, and 90% of the size at which the provider starts to charge more. Models with a window under 64,000 tokens are sent old tool output blanked instead. Session files are never deleted for their age, unless you set `OCEAN_SESSION_TTL_DAYS` to a number of days. If two files have the same session id, Ocean uses the newest. It renames the other to `<id>.json.kept-<ms>`, in the same folder, unless all its messages are in the newest too.
 
-So the `sessions` folder only grows, and pictures take most of the room; `du -sh` shows how much. To free some, set `OCEAN_SESSION_TTL_DAYS`, or stop the daemon and delete the files of single chats. A `.kept-` file stays until you delete it.
+So the `sessions` folder only grows, and pictures take most of the room; `du -sh` shows how much. To free some, set `OCEAN_SESSION_TTL_DAYS`, or stop the daemon and delete the files of single chats. A `.kept-` file stays until you delete it. Next to the chats, the [undo record](OPERATIONS.md#undo-record) takes about 2 GB at most, or more after a day with many changes. What a chat changed stays there for up to 14 days, also after you delete the chat.
 
 The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit. The chat keeps them all.
 
@@ -748,8 +748,8 @@ plugins and browsers.
 
 A second signal while the daemon waits for its turns ends it at once with code 75,
 and so does a stage 2 that takes too long all the same. The daemon first kills the
-shell commands that its turns wait for, so that none of them goes on beside a
-second try. Every other program goes on until it ends by itself: what a command had
+shell commands that its turns wait for and the `git` of the undo record, so that
+none of them goes on beside a second try. Every other program goes on until it ends by itself: what a command had
 left running in the background, the program of a hook, the program of a turn on a
 native command-line agent, and `git` and `ssh` of the offshore and device tools. A
 private browser goes on until the next start ends it.

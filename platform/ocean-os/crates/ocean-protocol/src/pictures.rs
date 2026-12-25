@@ -18,7 +18,8 @@ const HEADER_BASE64: usize = 1 << 20;
 /// The most base64 bytes of pictures in one request. The lowest limit for a whole
 /// request that a provider names is 20 MB: Gemini, and Claude on Amazon Bedrock.
 const MAX_PICTURE_BYTES: usize = 15_000_000;
-/// The same for a request through a login hub, which takes 8 MiB in all.
+/// The same for a request through a login hub. One that was not updated takes
+/// 8 MiB in all.
 pub const HUB_PICTURE_BYTES: usize = 5_000_000;
 
 /// `context` with a note in place of each picture that would make the provider or

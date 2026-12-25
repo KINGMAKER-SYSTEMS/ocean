@@ -27,10 +27,10 @@ use tokio_util::sync::CancellationToken;
 use crate::room_operator::{OperatorAuthError, OPERATOR_HEADER};
 use crate::AppState;
 
-/// Room for the pictures of a request and for its text, of which a turn sends
-/// 300,000 tokens at most. Axum's default is 2 MiB.
-pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const _: () = assert!(MAX_BODY_BYTES > HUB_PICTURE_BYTES + 3_000_000);
+/// Room for the pictures of a request and for its text. A long turn can fill a
+/// window of 1,000,000 tokens, which is up to 4 MB of JSON. Axum's default is 2 MiB.
+pub(crate) const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+const _: () = assert!(MAX_BODY_BYTES > HUB_PICTURE_BYTES + 5_000_000);
 
 #[cfg(test)]
 pub(crate) const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";

@@ -560,7 +560,8 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
 
 Nothing else in the state folder is copied. The downloads of private browsers, the
-log and the reports of the watchdog stay where they are after a restore. The
+undo record, the log and the reports of the watchdog stay where they are after a
+restore. The
 last good `ocean.toml` in `settings/` is a copy itself, and the next start or turn
 with a correct file renews it.
 

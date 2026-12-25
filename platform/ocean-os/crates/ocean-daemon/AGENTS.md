@@ -433,7 +433,7 @@ target.
   that shuts down answers 503 `hub_shutting_down`. A reply that the provider or
   the shutdown cuts off is cut off for the client too, so the round retry sees
   what it would see without a hub. A client disconnect cancels the upstream call; no request context or credential
-  is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
+  is logged. The route takes bodies up to 10 MiB (`MAX_BODY_BYTES`), since a chat
   that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
