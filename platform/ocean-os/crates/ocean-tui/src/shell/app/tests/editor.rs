@@ -8,7 +8,7 @@ fn esc_belongs_to_the_question_of_the_editor() {
     std::fs::write(&path, "mine").unwrap();
     let mut app = offline_app();
     app.dispatch(Action::OpenFile(path.clone()));
-    let mut press = |app: &mut App, code, modifiers| {
+    let press = |app: &mut App, code, modifiers| {
         let key = crossterm::event::KeyEvent::new(code, modifiers);
         app.on_crossterm(CrosstermEvent::Key(key));
     };

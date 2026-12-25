@@ -55,9 +55,8 @@ async fn opened() -> Fixture {
 async fn a_saved_login_is_signed_out_after_one_yes() {
     let mut fixture = opened().await;
     let card = fixture.card();
-    for text in ["› Claude (Pro/Max plan) Codex OAuth Codex OAuth, account 2"] {
-        assert!(card.contains(text), "{text}: {card}");
-    }
+    let logins = "› Claude (Pro/Max plan) Codex OAuth Codex OAuth, account 2";
+    assert!(card.contains(logins), "{card}");
     assert!(!card.contains("ChatGPT") && !card.contains(".codex home"));
 
     fixture.type_in("\n");
