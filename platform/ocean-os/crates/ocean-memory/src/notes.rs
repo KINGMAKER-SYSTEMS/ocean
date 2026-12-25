@@ -20,7 +20,7 @@ const DAY: i64 = 24 * 60 * 60;
 /// A note that nobody has used for so long may no longer be true.
 const UNUSED: i64 = 180 * DAY;
 /// So many words of a question count.
-const MAX_WORDS: usize = 64;
+pub const MAX_WORDS: usize = 64;
 /// A word is rare when no more notes than this have it.
 const RARE: usize = 3;
 /// So many of the notes that fit best are looked at closer.
@@ -34,8 +34,8 @@ pub struct NoteReach(Vec<Shelf>);
 struct Shelf {
     scope: SessionMemoryScope,
     owner: PrincipalId,
-    /// The chat's repository has left this project. It keeps the notes up to this
-    /// number, and no later one.
+    /// The chat's place has left this project. It keeps the notes up to this number,
+    /// and no later one.
     until: Option<u64>,
 }
 
@@ -131,21 +131,30 @@ struct Hit<'a> {
 }
 
 impl SqliteMemoryStore {
-    /// What a chat in a project can use: the notes of the project, those of the
-    /// projects that its repository belonged to before, and the operator's own.
+    /// What a chat in a project can use: the notes of the project, those that the chats
+    /// of its place could use before, and the operator's own.
     ///
-    /// `repository` is a mark that stays when the repository gets another address
-    /// or is registered. The notes that it could use until then stay with it. They
-    /// are not given to the other copies of the project that it has come to.
-    pub fn project_reach(&mut self, project: Uuid, repository: Option<&str>) -> Result<NoteReach> {
+    /// `place` names the chats that always have the same project, also when that becomes
+    /// another one: two places with one name would hand each other their notes. When it
+    /// does, they keep the notes that they could use until then. These are not given to
+    /// the other places of the project that they have come to.
+    pub fn project_reach(&mut self, project: Uuid, place: Option<&str>) -> Result<NoteReach> {
         let mut shelves = vec![Shelf::all(SessionMemoryScope::for_project(project))];
-        if let Some(repository) = repository {
-            self.move_in(repository, project)?;
+        if let Some(place) = place {
+            let is_home: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_homes
+                               WHERE place = ?1 AND project = ?2 AND until_seq IS NULL)",
+                params![place, project],
+                |row| row.get(0),
+            )?;
+            if !is_home {
+                self.move_in(place, project, &[])?;
+            }
             let mut earlier = self.conn.prepare(
                 "SELECT project, until_seq FROM memory_homes
-                 WHERE repository = ?1 AND until_seq > 0 ORDER BY project",
+                 WHERE place = ?1 AND until_seq > 0 ORDER BY project",
             )?;
-            let earlier = earlier.query_map([repository], |row| {
+            let earlier = earlier.query_map([place], |row| {
                 Ok(Shelf {
                     until: Some(row.get(1)?),
                     ..Shelf::all(SessionMemoryScope::for_project(row.get(0)?))
@@ -159,40 +168,47 @@ impl SqliteMemoryStore {
         Ok(NoteReach(shelves))
     }
 
-    fn move_in(&mut self, repository: &str, project: Uuid) -> Result<()> {
-        let is_home: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_homes
-                           WHERE repository = ?1 AND project = ?2 AND until_seq IS NULL)",
-            params![repository, project],
-            |row| row.get(0),
-        )?;
-        if is_home {
-            return Ok(());
-        }
+    /// The chats that could use `before` have this project and place now, and keep what
+    /// they could use.
+    pub fn keep_reach(&mut self, before: &NoteReach, project: Uuid, place: &str) -> Result<()> {
+        self.move_in(place, project, &before.0)
+    }
+
+    fn move_in(&mut self, place: &str, project: Uuid, before: &[Shelf]) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let left: Option<Uuid> = tx
             .query_row(
-                "SELECT project FROM memory_homes WHERE repository = ?1 AND until_seq IS NULL",
-                [repository],
+                "SELECT project FROM memory_homes WHERE place = ?1 AND until_seq IS NULL",
+                [place],
                 |row| row.get(0),
             )
             .optional()?;
-        if let Some(left) = left {
-            let scope = SessionMemoryScope::for_project(left);
+        let left = left.map(|left| Shelf::all(SessionMemoryScope::for_project(left)));
+        for shelf in before.iter().chain(&left) {
+            let Some(earlier) = project_in(shelf.partition()?).filter(|it| *it != project) else {
+                continue;
+            };
             tx.execute(
-                "UPDATE memory_homes SET until_seq =
-                     (SELECT COALESCE(MAX(seq), 0) FROM memories
-                      WHERE partition = ?3 AND owner = ?4)
-                 WHERE repository = ?1 AND project = ?2",
-                params![repository, left, scope.partition_principal(), LOCAL_OWNER],
+                "INSERT INTO memory_homes (place, project, until_seq)
+                 SELECT ?1, ?2, COALESCE(MAX(seq), 0) FROM memories
+                 WHERE partition = ?3 AND owner = ?4 AND seq <= ?5 AND deleted_at IS NULL
+                 ON CONFLICT (place, project) DO UPDATE SET
+                     until_seq = max(excluded.until_seq, COALESCE(until_seq, 0))",
+                params![
+                    place,
+                    earlier,
+                    shelf.partition()?,
+                    shelf.owner.0,
+                    shelf.until()
+                ],
             )?;
         }
         tx.execute(
-            "INSERT INTO memory_homes (repository, project) VALUES (?1, ?2)
-             ON CONFLICT (repository, project) DO UPDATE SET until_seq = NULL",
-            params![repository, project],
+            "INSERT INTO memory_homes (place, project) VALUES (?1, ?2)
+             ON CONFLICT (place, project) DO UPDATE SET until_seq = NULL",
+            params![place, project],
         )?;
         tx.commit()?;
         Ok(())
@@ -321,7 +337,6 @@ impl SqliteMemoryStore {
         root: Option<&Path>,
         now: i64,
     ) -> Result<Option<(FoundNote, i64)>> {
-        let personal = hit.shelf.is_personal();
         let mut row = self.conn.prepare_cached(
             "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq,
                     substr(json_extract(m.body, '$.text'), 1, ?5),
@@ -346,7 +361,7 @@ impl SqliteMemoryStore {
             let provenance: Option<Provenance> = serde_json::from_str(&provenance).ok();
             let note = FoundNote {
                 fact: read_fact(row)?,
-                personal,
+                personal: hit.shelf.is_personal(),
                 client: row.get(6)?,
                 commit: provenance
                     .as_ref()
@@ -362,8 +377,10 @@ impl SqliteMemoryStore {
         let Some((mut note, provenance, used_at)) = found.optional()? else {
             return Ok(None);
         };
+        // The chats of a Room, or of the operator, work in different folders.
+        let in_project = matches!(hit.shelf.scope, SessionMemoryScope::Project(_));
         note.doubt = match (root, provenance) {
-            (Some(root), Some(from)) if !personal => missing_file(root, &from),
+            (Some(root), Some(from)) if in_project => missing_file(root, &from),
             _ => None,
         };
         if now - used_at > UNUSED {
@@ -419,9 +436,7 @@ impl SqliteMemoryStore {
                 if fact.text.split_whitespace().eq(text.split_whitespace()) {
                     return Ok(Some(Retained::Known(fact)));
                 }
-                let its = distinct_words(&fact.text);
-                let shared = its.intersection(&words).count();
-                if shared > 0 && shared * 5 >= its.len().max(words.len()) * 4 {
+                if are_similar(&distinct_words(&fact.text), &words) {
                     similar.get_or_insert(fact);
                 }
             }
@@ -488,6 +503,17 @@ fn missing_file(root: &Path, provenance: &Provenance) -> Option<Doubt> {
     let (_, gone) =
         named.find(|(anchor, _)| files.resolve(anchor, WORKTREE) == Resolution::Dead)?;
     Some(Doubt::FileGone(gone.clone()))
+}
+
+/// Whether they share four fifths of their words.
+fn are_similar(some: &HashSet<String>, others: &HashSet<String>) -> bool {
+    let shared = some.intersection(others).count();
+    shared > 0 && shared * 5 >= some.len().max(others.len()) * 4
+}
+
+/// The project whose notes these are, if they are one's.
+fn project_in(partition: &str) -> Option<Uuid> {
+    partition.strip_prefix(PROJECT_PARTITION)?.parse().ok()
 }
 
 fn distinct_words(text: &str) -> HashSet<String> {

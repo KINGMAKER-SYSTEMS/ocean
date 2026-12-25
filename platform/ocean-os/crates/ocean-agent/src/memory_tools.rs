@@ -62,11 +62,21 @@ impl MemoryToolsFactory {
         let Some(project) = project else {
             return Ok(SessionMemoryScope::Operator.into());
         };
-        self.with_store(move |store| store.project_reach(project.id, project.repository.as_deref()))
+        self.with_store(move |store| store.project_reach(project.id, project.place.as_deref()))
             .await
     }
 
     pub(crate) fn local_tools(&self, reach: NoteReach, chat: NoteChat) -> Vec<SharedTool> {
+        self.local(reach, chat).tools(&MemoryVerb::ALL)
+    }
+
+    /// A job only looks for notes. What it learned waits in `crate::lessons` until its
+    /// work is merged, and must not reach other chats some other way.
+    pub(crate) fn job_tools(&self, reach: NoteReach, chat: NoteChat) -> Vec<SharedTool> {
+        self.local(reach, chat).tools(&[MemoryVerb::Recall])
+    }
+
+    fn local(&self, reach: NoteReach, chat: NoteChat) -> MemoryToolContext {
         MemoryToolContext {
             store: self.store.clone(),
             reach,
@@ -74,7 +84,6 @@ impl MemoryToolsFactory {
             is_room: false,
             authority: None,
         }
-        .tools()
     }
 
     pub(crate) fn admit_room(
@@ -143,7 +152,7 @@ impl AdmittedRoomMemory {
             is_room: true,
             authority: self.operation_authority.clone(),
         }
-        .tools()
+        .tools(&MemoryVerb::ALL)
     }
 }
 
@@ -160,11 +169,11 @@ struct MemoryToolContext {
 }
 
 impl MemoryToolContext {
-    fn tools(self) -> Vec<SharedTool> {
+    fn tools(self, verbs: &[MemoryVerb]) -> Vec<SharedTool> {
         let ctx = Arc::new(self);
-        [MemoryVerb::Retain, MemoryVerb::Recall, MemoryVerb::Edit]
-            .into_iter()
-            .map(|verb| {
+        verbs
+            .iter()
+            .map(|&verb| {
                 Arc::new(MemoryTool {
                     ctx: ctx.clone(),
                     verb,
@@ -195,6 +204,10 @@ enum MemoryVerb {
     Retain,
     Recall,
     Edit,
+}
+
+impl MemoryVerb {
+    const ALL: [Self; 3] = [Self::Retain, Self::Recall, Self::Edit];
 }
 
 struct MemoryTool {

@@ -93,6 +93,37 @@ fn what_many_jobs_learned_is_one_note() {
         .map(|text| keep(&mut store, &project, &format!("lesson: {text}")));
     assert_eq!(jobs.map(|job| merged(&mut store, job)), [1, 0, 0]);
     assert_eq!(all(&mut store, &project), [LEARNED]);
+
+    // What one of them knows is still true when the work of another is taken back.
+    let other = keep(&mut store, &project, "lesson: Whales sleep.");
+    assert_eq!(merged(&mut store, other), 1);
+    not_merged(&mut store, other);
+    assert_eq!(all(&mut store, &project), [LEARNED]);
+    for (job, left) in [
+        (jobs[0], LEARNED),
+        (jobs[1], "The parser tests need Python 3.13."),
+    ] {
+        not_merged(&mut store, job);
+        assert_eq!(all(&mut store, &project), [left]);
+    }
+    not_merged(&mut store, jobs[2]);
+    assert_eq!(all(&mut store, &project), [""; 0]);
+}
+
+/// The next note gets the number of a lesson that another one replaced.
+#[test]
+fn who_left_a_project_does_not_get_the_note_after_a_lesson() {
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let [project, next] = [(); 2].map(|()| Uuid::new_v4());
+    let stays = store.project_reach(project, Some("stays")).unwrap();
+    store.project_reach(project, Some("leaves")).unwrap();
+    save(&mut store, &stays, "Deploys take an hour.");
+    let many = "lesson: Phones charge at noon.\nlesson: Read first.\nlesson: Tabs are out.";
+    let job = keep(&mut store, &stays, many);
+    let left = store.project_reach(next, Some("leaves")).unwrap();
+    keep_of(&mut store, &stays, "lesson: Whales sleep.", job);
+    save(&mut store, &stays, "The budget is secret.");
+    assert_eq!(all(&mut store, &left), ["Deploys take an hour."]);
 }
 
 #[test]

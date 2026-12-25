@@ -194,6 +194,144 @@ async fn a_repository_keeps_its_notes() {
     has(recall("moved").await, 0);
 }
 
+/// Several projects can live in one repository. What was noted before a folder became
+/// one stays with both sides, and later notes stay apart, whoever chats in turn.
+#[tokio::test]
+async fn projects_in_one_repository_keep_their_notes_apart() {
+    let fixture = with_store();
+    fixture.repository("mono", Some("https://example.com/team/mono"));
+    for name in ["linked", "fresh"] {
+        fixture.worktree("mono", name);
+    }
+    for folder in ["mono/a/src", "mono/b"] {
+        std::fs::create_dir_all(fixture.path(folder)).unwrap();
+    }
+    let agent = |folder: &str| {
+        let path = fixture.path(folder);
+        let runtime = &fixture.runtime;
+        async move { Agent::of(runtime, &path).await }
+    };
+    agent("mono").await.retain("An old lemon for all.").await;
+    let places = ["mono", "mono/a", "mono/b", "linked"];
+    for folder in &places[1..] {
+        fixture.register(folder);
+    }
+    let secret = |place: usize, round: usize| {
+        let word = ["red", "green", "blue", "grey"][place];
+        format!("Lemon {word}{round}.")
+    };
+    for round in 0..3 {
+        if round == 2 {
+            fixture.register("mono");
+        }
+        for (place, folder) in places.iter().enumerate() {
+            agent(folder).await.retain(&secret(place, round)).await;
+        }
+        for (place, folder) in places.iter().enumerate() {
+            let found = agent(folder).await.recall("lemon").await;
+            assert_eq!(found.lines().count(), round + 2, "{folder}: {found}");
+            assert!(found.contains("An old lemon for all."), "{folder}: {found}");
+            for round in 0..=round {
+                assert!(found.contains(&secret(place, round)), "{folder}: {found}");
+            }
+        }
+    }
+    // A worktree that nobody registered is the repository, and a folder below a
+    // project is that project.
+    for (folder, place) in [("fresh", 0), ("mono/a/src", 1)] {
+        let found = agent(folder).await.recall("lemon").await;
+        assert_eq!(found.lines().count(), 4, "{folder}: {found}");
+        assert!(found.contains(&secret(place, 0)), "{folder}: {found}");
+    }
+}
+
+/// A repository in a folder that is registered later takes its notes along, and the
+/// other repositories there do not get them.
+#[tokio::test]
+async fn a_project_above_a_repository_does_not_spread_its_notes() {
+    let fixture = with_store();
+    std::fs::create_dir_all(fixture.path("work/plain")).unwrap();
+    for name in ["work/app", "work/other"] {
+        fixture.repository(name, None);
+        fixture.chat(name, 1);
+    }
+    let agent = |folder: &'static str| {
+        let path = fixture.path(folder);
+        let runtime = &fixture.runtime;
+        async move { Agent::of(runtime, &path).await }
+    };
+    let counts = |expected: [usize; 3]| async move {
+        for (folder, count) in ["work/app", "work/other", "work/plain"]
+            .into_iter()
+            .zip(expected)
+        {
+            let found = agent(folder).await.recall("lemon").await;
+            assert_eq!(found.matches("emon").count(), count, "{folder}: {found}");
+        }
+    };
+    agent("work/app").await.retain("The app has a lemon.").await;
+    counts([1, 0, 0]).await;
+    fixture.register("work");
+    counts([1, 0, 0]).await;
+    agent("work/other").await.retain("Lemons are cheap.").await;
+    counts([2, 1, 1]).await;
+
+    fixture.register("work/plain");
+    fixture.register("work/app");
+    agent("work/app").await.retain("Three lemon trees.").await;
+    agent("work/other")
+        .await
+        .retain("Four old lemon jars.")
+        .await;
+    counts([3, 2, 1]).await;
+}
+
+/// The owner registers one copy. A job works in a clone of its own.
+#[tokio::test]
+async fn a_clone_uses_the_notes_of_the_registered_copy() {
+    let fixture = with_store();
+    let address = Some("https://example.com/team/app");
+    for name in ["app", "clone", "third"] {
+        fixture.repository(name, address);
+    }
+    let agent = |folder: &'static str| {
+        let path = fixture.path(folder);
+        let runtime = &fixture.runtime;
+        async move { Agent::of(runtime, &path).await }
+    };
+    agent("clone").await.retain("The first lemon.").await;
+    fixture.register("app/");
+    agent("clone").await.retain("A lemon parser is slow.").await;
+    // The third one has not had the notes from before.
+    for (folder, count) in [("app", 2), ("clone", 2), ("third", 1)] {
+        let found = agent(folder).await.recall("lemon").await;
+        assert_eq!(found.lines().count(), count, "{folder}: {found}");
+    }
+
+    // Now nobody can tell which of the two the third one belongs to.
+    fixture.register("clone");
+    agent("clone").await.retain("My own lemon tree.").await;
+    for (folder, count) in [("app", 2), ("clone", 3), ("third", 2)] {
+        let found = agent(folder).await.recall("lemon").await;
+        assert_eq!(found.lines().count(), count, "{folder}: {found}");
+    }
+}
+
+/// The owner reads names in the list and never the id of a project.
+#[tokio::test]
+async fn a_note_from_an_earlier_address_has_a_readable_project() {
+    let mut fixture = with_store();
+    fixture.repository("app", Some("https://example.com/team/app"));
+    let agent = Agent::of(&fixture.runtime, &fixture.path("app")).await;
+    agent.retain("One lemon is old.").await;
+    let origin = ["remote", "set-url", "origin", "https://example.com/new/app"];
+    fixture.git("app", &origin);
+    // After a restart.
+    fixture.runtime.git_projects = Default::default();
+    let listed = fixture.runtime.list_memories("", 5).unwrap();
+    assert_eq!(listed[0].project.as_deref(), Some("an earlier project"));
+}
+
 async fn ask(
     runtime: &AgentRuntime,
     chat: Option<SessionId>,

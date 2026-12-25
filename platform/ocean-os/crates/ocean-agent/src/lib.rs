@@ -2158,11 +2158,6 @@ impl AgentRuntime {
         homes.find_map(canonical_owner)
     }
 
-    /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`.
-    pub fn upsert_project(&self, p: Project, now_ms: i64) -> anyhow::Result<Project> {
-        project::upsert(&self.config_dir, p, now_ms)
-    }
-
     /// Remove a project. `false` if it didn't exist. Sessions are untouched.
     pub fn delete_project(&self, id: ProjectId) -> anyhow::Result<bool> {
         project::delete(&self.config_dir, id)
@@ -3795,10 +3790,14 @@ impl AgentRuntime {
             root: session.workspace_root.clone(),
         };
         let has_notes = saved_notes.is_some();
+        let is_job = undo::is_factory(&session, &req.cwd);
         if let (Some(store), PromptMemory::Operator) = (&self.memory_factory, &memory) {
             tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
             let own = saved_notes.clone();
-            let own = own.map(|reach| store.local_tools(reach, note_chat.clone()));
+            let own = own.map(|reach| match is_job {
+                true => store.job_tools(reach, note_chat.clone()),
+                false => store.local_tools(reach, note_chat.clone()),
+            });
             tools.extend(own.into_iter().flatten());
         }
         // Every name this turn assembles, collected before anything narrows it:
@@ -3936,6 +3935,7 @@ impl AgentRuntime {
 
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
+            PromptMemory::Operator if has_notes && is_job => PromptMemoryContext::Job,
             PromptMemory::Operator if has_notes => PromptMemoryContext::Local,
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             _ => PromptMemoryContext::None,
@@ -4810,8 +4810,11 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
     tools
 }
 
-/// Built-in tools a turn offers only under its harness profile or workspace.
-const TURN_GATED_TOOL_NAMES: [&str; 6] = [
+/// Built-in tools a turn offers only under its harness profile, its workspace or outside
+/// of a job.
+const TURN_GATED_TOOL_NAMES: [&str; 8] = [
+    "retain",
+    "memory_edit",
     "jobs",
     "lsp",
     "hashline_edit",

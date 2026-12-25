@@ -25,7 +25,7 @@ mod lifecycle;
 mod notes;
 mod text_index;
 pub use lifecycle::{MemoryEdit, NoteSource, RetainedFact, MAX_FACT_CHARS, MAX_FACT_ID_BYTES};
-pub use notes::{Doubt, FoundNote, ListedNote, NoteQuery, NoteReach, Retained};
+pub use notes::{Doubt, FoundNote, ListedNote, NoteQuery, NoteReach, Retained, MAX_WORDS};
 use std::path::Path;
 
 use ocean_context::{ClaimEvent, ClaimStatus, Provenance};
@@ -744,13 +744,13 @@ impl SqliteMemoryStore {
                 used_at INTEGER NOT NULL,
                 PRIMARY KEY (partition, owner, id)
              );
-             -- The projects that a repository has belonged to. It belongs to the one
-             -- without `until_seq`; of the others it keeps the notes up to there.
+             -- The projects whose notes the chats of a place have used. Theirs is the
+             -- one without `until_seq`; of the others they keep the notes up to there.
              CREATE TABLE IF NOT EXISTS memory_homes (
-                repository TEXT NOT NULL,
+                place TEXT NOT NULL,
                 project BLOB NOT NULL,
                 until_seq INTEGER,
-                PRIMARY KEY (repository, project)
+                PRIMARY KEY (place, project)
              );",
         )?;
         text_index::keep(conn)?;

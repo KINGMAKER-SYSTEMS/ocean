@@ -973,7 +973,10 @@ settings and project registration do not grant compatibility trust.
 
 An agent saves what later chats should know with `retain` and looks for it with
 `recall`. A note belongs to the project of the chat, and every working copy of a
-repository is the same project, by the address of its `origin`. With `personal: true`,
+repository is the same project, by the address of its `origin`. When you have registered
+one copy, the others use its notes too, and when you have registered several, each has its
+own. A folder of the repository or a worktree that you register is a project by itself,
+and its notes stay apart from those of the rest. With `personal: true`,
 or from a folder that belongs to no project, it is one of your own and counts in every
 project. The notes of a room stay in the room.
 
@@ -990,7 +993,8 @@ for every project. When a note says nearly the same already, nothing is saved an
 one is shown. Adding and forgetting need the owner's key, so they work only in a terminal
 on the computer that Ocean runs on. Connected devices neither see nor change the list.
 
-A job of AgentsWorld may end its last message with up to three lines that begin with
+A job of AgentsWorld can look for notes but not save or change any, because nobody has
+looked at its work yet. It may end its last message with up to three lines that begin with
 `lesson:`. They wait where nobody finds them, `/memory` included, until AgentsWorld says
 what became of the work (`POST /v1/memory/outcome`). When it was merged, they are notes of
 the project like others and say so, unless one says nearly the same already. When it was
@@ -999,12 +1003,15 @@ own chat hears of it too, in case somebody goes on there. Without that word from
 AgentsWorld a lesson waits forever.
 
 A repository keeps its notes when you register it as a project, give it another
-`origin` or move it on the same disk. Notes from then on belong to the new project.
+`origin` or move it on the same disk. Notes from then on belong to the new project. The
+same holds for a folder that you register: its chats keep the notes that they could use
+until then.
 Another copy with the new address does not get the older ones, because Ocean cannot
 tell a renamed repository from a new one that began as a copy. Neither does a copy that
 you make by hand or restore from a backup after the change, nor a repository on
-Windows. If you remove the project of a folder that is no repository, its chats lose
-the notes of that project too. `/memory` still has them all.
+Windows. If you remove the project of a folder that is not a whole repository, its chats
+lose the notes of that project too. `/memory` still has them all, as notes of "an earlier
+project" when nothing else tells its name.
 
 A repository without an address is known by its folder, for notes as for projects. So
 another one without an address in the same folder has the same notes.

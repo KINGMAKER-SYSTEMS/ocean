@@ -39,15 +39,16 @@ partitions, and schema compatibility.
   non-operator rows and restores the old single-ID schema transactionally;
   upgrading rehydrates the archive. The command requires `--offline-confirm`,
   an absolute existing regular database file, and every database user stopped.
-- `NoteReach` lists the places whose notes a chat can use, and only this crate makes
-  one. A Room's has that Room alone. A project's has the project, those that its
-  repository belonged to before, and the operator's own.
-- `memory_homes` says which projects a repository has belonged to, by a mark that
-  survives another `origin`, a move on the same disk and a registration. When it comes
-  to another project, it keeps the notes that it could use so far (`until_seq`), and
-  no others: not later ones of the project that it left, and nothing for the other
-  copies of the one that it came to. So a note is never lost to a chat that had it,
-  and never shown to one that could not have it. What one project is, the caller says.
+- `NoteReach` lists the shelves whose notes a chat can use, and only this crate makes
+  one. A Room's has that Room alone. A project's has the project, those that the chat's
+  place used before, and the operator's own.
+- `memory_homes` says which projects the chats of a place have used. When the place
+  comes to another project, it keeps the notes that it could use so far (`until_seq`),
+  and no others: not later ones of the project that it left, and nothing for the other
+  places of the one that it came to. The caller names the place, and all chats with one
+  name must have the same project at any time: otherwise two projects read each other's
+  notes, each time a chat of the other one comes. `keep_reach` is for chats that get
+  another name for their place.
 - `memory_text` is an FTS5 table that triggers on `memories` keep, so that an older
   Ocean, which writes to `memories` only, keeps it too. It holds the text of live notes
   and is made again when a trigger is missing. Never join it by `rowid`. It is set to
@@ -55,7 +56,8 @@ partitions, and schema compatibility.
 - A search counts how many different words of the question a note has; the project
   comes before the operator's own among equals. A note that nobody has found or been
   told for 180 days (`memory_uses`), or that names a file that is gone, comes last with
-  a `Doubt`. Only notes of a project remember files, and only with their folder.
+  a `Doubt`. Only files that a note of a project names with their folder are looked for:
+  the chats of a Room or of the operator work in different folders.
 - The owner's list has all notes but those of the Rooms, and `forget_listed` finds a
   note in that list only. Its search also takes a part of a word, because somebody is
   still typing, and it is no use of a note: it does not touch `memory_uses`.
@@ -67,7 +69,8 @@ partitions, and schema compatibility.
   `settle_lessons` alone makes it `verified` and found, or `stale` and hidden, and the
   last call counts. It leaves alone what has a row in `memory_changes`, because somebody
   edited or forgot it. One that says what the project or the operator has already stays
-  hidden. A job without a project keeps none.
+  hidden, until the lesson that it repeats is taken back. A job without a project keeps
+  none.
 - `SCHEMA_VERSION` is `user_version` of `memory.sqlite`. Raise it only when an
   older Ocean cannot read the data, because that Ocean then refuses to start.
 - Edits compare the expected revision under an immediate transaction. Legacy

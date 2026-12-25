@@ -228,6 +228,34 @@ fn a_repository_that_changes_its_project_keeps_its_notes() {
     assert_eq!(find(&mut store, &clone, "template registered"), [""; 0]);
 }
 
+/// Somebody registers a folder of a repository as a project of its own.
+#[test]
+fn a_part_that_becomes_a_project_takes_older_notes_along_and_no_later_one() {
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let [template, whole, part] = [(); 3].map(|()| Uuid::new_v4());
+    let before = store.project_reach(template, Some("copy")).unwrap();
+    save(&mut store, &before, "The template builds with make.");
+    let whole = store.project_reach(whole, Some("copy")).unwrap();
+    save(&mut store, &whole, "The product ships on Monday.");
+
+    for _ in 0..2 {
+        store.keep_reach(&whole, part, "copy part").unwrap();
+    }
+    let part = store.project_reach(part, Some("copy part")).unwrap();
+    save(&mut store, &whole, "The product costs ten.");
+    save(&mut store, &part, "The part is secret.");
+    let mut found = find(&mut store, &part, "");
+    found.sort();
+    let kept = [
+        "The part is secret.",
+        "The product ships on Monday.",
+        "The template builds with make.",
+    ];
+    assert_eq!(found, kept);
+    assert_eq!(find(&mut store, &whole, "part"), [""; 0]);
+    assert_eq!(find(&mut store, &whole, "").len(), 3);
+}
+
 #[test]
 fn the_same_note_is_saved_once() {
     let mut store = SqliteMemoryStore::open_in_memory().unwrap();
@@ -325,6 +353,29 @@ fn a_note_that_may_be_wrong_comes_last() {
     assert_eq!(found[2].fact.text, text);
     let gone = Doubt::FileGone("src/parser.rs".into());
     assert_eq!(found[2].doubt.as_ref(), Some(&gone));
+}
+
+/// The agents of a Room work in different folders.
+#[test]
+fn a_room_does_not_miss_the_files_of_one_agent() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+    let room = NoteReach::from(store.trusted_room_scope(&Room("one")).unwrap());
+    let source = NoteSource {
+        files: vec!["src/budget.rs".into()],
+        ..NoteSource::default()
+    };
+    let text = "The budget is in src/budget.rs.";
+    store
+        .retain_note(&room, false, text, MemoryKind::Fact, source, NOW)
+        .unwrap();
+    let query = NoteQuery {
+        limit: 5,
+        root: Some(folder.path()),
+        ..NoteQuery::default()
+    };
+    let found = store.find_notes(&room, &query, NOW).unwrap();
+    assert_eq!((found.len(), &found[0].doubt), (1, &None));
 }
 
 /// The version before knows the table of notes only.

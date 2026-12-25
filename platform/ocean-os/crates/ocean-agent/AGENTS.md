@@ -498,9 +498,13 @@ transcripts by session id.
   login, letter case and `.git`, else of the common Git folder. Read Git's files
   and never start Git here. Lists use `project_index`, which looks at a folder once
   and keeps the answer; `project_of_folder` looks again, for one chat. A registered
-  project always wins: the one of the folder, else of its main checkout, else of the
-  nearest folder above. Saved notes go by `project_of_notes`, so by either kind of
-  project. Extension scope and the folder of a voice conversation use registered
+  project always wins: the one of the nearest folder in the same working copy, else of
+  the main checkout, else of the nearest folder above. Saved notes go by
+  `project_of_notes`: either kind of project, and for an unregistered copy the project of
+  the one copy that is registered. Several projects can be in one repository, so the
+  `place` of `NoteProject` is the mark of the repository only for the project of the
+  whole of it. `upsert_project` lets the chats below a newly registered folder keep the
+  notes that they could use. Extension scope and the folder of a voice conversation use registered
   projects only (`list_projects`, `owning_project_for_root`). Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
@@ -693,7 +697,9 @@ transcripts by session id.
   threads that may wait. Chat, client and commit of a note come from Ocean, never from
   a tool argument. Only `AgentRuntime::admit_room_memory` issues an opaque Room handle
   from typed admission evidence. A Room reads and writes its own notes only and is
-  told none; it and a turn without memory lose the ordinary memory tools. Verify with
+  told none; it and a turn without memory lose the ordinary memory tools. A job
+  (`undo::is_factory`) has `recall` only, and its prompt says nothing of `retain`: what
+  it learned must wait for the merge. Verify with
   `cargo test --locked -p ocean-agent --lib notes`.
 - `src/lessons.rs`: the `lesson:` lines in the last message of a job (`undo::is_factory`,
   a turn that went well) wait in the store, with the files they name. `settle_work`, for

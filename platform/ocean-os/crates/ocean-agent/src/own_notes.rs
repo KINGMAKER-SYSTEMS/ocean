@@ -15,6 +15,9 @@ use crate::{
     AgentRuntime,
 };
 
+/// A project that is gone, or that a repository was before it got another address.
+const EARLIER: &str = "an earlier project";
+
 impl AgentRuntime {
     /// The owner's own notes and those of all projects: the ones that fit `question`
     /// best, or the newest.
@@ -46,7 +49,7 @@ impl AgentRuntime {
 
         let mut store = self.note_store()?.lock();
         let reach = match project {
-            Some(project) => store.project_reach(project.id, project.repository.as_deref())?,
+            Some(project) => store.project_reach(project.id, project.place.as_deref())?,
             None => SessionMemoryScope::Operator.into(),
         };
         let kind = MemoryKind::Fact;
@@ -84,7 +87,12 @@ impl AgentRuntime {
             let all = self.git_projects.seen().into_iter().chain(listed);
             names.extend(all.map(|project| (project.id, project.name)));
         }
-        let name = |id: Uuid| names.get(&id).cloned().unwrap_or_else(|| id.to_string());
+        let name = |id: Uuid| {
+            names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| EARLIER.to_owned())
+        };
         Ok(notes
             .into_iter()
             .map(|note| SavedNote {

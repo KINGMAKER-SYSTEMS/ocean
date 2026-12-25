@@ -230,7 +230,9 @@ pub(super) async fn project_create(
         updated_ms: now,
         implicit: false,
     };
-    match state.runtime.upsert_project(project, now) {
+    let runtime = state.runtime.clone();
+    let stored = tokio::task::spawn_blocking(move || runtime.upsert_project(project, now)).await;
+    match stored.unwrap_or_else(|error| Err(error.into())) {
         Ok(project) => match publish_extension_project_snapshot(&state).await {
             Ok(()) => (
                 StatusCode::CREATED,

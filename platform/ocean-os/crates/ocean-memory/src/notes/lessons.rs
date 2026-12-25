@@ -11,12 +11,15 @@ const LESSON: &str = "lesson";
 /// So many lessons one message can have.
 const MAX_LESSONS: usize = 3;
 
-/// The lessons of the chat ?1, of the owner ?2, that nobody has changed.
-const ITS_LESSONS: &str = "m.owner = ?2
-     AND json_extract(m.history, '$[0].event') = 'lesson'
-     AND json_extract(m.history, '$[0].by_session') = ?1
+/// A lesson that nobody has edited or forgotten.
+const UNCHANGED: &str = "json_extract(m.history, '$[0].event') = 'lesson'
      AND NOT EXISTS (SELECT 1 FROM memory_changes c
                      WHERE c.partition = m.partition AND c.owner = m.owner AND c.id = m.id)";
+
+/// The unchanged lessons of the chat ?1, of the owner ?2.
+fn its_lessons() -> String {
+    format!("m.owner = ?2 AND json_extract(m.history, '$[0].by_session') = ?1 AND {UNCHANGED}")
+}
 
 impl SqliteMemoryStore {
     /// Keep the lessons in the last message of a job for [`Self::settle_lessons`]. They
@@ -42,7 +45,10 @@ impl SqliteMemoryStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            &format!("DELETE FROM memories AS m WHERE trust = 'asserted' AND {ITS_LESSONS}"),
+            &format!(
+                "DELETE FROM memories AS m WHERE trust = 'asserted' AND {}",
+                its_lessons()
+            ),
             params![source.session.to_string(), LOCAL_OWNER],
         )?;
         for text in lessons {
@@ -70,69 +76,107 @@ impl SqliteMemoryStore {
         commit: Option<&str>,
         now: i64,
     ) -> Result<usize> {
+        // `find_same` reads what this has written.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let session = session.to_string();
-        if !merged {
-            self.conn.execute(
+        let lessons: Vec<(String, String, String, String, bool)> = tx
+            .prepare(&format!(
+                "SELECT m.partition, m.id, json_extract(m.body, '$.text'), m.provenance,
+                        m.deleted_at IS NULL
+                 FROM memories m WHERE {} ORDER BY m.seq",
+                its_lessons()
+            ))?
+            .query_map([&*session, LOCAL_OWNER], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut usable = 0;
+        if merged {
+            for (partition, id, text, provenance, found) in lessons {
+                if found {
+                    usable += 1;
+                    continue;
+                }
+                let mut provenance: Provenance = serde_json::from_str(&provenance)?;
+                provenance.commit_sha = commit.unwrap_or_default().to_owned();
+                provenance.tickets = url.into_iter().map(str::to_owned).collect();
+                tx.execute(
+                    "UPDATE memories SET trust = 'verified', provenance = ?4, updated_at = ?5
+                     WHERE partition = ?1 AND owner = ?2 AND id = ?3",
+                    params![
+                        partition,
+                        LOCAL_OWNER,
+                        id,
+                        serde_json::to_string(&provenance)?,
+                        now,
+                    ],
+                )?;
+                usable += usize::from(self.offer(&partition, &id, &text)?);
+            }
+        } else {
+            tx.execute(
                 &format!(
                     "UPDATE memories AS m
                      SET trust = 'stale', deleted_at = COALESCE(deleted_at, ?3)
-                     WHERE {ITS_LESSONS}"
+                     WHERE {}",
+                    its_lessons()
                 ),
                 params![session, LOCAL_OWNER, now],
             )?;
-            return Ok(0);
-        }
-        let mut lessons = self.conn.prepare(&format!(
-            "SELECT m.partition, m.id, json_extract(m.body, '$.text'), m.provenance,
-                    m.deleted_at IS NULL
-             FROM memories m WHERE {ITS_LESSONS} ORDER BY m.seq"
-        ))?;
-        let lessons = lessons.query_map([&*session, LOCAL_OWNER], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })?;
-        let lessons: Vec<(String, String, String, String, bool)> =
-            lessons.collect::<rusqlite::Result<_>>()?;
-        let mut usable = 0;
-        for (partition, id, text, provenance, found) in lessons {
-            if found {
-                usable += 1;
-                continue;
+            for (partition, _, text, _, _) in lessons.iter().filter(|(.., found)| *found) {
+                self.offer_what_it_hid(partition, text)?;
             }
-            let project = partition.strip_prefix(PROJECT_PARTITION);
-            let Some(project) = project.and_then(|id| id.parse().ok()) else {
-                continue;
-            };
-            let shelves = [
-                SessionMemoryScope::for_project(project),
-                SessionMemoryScope::Operator,
-            ];
-            let is_new = self.find_same(&shelves.map(Shelf::all), &text)?.is_none();
-            let mut provenance: Provenance = serde_json::from_str(&provenance)?;
-            provenance.commit_sha = commit.unwrap_or_default().to_owned();
-            provenance.tickets = url.into_iter().map(str::to_owned).collect();
-            self.conn.execute(
-                "UPDATE memories
-                 SET trust = 'verified', provenance = ?4, updated_at = ?5,
-                     deleted_at = CASE WHEN ?6 THEN NULL ELSE deleted_at END
-                 WHERE partition = ?1 AND owner = ?2 AND id = ?3",
-                params![
-                    partition,
-                    LOCAL_OWNER,
-                    id,
-                    serde_json::to_string(&provenance)?,
-                    now,
-                    is_new,
-                ],
-            )?;
-            usable += usize::from(is_new);
         }
+        tx.commit()?;
         Ok(usable)
+    }
+
+    /// Let chats find a verified lesson, unless they can use a note that says the same.
+    fn offer(&self, partition: &str, id: &str, text: &str) -> Result<bool> {
+        let Some(project) = project_in(partition) else {
+            return Ok(false);
+        };
+        let shelves = [
+            SessionMemoryScope::for_project(project),
+            SessionMemoryScope::Operator,
+        ];
+        let is_new = self.find_same(&shelves.map(Shelf::all), text)?.is_none();
+        if is_new {
+            self.conn.execute(
+                "UPDATE memories SET deleted_at = NULL
+                 WHERE partition = ?1 AND owner = ?2 AND id = ?3",
+                params![partition, LOCAL_OWNER, id],
+            )?;
+        }
+        Ok(is_new)
+    }
+
+    /// Nobody finds this lesson any more. Another job may have learned the same, and
+    /// its work is still merged.
+    fn offer_what_it_hid(&self, partition: &str, text: &str) -> Result<()> {
+        let mut hidden = self.conn.prepare(&format!(
+            "SELECT m.id, json_extract(m.body, '$.text') FROM memories m
+             WHERE m.partition = ?1 AND m.owner = ?2 AND m.trust = 'verified'
+                   AND m.deleted_at IS NOT NULL AND {UNCHANGED}
+             ORDER BY m.seq"
+        ))?;
+        let hidden = hidden.query_map([partition, LOCAL_OWNER], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        let hidden: Vec<(String, String)> = hidden.collect::<rusqlite::Result<_>>()?;
+        let gone = distinct_words(text);
+        for (id, text) in hidden {
+            if are_similar(&distinct_words(&text), &gone) {
+                self.offer(partition, &id, &text)?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -7,12 +7,11 @@
 use std::time::UNIX_EPOCH;
 use std::{
     cmp::Reverse,
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs::File,
     io::Read as _,
-    iter,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use ocean_core::{Project, ProjectConfig, ProjectId, SessionSummary};
@@ -26,6 +25,8 @@ const FILE_LIMIT: u64 = 1024 * 1024;
 /// The working copy that a folder belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Checkout {
+    /// The top folder of this working copy.
+    top: PathBuf,
     /// The main checkout, also for a linked worktree. One of a bare repository has
     /// none and is its own.
     root: PathBuf,
@@ -62,6 +63,7 @@ impl Checkout {
             .and_then(address)
             .unwrap_or_else(|| common.to_string_lossy().into_owned());
         Some(Self {
+            top: top.to_owned(),
             root: if is_checkout { holder } else { top }.to_owned(),
             holder: holder.to_owned(),
             common: common.clone(),
@@ -209,11 +211,15 @@ impl GitProjects {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Whose notes a chat uses.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct NoteProject {
     pub(crate) id: ProjectId,
-    /// See [`Checkout::mark`].
-    pub(crate) repository: Option<String>,
+    /// Names the chats that keep their notes together when their project becomes another
+    /// one. All of them must have the same project at any time. It is the mark of the
+    /// repository when the project stands for all of it. A project of one folder in it,
+    /// of one worktree or of a folder above is named as well.
+    pub(crate) place: Option<String>,
 }
 
 /// Answers which project a folder belongs to, for many folders from one reading
@@ -221,21 +227,83 @@ pub(crate) struct NoteProject {
 pub struct ProjectIndex<'a> {
     registered: HashMap<String, Project>,
     git: &'a GitProjects,
+    /// See [`Self::registered_copy`].
+    copies: OnceLock<HashMap<ProjectId, HashSet<ProjectId>>>,
 }
 
 impl ProjectIndex<'_> {
-    /// The project registered for this folder, for its main checkout or for the
-    /// nearest folder above. Otherwise the repository itself.
+    /// The project registered for this folder or for the nearest one above it in the
+    /// same working copy, else for its main checkout, else for the nearest folder
+    /// above. Otherwise the repository itself.
     pub fn project_of(&self, folder: &str) -> Option<Project> {
         if let Some(project) = self.registered.get(folder) {
             return Some(project.clone());
         }
-        let Place { real, checkout } = self.git.kept(folder);
+        let place = self.git.kept(folder);
+        match self.registered_for(&place) {
+            Some((_, project)) => Some(project.clone()),
+            None => Some(place.checkout?.project()),
+        }
+    }
+
+    /// With the folder that it is registered for.
+    fn registered_for<'p>(&self, place: &'p Place) -> Option<(&'p Path, &Project)> {
+        let Place { real, checkout } = place;
+        let is_inside = |folder: &&Path| {
+            let checkout = checkout.as_ref();
+            checkout.is_some_and(|checkout| folder.starts_with(&checkout.top))
+        };
+        let inside = real.ancestors().take_while(is_inside);
         let homes = checkout.iter().flat_map(Checkout::homes);
-        let mut folders = iter::once(&*real).chain(homes).chain(real.ancestors());
-        folders
-            .find_map(|folder| self.registered.get(&*folder.to_string_lossy()).cloned())
-            .or_else(|| Some(checkout.as_ref()?.project()))
+        let mut folders = inside.chain(homes).chain(real.ancestors());
+        folders.find_map(|folder| {
+            let project = self.registered.get(&*folder.to_string_lossy())?;
+            Some((folder, project))
+        })
+    }
+
+    fn notes_of(&self, folder: &str) -> Option<NoteProject> {
+        let place = self.git.kept(folder);
+        let registered = self.registered_for(&place);
+        let Some(checkout) = &place.checkout else {
+            let (_, project) = registered?;
+            return Some(NoteProject {
+                id: project.id,
+                place: Some(project.id.to_string()),
+            });
+        };
+        let mark = checkout.mark();
+        Some(match registered {
+            Some((at, project)) if at != checkout.holder => NoteProject {
+                id: project.id,
+                place: mark.map(|mark| format!("{mark} {}", project.id)),
+            },
+            Some((_, project)) => NoteProject {
+                id: project.id,
+                place: mark,
+            },
+            None => NoteProject {
+                id: self.registered_copy(checkout.id).unwrap_or(checkout.id),
+                place: mark,
+            },
+        })
+    }
+
+    /// The project of a repository of which one copy is registered, for the others. None
+    /// when several are, because nobody can tell which one is meant.
+    fn registered_copy(&self, repository: ProjectId) -> Option<ProjectId> {
+        let copies = self.copies.get_or_init(|| {
+            let mut copies: HashMap<_, HashSet<_>> = HashMap::new();
+            for (folder, project) in &self.registered {
+                let checkout = Checkout::at(Path::new(folder));
+                if let Some(copy) = checkout.filter(|it| it.holder == Path::new(folder)) {
+                    copies.entry(copy.id).or_default().insert(project.id);
+                }
+            }
+            copies
+        });
+        let copies = copies.get(&repository)?;
+        copies.iter().next().copied().filter(|_| copies.len() == 1)
     }
 
     /// The repositories of these chats that nobody registered, newest first. Of
@@ -294,6 +362,7 @@ impl AgentRuntime {
         Ok(ProjectIndex {
             registered,
             git: &self.git_projects,
+            copies: OnceLock::new(),
         })
     }
 
@@ -304,18 +373,75 @@ impl AgentRuntime {
         Ok(index.project_of(folder))
     }
 
-    /// The project of the notes that a chat in this folder saves, and the mark of its
-    /// repository.
+    /// The project whose notes a chat in this folder uses. An unregistered copy of a
+    /// repository uses those of the registered one.
     pub(crate) fn project_of_notes(&self, folder: &str) -> anyhow::Result<Option<NoteProject>> {
-        let project = self.project_of_folder(folder)?;
-        Ok(project.map(|project| NoteProject {
-            id: project.id,
-            repository: self
-                .git_projects
-                .kept(folder)
-                .checkout
-                .and_then(|it| it.mark()),
-        }))
+        let index = self.project_index()?;
+        self.git_projects.read(folder);
+        Ok(index.notes_of(folder))
+    }
+
+    /// Create or replace a project (by id), stamping `updated_ms` to `now_ms`. The chats
+    /// that belong to it from now on keep the notes that they could use.
+    pub fn upsert_project(&self, project: Project, now_ms: i64) -> anyhow::Result<Project> {
+        let chats = self.notes_below(&project).unwrap_or_else(|error| {
+            tracing::warn!(%error, "older notes may not follow to a project");
+            Vec::new()
+        });
+        let project = project::upsert(&self.config_dir, project, now_ms)?;
+        if let Err(error) = self.keep_notes(chats) {
+            tracing::warn!(%error, "older notes do not follow to a project");
+        }
+        Ok(project)
+    }
+
+    /// Whose notes the chats in the folder of a project use, before that project is
+    /// registered for it.
+    fn notes_below(&self, project: &Project) -> anyhow::Result<Vec<(String, NoteProject)>> {
+        let known = project::find_by_id(&self.config_dir, project.id)?;
+        let root = &project.workspace_root;
+        if self.memory_factory.is_none()
+            || root.is_empty()
+            || known.is_some_and(|known| known.workspace_root == *root)
+        {
+            return Ok(Vec::new());
+        }
+        let mut folders = HashSet::from([root.clone()]);
+        for chat in self.list_sessions(None)? {
+            folders.extend(chat.cwd.or(chat.workspace_root));
+        }
+        let index = self.project_index()?;
+        let root = self.git_projects.read(root).real;
+        let folders = folders.into_iter().filter(|folder| {
+            let place = self.git_projects.read(folder);
+            place.real.starts_with(&root)
+        });
+        Ok(folders
+            .filter_map(|folder| {
+                let notes = index.notes_of(&folder)?;
+                Some((folder, notes))
+            })
+            .collect())
+    }
+
+    fn keep_notes(&self, chats: Vec<(String, NoteProject)>) -> anyhow::Result<()> {
+        let index = self.project_index()?;
+        let moved = chats.into_iter().filter_map(|(folder, before)| {
+            let now = index.notes_of(&folder)?;
+            (now != before).then_some((before, now))
+        });
+        let moved: HashSet<_> = moved.collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let mut store = self.note_store()?.lock();
+        for (before, now) in moved {
+            let before = store.project_reach(before.id, before.place.as_deref())?;
+            if let Some(place) = &now.place {
+                store.keep_reach(&before, now.id, place)?;
+            }
+        }
+        Ok(())
     }
 
     /// One bounded page of projects: the registered ones, as

@@ -52,7 +52,7 @@ impl Fixture {
         self.git(repository, &["worktree", "add", "-q", "--detach", &path]);
     }
 
-    fn chat(&self, folder: &str, updated_ms: i64) {
+    pub(super) fn chat(&self, folder: &str, updated_ms: i64) {
         let route = ("fake-ok".to_owned(), "fake".to_owned());
         let mut session = session::Session::new_with_route(SessionId::new_v4(), route.0, route.1);
         session.workspace_root = Some(self.path(folder));
@@ -194,10 +194,15 @@ fn a_registered_folder_owns_the_repositories_below_it() {
     }
     let work = fixture.register("work");
     let team = fixture.register("work/team");
+    fs::create_dir_all(fixture.path("work/app/client/src")).unwrap();
     fixture.belongs_to("work/app", &work);
     fixture.belongs_to("work/team/tool", &team);
     fixture.belongs_to("work/team/notes", &team);
     assert!(fixture.of("workshop").unwrap().implicit);
+    let app = fixture.register("work/app");
+    let client = fixture.register("work/app/client");
+    fixture.belongs_to("work/app", &app);
+    fixture.belongs_to("work/app/client/src", &client);
 
     let listed = fixture.listed().into_iter();
     let listed: Vec<_> = listed.filter(|project| project.implicit).collect();

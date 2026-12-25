@@ -88,11 +88,10 @@ impl SqliteMemoryStore {
         ];
         let rows = rows.query_map(key, |row| {
             let partition: String = row.get(5)?;
-            let project = partition.strip_prefix(PROJECT_PARTITION);
             Ok(ListedNote {
                 id: MemoryId(row.get(0)?),
                 revision: row.get(1)?,
-                project: project.and_then(|id| id.parse().ok()),
+                project: project_in(&partition),
                 kind: read_kind(row)?,
                 text: row.get(3)?,
                 updated_at: row.get(4)?,

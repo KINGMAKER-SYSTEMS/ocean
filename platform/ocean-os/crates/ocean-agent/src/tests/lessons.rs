@@ -103,6 +103,42 @@ async fn other_chats_get_the_lessons_of_merged_work_only() {
     assert!(rows.contains("was merged and later taken back"), "{rows}");
 }
 
+/// What a job saves while it works would reach other chats before anybody has looked at
+/// that work.
+#[tokio::test]
+async fn a_job_finds_notes_and_saves_none() {
+    let fixture = with_store();
+    fixture.repository("app", None);
+    let requests = Arc::<Requests>::default();
+    let mut runtime = goal_runtime(&fixture.runtime.config_dir, &requests);
+    open_store(&mut runtime);
+    let app = fixture.path("app");
+    let names = ["bash", "recall", "retain", "memory_edit"].map(str::to_owned);
+    for (client, expected) in [
+        ("tui", &["retain", "recall", "memory_edit"][..]),
+        ("factory", &["recall"]),
+    ] {
+        turn_in(&runtime, SessionId::new_v4(), "go", client, Path::new(&app)).await;
+        // A list that names them is still right.
+        let mut request = prompt_req("go", None);
+        request.cwd = app.clone();
+        request.client_type = Some(client.into());
+        let control = PromptControl::yolo(true).with_tool_allowlist(names.to_vec());
+        let answer = runtime.prompt(request, control).await;
+        assert!(answer.ok, "{}", answer.stderr);
+        for request in requests.0.lock().unwrap().drain(..) {
+            let tools = request.tools.iter().map(|tool| &*tool.name);
+            let tools: Vec<_> = tools
+                .filter(|name| crate::memory_tools::is_memory_tool(name))
+                .collect();
+            assert_eq!(tools, expected, "{client}");
+            let system = request.system_prompt.unwrap();
+            assert!(system.contains("- `recall {"), "{client}");
+            assert_eq!(system.contains("- `retain {"), client == "tui");
+        }
+    }
+}
+
 #[test]
 fn an_outcome_names_a_page_and_a_commit_or_none() {
     let outcome = |url: Option<&str>, commit: Option<&str>| {
