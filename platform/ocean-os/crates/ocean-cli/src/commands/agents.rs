@@ -20,20 +20,14 @@ pub enum AgentsCmd {
     ///   warn   — subagent folder listed but fails to resolve
     ///   warn   — skill file exists but is blank
     ///
-    /// The agents root is $OCEAN_AGENTS_DIR, else `./agents`.
+    /// The agents root is the daemon's: $OCEAN_AGENTS_DIR, else `agents` in the
+    /// config folder.
     Lint {
         /// Lint a single agent folder at this path instead of scanning the
         /// entire agents root. The folder name becomes the agent name.
         #[arg(value_name = "PATH")]
         path: Option<std::path::PathBuf>,
     },
-}
-
-/// Where folder-as-agent definitions live: `$OCEAN_AGENTS_DIR`, else `./agents`.
-fn agents_root() -> std::path::PathBuf {
-    std::env::var("OCEAN_AGENTS_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("agents"))
 }
 
 /// One printed `ocean agents lint` line per diagnostic.
@@ -79,16 +73,14 @@ pub(crate) fn run(subcmd: AgentsCmd) -> anyhow::Result<ExitCode> {
             vec![(parent, name)]
         }
         None => {
-            let root = agents_root();
+            let root = ocean_store::places::agents(&ocean_agent::config_dir_from_env());
             let names = discover(&root);
+            if names.is_empty() {
+                eprintln!("[ocean agents lint] no agent folders in {}", root.display());
+            }
             names.into_iter().map(|name| (root.clone(), name)).collect()
         }
     };
-
-    if targets.is_empty() {
-        eprintln!("[ocean agents lint] no agent folders found");
-        return Ok(ExitCode::SUCCESS);
-    }
 
     let mut any_error = false;
     for (root, name) in &targets {

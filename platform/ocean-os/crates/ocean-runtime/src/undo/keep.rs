@@ -15,6 +15,8 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP: Duration = Duration::from_secs(14 * DAY.as_secs());
 /// Packing a large project takes a while, but nothing waits for it.
 const PACK_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// No Git holds a lock this long.
+const OLD_LOCK: Duration = Duration::from_secs(10 * 60);
 
 impl UndoStore {
     pub(super) fn repositories(&self) -> std::io::Result<Vec<Repository>> {
@@ -35,8 +37,13 @@ impl UndoStore {
     /// they are now. They are marked `unsure`: what happened to a folder since
     /// then may be somebody else's work. When it is another daemon's call that
     /// still runs, that daemon writes it again as soon as it ends.
+    ///
+    /// Run this again after [`OLD_LOCK`]. A lock that is younger may belong to a
+    /// Git that still runs, and it can keep a call open.
     pub async fn recover(&self) -> Result<(), UndoError> {
         for repository in self.repositories()? {
+            let path = repository.path.clone();
+            tokio::task::spawn_blocking(move || remove_old_locks(&path)).await?;
             let calls = repository.calls("refs/undo").await.unwrap_or_else(|why| {
                 tracing::warn!(%why, "a project's undo data cannot be read");
                 Vec::new()
@@ -131,6 +138,27 @@ impl UndoStore {
     }
 }
 
+/// A Git that is killed leaves its locks behind. Then nothing can change that ref
+/// any more, or drop any, or pack the repository.
+fn remove_old_locks(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let (path, name) = (entry.path(), entry.file_name());
+        let name = name.to_string_lossy();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            // The folders with two letters hold the objects, often very many.
+            if name.len() > 2 {
+                remove_old_locks(&path);
+            }
+        } else if (name.ends_with(".lock") || name == "packed-refs.new")
+            && changed(&path) < SystemTime::now() - OLD_LOCK
+        {
+            if let Err(error) = std::fs::remove_file(&path) {
+                tracing::warn!(%error, "an old lock in the undo data cannot be removed");
+            }
+        }
+    }
+}
+
 /// Drops the names of everything from before `cutoff`. Returns how many bytes the
 /// rest needs.
 async fn drop_before(repository: &Repository, cutoff: SystemTime) -> Result<u64, UndoError> {
@@ -182,7 +210,17 @@ async fn pack(repository: &Repository) -> Result<(), UndoError> {
     // A copy that is being made may already use something without a name.
     let pack = repository.git().setting("pack.threads=1");
     let pack = pack.args(["gc", "--quiet", "--prune=1.hour.ago"]);
-    pack.time_limit(PACK_TIME_LIMIT).run().await.map(drop)
+    pack.time_limit(PACK_TIME_LIMIT).run().await?;
+    // One that was killed can have left a pack without its index. No other removes it.
+    for entry in std::fs::read_dir(repository.path.join("objects/pack"))? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let unfinished = name.starts_with(".tmp-") && !path.with_extension("idx").exists();
+        if unfinished && changed(&path) < SystemTime::now() - DAY {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 async fn tree_of(repository: &Repository, index: &Path) -> Result<String, UndoError> {
