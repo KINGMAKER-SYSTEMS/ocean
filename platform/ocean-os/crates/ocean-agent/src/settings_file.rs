@@ -9,7 +9,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::{
     durable,
-    settings::{self, entries, Problem, FILE},
+    settings::{self, entries, SettingsProblem, FILE},
 };
 
 /// The entries of a list such as `mcp.server` as they stand in the file, also those
@@ -122,7 +122,7 @@ fn edit<T>(config_dir: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<T>
 
 /// The file, and what Ocean refuses in it. An error never quotes the file, because
 /// a line may hold a key.
-fn checked(config_dir: &Path) -> Result<(String, Vec<Problem>)> {
+fn checked(config_dir: &Path) -> Result<(String, Vec<SettingsProblem>)> {
     let path = config_dir.join(FILE);
     let text = settings::read(config_dir).with_context(|| format!("read {}", path.display()))?;
     let parsed = settings::parse(&text).map_err(|line| match line {
