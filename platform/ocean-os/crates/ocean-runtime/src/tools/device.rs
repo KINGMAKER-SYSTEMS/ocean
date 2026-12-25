@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 
 use crate::agent_loop::MAX_TOOL_RESULT_IMAGE_BYTES;
 use crate::capability::{CapabilityProvider, ProviderHealth, SessionContext, SharedTool};
+use crate::pictures::decode_png;
 use crate::tools::browser::{BoxKind, BrowserProvider, DeviceReply, RemoteBrowserPool};
 use crate::types::{AgentTool, AgentToolResult, Concurrency};
 
@@ -526,14 +527,7 @@ fn render(spec: &Spec, reply: DeviceReply) -> Result<AgentToolResult, String> {
 /// The picture as a base64 JPEG that fits the model's image cap. It keeps its
 /// width and height: click and tap positions are read off it.
 fn smaller_picture(png: &[u8]) -> Option<String> {
-    let mut decoder = png::Decoder::new(png);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    if reader.output_buffer_size() > MAX_PICTURE_BYTES {
-        return None;
-    }
-    let mut pixels = vec![0; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut pixels).ok()?;
+    let (pixels, frame) = decode_png(png, MAX_PICTURE_BYTES)?;
     let color = match frame.color_type {
         png::ColorType::Rgb => jpeg_encoder::ColorType::Rgb,
         png::ColorType::Rgba => jpeg_encoder::ColorType::Rgba,
@@ -547,7 +541,7 @@ fn smaller_picture(png: &[u8]) -> Option<String> {
     [80, 60, 40, 20].into_iter().find_map(|quality| {
         let mut jpeg = Vec::new();
         jpeg_encoder::Encoder::new(&mut jpeg, quality)
-            .encode(&pixels[..frame.buffer_size()], width, height, color)
+            .encode(&pixels, width, height, color)
             .ok()?;
         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
         (data.len() <= MAX_TOOL_RESULT_IMAGE_BYTES).then_some(data)
