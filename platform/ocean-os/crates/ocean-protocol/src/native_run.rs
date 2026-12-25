@@ -85,6 +85,12 @@ pub struct NativeRun {
 pub enum NativeRunEnd {
     /// The program said that it was done.
     Finished,
+    /// It ended well after an answer, but never said that it was done.
+    NoClosingEvent,
+    /// Its model reached the output limit in the middle of the answer.
+    CutOff,
+    /// It used up the steps that the turn may take.
+    MaxTurns,
     Failed,
     /// Nothing says how it ended, because Ocean stopped it before that.
     #[default]
@@ -158,6 +164,19 @@ impl NativeRun {
         ))
     }
 
+    /// How many steps the run took: every tool that it started, and its answer.
+    pub fn steps_taken(&self) -> u32 {
+        use NativeRunEnd::{CutOff, Finished, NoClosingEvent};
+        let answered = matches!(self.end, Finished | NoClosingEvent | CutOff);
+        let steps = self.started() + usize::from(answered);
+        // A program can also stop at a limit before its first tool.
+        u32::try_from(steps).unwrap_or(u32::MAX).max(1)
+    }
+
+    fn started(&self) -> usize {
+        self.earlier_steps + self.steps.len()
+    }
+
     fn step_mut(&mut self, number: usize) -> Option<&mut NativeStep> {
         self.steps.get_mut(number.checked_sub(self.earlier_steps)?)
     }
@@ -174,7 +193,7 @@ impl NativeRun {
             self.steps.remove(0);
             self.earlier_steps += 1;
         }
-        self.earlier_steps + self.steps.len() - 1
+        self.started() - 1
     }
 }
 
@@ -256,6 +275,16 @@ impl NativeRunLog {
         Some(Box::new(self.lock().as_ref()?.run.clone()))
     }
 
+    /// Whether the run has used up `limit` steps: so many tools have ended, or one more has
+    /// started beside those that still run.
+    pub(crate) fn has_used(&self, limit: u32) -> bool {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        self.lock().as_ref().is_some_and(|Running { run, open }| {
+            let started = run.started();
+            started > limit || started == limit && open.is_empty()
+        })
+    }
+
     /// Drop the record once one of `rows` holds it. Another run may have begun by then,
     /// and its record stays.
     pub fn forget_saved(&self, rows: &[Message]) {
@@ -286,7 +315,7 @@ impl NativeRunLog {
                 id,
                 name,
                 arguments,
-            }) => {
+            }) if !open.contains_key(id) => {
                 let step = run.begin_step(name, arguments);
                 open.insert(id.clone(), (step, Instant::now()));
             }

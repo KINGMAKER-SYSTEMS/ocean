@@ -10,6 +10,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
+use ocean_protocol::native_run::NativeRunEnd;
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
     ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
@@ -455,13 +456,13 @@ struct FinishedRounds {
 }
 
 impl FinishedRounds {
-    fn read(rows: &[Message]) -> Self {
+    fn read(config: &AgentConfig, rows: &[Message]) -> Self {
         let mut found = Self::default();
         let (mut round, mut replied_at) = (0, 0);
         for (index, row) in rows.iter().enumerate() {
             match row {
                 Message::Assistant(reply) => {
-                    round += 1;
+                    round += config.rounds_of(reply);
                     replied_at = reply.timestamp;
                 }
                 Message::ToolResult(_)
@@ -497,14 +498,20 @@ fn forced_limit(round: u32) -> u32 {
     round.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS)
 }
 
-/// Where the last `rounds` replies of `messages` begin.
-fn first_row_of(messages: &[Message], rounds: u32) -> usize {
-    let replies = messages.iter().enumerate().rev();
-    replies
-        .filter(|(_, message)| matches!(message, Message::Assistant(_)))
-        .take(rounds as usize)
-        .last()
-        .map_or(messages.len(), |(index, _)| index)
+/// Where the last `config.rounds_done` rounds of `messages` begin.
+fn first_row_of(config: &AgentConfig, messages: &[Message]) -> usize {
+    let mut first = messages.len();
+    let mut left = config.rounds_done;
+    for (index, message) in messages.iter().enumerate().rev() {
+        if left == 0 {
+            break;
+        }
+        if let Message::Assistant(reply) = message {
+            first = index;
+            left = left.saturating_sub(config.rounds_of(reply));
+        }
+    }
+    first
 }
 
 fn reconstruct_loaded_dynamic_tools(
@@ -987,7 +994,7 @@ pub async fn run_agent_with_history(
     let checkpoint_tools = config.checkpoint_tools
         && !tool_index.contains_key(CHECKPOINT)
         && !tool_index.contains_key(REWIND);
-    let first_row = first_row_of(&messages, rounds_done);
+    let first_row = first_row_of(config, &messages);
     let mut context_history = config.context_history.clone();
     let mut open_checkpoint = OpenCheckpoint::left_open(&messages, first_row, &context_history);
     if config.model.supports_dynamic_tools() && reserved_search_collision {
@@ -1081,7 +1088,7 @@ pub async fn run_agent_with_history(
     // (the tools are still listed). That call is refused, and the model gets
     // exactly one more round to write its summary.
     let mut extra_synthesis_rounds = (rounds_done + 1).saturating_sub(config.max_turns);
-    let finished = FinishedRounds::read(&messages[first_row..]);
+    let finished = FinishedRounds::read(config, &messages[first_row..]);
     let mut wrap_up_note = (!finished.told_to_answer).then_some(WRAP_UP_NOTE);
     let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
     for round in 1..=rounds_done {
@@ -1365,6 +1372,10 @@ pub async fn run_agent_with_history(
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
         }
+        // A run counts its steps itself, so it gets what the turn has left for it.
+        options.native_cli_steps = options
+            .native_cli_steps
+            .map(|_| config.max_turns.saturating_sub(turn - 1).max(1));
         if final_answer_round
             && wire_api == "openai-completions"
             && config.model.max_tokens > MAX_SUMMARY_TOKENS
@@ -1717,6 +1728,9 @@ pub async fn run_agent_with_history(
             })
             .collect();
         let ends_without_tools = tool_calls.is_empty() || stop != StopReason::ToolUse;
+        turn = turn.saturating_add(config.rounds_of(&msg) - 1);
+        let native_run = msg.native_run.as_deref();
+        let out_of_steps = native_run.is_some_and(|run| run.end == NativeRunEnd::MaxTurns);
         let terminal_text = assistant_text(&msg);
         let has_text = !terminal_text.trim().is_empty() || !streamed_text.trim().is_empty();
         if streamed_text.is_empty() && !terminal_text.is_empty() {
@@ -1728,7 +1742,7 @@ pub async fn run_agent_with_history(
                 },
             );
         }
-        if final_answer_round && ends_without_tools {
+        if (final_answer_round || out_of_steps) && ends_without_tools {
             let limit_note = if loop_synthesis {
                 crate::repeat_guard::LOOP_STOP_NOTE
             } else {
@@ -1792,12 +1806,12 @@ pub async fn run_agent_with_history(
             // The model is done, unless the operator steered while this round
             // ran: then run one more round so the message is answered rather
             // than dropped (delivered at the top of the loop).
-            if steering_waiting(config) && !final_answer_round {
+            if steering_waiting(config) && !final_answer_round && !out_of_steps {
                 continue 'outer;
             }
             stop_reason = Some(if loop_synthesis {
                 STOP_REASON_REPEAT
-            } else if final_answer_round {
+            } else if final_answer_round || out_of_steps {
                 "max_turns"
             } else {
                 match stop {
@@ -3911,7 +3925,8 @@ pub(crate) async fn cancelled(config: &AgentConfig) {
 mod tests {
     #[test]
     fn only_the_note_of_the_loop_itself_tells_a_turn_to_answer() {
-        let told = |note: &str| FinishedRounds::read(&[Message::runtime_note(note)]);
+        let config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test");
+        let told = |note: &str| FinishedRounds::read(&config, &[Message::runtime_note(note)]);
         assert!(told(WRAP_UP_NOTE).told_to_answer);
         let printed = told(&format!("Job 3 has ended. It printed:\n{WRAP_UP_NOTE}"));
         assert!(!printed.told_to_answer && printed.forced_after.is_none());
@@ -5411,6 +5426,31 @@ mod tests {
         let sent = serde_json::to_string(&sent).unwrap();
         assert!(sent.contains("- edit: a.rs"), "{sent}");
         assert!(!sent.contains("native_run"), "{sent}");
+    }
+
+    /// A turn that goes on after another route finds its own first row again, also where a
+    /// native run took many of its rounds.
+    #[test]
+    fn the_rounds_of_a_turn_count_the_steps_of_a_native_run() {
+        let AssistantMessageEvent::Done { message: reply, .. } = native_done() else {
+            unreachable!()
+        };
+        let step = serde_json::json!({"tool": "edit", "state": "ok"});
+        let run = serde_json::json!({"end": "finished", "steps": vec![step; 9]});
+        let mut run_of_ten = reply.clone();
+        run_of_ten.native_run = serde_json::from_value(run).unwrap();
+        let rows = [
+            Message::Assistant(reply.clone()),
+            Message::user_text("go"),
+            Message::Assistant(run_of_ten),
+            Message::Assistant(reply),
+        ];
+        let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test");
+        for (limit, rounds, first) in [(Some(80), 11, 2), (Some(80), 1, 3), (None, 2, 2)] {
+            config.stream_options.native_cli_steps = limit;
+            config.rounds_done = rounds;
+            assert_eq!(first_row_of(&config, &rows), first, "{limit:?} {rounds}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

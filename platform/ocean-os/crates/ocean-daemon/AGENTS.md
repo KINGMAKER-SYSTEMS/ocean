@@ -1228,7 +1228,8 @@ target.
   saves the session's terminal outcome, including `max_turns` and
   `last_turn_model_rounds`, before the
   daemon publishes completion. Verify with
-  `cargo test --locked -p ocean-daemon --test agent_turn_max_turns`. The registry's exact terminal
+  `cargo test --locked -p ocean-daemon --test agent_turn_max_turns`; `--test native_step_limit`
+  does it with a script in the place of `grok`. The registry's exact terminal
   transition is authoritative for the agent-rail `TurnFinished`: a cancel race
   must publish `Cancelled` with no failure error even when the runtime result
   was res-derived as failed or completed, and an orphan guard that settles a

@@ -440,6 +440,9 @@ pub struct AgentTurnRequest {
     /// summary) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
     /// because the same step kept repeating). `None` leaves
     /// `OCEAN_AGENT_MAX_TURNS` or the built-in 200-round default in force.
+    /// A native CLI (Grok, Cursor, Antigravity) runs rounds of its own, so there every
+    /// tool it starts and its answer count, and it is stopped at the cap. Only a value
+    /// that the request sets does that, and never in a person's own chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
     /// Per-turn override for the post-turn advisor observer. When present it

@@ -239,7 +239,8 @@ pub struct PromptResponse {
     pub code: Option<i32>,
     #[serde(default = "default_prompt_stop_reason")]
     pub stop_reason: String,
-    /// Total provider model rounds executed during this turn.
+    /// Total provider model rounds executed during this turn. Where the request limits
+    /// them with `max_turns`, each step of a native CLI is one.
     #[serde(default)]
     pub model_rounds: u32,
     pub wall_ms: u64,

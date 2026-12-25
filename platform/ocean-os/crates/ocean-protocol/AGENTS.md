@@ -129,9 +129,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - A Grok turn passes the level as `--effort`, only for a model that has levels in
   the table: the CLI refuses one that a model does not list. Its closing event
-  counts as finished for `end_turn` and as cut off for `max_tokens`. Any other
-  reason fails the turn, also one Ocean does not know, which is what Grok's guide
-  asks of callers.
+  counts as finished for `end_turn`, as cut off for `max_tokens` and as out of steps for
+  `max_turn_requests`. Any other reason fails the turn, also one Ocean does not know,
+  which is what Grok's guide asks of callers.
 - A native CLI never gets an option that its installed help does not name
   (`ocean_providers::native_cli_abilities`). `--effort` and `--stream-partial-output`
   are left out; without any other the program does not start, since a missing
@@ -158,6 +158,18 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   call it. Exit code and error text are for people. A record that this version cannot
   read is dropped, never the chat. Verify with
   `cargo test --locked -p ocean-protocol --lib native_run`.
+- A native run has a limit only where `StreamOptions::native_cli_steps` sets one. A step
+  is a tool that starts, and the answer is one more (`NativeRun::steps_taken`). The record
+  counts, no parser does. A run that has used its steps is stopped with its whole process
+  group: once that many tools have ended, or when one more starts beside those that still
+  run, which stay `unfinished`. Its text and steps are kept, the answer is a `Done`, and
+  the record ends with `max_turns`. Grok also gets the limit as `--max-turns`, if its help
+  names that, and its own `max_turn_requests` ends the same way.
+- `NativeRunEnd` never calls a run `finished` unless the program said so. One that exits
+  with 0 after an answer, but without its closing event, is `no_closing_event`; if a tool
+  came after the last text, that text was no answer and the run failed. An answer at the
+  model's output limit is `cut_off`. Verify with
+  `cargo test --locked -p ocean-protocol --lib step_limit`.
 - `AssistantMessageEvent::NativeRun` says that a CLI is about to start. It is no step
   and no client sees it; the runtime never asks for such a round again.
 

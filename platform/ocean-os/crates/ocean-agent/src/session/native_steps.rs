@@ -63,24 +63,36 @@ pub(super) fn entry(
     }
 }
 
-/// How the program ended, if it failed, for the person who started it.
-pub(super) fn failure(message: &Message) -> Option<String> {
+/// How the program ended, if there is something to say, for the person who started it. A
+/// run that was stopped says so in its answer.
+pub(super) fn ending(message: &Message) -> Option<String> {
     let (answer, run) = run_of(message)?;
-    if run.end != NativeRunEnd::Failed {
-        return None;
-    }
-    let mut line = run.version.clone().unwrap_or(answer.provider.clone());
-    line.push_str(&match (run.exit_code, run.signal) {
+    let name = run.version.as_ref().unwrap_or(&answer.provider);
+    let line = match run.end {
+        NativeRunEnd::Finished | NativeRunEnd::MaxTurns | NativeRunEnd::Stopped => return None,
+        NativeRunEnd::NoClosingEvent => {
+            format!("{name} ended without saying that its work was done")
+        }
+        NativeRunEnd::CutOff => {
+            format!("{name} stopped in the middle of the answer, at its model's output limit")
+        }
+        NativeRunEnd::Failed => name.clone() + &failure(run),
+    };
+    Some(line)
+}
+
+fn failure(run: &NativeRun) -> String {
+    let mut line = match (run.exit_code, run.signal) {
         (Some(code), _) => format!(" ended with exit code {code}"),
         (None, Some(signal)) => format!(" was ended by signal {signal}"),
         (None, None) => " failed".into(),
-    });
+    };
     if let Some(said) = &run.error_text {
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         line.push_str(": ");
         line.extend(said.chars().take(QUOTED_CHARS));
     }
-    Some(line)
+    line
 }
 
 /// Bytes that the steps add to a page.

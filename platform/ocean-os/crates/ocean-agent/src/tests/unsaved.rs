@@ -18,6 +18,8 @@ const CUT_OFF: &str = "[This reply was cut off before it finished.]";
 struct Script {
     replies: Mutex<VecDeque<Events>>,
     seen: Mutex<Vec<Context>>,
+    /// How many steps each native run could take.
+    limits: Mutex<Vec<Option<u32>>>,
 }
 
 #[async_trait]
@@ -29,6 +31,8 @@ impl ocean_protocol::Provider for Script {
         options: &StreamOptions,
     ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
         self.seen.lock().unwrap().push(context.clone());
+        let limit = options.native_cli_steps;
+        self.limits.lock().unwrap().push(limit);
         let reply = self.replies.lock().unwrap().pop_front();
         let reply = reply.unwrap_or_else(|| answers(vec![Content::text("done")]));
         let ends = matches!(

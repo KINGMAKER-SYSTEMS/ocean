@@ -193,6 +193,19 @@ fn what_a_model_reads_of_a_long_run_is_bounded() {
 }
 
 #[test]
+fn a_step_that_a_program_tells_of_twice_counts_once() {
+    let log = log();
+    for _ in 0..2 {
+        log.saw(&start("id", "bash", json!({"command": "ls"})));
+    }
+    assert!(!log.has_used(1), "it still runs");
+    log.saw(&end("id", false));
+    assert!(log.has_used(1) && !log.has_used(2));
+    log.update(|run| run.end = NativeRunEnd::Finished);
+    assert_eq!(log.read().unwrap().steps_taken(), 2);
+}
+
+#[test]
 fn a_log_forgets_only_what_was_saved() {
     let log = log();
     log.saw(&start("id", "bash", json!({"command": "ls"})));
@@ -212,7 +225,7 @@ fn a_record_that_cannot_be_read_does_not_cost_the_answer() {
     let mut saved = json!(answer(run(&[("bash", json!({"command": "ls"}))])));
     let read = |saved: &Value| serde_json::from_value::<AssistantMessage>(saved.clone()).unwrap();
     assert_eq!(read(&saved).native_run.unwrap().steps.len(), 1);
-    saved["native_run"]["end"] = "max_turns".into();
+    saved["native_run"]["end"] = "a_new_ending".into();
     let answer = read(&saved);
     assert!(answer.native_run.is_none());
     assert_eq!(answer.content, [Content::text("half")]);

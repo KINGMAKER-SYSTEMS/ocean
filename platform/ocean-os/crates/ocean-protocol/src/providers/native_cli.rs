@@ -141,11 +141,12 @@ const DISPENSABLE: [&str; 2] = ["--effort", "--stream-partial-output"];
 /// The arguments of a run. An option that the help of the installed version does not
 /// name is never sent: a dispensable one is left out, and without another the program
 /// does not start, because the sandbox can depend on it. While Ocean does not know the
-/// version, it sends them all.
+/// version, it sends them all but the limit of `steps`, which it holds the run to anyway.
 fn args(
     provider: &str,
     model: &str,
     effort: Option<&str>,
+    steps: Option<u32>,
     cwd: &Path,
     prompt: &str,
     abilities: Option<&NativeAbilities>,
@@ -183,6 +184,12 @@ fn args(
     }
     if effort.is_some() {
         options.push(("--effort", effort));
+    }
+    let steps = steps
+        .filter(|_| abilities.is_some_and(|installed| installed.step_limit))
+        .map(|steps| steps.to_string());
+    if steps.is_some() {
+        options.push(("--max-turns", steps.as_deref()));
     }
     if provider == "grok" {
         options.push(("--prompt-file", Some(prompt)));
@@ -266,6 +273,8 @@ struct Parser {
     done: bool,
     /// The model reached its output limit in the middle of the answer.
     cut_off: bool,
+    /// The program stopped at a limit of steps, its own or that of the turn.
+    out_of_steps: bool,
     usage: Usage,
     /// Types of events this parser has never heard of.
     unknown_events: BTreeSet<String>,
@@ -320,6 +329,24 @@ impl Parser {
             self.text("\n\n", out)?;
         }
         self.text(text, out)
+    }
+
+    /// Whether the last thing that the program gave is text. Text before a tool only says
+    /// what comes next.
+    fn has_answered(&self) -> bool {
+        !self.after_tool && !self.text.trim().is_empty()
+    }
+
+    fn end(&self) -> NativeRunEnd {
+        if self.out_of_steps {
+            NativeRunEnd::MaxTurns
+        } else if self.cut_off {
+            NativeRunEnd::CutOff
+        } else if self.done {
+            NativeRunEnd::Finished
+        } else {
+            NativeRunEnd::NoClosingEvent
+        }
     }
 
     fn stop_reason(&self) -> StopReason {
@@ -558,6 +585,7 @@ impl Parser {
                 match v["stopReason"].as_str().unwrap_or("end_turn") {
                     "end_turn" => {}
                     "max_tokens" => self.cut_off = true,
+                    "max_turn_requests" | "max_turns" => self.out_of_steps = true,
                     "error" => return Err(Error::Other(TURN_FAILED.into())),
                     // `refusal`, `cancelled`, `hook_blocked` and others. Grok
                     // asks callers to take one they do not know for a failure.
@@ -602,10 +630,15 @@ impl Parser {
             }
             "result" => {
                 self.read_usage(&v["usage"]);
+                self.out_of_steps = v["subtype"] == "error_max_turns";
+                if self.out_of_steps {
+                    self.done = true;
+                    return Ok(out);
+                }
                 if v["is_error"] == true
                     || matches!(
                         v["subtype"].as_str(),
-                        Some("error" | "error_during_execution" | "error_max_turns")
+                        Some("error" | "error_during_execution")
                     )
                 {
                     self.said = v["result"].as_str().unwrap_or_default().to_owned();
@@ -903,6 +936,7 @@ fn stream_with_executable(
         &model.provider,
         &model_id,
         effort,
+        options.native_cli_steps,
         cwd,
         prompt_path,
         abilities.as_ref(),
@@ -932,6 +966,7 @@ fn stream_with_executable(
     cmd.process_group(0);
     let model = model.clone();
     let cancel = options.cancel.clone().unwrap_or_default();
+    let limit = options.native_cli_steps;
     let log = options.native_run.clone().unwrap_or_default();
     log.begin(run);
     let record = log.clone();
@@ -961,7 +996,8 @@ fn stream_with_executable(
         let mut parser = Parser { antigravity, ..Default::default() };
         let mut line = Vec::new();
         let mut terminal_error = None;
-        loop {
+        let mut stopped = false;
+        'output: loop {
             line.clear();
             // fill_buf/consume bounds allocation even without a newline.
             loop {
@@ -992,10 +1028,21 @@ fn stream_with_executable(
                     break;
                 }
             };
-            for event in events { yield event; }
-            if antigravity && parser.done { break; }
+            for event in events {
+                yield event;
+                // The log has the event by the time this goes on.
+                stopped = limit.is_some_and(|limit| log.has_used(limit));
+                if stopped { break 'output; }
+            }
+            if (antigravity || parser.out_of_steps) && parser.done { break; }
         }
-        if antigravity && parser.done {
+        if stopped {
+            parser.out_of_steps = true;
+            tracing::info!(provider = %model.provider, limit, "a native CLI was stopped at its step limit");
+            drop(_group);
+            // Only so that no zombie is left: how it ended was not up to the program.
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        } else if (antigravity || parser.out_of_steps) && parser.done {
             drop(reader);
             tokio::select! {
                 biased;
@@ -1033,7 +1080,7 @@ fn stream_with_executable(
                 status = child.wait() => status.map_err(Error::Io),
             }?;
             log.update(|run| exited(run, status));
-            if !status.success() || !parser.done {
+            if !status.success() || !parser.done && !parser.has_answered() {
                 let diagnostics = stderr.finish().await;
                 log.update(|run| run.error_text = error_text(&[&diagnostics]));
                 if status.success() {
@@ -1048,8 +1095,15 @@ fn stream_with_executable(
                 };
                 Err(error)?;
             }
+            if !parser.done {
+                if let Some(refusal) = antigravity_notice(&parser.text).filter(|_| antigravity) {
+                    log.update(|run| run.error_text = error_text(&[&parser.text]));
+                    Err(Error::Other(refusal))?;
+                }
+                tracing::warn!(provider = %model.provider, "a native CLI answered without saying that it was done");
+            }
         }
-        log.update(|run| run.end = NativeRunEnd::Finished);
+        log.update(|run| run.end = parser.end());
         let reason = parser.stop_reason();
         let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
             provider: model.provider, model: model.id, usage: parser.usage, stop_reason: reason,
@@ -1062,6 +1116,8 @@ fn stream_with_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod step_limit;
 
     /// Serializes the tests that write a stub CLI and run it. A fork that runs
     /// while another test still holds its stub open for writing makes that
@@ -1170,6 +1226,7 @@ mod tests {
                 provider,
                 "auto",
                 None,
+                None,
                 Path::new("/tmp/project with spaces"),
                 "--help",
                 None,
@@ -1187,6 +1244,7 @@ mod tests {
                 provider,
                 "test-model",
                 Some("low"),
+                None,
                 Path::new("/tmp"),
                 "hello",
                 None,
@@ -2083,6 +2141,7 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             "grok",
             "grok-4.7",
             None,
+            None,
             Path::new("/tmp"),
             "/tmp/ocean-native-x.txt",
             None,
@@ -2108,6 +2167,7 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
                 provider,
                 "a-model",
                 Some("low"),
+                None,
                 cwd,
                 "/tmp/p.txt",
                 abilities,
@@ -2142,7 +2202,16 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
 
     #[test]
     fn grok_always_runs_in_its_kernel_sandbox() {
-        let a = args("grok", "auto", None, Path::new("/tmp"), "/tmp/p.txt", None).unwrap();
+        let a = args(
+            "grok",
+            "auto",
+            None,
+            None,
+            Path::new("/tmp"),
+            "/tmp/p.txt",
+            None,
+        )
+        .unwrap();
         assert!(!a.contains(&"--always-approve".into()));
         assert!(a.windows(2).any(|w| w == ["--sandbox", "enabled"]));
         assert!(a

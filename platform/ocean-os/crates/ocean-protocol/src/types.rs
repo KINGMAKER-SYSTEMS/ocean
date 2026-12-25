@@ -273,6 +273,9 @@ pub struct StreamOptions {
     /// daemon-owned skip-all policy. Not inferred from tool schemas or API keys.
     pub native_cli_authorized: bool,
     pub native_cli_cwd: Option<std::path::PathBuf>,
+    /// How many steps ([`NativeRun::steps_taken`]) a native run may take before it is
+    /// stopped. `None`: as many as it needs.
+    pub native_cli_steps: Option<u32>,
     /// Gets the record of a native run while the program works.
     pub native_run: Option<NativeRunLog>,
     /// The request belongs to a chat, an agent or a room that stays on its owner's own

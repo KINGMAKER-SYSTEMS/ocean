@@ -240,6 +240,12 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
   the daemon `agent_turn_max_turns` integration test covers a turn of more than 200 rows.
+- The steps of a native CLI count toward `max_turns` only when the sender has set it
+  (`PromptControl::limits_rounds`) and the turn does not run as a person's client
+  (`clients::Client::person`). In a person's own chat a run is one round, whatever number
+  the client sends, and nothing stops it at a count. Ocean's own default limits no run,
+  also not when a Stop hook or a wait for a provider hands on what is left of it. Verify
+  with `cargo test --locked -p ocean-agent --lib native_runs::limits`.
 - In `ocean.toml`, `[browser]` picks where each session's browser runs:
   `backend = "local"` (default) or `"remote"`. Local has `local_mode =
   "shared"` (default: one visible Chrome on `<config_dir>/chrome-profile` for
@@ -907,7 +913,8 @@ transcripts by session id.
   any other model, under the names that they had live, so no client needs code for them:
   before its answer in a `SessionWindow`, and in the `tool_context` of a whole session.
   After an answer whose program failed a `SessionWindow` has a notice with its exit code
-  and the first 400 characters of what it said. Models read neither: `sent_history::shape`
+  and the first 400 characters of what it said, and one that was cut off or never said that
+  it was done has a notice about that. Models read neither: `sent_history::shape`
   prepares the rows of a chat for a request. Verify with
   `cargo test --locked -p ocean-agent --lib native_runs`.
 - `SessionDetail.transcript` of a whole session has one entry for each saved

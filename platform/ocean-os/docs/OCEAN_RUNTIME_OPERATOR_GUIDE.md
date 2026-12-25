@@ -368,6 +368,24 @@ glm = 1800
 
 Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
 
+### How many steps a turn may take
+
+A turn ends after 200 model rounds, or after the number in `OCEAN_AGENT_MAX_TURNS`. A
+request can set its own limit with `max_turns` (`ocean prompt --max-turns 80`). A turn
+that reaches it ends with the stop reason `max_turns`, and its work so far stays in the
+chat.
+
+Grok, Cursor and Antigravity run their own rounds inside of one, so 200 rounds of Ocean
+do not limit them. There only the `max_turns` of a request does:
+
+- Every tool that the program starts is a step, and its answer is one. `model_rounds`
+  counts them the same way.
+- When the last step of the limit has ended, or one more begins beside those that still
+  run, Ocean stops the program and all that it started. Text and steps are kept. A file
+  that it was writing stays as it is, and its step says that it did not finish.
+- A person's own chat is never stopped at a count, also if its client sends `max_turns`.
+  The status line of the terminal says `82 steps so far`.
+
 ### Mistakes in `ocean.toml`
 
 One mistake switches off one thing. The daemon reads every section on its own,

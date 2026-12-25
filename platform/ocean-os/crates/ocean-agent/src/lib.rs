@@ -1661,6 +1661,7 @@ impl AgentRuntime {
         let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
         let mut req = req;
         req.request_id = Some(request_id);
+        control.limits_rounds = req.max_turns.is_some_and(|rounds| rounds > 0);
         control.unsaved = lease.unsaved.clone();
         control.unsaved.begin(&req, &control);
 
@@ -3822,6 +3823,7 @@ impl AgentRuntime {
             command_output_minimization,
             structural_edits,
             for_person,
+            limits_rounds,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
@@ -4145,6 +4147,9 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_authorized = true;
             cfg.stream_options.native_run = Some(unsaved.native_run());
         }
+        // Nobody counts the steps in a person's own chat.
+        cfg.stream_options.native_cli_steps =
+            (limits_rounds && !client.person).then_some(cfg.max_turns);
         cfg.stream_options.local_only = local_only;
         cfg.stream_options.api_key = snapshot.api_key.clone();
         cfg.stream_options.retry_config = Some(provider_retry_config(
@@ -4301,14 +4306,16 @@ impl AgentRuntime {
                     stderr.push_str(&delta);
                     stderr.push('\n');
                 }
-                AgentEvent::AssistantMessage { .. } if !stdout.ends_with('\n') => {
+                AgentEvent::AssistantMessage { message, .. } => {
                     streamed_output = true;
-                    completed_model_rounds = completed_model_rounds.saturating_add(1);
-                    stdout.push('\n');
-                }
-                AgentEvent::AssistantMessage { .. } => {
-                    streamed_output = true;
-                    completed_model_rounds = completed_model_rounds.saturating_add(1);
+                    let rounds = match &message {
+                        Message::Assistant(answer) => cfg.rounds_of(answer),
+                        _ => 1,
+                    };
+                    completed_model_rounds = completed_model_rounds.saturating_add(rounds);
+                    if !stdout.ends_with('\n') {
+                        stdout.push('\n');
+                    }
                 }
                 AgentEvent::ToolExecutionStart {
                     tool_name, args, ..
@@ -4875,6 +4882,9 @@ pub struct PromptControl {
     structural_edits: bool,
     /// See [`PromptControl::with_person`].
     for_person: bool,
+    /// The sender has set the turn's limit of rounds. What is left of it for a part of the
+    /// turn can also come from Ocean's default.
+    limits_rounds: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -5289,6 +5299,7 @@ impl PromptControl {
             command_output_minimization: false,
             structural_edits: false,
             for_person: false,
+            limits_rounds: false,
             display_title: None,
             skill_hints: false,
             agent_instructions: None,

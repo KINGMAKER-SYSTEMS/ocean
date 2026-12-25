@@ -86,7 +86,7 @@ pub(crate) fn session_window(mut session: Session, window: SessionWindow) -> Ses
         if component_result(message).is_none() || mounted.contains_key(&row) {
             transcript.push(entry);
         }
-        transcript.extend(native_steps::failure(message).map(notices::entry));
+        transcript.extend(native_steps::ending(message).map(notices::entry));
     }
     if window.before.is_none() {
         // Said after the newest message.

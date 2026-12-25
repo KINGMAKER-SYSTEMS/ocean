@@ -5,6 +5,8 @@ use ocean_core::SessionToolContext;
 use ocean_protocol::native_run::{NativeRun, NativeRunEnd, NativeRunLog, NativeStepState};
 use serde_json::json;
 
+mod limits;
+
 /// The record as the program's own code begins it.
 pub(super) fn begun() -> NativeRun {
     NativeRun {
@@ -21,7 +23,8 @@ pub(super) fn with_record(
     log: &NativeRunLog,
 ) -> ocean_protocol::Result<AssistantMessageEvent> {
     if let Ok(AssistantMessageEvent::Done { message, .. }) = &mut event {
-        log.update(|run| run.end = NativeRunEnd::Finished);
+        let ended = message.native_run.take();
+        log.update(|run| run.end = ended.map_or(NativeRunEnd::Finished, |run| run.end));
         message.native_run = log.read();
         message.provider = "grok".into();
     }
