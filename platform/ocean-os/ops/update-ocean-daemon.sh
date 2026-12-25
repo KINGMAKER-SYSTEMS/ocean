@@ -139,7 +139,9 @@ endpoint_matches() {
   remaining=$((deadline - SECONDS))
   (( remaining > 0 )) || return 1
   (( remaining <= 3 )) || remaining=3
-  # Readiness can return HTTP 200 with ok=false. Keep response bodies out of logs.
+  # Readiness can return HTTP 200 with ok=false. Only a limit that a provider set for
+  # the login says when it is over (ready_again_at): that is no fault of the build, and
+  # no build can end it. Keep response bodies out of logs.
   curl -fsS -m "$remaining" "http://$BIND/$endpoint" 2>/dev/null |
     python3 -c '
 import json, sys
@@ -147,7 +149,8 @@ try:
     body = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
-valid = isinstance(body, dict) and body.get("ok") is True and body.get("rev") == sys.argv[1]
+valid = isinstance(body, dict) and body.get("rev") == sys.argv[1] and (
+    body.get("ok") is True or isinstance(body.get("ready_again_at"), int))
 sys.exit(0 if valid else 1)
 ' "$rev"
 }

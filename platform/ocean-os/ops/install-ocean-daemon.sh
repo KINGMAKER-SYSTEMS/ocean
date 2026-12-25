@@ -95,9 +95,11 @@ ready_matches() {
        python3 - "$revision" "$STAGE/health.json" "$STAGE/ready.json" <<'PY'
 import json, sys
 try:
-    values = [json.load(open(path)) for path in sys.argv[2:]]
-    valid = all(value.get("ok") is True and value.get("rev") == sys.argv[1]
-                for value in values)
+    health, ready = [json.load(open(path)) for path in sys.argv[2:]]
+    # A limit that a provider set for the login (ready_again_at) is no fault of the build.
+    valid = (health.get("ok") is True and
+             (ready.get("ok") is True or isinstance(ready.get("ready_again_at"), int)) and
+             all(value.get("rev") == sys.argv[1] for value in (health, ready)))
 except (OSError, ValueError, AttributeError):
     valid = False
 sys.exit(0 if valid else 1)

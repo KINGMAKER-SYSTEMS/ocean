@@ -966,7 +966,9 @@ guard failed.
 A failed promotion rejects the candidate and restores the prior selection
 even if the restart fails. Recovery is verified only after successful
 supervision restart and both `/health` and `/ready` confirm the prior revision;
-otherwise the log and status report unproven recovery.
+otherwise the log and status report unproven recovery. In all of these checks a
+`/ready` that is not ok only because the login is at a provider's limit
+(`ready_again_at` is set) counts as ready: no other version could end that.
 
 | Thing | Value |
 |---|---|

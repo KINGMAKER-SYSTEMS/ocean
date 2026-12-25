@@ -659,6 +659,8 @@ curl -fsS http://127.0.0.1:4780/health
 - Body when **not** ready (e.g. no credential for a provider that needs one):
   `{"ok":false,...,"credential_present":false,"error":{"code":"MISSING_CREDENTIAL",...}}` —
   still HTTP 200.
+- A login at a provider's limit also answers `ok:false`, with `unready_reason` and
+  `ready_again_at`. Turns may still run, on another login or provider.
 - Therefore an ops probe must inspect the **`ok` field of the body**, not the
   status code, to detect a dead-provider daemon:
 
