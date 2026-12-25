@@ -2326,6 +2326,7 @@ impl App {
     /// core on a 4-core host with a long transcript).
     fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
         let mut dirty = self.models_poll_loads(now);
+        dirty |= self.card_tick();
         self.connect_tick(now);
         if let Some(id) = self
             .space_hold
