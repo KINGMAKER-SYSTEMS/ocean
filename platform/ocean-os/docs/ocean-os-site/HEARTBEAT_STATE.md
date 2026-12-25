@@ -19,7 +19,7 @@ Continue maintaining `docs/ocean-os-site` as a polished, paginated architecture/
 - `docs/ocean-os-site/pages/desktop.html` — current Tauri shell architecture, shared Leptos UI boundary, native bridge responsibilities, daemon client contract, and `surface-tauri` turn identity.
 - `docs/ocean-os-site/pages/cli-sdk.html` — CLI command surface, one-shot prompt flow, SDK identifiers/sessions/requests/events, and compatibility map; the sensitive prior CLI capture was removed.
 - `docs/ocean-os-site/pages/providers.html` — provider registry, model catalogue, credential resolution, readiness, daemon model API, protocol transport mapping, live `/ready`/`/v1/models` check; freshness pass updated line refs and CTA.
-- `docs/ocean-os-site/pages/sessions.html` — local-first session storage, workspace buckets, atomic JSON saves, strict resume semantics, history caps, session APIs, and privacy-safe source-grounded evidence.
+- `docs/ocean-os-site/pages/sessions.html` — local-first session storage, workspace buckets, atomic JSON saves, strict resume semantics, session APIs, and privacy-safe source-grounded evidence.
 
 ## Public evidence inventory
 - Retained as controlled demonstrations: `model-dropdown-halt.png`, `map-render-test.png`.

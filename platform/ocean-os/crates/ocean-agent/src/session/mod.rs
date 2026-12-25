@@ -9,6 +9,7 @@ mod edits;
 mod goal;
 mod index;
 mod search;
+mod undone;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
 pub(crate) use edits::EditRecord;
@@ -152,6 +153,9 @@ pub struct Session {
     /// The files its edit tools wrote, also in rows that are gone.
     #[serde(default)]
     pub(crate) edits: EditRecord,
+    /// Files that an undo changed since the last turn. The next prompt names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) undone: Vec<String>,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -216,6 +220,8 @@ struct SessionWire {
     goal_in_context: bool,
     #[serde(default)]
     room_session: bool,
+    #[serde(default)]
+    undone: Vec<String>,
     #[serde(default)]
     rows_dropped: bool,
     #[serde(default, deserialize_with = "read_stored")]
@@ -316,6 +322,7 @@ impl From<SessionWire> for Session {
             room_session: raw.room_session,
             rows_dropped,
             edits,
+            undone: raw.undone,
         };
         session.settle_room_use();
         session
@@ -385,6 +392,7 @@ impl Session {
             room_session: false,
             rows_dropped: false,
             edits: EditRecord::default(),
+            undone: Vec::new(),
         }
     }
 
@@ -1291,8 +1299,8 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
         let peeled = strip_operator_guidance_block(strip_folder_agent_block(
-            strip_longhouse_block(strip_browser_context_block(goal::strip_goal_block(
-                strip_surface_flag(strip_surface_switch_notice(cur)),
+            strip_longhouse_block(strip_browser_context_block(undone::strip_undone_block(
+                goal::strip_goal_block(strip_surface_flag(strip_surface_switch_notice(cur))),
             ))),
         ));
         if peeled.len() == cur.len() {
@@ -1825,6 +1833,7 @@ mod history_search_tests {
             room_session: false,
             rows_dropped: false,
             edits: EditRecord::default(),
+            undone: Vec::new(),
         }
     }
 

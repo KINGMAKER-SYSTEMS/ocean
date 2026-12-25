@@ -267,6 +267,10 @@ impl AgentTool for MemoryTool {
         }
     }
 
+    fn writes_files(&self) -> bool {
+        false
+    }
+
     fn parameters(&self) -> Value {
         match self.verb {
             MemoryVerb::Retain => json!({

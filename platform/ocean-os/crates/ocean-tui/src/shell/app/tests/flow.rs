@@ -308,6 +308,45 @@ async fn flow_rail_repaints_only_when_its_elapsed_labels_change() {
     std::fs::remove_dir_all(&app.workspace_root).unwrap();
 }
 
+#[tokio::test]
+async fn the_clock_of_a_running_call_repaints_while_the_rail_is_hidden() {
+    let (start, wall) = (Instant::now(), chrono::Utc::now());
+    let mut app = quiet_app(start);
+    let (session_id, turn_id) = (AgentSessionId(CHAT), ocean_agent_sdk::AgentTurnId::new_v4());
+    app.dispatch(Action::SessionBound(session_id));
+    let turn = AgentTurnEvent::TurnStarted {
+        session_id,
+        turn_id,
+        model: None,
+    };
+    // Half a second of room, so that a slow test paints the same second.
+    let started_at_ms = wall.timestamp_millis() - 42_500;
+    let call = AgentTurnEvent::ToolCallStarted {
+        session_id,
+        turn_id,
+        call: ocean_agent_sdk::ToolCall {
+            id: ocean_agent_sdk::ToolCallId::new_v4(),
+            name: "bash".into(),
+            args_json: Value::Null,
+        },
+        started_at_ms: Some(started_at_ms.unsigned_abs()),
+    };
+    for event in [turn, call] {
+        app.dispatch(Action::AgentEvent(Box::new(event)));
+    }
+    app.status.clear();
+    assert!(!app.flow_rail_visible());
+    let screen = render_app_to_string(&mut app, 100, 30);
+    assert!(screen.contains("running 42s"), "{screen}");
+
+    app.last_frame_at = start;
+    let second = Duration::from_secs(1);
+    assert!(!app.on_tick(start + second, wall));
+    let later = wall + chrono::Duration::seconds(1);
+    assert!(app.on_tick(start + 2 * second, later));
+    std::fs::remove_dir_all(&app.workspace_root).unwrap();
+}
+
 #[test]
 fn a_poll_with_the_same_list_does_not_repaint() {
     let mut app = offline_app();

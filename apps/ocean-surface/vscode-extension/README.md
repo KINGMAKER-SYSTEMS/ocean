@@ -99,7 +99,6 @@ Then in Cursor/VS Code:
 The [formulahendry ACP Client](https://marketplace.visualstudio.com/items?itemName=formulahendry.acp-client)
 is excellent for multi-agent setups. This extension is Ocean-specific:
 
-- Tags daemon turns as `acp-vscode` via `OCEAN_ACP_CLIENT_TYPE`
 - Injects rich `<editor_context>` on every prompt (tabs, diagnostics, git)
 - Preconfigured for `ocean-acp` + daemon health checks
 - Same full ACP client capabilities (fs, terminal, permissions)

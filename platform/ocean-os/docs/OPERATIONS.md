@@ -586,10 +586,10 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
 | The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
 
-Nothing else in the state folder is copied. The log and the reports of the
-watchdog are about this computer and stay where they are after a restore. The
-last good `ocean.toml` in `settings/` is a copy itself, and the next start or turn
-with a correct file renews it.
+Nothing else in the state folder is copied. The downloads of private browsers, the
+undo record, the log and the reports of the watchdog stay where they are after a
+restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
 that stands in a chat or in an agent's own text is copied with it.
@@ -604,7 +604,9 @@ that stands in a chat or in an agent's own text is copied with it.
   change is the same file on disk in several copies and takes no more space, so
   never change anything inside a copy.
 - In a test with 770 MB of data, the first copy took 220 MB and all copies of two
-  weeks together 1.6 GB, almost half of that for `observatory.db`.
+  weeks together 1.6 GB, almost half of that for `observatory.db`. Chats were cut
+  to 200 messages then. A chat that changed is in each copy as a whole, so one of
+  100 MB that is in use every day needs several GB.
 
 ### Put a copy back
 
@@ -634,7 +636,14 @@ systemctl --user disable --now ocean-daemon
 moves to `replaced-<time>` in the state folder, and only then the data from the copy
 takes its place. Nothing is deleted. What the copy does not have stays where it is.
 A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
-chat misses one, take it from `replaced-<time>`. Then start the daemon again:
+chat misses one, take it from `replaced-<time>`.
+
+Turns that programs sent with a `message_id` go back to their state in the copy as
+well. One that ran at that moment and was sent with `on_restart: "resume"` runs once
+more. One that was sent later is unknown, so a program that sends it again starts it
+anew.
+
+Then start the daemon again:
 
 ```bash
 # macOS
@@ -744,6 +753,90 @@ differs in this:
 Every `grep` result names its engine in the event stream, as `search.engine` in
 `result.metadata_json`. For `native` the number of files searched and the reasons
 for skipping others stand next to it.
+
+## Undo record
+
+Ocean keeps a private record of what every turn changes in a project, so that a
+turn can be taken back.
+
+Before and after each tool call that may write files, and around each launch of
+Grok, Cursor or Antigravity, Ocean copies the project folder into a Git
+repository of its own below `~/.local/state/ocean/undo` (`$XDG_STATE_HOME/ocean/undo`
+when that is set). Only the owner can read this folder. All worktrees of a
+project share one repository there.
+
+Recording only reads the project. Its branch, staging area, files, reflog and
+hooks stay as they are, and no hook, filter or file monitor that it or your Git
+settings name is run.
+
+These are not recorded:
+
+- Folders outside a Git repository, the home folder, folders with credentials and
+  the daemon's own folders.
+- Projects with more than 50,000 files or 2 GB.
+- Factory turns, because their worktrees are thrown away.
+- What a program that a command left running writes while no tool call runs.
+- What changes while a tool only waits, for a person or for a helper, or works on
+  another machine or device.
+- Anything on Windows, or when the daemon does not know the home folder (`HOME`).
+
+These files are left out of the copies, so they do not come back:
+
+- Files that Git ignores, unless the project tracks them.
+- Files larger than 32 MiB.
+- Files with credentials, such as `.env`, `auth.json` and `*.pem`, tracked or not.
+- Repositories inside the project, submodules included.
+- Files that Ocean may not read.
+
+A plan names those that the turn created or deleted. It also names a file with
+credentials or a file over 32 MiB when the turn wrote it.
+
+What a helper of the `ocean-subagents` plugin changes is recorded under the
+helper's own chat, not under the chat that started it.
+
+On a disk that ignores case, as on most Macs, a rename that only changes the case
+of a name is not recorded.
+
+A tool waits until the copy before it is made. The first copy of a large project
+can take several seconds, later ones much less. After 30 seconds the tool runs
+without a record. It also does when Git is missing or the disk is full.
+
+The record is kept for 14 days. If it needs more than 2 GB, older turns go
+sooner, but what the last day changed always stays. The daemon cleans up ten
+minutes after it starts and then once a day. So a file that you delete from a
+project stays in the record for about two weeks. To erase the record at once,
+stop the daemon and delete the `undo` folder.
+
+### Take a turn back
+
+Type `/rewind` in the terminal, pick a turn and press Enter to see the plan. Enter
+again carries it out. The turn need not be the last one, and later turns stay as
+they are. Other clients use `GET /v1/sessions/{id}/changes` and
+`POST /v1/sessions/{id}/undo`: without a `digest` the second one only returns the
+plan, with the plan's `digest` it carries out exactly that plan. When a file of the
+plan has changed meanwhile, it answers 409 and writes nothing.
+
+- A file that nobody touched after the turn becomes what it was before. A file
+  that the turn created is deleted.
+- When somebody edited other lines later, only the turn's own changes go.
+- When the same lines were edited later, or a file that is not text, the file is
+  left alone. So is a file that another chat may have changed at the same time, for
+  example when both edited it at once, and one from a call during which Ocean
+  stopped. The plan names each with the reason.
+- Commits, databases, everything outside the project and anything already sent
+  stay. An undo never touches the project's branch or staging area.
+- A deleted file comes back with the usual permissions, because Ocean records only
+  whether a file can be run. If only you could read it, set that again.
+- What you change by hand while a command or an outside program of the turn runs
+  counts as a change of the turn, because Ocean cannot tell the two apart. Look
+  for such files in the plan. The same goes for what a command of a chat in
+  another folder writes here. The edit tools of such a chat do name their files.
+  A tool of an MCP server counts like a command, because Ocean cannot know whether
+  it writes files.
+- A chat that still works cannot be taken back. Other chats may go on.
+
+The undo is a turn of its own in the list, so `/rewind` can take it back too. The
+next prompt of the chat tells the model which files changed.
 
 ## Project instructions
 

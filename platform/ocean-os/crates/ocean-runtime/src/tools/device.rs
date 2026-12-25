@@ -460,6 +460,9 @@ impl AgentTool for DeviceTool {
         // Looking never changes the box; everything else does.
         self.spec.mutates
     }
+    fn writes_files(&self) -> bool {
+        false
+    }
     fn concurrency(&self) -> Concurrency {
         if self.spec.mutates {
             Concurrency::Exclusive
@@ -705,6 +708,7 @@ mod tests {
                 "{}",
                 tool.name()
             );
+            assert!(!tool.writes_files(), "{} works on the box", tool.name());
         }
         assert!(
             pool.calls().is_empty(),

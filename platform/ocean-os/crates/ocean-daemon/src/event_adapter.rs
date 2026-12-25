@@ -27,16 +27,8 @@ pub(super) fn agent_to_ocean_event(event: AgentTurnEvent) -> Option<OceanEvent> 
             ok: matches!(status, AgentTurnStatus::Completed),
             wall_ms: wall_ms.unwrap_or(0),
         }),
-        AgentTurnEvent::ToolCallChunk {
-            turn_id: _,
-            call_id: _,
-            chunk,
-            ..
-        } => Some(OceanEvent::ToolOutput {
-            tool: "tool".into(),
-            text: chunk,
-            is_error: false,
-        }),
+        // Only for readers of one session, on a bus of its own.
+        AgentTurnEvent::ToolCallChunk { .. } => None,
         AgentTurnEvent::ToolCallFinished {
             turn_id: _,
             call_id: _,
@@ -156,6 +148,7 @@ mod tests {
                         name: "read".into(),
                         args_json: json!({"path": "README.md"}),
                     },
+                    started_at_ms: Some(1),
                 },
                 "tool_call_started",
             ),
@@ -164,6 +157,7 @@ mod tests {
                     session_id,
                     turn_id,
                     call_id: ToolCallId::new_v4(),
+                    offset: Some(0),
                     chunk: "partial".into(),
                 },
                 "tool_call_chunk",
@@ -296,6 +290,7 @@ mod tests {
                     name: "read".into(),
                     args_json: json!({"path": "README.md"}),
                 },
+                started_at_ms: None,
             }),
             Some(OceanEvent::ToolStarted {
                 tool: "read".into(),
@@ -307,13 +302,10 @@ mod tests {
                 session_id,
                 turn_id,
                 call_id: ToolCallId::new_v4(),
+                offset: Some(0),
                 chunk: "partial".into(),
             }),
-            Some(OceanEvent::ToolOutput {
-                tool: "tool".into(),
-                text: "partial".into(),
-                is_error: false,
-            })
+            None
         );
         assert_eq!(
             agent_to_ocean_event(AgentTurnEvent::ToolCallFinished {

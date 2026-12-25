@@ -70,6 +70,10 @@ impl ContextUsage {
 /// Ocean Buddy watch/iPhone/backend card and event vocabulary.
 pub mod buddy;
 
+pub mod live_output;
+/// What turns changed in a project, and how to take it back.
+pub mod undo;
+
 /// Strict authority and wire contracts for shared sessions (OMP MP01).
 pub mod shared_session;
 
@@ -817,15 +821,30 @@ pub enum AgentTurnEvent {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
         call: ToolCall,
+        /// Unix time in milliseconds, for a clock while the call runs. Absent for
+        /// a call that never ran and from older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at_ms: Option<u64>,
     },
-    /// Incremental output from a running tool call.
+    /// What a running tool call printed, to be shown until its result is there.
+    /// Only a reader of one session that asks with `live_output=1` gets these. They
+    /// have no event id and are not replayed, but a reader that joins first gets the
+    /// start of every running call again, with its newest text.
+    ///
+    /// Append a piece that starts where the text ends, and let any other one
+    /// replace the text ([`live_output::LiveOutput`] does so). Ignore a piece for a
+    /// call that is not running.
     ToolCallChunk {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
         call_id: ToolCallId,
+        /// Where `chunk` starts in all text sent for this call, in UTF-8 bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
         chunk: String,
     },
-    /// A tool call has completed.
+    /// A tool call has completed. `result` has the whole output, and replaces what
+    /// [`AgentTurnEvent::ToolCallChunk`] showed.
     ToolCallFinished {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
@@ -1638,11 +1657,13 @@ mod tests {
                     name: "read".into(),
                     args_json: serde_json::json!({"path": "/tmp/x"}),
                 },
+                started_at_ms: None,
             },
             AgentTurnEvent::ToolCallChunk {
                 session_id: sid,
                 turn_id: tid,
                 call_id: cid.clone(),
+                offset: Some(0),
                 chunk: "partial".into(),
             },
             AgentTurnEvent::ToolCallFinished {
@@ -2149,6 +2170,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/restart",
     "/resume",
     "/sessions",
+    "/rewind",
     "/web",
     "/desk",
     "/beam",
