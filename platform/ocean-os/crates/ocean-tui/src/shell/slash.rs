@@ -77,7 +77,17 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/beam",
-        desc: "beam this chat to another device (QR + copied link)",
+        desc: "open this chat on another device",
+        group: "session",
+    },
+    SlashCommand {
+        name: "/connect",
+        desc: "connect a phone or laptop to Ocean",
+        group: "session",
+    },
+    SlashCommand {
+        name: "/devices",
+        desc: "connected phones and laptops: what they may do, remove one",
         group: "session",
     },
     SlashCommand {
@@ -207,6 +217,11 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/lsp",
         desc: "language servers for this project (ready / install state)",
+        group: "intel",
+    },
+    SlashCommand {
+        name: "/mcp",
+        desc: "tool servers: list, add, login, logout, test, remove, import",
         group: "intel",
     },
     SlashCommand {

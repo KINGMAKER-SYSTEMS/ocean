@@ -11,6 +11,7 @@ cargo_about="$1"
 output_file="$2"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
+surface_root="$(cd "$repo_root/../../apps/ocean-surface" && pwd)"
 expected_version="cargo-about 0.9.1"
 dist="${OCEAN_LICENSE_DIST:-macOS arm64}"
 target="${OCEAN_LICENSE_TARGET:-aarch64-apple-darwin}"
@@ -37,24 +38,23 @@ fi
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/ocean-license-inventory.XXXXXX")"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-# Keep the checked-in license policy intact and select exactly one release
-# target in a private copy. Fail if the policy's target declaration changes.
-config="$tmp_dir/about.toml"
-awk -v target="$target" '
-  /^targets = / {
-    print "targets = [\"" target "\"]"
-    count++
-    next
-  }
-  { print }
-  END { if (count != 1) exit 1 }
-' "$script_dir/about.toml" > "$config"
-
 render_graph() {
-  local package="$1"
-  local text_destination="$2"
-  local json_destination="$3"
-  local manifest="$repo_root/crates/$package/Cargo.toml"
+  local root="$1" package="$2" target="$3"
+  local text_destination="$tmp_dir/$package.txt"
+  local json_destination="$tmp_dir/$package.json"
+  local manifest="$root/crates/$package/Cargo.toml"
+  local config="$tmp_dir/about.toml"
+  # Keep the checked-in license policy intact and select exactly one target in a
+  # private copy. Fail if the policy's target declaration changes.
+  awk -v target="$target" '
+    /^targets = / {
+      print "targets = [\"" target "\"]"
+      count++
+      next
+    }
+    { print }
+    END { if (count != 1) exit 1 }
+  ' "$script_dir/about.toml" > "$config"
   "$cargo_about" generate \
     --frozen \
     --fail \
@@ -76,10 +76,11 @@ render_graph() {
   # its project licenses are shipped separately beside this inventory.
 }
 
-render_graph ocean-tui "$tmp_dir/ocean-tui.txt" "$tmp_dir/ocean-tui.json"
-render_graph ocean-daemon "$tmp_dir/ocean-daemon.txt" "$tmp_dir/ocean-daemon.json"
+render_graph "$repo_root" ocean-tui "$target"
+render_graph "$repo_root" ocean-daemon "$target"
+render_graph "$surface_root" ocean-surface-ui wasm32-unknown-unknown
 
-python3 - "$tmp_dir/ocean-tui.json" "$tmp_dir/ocean-daemon.json" > "$tmp_dir/upstream-notices.txt" <<'PY'
+python3 - "$tmp_dir/ocean-tui.json" "$tmp_dir/ocean-daemon.json" "$tmp_dir/ocean-surface-ui.json" > "$tmp_dir/upstream-notices.txt" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -133,7 +134,8 @@ THIRD-PARTY SOFTWARE LICENSES
 This inventory accompanies the Ocean ${dist} binary distribution. It was
 generated from the locked Rust dependency graphs with cargo-about 0.9.1.
 Development-only dependencies are excluded; normal, build, and transitive
-dependencies for ${target} are included. Applicable upstream NOTICE
+dependencies for ${target} are included, and for the web app
+inside ocean-daemon those for wasm32-unknown-unknown. Applicable upstream NOTICE
 files discovered in those graphs are reproduced verbatim at the end. This
 inventory supplements the project LICENSE and NOTICE files shipped beside it.
 
@@ -149,6 +151,15 @@ BINARY: ocean-daemon (workspace package ocean-daemon)
 ================================================================================
 HEADER
   cat "$tmp_dir/ocean-daemon.txt"
+  cat <<'HEADER'
+
+================================================================================
+WEB APP inside ocean-daemon (workspace package ocean-surface-ui)
+================================================================================
+HEADER
+  cat "$tmp_dir/ocean-surface-ui.txt"
+  printf '\n'
+  cat "$surface_root/packaging/ASSET-NOTICES.txt"
   printf '\n'
   cat "$tmp_dir/upstream-notices.txt"
   printf '\n'

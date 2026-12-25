@@ -82,6 +82,15 @@ impl DeviceCaller {
     }
 }
 
+/// What the owner sees.
+struct Overview {
+    devices: Vec<Device>,
+    /// The device that waits for an answer.
+    waiting: Option<Request>,
+    /// Of the code that is open, with or without a device waiting.
+    code_ends_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct NotConnected;
 
@@ -214,19 +223,23 @@ impl Devices {
         let mut live = self.live();
         // A yes could not be saved in a list that cannot be read.
         self.list.connected(Utc::now())?;
-        let code = live.joining.start(open, Instant::now());
-        Ok((code, Utc::now() + joining::LIFETIME))
+        let now = Instant::now();
+        let code = live.joining.start(open, now);
+        let ends_at = live.joining.ends_at(now).expect("a new code is open");
+        Ok((code, ends_at))
     }
 
-    fn cancel_code(&self) {
-        self.live().joining.cancel();
+    fn cancel_code(&self, ends_at: DateTime<Utc>) {
+        self.live().joining.cancel(ends_at, Instant::now());
     }
 
-    /// The connected devices and the one that waits for an answer.
-    fn overview(&self) -> Result<(Vec<Device>, Option<Request>), ApiError> {
-        let mut live = self.live();
-        let devices = self.list.connected(Utc::now())?;
-        Ok((devices, live.joining.waiting(Instant::now()).cloned()))
+    fn overview(&self) -> Result<Overview, ApiError> {
+        let (mut live, now) = (self.live(), Instant::now());
+        Ok(Overview {
+            devices: self.list.connected(Utc::now())?,
+            waiting: live.joining.waiting(now).cloned(),
+            code_ends_at: live.joining.ends_at(now),
+        })
     }
 
     fn connect(&self, id: &str, number: u8, name: &str, send: bool) -> Result<Device, ApiError> {
@@ -281,7 +294,8 @@ fn owner_name(name: &str) -> Result<&str, ApiError> {
     let name = name.trim();
     let length = name.chars().count();
     if length == 0 || length > MAX_NAME_CHARS || name.chars().any(char::is_control) {
-        return Err(ApiError::bad_request("invalid_name"));
+        return Err(ApiError::bad_request("invalid_name")
+            .saying("Give the device a name of 1 to 40 characters."));
     }
     Ok(name)
 }

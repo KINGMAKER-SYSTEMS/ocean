@@ -12,10 +12,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Local Contracts
 
-- Native CLI activity events forward to tool lifecycle events without dispatching native calls again. Launch marks the attempt observable (no failover/retry after possible native effects); cancellation/error/timeout closes outstanding native activities. Native execution authority remains Agent-owned explicit skip-all delegation, not a per-tool permission bridge.
+- Native CLI activity events forward to tool lifecycle events without dispatching native calls again. A launch counts as a start for the round retry, which never runs a CLI again; `ocean-agent` lets the turn move on only when the CLI refused before a real step; cancellation/error/timeout closes outstanding native activities. Native execution authority remains Agent-owned explicit skip-all delegation, not a per-tool permission bridge.
 
 - `AgentRun.model_rounds` counts completed provider rounds, including reserved
   synthesis, rather than transcript rows.
+- A turn whose provider stopped goes on in a new run on another route.
+  `AgentConfig::rounds_done` tells that run how many rounds the saved history already
+  has: they count toward the limit and the total, notes they caused are not given
+  again, steering is delivered at once, an open checkpoint can still be rewound and
+  the repeat guard goes on counting. A route that lists what a search found
+  (`Discovery::Listed`) also lists what this turn found or ran on the earlier route,
+  the newest first when there is not room for all. All of it is read from the saved
+  rows. Verify with
+  `cargo test --locked -p ocean-runtime --test agent_loop_e2e a_turn_that_goes_on`.
 - Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin (a session goal block in it does not count, as long as the whole message fits a quarter of the window), reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first. The newest `[workspace: ...]` line stays in every request, too: when the message that holds it is dropped (a steered turn, a long request), the line alone goes to the front of the request copy, because the system prompt names no folder (`--test agent_loop_e2e workspace_line`). On a local route (`ollama`, `llama-cpp`, `mesh`) the trim is calibrated against the server's own count: each round records real prompt tokens per estimated token (`total_tokens` less `output`), and the next trim scales the window and reply reserve by the highest trusted ratio of the run (never below 1, capped at 3; a lighter sample never loosens it, since trimmed dense output would come back) and reserves the tool schemas. When the trimmed request is still over budget there (the newest round's own results exceed it), the request copy's tool-result text is cut to the largest per-part byte cap that fits. The cut keeps each part's head and tail, so a continuation footer stays, and notes the cut in the middle; it never makes a part longer. The size counts what a local route sends: no thinking, and an image at about what it costs instead of its base64 length (1,500 to 4,096 tokens by file size when the model takes images; 64 for the note that replaces it when it does not). Calibration samples are counted the same way. On every route the history trim, `fits_context_window` (the check of `/compact`) and `ContextHistory::hide_oldest` count a message with one rule, `estimate_for`, which has the same image cost, so one screenshot does not push out the history before it. When cutting cannot make the request fit, the request is sent unchanged. The transcript keeps every result whole. This is needed because a local server front-truncates an over-window request and drops the instruction first. Other providers are not calibrated and are sent such a batch whole.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit
@@ -461,10 +470,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   rows it stands for. When the request trim would drop it, it comes back like the
   turn's instruction, as long as it fits a quarter of the window.
 - `ContextHistory::hide_oldest` (`context_checkpoint/budget.rs`) limits what a long
-  session sends. A turn that starts over `context_budget` hides the oldest rows in
+  session sends. A turn that starts, or goes on with another model, over
+  `context_budget` hides the oldest rows in
   one recorded step, down to a third of the budget, and the message in their place
   repeats the latest request among them and any summary, also the one that an
-  earlier version put in the place of rows it deleted. The size is the provider's
+  earlier version put in the place of rows it deleted. Inside a turn it repeats every
+  hidden request of that turn, from the message that opened it (which holds the
+  workspace line) on, and keeps the newest round. The size is the provider's
   own count from the newest row that was added after the last step; without one it
   is estimated. A turn whose request the trim would cut takes a step too, because
   the trim goes by the estimate alone. A step that would free less than a third of the budget is not taken,
@@ -474,8 +486,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   every round after the first, the loop moves waiting messages into the
   transcript as user messages after the previous round's tool results, emits
   `SteeringDelivered` for each, and checkpoints them at once. Never before the
-  first round: a pre-stream failover re-runs the loop from the original
-  history. Every place the loop would end (model stopped without tools, or a
+  first round: the model has not seen the request yet. Every place the loop would end (model stopped without tools, or a
   terminating tool) calls `close_if_idle`; waiting messages win and the loop
   runs another round, otherwise the inbox closes in the same lock, so an
   accepted message is delivered or handed back by `close`, never lost. Error

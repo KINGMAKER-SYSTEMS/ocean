@@ -582,6 +582,10 @@ pub struct AgentConfig {
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_options: StreamOptions,
     pub max_turns: u32,
+    /// Rounds of this turn that an earlier run has finished on another route. The
+    /// history ends with them. They count toward `max_turns` and
+    /// [`AgentRun::model_rounds`](crate::AgentRun::model_rounds).
+    pub rounds_done: u32,
     /// Total wall-clock ceiling for one provider round attempt, including
     /// request setup and streaming. The idle timeout applies independently.
     pub turn_timeout_secs: Option<u32>,
@@ -648,6 +652,7 @@ impl AgentConfig {
             thinking_level: None,
             stream_options: StreamOptions::default(),
             max_turns: Self::DEFAULT_MAX_TURNS,
+            rounds_done: 0,
             turn_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
@@ -879,11 +884,11 @@ pub enum AgentEvent {
         tool_name: String,
         reason: String,
     },
-    /// The turn was rerouted to a different model than requested — the provider
-    /// was degraded at selection, or its call failed before any output streamed
-    /// (OCEAN-275 failover). Failover keeps unattended loops alive, but hiding
-    /// it from an operator who pinned a model is lying — this event lets every
-    /// surface say "you asked for X, this turn ran on Y".
+    /// The turn goes on with `effective`, not with the `requested` model: that
+    /// provider was not ready, or a model round failed before it showed anything.
+    /// It can come before any round, and more than once in a turn. The text and tool
+    /// results shown so far stay valid. Failover keeps unattended loops alive, but
+    /// hiding it from an operator who pinned a model is lying.
     ModelRerouted {
         session_id: Option<String>,
         requested: String,

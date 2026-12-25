@@ -61,6 +61,10 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `RoomRunPermission`) says that only a person who saw the call may allow it.
   `PermissionDecisionRequest.by_person` is the client's word that one did; set it
   only from a key press or a click. Both are additive and absent when false.
+- `can_always_allow` (`PermissionStatus`, `OceanEvent::PermissionRequest`) says that
+  `allow_session` would cover later calls of the tool. Offer that answer only then:
+  otherwise it counts for the one call. `PermissionStatus.room` is the key of the
+  room whose agent asks. Both are additive and absent when they say nothing.
 - `permission.rs` decides what every screen shows of a waiting call: all fields,
   nothing cut, hidden characters as codes, the agent's own reason last. It also puts
   the answer in words, with the connected device that gave it. The web

@@ -61,7 +61,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   other 403 decide nothing here, since it can quote the prompt; only
   `readiness.rs` reads them. A code for refused content (`Declined`) is final
   with any status.
-  Request retry, `account_limit`, `is_retryable_availability`, `RetryReason`,
+  Request retry, `is_retryable_availability`, `RetryReason`,
   the agent's account pool and reroute reason, and the runtime's round retry
   read this table: add a new provider code here, with a row in its test, and
   nowhere else. A spent quota or balance and a model outside the plan are not
@@ -79,13 +79,16 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - `readiness.rs` classifies only observed real-turn failures and completed
   success through the optional `StreamOptions` observer; it never probes or
-  owns provider persistence. It has its own rules for 401, 402, 403 and 404 and
-  reads the failure table for a 429: a spent quota or balance rests the account
-  until its stated reset or for 30 minutes (Gemini per-model quotas rest only
-  that model), a model outside the plan rests only that model, and a rate limit
-  that outlasted the request retry rests the account for 90 seconds, or for the
-  stated time when that is longer. Refused content is never recorded: it says
-  nothing about the account, and its body can quote the prompt.
+  owns provider persistence. It reads the failure table, also behind a login
+  hub: a rejected login, a spent quota or balance, a model outside the plan, and
+  a rate limit that outlasted the request retry. A Gemini per-model quota and a
+  model outside the plan are about that model only. For a 400, 403 or 404 that
+  the table calls a bad request it looks for the words of a login, balance or
+  plan refusal. It passes on the reset that the provider stated, or none; the
+  observer decides how long to rest (`ocean-providers/src/health.rs`). Refused
+  content is never recorded: it says nothing about the account, and its body can
+  quote the prompt. `observe` is public for a reply that does not come from
+  `stream_simple`.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and

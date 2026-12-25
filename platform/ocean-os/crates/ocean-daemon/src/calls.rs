@@ -279,9 +279,11 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             None,
         )
         .without_tools()
-        // Fail-soft: a voice model that can't run falls back to the global one.
+        // A voice model that names nothing leaves the call on the global one.
         .with_agent_model(
-            voice_default_model(Some("call-voice"), &self.state.roles).map(str::to_string),
+            voice_default_model(Some("call-voice"), &self.state.roles)
+                .filter(|model| self.state.runtime.model_is_routable(model))
+                .map(str::to_string),
         );
 
         let prompt_req = PromptRequest {

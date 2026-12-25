@@ -17,15 +17,90 @@
   overflow-wrap: anywhere;
 }
 
+.ocean-device-notice--lost {
+  padding-block: 10px;
+  border-color: var(--warn);
+}
+
+/* In place of a message box on a device that may only read and approve. */
+.ocean-read-only {
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ocean-composer.ocean-composer--read-only {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+}
+
+/* An agent's card is there to read, without the buttons that answer it. */
+.is-read-only :is(.form-submit, .confirm__actions, .swipedeck-actions) {
+  display: none;
+}
+
+.is-read-only :is(.form-field__input, .kanban-card, .data-table__row, .swipedeck-card) {
+  pointer-events: none;
+}
+
+/* A box that scrolls. The sign on it says that its end is out of sight. */
+.scroll-box {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.scroll-box__end {
+  flex: 0 0 1px;
+  height: 1px;
+}
+
+.scroll-box__more {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: 500 11px/1.4 var(--font);
+  pointer-events: none;
+}
+
 /* ── Permission approval prompts ─────────────────────────────────── */
 /* The cards scroll together, so a long one leaves the composer on screen. */
+.scroll-box:has(> .ocean-perms) {
+  max-height: 60%;
+}
+
 .ocean-perms {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-height: 60%;
+  box-sizing: border-box;
+  min-height: 0;
   overflow-y: auto;
   padding: 12px 18px 4px;
+}
+
+.ocean-perms:focus-visible,
+.ocean-perm__args:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+}
+
+/* How the last question ended. */
+.ocean-perms__last {
+  margin: 8px 18px 0;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* TASK-69: "permissions couldn't refresh" affordance. A degraded snapshot no
@@ -60,6 +135,7 @@
 
 .ocean-perm {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
@@ -121,6 +197,21 @@
   white-space: nowrap;
 }
 
+.ocean-perm__asks {
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ocean-perm__note {
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .ocean-perm__reason {
   color: var(--fg-2);
   font-size: 13px;
@@ -151,6 +242,7 @@
 
 .ocean-perm__actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }
@@ -172,6 +264,7 @@
 }
 
 .ocean-perm__approve,
+.ocean-perm__always,
 .ocean-perm__deny {
   appearance: none;
   display: inline-flex;
@@ -202,10 +295,19 @@
   filter: brightness(1.12);
 }
 
+.ocean-perm__always,
 .ocean-perm__deny {
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--err);
+}
+
+.ocean-perm__always {
+  color: var(--fg);
+}
+
+.ocean-perm__always:hover {
+  background: var(--bg-hover);
 }
 
 .ocean-perm__deny:hover {
@@ -214,17 +316,20 @@
 }
 
 .ocean-perm__approve:focus-visible,
+.ocean-perm__always:focus-visible,
 .ocean-perm__deny:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
 }
 
 .ocean-perm__approve:active,
+.ocean-perm__always:active,
 .ocean-perm__deny:active {
   transform: scale(0.985);
 }
 
 .ocean-perm__approve:disabled,
+.ocean-perm__always:disabled,
 .ocean-perm__deny:disabled {
   opacity: 0.45;
   pointer-events: none;
@@ -474,6 +579,49 @@
   color: var(--fg);
   outline: none;
   box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+/* Below the last message until Ocean answers it. A quick answer comes before
+   "Sending…" shows. */
+.unsent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  margin-top: -10px;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.4;
+  animation: unsent-shows 0s 600ms backwards;
+}
+
+.unsent--rests {
+  color: var(--fg);
+  animation: none;
+}
+
+.unsent button {
+  appearance: none;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.unsent button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@keyframes unsent-shows {
+  from {
+    visibility: hidden;
+  }
 }
 
 .turn--assistant .turn__body {

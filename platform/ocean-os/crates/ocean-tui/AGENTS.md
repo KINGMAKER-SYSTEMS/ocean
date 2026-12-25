@@ -92,9 +92,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Slash command names are case-insensitive. The palette claims Tab only while
   a command matches the query; with no match Tab cycles focus as usual.
 - `/login <provider> [label]` keeps an omitted label on the provider's primary
-  credential and stores a valid optional label as a backup account. ChatGPT
-  plan OAuth does not accept backup labels; reject invalid requests before
-  starting the browser flow.
+  credential and stores a valid optional label as a backup account. Reject
+  invalid requests before starting the browser flow.
 - While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
   (passing the known active turn ID in `expected_turn_id`, and falling back to
   the follow-up queue before an active turn ID is known so a late request cannot
@@ -113,6 +112,20 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   refused or oversized steer goes back to the composer. Results for a session
   or binding generation the view no longer holds are dropped. Verify with
   `cargo test --locked -p ocean-tui steer`.
+- `/connect` (`shell/app/connect.rs`) lets a phone or laptop use Ocean, and `/devices`
+  (`shell/app/devices.rs`) lists and removes them. The daemon decides and its sentences
+  are shown as they are. Both ask in a card (`shell/app/card.rs`), and a key answers a
+  card only if the whole card is on the screen and the keyboard rested for a second since
+  it came up, so that held keys, pasted text and typing for the chat say nothing. Keep
+  new questions behind `Attention::counts`. The daemon never tells the number that a device shows; do
+  not ask for it. A card with a code looks every two seconds whether the code is still
+  its own, and Esc ends that code only. A daemon whose `/health` has no `web_app` is
+  too old, not one without the app. Verify with
+  `cargo test --locked -p ocean-tui -- connect devices` and
+  `cargo test --locked -p ocean-tui --test connect_terminal`, which runs the program in
+  a terminal of three sizes.
+- Requests that need the owner's key go through `DaemonClient::owner`
+  (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
@@ -130,11 +143,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the project may have changed. An answer carries the id of its request, and one that
   the open overlay does not wait for is not shown in it. Verify with
   `cargo test --locked -p ocean-tui rewind`.
-- `/beam` is the cross-device half of that contract: it copies the same
-  `?session=<id>` URL and renders it as an inverted Unicode half-block QR in
-  the transcript (dark modules on a light field for dark terminals). Point
-  `OCEAN_SURFACE_URL` at the public surface (e.g.
-  `https://ocean.agentsworld.org`) so beams land on reachable URLs.
+- `/beam` opens `/connect`. Only with `OCEAN_SURFACE_URL`, the address of a web proxy
+  that other devices reach, does it copy the same `?session=<id>` URL there and render
+  it as an inverted Unicode half-block QR in the transcript (dark modules on a light
+  field for dark terminals).
 - `/cd <path>` is the runtime half of `--project` / `OCEAN_PROJECT`: it routes
   through the same `set_active_project` re-root the session rail already uses,
   so the turn cwd, file tree, graph, and `@` picker all follow. Relative paths
@@ -352,6 +364,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   panel is dropped. A number that the provider did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
+  and shows its text in the same panel. A command goes on when the panel is
+  closed, and its last line is also a notice. Add a command there, not here.
 - `/handoff [what is next]` has the daemon write a handover of the open session.
   In a chat without a session it puts a first message into the composer that
   continues from the workspace's newest handover, and does not send it. Verify

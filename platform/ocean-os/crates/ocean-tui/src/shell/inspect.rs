@@ -1,5 +1,6 @@
-//! The panel of `/context`, `/diff`, `/jobs`, `/rules` and `/lsp`: what the daemon
-//! knows about the session or its folder, to read and scroll through.
+//! The panel of `/context`, `/diff`, `/jobs`, `/rules`, `/lsp` and `/mcp`: what the
+//! daemon knows about the session, its folder or the tool servers, to read and
+//! scroll through.
 
 use std::{
     path::{Path, PathBuf},
@@ -40,6 +41,7 @@ pub enum Topic {
     Jobs,
     Rules,
     LanguageServers,
+    ToolServers,
 }
 
 impl Topic {
@@ -50,12 +52,13 @@ impl Topic {
             Self::Jobs => "JOBS",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
+            Self::ToolServers => "TOOL SERVERS",
         }
     }
 
     fn widest(self) -> u16 {
         match self {
-            Self::Changes | Self::Jobs => 120,
+            Self::Changes | Self::Jobs | Self::ToolServers => 120,
             _ => 76,
         }
     }
@@ -68,6 +71,8 @@ pub enum Answer {
     Jobs(Vec<Job>),
     Rules(Vec<RulesFile>),
     LanguageServers(Vec<LspServer>),
+    /// What `ocean mcp` says.
+    ToolServers(String),
 }
 
 /// A session's changes, with the patch of each file read into rows.
@@ -233,6 +238,9 @@ impl Panel {
                 Answer::Jobs(jobs) => page.jobs(jobs),
                 Answer::Rules(files) => page.rules(files, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
+                Answer::ToolServers(said) => {
+                    said.lines().for_each(|line| page.say(line, theme::FG));
+                }
             },
         }
         page

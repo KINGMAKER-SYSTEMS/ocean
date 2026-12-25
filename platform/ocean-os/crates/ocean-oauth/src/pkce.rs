@@ -7,7 +7,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
 
-pub(crate) struct Pkce {
+pub struct Pkce {
     pub verifier: String,
     pub challenge: String,
 }
@@ -16,7 +16,7 @@ const VERIFIER_BYTES: usize = 96;
 const STATE_BYTES: usize = 16;
 
 /// Generate a fresh verifier/challenge pair.
-pub(crate) fn generate() -> Pkce {
+pub fn generate() -> Pkce {
     let verifier = random_base64url(VERIFIER_BYTES);
     let challenge = challenge(&verifier);
     Pkce {
@@ -34,7 +34,7 @@ pub(crate) fn challenge(verifier: &str) -> String {
 }
 
 /// Generate a 32-char lowercase-hex CSRF state token.
-pub(crate) fn generate_state() -> String {
+pub fn generate_state() -> String {
     let mut bytes = [0u8; STATE_BYTES];
     fill_random(&mut bytes);
     let mut out = String::with_capacity(STATE_BYTES * 2);

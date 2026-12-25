@@ -368,6 +368,32 @@ async fn the_owner_opens_the_door_and_closes_it() {
 }
 
 #[tokio::test]
+async fn the_owner_sees_the_name_before_anything_changes() {
+    let ocean = Ocean::new();
+    let look = || ocean.owner("GET /v1/devices/access", json!({}));
+    let mut seen = json!({ "ok": true, "on": false, "address": ADDRESS, "sign_in": ANA });
+    assert_eq!(look().await, (StatusCode::OK, seen.clone()));
+    assert!(!ocean.is_open().await);
+    assert_eq!(ocean.calls(), ["status --json"]);
+
+    assert_eq!(ocean.access(true).await.0, StatusCode::OK);
+    seen["on"] = true.into();
+    assert_eq!(look().await.1, seen);
+    // A yes to the old name is none to the new one.
+    let mut renamed = signed_in_as(ANA);
+    renamed["Self"]["DNSName"] = json!("attic.example.ts.net.");
+    renamed["CertDomains"] = json!(["attic.example.ts.net"]);
+    *ocean.tailnet.status.lock().unwrap() = renamed;
+    seen["on"] = false.into();
+    seen["address"] = "attic.example.ts.net".into();
+    assert_eq!(look().await.1, seen);
+
+    *ocean.tailnet.broken.lock().unwrap() = Some(("status", Err(Problem::TailscaleMissing)));
+    let status = StatusCode::CONFLICT;
+    refused(look().await, status, "tailscale_missing", "no program");
+}
+
+#[tokio::test]
 async fn whatever_stands_in_the_way_changes_nothing() {
     let status = |field: &str, value: Value| {
         let mut status = signed_in_as(ANA);
@@ -666,7 +692,7 @@ async fn a_computer_signed_in_by_tag_lets_any_person_try() {
     refused(nobody, StatusCode::FORBIDDEN, "no_sign_in", "nobody");
     headers.insert("tailscale-user-login", HeaderValue::from_static(BOB));
     assert_eq!(ocean.knock(&code, headers).await.0, StatusCode::OK);
-    let (_, waiting) = ocean.state.devices.overview().unwrap();
+    let waiting = ocean.state.devices.overview().unwrap().waiting;
     assert_eq!(waiting.unwrap().sign_in, BOB);
 }
 
@@ -771,7 +797,11 @@ async fn no_other_page_asks_in_the_name_of_a_device() {
 #[tokio::test]
 async fn whoever_passes_the_first_check_gets_the_web_app_and_no_data() {
     let mut ocean = Ocean::new();
+    let health = async |ocean: &Ocean| ocean.owner("GET /health", json!({})).await.1;
+    assert_eq!(health(&ocean).await["web_app"], false);
     write_app(ocean.folder.path());
+    // Before the door is open, so that nobody gets a code for nothing.
+    assert_eq!(health(&ocean).await["web_app"], true);
     let (_, answer) = ocean.access(true).await;
     assert_eq!(answer["web_app"], true);
     ocean.restart().await;
@@ -1006,7 +1036,7 @@ async fn a_phone_joins_asks_how_it_stands_and_leaves() {
     let (code, _) = devices.make_code(Some(chat)).unwrap();
     let (status, answer, cookie) = ocean.knock(&code, ocean.headers("")).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    let (_, waiting) = devices.overview().unwrap();
+    let waiting = devices.overview().unwrap().waiting;
     let waiting = waiting.unwrap();
     assert_eq!(
         (waiting.label.as_str(), waiting.sign_in.as_str()),
@@ -1053,7 +1083,7 @@ async fn a_phone_joins_asks_how_it_stands_and_leaves() {
     }
     let (_, second, cookie) = ocean.knock(&code, ocean.headers("")).await;
     assert!(second["number"].is_u64(), "{second}");
-    let (_, waiting) = devices.overview().unwrap();
+    let waiting = devices.overview().unwrap().waiting;
     devices.refuse(&waiting.unwrap().id).unwrap();
     let second = cookie.split(['=', ';']).nth(1).unwrap();
     assert_eq!(
