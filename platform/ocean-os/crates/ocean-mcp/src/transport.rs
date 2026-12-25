@@ -485,6 +485,8 @@ struct HttpPoster {
     endpoint: reqwest::Url,
     /// See [`private_words`].
     private: Arc<[String]>,
+    /// Whether the address or the headers hold a login.
+    has_login: bool,
     /// From a sign-in; see [`crate::login`].
     login: Option<Login>,
     session: Arc<Mutex<Session>>,
@@ -536,11 +538,13 @@ impl HttpTransport {
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .ok_or_else(|| failed("endpoint must be an http:// or https:// URL".into()))?;
         let private = private_words(&url, &headers);
+        let has_login =
+            !headers.is_empty() || !url.username().is_empty() || url.password().is_some();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(redirect_policy(
                 &url,
-                follow_redirects && headers.is_empty() && login.is_none(),
+                follow_redirects && !has_login && login.is_none(),
             ))
             .default_headers(headers)
             .build()
@@ -552,6 +556,7 @@ impl HttpTransport {
                 client,
                 endpoint: url,
                 private,
+                has_login,
                 login,
                 session: Arc::default(),
                 inbound_tx,
@@ -580,6 +585,12 @@ impl HttpTransport {
                     .await
                     .unwrap_or_else(|error| {
                         Err(anyhow::Error::new(error).context("MCP HTTP POST timed out"))
+                    })
+                    .map_err(|error| {
+                        if poster.has_login || http_failure_status(&error) != Some(401) {
+                            return error;
+                        }
+                        error.context(SignInNeeded)
                     })?;
                 let is_request =
                     sent.is_some_and(|sent| sent.id.is_some() && sent.method.is_some());
@@ -621,8 +632,7 @@ impl HttpTransport {
 /// See the redirect rules on [`HttpTransport`].
 fn redirect_policy(endpoint: &reqwest::Url, allow: bool) -> reqwest::redirect::Policy {
     use reqwest::redirect::Policy;
-    let login = !endpoint.username().is_empty() || endpoint.password().is_some();
-    if login || !allow {
+    if !allow {
         return Policy::none();
     }
     let origin = endpoint.origin();
@@ -665,6 +675,19 @@ impl std::fmt::Display for SessionEnded {
 }
 
 impl std::error::Error for SessionEnded {}
+
+/// The server refused a request, its settings hold no login, and there is none from
+/// a sign-in that still counts.
+#[derive(Debug)]
+pub(crate) struct SignInNeeded;
+
+impl std::fmt::Display for SignInNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server needs a sign-in")
+    }
+}
+
+impl std::error::Error for SignInNeeded {}
 
 #[derive(Debug)]
 struct HttpResponseStatus(reqwest::StatusCode);

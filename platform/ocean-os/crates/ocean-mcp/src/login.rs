@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::transport::read_http_body;
 
@@ -69,12 +70,8 @@ impl Logins {
         let Ok(address) = address.trim().parse() else {
             return Ok(false);
         };
-        let login = self.place(&address);
-        let known = parse(std::fs::read(&self.file))?.contains_key(&login.address);
-        if known {
-            login.replace(None, None).await?;
-        }
-        Ok(known)
+        let Login { file, address } = self.place(&address);
+        edit(&file, move |all| Ok(all.remove(&address).is_some())).await
     }
 
     /// Whether a login could be added to the file.
@@ -159,7 +156,9 @@ impl Login {
         // only once: a caller that goes away must not lose the new one.
         tokio::spawn(async move { login.renew_now(used).await })
             .await?
-            .context("the login of this tool server could not be renewed")
+            .context(
+                "the login of this tool server could not be renewed (sign in again if that goes on)",
+            )
     }
 
     async fn renew_now(&self, used: Grant) -> Result<Option<Grant>> {
@@ -190,7 +189,20 @@ impl Login {
                 None
             }
         };
-        self.replace(Some(used), renewed).await
+        let address = self.address.clone();
+        edit(&self.file, move |all| {
+            let stored = grant_in(all, &address)?;
+            if stored.as_ref() != Some(&used) {
+                // Signed out, or signed in anew, meanwhile.
+                return Ok(stored);
+            }
+            match &renewed {
+                Some(renewed) => all.insert(address, serde_json::to_value(renewed)?),
+                None => all.remove(&address),
+            };
+            Ok(renewed)
+        })
+        .await
     }
 
     /// Held during a renewal. Some sign-in servers end a login whose refresh
@@ -230,32 +242,41 @@ impl Login {
             .with_context(|| format!("{FILE_NAME} cannot be written"))
     }
 
-    /// Save `new`, or remove the login. With `old`, only if that is still the one
-    /// in the file. Gives back the login the file holds then.
-    async fn replace(&self, old: Option<Grant>, new: Option<Grant>) -> Result<Option<Grant>> {
-        let login = self.clone();
-        let replace = move || -> Result<Option<Grant>> {
-            let guard = ocean_providers::lock_auth_file(&login.file)?;
-            let mut all = parse(guard.read())?;
-            if old.is_some() {
-                let stored = grant_in(&all, &login.address)?;
-                if stored != old {
-                    return Ok(stored);
-                }
-            }
-            match &new {
-                Some(new) => all.insert(login.address, serde_json::to_value(new)?),
-                None => all.remove(&login.address),
-            };
-            match guard.publish(&serde_json::to_vec_pretty(&all)?) {
-                Err(error) if !error.published() => Err(error.into()),
-                _ => Ok(new),
-            }
-        };
-        tokio::task::spawn_blocking(replace)
-            .await?
-            .with_context(|| format!("{FILE_NAME} could not be written"))
+    /// Save the login of a sign-in, unless that was `given_up` before.
+    async fn save(&self, grant: Grant, given_up: CancellationToken) -> Result<()> {
+        let address = self.address.clone();
+        edit(&self.file, move |all| {
+            ensure!(!given_up.is_cancelled(), "this sign-in was given up");
+            all.insert(address, serde_json::to_value(grant)?);
+            Ok(())
+        })
+        .await
     }
+}
+
+/// Look at the logins and change them while nobody else can. This runs to its end
+/// even if the caller goes away.
+async fn edit<T: Send + 'static>(
+    file: &Path,
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let file = file.to_owned();
+    let edit = move || -> Result<T> {
+        let guard = ocean_providers::lock_auth_file(&file)?;
+        let before = parse(guard.read())?;
+        let mut all = before.clone();
+        let result = change(&mut all)?;
+        if all != before {
+            match guard.publish(&serde_json::to_vec_pretty(&all)?) {
+                Err(error) if !error.published() => return Err(error.into()),
+                _ => {}
+            }
+        }
+        Ok(result)
+    };
+    tokio::task::spawn_blocking(edit)
+        .await?
+        .with_context(|| format!("{FILE_NAME} could not be changed"))
 }
 
 fn parse(file: std::io::Result<Vec<u8>>) -> Result<Map<String, Value>> {
@@ -284,9 +305,23 @@ struct Tokens {
     expires: Option<i64>,
 }
 
+/// The errors which say that what we asked with, or Ocean itself, does not count
+/// any more: those of RFC 6749, 5.2, and what some servers say instead. Any other
+/// may pass, as servers also report a failure of their own like this.
+const FINAL: [&str; 8] = [
+    "invalid_grant",
+    "invalid_client",
+    "unauthorized_client",
+    "invalid_refresh_token",
+    "bad_refresh_token",
+    "token_revoked",
+    "invalid_client_id",
+    "bad_client_secret",
+];
+
 enum Answer {
     Granted(Tokens),
-    /// The sign-in server will not give a token for this, now or later.
+    /// One of the [`FINAL`] errors.
     Refused(String),
 }
 
@@ -309,15 +344,12 @@ async fn request_tokens(endpoint: &str, client: &Client, form: &[(&str, &str)]) 
     let (status, body) = answer_to(request).await?;
     let reply: Reply = serde_json::from_str(&body).unwrap_or_default();
     if let Some(error) = reply.error {
-        let for_now = ["temporarily_unavailable", "server_error"].contains(&error.as_str())
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status.is_server_error();
         ensure!(
-            !for_now,
-            "the sign-in server gave no token now: {}",
+            FINAL.contains(&error.as_str()),
+            "the sign-in server gave no token: {}",
             error_code(&error)
         );
-        return Ok(Answer::Refused(error_code(&error).into()));
+        return Ok(Answer::Refused(error));
     }
     let access = reply.access_token.filter(|access| !access.is_empty());
     let access = access

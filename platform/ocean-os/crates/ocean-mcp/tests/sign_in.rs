@@ -41,7 +41,12 @@ struct FakeState {
     challenge: String,
     runs: usize,
     token_delay: Duration,
-    token_status: Option<StatusCode>,
+    /// What the token endpoint answers instead of a token.
+    token_answer: Option<(StatusCode, &'static str)>,
+    /// The methods of the tool server that need no login.
+    open: &'static [&'static str],
+    /// A tool besides `run`.
+    new_tool: Option<&'static str>,
     /// What `/mcp` or the token endpoint redirects to.
     redirect: HashMap<&'static str, String>,
     /// Changes to what the two servers say about themselves. Null: nothing.
@@ -123,8 +128,11 @@ fn answer_now(fake: &Fake, uri: Uri, login: Option<String>, body: String) -> Res
     };
     match uri.path() {
         "/mcp" => {
+            let message: Value = serde_json::from_str(&body).unwrap();
+            let method = message["method"].as_str().unwrap();
             let valid = format!("Bearer access-{}", state.given);
-            if state.revoked || login.as_ref() != Some(&valid) {
+            let knows_who = !state.revoked && login.as_ref() == Some(&valid);
+            if !knows_who && !state.open.contains(&method) {
                 let mut challenge = "Bearer error=\"invalid_token\", scope=\"notes:read\"".into();
                 if state.resource != Some(Value::Null) {
                     let place = "/.well-known/oauth-protected-resource/mcp";
@@ -134,10 +142,13 @@ fn answer_now(fake: &Fake, uri: Uri, login: Option<String>, body: String) -> Res
                 let page = format!("{login:?} is not valid");
                 return (StatusCode::UNAUTHORIZED, challenge, page).into_response();
             }
-            let message: Value = serde_json::from_str(&body).unwrap();
-            let result = match message["method"].as_str().unwrap() {
+            let result = match method {
                 "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
-                "tools/list" => json!({"tools": [{"name": "run"}]}),
+                "tools/list" => {
+                    let names = ["run"].into_iter().chain(state.new_tool);
+                    let tools: Vec<_> = names.map(|name| json!({"name": name})).collect();
+                    json!({ "tools": tools })
+                }
                 "tools/call" => {
                     state.runs += 1;
                     json!({"content": [{"type": "text", "text": "ran"}]})
@@ -185,8 +196,8 @@ fn answer_now(fake: &Fake, uri: Uri, login: Option<String>, body: String) -> Res
                     state.ended || form["refresh_token"] != valid
                 }
             };
-            if let Some(status) = state.token_status {
-                return (status, "busy").into_response();
+            if let Some(answer) = state.token_answer {
+                return answer.into_response();
             }
             if refused || form["resource"] != format!("{origin}/mcp") {
                 let error = json!({"error": "invalid_grant", "error_description": body});
@@ -519,8 +530,15 @@ async fn a_renewed_login_is_saved_when_the_call_that_needed_it_is_stopped() {
         state.revoked = true;
         state.token_delay = Duration::from_millis(300);
     });
-    let stopped = tokio::time::timeout(Duration::from_millis(150), ocean.call()).await;
-    assert!(stopped.is_err() && fake.refreshes() == 1);
+    let asked = async {
+        while fake.refreshes() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        result = ocean.call() => panic!("not stopped: {result:?}"),
+        _ = asked => {}
+    }
     assert_eq!(ocean.call().await.unwrap(), "ran");
     assert_eq!(fake.refreshes(), 1);
 }
@@ -549,14 +567,66 @@ async fn a_login_that_has_ended_is_asked_for_once_and_needs_a_sign_in() {
 }
 
 #[tokio::test]
-async fn a_sign_in_server_that_is_away_does_not_end_the_login() {
+async fn only_a_refusal_of_the_login_itself_ends_it() {
     let fake = Fake::start().await;
     let ocean = Ocean::signed_in(&fake).await;
-    let busy = Some(StatusCode::SERVICE_UNAVAILABLE);
-    fake.set(|state| (state.revoked, state.token_status) = (true, busy));
+    // Some report every error with status 200.
+    for (status, answer) in [
+        (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+        (
+            StatusCode::OK,
+            r#"{"ok": false, "error": "internal_error"}"#,
+        ),
+        (StatusCode::BAD_REQUEST, r#"{"error": "ratelimited"}"#),
+    ] {
+        let answer = Some((status, answer));
+        fake.set(|state| (state.revoked, state.token_answer) = (true, answer));
+        let error = ocean.call().await.unwrap_err();
+        assert!(error.contains("could not be renewed"), "{error}");
+        fake.set(|state| state.token_answer = None);
+        ocean.wait_for("ready").await;
+        assert_eq!(ocean.call().await.unwrap(), "ran");
+    }
+    let ended = Some((
+        StatusCode::OK,
+        r#"{"ok": false, "error": "invalid_refresh_token"}"#,
+    ));
+    fake.set(|state| (state.revoked, state.token_answer) = (true, ended));
+    ocean.call().await.unwrap_err();
+    assert_eq!(ocean.saved(), json!({}));
+}
+
+#[tokio::test]
+async fn a_server_that_wants_a_login_only_for_calls_needs_a_sign_in() {
+    const ALL: &[&str] = &[
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "tools/call",
+    ];
+    const LISTS: &[&str] = ALL.split_last().unwrap().1;
+    let fake = Fake::start().await;
+    fake.set(|state| state.open = LISTS);
+    let ocean = Ocean::new(&fake, |_| {});
+    ocean.wait_for("ready").await;
+
     let error = ocean.call().await.unwrap_err();
-    assert!(error.contains("could not be renewed"), "{error}");
-    fake.set(|state| state.token_status = None);
+    assert!(error.contains("needs a sign-in"), "{error}");
+    let tested = ocean.servers.test("fake").await.unwrap();
+    let expected = ("needs_sign_in", vec!["run".to_string()]);
+    assert_eq!((&*tested.state, tested.tools), expected);
+    assert_eq!(ocean.servers.status()[0].state, "needs_sign_in");
+
+    // Until a call works, for whatever reason.
+    fake.set(|state| state.open = ALL);
+    assert_eq!(ocean.call().await.unwrap(), "ran");
+    assert_eq!(ocean.servers.status()[0].state, "ready");
+
+    fake.set(|state| state.open = LISTS);
+    ocean.call().await.unwrap_err();
+    let page = ocean.servers.begin_sign_in("fake").await.unwrap();
+    let agreed = agree(&fake, &page.authorize_url);
+    ocean.servers.paste("fake", &agreed).unwrap();
     ocean.wait_for("ready").await;
     assert_eq!(ocean.call().await.unwrap(), "ran");
 }
@@ -668,6 +738,59 @@ async fn signing_out_forgets_the_login_and_ends_a_sign_in() {
 }
 
 #[tokio::test]
+async fn a_login_that_is_just_being_saved_does_not_outlive_a_sign_out() {
+    let fake = Fake::start().await;
+    let ocean = Ocean::new(&fake, |_| {});
+    let page = ocean.servers.begin_sign_in("fake").await.unwrap();
+    let lock = std::fs::File::create(ocean.dir.path().join(".auth.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let agreed = agree(&fake, &page.authorize_url);
+    ocean.servers.paste("fake", &agreed).unwrap();
+    while fake.seen("/login/token").is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Now it waits for the lock.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let free = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(lock);
+    };
+    let (left, ()) = tokio::join!(ocean.servers.sign_out("fake"), free);
+    assert!(!left.unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!ocean.file().exists());
+}
+
+#[tokio::test]
+async fn a_sign_in_ends_when_its_server_is_removed_or_moves() {
+    let fake = Fake::start().await;
+    let ocean = Ocean::new(&fake, |_| {});
+    let servers = &ocean.servers;
+    let mut slower = ocean.config.clone();
+    slower.timeout_secs = std::num::NonZeroU32::new(90);
+    let mut moved = ocean.config.clone();
+    moved.url = Some(format!("{}/other", fake.origin));
+    let refused = [("fake".to_string(), "why".to_string())];
+    for (configs, refused) in [
+        (vec![], Default::default()),
+        (vec![moved], Default::default()),
+        (vec![], refused.into()),
+    ] {
+        servers.apply(vec![ocean.config.clone()], Default::default());
+        let page = servers.begin_sign_in("fake").await.unwrap();
+        servers.apply(vec![slower.clone()], Default::default());
+        assert_eq!(servers.sign_in_state("fake"), Some(SignInState::Pending));
+
+        servers.apply(configs, refused);
+        assert_eq!(servers.sign_in_state("fake"), None);
+        // The page is still open, and the owner agrees after all.
+        let _ = reqwest::get(agree(&fake, &page.authorize_url)).await;
+        assert!(!ocean.file().exists());
+    }
+    assert!(fake.seen("/login/token").is_empty());
+}
+
+#[tokio::test]
 async fn a_test_connects_at_once_and_asks_a_ready_server_again() {
     let fake = Fake::start().await;
     let ocean = Ocean::signed_in(&fake).await;
@@ -677,6 +800,13 @@ async fn a_test_connects_at_once_and_asks_a_ready_server_again() {
         (&*tested.state, tested.tools),
         ("ready", vec!["run".into()])
     );
+
+    // It has a new tool and did not say so. The chats get it as well.
+    fake.set(|state| state.new_tool = Some("new"));
+    let tested = ocean.servers.test("fake").await.unwrap();
+    assert_eq!(tested.tools, ["new", "run"]);
+    let tools = ocean.servers.tools(&SessionContext::default()).await;
+    assert_eq!(tools.len(), 2);
 
     // The task of the server has not noticed anything yet.
     fake.set(|state| (state.revoked, state.ended) = (true, true));

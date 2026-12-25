@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use ocean_oauth::PastedCallback;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
+use tokio_util::sync::DropGuard;
 
-use super::{reason, send, McpServers, Server, ServerStatus, State, Status};
+use super::{offered, reason, send, McpServers, Server, ServerStatus, State, Status};
 use super::{CONNECT_TIMEOUT, STARTING_WAIT};
 use crate::client::{McpClient, McpUnavailable};
 use crate::transport::turned_away;
@@ -35,16 +35,18 @@ pub enum SignInState {
 /// The last sign-in to each server since the start.
 pub(super) type SignIns = Mutex<HashMap<String, Attempt>>;
 
-/// A sign-in on a task of its own. It ends when this is dropped.
+/// A sign-in on a task of its own. Once this is dropped it saves no login.
 pub(super) struct Attempt {
+    address: String,
     pasted: PastedCallback,
     ended: Arc<OnceLock<Result<(), String>>>,
-    task: JoinHandle<()>,
+    _give_up: DropGuard,
 }
 
-impl Drop for Attempt {
-    fn drop(&mut self) {
-        self.task.abort();
+impl Attempt {
+    /// The address of the server that the login is for.
+    pub(super) fn address(&self) -> &str {
+        &self.address
     }
 }
 
@@ -59,18 +61,28 @@ impl McpServers {
             authorize_url: sign_in.authorize_url.clone(),
             host: sign_in.host.clone(),
         };
-        let pasted = sign_in.pasted();
-        let ended = Arc::new(OnceLock::new());
-        let tell = ended.clone();
-        let task = tokio::spawn(async move {
-            let result = sign_in.finish().await.map_err(|error| reason(&error));
-            let _ = tell.set(result);
-        });
+        let given_up = sign_in.given_up.clone();
         let attempt = Attempt {
-            pasted,
-            ended,
-            task,
+            address: sign_in.address.clone(),
+            pasted: sign_in.pasted(),
+            ended: Arc::default(),
+            _give_up: given_up.clone().drop_guard(),
         };
+        let ended = attempt.ended.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = given_up.cancelled() => {}
+                result = sign_in.finish() => {
+                    let _ = ended.set(result.map_err(|error| reason(&error)));
+                }
+            }
+        });
+        let servers = self.servers.lock().unwrap();
+        let server = servers.get(name);
+        ensure!(
+            server.is_some_and(|server| server.takes_login_for(attempt.address())),
+            "the settings of this tool server have changed; try again"
+        );
         self.sign_ins.lock().unwrap().insert(name.into(), attempt);
         Ok(page)
     }
@@ -128,42 +140,47 @@ impl McpServers {
     /// now. A server that does not is down in the answer. None if there is no
     /// server of this name.
     pub async fn test(&self, name: &str) -> Option<ServerStatus> {
-        let (attempt, mut state) = {
+        let (attempt, config, mut state) = {
             let servers = self.servers.lock().unwrap();
             let server = servers.get(name)?;
-            (server.retry(), server.state.clone())
+            (server.retry(), server.config.clone(), server.state.clone())
         };
         attempt.await;
-        let client = state.borrow().client(name).ok();
-        let error = match client {
-            None => None,
-            Some(client) => {
-                let deadline = Instant::now() + CONNECT_TIMEOUT;
-                let list = |client: Arc<McpClient>| async move { client.list_tools().await };
-                let listed = send(&state, name, client.clone(), deadline, list).await;
-                listed.err().map(|error| (client, error))
-            }
+        let connected = |state: &State| state.client(name).ok();
+        let Some(client) = connected(&state.borrow()) else {
+            return Some(ServerStatus::new(name, &state.borrow()));
         };
-        if let Some((client, error)) = &error {
-            if turned_away(error) || error.is::<McpUnavailable>() {
-                // The connection is lost. Its task finds out what that means.
-                client.tools_changed_signal().notify_one();
-                let found = |state: &State| {
-                    let same =
-                        matches!(&state.status, Status::Ready(now) if Arc::ptr_eq(now, client));
-                    !same && state.is_settled()
-                };
-                let deadline = Instant::now() + STARTING_WAIT;
-                if let Ok(Ok(state)) = timeout_at(deadline, state.wait_for(found)).await {
-                    return Some(ServerStatus::new(name, &state));
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let list = |client: Arc<McpClient>| async move { client.list_tools().await };
+        let error = match send(&state, name, client.clone(), deadline, list).await {
+            Ok(defs) => {
+                let tools = offered(&config, defs);
+                let known = |state: &State| state.tools.as_ref() == Some(&tools);
+                let connection = connected(&state.borrow());
+                if let Some(client) = connection.filter(|_| !known(&state.borrow())) {
+                    // Only its task changes the tools that the chats have.
+                    client.tools_changed_signal().notify_one();
+                    let _ = timeout_at(deadline, state.wait_for(known)).await;
                 }
+                return Some(ServerStatus::new(name, &state.borrow()));
+            }
+            Err(error) => error,
+        };
+        if turned_away(&error) || error.is::<McpUnavailable>() {
+            // The connection is lost. Its task finds out what that means.
+            client.tools_changed_signal().notify_one();
+            let found = |state: &State| {
+                let same = matches!(&state.status, Status::Ready(now) if Arc::ptr_eq(now, &client));
+                !same && state.is_settled()
+            };
+            let deadline = Instant::now() + STARTING_WAIT;
+            if let Ok(Ok(state)) = timeout_at(deadline, state.wait_for(found)).await {
+                return Some(ServerStatus::new(name, &state));
             }
         }
         let mut status = ServerStatus::new(name, &state.borrow());
-        if let Some((_, error)) = error {
-            status.state = "down".into();
-            status.reason = Some(reason(&error));
-        }
+        status.state = "down".into();
+        status.reason = Some(reason(&error));
         Some(status)
     }
 }

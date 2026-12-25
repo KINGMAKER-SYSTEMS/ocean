@@ -30,7 +30,8 @@ use crate::config::McpServerConfig;
 use crate::login::{Logins, SignIn};
 use crate::tool::{self, ToolSpec};
 use crate::transport::{
-    http_failure_status, turned_away, HttpTransport, SessionEnded, StdioTransport, Transport,
+    http_failure_status, turned_away, HttpTransport, SessionEnded, SignInNeeded, StdioTransport,
+    Transport,
 };
 
 mod brave_search;
@@ -176,6 +177,7 @@ impl ServerStatus {
             name: name.to_string(),
             state: Cow::Borrowed(match &state.status {
                 Status::Starting => "starting",
+                Status::Ready(client) if client.calls_need_sign_in() => "needs_sign_in",
                 Status::Ready(_) => "ready",
                 Status::NeedsSignIn => "needs_sign_in",
                 Status::Down { .. } => "down",
@@ -245,8 +247,9 @@ impl McpServers {
     /// that cannot be used, and why: they are down until that changes. A server
     /// whose settings are the same stays as it is, and one with new settings keeps
     /// the tools they still allow until it lists them anew. A turn that is under
-    /// way keeps the tools and connections it started with. Must be called inside
-    /// a Tokio runtime.
+    /// way keeps the tools and connections it started with. A sign-in to a server
+    /// that is gone, refused or elsewhere now ends without a login. Must be called
+    /// inside a Tokio runtime.
     pub fn apply(&self, configs: Vec<McpServerConfig>, refused: BTreeMap<String, String>) {
         let mut servers = self.servers.lock().unwrap();
         let mut old = std::mem::take(&mut *servers);
@@ -268,6 +271,10 @@ impl McpServers {
             };
             servers.insert(name, server);
         }
+        self.sign_ins.lock().unwrap().retain(|name, attempt| {
+            let server = servers.get(name);
+            server.is_some_and(|server| server.takes_login_for(attempt.address()))
+        });
     }
 
     /// Every server and its state, sorted by name.
@@ -367,6 +374,11 @@ impl Server {
         }
     }
 
+    /// Whether a login for `address` is one for this server.
+    fn takes_login_for(&self, address: &str) -> bool {
+        self.refused.is_none() && !self.config.has_login() && self.config.address() == Some(address)
+    }
+
     /// The tools this server is known to have, as far as `config` allows them.
     /// None if `config` turns it off or means another server.
     fn tools_under(&self, config: &McpServerConfig) -> Option<ToolList> {
@@ -448,15 +460,13 @@ async fn keep_connected(
             next_try_in_secs = pause.as_secs(),
             "MCP server is down"
         );
-        let refused = http_failure_status(&error) == Some(401);
-        let status = if refused && !config.has_login() {
+        let status = if error.is::<SignInNeeded>() {
             Status::NeedsSignIn
         } else {
             Status::Down {
-                error: if refused {
-                    error.context("login rejected")
-                } else {
-                    error
+                error: match http_failure_status(&error) {
+                    Some(401) => error.context("login rejected"),
+                    _ => error,
                 },
                 next_try: Some(Instant::now() + pause),
             }

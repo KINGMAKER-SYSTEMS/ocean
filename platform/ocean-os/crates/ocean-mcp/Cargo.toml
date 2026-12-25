@@ -26,6 +26,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 clap.workspace = true
 # One renewal of a login at a time, over all Ocean processes.

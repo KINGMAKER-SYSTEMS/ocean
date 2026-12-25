@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use super::{answer_to, http_client, request_tokens, Answer, Client, Grant, Login, Logins};
 use crate::client::PROTOCOL_VERSION;
@@ -37,6 +38,10 @@ pub struct SignIn {
     pub authorize_url: String,
     /// The host of that page. The tool server chose it, so show it to the owner.
     pub host: String,
+    /// The address of the tool server, as its entry has it.
+    pub(crate) address: String,
+    /// Once this is cancelled, no login is saved.
+    pub(crate) given_up: CancellationToken,
     callback: CallbackServer,
     verifier: String,
     /// The sign-in server names itself in the callback (RFC 9207).
@@ -114,6 +119,8 @@ impl SignIn {
         Ok(Self {
             host: page.host_str().unwrap_or_default().into(),
             authorize_url: page.into(),
+            address: address.into(),
+            given_up: CancellationToken::new(),
             callback,
             verifier: pkce.verifier,
             names_itself: found.at.authorization_response_iss_parameter_supported,
@@ -173,7 +180,7 @@ impl SignIn {
             expires: tokens.expires,
             ..self.grant
         };
-        self.login.replace(None, Some(grant)).await?;
+        self.login.save(grant, self.given_up).await?;
         self.signed_in.notify_one();
         Ok(())
     }
