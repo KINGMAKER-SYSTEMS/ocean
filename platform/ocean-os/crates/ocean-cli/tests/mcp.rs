@@ -271,6 +271,29 @@ fn a_removed_server_takes_its_login_along_unless_another_uses_it() {
     assert!(said.contains("login is forgotten"), "{said}");
     assert_eq!(left(), json!({b: {}}));
 
+    // Also if Ocean refuses the entry, or the other one with this address.
+    let file = home.path().join("ocean.toml");
+    let before = home.settings();
+    for wrong in ["timeout_secs = 0", "transport = \"sse\"", "enabled = 3"] {
+        fs::write(&logins, json!({a: {}, b: {}}).to_string()).unwrap();
+        let entry = |name| format!("\n[[mcp.server]]\n{name}url = \"{a}\"\n{wrong}\n");
+        let entries = entry("name = \"one\"\n") + &entry("name = \"two\"\n");
+        fs::write(&file, before.clone() + &entries).unwrap();
+        home.says(&["remove", "one"]);
+        assert_eq!(left(), json!({a: {}, b: {}}), "{wrong}");
+        home.says(&["remove", "two"]);
+        assert_eq!(left(), json!({b: {}}), "{wrong}");
+    }
+
+    // A line that cannot be read may hold a key.
+    fs::write(&file, format!("{before}\n[roles]\nfast = \"hunter2\n")).unwrap();
+    let why = home.refuses(&["remove", "three"]);
+    assert!(
+        why.contains("not valid TOML") && !why.contains("hunter2"),
+        "{why}"
+    );
+    fs::write(&file, &before).unwrap();
+
     // A sign-in may end well just before the daemon hears of the removal.
     let mut home = home;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

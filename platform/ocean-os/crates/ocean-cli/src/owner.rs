@@ -1,9 +1,9 @@
 //! Requests that only the owner of a daemon may send.
 
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{bail, ensure, Context};
-use ocean_providers::{read_operator_key, OPERATOR_KEY_FILE};
+use ocean_providers::{is_loopback_url, read_operator_key, OPERATOR_KEY_FILE};
 use reqwest::{redirect::Policy, Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -47,12 +47,7 @@ impl Owner {
 
 /// Whether the address of a daemon is on this machine.
 pub(crate) fn is_here(base: &str) -> bool {
-    let Ok(url) = Url::parse(base) else {
-        return false;
-    };
-    let host = url.host_str().unwrap_or_default();
-    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
-    host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
+    Url::parse(base).is_ok_and(|url| is_loopback_url(&url))
 }
 
 /// Send a request and read the answer, or say why the daemon refused.
