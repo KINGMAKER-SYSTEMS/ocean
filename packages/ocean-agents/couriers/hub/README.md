@@ -19,7 +19,8 @@ python3 router.py run /ship --channel C0123ABCD
 - Each run has one turn id for all its tries, so a lost answer or a restart of the
   daemon never runs a command twice. Tries stop after 1, 2, 4 and 8 seconds.
 - A turn that takes longer than `OCEAN_DAEMON_TIMEOUT` seconds (default 900) is
-  stopped. The daemon has to report `session_messages` of `3` or more in `/health`.
+  stopped. If the daemon cannot be told, the error says that the turn may still run,
+  and in which session. The daemon has to report `session_messages` of `3` or more in `/health`.
 
 A deployment-specific client or intake adapter may invoke this router. The
 public repository intentionally does not ship Slack app identity or destination

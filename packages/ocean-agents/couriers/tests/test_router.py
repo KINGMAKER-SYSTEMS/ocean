@@ -210,11 +210,25 @@ class RunTests(unittest.TestCase):
 
     def test_a_turn_that_takes_too_long_is_stopped(self):
         self.ocean.end = {'state': 'running'}
+        self.ocean.lose = {('POST', 2)}
         with mock.patch.object(router, 'DAEMON_TIMEOUT', 0.2):
             code, printed = self.run_command()
         self.assertEqual((code, printed['kind']), (1, 'timeout'))
+        self.assertIn('was stopped', self.sent[0][2])
         turn, = self.ocean.turns
-        self.assertEqual(self.ocean.requests[-1][:2], ('POST', f'/v1/requests/{turn}/cancel'))
+        self.assertEqual([r[:2] for r in self.ocean.requests[-2:]],
+                         [('POST', f'/v1/requests/{turn}/cancel')] * 2)
+
+    def test_a_turn_that_cannot_be_stopped_may_still_run(self):
+        self.ocean.end = {'state': 'running'}
+        self.ocean.lose = {('POST', n) for n in range(2, 5)}
+        with mock.patch.object(router, 'DAEMON_TIMEOUT', 0.2):
+            code, printed = self.run_command()
+        self.assertEqual((code, printed['kind']), (1, 'timeout'))
+        (_, _, told), = self.sent
+        self.assertNotIn('was stopped', told)
+        self.assertIn('may still run', told)
+        self.assertIn(router.session_id_for('slack:ask:C1:1.2'), told)
 
     def test_a_daemon_that_is_not_there(self):
         with mock.patch.object(router, 'DAEMON_URL', 'http://127.0.0.1:1'):

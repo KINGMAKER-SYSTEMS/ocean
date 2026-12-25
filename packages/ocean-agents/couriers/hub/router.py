@@ -178,8 +178,23 @@ def run_turn(turn: dict[str, Any]) -> dict[str, Any]:
         elif status is not None and 400 <= status < 500:
             return failed("unknown", message.get("error"))
         time.sleep(next(pauses, PAUSES[-1]))
-    request("POST", f"/v1/requests/{turn['message_id']}/cancel", {})
-    return failed("timeout", f"no answer after {DAEMON_TIMEOUT:.0f}s, so the turn was stopped")
+    late = f"no answer after {DAEMON_TIMEOUT:.0f}s"
+    if stop_turn(turn):
+        return failed("timeout", f"{late}, so the turn was stopped")
+    return failed("timeout", f"{late}, and the daemon could not be told to stop the turn. It may "
+                  f"still run, or go on when the daemon is back, in session {turn['session_id']}. "
+                  "Look there before you send the command again")
+
+
+def stop_turn(turn: dict[str, Any]) -> bool:
+    """Stop the turn. Returns whether the daemon knows it."""
+    for pause in (*PAUSES, None):
+        status, _ = request("POST", f"/v1/requests/{turn['message_id']}/cancel", {})
+        if status == 200:
+            return True
+        if pause is not None:
+            time.sleep(pause)
+    return False
 
 
 def ended(message: dict[str, Any]) -> dict[str, Any]:
