@@ -346,7 +346,9 @@ the folders of its chats and writes nothing down for them.
 
 Registering a folder (`POST /v1/projects`) still has a use. Only a registered
 project has a name of your choice, settings, extensions of its own and memories
-apart from the rest. It takes the place of the implicit one and gets a new id.
+apart from the rest. It takes the place of the implicit one and gets a new id. It
+also owns the chats in every folder below its own, unless a nearer one is
+registered.
 
 The list of chats looks at each folder once. When a repository gets another
 `origin`, open one of its chats or restart the daemon.

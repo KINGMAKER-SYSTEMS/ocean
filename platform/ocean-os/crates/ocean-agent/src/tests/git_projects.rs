@@ -78,6 +78,16 @@ impl Fixture {
         self.runtime.project_of_folder(&folder).unwrap()
     }
 
+    /// In the lists of a client and for the memories of a chat.
+    fn belongs_to(&self, folder: &str, project: &Project) {
+        assert_eq!(self.of(folder).as_ref(), Some(project), "{folder}");
+        assert_eq!(
+            self.runtime.local_memory_scope(&self.path(folder)),
+            ocean_memory::SessionMemoryScope::for_project(project.id),
+            "{folder}"
+        );
+    }
+
     fn listed(&self) -> Vec<Project> {
         self.runtime.list_projects_page(None, None).unwrap().items
     }
@@ -150,6 +160,46 @@ fn a_worktree_of_a_bare_repository_is_its_own_folder() {
     fixture.git("app", &["worktree", "add", "-q", "--detach", "three"]);
     let three = fixture.of("app/three").unwrap();
     assert_eq!(three.workspace_root, fixture.path("app"));
+}
+
+#[test]
+fn the_folder_that_holds_a_bare_repository_owns_its_worktrees() {
+    let fixture = Fixture::new();
+    fixture.repository("source", None);
+    fs::create_dir(fixture.path("app")).unwrap();
+    let bare = fixture.path("app/app.git");
+    fixture.git("source", &["clone", "-q", "--bare", ".", &bare]);
+    fixture.worktree("app/app.git", "app/inside");
+    fixture.worktree("app/app.git", "elsewhere");
+    let project = fixture.register("app");
+    for folder in ["app/inside", "elsewhere"] {
+        fixture.belongs_to(folder, &project);
+        let owner = fixture
+            .runtime
+            .owning_project_for_root(&fixture.path(folder));
+        assert_eq!(owner.as_ref(), Some(&project), "{folder}");
+    }
+}
+
+#[test]
+fn a_registered_folder_owns_the_repositories_below_it() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("work/team/notes")).unwrap();
+    for repository in ["work/app", "work/team/tool", "workshop"] {
+        fixture.repository(repository, None);
+        fixture.chat(repository, 1);
+    }
+    let work = fixture.register("work");
+    let team = fixture.register("work/team");
+    fixture.belongs_to("work/app", &work);
+    fixture.belongs_to("work/team/tool", &team);
+    fixture.belongs_to("work/team/notes", &team);
+    assert!(fixture.of("workshop").unwrap().implicit);
+
+    let listed = fixture.listed().into_iter();
+    let listed: Vec<_> = listed.filter(|project| project.implicit).collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "workshop");
 }
 
 #[test]

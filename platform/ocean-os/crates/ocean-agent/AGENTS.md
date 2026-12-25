@@ -473,7 +473,8 @@ transcripts by session id.
   login, letter case and `.git`, else of the common Git folder. Read Git's files
   and never start Git here. Lists use `project_index`, which looks at a folder once
   and keeps the answer; `project_of_folder` looks again, for one chat. A registered
-  project always wins. Memory scope, extension scope and the folder of a voice conversation use
+  project always wins: the one of the folder, else of its main checkout, else of the
+  nearest folder above. Memory scope, extension scope and the folder of a voice conversation use
   registered projects only (`list_projects`, `owning_project_for_root`), so that no
   note changes its place. Verify with
   `cargo test --locked -p ocean-agent --lib git_projects`.

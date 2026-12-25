@@ -2569,8 +2569,9 @@ impl AgentRuntime {
             }
         }
 
-        let main_root = git_project::Checkout::of(&workspace_canonical)?.root;
-        canonical_owner(&main_root)
+        let checkout = git_project::Checkout::of(&workspace_canonical)?;
+        let mut homes = checkout.homes().into_iter();
+        homes.find_map(canonical_owner)
     }
 
     fn local_memory_scope(&self, cwd: &str) -> ocean_memory::SessionMemoryScope {
@@ -13905,9 +13906,8 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
-    /// TASK-40 (prompt path / `POST /v1/prompt` + `POST /v1/requests`): the daemon
-    /// prepends the Longhouse advisory to `req.prompt` before the runtime persists
-    /// the turn, but threads the ORIGINAL prompt through `PromptControl` as the
+    /// TASK-40 (prompt path / `POST /v1/prompt` + `POST /v1/requests`): `req.prompt`
+    /// can open with injected text, but the daemon threads the ORIGINAL prompt through `PromptControl` as the
     /// display title. The persisted session `title` must be the original — not the
     /// injected boilerplate that made every session share one label — while the
     /// stored first message still carries the composed prompt the model saw.

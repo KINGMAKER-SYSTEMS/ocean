@@ -148,7 +148,7 @@ mod extension_service;
 mod extension_service_unsupported_test;
 /// Home-sandboxed directory listing and capped file-read HTTP policy.
 mod filesystem;
-/// Public, read-only GitHub projection for registered project origins.
+/// Public, read-only GitHub projection for the origin of a project.
 mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
@@ -3303,9 +3303,6 @@ async fn create_request(
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
-    // TASK-40: capture the ORIGINAL prompt for the session label BEFORE the
-    // spawned task prepends the Longhouse advisory (below), so the switcher shows
-    // the user's own words rather than the injected boilerplate.
     let control = build_prompt_control(
         &state,
         request_id,
@@ -8072,8 +8069,8 @@ pub(crate) async fn agent_turn_admission(
     )
     // TASK-40: label the session from the ORIGINAL `prompt` — captured before
     // `guided_prompt` layered on the room/operator guidance, folder-as-agent
-    // instructions, the Longhouse advisory, and browser context — so the switcher
-    // never collapses to any injected prefix, whichever layer fired.
+    // instructions, and browser context — so the switcher never collapses to any
+    // injected prefix, whichever layer fired.
     .with_display_title(Some(prompt.clone()))
     .with_skill_hints(longhouse_prepare_enabled())
     // W1 harness profile: only surfaces whose profile grants it (factory/tui/acp/cli)
@@ -10810,25 +10807,28 @@ fn resolved_lifecycle_project_id(
         .and_then(|root| state.runtime.owning_project_for_root(root))
         .or_else(|| state.runtime.owning_project_for_root(workspace));
 
-    let Some(explicit) = explicit else {
+    let registered = match explicit {
+        Some(id) => state
+            .runtime
+            .list_projects()
+            .map_err(|_| "project identity could not be resolved".to_string())?
+            .into_iter()
+            .find(|project| project.id == id),
+        None => None,
+    };
+    // Any other id says nothing about the scope. It is one of a repository that
+    // nobody registered, and a client still sends it after the repository got
+    // another origin or was registered.
+    let Some(declared) = registered else {
         return Ok(authoritative.map(|project| project.id).or_else(|| {
             state
                 .extension_lifecycle
                 .project_id_for_workspace(workspace)
         }));
     };
-    let declared = state
-        .runtime
-        .find_project(explicit)
-        .map_err(|_| "project identity could not be resolved".to_string())?
-        .ok_or_else(|| "unknown project_id".to_string())?;
-    // A repository that nobody registered has no scope of its own.
-    if declared.implicit {
-        return Ok(authoritative.map(|project| project.id));
-    }
     if authoritative
         .as_ref()
-        .is_some_and(|project| project.id != explicit)
+        .is_some_and(|project| project.id != declared.id)
     {
         return Err("project_id does not own the resolved workspace/session scope".into());
     }
@@ -10841,7 +10841,7 @@ fn resolved_lifecycle_project_id(
             return Err("project_id does not own the resolved workspace/session scope".into());
         }
     }
-    Ok(Some(explicit))
+    Ok(Some(declared.id))
 }
 
 /// Wrap a raw Uuid in a SessionId type alias.

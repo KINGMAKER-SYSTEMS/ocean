@@ -8,6 +8,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     fs::File,
     io::Read as _,
+    iter,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -25,7 +26,9 @@ const FILE_LIMIT: u64 = 1024 * 1024;
 pub(crate) struct Checkout {
     /// The main checkout, also for a linked worktree. One of a bare repository has
     /// none and is its own.
-    pub(crate) root: PathBuf,
+    root: PathBuf,
+    /// The folder that holds Git's common one: `root`, except for a bare repository.
+    holder: PathBuf,
     /// The same for every working copy of one repository.
     id: ProjectId,
 }
@@ -47,18 +50,24 @@ impl Checkout {
         if !common.join("HEAD").is_file() {
             return None;
         }
-        let main = common.parent().filter(|main| {
-            let state = git_dir(main).and_then(|state| state.canonicalize().ok());
-            state.as_ref() == Some(&common)
-        });
+        let holder = common.parent()?;
+        let state = git_dir(holder).and_then(|state| state.canonicalize().ok());
+        let is_checkout = state.as_ref() == Some(&common);
         let config = read_file(&common.join("config")).unwrap_or_default();
         let name = origin(&config)
             .and_then(address)
             .unwrap_or_else(|| common.to_string_lossy().into_owned());
         Some(Self {
-            root: main.unwrap_or(top).to_owned(),
+            root: if is_checkout { holder } else { top }.to_owned(),
+            holder: holder.to_owned(),
             id: Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()),
         })
+    }
+
+    /// The folders with which somebody can have registered the repository, for
+    /// every working copy of it.
+    pub(crate) fn homes(&self) -> [&Path; 2] {
+        [&self.holder, &self.root]
     }
 
     fn project(&self) -> Project {
@@ -124,15 +133,24 @@ fn address(url: &str) -> Option<String> {
     (!host.is_empty() && !path.is_empty()).then(|| format!("{host}/{path}"))
 }
 
+/// A folder of a chat, as it was when somebody looked.
+#[derive(Debug, Clone)]
+struct Place {
+    /// Without links. As the chat names it when it does not exist.
+    real: PathBuf,
+    /// None when it is in no repository.
+    checkout: Option<Checkout>,
+}
+
 /// What is known about the folders of the chats.
 #[derive(Debug, Default)]
 pub(crate) struct GitProjects(Mutex<Known>);
 
 #[derive(Debug, Default)]
 struct Known {
-    /// By the folder as a chat names it, also when it is in no repository. Read
-    /// once and kept; see [`GitProjects::read`].
-    checkouts: HashMap<String, Option<Checkout>>,
+    /// By the folder as a chat names it. Read once and kept; see
+    /// [`GitProjects::read`].
+    places: HashMap<String, Place>,
     /// What [`ProjectIndex::unregistered`] found last.
     projects: HashMap<ProjectId, Project>,
 }
@@ -144,15 +162,19 @@ impl GitProjects {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn read(&self, folder: &str) -> Option<Checkout> {
-        let checkout = Checkout::of(Path::new(folder));
-        let mut known = self.known();
-        known.checkouts.insert(folder.into(), checkout.clone());
-        checkout
+    fn read(&self, folder: &str) -> Place {
+        let real = Path::new(folder).canonicalize();
+        let real = real.unwrap_or_else(|_| folder.into());
+        let place = Place {
+            checkout: Checkout::of(&real),
+            real,
+        };
+        self.known().places.insert(folder.into(), place.clone());
+        place
     }
 
-    fn kept(&self, folder: &str) -> Option<Checkout> {
-        let kept = self.known().checkouts.get(folder).cloned();
+    fn kept(&self, folder: &str) -> Place {
+        let kept = self.known().places.get(folder).cloned();
         kept.unwrap_or_else(|| self.read(folder))
     }
 }
@@ -165,15 +187,18 @@ pub struct ProjectIndex<'a> {
 }
 
 impl ProjectIndex<'_> {
-    /// The project registered for this folder or for its main checkout, the first
-    /// one if there are several. Otherwise the repository itself.
+    /// The project registered for this folder, for its main checkout or for the
+    /// nearest folder above. Otherwise the repository itself.
     pub fn project_of(&self, folder: &str) -> Option<Project> {
         if let Some(project) = self.registered.get(folder) {
             return Some(project.clone());
         }
-        let checkout = self.git.kept(folder)?;
-        let registered = self.registered.get(&*checkout.root.to_string_lossy());
-        Some(registered.cloned().unwrap_or_else(|| checkout.project()))
+        let Place { real, checkout } = self.git.kept(folder);
+        let homes = checkout.iter().flat_map(Checkout::homes);
+        let mut folders = iter::once(&*real).chain(homes).chain(real.ancestors());
+        folders
+            .find_map(|folder| self.registered.get(&*folder.to_string_lossy()).cloned())
+            .or_else(|| Some(checkout.as_ref()?.project()))
     }
 
     /// The repositories of these chats that nobody registered, newest first. Of

@@ -115,6 +115,47 @@ async fn registering_the_folder_takes_the_place_of_the_implicit_project() {
     assert_eq!(projects["projects"][0].get("implicit"), None);
 }
 
+/// A client keeps the id of the project that somebody selected, and sends it with
+/// every message. The repository gets another one when its origin changes.
+#[tokio::test]
+async fn an_id_that_a_repository_had_before_refuses_nothing() {
+    let _git = process_env_guard_async().await;
+    let temp = tempfile::tempdir().unwrap();
+    let state = crate::tests::fake_convene_state(&temp);
+    let folder = chat_in_repository(&state, &temp.path().join("app"));
+    let chat = state.runtime.list_sessions(None).unwrap()[0].id;
+    let first_id = async || {
+        // Reading the chat looks at its folder again.
+        let uri = format!("/v1/sessions/{chat}");
+        send(&state, "GET", &uri, Value::Null).await;
+        let (_, projects) = send(&state, "GET", "/v1/projects", Value::Null).await;
+        let id = projects["projects"][0]["id"].as_str();
+        let id = id.unwrap_or_else(|| panic!("{projects}"));
+        id.parse::<uuid::Uuid>().unwrap()
+    };
+    let start = async |id: uuid::Uuid, folder: &str| {
+        let body = json!({ "workspace_root": folder, "project_id": id });
+        send(&state, "POST", "/v1/agent/sessions", body).await.0
+    };
+    let scope = |id| crate::resolved_lifecycle_project_id(&state, Some(id), &folder);
+
+    let old = first_id().await;
+    let config = std::path::Path::new(&folder).join(".git/config");
+    let moved = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, moved.replace("Team/App", "Team/Moved")).unwrap();
+    assert_ne!(first_id().await, old);
+    assert_eq!(scope(old), Ok(None));
+    assert_eq!(start(old, &folder).await, StatusCode::OK);
+    // Without a folder nothing says where to work.
+    assert_eq!(start(old, "").await, StatusCode::BAD_REQUEST);
+
+    let new = json!({ "name": "mine", "workspace_root": folder });
+    send(&state, "POST", "/v1/projects", new).await;
+    let registered = first_id().await;
+    assert_eq!(scope(old), Ok(Some(registered)));
+    assert_eq!(start(old, &folder).await, StatusCode::OK);
+}
+
 /// A registered project below the top of a repository keeps its chats: the
 /// repository around it is no other project that the turn would belong to.
 #[tokio::test]
