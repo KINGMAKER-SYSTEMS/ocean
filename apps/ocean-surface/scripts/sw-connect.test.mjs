@@ -56,6 +56,15 @@ test('what Ocean says about itself is never stored', async () => {
   assert.equal((await storedAfter('/icon-192.png', 'no-cors')).length, 1);
 });
 
+test('the look for a newer version is not answered from the store', async () => {
+  assert.deepEqual(await storedAfter('/', 'cors'), []);
+});
+
+test('only the app loads a new version, because it knows what would be lost', () => {
+  const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(page, /controllerchange/);
+});
+
 test('a visit to the app stores the page to fall back to', async () => {
   assert.deepEqual(await storedAfter('/', 'navigate'), ['/__offline_shell__']);
   assert.deepEqual(await storedAfter('/connected', 'navigate'), ['/__offline_shell__']);

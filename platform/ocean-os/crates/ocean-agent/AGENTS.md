@@ -35,10 +35,28 @@ transcripts by session id.
   turn too and never come from the copy.
 - An entry with an `on_failure` other than `continue` that is not in effect
   makes `Settings::refusal` refuse every turn in `prompt_inner` with
-  `policy_hook_broken`, before any provider call or tool. The daemon has saved
+  `policy_hook_broken`, before any provider call or tool, and every summary. It is the
+  file as it is when the turn starts. The daemon has saved
   the turn by then, so it records it as failed and tells its `TurnEnd` hooks.
-- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd` and `Notification` hooks, always in a
-  task of their own. A turn's ending is noted where it is saved
+- `src/step_hooks.rs` has the hooks that a turn waits for. `prompt_inner` reads them once
+  and puts them on the `PromptControl`, so all attempts of the turn share them:
+  `open_turn` runs once before the first attempt, the runtime tells every tool call
+  through `ToolHooks`, and `Stop` runs after the last. Never run one in
+  `dispatch_turn` or `run_prompt`, which can run several times for a turn. A stopped turn
+  ends its hook. A hook can stop or ask, but nothing may let it allow. What it tells
+  the model goes through `turn_notes::hook_context`, which keeps it in its frame and out
+  of the transcript view. Verify with `cargo test --locked -p ocean-agent --lib -- step_hooks carry_on`
+  and `cargo test --locked -p ocean-daemon --test step_hooks`.
+- `src/hook_log.rs` keeps the last 200 runs in memory, for `GET /v1/hooks`. Both kinds of
+  hooks are noted there, and `StepHooks::show` sends `AgentEvent::HookRan` for one that
+  blocked or failed. Connected devices and the log of the daemon get these, so use only
+  the fields of `ocean_hooks::HookRun`: a command, an argument or what a hook printed must
+  not get in. `Verdict::reports` can quote that, and goes only to whoever sent the prompt.
+- `src/turn_hooks.rs` listens to running turns and tells the `TurnEnd`, `Notification` and
+  `SessionEnd` hooks, always in a task of their own. A chat ends when no turn has started in
+  it for `CHAT_IDLE`; the waiting chats are only in memory, and without one the last
+  message tells whether a chat starts again. A chat that has ended stays so (`is_over`)
+  until `prompt_inner` has opened a turn in it, also when turns before that fail. A turn's ending is noted where it is saved
   (`record_turn_completed_with_lease`) and told when the session operation lease
   is dropped, so every route tells it once and after the lane is free;
   `interrupt_unfinished_turns` tells the turns that a restart cut off. These
@@ -49,6 +67,8 @@ transcripts by session id.
   It keeps when the turn was last heard, the tools at work and the open
   questions; `turn_signs` shows them for a turn that runs. `SILENCE` there is the
   one place that says what silent means, for the hooks and for `GET /v1/running`.
+  `somebody_needed` changes whenever a `Notification` hook is told, for the daemon's
+  alerts on connected devices.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
   [Hooks](../../docs/HOOKS.md).
@@ -381,6 +401,15 @@ transcripts by session id.
   `[[project_compatibility]]` allowlist enables named sources. Project records
   and session metadata confer no import authority. See the
   [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
+- `src/skills.rs` says which folders of skills count for a turn: the user's own,
+  and before them a project's own once a `[[project_compatibility]]` entry names its
+  root. A turn's message names the skills that its prompt asks for, from the list in
+  memory; `read` answers `skill://`, from the disk. Hints go into the new message
+  only, never into the system prompt, so a changed skill costs no provider cache.
+  What was told is read from the messages the model still sees. An agent without
+  `read` and a command-line model get no hints. See
+  [Skills](../../docs/OPERATIONS.md#skills) and run
+  `cargo test --locked -p ocean-agent --lib skills`.
 - `src/project_mcp.rs` imports project stdio servers per turn. In operator
   `ocean.toml`, add one `[[project_mcp]]` per server with `root`, `source`, `name`,
   absolute `command`, and matching `args`. Use an existing project/source grant.
@@ -412,6 +441,19 @@ transcripts by session id.
   sources. Read regular files through link-safe paths, retaining at most 64 KiB
   of content per file and 192 KiB of instruction text per prompt.
   Diagnostics name the source and path without including file contents.
+- `src/folder_rules.rs` tells the rules of a folder that is not on the way from
+  the turn's folder to the root, once a tool read or wrote a file there. It is a
+  `RoundListener` of ocean-runtime, so its text joins the runtime note after the
+  tool results. It keeps no state: what was used and told is read from the
+  messages the model still sees. That is why a restart repeats nothing and a
+  summary brings a piece again; never replace it by a list kept in memory.
+  It picks the file and reads it like the system prompt, so a folder's text never
+  gets more trust than the root's: links, a missing grant, an ignored file,
+  `node_modules`, a nested repository and a folder outside Git bring nothing. Each
+  line of a project's text is quoted with `> `. Names such as `lib.rs` or
+  `src` match only with a folder that says which one is meant. A new tool that
+  names its file in `path` counts by itself; another one belongs in `used_by`.
+  Verify with `cargo test --locked -p ocean-agent --lib folder_rules`.
 - OMP context comes from the context assembler and rules/config discovery
   mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
   at audited revision `03c48d073bd4849726cc14750b5aecfa310bdf26`.
@@ -450,6 +492,17 @@ transcripts by session id.
   publication. Independently opened handles serialize both threads and processes;
   never unlink the lock file. Publish through unique create-new temp siblings,
   and keep lock-free readers on complete atomic snapshots.
+- `src/git_project.rs`: the Git repository of a chat is a project that nobody has
+  to register. It is held in memory, marked `implicit`, and never written to
+  `projects.json`; its id is a UUIDv5 of the `origin` address without scheme,
+  login, letter case and `.git`, else of the common Git folder. Read Git's files
+  and never start Git here. Lists use `project_index`, which looks at a folder once
+  and keeps the answer; `project_of_folder` looks again, for one chat. A registered
+  project always wins: the one of the folder, else of its main checkout, else of the
+  nearest folder above. Memory scope, extension scope and the folder of a voice conversation use
+  registered projects only (`list_projects`, `owning_project_for_root`), so that no
+  note changes its place. Verify with
+  `cargo test --locked -p ocean-agent --lib git_projects`.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
@@ -510,6 +563,10 @@ transcripts by session id.
   cover the whole turn. The prompt, tools, pictures, window and hide step are
   built for the new route. A native CLI moves on only when it refused before any
   text, step or token use; one that went silent never does.
+- A turn starts only on a route that is ready, with one exception: a native CLI that
+  did not say in time who is signed in (`NativeCliNoAnswer`). A stand-in that is
+  ready comes first; without one the turn tries the CLI, also with `exact_model` and
+  with `fallback = "none"`, because it is the route that was asked for.
 - Each route is asked at most once, in the order of
   `ocean_providers::turn_fallback_candidates`: where this chat last finished a turn
   (`Session::finished_route`), the last good route of all chats, then the list.
@@ -871,8 +928,7 @@ transcripts by session id.
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test --locked -p ocean-agent --lib project_instruction::` covers direct
-  workspace boundary resolution, ancestor traversal, and confined reads, as
-  well as project skill snapshots.
+  workspace boundary resolution, ancestor traversal, and confined reads.
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_mail::tests` — page-limit clamping, Unicode
   truncation and message ID bounds; sourced list/read/search data, readable
@@ -891,25 +947,6 @@ transcripts by session id.
 ## Child devlog Index
 
 No child boundaries defined within `ocean-agent/` at this time.
-
-- Project skill discovery uses the same exact-root grant resolver. Sources
-  `codex`, `opencode`, and `claude` enable respectively
-  `.agents/skills`, `.opencode/skills`, and `.claude/skills` under the
-  granted root. Only direct skill-directory `SKILL.md` manifests, regular
-  unlinked UTF-8 files of at most 64 KiB, are read. No scripts or foreign
-  settings are loaded. See the operator guide's project instructions section.
-
-- `project_instruction::project_skill_files(cwd, grants)` is the independently
-  testable snapshot API: exact checkout grants, 256 entries per source (an
-  incomplete granted source withholds all combined project candidates), and
-  64 KiB nontruncated UTF-8 Markdown without forbidden controls. Results carry source/path and text or fixed safe errors. It reuses
-  the instruction resolver and no-follow regular/single-link reads; it loads
-  no config or home settings and grants no execution authority. This API is
-  wired into daemon preparation and read-only skill adapters through fresh
-  runtime-directory grants. Native definitions survive incomplete project
-  listings; only fixed content-free source diagnostics remain. Validate with
-  `cargo test --locked -p ocean-agent --lib project_skill` and
-  `cargo test --locked -p ocean-agent --lib project_instruction`.
 
 Issue #655 allows first-turn admission under a reserved session lease before
 provider selection. Dispatch fills the inherited model route when it first

@@ -35,33 +35,33 @@ thread_local! {
 }
 
 /// The storage of a tab, for a test without a browser.
-pub(super) struct Tab;
+pub(in crate::daemon) struct Tab;
 
-pub(super) fn storage() -> Option<Tab> {
+pub(in crate::daemon) fn storage() -> Option<Tab> {
     Some(Tab)
 }
 
 impl Tab {
-    pub(super) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
+    pub(in crate::daemon) fn set_item(&self, key: &str, text: &str) -> Result<(), ()> {
         TAB.with_borrow_mut(|tab| tab.insert(key.into(), text.into()));
         SAVES.set(SAVES.get() + 1);
         Ok(())
     }
 
-    pub(super) fn remove_item(&self, key: &str) -> Result<(), ()> {
+    pub(in crate::daemon) fn remove_item(&self, key: &str) -> Result<(), ()> {
         TAB.with_borrow_mut(|tab| tab.remove(key));
         Ok(())
     }
 
-    pub(super) fn get_item(&self, key: &str) -> Result<Option<String>, ()> {
+    pub(in crate::daemon) fn get_item(&self, key: &str) -> Result<Option<String>, ()> {
         Ok(TAB.with_borrow(|tab| tab.get(key).cloned()))
     }
 
-    pub(super) fn length(&self) -> Result<u32, ()> {
+    pub(in crate::daemon) fn length(&self) -> Result<u32, ()> {
         Ok(TAB.with_borrow(BTreeMap::len) as u32)
     }
 
-    pub(super) fn key(&self, index: u32) -> Result<Option<String>, ()> {
+    pub(in crate::daemon) fn key(&self, index: u32) -> Result<Option<String>, ()> {
         Ok(TAB.with_borrow(|tab| tab.keys().nth(index as usize).cloned()))
     }
 }
@@ -228,7 +228,10 @@ struct Ocean {
 impl Ocean {
     fn take(&mut self, what: &What, word: u32) -> (u16, Value) {
         match what {
-            What::Health => (200, json!({ "session_messages": u8::from(self.knows_ids) })),
+            What::Health => (
+                200,
+                json!({ "session_messages": if self.knows_ids { 5 } else { 0 } }),
+            ),
             What::Post(request) => self.start(request, word),
             What::Cancel(id) => (200, self.cancel(id)),
             What::Load(chat) => (200, self.show(chat)),
@@ -1669,6 +1672,28 @@ fn work_that_has_ended_before_the_stop_is_in_the_chat() {
     }
 }
 
+/// The end of an older turn takes `streaming` with it while the next message goes out.
+#[test]
+fn a_message_on_its_way_can_be_stopped_whatever_the_turn_before_does() {
+    let mut world = World::sending();
+    world.answer("health");
+    world.reach("post");
+    world.stop();
+    world.lose("post");
+    for turn in world.ocean.turns.values_mut() {
+        turn.state = "completed";
+    }
+    world.remove();
+    world.send("and that", &[]);
+    world.answer("cancel");
+    world.lose("load");
+    assert_eq!(world.sends(), Some(true));
+    assert!(world.daemon.can_stop());
+    world.stop();
+    assert!(!world.daemon.can_stop());
+    world.end();
+}
+
 #[test]
 fn a_message_that_never_went_out_is_removed_without_ocean() {
     let mut world = World::sending();
@@ -1688,7 +1713,8 @@ fn an_ocean_that_knows_no_ids_gets_a_message_once_and_without_one() {
     for (health, once) in [
         (json!({ "ok": true }), Some(false)),
         (json!({ "session_messages": 0 }), Some(false)),
-        (json!({ "session_messages": 1 }), Some(true)),
+        (json!({ "session_messages": 4 }), Some(false)),
+        (json!({ "session_messages": 5 }), Some(true)),
         // Nobody asked Ocean itself.
         (json!({ "session_messages": null }), None),
         (json!("Sign in"), None),

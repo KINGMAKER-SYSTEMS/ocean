@@ -1,71 +1,15 @@
-//! `prepare()` — the read-only **pre-turn preparation step** for the Longhouse
-//! consult-before-acting loop (`docs/LONGHOUSE.md` §"First safe integration
-//! slice", lines 101-115).
+//! Which skills and workflows fit a prompt.
 //!
-//! Before a turn runs, the daemon can send Longhouse a compact [`TurnBrief`]
-//! (the prompt + a little session context). Longhouse answers with a
-//! [`TurnPrep`]: the handful of **skills / SOPs / workflows** most relevant to
-//! that prompt, each as a *compact* brief (name + one-line when-to-use, never
-//! the full body). The daemon injects those briefs into the main agent prompt;
-//! the agent still routes every real action back through daemon permission
-//! gates. Nothing here mutates the hive — this module is **read-only** and
-//! **fail-open**: if no skills load or nothing matches, it returns an empty
-//! [`TurnPrep`] rather than erroring, so a missing/garbled skill library can
-//! never block a turn.
-//!
-//! ## What this is
-//!
-//! * **Loaders** that index the documented skill sources
-//!   (`docs/LONGHOUSE.md` §"Skill Librarian"):
-//!   - `skills/**` in the config folder (Ocean's native user library, either
-//!     format; `OCEAN_SKILLS_DIR` overrides),
-//!   - `~/.spawner/skills/**/skill.yaml` (spawner format),
-//!   - `~/.codex/skills/**/SKILL.md` (codex format, YAML frontmatter),
-//!   - repo-local `./skills/**` (either format).
-//!
-//!   Missing dirs are skipped, malformed files are skipped + logged — a bad
-//!   file never fails the whole load.
-//! * A [`SkillIndex`] that caches the loaded [`SkillBrief`]s once (not per-call).
-//! * A **process-wide TTL cache** ([`cached_index_for`]) so the disk walk runs
-//!   at most once per [`CACHE_TTL`] window per root-set — not on every turn.
-//!   Now that the daemon's prepare-hook is **default-on** (OCEAN-283), a turn
-//!   must never re-walk `~/.spawner` / `~/.codex` from scratch; the cache makes
-//!   the steady-state cost of a consult a couple of string scans over an
-//!   already-loaded `Vec<SkillBrief>`.
-//! * [`SkillIndex::prepare`] — a **cheap, deterministic** relevance match
-//!   between the brief's prompt and each skill's name + description (OCEAN-283
-//!   ranking: exact metadata-token overlap, name-weighted, with a distinct-
-//!   coverage bonus and an exact multiword-name phrase bonus, de-duplicated,
-//!   and a minimum-score floor so a single weak common-word hit never injects
-//!   noise), returning the top-N most relevant skills. The per-turn consult
-//!   ranks only the operator's own words ([`operator_text`]) and selects only
-//!   skills the prompt *names* (a majority of the name's words); description
-//!   words only corroborate and order. No
-//!   embeddings, no LLM — the `docs/LONGHOUSE.md` "cheap fast model reranker"
-//!   remains the named follow-up; this is the bounded deterministic prefilter
-//!   (step 1 of the documented selection path) that it would sit on top of.
-//!
-//! SOPs have no real on-disk source yet; their briefs are intentionally always
-//! empty (the type exists so the daemon contract is stable; we do not fabricate
-//! SOP sources).
-//!
-//! Workflows **are** now populated: [`WorkflowIndex`] scans
-//! `{cwd}/docs/orchestrator/workflows/` (or any explicit dir set in
-//! [`WorkflowRoots`]), parses each `.md` file's YAML frontmatter (`name:` +
-//! `description:`), and surfaces ranked [`WorkflowBrief`] entries. The same
-//! fail-open and TTL-cache discipline applies: a missing dir returns empty,
-//! malformed files are skipped, and the scan runs at most once per TTL window
-//! per root via [`cached_workflows_for`] (a sibling cache keyed by
-//! [`WorkflowRoots`], separate from the skill cache to prevent cross-stale
-//! invalidation).
-//!
-//! The daemon hook + prompt injection live in `main.rs` (default-on, fail-open,
-//! time-bounded); this module is the read-only library half it calls.
+//! A deterministic match between the words of a prompt and the name and the
+//! description of each skill: exact words, a name counts more than a description,
+//! several different words count more than one, and a floor keeps a single common
+//! word from selecting anything. [`SkillIndex::for_turn`] and the routes rank only
+//! what the operator said ([`operator_text`]) and select only skills which that
+//! *names*. No model is asked, nothing is read from the disk for a skill
+//! ([`crate::Library`] did that), and nothing here can fail a turn.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
@@ -76,32 +20,19 @@ use walkdir::WalkDir;
 /// at most, and none at all when nothing clears the relevance bar.
 pub const DEFAULT_TOP_N: usize = 3;
 
-/// How long a cached [`SkillIndex`] stays fresh before the next consult re-walks
-/// disk. A skill library changes rarely (an operator edits a `skill.yaml` now
-/// and then), so a coarse TTL keeps default-on consults off the disk almost
-/// always while still picking up edits within a minute — no file-watcher needed.
-/// Override with `OCEAN_LONGHOUSE_SKILL_TTL_SECS` (0 disables caching entirely,
-/// e.g. for a test that wants a guaranteed-fresh scan).
-pub const CACHE_TTL: Duration = Duration::from_secs(60);
-
-/// The compact task/session brief the daemon sends Longhouse before a turn.
-///
-/// This mirrors the daemon's own turn request shape (`POST /v1/agent/turns`)
-/// minus the heavy bits — Longhouse only needs the prompt to rank skills, plus
-/// a little context for future SOP/workflow selection.
+/// What is ranked: a prompt, and where it came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnBrief {
-    /// The daemon session this turn belongs to (opaque to Longhouse).
+    /// The daemon session this turn belongs to. The choice does not use it.
     #[serde(default)]
     pub session_id: String,
     /// The user/agent prompt for the upcoming turn — the text we rank against.
     pub prompt: String,
-    /// Working directory of the turn, if known (reserved for repo-local skill
-    /// scoping + future SOP selection).
+    /// Working directory of the turn, if known: where its workflows are.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Which client is steering (e.g. `"tui"`, `"surface"`, `"voice"`).
-    /// Reserved for future client-aware SOP reminders; unused in v1 ranking.
+    /// Which client sent it (e.g. `"tui"`). A prompt from `"factory"` is a job
+    /// with standing rules around it, so only its marked task is ranked.
     #[serde(default)]
     pub client_type: Option<String>,
 }
@@ -116,28 +47,32 @@ impl TurnBrief {
     }
 }
 
-/// Where a loaded skill came from — useful for the daemon to fetch the full body
-/// later and for debugging which library a brief was sourced from.
+/// Which kind of folder a skill is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
-    /// `skills/**` in the config folder — Ocean's own user library (either format).
+    /// `skills` in the config folder: Ocean's own library.
     Ocean,
-    /// `~/.spawner/skills/**/skill.yaml`
-    Spawner,
-    /// `~/.codex/skills/**/SKILL.md`
+    /// `~/.agents/skills`
+    Agents,
+    /// `~/.claude/skills`
+    Claude,
+    /// `~/.codex/skills`
     Codex,
-    /// Repo-local `./skills/**`
+    /// `~/.spawner/skills`
+    Spawner,
+    /// `skills` in a project
     Repo,
+    /// `.agents/skills` in a project
     ProjectCodex,
+    /// `.opencode/skills` in a project
     #[serde(alias = "project_opencode")]
     ProjectOpenCode,
+    /// `.claude/skills` in a project
     ProjectClaude,
 }
 
-/// A *compact* skill brief: name + one-line when-to-use, plus where the full
-/// body lives. Deliberately NOT the full skill body — the prep loop surfaces
-/// candidates; the daemon fetches the body on demand if a skill is selected.
+/// What the list keeps of a skill. Its text is read when somebody opens it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillBrief {
     /// Human-facing skill name (spawner `name`, codex frontmatter `name`).
@@ -147,17 +82,8 @@ pub struct SkillBrief {
     pub description: String,
     /// Absolute path to the source file the brief was parsed from.
     pub source_path: PathBuf,
-    /// Which library this came from.
+    /// Which folder of skills this came from.
     pub source: SkillSource,
-}
-
-/// A compact SOP reminder. **No real on-disk source exists yet** — present so
-/// the daemon contract is stable; always empty until a SOP loader is added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SopBrief {
-    pub name: String,
-    pub description: String,
-    pub source_path: PathBuf,
 }
 
 /// A compact workflow/routine suggestion sourced from a `.md` file with YAML
@@ -178,14 +104,13 @@ pub struct WorkflowBrief {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnPrep {
     pub skills: Vec<SkillBrief>,
-    pub sops: Vec<SopBrief>,
     pub workflows: Vec<WorkflowBrief>,
 }
 
 impl TurnPrep {
     /// True when there is nothing to inject (the fail-open / no-op case).
     pub fn is_empty(&self) -> bool {
-        self.skills.is_empty() && self.sops.is_empty() && self.workflows.is_empty()
+        self.skills.is_empty() && self.workflows.is_empty()
     }
 }
 
@@ -231,35 +156,7 @@ pub struct TurnPrepInspection {
     pub prep: TurnPrep,
 }
 
-/// Configurable roots for the skill index. Defaults to the documented sources
-/// (`docs/LONGHOUSE.md` §"Skill Librarian"). Any root may be absent on disk — the
-/// loader skips missing dirs silently.
-///
-/// `Hash`/`Eq` so it can key the process-wide [`cached_index_for`] cache: two
-/// turns with the same roots share one loaded index.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SkillRoots {
-    /// `skills` in the config folder — Ocean's native user skill library
-    /// (`OCEAN_SKILLS_DIR` overrides). Accepts both `skill.yaml` and `SKILL.md`.
-    pub ocean: Option<PathBuf>,
-    /// `~/.spawner/skills` — spawner `skill.yaml` files.
-    pub spawner: Option<PathBuf>,
-    /// `~/.codex/skills` — codex `SKILL.md` files.
-    pub codex: Option<PathBuf>,
-    /// Repo-local `./skills` (relative to a cwd, if provided).
-    pub repo: Option<PathBuf>,
-    /// Confined, bounded project manifests supplied by the operator resolver.
-    pub project: Vec<ProjectSkill>,
-}
-
-/// Project snapshots use exact name identity and discovered SKILL.md fetch paths.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ProjectSkill {
-    pub source_path: PathBuf,
-    pub source: SkillSource,
-    pub markdown: Result<String, String>,
-}
-
+/// A file or folder of skills that Ocean could not use, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillDiagnostic {
     pub source_path: PathBuf,
@@ -267,58 +164,7 @@ pub struct SkillDiagnostic {
     pub diagnostic: String,
 }
 
-impl Default for SkillRoots {
-    /// The documented default roots, with `~` expanded from `$HOME`.
-    fn default() -> Self {
-        Self {
-            ocean: ocean_root_from(
-                std::env::var_os("OCEAN_SKILLS_DIR"),
-                ocean_providers::default_config_dir(),
-            ),
-            spawner: home_join(".spawner/skills"),
-            codex: home_join(".codex/skills"),
-            // Repo-local skills are cwd-relative and the daemon supplies the cwd
-            // per-turn; the global default index does not assume one.
-            repo: None,
-            project: Vec::new(),
-        }
-    }
-}
-
-impl SkillRoots {
-    /// Roots scoped to a specific repo cwd: the documented home roots plus the
-    /// repo's `./skills` dir. Used when the daemon knows the turn's cwd.
-    pub fn for_cwd(cwd: impl AsRef<Path>) -> Self {
-        Self {
-            repo: Some(cwd.as_ref().join("skills")),
-            ..Self::default()
-        }
-    }
-}
-
-/// Expand `~/<rest>` against `$HOME`. Returns `None` if `$HOME` is unset (the
-/// loader then simply has no home root — fail-open).
-fn home_join(rest: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
-}
-
-/// Resolve the Ocean-native skill root: an explicit non-empty
-/// `OCEAN_SKILLS_DIR` wins; otherwise `skills` in the config folder in use. Pure
-/// in its arguments so tests can exercise both branches without touching the
-/// process environment (env mutation races parallel tests).
-fn ocean_root_from(
-    env_override: Option<std::ffi::OsString>,
-    config_dir: Option<PathBuf>,
-) -> Option<PathBuf> {
-    match env_override {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => config_dir.map(|dir| dir.join("skills")),
-    }
-}
-
-/// The loaded, cached skill index. Built once via [`SkillIndex::load`] /
-/// [`SkillIndex::load_from`], then queried per-turn via [`SkillIndex::prepare`]
-/// — the scan does NOT re-run on every prepare call.
+/// The skills that one chat can use.
 #[derive(Debug, Clone, Default)]
 pub struct SkillIndex {
     skills: Vec<SkillBrief>,
@@ -330,126 +176,28 @@ pub struct SkillIndex {
 }
 
 impl SkillIndex {
-    /// Load the index from the documented default roots
-    /// (`skills` in the config folder, `~/.spawner/skills`, `~/.codex/skills`).
-    /// Never errors: missing dirs and malformed files are skipped (the latter
-    /// logged at `warn`/`debug`).
-    pub fn load() -> Self {
-        Self::load_from(&SkillRoots::default())
+    pub fn from_briefs(skills: Vec<SkillBrief>) -> Self {
+        Self::new(skills, Vec::new())
     }
 
-    /// Load the index from explicit roots (used by tests + cwd-scoped loads).
-    pub fn load_from(roots: &SkillRoots) -> Self {
-        let mut skills = Vec::new();
-
-        // Ocean's native library scans first — product-owned packs lead the
-        // index; foreign libraries (spawner/codex) follow.
-        if let Some(dir) = &roots.ocean {
-            scan_dir(dir, SkillSource::Ocean, &mut skills);
-        }
-        if let Some(dir) = &roots.spawner {
-            scan_dir(dir, SkillSource::Spawner, &mut skills);
-        }
-        if let Some(dir) = &roots.codex {
-            scan_dir(dir, SkillSource::Codex, &mut skills);
-        }
-        if let Some(dir) = &roots.repo {
-            scan_dir(dir, SkillSource::Repo, &mut skills);
-        }
-
-        let mut index = Self::from_briefs(skills);
-        index.add_project_skills(&roots.project);
-        index
-    }
-
-    fn add_project_skills(&mut self, project: &[ProjectSkill]) {
-        let mut diagnostics = Vec::new();
-        let mut foreign = Vec::new();
-        for file in project {
-            let parsed = file.markdown.as_ref().ok().and_then(|text| {
-                let metadata: serde_yaml_ng::Value =
-                    serde_yaml_ng::from_str(&extract_frontmatter(text)?).ok()?;
-                let name = Some(metadata.get("name")?.as_str()?.to_owned()).filter(|s| {
-                    !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
-                })?;
-                let description =
-                    Some(metadata.get("description")?.as_str()?.to_owned()).filter(|s| {
-                        !s.trim().is_empty()
-                            && s.len() <= 4096
-                            && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
-                    })?;
-                Some(SkillBrief {
-                    name,
-                    description,
-                    source_path: file.source_path.clone(),
-                    source: file.source,
-                })
-            });
-            match parsed {
-                Some(brief) => foreign.push(brief),
-                None => diagnostics.push(SkillDiagnostic {
-                    source_path: file.source_path.clone(),
-                    source: file.source,
-                    diagnostic:
-                        "invalid SKILL.md metadata: expected bounded name and description strings"
-                            .to_owned(),
-                }),
-            }
-        }
-        // Filter every cached/home and project definition of supplied exact names.
-        let identities: std::collections::HashSet<_> =
-            foreign.iter().map(|s| s.name.clone()).collect();
-        self.skills.append(&mut foreign);
-        let mut counts = HashMap::new();
-        for skill in &self.skills {
-            let identity = skill.name.clone();
-            if identities.contains(&identity) {
-                let (native, foreign) = counts.entry(identity).or_insert((false, 0));
-                if matches!(skill.source, SkillSource::Ocean | SkillSource::Repo) {
-                    *native = true;
-                } else {
-                    *foreign += 1;
-                }
-            }
-        }
-        self.skills.retain(|skill| {
-            if matches!(skill.source, SkillSource::Ocean | SkillSource::Repo) {
-                return true;
-            }
-            match counts.get(&skill.name) {
-                Some((true, _)) => false,
-                Some((false, count)) if *count > 1 => {
-                    diagnostics.push(SkillDiagnostic {
-                        source_path: skill.source_path.clone(),
-                        source: skill.source,
-                        diagnostic: "ambiguous foreign skill name; no definition exposed"
-                            .to_owned(),
-                    });
-                    false
-                }
-                _ => true,
-            }
+    /// Of skills with the same address, the first counts. A skill that no address
+    /// can name does not.
+    pub fn new(mut skills: Vec<SkillBrief>, diagnostics: Vec<SkillDiagnostic>) -> Self {
+        let mut slugs = std::collections::HashSet::new();
+        skills.retain(|skill| {
+            let slug = skill.slug();
+            !slug.is_empty() && slugs.insert(slug)
         });
-        for diagnostic in &diagnostics {
-            tracing::warn!(path = ?diagnostic.source_path, source = ?diagnostic.source, diagnostic = %diagnostic.diagnostic, "project skill rejected");
+        let generic_terms = generic_description_terms(&skills);
+        Self {
+            skills,
+            diagnostics,
+            generic_terms,
         }
-        tracing::debug!(count = self.skills.len(), "longhouse skill index loaded");
-        self.diagnostics = diagnostics;
-        self.generic_terms = generic_description_terms(&self.skills);
     }
 
     pub fn diagnostics(&self) -> &[SkillDiagnostic] {
         &self.diagnostics
-    }
-
-    /// Build an index directly from already-parsed briefs (test/embed helper).
-    pub fn from_briefs(skills: Vec<SkillBrief>) -> Self {
-        let generic_terms = generic_description_terms(&skills);
-        Self {
-            skills,
-            diagnostics: Vec::new(),
-            generic_terms,
-        }
     }
 
     /// The number of skills currently indexed.
@@ -467,13 +215,8 @@ impl SkillIndex {
         &self.skills
     }
 
-    /// The pre-turn preparation step. Returns the top [`DEFAULT_TOP_N`] skills
-    /// most relevant to the brief's prompt by cheap keyword overlap, plus ranked
-    /// [`WorkflowBrief`]s sourced from `{cwd}/docs/orchestrator/workflows/`
-    /// when the brief carries a `cwd`. SOPs remain empty (no on-disk source yet).
-    ///
-    /// Deterministic + fail-open: an empty/irrelevant prompt, an empty skill
-    /// index, or a missing workflow dir all yield empty results without error.
+    /// The [`DEFAULT_TOP_N`] skills, and the workflows of the brief's `cwd`, that
+    /// fit its prompt best. Empty when nothing fits.
     pub fn prepare(&self, brief: &TurnBrief) -> TurnPrep {
         self.prepare_top_n(brief, DEFAULT_TOP_N)
     }
@@ -485,13 +228,16 @@ impl SkillIndex {
     /// chat history, folder-agent instructions and earlier consult blocks are
     /// set aside first, so a consult can never feed on its own output.
     pub fn prepare_top_n(&self, brief: &TurnBrief, top_n: usize) -> TurnPrep {
-        let brief = &operator_brief(brief);
-        let workflows = workflows_for_brief(brief, top_n);
         TurnPrep {
-            skills: self.rank_skills(&brief.prompt, top_n, self.consult_scoring()),
-            sops: Vec::new(),
-            workflows,
+            skills: self.named_by(brief, top_n),
+            workflows: workflows_for_brief(&operator_brief(brief), top_n),
         }
+    }
+
+    /// The skills that somebody's prompt names.
+    pub(crate) fn named_by(&self, brief: &TurnBrief, top_n: usize) -> Vec<SkillBrief> {
+        let brief = operator_brief(brief);
+        self.rank_skills(&brief.prompt, top_n, self.consult_scoring())
     }
 
     /// The consult's selection rule for this library.
@@ -504,11 +250,10 @@ impl SkillIndex {
     /// Unlike the per-turn consult this is description-tolerant: a role such
     /// as "security reviewer auditing code" should find `Security Hardening`
     /// through its description, and the caller asked for skills on purpose.
-    /// The whole prompt is ranked as given. SOPs and workflows stay empty.
+    /// The whole prompt is ranked as given. Workflows stay empty.
     pub fn rank_for_role(&self, brief: &TurnBrief, top_n: usize) -> TurnPrep {
         TurnPrep {
             skills: self.rank_skills(&brief.prompt, top_n, Scoring::TOLERANT),
-            sops: Vec::new(),
             workflows: Vec::new(),
         }
     }
@@ -534,7 +279,6 @@ impl SkillIndex {
                 .iter()
                 .map(|selected| selected.brief.clone())
                 .collect(),
-            sops: Vec::new(),
             workflows: workflow_inspection
                 .selected
                 .iter()
@@ -573,9 +317,6 @@ impl SkillIndex {
     ///   [`MIN_RELEVANCE_SCORE`] and is dropped — default-on means every turn
     ///   consults, so we inject a brief only when it's *genuinely* relevant,
     ///   never noise.
-    /// * **De-duplicated by identity.** The same `(name, source_path)` candidate
-    ///   reachable through overlapping roots occupies one slot. Distinct files
-    ///   are intentionally not collapsed solely because their names match.
     ///
     /// Skills below the floor are dropped — we never pad results to `top_n` with
     /// irrelevant skills. Ties break deterministically (score, then name, then
@@ -590,21 +331,16 @@ impl SkillIndex {
             return Vec::new();
         }
 
-        // Preserve the automatic hook's bounded profile: tokenize the prompt
-        // once, score and sort once, then stop de-duplicating as soon as `top_n`
-        // is filled. Only inspection retains explanations and counts every candidate.
-        let mut seen: std::collections::HashSet<(&str, &Path)> = std::collections::HashSet::new();
         self.scored_skills(&prompt_terms, scoring)
             .into_iter()
-            .filter(|(_, skill)| seen.insert((skill.name.as_str(), skill.source_path.as_path())))
             .take(top_n)
             .map(|(_, skill)| skill.clone())
             .collect()
     }
 
-    /// Inspect the authoritative scored skill order. Candidate count is measured
-    /// after the ordinary de-duplication rule and before the result cap; matched
-    /// term strings are allocated only for selected inspection entries.
+    /// Inspect the authoritative scored skill order. Candidates are counted before
+    /// the result cap; matched term strings are allocated only for selected
+    /// inspection entries.
     fn rank_skills_explained(
         &self,
         prompt: &str,
@@ -620,13 +356,9 @@ impl SkillIndex {
             return (Vec::new(), 0);
         }
 
-        let mut seen: std::collections::HashSet<(&str, &Path)> = std::collections::HashSet::new();
         let mut selected = Vec::new();
         let mut candidate_count = 0usize;
         for (score, skill) in self.scored_skills(&prompt_terms, scoring) {
-            if !seen.insert((skill.name.as_str(), skill.source_path.as_path())) {
-                continue;
-            }
             candidate_count += 1;
             if selected.len() < top_n {
                 let evidence =
@@ -667,112 +399,10 @@ impl SkillIndex {
     }
 }
 
-/// Process-wide TTL cache of loaded [`SkillIndex`]es, keyed by [`SkillRoots`].
-///
-/// Now that the daemon's prepare-hook is **default-on** (OCEAN-283), every turn
-/// consults — so we must NOT re-walk `~/.spawner` / `~/.codex` (+ repo `./skills`)
-/// from disk each time. [`cached_index_for`] loads an index at most once per
-/// [`CACHE_TTL`] window per root-set; subsequent consults in that window reuse
-/// the in-memory `Arc<SkillIndex>`, making the steady-state cost of a consult a
-/// couple of string scans over an already-loaded `Vec<SkillBrief>`.
-///
-/// Std-only (`OnceLock<Mutex<…>>`) and **poison-tolerant** (a panic while another
-/// thread held the lock must not wedge every future turn — the same discipline
-/// as the rest of this repo's long-lived shared state, OCEAN-287): we recover the
-/// guard from a poisoned lock rather than propagate the panic.
-struct CacheEntry {
-    index: std::sync::Arc<SkillIndex>,
-    loaded_at: Instant,
-}
-
-fn index_cache() -> &'static Mutex<HashMap<SkillRoots, CacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<SkillRoots, CacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The cache TTL, overridable via `OCEAN_LONGHOUSE_SKILL_TTL_SECS`. A value of
-/// `0` disables caching (every call re-walks disk) — useful for a test that
-/// needs a guaranteed-fresh scan, or an operator who edits skills constantly.
-fn cache_ttl() -> Duration {
-    match std::env::var("OCEAN_LONGHOUSE_SKILL_TTL_SECS") {
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(secs) => Duration::from_secs(secs),
-            Err(_) => CACHE_TTL,
-        },
-        Err(_) => CACHE_TTL,
-    }
-}
-
-/// Return a cached [`SkillIndex`] for `roots`, loading it from disk only if the
-/// cache is cold or the cached copy is older than [`cache_ttl`]. This is the
-/// entry point the daemon's default-on prepare-hook uses so a consult does not
-/// re-walk the skill libraries every turn.
-///
-/// Fail-open like everything in this module: loading never errors (missing dirs
-/// and malformed files are skipped), and a poisoned cache lock is recovered, so
-/// a consult can always get *some* index back (an empty one at worst).
-pub fn cached_index_for(roots: &SkillRoots) -> std::sync::Arc<SkillIndex> {
-    // Compose fresh project snapshots outside the native/home TTL cache keys.
-    if !roots.project.is_empty() {
-        let mut native = roots.clone();
-        native.project.clear();
-        let mut index = (*cached_index_for(&native)).clone();
-        index.add_project_skills(&roots.project);
-        return std::sync::Arc::new(index);
-    }
-    let ttl = cache_ttl();
-
-    // TTL == 0 → caching disabled: always load fresh, don't touch the map.
-    if ttl.is_zero() {
-        return std::sync::Arc::new(SkillIndex::load_from(roots));
-    }
-
-    let mut cache = index_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    if let Some(entry) = cache.get(roots) {
-        if entry.loaded_at.elapsed() < ttl {
-            return std::sync::Arc::clone(&entry.index);
-        }
-    }
-
-    // Cold or stale → load once, store, hand back.
-    let index = std::sync::Arc::new(SkillIndex::load_from(roots));
-    cache.insert(
-        roots.clone(),
-        CacheEntry {
-            index: std::sync::Arc::clone(&index),
-            loaded_at: Instant::now(),
-        },
-    );
-    index
-}
-
-/// Convenience: cached index for the documented default roots (no repo `./skills`).
-pub fn cached_index() -> std::sync::Arc<SkillIndex> {
-    cached_index_for(&SkillRoots::default())
-}
-
-/// Drop all cached indexes. Test-only seam so a test that plants a skill on disk
-/// can force the next [`cached_index_for`] to re-scan rather than serve a stale
-/// entry left by an earlier test in the same process.
-#[doc(hidden)]
-pub fn clear_index_cache() {
-    index_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
-}
-
 // ── Workflow index ────────────────────────────────────────────────────────────
 
-/// Configurable root for the workflow index. The documented default is
-/// `{cwd}/docs/orchestrator/workflows/`; the dir may be absent on disk — the
-/// loader skips it silently (fail-open).
-///
-/// `Hash`/`Eq` so it can key the process-wide [`cached_workflows_for`] cache.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Where the workflows are. The folder may be absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowRoots {
     /// The directory to scan for `*.md` workflow docs with YAML frontmatter.
     pub dir: Option<PathBuf>,
@@ -787,8 +417,8 @@ impl WorkflowRoots {
     }
 }
 
-/// The loaded, cached workflow index. Built once via [`WorkflowIndex::load_from`],
-/// then queried per-turn — the scan does NOT re-run on every prepare call.
+/// The workflows of one folder. The routes that show them read the folder when
+/// they are asked; a turn never does.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowIndex {
     workflows: Vec<WorkflowBrief>,
@@ -953,9 +583,7 @@ fn scan_workflow_dir(dir: &Path, out: &mut Vec<WorkflowBrief>) {
 
 /// Parse a workflow `.md` file's YAML frontmatter for `name:` + `description:`.
 ///
-/// Reuses the existing [`extract_frontmatter`] + [`frontmatter_fields`] helpers —
-/// the same path as `parse_skill_md`, but without the `SKILL.md` filename gate
-/// and with no heading fallback (a workflow doc without a frontmatter `name` is
+/// Unlike [`parse_manifest`] it has no heading fallback (a workflow doc without a frontmatter `name` is
 /// simply skipped).
 fn parse_workflow_md(path: &Path) -> Option<WorkflowBrief> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -970,57 +598,6 @@ fn parse_workflow_md(path: &Path) -> Option<WorkflowBrief> {
     })
 }
 
-struct WorkflowCacheEntry {
-    index: std::sync::Arc<WorkflowIndex>,
-    loaded_at: Instant,
-}
-
-fn workflow_cache() -> &'static Mutex<HashMap<WorkflowRoots, WorkflowCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<WorkflowRoots, WorkflowCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Return a cached [`WorkflowIndex`] for `roots`, loading from disk only when
-/// the cache is cold or older than [`cache_ttl`]. Separate from the skill
-/// cache (`index_cache`) so editing a workflow doc doesn't stale-invalidate
-/// the skill index and vice versa. Same fail-open, poison-tolerant discipline.
-pub fn cached_workflows_for(roots: &WorkflowRoots) -> std::sync::Arc<WorkflowIndex> {
-    let ttl = cache_ttl();
-
-    if ttl.is_zero() {
-        return std::sync::Arc::new(WorkflowIndex::load_from(roots));
-    }
-
-    let mut cache = workflow_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    if let Some(entry) = cache.get(roots) {
-        if entry.loaded_at.elapsed() < ttl {
-            return std::sync::Arc::clone(&entry.index);
-        }
-    }
-
-    let index = std::sync::Arc::new(WorkflowIndex::load_from(roots));
-    cache.insert(
-        roots.clone(),
-        WorkflowCacheEntry {
-            index: std::sync::Arc::clone(&index),
-            loaded_at: Instant::now(),
-        },
-    );
-    index
-}
-
-/// Drop all cached workflow indexes. Test-only seam (mirrors [`clear_index_cache`]).
-#[doc(hidden)]
-pub fn clear_workflow_cache() {
-    workflow_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
-}
-
 /// Derive and rank workflow briefs from the cwd encoded in a [`TurnBrief`].
 /// Returns empty when the brief has no cwd or the workflow dir is absent.
 /// This is the single call-site that [`SkillIndex::prepare`] and
@@ -1030,8 +607,8 @@ fn workflows_for_brief(brief: &TurnBrief, top_n: usize) -> Vec<WorkflowBrief> {
         Some(cwd) => cwd,
         None => return Vec::new(),
     };
-    let roots = WorkflowRoots::for_cwd(cwd);
-    cached_workflows_for(&roots).rank(&brief.prompt, top_n)
+    let index = WorkflowIndex::load_from(&WorkflowRoots::for_cwd(cwd));
+    index.rank(&brief.prompt, top_n)
 }
 
 #[derive(Default)]
@@ -1041,15 +618,14 @@ struct WorkflowInspection {
     selected: Vec<ExplainedWorkflowMatch>,
 }
 
-/// Load the same cwd-confined cached workflow index as ordinary preparation,
+/// Load the same cwd-confined workflow index as ordinary preparation,
 /// then derive the explicit inspection projection from its authoritative score.
 fn workflows_inspection_for_brief(brief: &TurnBrief, top_n: usize) -> WorkflowInspection {
     let cwd = match brief.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
         Some(c) => c,
         None => return WorkflowInspection::default(),
     };
-    let roots = WorkflowRoots::for_cwd(cwd);
-    let index = cached_workflows_for(&roots);
+    let index = WorkflowIndex::load_from(&WorkflowRoots::for_cwd(cwd));
     let indexed = index.len();
     let (selected, candidates) = index.rank_explained(&brief.prompt, top_n);
     WorkflowInspection {
@@ -1099,12 +675,25 @@ fn generic_description_terms(skills: &[SkillBrief]) -> std::collections::HashSet
         .collect()
 }
 
-/// Copy of `brief` whose prompt is only the operator's own words.
+/// Copy of `brief` whose prompt is only what somebody asked for.
 fn operator_brief(brief: &TurnBrief) -> TurnBrief {
     TurnBrief {
-        prompt: operator_text(&brief.prompt),
+        prompt: match brief.client_type.as_deref() {
+            Some(JOBS_CLIENT) => marked_task(&brief.prompt).unwrap_or_default().to_owned(),
+            _ => operator_text(&brief.prompt),
+        },
         ..brief.clone()
     }
+}
+
+/// The client that sends jobs. Its prompt is mostly standing rules, the same in
+/// each job, with the task between two marks.
+const JOBS_CLIENT: &str = "factory";
+const TASK_MARKS: (&str, &str) = ("<!--task-->", "<!--/task-->");
+
+fn marked_task(prompt: &str) -> Option<&str> {
+    let (_, rest) = prompt.split_once(TASK_MARKS.0)?;
+    Some(rest.split_once(TASK_MARKS.1)?.0)
 }
 
 /// Spans other layers wrap around the operator's words, as (open, close).
@@ -1126,7 +715,7 @@ const LAYERED_SPANS: &[(&str, &str)] = &[
 const UNSAID_MARKER: &str = "<!--unsaid";
 
 /// Header of the block this consult itself renders.
-const CONSULT_MARKER: &str = "Longhouse consult (advisory";
+pub(crate) const CONSULT_MARKER: &str = "Longhouse consult (advisory";
 
 /// Layers that may follow a consult block; the block ends at the blank line
 /// before the first of them, else at its first blank line.
@@ -1169,100 +758,22 @@ pub fn operator_text(prompt: &str) -> String {
     text
 }
 
-/// Walk one root dir for skill files, parsing each into a [`SkillBrief`].
-///
-/// Missing dir → no-op. Unreadable/garbled file → skipped + logged, never fatal.
-/// We look for `skill.yaml` (spawner) and `SKILL.md` (codex); a repo `./skills`
-/// dir may hold either, so we accept both regardless of the declared source.
-fn scan_dir(dir: &Path, source: SkillSource, out: &mut Vec<SkillBrief>) {
-    if !dir.is_dir() {
-        // Absent root is the normal case (a machine may have only one library).
-        tracing::debug!(dir = %dir.display(), "longhouse skill root absent, skipping");
-        return;
-    }
-
-    for entry in WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| match e {
-            Ok(e) => Some(e),
-            Err(err) => {
-                tracing::debug!(error = %err, "skipping unreadable skill dir entry");
-                None
-            }
-        })
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let file_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        let parsed = match file_name {
-            "skill.yaml" | "skill.yml" => parse_skill_yaml(path),
-            "SKILL.md" => parse_skill_md(path),
-            _ => continue,
-        };
-
-        match parsed {
-            Some(brief) => out.push(SkillBrief { source, ..brief }),
-            None => {
-                tracing::warn!(path = %path.display(), "skipping malformed skill file");
-            }
-        }
-    }
-}
-
-/// Parse a spawner `skill.yaml`'s top-level `name` + `description` scalars.
-///
-/// Returns `None` if the file is unreadable, is not a YAML mapping, or has no
-/// usable `name` (a skill with no name is unusable).
-fn parse_skill_yaml(path: &Path) -> Option<SkillBrief> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let fields = frontmatter_fields(&text)?;
-    let name = fields.string("name").filter(|s| !s.is_empty())?;
-    let description = fields.string("description").unwrap_or_default();
-    Some(SkillBrief {
-        name,
-        description,
-        source_path: path.to_path_buf(),
-        // overwritten by scan_dir with the real source
-        source: SkillSource::Spawner,
-    })
-}
-
-/// Parse a codex `SKILL.md`'s YAML frontmatter `name` + `description`.
-///
-/// Frontmatter is the `---`-delimited block at the top of the file. Falls back
-/// to the first markdown `# Heading` for the name if frontmatter lacks one.
-fn parse_skill_md(path: &Path) -> Option<SkillBrief> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let frontmatter = extract_frontmatter(&text);
-
-    let frontmatter = frontmatter.as_deref().and_then(frontmatter_fields);
-    // Frontmatter `name`, else the first markdown heading. A frontmatter block
-    // that fails to parse as a mapping yields no fields, so the heading wins.
-    let name = frontmatter
-        .as_ref()
-        .and_then(|f| f.string("name"))
-        .filter(|s| !s.is_empty())
-        .or_else(|| first_md_heading(&text))?;
-
-    let description = frontmatter
-        .as_ref()
-        .and_then(|f| f.string("description"))
-        .unwrap_or_default();
-
-    Some(SkillBrief {
-        name,
-        description,
-        source_path: path.to_path_buf(),
-        // overwritten by scan_dir with the real source
-        source: SkillSource::Codex,
-    })
+/// The name and the description that a skill's file gives. Some files say `skill:`
+/// for `name:`, and Markdown without either has the name in its first heading.
+pub(crate) fn parse_manifest(text: &str, markdown: bool) -> Option<(String, String)> {
+    let header = match markdown {
+        true => extract_frontmatter(text),
+        false => Some(text.to_owned()),
+    };
+    let fields = header.as_deref().and_then(frontmatter_fields);
+    let field = |key| {
+        let value = fields.as_ref()?.string(key);
+        value.filter(|value| !value.is_empty())
+    };
+    let name = field("name").or_else(|| field("skill"));
+    let heading = || markdown.then(|| first_md_heading(text)).flatten();
+    let description = field("description").unwrap_or_default();
+    Some((name.or_else(heading)?, description))
 }
 
 /// Pull the `---`…`---` YAML frontmatter block out of a markdown doc, if present.
@@ -1779,465 +1290,54 @@ mod tests {
         fs::write(path, contents).unwrap();
     }
 
-    fn snapshot(name: &str, description: &str, id: usize) -> ProjectSkill {
-        ProjectSkill {
-            source: SkillSource::ProjectCodex,
-            source_path: PathBuf::from(format!("/project/{id}/SKILL.md")),
-            markdown: Ok(format!(
-                "---\nname: {name:?}\ndescription: {description:?}\n---"
-            )),
-        }
-    }
-
-    fn snapshot_roots(project: Vec<ProjectSkill>) -> SkillRoots {
-        SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: None,
-            project,
-        }
-    }
-
-    fn composed_indexes(native: Vec<SkillBrief>, roots: &SkillRoots) -> [SkillIndex; 2] {
-        let native = SkillIndex::from_briefs(native);
-        let mut cold = native.clone();
-        cold.add_project_skills(&roots.project);
-        let mut native_roots = roots.clone();
-        native_roots.project.clear();
-        index_cache().lock().unwrap().insert(
-            native_roots,
-            CacheEntry {
-                index: std::sync::Arc::new(native),
-                loaded_at: Instant::now(),
-            },
-        );
-        [cold, (*cached_index_for(roots)).clone()]
-    }
-
-    #[test]
-    fn project_metadata_is_strict_bounded_and_diagnostics_are_safe() {
-        let mut files = Vec::new();
-        for metadata in [
-            "name: 42\ndescription: valid",
-            "name: true\ndescription: valid",
-            "name: valid\ndescription: 42",
-            "name: valid\ndescription: false",
-            "name: []\ndescription: valid",
-            "name: valid\ndescription: {}",
-            "name: valid",
-            "name: ''\ndescription: valid",
-            "name: valid\ndescription: ' '",
-            "name: valid\ndescription: valid\nbroken: [",
-            "name: valid\nname: duplicate\ndescription: valid",
-            "name: \"bad\\nname\"\ndescription: valid",
-            "name: valid\ndescription: \"bad\\rdescription\"",
-        ] {
-            let mut file = snapshot("ignored", "ignored", files.len());
-            file.markdown = Ok(format!("---\n{metadata}\n---\n# Secret fallback"));
-            files.push(file);
-        }
-        for text in ["# Secret heading", "---\nname: valid\ndescription: valid"] {
-            let mut file = snapshot("ignored", "ignored", files.len());
-            file.markdown = Ok(text.into());
-            files.push(file);
-        }
-        files.push(snapshot(&"é".repeat(65), "valid", files.len()));
-        files.push(snapshot("valid", &"é".repeat(2049), files.len()));
-        let mut unreadable = snapshot("ignored", "ignored", files.len());
-        unreadable.markdown = Err("SECRET raw resolver error".into());
-        files.push(unreadable);
-        let index = SkillIndex::load_from(&snapshot_roots(files.clone()));
-        assert!(index.is_empty());
-        assert_eq!(index.diagnostics().len(), files.len());
-        for (diagnostic, file) in index.diagnostics().iter().zip(files) {
-            assert_eq!(diagnostic.source, file.source);
-            assert_eq!(diagnostic.source_path, file.source_path);
-            assert_eq!(
-                diagnostic.diagnostic,
-                "invalid SKILL.md metadata: expected bounded name and description strings"
-            );
-        }
-        let index = SkillIndex::load_from(&snapshot_roots(vec![
-            snapshot(&"é".repeat(64), &"é".repeat(2048), 0),
-            snapshot("Whitespace", "line one\n\tline two", 1),
-        ]));
-        assert_eq!(index.len(), 2);
-        assert!(index.diagnostics().is_empty());
-    }
-
-    #[test]
-    fn project_identity_is_exact_and_native_and_repo_win() {
-        let _guard = ttl_env_guard();
-        let tmp = TempDir::new().unwrap();
-        let native: Vec<_> = [
-            ("Native", SkillSource::Ocean),
-            ("Repo", SkillSource::Repo),
-            ("Native", SkillSource::Codex),
-            ("Repo", SkillSource::Spawner),
-            ("HomeCodex", SkillSource::Codex),
-            ("HomeSpawner", SkillSource::Spawner),
-            ("HomeBoth", SkillSource::Codex),
-            ("HomeBoth", SkillSource::Spawner),
-        ]
-        .into_iter()
-        .map(|(name, source)| SkillBrief {
-            source,
-            source_path: PathBuf::from(format!("/home/{source:?}/{name}")),
-            ..brief(name, "native description")
-        })
-        .collect();
-        let mut files: Vec<_> =
-            "Native Repo Duplicate Duplicate native Case case HomeCodex HomeSpawner HomeBoth"
-                .split_whitespace()
-                .enumerate()
-                .map(|(i, name)| snapshot(name, "project description", i))
-                .collect();
-        files[3].source = SkillSource::ProjectClaude;
-        files[6].source = SkillSource::ProjectOpenCode;
-        let mut roots = snapshot_roots(files.clone());
-        roots.ocean = Some(tmp.path().join("missing-native"));
-        for index in composed_indexes(native.clone(), &roots) {
-            assert_eq!(&index.skills()[..2], &native[..2]);
-            let names: Vec<_> = index.skills().iter().map(|s| s.name.as_str()).collect();
-            assert_eq!(names, ["Native", "Repo", "native", "Case", "case"]);
-            let rejected = native[4..]
-                .iter()
-                .map(|s| (s.source, &s.source_path))
-                .chain([2, 3, 7, 8, 9].map(|i| (files[i].source, &files[i].source_path)))
-                .collect::<Vec<_>>();
-            assert_eq!(index.diagnostics().len(), rejected.len());
-            for (diagnostic, file) in index.diagnostics().iter().zip(rejected) {
-                assert_eq!((diagnostic.source, &diagnostic.source_path), file);
-                assert_eq!(
-                    diagnostic.diagnostic,
-                    "ambiguous foreign skill name; no definition exposed"
-                );
-            }
-        }
-        roots.project = vec![snapshot("Replacement", "fresh metadata", 10)];
-        let replaced = cached_index_for(&roots);
-        assert_eq!(&replaced.skills()[..native.len()], &native);
-        assert!(replaced.diagnostics().is_empty());
-        roots.project.clear();
-        assert_eq!(cached_index_for(&roots).skills(), &native);
-    }
-
-    #[test]
-    fn combined_snapshot_ranking_and_warm_native_cache_refresh() {
-        let _guard = ttl_env_guard();
-        let tmp = TempDir::new().unwrap();
-        let native: Vec<_> = ["Alpha Tool", "Beta Tool", "Gamma Tool", "Delta Tool"]
-            .iter()
-            .map(|name| brief(name, "shared common guidance"))
-            .collect();
-        let project: Vec<_> = "Release Notes|Epsilon Tool|Zeta Tool|Eta Tool|Theta Tool"
-            .split('|')
-            .enumerate()
-            .map(|(i, name)| snapshot(name, "shared common guidance", i))
-            .collect();
-        let mut roots = snapshot_roots(project);
-        roots.ocean = Some(tmp.path().join("missing-native"));
-        for index in composed_indexes(native, &roots) {
-            assert_eq!(index.len(), 9);
-            let inspection = index.inspect(&TurnBrief::from_prompt("release shared notes"));
-            assert_eq!(inspection.selected_skills.len(), 1);
-            let selected = &inspection.selected_skills[0];
-            assert_eq!(selected.brief.name, "Release Notes");
-            assert_eq!(selected.matched_prompt_terms, ["release", "notes"]);
-            for prompt in ["shared common guidance", "release shared", "[folder-agent instructions]\nrelease notes\n[end folder-agent instructions]\nshared common guidance"] {
-                assert!(index.prepare(&TurnBrief::from_prompt(prompt)).skills.is_empty());
-            }
-        }
-        roots.project = vec![snapshot("Replacement", "fresh metadata", 9)];
-        let replaced = cached_index_for(&roots);
-        assert_eq!(replaced.len(), 5);
-        assert!(replaced.skills().iter().any(|s| s.name == "Replacement"));
-        assert!(!replaced.generic_terms.contains("shared"));
-        roots.project.clear();
-        let removed = cached_index_for(&roots);
-        assert_eq!(removed.len(), 4);
-        assert!(std::sync::Arc::ptr_eq(&removed, &cached_index_for(&roots)));
-    }
-
     // ---- loader tests ----
 
+    /// A long "when to use" is normally written as a YAML block scalar. Every kind
+    /// must surface its text, never the literal `>` / `|` indicator.
     #[test]
-    fn loads_spawner_yaml_and_codex_md() {
-        let tmp = TempDir::new().unwrap();
-        let spawner = tmp.path().join("spawner");
-        let codex = tmp.path().join("codex");
-
-        write(
-            &spawner,
-            "video/remotion/skill.yaml",
-            "id: remotion\nname: Remotion Video\nversion: 1.0.0\ndescription: Build programmatic videos in React with Remotion\nowns:\n  - video-rendering\n",
-        );
-        write(
-            &codex,
-            "pdf/SKILL.md",
-            "---\nname: \"pdf\"\ndescription: \"Use when reading, creating, or reviewing PDF files where layout matters.\"\n---\n\n# PDF Skill\n\nbody here\n",
-        );
-
-        let roots = SkillRoots {
-            ocean: None,
-            spawner: Some(spawner),
-            codex: Some(codex),
-            repo: None,
-            project: Vec::new(),
-        };
-        let index = SkillIndex::load_from(&roots);
-        assert_eq!(index.len(), 2, "both skills should parse");
-
-        let remotion = index
-            .skills()
-            .iter()
-            .find(|s| s.name == "Remotion Video")
-            .expect("spawner skill parsed");
-        assert_eq!(remotion.source, SkillSource::Spawner);
-        assert!(remotion.description.contains("programmatic videos"));
-
-        let pdf = index
-            .skills()
-            .iter()
-            .find(|s| s.name == "pdf")
-            .expect("codex skill parsed");
-        assert_eq!(pdf.source, SkillSource::Codex);
-        assert!(pdf.description.contains("PDF files"));
-    }
-
-    #[test]
-    fn missing_dir_yields_empty_no_error() {
-        let roots = SkillRoots {
-            ocean: Some(PathBuf::from("/nonexistent/ocean/skills/xyz")),
-            spawner: Some(PathBuf::from("/nonexistent/spawner/skills/xyz")),
-            codex: Some(PathBuf::from("/nonexistent/codex/skills/xyz")),
-            repo: Some(PathBuf::from("/nonexistent/repo/skills")),
-            project: Vec::new(),
-        };
-        let index = SkillIndex::load_from(&roots);
-        assert!(index.is_empty());
-    }
-
-    #[test]
-    fn malformed_file_is_skipped_not_fatal() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("spawner");
-
-        // Good skill.
-        write(
-            &root,
-            "good/skill.yaml",
-            "name: Good Skill\ndescription: a usable skill\n",
-        );
-        // Malformed: no `name` field at all → skipped.
-        write(&root, "bad/skill.yaml", "id: bad\nversion: 1.0.0\n");
-        // Garbage that is not even close to YAML → skipped, not a panic.
-        write(&root, "junk/skill.yaml", "\x00\x01 not yaml at all :::");
-
-        let roots = SkillRoots {
-            ocean: None,
-            spawner: Some(root),
-            codex: None,
-            repo: None,
-            project: Vec::new(),
-        };
-        let index = SkillIndex::load_from(&roots);
-        assert_eq!(index.len(), 1, "only the well-formed skill loads");
-        assert_eq!(index.skills()[0].name, "Good Skill");
-    }
-
-    #[test]
-    fn codex_falls_back_to_heading_when_frontmatter_lacks_name() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("codex");
-        write(
-            &root,
-            "thing/SKILL.md",
-            "---\ndescription: \"does a thing\"\n---\n\n# Thing Skill\n",
-        );
-        let roots = SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: Some(root),
-            repo: None,
-            project: Vec::new(),
-        };
-        let index = SkillIndex::load_from(&roots);
-        assert_eq!(index.len(), 1);
-        assert_eq!(index.skills()[0].name, "Thing Skill");
-    }
-
-    #[test]
-    fn repo_skills_dir_accepts_either_format() {
-        let tmp = TempDir::new().unwrap();
-        let cwd = tmp.path();
-        write(
-            cwd,
-            "skills/a/skill.yaml",
-            "name: Repo Yaml\ndescription: repo yaml skill\n",
-        );
-        write(
-            cwd,
-            "skills/b/SKILL.md",
-            "---\nname: \"Repo Md\"\ndescription: \"repo md skill\"\n---\n",
-        );
-        let roots = SkillRoots::for_cwd(cwd);
-        // Don't depend on the host's real ~/.spawner — only assert the repo ones.
-        let index = SkillIndex::load_from(&SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: roots.repo,
-            project: Vec::new(),
-        });
-        assert_eq!(index.len(), 2);
-        assert!(index.skills().iter().all(|s| s.source == SkillSource::Repo));
-    }
-
-    #[test]
-    fn ocean_root_accepts_either_format_and_scans_first() {
-        let tmp = TempDir::new().unwrap();
-        let ocean = tmp.path().join("ocean-skills");
-        let spawner = tmp.path().join("spawner");
-        write(
-            &ocean,
-            "deploys/skill.yaml",
-            "name: Ocean Yaml\ndescription: ocean yaml pack\n",
-        );
-        write(
-            &ocean,
-            "captions/SKILL.md",
-            "---\nname: \"Ocean Md\"\ndescription: \"ocean md pack\"\n---\n\n# Ocean Md\n",
-        );
-        write(
-            &spawner,
-            "video/skill.yaml",
-            "name: Foreign\ndescription: foreign library skill\n",
-        );
-        let index = SkillIndex::load_from(&SkillRoots {
-            ocean: Some(ocean),
-            spawner: Some(spawner),
-            codex: None,
-            repo: None,
-            project: Vec::new(),
-        });
-        assert_eq!(index.len(), 3);
-        // Ocean's native library leads the index; the foreign library follows.
-        assert!(
-            index.skills()[..2]
-                .iter()
-                .all(|s| s.source == SkillSource::Ocean),
-            "ocean packs must scan first, got {:?}",
-            index.skills().iter().map(|s| s.source).collect::<Vec<_>>()
-        );
-        assert_eq!(index.skills()[2].source, SkillSource::Spawner);
-    }
-
-    #[test]
-    fn ocean_root_is_the_override_or_in_the_config_folder() {
-        let config = || Some(PathBuf::from("/data/ocean"));
-        assert_eq!(
-            ocean_root_from(Some("/custom/packs".into()), config()),
-            Some(PathBuf::from("/custom/packs"))
-        );
-        for unset in [Some("".into()), None] {
-            assert_eq!(
-                ocean_root_from(unset, config()),
-                Some(PathBuf::from("/data/ocean/skills"))
-            );
+    fn a_manifest_gives_a_name_and_a_description() {
+        for (markdown, text, name, description) in [
+            (
+                false,
+                "name: Remotion Video\ndescription: >-\n  Build videos in React.\n  Use it for a clip.\n",
+                "Remotion Video",
+                "Build videos in React. Use it for a clip.",
+            ),
+            (
+                true,
+                "---\nname: \"pdf\"\ndescription: |\n  Use for PDF files\n  with a layout.\n---\n\n# PDF Skill\n",
+                "pdf",
+                "Use for PDF files\nwith a layout.\n",
+            ),
+            (
+                true,
+                "---\nname: sheets\ndescription: >+\n  Write formulas\nlicense: MIT\n---\n",
+                "sheets",
+                "Write formulas\n",
+            ),
+            // Another word for the name, which is worth less than the name itself.
+            (true, "---\nskill: ship\ndescription: Go\n---\n# Heading\n", "ship", "Go"),
+            (false, "skill: old\nname: new\n", "new", ""),
+            // The first heading, where the header gives no usable name.
+            (true, "intro\n\n# Heading Name\n\nbody\n", "Heading Name", ""),
+            (true, "---\nname: \"\"\ndescription: Kept\n---\n# Heading\n", "Heading", "Kept"),
+            (true, "---\nname: [a]\n---\n# Heading\n", "Heading", ""),
+            // A header with an error further down.
+            (true, "---\nname: partial\ndescription: kept\nbroken: [unclosed\n---\n# H\n", "partial", "kept"),
+        ] {
+            let expected = Some((name.to_owned(), description.to_owned()));
+            assert_eq!(parse_manifest(text, markdown), expected, "{text}");
         }
-    }
-
-    /// A long "when to use" is normally written as a YAML block scalar. Every
-    /// header kind the loader reads must surface the folded text, never the
-    /// literal `>` / `|` indicator.
-    #[test]
-    fn block_scalar_descriptions_load_as_their_text() {
-        let tmp = TempDir::new().unwrap();
-        let spawner = tmp.path().join("spawner");
-        let codex = tmp.path().join("codex");
-
-        // Folded, strip chomping: continuation lines join with a space.
-        write(
-            &spawner,
-            "video/remotion/skill.yaml",
-            "name: Remotion Video\ndescription: >-\n  Build programmatic videos in React with Remotion.\n  Use it when a turn asks for a rendered video.\n",
-        );
-        // Literal, clip chomping: newlines are kept.
-        write(
-            &codex,
-            "pdf/SKILL.md",
-            "---\nname: \"pdf\"\ndescription: |\n  Use when reading or reviewing PDF files\n  where layout matters.\n---\n\n# PDF Skill\n",
-        );
-        // Folded, keep chomping, with a key after the block.
-        write(
-            &codex,
-            "sheets/SKILL.md",
-            "---\nname: sheets\ndescription: >+\n  Write spreadsheet formulas\nlicense: MIT\n---\n\n# Sheets\n",
-        );
-
-        let index = SkillIndex::load_from(&SkillRoots {
-            ocean: None,
-            spawner: Some(spawner),
-            codex: Some(codex),
-            repo: None,
-            project: Vec::new(),
-        });
-        assert_eq!(index.len(), 3, "every block-scalar skill should parse");
-
-        let by_name = |name: &str| {
-            index
-                .skills()
-                .iter()
-                .find(|s| s.name == name)
-                .unwrap_or_else(|| panic!("{name} parsed"))
-        };
-        assert_eq!(
-            by_name("Remotion Video").description,
-            "Build programmatic videos in React with Remotion. Use it when a turn asks for a rendered video."
-        );
-        assert_eq!(
-            by_name("pdf").description,
-            "Use when reading or reviewing PDF files\nwhere layout matters.\n"
-        );
-        assert_eq!(
-            by_name("sheets").description,
-            "Write spreadsheet formulas\n"
-        );
-    }
-
-    /// The bug's user-visible symptom: a prompt matching only the folded
-    /// description must surface the skill, and the injected brief must carry
-    /// the "when to use" text.
-    #[test]
-    fn folded_description_is_scored_and_injected() {
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "skills/zorp/SKILL.md",
-            "---\nname: zorp\ndescription: >-\n  Build programmatic videos in React with Remotion\n  compositions when a turn asks for a rendered clip.\n---\n",
-        );
-        // A name with no overlap with the prompt: before the fix the
-        // description was the literal `>-`, so nothing could match.
-        // Don't depend on the host's real ~/.spawner — only the repo root.
-        let index = SkillIndex::load_from(&SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: Some(tmp.path().join("skills")),
-            project: Vec::new(),
-        });
-        // Description-only evidence selects through the role ranking (the
-        // per-turn consult additionally requires the prompt to name the skill).
-        let prep = index.rank_for_role(
-            &TurnBrief::from_prompt("help me render a programmatic video with remotion"),
-            DEFAULT_TOP_N,
-        );
-        assert_eq!(prep.skills.len(), 1, "folded description must be scored");
-        assert_eq!(prep.skills[0].name, "zorp");
-        assert!(prep.skills[0].description.contains("programmatic videos"));
-        assert!(!prep.skills[0].description.contains('>'));
+        for (markdown, text) in [
+            (true, "---\nname: \"\"\n---\nno heading\n"),
+            (true, ""),
+            (false, "description: d\n"),
+            (false, "# Heading\n"),
+            (false, "- a\n- b\n"),
+            (false, "\x00\x01 not yaml at all :::"),
+        ] {
+            assert_eq!(parse_manifest(text, markdown), None, "{text}");
+        }
     }
 
     /// Quoting, comments and escapes that worked under the hand-rolled reader
@@ -2380,34 +1480,6 @@ mod tests {
         .expect("header before a body error must survive a multi-byte name");
         assert_eq!(fields.string("name").as_deref(), Some(wide_name));
         assert_eq!(fields.string("description").as_deref(), Some("good"));
-
-        // Through the loader: the same file is indexed, with its real text.
-        // Only the spawner root is set, so the host's real libraries stay out.
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "creative/cultural-remix/skill.yaml",
-            concat!(
-                "name: Cultural Remix\n",
-                "description: |\n",
-                "  Expert in identifying and adapting to cultural moments.\n",
-                "patterns:\n",
-                "  - name: Lifecycle\n",
-                "  when_to_use: Evaluating any trend: yes, always\n",
-            ),
-        );
-        let index = SkillIndex::load_from(&SkillRoots {
-            ocean: None,
-            spawner: Some(tmp.path().to_path_buf()),
-            codex: None,
-            repo: None,
-            project: Vec::new(),
-        });
-        assert_eq!(index.len(), 1, "a body error must not drop the skill");
-        assert_eq!(
-            index.skills()[0].description,
-            "Expert in identifying and adapting to cultural moments.\n"
-        );
     }
 
     // ---- prepare / relevance tests ----
@@ -2599,7 +1671,6 @@ mod tests {
         assert_eq!(prep.skills[0].name, "Remotion Video");
         // SOPs always empty (no on-disk source). Workflows come from cwd;
         // this brief has no cwd so they're empty here too.
-        assert!(prep.sops.is_empty());
         assert!(prep.workflows.is_empty());
     }
 
@@ -2674,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn description_only_role_ranking_returns_skills_without_workflows_or_sops() {
+    fn description_only_role_ranking_returns_skills_without_workflows() {
         let tmp = TempDir::new().unwrap();
         write(
             tmp.path(),
@@ -2693,7 +1764,6 @@ mod tests {
         let role = index.rank_for_role(&turn, 1);
         assert_eq!(role.skills[0].name, "Release Helper");
         assert!(role.workflows.is_empty());
-        assert!(role.sops.is_empty());
     }
 
     #[test]
@@ -2830,151 +1900,6 @@ mod tests {
         );
     }
 
-    // ---- OCEAN-283: process-wide TTL cache ----
-
-    #[test]
-    fn cached_index_serves_without_rewalking_disk() {
-        // Warm the cache against an on-disk skill, then DELETE the skill dir. While
-        // the cache is fresh, a second `cached_index_for` must still return the
-        // skill — proving it served the cached copy and did NOT re-walk disk. Then
-        // bust the cache (TTL=0) and confirm the re-walk now sees the deletion.
-        let guard = ttl_env_guard();
-        clear_index_cache();
-
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path();
-        write(
-            repo,
-            "skills/zorp/skill.yaml",
-            "name: Zorptastic\ndescription: build a zorptastic widget\n",
-        );
-        let roots = SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: Some(repo.join("skills")),
-            project: Vec::new(),
-        };
-
-        // Default TTL (60s) → cache is live across calls.
-        std::env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS");
-        let first = cached_index_for(&roots);
-        assert_eq!(first.len(), 1, "warm load sees the planted skill");
-
-        // Remove the source from disk. A cache HIT must not notice.
-        fs::remove_dir_all(repo.join("skills")).unwrap();
-        let second = cached_index_for(&roots);
-        assert_eq!(
-            second.len(),
-            1,
-            "fresh cache must serve the skill WITHOUT re-walking disk (the dir is gone)"
-        );
-        assert!(
-            std::sync::Arc::ptr_eq(&first, &second),
-            "a cache hit returns the very same Arc, proving no reload happened"
-        );
-
-        // Now disable caching → the next call re-walks and sees the deletion.
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-        let third = cached_index_for(&roots);
-        assert_eq!(
-            third.len(),
-            0,
-            "with caching off, the re-walk sees the gone dir"
-        );
-
-        clear_index_cache();
-        drop(guard);
-    }
-
-    #[test]
-    fn cached_index_uses_the_default_roots_cache_entry() {
-        let guard = ttl_env_guard();
-        clear_index_cache();
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "60");
-
-        let a = cached_index();
-        let b = cached_index_for(&SkillRoots::default());
-        assert!(
-            std::sync::Arc::ptr_eq(&a, &b),
-            "cached_index must share the default-roots cache entry"
-        );
-
-        clear_index_cache();
-        let c = cached_index();
-        assert!(
-            !std::sync::Arc::ptr_eq(&a, &c),
-            "clearing the cache must force a fresh default-roots entry"
-        );
-
-        clear_index_cache();
-        drop(guard);
-    }
-
-    #[test]
-    fn ttl_zero_disables_cache_and_always_reloads() {
-        let guard = ttl_env_guard();
-        clear_index_cache();
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path();
-        write(
-            repo,
-            "skills/a/skill.yaml",
-            "name: Alpha\ndescription: alpha skill\n",
-        );
-        let roots = SkillRoots {
-            ocean: None,
-            spawner: None,
-            codex: None,
-            repo: Some(repo.join("skills")),
-            project: Vec::new(),
-        };
-
-        let a = cached_index_for(&roots);
-        let b = cached_index_for(&roots);
-        assert_eq!(a.len(), 1);
-        assert_eq!(b.len(), 1);
-        // Distinct Arcs: TTL=0 means each call loads a fresh index (no caching).
-        assert!(
-            !std::sync::Arc::ptr_eq(&a, &b),
-            "TTL=0 must not cache: each call is a fresh load"
-        );
-
-        drop(guard);
-    }
-
-    /// Serialize the `OCEAN_LONGHOUSE_SKILL_TTL_SECS` env mutation + the shared
-    /// process-wide cache across the cache tests (both are global).
-    fn ttl_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        static TTL_ENV_LOCK: Mutex<()> = Mutex::new(());
-        let g = TTL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS");
-        g
-    }
-
-    /// Smoke test against the operator's real `~/.spawner` / `~/.codex` skill
-    /// libraries. `#[ignore]`d so CI (which has no home skills) stays green; run
-    /// locally with `cargo test -p ocean-longhouse -- --ignored real_skill`.
-    #[test]
-    #[ignore = "depends on the host machine's real skill libraries"]
-    fn real_skill_libraries_parse() {
-        let index = SkillIndex::load();
-        // If the host has any libraries at all, they must parse to named briefs.
-        for s in index.skills() {
-            assert!(!s.name.is_empty(), "every brief has a name: {s:?}");
-        }
-        eprintln!("loaded {} real skills", index.len());
-        let prep = index.prepare(&TurnBrief::from_prompt(
-            "build a remotion video and post it to slack",
-        ));
-        eprintln!(
-            "top matches: {:?}",
-            prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
-        );
-    }
-
     // ---- OCEAN-338: WorkflowIndex loader ----
 
     /// Plant a workflow .md with YAML frontmatter under a tempdir's
@@ -3069,11 +1994,6 @@ mod tests {
             cwd: Some(tmp.path().to_string_lossy().into_owned()),
             ..Default::default()
         };
-        // Disable caching so the tempdir scan is always fresh.
-        let guard = ttl_env_guard();
-        clear_workflow_cache();
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
         let prep = skill_index.prepare(&brief);
 
         assert!(
@@ -3083,10 +2003,6 @@ mod tests {
             "planted workflow must surface in prep.workflows, got {:?}",
             prep.workflows.iter().map(|w| &w.name).collect::<Vec<_>>()
         );
-        assert!(prep.sops.is_empty(), "SOPs must remain empty");
-
-        clear_workflow_cache();
-        drop(guard);
     }
 
     /// `prepare()` with no cwd returns empty workflows (fail-open, not an error).
@@ -3102,10 +2018,6 @@ mod tests {
 
     #[test]
     fn inspection_has_exact_prepare_parity_and_deterministic_explanations() {
-        let guard = ttl_env_guard();
-        clear_workflow_cache();
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-
         let tmp = TempDir::new().unwrap();
         write(
             tmp.path(),
@@ -3154,9 +2066,6 @@ mod tests {
             serde_json::to_value(index.prepare_top_n(&turn, 1)).unwrap(),
             "inspection prep must remain serde-equivalent to ordinary prepare"
         );
-
-        clear_workflow_cache();
-        drop(guard);
     }
 
     #[test]
@@ -3191,42 +2100,6 @@ mod tests {
         });
         let parsed: ExplainedWorkflowMatch = serde_json::from_value(legacy_workflow).unwrap();
         assert!(!parsed.exact_name_phrase);
-    }
-
-    /// The workflow cache serves stale data on a cache hit and re-scans on TTL=0.
-    #[test]
-    fn workflow_cache_hit_avoids_disk_rescan() {
-        let guard = ttl_env_guard();
-        clear_workflow_cache();
-        std::env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS");
-
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "docs/orchestrator/workflows/wf.md",
-            "---\nname: cache-test-flow\ndescription: workflow for cache test\n---\n",
-        );
-        let roots = WorkflowRoots::for_cwd(tmp.path());
-
-        let first = cached_workflows_for(&roots);
-        assert_eq!(first.len(), 1, "warm load sees the planted workflow");
-
-        // Remove the source. A cache HIT must still serve it.
-        fs::remove_dir_all(tmp.path().join("docs")).unwrap();
-        let second = cached_workflows_for(&roots);
-        assert_eq!(second.len(), 1, "cache hit must serve without re-scanning");
-        assert!(
-            std::sync::Arc::ptr_eq(&first, &second),
-            "cache hit returns the same Arc"
-        );
-
-        // TTL=0 → re-scan sees the deletion.
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-        let third = cached_workflows_for(&roots);
-        assert_eq!(third.len(), 0, "TTL=0 re-scan sees the gone dir");
-
-        clear_workflow_cache();
-        drop(guard);
     }
 
     fn workflow_guard_brief(cwd: Option<&str>) -> TurnBrief {
@@ -3729,107 +2602,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_skill_yaml_reads_name_description_and_path() {
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "skill.yaml",
-            "name: deploy-thing\ndescription: Deploys the thing\n",
-        );
-        let path = tmp.path().join("skill.yaml");
-        let brief = parse_skill_yaml(&path).expect("yaml parses");
-        assert_eq!(brief.name, "deploy-thing");
-        assert_eq!(brief.description, "Deploys the thing");
-        assert_eq!(brief.source_path, path);
-    }
-
-    #[test]
-    fn parse_skill_yaml_defaults_description_to_empty() {
-        let tmp = TempDir::new().unwrap();
-        write(tmp.path(), "skill.yaml", "name: deploy-thing\n");
-        let brief = parse_skill_yaml(&tmp.path().join("skill.yaml")).unwrap();
-        assert_eq!(brief.name, "deploy-thing");
-        assert_eq!(brief.description, "");
-    }
-
-    #[test]
-    fn parse_skill_yaml_is_none_for_unusable_files() {
-        let tmp = TempDir::new().unwrap();
-        assert!(parse_skill_yaml(&tmp.path().join("missing.yaml")).is_none());
-
-        write(
-            tmp.path(),
-            "empty-name.yaml",
-            "name: \"\"\ndescription: d\n",
-        );
-        assert!(parse_skill_yaml(&tmp.path().join("empty-name.yaml")).is_none());
-
-        write(tmp.path(), "noname.yaml", "description: d\n");
-        assert!(parse_skill_yaml(&tmp.path().join("noname.yaml")).is_none());
-
-        write(tmp.path(), "list.yaml", "- a\n- b\n");
-        assert!(parse_skill_yaml(&tmp.path().join("list.yaml")).is_none());
-    }
-
-    #[test]
-    fn parse_skill_md_prefers_frontmatter_name_over_heading() {
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "SKILL.md",
-            "---\nname: fm-name\ndescription: Does things\n---\n# Heading Name\n",
-        );
-        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
-        assert_eq!(brief.name, "fm-name");
-        assert_eq!(brief.description, "Does things");
-        assert_eq!(brief.source_path, tmp.path().join("SKILL.md"));
-    }
-
-    #[test]
-    fn parse_skill_md_falls_back_to_heading_without_frontmatter() {
-        let tmp = TempDir::new().unwrap();
-        write(tmp.path(), "SKILL.md", "intro\n\n# Heading Name\n\nbody\n");
-        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
-        assert_eq!(brief.name, "Heading Name");
-        assert_eq!(brief.description, "");
-    }
-
-    #[test]
-    fn parse_skill_md_empty_frontmatter_name_uses_heading() {
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "SKILL.md",
-            "---\nname: \"\"\ndescription: Has desc\n---\n# Heading Name\n",
-        );
-        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
-        assert_eq!(brief.name, "Heading Name");
-        assert_eq!(brief.description, "Has desc");
-    }
-
-    #[test]
-    fn parse_skill_md_empty_name_without_heading_is_none() {
-        let tmp = TempDir::new().unwrap();
-        write(tmp.path(), "SKILL.md", "---\nname: \"\"\n---\nno heading\n");
-        assert!(parse_skill_md(&tmp.path().join("SKILL.md")).is_none());
-    }
-
-    #[test]
-    fn parse_skill_md_missing_description_defaults_to_empty() {
-        let tmp = TempDir::new().unwrap();
-        write(tmp.path(), "SKILL.md", "---\nname: only-name\n---\n");
-        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
-        assert_eq!(brief.name, "only-name");
-        assert_eq!(brief.description, "");
-    }
-
-    #[test]
-    fn parse_skill_md_missing_file_is_none() {
-        let tmp = TempDir::new().unwrap();
-        assert!(parse_skill_md(&tmp.path().join("SKILL.md")).is_none());
-    }
-
-    #[test]
     fn header_before_error_keeps_fields_above_broken_yaml() {
         let block = "name: good\ndescription: fine\nbroken: [unclosed\nother: x\n";
         assert!(serde_yaml_ng::from_str::<serde_json::Value>(block).is_err());
@@ -3844,19 +2616,6 @@ mod tests {
     fn header_before_error_is_none_when_nothing_above_the_error_parses() {
         assert!(header_before_error("broken: [unclosed\n", 1).is_none());
         assert!(header_before_error("", 5).is_none());
-    }
-
-    #[test]
-    fn parse_skill_md_recovers_header_from_broken_frontmatter() {
-        let tmp = TempDir::new().unwrap();
-        write(
-            tmp.path(),
-            "SKILL.md",
-            "---\nname: partial\ndescription: kept\nbroken: [unclosed\n---\n# Heading\n",
-        );
-        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
-        assert_eq!(brief.name, "partial");
-        assert_eq!(brief.description, "kept");
     }
 
     #[test]

@@ -568,9 +568,10 @@ fn convert_messages(
         match m {
             Message::User { content, .. } => {
                 // The chat templates of some open models (Gemma, Mistral Nemo)
-                // refuse a user message right after a tool result, and the
-                // server then fails the request. Any server that the operator
-                // chose can run one, so there a note joins the result.
+                // refuse a user message right after a tool result or another
+                // user message, and the server then fails the request. Any
+                // server that the operator chose can run one, so there a note
+                // joins the result, or the message that follows it.
                 let result = out
                     .last_mut()
                     .filter(|row| own_server && m.is_runtime_note() && row["role"] == "tool");
@@ -580,6 +581,16 @@ fn convert_messages(
                     result["content"] = json!(format!("{output}\n\n{note}"));
                     continue;
                 }
+                let follows_note = message_index
+                    .checked_sub(1)
+                    .is_some_and(|before| messages[before].is_runtime_note());
+                let note = out
+                    .pop_if(|row| own_server && follows_note && row["role"] == "user")
+                    .and_then(|row| {
+                        let note = row["content"].as_str()?;
+                        Some(Content::text(format!("{note}\n\n")))
+                    });
+                let content: Vec<_> = note.iter().chain(content).collect();
                 // If any image is present AND the model takes image parts, emit
                 // the content-array form so vision turns survive. Otherwise keep
                 // the text form: a text-only model rejects the image part with a
@@ -4315,6 +4326,56 @@ mod tests {
                 assert_eq!(body.contains("omitted"), !vision, "{provider} {vision}");
             }
         }
+    }
+
+    /// A turn begins with what the chat has missed, for example that a job has ended.
+    #[test]
+    fn a_runtime_note_before_a_prompt_joins_it_unless_the_provider_is_known() {
+        let sent = |provider: &str, prompt: Vec<Content>| {
+            let mut model = Model::openai_compat(provider, "m", "http://localhost/v1", 32_768, 512);
+            model.supports_images = true;
+            let context = Context {
+                messages: vec![
+                    Message::user_text("go"),
+                    assistant_row(provider, "m", vec![Content::text("done")]),
+                    Message::runtime_note("job 1 has ended."),
+                    Message::runtime_note("so has job 2."),
+                    Message::User {
+                        content: prompt,
+                        timestamp: 0,
+                    },
+                ],
+                ..Default::default()
+            };
+            let body = test_body(&model, &context, &StreamOptions::default());
+            let rows = body["messages"].as_array().unwrap()[2..].iter();
+            rows.map(|row| (row["role"].clone(), row["content"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let user = |content: Value| (json!("user"), content);
+        let (first, second) = (
+            "[Ocean runtime: job 1 has ended.]",
+            "[Ocean runtime: so has job 2.]",
+        );
+        let text = || vec![Content::text("next")];
+        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+            let joined = json!(format!("{first}\n\n{second}\n\nnext"));
+            assert_eq!(sent(provider, text()), [user(joined)], "{provider}");
+        }
+        assert_eq!(
+            sent("deepseek", text()),
+            [first, second, "next"].map(|text| user(json!(text)))
+        );
+        let picture = Content::Image {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        let rows = sent("ollama", vec![Content::text("look"), picture]);
+        assert_eq!(rows.len(), 1);
+        let parts = &rows[0].1;
+        assert_eq!(parts[0]["text"], format!("{first}\n\n{second}\n\n"));
+        assert_eq!(parts[1]["text"], "look");
+        assert_eq!(parts[2]["type"], "image_url");
     }
 
     #[test]

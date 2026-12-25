@@ -380,6 +380,13 @@ struct StaticHealthProjection {
     last_observed: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct ProjectScopeProjection {
+    id: Uuid,
+    name: String,
+    enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct ExtensionInspection {
     id: String,
@@ -404,6 +411,8 @@ struct ExtensionInspection {
     global_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     project_override: Option<bool>,
+    /// Each registered project with a setting of its own.
+    projects: Vec<ProjectScopeProjection>,
     enabled: bool,
     effective: bool,
     requested_capabilities: CapabilitySet,
@@ -2300,7 +2309,7 @@ fn inspect_extension(
     state: &LockedState,
     id: &str,
     project_id: Option<Uuid>,
-    registered_projects: &HashSet<Uuid>,
+    registered_projects: &HashMap<Uuid, String>,
     host_version: &Version,
 ) -> Option<ExtensionInspection> {
     let install = state
@@ -2449,12 +2458,18 @@ fn inspect_extension(
                 .map(|override_| override_.enabled)
         })
     });
-    if enabled_entry.is_some_and(|entry| {
-        entry
-            .projects
-            .iter()
-            .any(|override_| !registered_projects.contains(&override_.project_id))
-    }) {
+    let overrides = enabled_entry.map_or(&[][..], |entry| &entry.projects);
+    let projects: Vec<_> = overrides
+        .iter()
+        .filter_map(|override_| {
+            Some(ProjectScopeProjection {
+                id: override_.project_id,
+                name: registered_projects.get(&override_.project_id)?.clone(),
+                enabled: override_.enabled,
+            })
+        })
+        .collect();
+    if projects.len() < overrides.len() {
         diagnostics.push(ExtensionDiagnostic::warning(
             "stale_project_override",
             "enablement contains an override for an unregistered project and it was ignored",
@@ -2480,6 +2495,7 @@ fn inspect_extension(
         trusted,
         global_enabled,
         project_override,
+        projects,
         enabled,
         effective,
         requested_capabilities: requested,
@@ -2510,7 +2526,7 @@ enum LoadError {
 fn resolve_project_query(
     state: &AppState,
     query: &ExtensionStateQuery,
-) -> Result<(Option<Uuid>, HashSet<Uuid>), LoadError> {
+) -> Result<(Option<Uuid>, HashMap<Uuid, String>), LoadError> {
     let project_id = query
         .project_id
         .as_deref()
@@ -2521,8 +2537,11 @@ fn resolve_project_query(
         .runtime
         .list_projects()
         .map_err(|_| LoadError::ProjectRegistry)?;
-    let registered: HashSet<Uuid> = projects.into_iter().map(|project| project.id).collect();
-    if project_id.is_some_and(|id| !registered.contains(&id)) {
+    let registered: HashMap<Uuid, String> = projects
+        .into_iter()
+        .map(|project| (project.id, project.name))
+        .collect();
+    if project_id.is_some_and(|id| !registered.contains_key(&id)) {
         return Err(LoadError::ProjectNotFound);
     }
     Ok((project_id, registered))
@@ -3087,7 +3106,7 @@ env = ["EXAMPLE_ENV"]
             &state,
             ID,
             None,
-            &HashSet::new(),
+            &HashMap::new(),
             &Version::parse("0.1.0").unwrap(),
         )
         .unwrap()
@@ -3926,11 +3945,17 @@ env = ["EXAMPLE_ENV"]
             &state,
             ID,
             Some(project),
-            &HashSet::from([project]),
+            &HashMap::from([(project, "Notes".into())]),
             &Version::parse("0.1.0").unwrap(),
         )
         .unwrap();
         assert_eq!(inspection.project_override, Some(true));
+        let expected = ProjectScopeProjection {
+            id: project,
+            name: "Notes".into(),
+            enabled: true,
+        };
+        assert_eq!(inspection.projects, [expected]);
         assert!(inspection.enabled);
         assert!(!inspection.trusted);
         assert!(!inspection.effective);
@@ -3954,6 +3979,7 @@ env = ["EXAMPLE_ENV"]
         );
         let inspection = inspect_fixture(&fixture);
         assert!(!inspection.enabled);
+        assert_eq!(inspection.projects, []);
         assert!(inspection
             .diagnostics
             .iter()
@@ -4670,6 +4696,17 @@ env = ["EXAMPLE_ENV"]
             assert_eq!(row["runtime"], json!([]));
         }
 
+        // The screens of the clients read it too.
+        let read = ocean_core::extensions::read_extensions(200, &body.to_string()).unwrap();
+        assert_eq!(read[0].title(), "Phase One");
+        assert_eq!(read[0].enabled_in(), "everywhere");
+        let view = read[0].view();
+        assert_eq!(
+            view.state,
+            ocean_core::extensions::ExtensionState::NotRunning
+        );
+        assert_eq!(view.command, "ocean extension inspect example.a");
+
         let (status, body) = route_json(app.clone(), "/v1/extensions?project_id=nope").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_project_id");
@@ -4688,6 +4725,47 @@ env = ["EXAMPLE_ENV"]
             json!({"ok": true, "state_revision": 0, "extensions": []})
         );
         assert!(!empty.path().join("extensions").exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_screens_have_words_for_every_reason() {
+        use crate::extension_service::RuntimeReason::{self, *};
+        use ocean_core::extensions::read_extensions;
+
+        let told = |reason: Option<RuntimeReason>| {
+            let row = json!({
+                "extension": {
+                    "id": ID, "installed": true, "artifact_verified": true,
+                    "manifest_valid": true, "compatible": true, "trusted": true,
+                    "global_enabled": true, "projects": [],
+                    "resources": {"services": [{"id": "bridge"}]},
+                },
+                "runtime": [{"service_id": "bridge", "state": "unhealthy", "reason": reason}],
+            });
+            let body = json!({ "extensions": [row] }).to_string();
+            read_extensions(200, &body).unwrap()[0].view().reason
+        };
+        let without_words = told(None);
+        for reason in [
+            EnvironmentMissing,
+            SecretMissing,
+            InvalidEnvironment,
+            RootUnavailable,
+            SpawnFailed,
+            StartupTimeout,
+            ProtocolViolation,
+            PingTimeout,
+            UnexpectedExit,
+            Shutdown,
+            CleanupFailed,
+            ExternalUnavailable,
+            ConfigurationMissing,
+            RateLimited,
+            UnsupportedPlatform,
+        ] {
+            assert_ne!(told(Some(reason)), without_words, "{reason:?}");
+        }
     }
 
     #[tokio::test]

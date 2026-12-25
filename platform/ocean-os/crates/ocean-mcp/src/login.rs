@@ -15,6 +15,7 @@
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::transport::read_http_body;
 
@@ -42,6 +43,17 @@ const RENEWAL_WAIT: Duration = Duration::from_secs(60);
 /// A login counts as expired this long before it does, for the way to the server.
 const EXPIRY_MARGIN_MS: i64 = 30_000;
 
+/// The renewals under way.
+static RENEWALS: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+/// At shutdown, let the renewals under way save their logins, for at most `wait`.
+pub async fn finish_login_renewals(wait: Duration) {
+    RENEWALS.close();
+    if tokio::time::timeout(wait, RENEWALS.wait()).await.is_err() {
+        tracing::warn!("exiting while the login of a tool server is still renewed");
+    }
+}
+
 /// All logins of tool servers.
 #[derive(Clone)]
 pub struct Logins {
@@ -53,6 +65,12 @@ impl Logins {
         Self {
             file: config_dir.join(FILE_NAME),
         }
+    }
+
+    /// Whether two spellings of an address share one login.
+    pub fn are_one(&self, address: &str, other: &str) -> bool {
+        let place = |address: &str| Some(self.place(&address.trim().parse().ok()?).address);
+        place(address).is_some_and(|address| Some(address) == place(other))
     }
 
     /// The login for the server at `address`, if there is one now.
@@ -153,8 +171,10 @@ impl Login {
     pub(crate) async fn renew(&self, used: Grant) -> Result<Option<Grant>> {
         let login = self.clone();
         // On a task of its own, since most sign-in servers take a refresh token
-        // only once: a caller that goes away must not lose the new one.
-        tokio::spawn(async move { login.renew_now(used).await })
+        // only once: a caller that goes away must not lose the new one, nor must
+        // the end of the daemon.
+        RENEWALS
+            .spawn(async move { login.renew_now(used).await })
             .await?
             .context(
                 "the login of this tool server could not be renewed (sign in again if that goes on)",

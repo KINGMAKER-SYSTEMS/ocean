@@ -609,13 +609,17 @@ const COOKIE: (&str, &str) = ("cookie", "session=fixture");
 
 pub(super) fn daemon(folder: &TempDir) -> (AppState, Router) {
     let state = crate::tests::fake_convene_state(folder);
-    let app = crate::app_router(
+    let app = app_of(&state);
+    (state, app)
+}
+
+pub(super) fn app_of(state: &AppState) -> Router {
+    crate::app_router(
         crate::BrowserOrigins::default(),
         crate::AllowedHosts::default(),
         true,
     )
-    .with_state(state.clone());
-    (state, app)
+    .with_state(state.clone())
 }
 
 pub(super) async fn send(
@@ -707,7 +711,13 @@ async fn a_window_ends_only_its_own_code() {
 
 /// Everything the daemon logs on this thread.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    pub(super) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -817,7 +827,7 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(answer["error"], "device_list_unreadable");
 
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let log = log.text();
     assert!(log.contains("/v1/devices") && log.contains("device_list_unreadable"));
     let number = knock.number.to_string();
     let told_number = log

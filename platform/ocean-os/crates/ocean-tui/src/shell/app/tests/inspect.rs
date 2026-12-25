@@ -30,7 +30,10 @@ async fn each_command_asks_the_daemon_for_its_own_part() {
 
     assert_eq!(client.session_context(id).await, Ok(None));
     assert_eq!(client.session_diff(id).await.unwrap().root, "/w");
-    assert_eq!(client.rules("/w").await.unwrap()[0].path, "/w/AGENTS.md");
+    assert_eq!(
+        client.rules("/w").await.unwrap().files[0].path,
+        "/w/AGENTS.md"
+    );
     assert_eq!(client.lsp("/w").await.unwrap()[0].name, "gopls");
     let written = client.write_handoff(id, Some("then ship".into())).await;
     assert_eq!(written.unwrap().path, "/w/h.handoff.md");
@@ -57,6 +60,41 @@ async fn each_command_asks_the_daemon_for_its_own_part() {
         requests,
         expected.map(|(line, body)| (format!("{line} HTTP/1.1"), body))
     );
+}
+
+#[tokio::test]
+async fn jobs_are_listed_and_stopped_one_by_one_or_all_at_once() {
+    let id = id(33);
+    let job = json!({
+        "job": 12, "command": "make", "state": "running", "exit": null,
+        "background": true, "started_ms": 5, "finished_ms": null,
+    });
+    let answers = [
+        json!({"jobs": [job]}),
+        json!({"job": {"state": "stopped"}}),
+        json!({"messages": [{}, {}]}),
+        json!({"messages": []}),
+    ];
+    let answers = answers.map(|body| ("200 OK", body.to_string()));
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
+    assert_eq!(client.jobs(id).await.unwrap()[0].job, 12);
+    let mut said = Vec::new();
+    for number in [Some(12), None, None] {
+        said.push(client.stop_jobs(id, number).await.unwrap());
+    }
+    let two = "stopped 2 commands in the background";
+    assert_eq!(said, ["job 12: stopped", two, "nothing is running"]);
+    let all = (
+        "POST /v1/messages/cancel HTTP/1.1".to_owned(),
+        json!({ "session_id": id }),
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests[0].0,
+        format!("GET /v1/jobs?session_id={id} HTTP/1.1")
+    );
+    assert_eq!(requests[1].0, "POST /v1/jobs/12/stop HTTP/1.1");
+    assert_eq!(requests[2..], [all.clone(), all]);
 }
 
 #[tokio::test]
@@ -99,6 +137,8 @@ async fn only_the_session_commands_need_a_session() {
     for (topic, needs_session) in [
         (Topic::Context, true),
         (Topic::Changes, true),
+        (Topic::Extensions, false),
+        (Topic::Jobs, true),
         (Topic::Rules, false),
         (Topic::LanguageServers, false),
     ] {
@@ -134,6 +174,62 @@ async fn the_panel_shows_the_daemons_answer_or_its_refusal() {
     assert!(shown.contains("no servers today"), "{shown}");
     assert!(!shown.contains("loading…"), "{shown}");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn extensions_are_only_read_and_a_missing_list_says_why() {
+    let listed = json!({"ok": true, "state_revision": 7, "extensions": [{
+        "extension": {
+            "id": "example.a", "installed": true, "digest": "sha256:ab",
+            "artifact_verified": true, "manifest_valid": true, "compatible": true,
+            "trusted": true, "global_enabled": false, "projects": [],
+            "resources": {"services": []},
+        },
+        "runtime": [],
+    }]});
+    let busy = json!({"ok": false, "error": "extension_state_busy", "retryable": true});
+    let cases = [
+        ("200 OK", listed.to_string(), "trusted but off"),
+        (
+            "503 Service Unavailable",
+            busy.to_string(),
+            "Being changed, try again",
+        ),
+        (
+            "404 Not Found",
+            String::new(),
+            "This daemon does not support extension listing",
+        ),
+    ];
+    let answers = cases.clone().map(|(status, body, _)| (status, body));
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
+    let mut app = offline_app();
+    let offline = std::mem::replace(&mut app.client, client);
+    for (_, _, expected) in cases {
+        app.dispatch(Action::Inspect(Topic::Extensions));
+        settle(&mut app).await;
+        let shown = render_app_to_string(&mut app, 140, 30);
+        assert!(shown.contains("EXTENSIONS"), "{shown}");
+        assert!(shown.contains(expected), "{shown}");
+        // Enter closes it and copies the command, where there is one.
+        app.on_crossterm(key_event(KeyCode::Enter));
+        assert!(app.inspect.is_none());
+        let copied = matches!(
+            app.actions_rx.try_recv(),
+            Ok(Action::CopyToClipboard(command)) if command == "ocean extension enable example.a"
+        );
+        assert_eq!(copied, expected == "trusted but off");
+    }
+    let requests = server.await.unwrap();
+    let read = ("GET /v1/extensions HTTP/1.1".to_string(), Value::Null);
+    assert_eq!(requests, vec![read; 3]);
+    assert_eq!(app.chat.composer_text(), "");
+
+    app.client = offline;
+    app.dispatch(Action::Inspect(Topic::Extensions));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 140, 30);
+    assert!(shown.contains("could not reach daemon"), "{shown}");
 }
 
 #[tokio::test]
@@ -252,4 +348,53 @@ async fn a_new_chat_continues_from_the_newest_handover() {
     app.session_id = Some(id(2));
     app.dispatch(finished(None, "", Ok(Some(handover()))));
     assert_eq!(app.chat.composer_text(), "");
+}
+
+/// `y` sends what the panel shows, with the owner's key, and shows the rules
+/// again. Any other time it does nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_rules_panel_trusts_the_project_it_shows() {
+    let skills = json!({"root": "/w", "count": 6, "sources": ["claude"]});
+    let answers = [
+        json!({"files": [], "untrusted_skills": skills}),
+        json!({"ok": true}),
+        json!({"files": []}),
+    ];
+    let answers = answers.map(|body| ("200 OK", body.to_string()));
+    let (mut client, server) = prepared_daemon(answers.to_vec()).await;
+    let key = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(key.path(), "test-operator-key").unwrap();
+    client.owner_key = key.path().to_owned();
+    let mut app = offline_app();
+    app.client = client;
+    app.workspace_root = "/w".into();
+
+    app.dispatch(Action::Inspect(Topic::Rules));
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(
+        shown.contains("Trust this project's 6 skills? y"),
+        "{shown}"
+    );
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    settle(&mut app).await;
+    let shown = render_app_to_string(&mut app, 100, 30);
+    assert!(shown.contains("No instruction files"), "{shown}");
+    assert!(!shown.contains("Trust this"), "{shown}");
+    app.on_crossterm(key_event(KeyCode::Char('y')));
+    assert!(app.inspect.is_some());
+
+    let requests = server.await.unwrap();
+    let rules = "GET /v1/agent/rules?cwd=%2Fw&client_type=tui HTTP/1.1".to_string();
+    let trust = json!({"root": "/w", "sources": ["claude"]});
+    assert_eq!(
+        requests,
+        [
+            (rules.clone(), Value::Null),
+            ("POST /v1/agent/rules/trust HTTP/1.1".into(), trust),
+            (rules, Value::Null),
+        ]
+    );
 }

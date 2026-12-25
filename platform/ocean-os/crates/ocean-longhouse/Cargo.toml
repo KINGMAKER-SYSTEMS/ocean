@@ -27,6 +27,8 @@ ocean-providers = { path = "../ocean-providers" }
 # agents as tools (LonghouseProvider). We depend UP on ocean-runtime; it never
 # depends back on us, so there is no cycle — same posture as ocean-mcp.
 ocean-runtime = { path = "../ocean-runtime" }
+# The skill and workflow lists that subagent specs are assembled from.
+ocean-skills.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
@@ -39,14 +41,6 @@ uuid.workspace = true
 axum.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
-# Recursive directory scan for the skill index loader (prepare.rs). Already in
-# the dependency tree transitively; pinned here as a direct, intentional dep.
-walkdir = "2"
-# Real YAML for skill/workflow frontmatter (prepare.rs). Block scalars
-# (`description: >-`, the usual form for long descriptions) must load as their
-# text, not the literal `>-`. Already in the workspace lockfile via
-# ocean-context; pinned here as a direct, intentional dep.
-serde_yaml_ng.workspace = true
 # Durable storage for the escrow trio's persisted TitleRegistry (OCEAN-246).
 # Same `rusqlite` (bundled) backend, sync + Mutex-guardable, hermetic (no system
 # libsqlite3) as `ocean-store`'s SqliteRoomStore — we mirror that pattern rather

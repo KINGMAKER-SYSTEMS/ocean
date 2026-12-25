@@ -13,7 +13,9 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ocean_mcp::{Logins, McpServerConfig, McpServers, SignInPage, SignInState};
+use ocean_mcp::{
+    finish_login_renewals, Logins, McpServerConfig, McpServers, SignInPage, SignInState,
+};
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use reqwest::Url;
 use serde_json::{json, Value};
@@ -553,10 +555,14 @@ async fn a_renewed_login_is_saved_when_the_call_that_needed_it_is_stopped() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
+    let old = ocean.saved();
     tokio::select! {
         result = ocean.call() => panic!("not stopped: {result:?}"),
         _ = asked => {}
     }
+    // The end of the daemon waits for it.
+    finish_login_renewals(LIMIT).await;
+    assert_ne!(ocean.saved(), old);
     assert_eq!(ocean.call().await.unwrap(), "ran");
     assert_eq!(fake.refreshes(), 1);
 }

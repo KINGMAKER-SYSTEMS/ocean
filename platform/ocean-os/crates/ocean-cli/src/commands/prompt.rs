@@ -1,20 +1,27 @@
 //! `ocean prompt`: one turn, with its permission questions answered here.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
+    future::Future,
     io::{IsTerminal, Write},
+    pin::pin,
+    time::Duration,
 };
 
 use anyhow::Context;
 use clap::ValueEnum;
+use ocean_agent_sdk::{AgentSessionId, AgentTurnId, AgentTurnRequest, OnRestart};
 use ocean_core::{
-    permission_answer, permission_details, EventEnvelope, OceanEvent, PermissionControlResponse,
-    PermissionDecision, PermissionDecisionRequest, PermissionDetail, PromptRequest, PromptResponse,
+    permission_details, PermissionControlResponse, PermissionDecision, PermissionDecisionRequest,
+    PermissionDetail, PermissionId, SessionDetail,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::{resolve_cwd, Daemon};
+use crate::{
+    once::{self, Message, TurnResult},
+    resolve_cwd, Daemon,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -41,103 +48,196 @@ pub(crate) async fn run(daemon: &Daemon<'_>, args: Args) -> anyhow::Result<()> {
         permission_mode,
         max_turns,
     } = args;
-    let Daemon { client, base, .. } = daemon;
     let prompt = prompt.join(" ");
     anyhow::ensure!(!prompt.trim().is_empty(), "prompt required");
-
-    // CLI mints the turn's request_id so the permission bridge knows
-    // exactly which `PermissionRequest`s on the global control feed are
-    // ours — no need to wait for a `TurnStarted` to learn it.
-    let request_id = uuid::Uuid::new_v4();
-    // OCEAN-185 (P0): mint the per-turn permission secret. It rides the
-    // turn body and is replayed on every decision POST; the daemon binds
-    // the gate to it and never broadcasts it on /v1/events, so a localhost
-    // page that sniffs the permission_id can't approve our gated tools.
-    let decision_token = ocean_core::mint_decision_token();
     let mode = permission_mode
         .or(yolo.then_some(PermissionMode::Allow))
         .or_else(permission_mode_from_env)
         .unwrap_or_default();
-    // A question goes to stderr and its answer comes from stdin. Unless
-    // both are a terminal (piped/CI) nobody can see and answer it, so it
-    // falls back to the policy default (DENY unless --yolo or an allow
-    // mode was given).
-    let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
-    // Subscribe to the control event stream BEFORE submitting the turn so
-    // a gated tool call's PermissionRequest is never missed while
-    // /v1/prompt blocks. `--yolo` needs it too: the daemon still asks
-    // about a call that needs a person.
-    let bridge = match client
-        .get(format!("{base}/v1/events"))
-        .header("Accept", "text/event-stream")
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-    {
-        Ok(response) => Some(tokio::spawn(permission_bridge(
-            client.clone(),
-            (*base).to_owned(),
-            decision_token.clone(),
-            mode,
-            is_tty,
-            TurnEvents {
-                response,
-                buffer: Vec::new(),
-                request_id,
-            },
-        ))),
-        Err(err) => {
-            eprintln!(
-                "[ocean-rs] warning: could not subscribe to permission events ({err}); gated tool calls may hang"
-            );
-            None
+    let id = AgentTurnId::new_v4();
+    // OCEAN-185 (P0): the per-turn permission secret. It rides the turn body and
+    // is replayed on every decision POST; the daemon binds the gate to it and never
+    // broadcasts it on /v1/events, so a localhost page that sniffs the
+    // permission_id can't approve our gated tools.
+    let decision_token = ocean_core::mint_decision_token();
+    let request = AgentTurnRequest {
+        // Named here, so that a restart can start a turn whose session is not
+        // there yet.
+        session_id: Some(AgentSessionId::new_v4()),
+        create_if_missing: true,
+        message_id: Some(id),
+        on_restart: Some(OnRestart::Resume),
+        prompt,
+        max_turns,
+        cwd: resolve_cwd(daemon.project),
+        client_type: Some("cli".into()),
+        decision_token: Some(decision_token.clone()),
+        ..Default::default()
+    };
+    let approvals = Approvals {
+        daemon,
+        decision_token,
+        mode,
+        // A question goes to stderr and its answer comes from stdin. Unless
+        // both are a terminal (piped/CI) nobody can see and answer it, so it
+        // falls back to the policy default (DENY unless --yolo or an allow
+        // mode was given).
+        is_tty: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+    };
+    let message = tokio::select! {
+        message = run_turn(daemon, &request, id, &approvals) => message?,
+        code = told_to_stop() => {
+            cancel(daemon, id).await;
+            std::process::exit(code);
         }
     };
 
-    let req = PromptRequest {
-        request_id: Some(request_id),
-        prompt,
-        images: None,
-        session_id: None,
-        create_if_missing: true,
-        max_turns,
-        yolo,
-        cwd: resolve_cwd(daemon.project),
-        project_id: None,
-        client_type: Some("cli".into()),
-        // OCEAN-185: bind this turn's permission gate to us. Sent even
-        // under yolo (harmless — no gate fires); required when gated.
-        decision_token: Some(decision_token.clone()),
+    let session = once::session(&daemon.client, daemon.base, message.session_id).await;
+    if let Err(error) = &session {
+        if message.is_cut() {
+            eprintln!(
+                "[ocean-rs] the whole text is in session {}, which cannot be read: {error}",
+                message.session_id
+            );
+        }
+    }
+    let session = session.ok();
+    let mut ended = Ended::of(&message, session.as_ref());
+    eprint!("{}", ended.steps);
+    if message.went_on_unapproved(session.as_ref()) {
+        eprintln!("[ocean-rs] {UNAPPROVED}");
+        // A script that allowed these calls counts on them.
+        if mode == PermissionMode::Allow {
+            ended.failure.get_or_insert_with(|| UNAPPROVED.into());
+        }
+    }
+    print!("{}", ended.text);
+    eprintln!("{}", usage_footer(&ended));
+    // Print output above before failing so it isn't lost.
+    ended.check()
+}
+
+const UNAPPROVED: &str = "a restart of Ocean interrupted the turn, and calls that needed an \
+                          approval after that were denied. Check what is left to do";
+
+/// Start the turn and follow it to its end.
+async fn run_turn(
+    daemon: &Daemon<'_>,
+    request: &AgentTurnRequest,
+    id: AgentTurnId,
+    approvals: &Approvals<'_>,
+) -> anyhow::Result<Message> {
+    let on_retry = |attempt, total| {
+        eprintln!("[ocean-rs] no answer from Ocean, trying again ({attempt} of {total})");
     };
-    let res: anyhow::Result<PromptResponse> = async {
-        let response = client
-            .post(format!("{base}/v1/prompt"))
-            .json(&req)
-            .send()
-            .await?;
-        let status = response.status();
-        response
-            .json()
-            .await
-            .with_context(|| format!("invalid prompt response (HTTP {status})"))
-    }
-    .await;
+    once::send(&daemon.client, daemon.base, request, on_retry).await?;
+    approvals.follow(id).await
+}
 
-    // The turn returned (or failed): tear the bridge down regardless.
-    if let Some(handle) = bridge {
-        handle.abort();
+/// Wait for a signal that ends a command, and return its exit code. One that the
+/// command was started to ignore, as `nohup` does, stays ignored.
+async fn told_to_stop() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let wait_for = async |kind: SignalKind| {
+            if !is_ignored(kind) {
+                if let Ok(mut signals) = signal(kind) {
+                    signals.recv().await;
+                    return 128 + kind.as_raw_value();
+                }
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            code = wait_for(SignalKind::interrupt()) => code,
+            code = wait_for(SignalKind::terminate()) => code,
+            code = wait_for(SignalKind::hangup()) => code,
+        }
     }
-    let res = res?;
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        130
+    }
+}
 
-    if !res.stderr.trim().is_empty() {
-        eprintln!("{}", res.stderr.trim_end());
+#[cfg(unix)]
+fn is_ignored(kind: tokio::signal::unix::SignalKind) -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: without a new action the call changes nothing, and it fills
+    // `action` when it succeeds.
+    unsafe {
+        libc::sigaction(kind.as_raw_value(), std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
     }
-    print!("{}", res.stdout);
-    eprintln!("{}", usage_footer(&res));
-    // Print output above before failing so it isn't lost when ok:false.
-    check_response(&res)?;
-    Ok(())
+}
+
+/// Nobody waits for the turn any more, so it ends too.
+async fn cancel(daemon: &Daemon<'_>, id: AgentTurnId) {
+    let cancel = daemon
+        .client
+        .post(format!("{}/v1/requests/{id}/cancel", daemon.base))
+        .timeout(Duration::from_secs(5));
+    if let Err(error) = cancel.send().await {
+        eprintln!("[ocean-rs] the turn {id} may still run, Ocean could not be told: {error}");
+    }
+}
+
+/// How the turn ended, as the command prints it.
+#[derive(Default)]
+struct Ended {
+    /// The tools that ran, one line for each start and end.
+    steps: String,
+    text: String,
+    result: TurnResult,
+    failure: Option<String>,
+}
+
+impl Ended {
+    /// The session was made for this turn, so all its steps belong to it.
+    fn of(message: &Message, session: Option<&SessionDetail>) -> Self {
+        let mut ended = Self::default();
+        if let Some(result) = &message.result {
+            ended.text = result.text.clone();
+            ended.result = result.clone();
+        } else {
+            let why = message.reason.as_ref().unwrap_or(&message.state);
+            ended.result.stop_reason = why.clone();
+        }
+        if message.state != "done" {
+            let error = message.result.as_ref().and_then(|it| it.error.clone());
+            let error = error.or_else(|| message.reason.clone());
+            ended.failure = Some(error.unwrap_or_else(|| message.state.clone()));
+        }
+        let Some(session) = session else {
+            return ended;
+        };
+        for step in &session.tool_context {
+            let name = &step.tool_name;
+            ended.steps += &match (&step.arguments, step.is_error) {
+                (Some(args), _) => format!("→ {name}({args})\n"),
+                (None, Some(true)) => format!("← {name} error\n"),
+                (None, _) => format!("← {name} ok\n"),
+            };
+        }
+        let whole = message.text_in(session);
+        // A long session can have lost its beginning.
+        if message.is_cut() && whole.len() > ended.text.len() {
+            ended.text = whole;
+        }
+        ended
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        match &self.failure {
+            Some(why) => anyhow::bail!("daemon reported error: {why}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// How the CLI answers a daemon `PermissionRequest`. No mode allows a call that
@@ -202,20 +302,18 @@ fn resolve_permission(
 /// Mirrors the existing `[ocean-rs: ...]` style and always reports token
 /// usage so operators have cost visibility (zeros included when the provider
 /// reported none).
-fn usage_footer(res: &PromptResponse) -> String {
-    let u = &res.usage;
+fn usage_footer(ended: &Ended) -> String {
+    let ok = ended.failure.is_none();
+    let TurnResult {
+        wall_ms,
+        stop_reason,
+        usage: u,
+        ..
+    } = &ended.result;
     format!(
-        "\n[ocean-rs: ok={} wall={}ms code={} stop_reason={} rss=daemon tokens: in={} out={} cache_read={} cache_write={} total={}]",
-        res.ok, res.wall_ms, res.code.unwrap_or(if res.ok { 0 } else { 1 }), res.stop_reason, u.input, u.output, u.cache_read, u.cache_write, u.total_tokens
+        "\n[ocean-rs: ok={ok} wall={wall_ms}ms code={} stop_reason={stop_reason} rss=daemon tokens: in={} out={} cache_read={} cache_write={} total={}]",
+        i32::from(!ok), u.input, u.output, u.cache_read, u.cache_write, u.total_tokens
     )
-}
-
-/// Decide the process exit semantics for a prompt response: a daemon that
-/// returns HTTP 200 with `ok:false` is still a failed turn, so surface it as an
-/// error (the caller prints stdout first so output isn't lost).
-fn check_response(res: &PromptResponse) -> anyhow::Result<()> {
-    anyhow::ensure!(res.ok, "daemon reported error: {}", res.stderr.trim());
-    Ok(())
 }
 
 /// POST a decision to the daemon's `/v1/permissions/{id}/decision` endpoint,
@@ -246,7 +344,7 @@ async fn post_decision(
 
 /// A call that waits for the operator's answer.
 struct Question {
-    permission_id: uuid::Uuid,
+    permission_id: PermissionId,
     tool: String,
     text: String,
     person_required: bool,
@@ -341,165 +439,121 @@ fn operator_answer(line: &str, person_required: bool) -> PermissionDecision {
     }
 }
 
-/// The daemon's `/v1/events` SSE feed, cut down to one turn.
-struct TurnEvents {
-    response: reqwest::Response,
-    buffer: Vec<u8>,
-    request_id: uuid::Uuid,
-}
-
-impl TurnEvents {
-    /// The next event of the turn, or `None` once the feed is closed. A dropped
-    /// call loses nothing.
-    async fn next(&mut self) -> Option<EventEnvelope> {
-        loop {
-            // SSE frames are newline-delimited `field: value` lines, and each
-            // `data:` payload is a whole EventEnvelope. Other frames are skipped.
-            while let Some(end) = self.buffer.iter().position(|&byte| byte == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=end).collect();
-                let envelope = String::from_utf8_lossy(&line)
-                    .strip_prefix("data:")
-                    .and_then(|data| serde_json::from_str::<EventEnvelope>(data.trim()).ok())
-                    .filter(|envelope| envelope.request_id == Some(self.request_id));
-                if envelope.is_some() {
-                    return envelope;
-                }
-            }
-            match self.response.chunk().await {
-                Ok(Some(chunk)) => self.buffer.extend_from_slice(&chunk),
-                Ok(None) => return None,
-                Err(err) => {
-                    eprintln!("[ocean-rs] permission event stream error: {err}");
-                    return None;
-                }
-            }
-        }
-    }
-}
-
-/// Resolve each `PermissionRequest` of our turn (TTY prompt or policy default)
-/// and POST the decision so the blocked turn unblocks. While a question waits
-/// for its answer the feed is still read: a call that the daemon settles by
-/// itself takes its question back and makes way for the next one.
-///
-/// Mirrors the ACP permission bridge (OCEAN-146): subscribe BEFORE the turn is
-/// submitted so a gated tool call's `PermissionRequest` is never missed even
-/// though `/v1/prompt` stays blocked the whole time. Because the CLI mints its
-/// own `request_id` and sets it on the request, we already know what to match —
-/// no need to wait for a `TurnStarted` to learn it.
-///
-/// Runs until the daemon emits a terminal event (`TurnFinished` / `Cancelled` /
-/// `Error`) for our turn or the feed closes and every question is answered; the
-/// caller also aborts it once the HTTP turn returns.
-async fn permission_bridge(
-    client: reqwest::Client,
-    base_url: String,
-    // OCEAN-185: the per-turn secret this CLI minted and sent on the turn. Each
-    // decision POST must replay it or the daemon rejects it 403.
+/// How the permission questions of the turn are answered.
+struct Approvals<'a> {
+    daemon: &'a Daemon<'a>,
+    /// OCEAN-185: the secret sent with the turn. Each decision POST must replay
+    /// it or the daemon rejects it 403.
     decision_token: String,
     mode: PermissionMode,
     is_tty: bool,
-    mut events: TurnEvents,
-) {
-    let decide = async |permission_id, decision, by_person| {
+}
+
+impl Approvals<'_> {
+    /// Follow the turn to its end and answer its questions (TTY prompt or policy
+    /// default). While a question waits for the operator the turn is still
+    /// watched: a call that the daemon settles by itself takes its question back
+    /// and makes way for the next one.
+    async fn follow(&self, id: AgentTurnId) -> anyhow::Result<Message> {
+        let news = |rev: Option<String>| async move {
+            once::news(&self.daemon.client, self.daemon.base, id, rev.as_deref()).await
+        };
+        let mut operator = Operator::default();
+        // The first question is the one on screen.
+        let mut questions: VecDeque<Question> = VecDeque::new();
+        let mut seen = HashSet::new();
+        let mut message = news(None).await?;
+        while !message.has_ended() {
+            let on_screen = questions.front().map(|question| question.permission_id);
+            questions.retain(|question| {
+                let id = question.permission_id;
+                let waits = message
+                    .permissions
+                    .iter()
+                    .any(|asked| asked.permission_id == id);
+                if !waits {
+                    eprintln!(
+                        "\n[ocean-rs] tool '{}' no longer waits for an answer",
+                        question.tool
+                    );
+                }
+                waits
+            });
+            for asked in &message.permissions {
+                let (tool, permission_id) = (&asked.tool, asked.permission_id);
+                if !seen.insert(permission_id) {
+                    continue;
+                }
+                match resolve_permission(self.mode, self.is_tty, asked.person_required) {
+                    Some(decision) => {
+                        if let PermissionDecision::Deny { reason: Some(why) } = &decision {
+                            eprintln!("[ocean-rs] tool '{tool}' denied: {why}");
+                        }
+                        self.decide(permission_id, decision, false).await;
+                    }
+                    None => questions.push_back(Question {
+                        permission_id,
+                        text: operator_question(
+                            tool,
+                            &asked.reason,
+                            &asked.args,
+                            asked.person_required,
+                        ),
+                        tool: tool.clone(),
+                        person_required: asked.person_required,
+                    }),
+                }
+            }
+            if let Some(first) = questions.front() {
+                if on_screen != Some(first.permission_id) {
+                    operator.ask(first);
+                }
+            }
+            let next = pin!(news(Some(message.rev.clone())));
+            message = self
+                .answer_until(next, &mut questions, &mut operator)
+                .await?;
+        }
+        Ok(message)
+    }
+
+    /// Pass the operator's answers on until there is `news`.
+    async fn answer_until<T>(
+        &self,
+        mut news: impl Future<Output = T> + Unpin,
+        questions: &mut VecDeque<Question>,
+        operator: &mut Operator,
+    ) -> T {
+        loop {
+            let person_required = questions.front().is_some_and(|q| q.person_required);
+            let decision = tokio::select! {
+                biased;
+                news = &mut news => return news,
+                decision = operator.answer(person_required), if !questions.is_empty() => decision,
+            };
+            if let Some(question) = questions.pop_front() {
+                self.decide(question.permission_id, decision, true).await;
+            }
+            if let Some(next) = questions.front() {
+                operator.ask(next);
+            }
+        }
+    }
+
+    async fn decide(
+        &self,
+        permission_id: PermissionId,
+        decision: PermissionDecision,
+        by_person: bool,
+    ) {
         let body = PermissionDecisionRequest {
             permission_id,
             decision,
-            decision_token: Some(decision_token.clone()),
+            decision_token: Some(self.decision_token.clone()),
             by_person,
         };
-        if let Err(err) = post_decision(&client, &base_url, &body).await {
+        if let Err(err) = post_decision(&self.daemon.client, self.daemon.base, &body).await {
             eprintln!("[ocean-rs] failed to POST permission decision: {err}");
-        }
-    };
-    let mut operator = Operator::default();
-    // The first question is the one on screen.
-    let mut questions: VecDeque<Question> = VecDeque::new();
-    let mut connected = true;
-    while connected || !questions.is_empty() {
-        let person_required = questions.front().is_some_and(|q| q.person_required);
-        let envelope = tokio::select! {
-            biased;
-            envelope = events.next(), if connected => envelope,
-            decision = operator.answer(person_required), if !questions.is_empty() => {
-                if let Some(question) = questions.pop_front() {
-                    decide(question.permission_id, decision, true).await;
-                }
-                if let Some(next) = questions.front() {
-                    operator.ask(next);
-                }
-                continue;
-            }
-        };
-        let Some(envelope) = envelope else {
-            connected = false;
-            continue;
-        };
-        match (envelope.event, envelope.permission_id) {
-            (
-                OceanEvent::PermissionRequest {
-                    tool,
-                    reason,
-                    args,
-                    person_required,
-                    ..
-                },
-                Some(permission_id),
-            ) => match resolve_permission(mode, is_tty, person_required) {
-                Some(decision) => {
-                    if let PermissionDecision::Deny { reason: Some(why) } = &decision {
-                        eprintln!("[ocean-rs] tool '{tool}' denied: {why}");
-                    }
-                    decide(permission_id, decision, false).await;
-                }
-                None => {
-                    questions.push_back(Question {
-                        permission_id,
-                        text: operator_question(&tool, &reason, &args, person_required),
-                        tool,
-                        person_required,
-                    });
-                    if questions.len() == 1 {
-                        operator.ask(&questions[0]);
-                    }
-                }
-            },
-            // Our own answers come back here too; their questions are gone.
-            (
-                OceanEvent::PermissionDecision {
-                    allowed,
-                    reason,
-                    device,
-                },
-                Some(permission_id),
-            ) => {
-                let settled = questions
-                    .iter()
-                    .position(|question| question.permission_id == permission_id);
-                let Some(index) = settled else { continue };
-                if let Some(question) = questions.remove(index) {
-                    let from_device = device
-                        .as_deref()
-                        .map(|name| permission_answer(allowed, reason.as_deref(), Some(name)));
-                    eprintln!(
-                        "\n[ocean-rs] tool '{}' no longer waits for an answer: {}",
-                        question.tool,
-                        from_device
-                            .or(reason)
-                            .unwrap_or_else(|| "it was answered somewhere else".into())
-                    );
-                }
-                if let Some(next) = questions.front().filter(|_| index == 0) {
-                    operator.ask(next);
-                }
-            }
-            (
-                OceanEvent::TurnFinished { .. }
-                | OceanEvent::Cancelled { .. }
-                | OceanEvent::Error { .. },
-                _,
-            ) => return,
-            _ => {}
         }
     }
 }
@@ -507,54 +561,117 @@ async fn permission_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_core::TokenUsage;
+    use serde_json::json;
 
-    fn response(ok: bool) -> PromptResponse {
-        PromptResponse {
-            ok,
-            request_id: None,
-            session_id: None,
-            code: Some(if ok { 0 } else { 1 }),
-            stop_reason: "unknown".into(),
-            model_rounds: 0,
-            wall_ms: 1234,
-            stdout: "out".into(),
-            terminal_error: None,
-            stderr: "boom".into(),
-            cwd: String::new(),
-            tool_activity: String::new(),
-            usage: TokenUsage {
-                input: 10,
-                output: 20,
-                cache_read: 5,
-                cache_write: 3,
-                total_tokens: 38,
-                context_tokens: 12,
-                context_window: 200_000,
-                context_is_floor: false,
+    fn ended(fields: Value) -> (Message, SessionDetail) {
+        let mut message = json!({
+            "rev": "r",
+            "state": "done",
+            "reason": null,
+            "session_id": uuid::Uuid::nil(),
+            "attempt": 1,
+            "started_ms": 100,
+            "finished_ms": 200,
+            "permissions": [],
+            "result": {
+                "text": "out\n",
+                "error": null,
+                "truncated": false,
+                "stop_reason": "completed",
+                "model_rounds": 1,
+                "usage": {
+                    "input": 10,
+                    "output": 20,
+                    "cache_read": 5,
+                    "cache_write": 3,
+                    "total_tokens": 38,
+                },
+                "wall_ms": 1234,
             },
+        });
+        let entry = |role: &str, timestamp_ms: i64, text: &str| json!({"role": role, "timestamp_ms": timestamp_ms, "text": text});
+        let session = json!({
+            "id": uuid::Uuid::nil(),
+            "created_ms": 0,
+            "updated_ms": 0,
+            "model": "m",
+            "provider": "p",
+            "turns": 1,
+            "title": "",
+            "state": "completed",
+            "resumable": true,
+            "transcript": [
+                entry("assistant", 50, "of an earlier turn"),
+                entry("user", 100, "the request"),
+                entry("assistant", 110, ""),
+                entry("tool", 120, "a tool result"),
+                entry("assistant", 130, "The whole"),
+                entry("assistant", 200, "answer\n"),
+                entry("assistant", 300, "of a later turn"),
+            ],
+            "tool_context": [
+                {"kind": "call", "tool_call_id": "1", "tool_name": "read", "arguments": {"path": "a"}},
+                {"kind": "result", "tool_call_id": "1", "tool_name": "read", "is_error": false},
+                {"kind": "result", "tool_call_id": "2", "tool_name": "bash", "is_error": true},
+            ],
+        });
+        let Value::Object(fields) = fields else {
+            panic!("not an object: {fields}");
+        };
+        message.as_object_mut().unwrap().extend(fields);
+        (
+            serde_json::from_value(message).unwrap(),
+            serde_json::from_value(session).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_failed_turn_is_an_error_with_its_reason() {
+        let (message, _) = ended(json!({}));
+        assert!(Ended::of(&message, None).check().is_ok());
+        let mut result = json!({
+            "text": "", "error": "boom", "truncated": false, "stop_reason": "provider_error",
+            "usage": {}, "wall_ms": 1,
+        });
+        for (state, reason, error, why) in [
+            ("failed", json!("provider_error"), json!("boom"), "boom"),
+            ("cancelled", json!("by_ocean"), json!(null), "by_ocean"),
+            ("interrupted", json!(null), json!(null), "interrupted"),
+        ] {
+            result["error"] = error;
+            let (message, _) = ended(json!({"state": state, "reason": reason, "result": result}));
+            let ended = Ended::of(&message, None);
+            let error = ended.check().unwrap_err().to_string();
+            assert_eq!(error, format!("daemon reported error: {why}"));
+            assert!(usage_footer(&ended).contains("ok=false wall=1ms code=1"));
         }
     }
 
     #[test]
-    fn check_response_errors_on_ok_false() {
-        let res = response(false);
-        let err = check_response(&res).expect_err("ok:false must be an error");
-        assert!(err.to_string().contains("daemon reported error"));
-        assert!(err.to_string().contains("boom"));
-    }
-
-    #[test]
-    fn check_response_ok_on_ok_true() {
-        let res = response(true);
-        assert!(check_response(&res).is_ok());
+    fn the_text_of_a_cut_result_comes_from_the_session() {
+        let whole = "The whole\nanswer\n";
+        let steps = "→ read({\"path\":\"a\"})\n← read ok\n← bash error\n";
+        let cut = json!({
+            "text": "swer\n", "error": null, "truncated": true, "stop_reason": "completed",
+            "usage": {}, "wall_ms": 1,
+        });
+        for (result, kept, read) in [(cut, "swer\n", whole), (json!(null), "", whole)] {
+            let (message, session) = ended(json!({"result": result}));
+            assert!(message.is_cut());
+            assert_eq!(Ended::of(&message, None).text, kept);
+            let ended = Ended::of(&message, Some(&session));
+            assert_eq!((ended.text.as_str(), ended.steps.as_str()), (read, steps));
+        }
+        let (message, session) = ended(json!({}));
+        assert_eq!(Ended::of(&message, Some(&session)).text, "out\n");
     }
 
     #[test]
     fn usage_footer_includes_token_fields() {
-        let footer = usage_footer(&response(true));
+        let (message, _) = ended(json!({}));
+        let footer = usage_footer(&Ended::of(&message, None));
         assert!(footer.contains("ok=true"));
-        assert!(footer.contains("wall=1234ms"));
+        assert!(footer.contains("wall=1234ms code=0 stop_reason=completed"));
         assert!(footer.contains("in=10"));
         assert!(footer.contains("out=20"));
         assert!(footer.contains("cache_read=5"));
@@ -659,46 +776,5 @@ mod tests {
         assert_eq!(permission_mode_from_env(), None);
         std::env::remove_var("OCEAN_CLI_PERMISSION");
         assert_eq!(permission_mode_from_env(), None);
-    }
-
-    #[test]
-    fn permission_request_envelope_scoped_to_our_turn_decodes() {
-        // Integration-shaped check: a real PermissionRequest envelope (the exact
-        // shape the bridge filters on) must decode, carry our request_id, and a
-        // scripted "allow" decision must produce the AllowSession wire body that
-        // unblocks the daemon waiter.
-        let request_id = uuid::Uuid::new_v4();
-        let permission_id = uuid::Uuid::new_v4();
-        let raw = serde_json::json!({
-            "id": uuid::Uuid::new_v4(),
-            "at": "2026-06-07T00:00:00Z",
-            "request_id": request_id,
-            "permission_id": permission_id,
-            "type": "permission_request",
-            "tool": "write_file",
-            "reason": "modify /etc/hosts",
-            "args": {"path": "/etc/hosts"}
-        });
-        let env: EventEnvelope = serde_json::from_value(raw).expect("decode envelope");
-        assert_eq!(env.request_id, Some(request_id));
-        assert_eq!(env.permission_id, Some(permission_id));
-        assert!(matches!(env.event, OceanEvent::PermissionRequest { .. }));
-
-        // Scripted allow (operator chose allow-session) → wire body the daemon
-        // decision endpoint expects.
-        let decision = resolve_permission(PermissionMode::Allow, true, false)
-            .expect("allow resolves without asking");
-        let token = ocean_core::mint_decision_token();
-        let body = PermissionDecisionRequest {
-            permission_id,
-            decision,
-            decision_token: Some(token.clone()),
-            by_person: false,
-        };
-        let wire = serde_json::to_value(&body).unwrap();
-        assert_eq!(wire["decision"], "allow_session");
-        assert_eq!(wire["permission_id"], permission_id.to_string());
-        // OCEAN-185: the decision body carries the per-turn secret on the wire.
-        assert_eq!(wire["decision_token"], token);
     }
 }

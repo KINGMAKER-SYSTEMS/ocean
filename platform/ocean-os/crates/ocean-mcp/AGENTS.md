@@ -92,7 +92,8 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   `Debug`, and no error quotes the file, a token reply or a rejected token.
 - A renewal holds a lock file for that login, over all Ocean processes, and runs on
   a task of its own, so a stopped call cannot lose a refresh token that counts only
-  once. The new login is saved before it is used. A sign-in server that refuses it
+  once. The daemon waits for it before it ends (`finish_login_renewals`), last of all,
+  because the connections go on until then. The new login is saved before it is used. A sign-in server that refuses it
   ends the login: it leaves the file, and the server needs a sign-in. Only the codes
   in `login::FINAL` are a refusal, whatever the HTTP status. Any other failure keeps
   the login.

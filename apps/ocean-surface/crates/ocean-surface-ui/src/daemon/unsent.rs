@@ -322,12 +322,13 @@ fn refusal(status: u16, text: &str) -> String {
     words.map_or_else(|| format!("{status}: {text}"), String::from)
 }
 
-/// Whether an Ocean with this `/health` starts one message once. The proxy says
-/// null when it got no answer from Ocean, and then nobody knows.
+/// Whether an Ocean with this `/health` starts one message once, and goes on with it
+/// after a restart as it does without an id. The proxy says null when it got no
+/// answer from Ocean, and then nobody knows.
 fn starts_once(health: &Value) -> Option<bool> {
     match health.as_object()?.get("session_messages") {
         Some(Value::Null) => None,
-        level => Some(level.and_then(Value::as_u64) >= Some(1)),
+        level => Some(level.and_then(Value::as_u64) >= Some(5)),
     }
 }
 
@@ -468,6 +469,12 @@ impl Outbox {
             let message = all.iter().find(|message| message.wish != Wish::Remove)?;
             Some(message.session_id.clone())
         })
+    }
+
+    /// Whether there is a message that waits for its new chat. It is not saved yet.
+    pub(super) fn has_first(self) -> bool {
+        self.messages
+            .with(|all| all.iter().any(|message| message.session_id.is_empty()))
     }
 
     /// The message of a chat, as the transcript shows it.
@@ -1065,7 +1072,9 @@ fn of_chat<'a>(all: &'a [Unsent], chat: &str) -> Option<&'a Unsent> {
 }
 
 #[cfg(not(test))]
-use {tab_storage as storage, wasm_bindgen_futures::spawn_local as spawn};
+pub(super) use tab_storage as storage;
+#[cfg(not(test))]
+use wasm_bindgen_futures::spawn_local as spawn;
 
 #[cfg(not(test))]
 fn wire(daemon: &Daemon) -> Daemon {
@@ -1073,9 +1082,9 @@ fn wire(daemon: &Daemon) -> Daemon {
 }
 
 #[cfg(test)]
-pub(super) use tests::new_id;
+pub(super) use tests::{new_id, storage};
 #[cfg(test)]
-use tests::{spawn, storage, wire};
+use tests::{spawn, wire};
 
 fn save(message: &Unsent) {
     let Some(storage) = storage().filter(|_| !message.session_id.is_empty()) else {

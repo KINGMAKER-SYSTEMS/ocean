@@ -41,6 +41,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "session",
     },
     SlashCommand {
+        name: "/jobs",
+        desc: "commands in the background (/jobs stop <number>)",
+        group: "session",
+    },
+    SlashCommand {
         name: "/restart",
         desc: "reopen this chat on the installed ocean and daemon",
         group: "session",
@@ -221,13 +226,18 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/rules",
-        desc: "which instruction files are loaded, in order",
+        desc: "which instruction files are loaded; trust a project's skills",
         group: "intel",
     },
     // ── agent ──────────────────────────────────────────────────────────────
     SlashCommand {
         name: "/memory",
         desc: "browse + search long-term memories (what the agent retained)",
+        group: "agent",
+    },
+    SlashCommand {
+        name: "/extensions",
+        desc: "installed extensions, how they are doing and what to do next",
         group: "agent",
     },
     SlashCommand {
