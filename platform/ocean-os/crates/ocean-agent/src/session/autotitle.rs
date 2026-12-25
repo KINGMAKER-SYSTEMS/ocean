@@ -8,8 +8,9 @@
 //! programs and of Rooms, so those never cost a call.
 //!
 //! The words of a chat go only to the provider that has just answered in it, and
-//! the call carries the chat's `local_only` mark. A title holds those words too: it goes into the session file and to [`AgentRuntime::on_title`], never
-//! into a log line, and no type here that holds one implements `Debug`.
+//! the call carries the chat's `local_only` mark. A title holds those words too: it
+//! goes into the session file and to [`AgentRuntime::on_title`], never into a log
+//! line, and no type here that holds one implements `Debug`.
 
 use std::{fmt, sync::OnceLock, time::Duration};
 

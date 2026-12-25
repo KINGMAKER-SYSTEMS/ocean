@@ -6,9 +6,8 @@
 //! `ocean_protocol::stream_simple` refuses one that would leave these computers. Only
 //! somebody who chooses a hosted model for the chat itself takes the mark away
 //! (`set_session_model`). A turn that names one does not: a client may still have it
-//! from another chat. An agent and a room keep theirs until its owner changes them.
+//! from another chat. An agent and a room keep theirs until their owner changes them.
 
-use anyhow::Context as _;
 use ocean_core::SessionId;
 use ocean_providers::{selection_stays_local, ModelSelection};
 use ocean_runtime::types::AgentEvent;
@@ -128,15 +127,9 @@ impl AgentRuntime {
             return None;
         }
         let route = format!("{provider}/{model}");
-        let state = self
-            .resolve_state_for_model(&route)
-            .with_context(|| format!("resolve {route}"));
-        match state {
-            Ok(state) => Some(selection_stays_local(&state.provider_config.selection)),
-            Err(error) => {
-                tracing::debug!(%error, "an unknown model leaves the mark of a chat alone");
-                session.local_only
-            }
-        }
+        self.resolve_state_for_model(&route)
+            .map_or(session.local_only, |state| {
+                Some(selection_stays_local(&state.provider_config.selection))
+            })
     }
 }
