@@ -490,6 +490,94 @@ async fn message_id_of_a_turn_that_is_shut_down_between_model_rounds_is_resumed(
     }
 }
 
+/// Three senders post into a room until the daemon is killed under them. What was
+/// answered is there once, at the number that the answer named, and the file is whole.
+#[tokio::test]
+async fn every_answered_room_post_survives_a_kill_once() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = |path: &str, body: serde_json::Value| {
+        let request = client.post(format!("{}/v1/rooms/persistent{path}", harness.base));
+        let request = request.timeout(Duration::from_secs(10)).json(&body);
+        async move {
+            let answer = request.send().await.ok()?;
+            let status = answer.status().as_u16();
+            Some((status, answer.json::<serde_json::Value>().await.ok()?))
+        }
+    };
+    let (status, room) = send("", serde_json::json!({"key": "floor", "name": "Floor"}))
+        .await
+        .unwrap();
+    assert_eq!(status, 201, "{room}");
+    let (status, joined) = send("/floor/participants", serde_json::json!({"kind": "human"}))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{joined}");
+
+    let answered = std::cell::RefCell::new(Vec::new());
+    let sender = |name: usize| {
+        let (send, answered) = (&send, &answered);
+        async move {
+            for n in 0..1_000 {
+                let body = format!("post {name}-{n}");
+                let post = serde_json::json!({"body": body});
+                // The daemon is gone, perhaps in the middle of its answer.
+                let Some((status, answer)) = send("/floor/messages", post).await else {
+                    return;
+                };
+                assert_eq!(status, 201, "{answer}");
+                let seq = answer["message"]["seq"].as_u64().expect("the number");
+                answered.borrow_mut().push((seq, body));
+            }
+        }
+    };
+    let kill = async {
+        while answered.borrow().len() < 300 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        env.daemon.kill();
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(sender(0), sender(1), sender(2), kill)
+    })
+    .await
+    .expect("the posts never ended");
+    let mut answered = answered.into_inner();
+    answered.sort();
+    assert!((300..3_000).contains(&answered.len()), "{}", answered.len());
+
+    env.daemon.respawn().await;
+    let mut saved = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = harness
+            .get(&format!(
+                "/v1/rooms/persistent/floor/transcript?limit=1000{after}"
+            ))
+            .await;
+        for message in page["transcript"].as_array().expect("messages") {
+            let body = message["body"].as_str().unwrap().to_string();
+            saved.push((message["seq"].as_u64().unwrap(), body));
+        }
+        if page["has_more"] != true {
+            break;
+        }
+        after = format!("&after_seq={}", saved.last().unwrap().0);
+    }
+    let bodies: HashSet<_> = saved.iter().map(|(_, body)| body).collect();
+    assert_eq!(bodies.len(), saved.len(), "nothing is there twice");
+    for post in &answered {
+        assert!(saved.contains(post), "{post:?} was answered and is gone");
+    }
+    env.daemon.kill();
+    let file = rusqlite::Connection::open(harness.root.join("config/rooms.db")).unwrap();
+    let whole: String = file
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(whole, "ok");
+}
+
 /// The table of messages, as another program of the same user could open it.
 fn message_table(harness: &Harness) -> ocean_store::SessionMessageStore {
     ocean_store::SessionMessageStore::open(harness.root.join("config/rooms.db")).unwrap()

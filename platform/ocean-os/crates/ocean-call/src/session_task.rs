@@ -604,7 +604,7 @@ impl ActivitySink for CapturingActivitySink {
         // panicking. This sink lives on the active-lane loop boundary, so a
         // prior holder that panicked must not turn every subsequent edge into a
         // call-killing re-panic — degrade by continuing to record. Mirrors the
-        // daemon's `with_rooms_handle` / `with_rooms` recovery idiom.
+        // daemon's `Rooms` recovery idiom.
         let mut edges = match self.edges.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),

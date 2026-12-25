@@ -27,6 +27,12 @@ pub const LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
 /// The jobs of one turn.
 #[async_trait]
 pub trait JobHost: Send + Sync {
+    /// Whether the turn has jobs at all. If not, it only hears of what else its chat
+    /// waited for.
+    fn are_there(&self) -> bool {
+        true
+    }
+
     /// Whether the commands of this turn are jobs. If not, the turn only hears of those
     /// that its chat has.
     fn runs_commands(&self) -> bool {
@@ -52,7 +58,8 @@ pub trait JobHost: Send + Sync {
     /// Stop a job of this chat for the tool call `call`, and tell how it ended.
     async fn stop(&self, call: &str, number: i64) -> Result<String, String>;
 
-    /// What this chat has not been told about its jobs yet. What was handed out
+    /// What this chat has not been told yet about its jobs, and about whatever else goes
+    /// on without it. What was handed out
     /// once does not come again in this turn.
     async fn news(&self) -> Option<Message>;
 

@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{
     session_messages::{get_on, insert_on, parse_id},
-    Result, RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore,
+    wakes, Result, RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore,
 };
 
 pub(super) const DDL: &str = "
@@ -25,7 +25,7 @@ pub(super) const DDL: &str = "
         exit        INTEGER,
         started_ms  INTEGER NOT NULL,
         finished_ms INTEGER,
-        told        INTEGER NOT NULL DEFAULT 0
+        told        INTEGER NOT NULL DEFAULT 0  -- the chat knows that it goes on
     );
     CREATE INDEX IF NOT EXISTS jobs_session ON jobs (session);
     CREATE INDEX IF NOT EXISTS jobs_running ON jobs (session) WHERE state = 'running';
@@ -238,22 +238,40 @@ impl SessionMessageStore {
         Ok(stop)
     }
 
-    /// An older Ocean on this file takes the message of a running job for a turn that was
-    /// cut off, and ends it with any stop of the message above. Open those again.
-    pub fn reopen_jobs(&self) -> Result<()> {
-        self.conn.execute(
+    /// Make good what an older Ocean did on this file, each once. One that knows no jobs
+    /// takes the message of a running job for a turn that was cut off, and ends it with any
+    /// stop of the message above: open those again. One that knows no wakes saves the end of
+    /// a job and leaves its chat idle: plan the wake, unless that was [long
+    /// ago](wakes::WAKES_FOR_MS) or somebody has stopped the chat there.
+    pub fn catch_up_jobs(&self, now: i64) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute(
             "UPDATE session_messages
              SET state = 'running', reason = NULL, finished_ms = NULL, cancel_ms = NULL
              WHERE finished_ms IS NOT NULL
                AND id IN (SELECT id FROM jobs WHERE state = 'running')",
             [],
         )?;
+        let ended = tx
+            .prepare(
+                "SELECT id FROM jobs WHERE told = 1 AND state <> 'running' AND finished_ms > ?1
+                 AND (SELECT state FROM session_messages WHERE to_session = jobs.session
+                      ORDER BY created_ms DESC, rowid DESC LIMIT 1) IS NOT 'cancelled'",
+            )?
+            .query_map([now - wakes::WAKES_FOR_MS], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for id in ended {
+            wakes::plan_on(&tx, parse_id(&id)?, now)?;
+        }
+        tx.execute("UPDATE jobs SET told = 0 WHERE state <> 'running'", [])?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Save how a job in the background ended, and that its chat is owed the result.
-    pub fn finish_job(&self, id: RequestId, end: &JobEnd) -> Result<()> {
-        let id = id.to_string();
+    /// Save how a job in the background ended, and that its chat is owed the result. A
+    /// chat that knows of the job is woken for it.
+    pub fn finish_job(&self, job: RequestId, end: &JobEnd, now: i64) -> Result<()> {
+        let id = job.to_string();
         let tx = self.write()?;
         tx.execute(
             "UPDATE jobs SET state = ?2, exit = ?3, finished_ms = ?4
@@ -272,6 +290,11 @@ impl SessionMessageStore {
                 end.finished_ms
             ],
         )?;
+        // Only an Ocean that plans no wakes leaves it on a job that has ended.
+        let told = "UPDATE jobs SET told = 0 WHERE id = ?1 AND told = 1";
+        if tx.execute(told, [&id])? == 1 {
+            wakes::plan_on(&tx, job, now)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -286,7 +309,9 @@ impl SessionMessageStore {
     pub fn job_news(&self, session: SessionId) -> Result<JobNews> {
         let mut owed = self.conn.prepare(
             "SELECT id FROM session_messages
-             WHERE from_session = ?1 AND reply = 'owed' ORDER BY finished_ms, rowid",
+             WHERE from_session = ?1 AND reply = 'owed' AND reply_turn IS NULL
+               AND kind = 'job'
+             ORDER BY finished_ms, rowid",
         )?;
         let owed = owed.query_map([session.to_string()], |row| row.get::<_, String>(0))?;
         let owed = owed.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -302,20 +327,24 @@ impl SessionMessageStore {
         Ok(JobNews { ended, cut_off })
     }
 
-    /// The chat has read the results of some jobs, and knows that others run. One of
-    /// those can have ended meanwhile, and then its result is still owed.
-    pub fn told_about_jobs(&self, results: &[RequestId], running: &[RequestId]) -> Result<()> {
+    /// The session file has the results of some jobs, from this turn, and says that
+    /// others run. One of those can have ended meanwhile, and then its result is still
+    /// owed. A result is owed until a model has read it ([`Self::answered`]).
+    pub fn told_about_jobs(
+        &self,
+        turn: RequestId,
+        results: &[RequestId],
+        running: &[RequestId],
+        now: i64,
+    ) -> Result<()> {
         let tx = self.write()?;
-        for (ids, update) in [
-            (
-                results,
-                "UPDATE session_messages SET reply = 'seen' WHERE id = ?1 AND reply = 'owed'",
-            ),
-            (running, "UPDATE jobs SET told = 1 WHERE id = ?1"),
-        ] {
-            for id in ids {
-                tx.execute(update, [id.to_string()])?;
-            }
+        for id in results {
+            wakes::carried_on(&tx, *id, turn, now)?;
+        }
+        for id in running {
+            let told = "UPDATE jobs SET told = (state = 'running') WHERE id = ?1";
+            tx.execute(told, [id.to_string()])?;
+            wakes::plan_on(&tx, *id, now)?;
         }
         tx.commit()?;
         Ok(())
@@ -339,9 +368,10 @@ impl SessionMessageStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StopMessages;
+    use crate::{StopMessages, WakeTurn};
 
     const CHAT: SessionId = SessionId::from_u128(9);
+    const TURN: RequestId = RequestId::from_u128(7);
 
     fn new(id: u128, message: Option<u128>) -> Job {
         Job {
@@ -400,8 +430,12 @@ mod tests {
         // take the job for a turn.
         assert_eq!(store.running().unwrap(), []);
         assert_eq!(store.list(None, None, 10).unwrap(), []);
-        store.finish_job(job.id, &end(JobState::Ended)).unwrap();
-        store.finish_job(job.id, &end(JobState::Lost)).unwrap();
+        store
+            .finish_job(job.id, &end(JobState::Ended), 3_000)
+            .unwrap();
+        store
+            .finish_job(job.id, &end(JobState::Lost), 3_000)
+            .unwrap();
         drop(store);
 
         let store = SessionMessageStore::open(&path).unwrap();
@@ -420,8 +454,12 @@ mod tests {
         // A result that nobody has read is not cleaned up.
         store.clean_up(3_000, 0).unwrap();
         assert_eq!(store.job_news(CHAT).unwrap(), news);
-        store.told_about_jobs(&[job.id], &[]).unwrap();
+        store.told_about_jobs(TURN, &[job.id], &[], 3_000).unwrap();
         assert_eq!(store.job_news(CHAT).unwrap(), JobNews::default());
+        store.clean_up(3_000, 0).unwrap();
+        let row = store.get(job.id).unwrap().unwrap();
+        assert!(row.result.is_some(), "no model has answered yet");
+        store.answered(CHAT, TURN).unwrap();
         store.clean_up(3_000, 0).unwrap();
         assert_eq!(store.get(job.id).unwrap().unwrap().result, None);
 
@@ -436,32 +474,127 @@ mod tests {
         );
     }
 
-    /// An update was taken back while a job ran, and came again.
+    /// An update was taken back while a job ran, and came again. The chat is woken for the
+    /// job all the same, and only once.
     #[test]
     fn a_job_that_an_older_ocean_took_for_a_turn_is_open_again() {
         let store = SessionMessageStore::open_in_memory().unwrap();
         let jobs = [1, 2].map(|id| create(&store, id, None));
         for job in &jobs {
             store.detach_job(job.id).unwrap();
+            store.told_about_jobs(TURN, &[], &[job.id], 1_100).unwrap();
         }
         let [job, stopped] = jobs;
         store
-            .finish_job(stopped.id, &end(JobState::Stopped))
+            .finish_job(stopped.id, &end(JobState::Stopped), 1_200)
             .unwrap();
-        store.told_about_jobs(&[stopped.id], &[]).unwrap();
+        store
+            .told_about_jobs(TURN, &[stopped.id], &[], 1_200)
+            .unwrap();
+        store.answered(CHAT, TURN).unwrap();
         let ended = store.get(stopped.id).unwrap();
 
         let cut_off = SessionMessageState::Interrupted;
         store.finish(job.id, cut_off, None, None, 1_500).unwrap();
-        store.reopen_jobs().unwrap();
+        store.catch_up_jobs(1_600).unwrap();
         assert_eq!(store.get(stopped.id).unwrap(), ended);
-        let which = StopMessages::SessionWithJobs(CHAT);
-        assert_eq!(store.stop(which, 1_700).unwrap().len(), 1);
-        store.finish_job(job.id, &end(JobState::Ended)).unwrap();
+        assert_eq!(store.running().unwrap(), [], "it is no turn");
+        assert!(store.due(i64::MAX).unwrap().wakes.is_empty());
+        store
+            .finish_job(job.id, &end(JobState::Ended), 3_000)
+            .unwrap();
         let news = store.job_news(CHAT).unwrap();
         assert_eq!(self::ended(&news), [1]);
         assert_eq!(news.ended[0].state, SessionMessageState::Done);
         assert_eq!(news.ended[0].result.as_deref(), Some(r#"{"text":"built"}"#));
+
+        let wake = WakeTurn {
+            id: RequestId::from_u128(8),
+            task: None,
+            hears_jobs: true,
+        };
+        assert!(store.begin_wake(CHAT, wake, 6_000).unwrap().is_some());
+        store
+            .told_about_jobs(wake.id, &[job.id], &[], 6_000)
+            .unwrap();
+        store.answered(CHAT, wake.id).unwrap();
+        // The next start finds nothing to open again.
+        store.catch_up_jobs(6_500).unwrap();
+        assert_eq!(store.due(i64::MAX).unwrap(), Default::default());
+    }
+
+    /// It knows jobs and no wakes: the result is owed, and nobody goes on with it.
+    #[test]
+    fn a_job_that_ended_under_an_older_ocean_wakes_its_chat_once() {
+        let older = |store: &SessionMessageStore, job: &Job| {
+            let id = job.id.to_string();
+            for update in [
+                "UPDATE jobs SET state = 'ended', exit = 0, finished_ms = 2000 WHERE id = ?1",
+                "UPDATE session_messages SET state = 'done', result = '{}', finished_ms = 2000,
+                 reply = 'owed' WHERE id = ?1 AND kind = 'job' AND reply IS NULL",
+            ] {
+                assert_eq!(store.conn.execute(update, [&id]).unwrap(), 1);
+            }
+        };
+        let turn = |id, state| SessionMessage {
+            state,
+            finished_ms: Some(1_500),
+            ..SessionMessage::new(RequestId::from_u128(id), Some(CHAT), id as i64)
+        };
+        use SessionMessageState::{Cancelled, Done};
+        let late = 2_000 + wakes::WAKES_FOR_MS;
+        for (knows, turns, now, wakes) in [
+            (true, [Cancelled, Done], 3_000, 1),
+            (true, [Done, Cancelled], 3_000, 0),
+            (true, [Done, Done], late, 0),
+            // Its session file does not say yet that the job goes on.
+            (false, [Done, Done], 3_000, 0),
+        ] {
+            let store = SessionMessageStore::open_in_memory().unwrap();
+            for (id, state) in (5..).zip(turns) {
+                store.insert(&turn(id, state)).unwrap();
+            }
+            let job = create(&store, 1, None);
+            store.detach_job(job.id).unwrap();
+            if knows {
+                store.told_about_jobs(TURN, &[], &[job.id], 1_100).unwrap();
+            }
+            older(&store, &job);
+            store.catch_up_jobs(now).unwrap();
+            assert_eq!(store.due(i64::MAX).unwrap().wakes.len(), wakes);
+            assert_eq!(ended(&store.job_news(CHAT).unwrap()), [1]);
+            // What the chat is not woken for now stays for its next turn.
+            store.let_rest(CHAT).unwrap();
+            store.catch_up_jobs(now).unwrap();
+            assert!(store.due(i64::MAX).unwrap().wakes.is_empty());
+        }
+
+        // This one ended here, and its chat rests.
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let job = create(&store, 1, None);
+        store.detach_job(job.id).unwrap();
+        for _ in 0..2 {
+            store.told_about_jobs(TURN, &[], &[job.id], 1_100).unwrap();
+            store
+                .finish_job(job.id, &end(JobState::Ended), 3_000)
+                .unwrap();
+        }
+        store.let_rest(CHAT).unwrap();
+        store.catch_up_jobs(4_000).unwrap();
+        assert!(store.due(i64::MAX).unwrap().wakes.is_empty());
+    }
+
+    /// Whoever stops the chat then finds the job.
+    #[test]
+    fn a_job_that_is_open_again_can_be_stopped() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let job = create(&store, 1, None);
+        store.detach_job(job.id).unwrap();
+        let cut_off = SessionMessageState::Interrupted;
+        store.finish(job.id, cut_off, None, None, 1_500).unwrap();
+        store.catch_up_jobs(1_600).unwrap();
+        let which = StopMessages::SessionWithJobs(CHAT);
+        assert_eq!(store.stop(which, 1_700).unwrap().len(), 1);
     }
 
     #[test]
@@ -471,14 +604,16 @@ mod tests {
         store.detach_job(job.id).unwrap();
         let news = store.job_news(CHAT).unwrap();
         assert_eq!((news.ended.len(), news.cut_off.len()), (0, 1));
-        store.told_about_jobs(&[], &[job.id]).unwrap();
+        store.told_about_jobs(TURN, &[], &[job.id], 3_000).unwrap();
         assert_eq!(store.job_news(CHAT).unwrap(), JobNews::default());
 
         // This one ends before the chat has read that it runs.
         let job = create(&store, 2, None);
         store.detach_job(job.id).unwrap();
-        store.finish_job(job.id, &end(JobState::Lost)).unwrap();
-        store.told_about_jobs(&[], &[job.id]).unwrap();
+        store
+            .finish_job(job.id, &end(JobState::Lost), 3_000)
+            .unwrap();
+        store.told_about_jobs(TURN, &[], &[job.id], 3_000).unwrap();
         assert_eq!(ended(&store.job_news(CHAT).unwrap()), [2]);
     }
 
@@ -491,7 +626,9 @@ mod tests {
         }
         assert_eq!(store.create_job(&new(3, None), 2).unwrap(), None);
         let first = RequestId::from_u128(1);
-        store.finish_job(first, &end(JobState::Ended)).unwrap();
+        store
+            .finish_job(first, &end(JobState::Ended), 3_000)
+            .unwrap();
         assert!(store.create_job(&new(3, None), 2).unwrap().is_some());
     }
 

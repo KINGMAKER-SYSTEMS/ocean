@@ -6,11 +6,11 @@
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
 use super::{
-    MessageDraft, RawMessageRow, Result, RoomStoreError, SqliteRoomStore, ThreadAppendError,
+    MessageDraft, RawMessageRow, Result, RoomReader, RoomStoreError, RoomWriter, ThreadAppendError,
     MESSAGE_ROW_COLUMNS,
 };
 
@@ -35,7 +35,7 @@ pub enum PostedOnce {
     Repeat(RoomMessage),
 }
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Appends a chat message unless one with `message_id` is there. The same id
     /// with another text, thread or author is [`RoomStoreError::MessageIdTaken`].
     #[allow(clippy::too_many_arguments)]
@@ -49,10 +49,8 @@ impl SqliteRoomStore {
         now: DateTime<Utc>,
         thread_parent_seq: Option<u64>,
     ) -> std::result::Result<PostedOnce, ThreadAppendError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
         }
         if let Some(first) = message_with_id(&tx, key, message_id)? {
@@ -109,7 +107,7 @@ impl SqliteRoomStore {
     /// room has confirmed it or not. Another member's message with the same id is
     /// not this one.
     fn sent_text(
-        &self,
+        &mut self,
         key: &RoomKey,
         author_member_id: &str,
         client_event_id: &str,
@@ -162,7 +160,7 @@ fn message_with_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConfirmedEvent, IngestOutcome, RoomStore};
+    use crate::{ConfirmedEvent, IngestOutcome, RoomStore, SqliteRoomStore};
 
     const HUMAN: RoomParticipantKind = RoomParticipantKind::Human;
 

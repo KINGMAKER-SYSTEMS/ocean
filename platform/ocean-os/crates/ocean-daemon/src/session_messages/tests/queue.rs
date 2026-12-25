@@ -83,6 +83,7 @@ impl Fixture {
             not_before_ms: None,
             device: None,
             tools: None,
+            about: None,
             request: serde_json::from_value(body).unwrap(),
         }
     }
@@ -94,6 +95,7 @@ impl Fixture {
             session_id: parent.to_session.unwrap(),
             turn_id: parent.turn_id,
             message_id: AgentTurnId(parent.id),
+            own: None,
         };
         NewTask {
             sender: Some(sender),
@@ -645,14 +647,14 @@ async fn stopping_a_session_stops_what_it_has_running_or_waiting() {
         let helper = fixture.enqueue(task).await;
         fixture.has_started(helper).await;
         let id = Uuid::new_v4();
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{id}' WHERE id = '{open}'"
+        ));
         let mut waiting = unfinished(id, session, None);
         waiting.state = SessionMessageState::Waiting;
         let messages = &fixture.state.session_messages;
         let insert = messages.with_store(move |store| store.insert(&waiting));
         insert.await.unwrap();
-        fixture.sql(&format!(
-            "UPDATE session_messages SET parent_id = '{id}' WHERE id = '{open}'"
-        ));
         let queued = fixture.enqueue(fixture.task(session, "queued")).await;
 
         if with_turn {
@@ -778,6 +780,27 @@ impl Fixture {
         session
     }
 
+    /// The sessions whose turns have started, in order.
+    fn started(&self) -> Vec<Uuid> {
+        let (events, _) = self.state.agent_events.subscribe_with_full_replay();
+        let started = events.iter().filter_map(|event| match &event.event {
+            AgentTurnEvent::TurnStarted { session_id, .. } => Some(session_id.0),
+            _ => None,
+        });
+        started.collect()
+    }
+
+    /// The result of a helper has come for this chat, which is to be woken for it now.
+    fn owe(&self, chat: Uuid) {
+        self.sql(&format!(
+            "INSERT INTO session_messages
+                 (id, body_hash, from_label, state, turn_id, created_ms, finished_ms, result,
+                  from_session, origin, reply, reply_after_ms)
+             VALUES ('{0}', '', '', 'done', '{0}', 1, 1, '{{}}', '{chat}', '{0}', 'owed', 1)",
+            Uuid::new_v4()
+        ));
+    }
+
     /// What the clients of the chat were told, in order.
     fn told(&self) -> Vec<Value> {
         let (events, _) = self.state.agent_events.subscribe_with_full_replay();
@@ -851,6 +874,64 @@ async fn a_chat_of_a_person_goes_on_in_a_slot_of_people() {
     assert_eq!(waits, SessionMessageState::Waiting);
     drop(program);
     assert_eq!(fixture.over(unproven).await.state, done);
+}
+
+/// Each has one turn, although the chat that waited is owed a result as well. Without a
+/// person who is known to wait, all of them leave the slots of people alone.
+#[tokio::test]
+async fn what_waited_goes_first_then_a_wake_and_then_new_work() {
+    let mut fixture = Fixture::new().await;
+    let model = fixture.model(1);
+    let id = Uuid::new_v4();
+    let body = json!({ "client_type": "tui", "title": "work" });
+    let (_, answer) = fixture.post(&with(fixture.body(id), body)).await;
+    let woken = answer.session_id.0;
+    fixture.ended_row(id).await;
+
+    fixture.state.turn_limiter = TurnLimiter::new(2);
+    let program = fixture.state.turn_limiter.try_acquire_for(false).unwrap();
+    let queued = Uuid::new_v4();
+    fixture.enqueue(fixture.task(queued, "new work")).await;
+    fixture.owe(woken);
+    let waited = fixture.waiting(Uuid::new_v4(), in_ms(-1000), None).await;
+    fixture.owe(waited);
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    assert_eq!(fixture.started(), [woken]);
+
+    drop(program);
+    let order = [woken, waited, woken, queued];
+    for turns in 2..=order.len() {
+        wait_for(async || (fixture.started().len() >= turns).then_some(())).await;
+        assert_eq!(fixture.started(), order[..turns]);
+        model.answers.add_permits(1);
+    }
+    fixture.falls_asleep().await;
+    assert_eq!(fixture.started(), order);
+}
+
+/// What the first turn waited for is no business of the later ones.
+#[test]
+fn later_turns_have_all_of_a_task_but_its_text_and_its_wait() {
+    let saved = json!({
+        "config_dir": "/c", "device": "phone", "tools": ["read"], "helper": true,
+        "about": "look", "local_only": true,
+        "wait": {
+            "routes": [], "since_ms": 1, "began_ms": 1, "at_least_ms": 0, "refusals": 0,
+            "restarted": false,
+        },
+        "request": {
+            "prompt": "look", "cwd": "/w", "agent": "reader", "model_id": "glm/glm-5.4",
+            "exact_model": true, "thinking_level": "high", "max_turns": 7, "guidance": ["be brief"],
+        },
+    });
+    let first = SavedRequest::read(Some(&saved.to_string())).unwrap();
+    let json = |saved: &SavedRequest| serde_json::from_str::<Value>(&saved.json()).unwrap();
+    let mut expected = json(&first);
+    assert!(!expected["wait"].is_null() && expected["local_only"] == true);
+    expected.as_object_mut().unwrap().remove("wait");
+    expected["request"]["prompt"] = json!("");
+    assert_eq!(json(&first.for_later_turns()), expected);
 }
 
 /// A person's chat is due and at work, and programs have all their slots. A look that
@@ -990,6 +1071,42 @@ async fn a_message_whose_chat_went_on_without_it_does_not_run() {
     let replaced = (SessionMessageState::Cancelled, SessionMessage::REPLACED);
     assert_eq!(ended_as(&row), replaced);
     assert_eq!(fixture.turns_started(), 0);
+}
+
+/// Admission has given the message its turn, and then the session file could not have it.
+#[tokio::test]
+async fn a_message_that_cannot_go_on_leaves_what_it_has_sent_alone() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = Uuid::new_v4();
+    let session = fixture.waiting(id, in_ms(-1000), None).await;
+    let beneath = NewTask {
+        not_before_ms: in_ms(3_600_000),
+        ..fixture.task_of(id, Uuid::new_v4()).await
+    };
+    let beneath = fixture.enqueue(beneath).await;
+    let buckets = std::fs::read_dir(fixture.dir.path().join("sessions")).unwrap();
+    for bucket in buckets.map(|bucket| bucket.unwrap().path()) {
+        if bucket.is_dir() {
+            std::fs::create_dir(bucket.join(format!(".{session}.json.tmp"))).unwrap();
+        }
+    }
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    let waits = (
+        SessionMessageState::Waiting,
+        Some(TURN_ADMISSION_FAILED.into()),
+    );
+    assert_eq!(fixture.state_of(id).await, waits);
+    assert_eq!(fixture.row(id).await.unwrap().not_before_ms, None);
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(beneath).await, queued);
+
+    // When that has ended too, the message ends as it was refused.
+    fixture.cancel(beneath).await;
+    let row = fixture.over(id).await;
+    let failed = (SessionMessageState::Failed, TURN_ADMISSION_FAILED);
+    assert_eq!(ended_as(&row), failed);
 }
 
 #[tokio::test]

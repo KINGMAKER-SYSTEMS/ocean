@@ -133,6 +133,7 @@ async fn esc_cancels_and_now_and_another_model_start_it() {
     let gone = json!({ "ok": false, "error": "not_waiting" }).to_string();
     let answers = [
         ("200 OK", done.clone()),
+        ("200 OK", done.clone()),
         ("202 Accepted", done.clone()),
         ("404 Not Found", gone),
     ];
@@ -154,8 +155,16 @@ async fn esc_cancels_and_now_and_another_model_start_it() {
         tokio::time::timeout(wait, answer).await.unwrap();
         app.status.clone()
     };
+    let stays = "cancelled · the finished work stays in the chat";
     app.on_crossterm(key_event(KeyCode::Esc));
-    assert!(answered(&mut app).await.starts_with("cancelled"));
+    assert_eq!(answered(&mut app).await, stays);
+    let helper = json!({ "id": TURN, "chat": CHAT, "title": "reader: count", "doing": "thinks" });
+    let list = json!({ "running": [], "needs_you": [], "helpers": [helper] });
+    app.flow
+        .set_running(Ok(serde_json::from_value(list).unwrap()));
+    app.dispatch(Action::ProviderWait(WaitAction::Cancel));
+    let go_on = "cancelled · its helpers go on, and /stop stops them";
+    assert_eq!(answered(&mut app).await, go_on);
     app.dispatch(Action::ProviderWait(WaitAction::Start(None)));
     assert_eq!(answered(&mut app).await, "goes on now");
     let other = WaitAction::Start(Some("xai/grok-4.7".into()));
@@ -164,14 +173,12 @@ async fn esc_cancels_and_now_and_another_model_start_it() {
     assert!(notice.contains("this chat no longer waits"), "{notice}");
 
     let requests = server.await.unwrap();
-    assert_eq!(
-        requests[0].0,
-        format!("POST /v1/requests/{TURN}/cancel HTTP/1.1")
-    );
+    let cancel = format!("POST /v1/requests/{TURN}/cancel HTTP/1.1");
+    assert_eq!([&requests[0].0, &requests[1].0], [&cancel; 2]);
     let start = format!("POST /v1/requests/{TURN}/start HTTP/1.1");
     let started = |model| (start.clone(), json!({ "model_id": model }));
-    assert_eq!(requests[1], started(Value::Null));
-    assert_eq!(requests[2], started(json!("xai/grok-4.7")));
+    assert_eq!(requests[2], started(Value::Null));
+    assert_eq!(requests[3], started(json!("xai/grok-4.7")));
 }
 
 #[tokio::test]

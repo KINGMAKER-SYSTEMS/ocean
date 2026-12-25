@@ -16,6 +16,7 @@ pub mod private_files;
 pub mod speech;
 pub mod usage;
 pub mod usage_answers;
+pub mod wake;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
@@ -685,7 +686,11 @@ pub struct DurableSessionTurn {
     /// fail-on-restart sweep and is never continued by ordinary restart
     /// recovery. `"continuation"` marks a turn the daemon itself submitted to
     /// continue an interrupted one, so an interrupted continuation is settled
-    /// without scheduling another.
+    /// without scheduling another. `"wake"` marks one that the daemon started
+    /// for a result; after a restart it wakes the session again instead. A turn
+    /// of a helper is marked `"continuation"` as well: its message decides
+    /// whether it goes on, and no Ocean, however old, may go on with it from
+    /// here, where nothing says that it only reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// Working directory the turn was resolved to at admission. Written with
@@ -709,13 +714,34 @@ pub struct DurableSessionTurn {
     /// it or fails, whatever model the session itself is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The model of a turn that chose another one than its session would run on by
+    /// itself. A wake runs on it too, until somebody pins the session to a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The thinking level that the turn asked for, by its name. A turn that goes on
+    /// with this one asks for the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     /// The id of the connected device that sent the turn. A continuation is the
     /// device's work too, and removing the device stops both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// How many wakes in a row the session has had up to this turn, without a word
+    /// from anybody.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wakes: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl DurableSessionTurn {
+    /// Whether Ocean started it for something that the session waited for.
+    pub fn is_wake(&self) -> bool {
+        self.origin.as_deref() == Some(TURN_ORIGIN_WAKE)
+    }
+
     /// What a continuation of this turn quotes of its request, and whether that
     /// is all of it: the whole request until its user message is in the
     /// transcript, then only the start of its first line.
@@ -762,6 +788,9 @@ pub enum SessionGoalUpdate {
 pub const TURN_ORIGIN_ROOM: &str = "room";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
 pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
+/// [`DurableSessionTurn::origin`] of a turn that Ocean started because something the
+/// session waited for had ended.
+pub const TURN_ORIGIN_WAKE: &str = "wake";
 /// First line of every restart continuation prompt, so the transcript shows
 /// plainly that the daemon (not the operator) submitted the turn. Nobody typed
 /// such a message, so it does not count as one.
@@ -792,6 +821,9 @@ pub struct PendingContinuation {
     /// [`DurableSessionTurn::exact_model`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// See [`DurableSessionTurn::thinking_level`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     /// The connected device whose turn it was (see
     /// [`DurableSessionTurn::device`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1895,6 +1927,10 @@ pub struct RequestStatus {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+    /// Ocean started it by itself, because something that its session waited for has
+    /// ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake: bool,
 }
 
 /// Terminal error event retained in a request status snapshot.

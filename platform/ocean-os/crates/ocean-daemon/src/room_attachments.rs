@@ -74,9 +74,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::persistent_rooms::{
-    invalid_request_response, publish_room_wake, room_store_error_response, with_rooms,
-};
+use crate::persistent_rooms::{invalid_request_response, room_store_error_response};
 use crate::AppState;
 
 /// Hard ceiling on one attachment. A room context file is a spec, a screenshot,
@@ -373,7 +371,9 @@ fn forged_author_response(
     key: &RoomKey,
     claimed: &str,
 ) -> Option<(StatusCode, Json<serde_json::Value>)> {
-    let claimed_kind = with_rooms(state, |store| store.load_room(key, false))
+    let claimed_kind = state
+        .rooms
+        .read(|store| store.load_room(key, false))
         .ok()
         .flatten()
         .and_then(|room| {
@@ -467,7 +467,10 @@ pub(super) async fn room_upload_attachment(
     // filesystem. It is NOT the authority — the store re-checks room-open and
     // roster inside its own transaction, so a room closing mid-upload still
     // fails correctly and leaves nothing but a blob we unlink below.
-    let room_known = with_rooms(&state, |store| store.is_open(&key)).unwrap_or(false);
+    let room_known = state
+        .rooms
+        .read(|store| store.is_open(&key))
+        .unwrap_or(false);
     if !room_known {
         return super::persistent_rooms::room_not_open((
             StatusCode::NOT_FOUND,
@@ -502,7 +505,7 @@ pub(super) async fn room_upload_attachment(
         }
     };
 
-    let result = with_rooms(&state, |store| {
+    let result = state.rooms.write(|store| {
         store.add_human_attachment(
             &key,
             &id,
@@ -518,7 +521,7 @@ pub(super) async fn room_upload_attachment(
         Ok((attachment, message)) => {
             // The marker is live on the room's SSE tail, so every client learns
             // the file exists without polling.
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::CREATED,
                 Json(json!({ "ok": true, "attachment": attachment })),
@@ -546,7 +549,7 @@ pub(super) async fn room_list_attachments(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    let listed = with_rooms(&state, |store| {
+    let listed = state.rooms.read(|store| {
         // Existence probes, not `get`: no record hydration to answer a flag.
         if !store.room_exists_including_closed(&key)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
@@ -596,7 +599,7 @@ pub(super) async fn room_download_attachment(
     let Some(path) = blob_path(state.room_attachments_root.as_path(), &key, id) else {
         return malformed_attachment_id_response().into_response();
     };
-    let row = match with_rooms(&state, |store| store.attachment(&key, id)) {
+    let row = match state.rooms.read(|store| store.attachment(&key, id)) {
         Ok(Some(row)) => row,
         Ok(None) => {
             return (
@@ -668,9 +671,9 @@ pub(super) async fn room_delete_attachment(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return internal_error("could not safely access attachment storage"),
     };
-    let result = with_rooms(&state, |store| {
-        store.remove_human_attachment(&key, id, actor, Utc::now())
-    });
+    let result = state
+        .rooms
+        .write(|store| store.remove_human_attachment(&key, id, actor, Utc::now()));
     match result {
         Ok((removed, message)) => {
             // Best effort, post-commit. A failed unlink leaves an unreachable
@@ -679,7 +682,7 @@ pub(super) async fn room_delete_attachment(
             if let Some(dir) = custody {
                 let _ = dir.remove(id);
             }
-            publish_room_wake(&state, &key, &message);
+            state.rooms.wakes().message(&key, &message);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "removed": removed })),
@@ -1261,7 +1264,7 @@ mod tests {
     /// the attachment handlers, and routing the fixture through another
     /// endpoint's validation would make a change there fail here for no reason.
     fn room_with_roster(state: &AppState, key: &RoomKey) {
-        with_rooms(state, |store| {
+        state.rooms.write(|store| {
             store
                 .create(key.clone(), key.as_str(), None, Utc::now())
                 .expect("room fixture");
@@ -1441,49 +1444,51 @@ mod tests {
             assert!(forged_author_response(&state, &key, "late").is_none());
             // Deterministic interleaving: the HTTP precheck saw no participant;
             // another operation commits a non-human before the mutation starts.
-            with_rooms(&state, |store| {
-                store.add_participant(
-                    &key,
-                    ocean_core::RoomParticipant {
-                        id: "late".into(),
-                        kind,
-                        display_name: "Late".into(),
-                    },
-                    Utc::now(),
-                )?;
-                let (existing, _) = store.add_attachment(
-                    &key,
-                    "0123456789abcdef0123456789abcdef",
-                    "safe",
-                    "text/plain",
-                    4,
-                    "digest",
-                    "alice",
-                    Utc::now(),
-                )?;
-                let before = store.get(&key)?.unwrap().transcript.len();
-                assert!(matches!(
-                    store.add_human_attachment(
+            state
+                .rooms
+                .write(|store| {
+                    store.add_participant(
                         &key,
-                        "1123456789abcdef0123456789abcdef",
-                        "forged",
+                        ocean_core::RoomParticipant {
+                            id: "late".into(),
+                            kind,
+                            display_name: "Late".into(),
+                        },
+                        Utc::now(),
+                    )?;
+                    let (existing, _) = store.add_attachment(
+                        &key,
+                        "0123456789abcdef0123456789abcdef",
+                        "safe",
                         "text/plain",
                         4,
                         "digest",
-                        "late",
-                        Utc::now()
-                    ),
-                    Err(ocean_store::RoomStoreError::AttachmentActorNotHuman { .. })
-                ));
-                assert!(matches!(
-                    store.remove_human_attachment(&key, &existing.id, "late", Utc::now()),
-                    Err(ocean_store::RoomStoreError::AttachmentActorNotHuman { .. })
-                ));
-                assert_eq!(store.attachments(&key)?.len(), 1);
-                assert_eq!(store.get(&key)?.unwrap().transcript.len(), before);
-                Ok::<(), ocean_store::RoomStoreError>(())
-            })
-            .unwrap();
+                        "alice",
+                        Utc::now(),
+                    )?;
+                    let before = store.get(&key)?.unwrap().transcript.len();
+                    assert!(matches!(
+                        store.add_human_attachment(
+                            &key,
+                            "1123456789abcdef0123456789abcdef",
+                            "forged",
+                            "text/plain",
+                            4,
+                            "digest",
+                            "late",
+                            Utc::now()
+                        ),
+                        Err(ocean_store::RoomStoreError::AttachmentActorNotHuman { .. })
+                    ));
+                    assert!(matches!(
+                        store.remove_human_attachment(&key, &existing.id, "late", Utc::now()),
+                        Err(ocean_store::RoomStoreError::AttachmentActorNotHuman { .. })
+                    ));
+                    assert_eq!(store.attachments(&key)?.len(), 1);
+                    assert_eq!(store.get(&key)?.unwrap().transcript.len(), before);
+                    Ok::<(), ocean_store::RoomStoreError>(())
+                })
+                .unwrap();
         }
     }
 
@@ -1972,7 +1977,10 @@ mod tests {
         assert_eq!(served.as_ref(), contents.as_slice());
 
         // The room explains itself without anyone reading the attachment list.
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         assert!(
             transcript
                 .iter()
@@ -2074,7 +2082,10 @@ mod tests {
             files_under(state.room_attachments_root.as_path()).is_empty(),
             "the bytes must go with the row"
         );
-        let transcript = with_rooms(&state, |store| store.transcript(&key, None)).unwrap();
+        let transcript = state
+            .rooms
+            .read(|store| store.transcript(&key, None))
+            .unwrap();
         assert!(
             transcript
                 .iter()

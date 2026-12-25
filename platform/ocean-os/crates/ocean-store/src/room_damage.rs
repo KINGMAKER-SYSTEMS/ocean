@@ -3,9 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::params;
 
-use super::{write_u64_text, MessageDraft, Result, RoomStoreError, SqliteRoomStore};
+use super::{write_u64_text, MessageDraft, Result, RoomReader, RoomStoreError, RoomWriter};
 
 /// What is known of a confirmed message that cannot be shown.
 #[derive(Debug, Clone)]
@@ -18,7 +18,7 @@ pub struct DamagedEvent {
     pub note: String,
 }
 
-impl SqliteRoomStore {
+impl RoomWriter {
     /// Writes the line and moves the room behind the message, both or neither.
     /// None when the room is there already. If this Ocean sent the message, it
     /// leaves the outbox like any other that the ledger has.
@@ -28,10 +28,8 @@ impl SqliteRoomStore {
         event: &DamagedEvent,
         now: DateTime<Utc>,
     ) -> Result<Option<RoomMessage>> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !Self::room_is_open_on(&tx, key)? {
+        let tx = self.begin_write()?;
+        if !RoomReader::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
         let position = Self::confirmed_position_on(&tx, key)?;
@@ -65,7 +63,7 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomStore;
+    use crate::{RoomStore, SqliteRoomStore};
     use serde_json::json;
 
     fn shared_room() -> (SqliteRoomStore, RoomKey) {

@@ -358,7 +358,8 @@ target.
   policy. An `exact_model` turn is continued on the model its marker stores, and
   again as an exact-model turn. Admission stamps `TURN_ORIGIN_CONTINUATION` so an
   interrupted continuation is settled without scheduling another. Room work cards
-  are excluded. The continuation quotes the original request as fenced context. Its
+  are excluded, and so are wakes: `SessionMessages::open` plans another wake instead
+  (`wakes.rs`). The continuation quotes the original request as fenced context. Its
   client, `ocean-daemon-restart`, is a wake in `ocean_core::clients`, so the chat
   keeps its name, client text and tools, except structural edits and the owner's
   machines: they need the decision token of a turn the person sent.
@@ -420,7 +421,7 @@ target.
   allow.
 - `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
 - Boxes have an `id` and a `kind` (`desktop` or `phone`). The takeover routes take the box `id`: the session id for the desktop box, `phone:<session_id>` for the session's phone (leased by the `phone_*` tools). Each box has its own takeover with the same rules, including the refresh form and `409 takeover_lapsed` (a phone heartbeat must never start a takeover); the desktop one is shared by the `browser_*` and `desktop_*` tools. The listing is still built field by field and must never carry `vnc_url` for either kind; `BrowserBox` has no control link for either.
-- The room board endpoint folds the messages of `SqliteRoomStore::room_cards` on a blocking worker, outside the lock of the rooms, and never reads the rest of the room. Its `last_seq` is where a client follows `/events`; the board carries its write clocks, so the client goes on folding (`ocean_board::Board::apply`). It uses the same read authority as the transcript and introduces no board write route.
+- The room board endpoint folds the messages of `RoomReader::room_cards` on a blocking worker, outside the lock of the rooms, and never reads the rest of the room. Its `last_seq` is where a client follows `/events`; the board carries its write clocks, so the client goes on folding (`ocean_board::Board::apply`). It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
   UUID and arm a registry-only terminal guard before advisory preparation.
   Caller request IDs can be reused; normal completion, orphan cleanup and async
@@ -477,12 +478,16 @@ target.
   stopped beside it. Resuming a row notifies as well.
   Whatever else changes a `rev` has to do the same.
   `SessionMessages::enqueue` saves work that Ocean itself gives to a session as
-  `queued`. No route does that. `message_dispatcher.rs` is the one task that starts
+  `queued`. No route does that; `helpers.rs` does. `message_dispatcher.rs` is the one task that starts
   it, through `turn_continuation::admit` like a resumed turn: with the lease and the
-  slot in hand, unattended, and only on a model that is there. It never starts a
-  message while its session has an open row, a lease or an owed continuation, and
-  takes only a program's slot. A tool list saved with the message travels
-  in `MessageClaim`, never in a request, and is the strict list of every turn of it.
+  slot in hand, unattended, and only on a model that is there. A tool list saved with the
+  message travels in `MessageClaim`, never in a request, and is the strict list of every
+  turn of it.
+  `start_ready` starts what waited for a provider first, then the wakes (`wakes.rs`), then
+  new work. `Blocked::seat` is the one way to a session and a slot, so nothing starts twice:
+  not while the session has a lease or an owed continuation, and it asks for the session
+  before it takes a slot, because a slot that is given back wakes the dispatcher at once.
+  Only what waited can have a slot that programs leave to people.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
   `TurnLimiter::freed`; both have this one listener. Whatever else can make a
@@ -490,7 +495,9 @@ target.
   while a message waits for a provider does it also look every 30 s.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
-  gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs; removing a
+  gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs. While no turn
+  of that id runs, `stop_resting` ends the wait of the message for a provider, changes
+  nothing if a cancel has ended that before, and else stops the message with all beneath it. Removing a
   connected device stops only the message that its running turn works on, and the jobs
   that its turns started. Results go after 7 days and
   rows after 90 (`clean_up_daily`). The Surface proxy does not forward these
@@ -574,8 +581,8 @@ target.
   - A row in `jobs` exists before the command starts. Without one the command runs
     without a job; it is never refused because a disk is full.
   - A result of a call goes away only after `JobHost::saved` has seen it in the session
-    file, and an owed one becomes `seen` only there, also one that the tool `jobs`
-    returned. `Jobs::adopt` settles what a killed
+    file. An owed one is `carried` there, also one that the tool `jobs` returned, and
+    `seen` once an answer of a model is saved after it. `Jobs::adopt` settles what a killed
     daemon left, before intake, and asks the session file whether a call has its result.
   - Dropping the call kills the command, except while the daemon shuts down.
   - Never hold the lock of the store while a thread waits or sleeps: every message and
@@ -587,6 +594,73 @@ target.
     device is gone.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
+- `helpers.rs` has the tools `session_send`, `session_list` and `session_cancel` and what
+  sessions read of each other. `ocean-store/src/helpers.rs` has the rules of the rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#helpers) those for people.
+  - `SendingTurn` is what the daemon knows about the turn. No argument of a tool may say
+    who sends.
+    Its `model` is the qualified route: the bare name of the global model can belong to
+    another provider and login.
+  - `TurnMessage` holds the row of the running turn. A turn without one gets it in the
+    transaction that saves its first task, and `take` at its end waits for a send in
+    progress, so no task is saved that a stop does not find.
+  - `tools_for` is the only place that makes the list of a helper. `MessageClaim::helper`
+    makes `agent_turn_admission` call `PromptControl::reading_only` for its first turn, a
+    resume and a wake alike. A saved list names the shell `READING_SHELL`, which an Ocean
+    without that rule does not know, so it gives none.
+  - `may_leave` keeps the work of a chat that stays on its owner's computers there, and
+    `SessionMessages::enqueue` saves the mark with the task, so that every turn of the
+    helper has it. `silent` hides what a helper with the mark says from a chat that has
+    lost it. The mark of a helper never follows from its own model.
+  - The turns of a helper have the origin of a continuation, because an older Ocean goes on
+    with any other interrupted turn by itself, with all tools of the agent.
+  - A note shares `NEWS_BYTES` by `fair_limit`, and `shortened` says how much is missing. It
+    says which task a result is about, because the chat may no longer have sent it in its
+    history.
+  - Everything that another session wrote goes through `block`.
+  Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
+- `questions.rs` lets a task ask whoever gave it: `session_ask`, the answer by
+  `session_send` with `reply_to` or `POST /v1/messages/{id}/answer`, and what both sides
+  read. `ocean-store/src/questions.rs` has the rules of the rows, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#questions) those for people.
+  - `may_ask` says which turns have the tool: one with a message that no person sent, whose
+    agent lists it. `tools_for` leaves it to a helper whose sender lacks it.
+  - The answer is the result of the question, so tries, wakes and restarts are those of
+    `wakes.rs`. Add no second way to reach a session.
+  - Asking saves the settings of a program's message, which has none before, so that the
+    wake with the answer can go on with it (`begin_task`): all of `SendingTurn::request`
+    but its text and pictures, on the model that the turn ran on.
+  Verify with `--bin ocean-daemon questions::`.
+- `wakes.rs` starts a turn in an idle chat when a job or a helper of it has ended.
+  `ocean-store/src/wakes.rs` plans the wakes, and
+  [`SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md#wakes) has the rules for people.
+  - What a chat is owed, and when, is in its rows (`reply_*`). A try is counted before it
+    begins and plans the next one, so nothing has to be written when it fails.
+  - `may_wake` is the only place that decides against a wake. Then `let_rest` leaves the
+    results to the next turn. A refused admission leaves the planned tries alone. The
+    table names no chat whose turn runs or waits for a provider, so that no try is lost.
+    But what a person typed into the session of a helper holds no task up while it waits:
+    the wake of the task takes its place.
+  - A wake of a person's chat waits for a provider like the person's turns, on a row that
+    is marked `woken`. The turn that goes on is the same wake: it is neither counted nor
+    announced again (`TurnProvenance::goes_on`). One of a helper never waits.
+  - Only a saved stop counts as the person's (`stopped_chats`): the session file says
+    `cancelled` for a shutdown as well.
+  - If a message of its session waits, a wake goes on with that (`Start::Woken`). Else it
+    is one because Ocean started it (`held_lease`) under the name `ocean-wake`. A refused admission puts it back (`Outcome::PutBack`). Its origin is `TURN_ORIGIN_WAKE`, and `RequestStatus.wake` is set.
+    Its message starts with `ocean_core::wake::MARKER`, and every screen and every rule
+    about what a person typed tells it by that.
+  - A session with a waiting message that has settings of its own wakes by `begin_task`, on
+    those, as the client that they name, and unattended. What stands in its way ends the
+    task. A wake of the chat itself leaves such a message alone.
+  - The session file counts the wakes in a row (`DurableSessionTurn::wakes`), at admission.
+    Never count them by the text of messages: a `Stop` hook writes some too.
+  - A web client names its model with every turn and never pins the session, so admission
+    keeps one that the session would not choose by itself (`DurableSessionTurn::model`)
+    for the wake. `Session::set_model` clears it: a later pin wins.
+  - It has no decision token, like a continuation: its questions wait for the person,
+    and `check_explicit` denies.
+  Verify with `--bin ocean-daemon wakes::`.
 - `walls.rs` makes the recording wall of the factory's commands when `[walls]` asks for
   it, and counts what it saw from the one `log stream` of this daemon into
   `walls/<config folder>/record.json` in the state folder. The guard's folder and what
@@ -685,7 +759,8 @@ target.
   `cargo test -p ocean-daemon identity::` covers the resolver and directly
   checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
-- `provider_wait.rs` lets a person's chat wait when no provider can serve it, and owns
+- `provider_wait.rs` lets a person's chat wait when no provider can serve it, also a turn
+  with which Ocean woke it, and owns
   `POST /v1/requests/{id}/start`. The turn ends for good. `begin` turns its message
   into a `waiting` row before clients hear of the end, and gives a turn without a row
   one. `look` tells the dispatcher what may go on: at its time, early when a route no
@@ -697,7 +772,9 @@ target.
   `PromptControl::going_on_after` makes it ask the unanswered round without a new
   message. That holds only while the turn that stopped is the last one of the
   session: `claim_wait` checks it under the lease, and every admitted turn and every
-  undo ends the wait (`replace_wait`). `Wait` in the saved request bounds the repeats and
+  undo ends the wait (`replace_wait`). The end of a wait is no stop: what the message has
+  sent goes on, and the message is open until that has ended. A row can wait for both, and
+  then it waits for the provider first. `Wait` in the saved request bounds the repeats and
   keeps the deadline that the message came with;
   a row that is started without it would be asked without end. Which clients wait is
   `Client::waits` in `ocean-core`: set it only for one that shows the wait and can
@@ -705,7 +782,8 @@ target.
   `--bin ocean-daemon session_messages`.
 - `running.rs` owns `GET /v1/running` and `POST /v1/running/seen`: one entry per
   request that did not end and per chat that waits for a provider, joined with the session index, and what needs a
-  person (`question`, `failed`, `stuck`, `plan_empty`). It keeps no clock and no
+  person (`question`, `failed`, `stuck`, `plan_empty`). Both say which turns are wakes, also while they wait; a
+  helper never needs a person. It keeps no clock and no
   table of its own: `AgentRuntime::turn_signs` says when a turn was last heard and
   whether that counts as silent, and `session_overview` which last turns ended
   badly. A chat counts as failed for seven days, if it is a person's
@@ -961,9 +1039,8 @@ target.
   watcher, then commits the reply (transcript row for Local rooms, outbox row
   for federated rooms) and settles the work card `Done`. The registry state
   promises nothing about the reply row, so a fixture that observed
-  `Completed` must await the row itself: subscribe to the matching wake bus
-  (`room_access_wakes.test_subscribe()` for the outbox, `room_wakes` for the
-  transcript) before the invoke, reread SQLite on every hint under a deadline
+  `Completed` must await the row itself: watch the room
+  (`state.rooms.wakes().watch(&room)`) before the invoke, reread SQLite on every hint under a deadline
   (`await_pending_outbox_row` in `main.rs` tests), or poll the row with a
   deadline as the `p2c_` fixtures do. Never read the row right after the
   registry poll, and never fix this with a sleep.
@@ -1274,7 +1351,7 @@ target.
 - Slack Socket Mode, API/credential access, reconnects, replies, files, and real Canvas delivery are `ocean-slack` extension concerns. Private `slack_canvas_fulfillment.rs` is only the temporary typed host ingress/readback, runtime lookup, scoped-event, and lifecycle-enforcement compatibility seam; do not grow it into a second Slack transport authority.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
 - `model_roles.rs` owns once-at-startup fail-open `[roles]` loading and pure turn/advisor alias precedence only. Keep `AppState`, warning call sites, provider routing/readiness, persisted model selection, and advisor execution in their existing owners; do not trim or validate role strings during extraction. Run `cargo test -p ocean-daemon model_roles` for turn precedence and empty session pin behavior.
-- Post-turn advisor execution is best-effort and isolated from the completed main turn: preserve activation/alias precedence, use only the dedicated fixed two-permit `AppState` limiter with immediate fail-open saturation, hold its owned permit across the provider call, and keep the call under a fixed 30-second timeout. Advisor Extension payloads retain `note`/`severity`/`model` and carry the authoritative originating `turn_id`; logs and Prometheus labels must never contain prompt, response, or note content, and metrics labels remain fixed-cardinality outcomes only.
+- Post-turn advisor execution is best-effort and isolated from the completed main turn: preserve activation/alias precedence, use only the dedicated fixed two-permit `AppState` limiter with immediate fail-open saturation, hold its owned permit across the provider call, and keep the call under a fixed 30-second timeout. A turn of a helper has none, because nobody reads along. Advisor Extension payloads retain `note`/`severity`/`model` and carry the authoritative originating `turn_id`; logs and Prometheus labels must never contain prompt, response, or note content, and metrics labels remain fixed-cardinality outcomes only.
 - Terminal request settlement publishes the failure cause under `error`,
   `last_event.error`, and the legacy `message` in `GET /v1/requests`. The prompt
   stderr transcript stays separate. Successful and cancelled requests omit
@@ -1301,7 +1378,29 @@ target.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `calls.rs` owns the LiveKit room token handler and its two authorization gates. Check trimmed IDs and open `call:` rooms before configuration. Other rooms skip the existence check. Only the operator secret grants publish. Keep the shared environment guard and characterization tests in `main.rs`.
-- `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition and call persistence/retries in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
+- `rooms.rs` owns `Rooms`, the only way to the room database: one writer behind a
+  lock and, beside it, up to 16 readers with a connection each. `read` lends a
+  `RoomReader`, which has nothing that changes a room, in one transaction: all it
+  reads is from one moment, and what a finished `write` saved is in it. `write`
+  lends the `RoomWriter`. Reads wait for nobody, so a check and the change that it
+  guards belong in one `write`, also when the change is a file and not a row, as in
+  the orphan GC. Never call either from inside a closure. Both may block; they give
+  the other tasks of their thread away first (`block_in_place`), so no caller needs
+  `spawn_blocking` for them. A database in memory has one connection for both. A
+  call over 100 ms writes one log line with the place in the code that made it, and
+  `/metrics` has the times (`ocean_room_database_*_seconds`).
+- `room_wakes.rs` owns the hints that a room has changed (`rooms.wakes()`). Send one
+  only after `write` has returned: `message`, `access` (also for an agent's work
+  card) or `cursor`; `listing` for what only the room list shows. A watcher gets the
+  hints of its own room, first watches and then reads, and reads again when it missed
+  some. Whoever works for all rooms follows `changes()`, which names each changed
+  room and cannot fall behind, or `messages()`, which names only rooms with a new
+  message: the summaries follow it, because a shared room has a heartbeat and each
+  pass costs a request to a model. Every change of a row of the room list needs a hint,
+  because `GET /v1/rooms/changes` (`persistent_rooms/changes.rs`; the same events come
+  on a room's `/events?list=true`) is all that the web app hears after it loaded the
+  list.
+- `persistent_rooms.rs` owns durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition and call persistence/retries in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
 - The room audit writer scan includes every top-level ocean-store source,
   including `room_mail_drafts.rs` (which writes no transcript audit types).
   Verify with `cargo test --locked -p ocean-daemon persistent_rooms::tests::every_store_audit_writer_has_a_render_rule`.
@@ -1313,7 +1412,7 @@ target.
   ambiguous outcomes remain reserved and cannot be retried.
 - Team-platform P2: Local human joins and posts use the persisted daemon owner from GET/PUT /v1/me; client human ids/names are ignored, and the owner must be on the roster. The owner id resolves from the team member id with the same precedence and strict parsing as `GET /v1/identity` (#41): `<runtime config dir>/member.toml` (`member_id`, optional `display_name`), then `OCEAN_MEMBER_ID`; only when neither names anyone does it fall back to `OCEAN_OWNER_NAME`/`USER`. The seeded owner id is that member id exactly as `GET /v1/identity` reports it, except each `@` becomes `-` because `@` starts a room mention (`ec@kingmaker` → `ec-kingmaker`; case and length kept; mapping owned by `ocean_store::owner_participant_id_for_member`). The member id only seeds a fresh install: an owner id already persisted in rooms.db is never re-keyed (a login-derived owner keeps its id and roster rows when `member.toml` appears or changes; moving it would be a separate explicit migration). `member.toml` is read before the store guard is taken. Federated posts retain their credential-owned human member.
 - Owner rename federation (#781): after the local `PUT /v1/me` commit, `me_put` calls `FederationSupervisor::propagate_owner_rename`, one `PATCH /api/v1/operators/self {"display_name"}` per distinct bearer behind a non-revoked credentialed room (Bedrock renames the operator and every active human room member in one transaction), then mirrors an accepted name into the stored roster row of the credential's local human member. A network error, 5xx, 429 or 404 (older Bedrock) keeps the local rename and records an in-memory pending rename per bearer that each room epoch re-sends before its first roster fetch; any other status (400, 401, 403) is logged and not retried. Pending renames do not survive a restart; the next `PUT /v1/me` re-sends. Pinned by `owner_rename_*` in `room_federation.rs` and `me_put_renames_the_owner_in_the_federated_room_snapshot`.
-- `room_federation.rs` owns the restart-safe outbound Bedrock room client and AppState-owned `FederationSupervisor`: strict origin-only client construction, header-bearer SSE receive/reconnect, roster/presence projection, durable Pending sender scans, stable producer/control admission, owner bootstrap, idempotent redemption/self-join recovery, safe-agent registration, status/revoke policy, and post-commit wakes/dispatch hints. SQL remains `ocean-store`; HTTP handlers and local agent execution remain `persistent_rooms.rs`. Keep exactly one task tree per room, serialize stop/join before the next epoch, start existing credentials before the bounded-concurrency all-row recovery worker, select sender Notify + bounded periodic durable scan + cancellation, let a message that cannot be sent wait on its own (up to five minutes) while the connection stays, and never hold `RoomStoreHandle` across network I/O or `.await`. POST 201 never mutates transcript/outbox; ordered SSE is the only ingest/removal rail, apart from the owner's discard of a `Failed` row. Presence follows the authenticated SSE lease, not merely the access-state label. Bearers, registration keys, and invite codes (except intentional invite success) never enter logs/errors/debug output or surface projections. Successful local invite redemption additively returns the daemon-authoritative `room_key` beside the existing access projection so clients never trust an editable deep-link path as room authority. The roster `MembersEnvelope` stays `deny_unknown_fields` but explicitly accepts and ignores Bedrock's `caller_member_ids` (and `WireMember` its `operator_id`); any new Bedrock roster field must be added the same way, or every receiver epoch fails after `hello` and the room never leaves `recovering` (`roster_with_caller_member_ids_reaches_live`).
+- `room_federation.rs` owns the restart-safe outbound Bedrock room client and AppState-owned `FederationSupervisor`: strict origin-only client construction, header-bearer SSE receive/reconnect, roster/presence projection, durable Pending sender scans, stable producer/control admission, owner bootstrap, idempotent redemption/self-join recovery, safe-agent registration, status/revoke policy, and post-commit wakes/dispatch hints. SQL remains `ocean-store`; HTTP handlers and local agent execution remain `persistent_rooms.rs`. Keep exactly one task tree per room, serialize stop/join before the next epoch, start existing credentials before the bounded-concurrency all-row recovery worker, select sender Notify + bounded periodic durable scan + cancellation, let a message that cannot be sent wait on its own (up to five minutes) while the connection stays, and never hold a closure of `Rooms` across network I/O or `.await`. POST 201 never mutates transcript/outbox; ordered SSE is the only ingest/removal rail, apart from the owner's discard of a `Failed` row. Presence follows the authenticated SSE lease, not merely the access-state label. Bearers, registration keys, and invite codes (except intentional invite success) never enter logs/errors/debug output or surface projections. Successful local invite redemption additively returns the daemon-authoritative `room_key` beside the existing access projection so clients never trust an editable deep-link path as room authority. The roster `MembersEnvelope` stays `deny_unknown_fields` but explicitly accepts and ignores Bedrock's `caller_member_ids` (and `WireMember` its `operator_id`); any new Bedrock roster field must be added the same way, or every receiver epoch fails after `hello` and the room never leaves `recovering` (`roster_with_caller_member_ids_reaches_live`).
 - `room_federation/reading.rs` alone decides that a message of a shared room is damaged (`Damage`), from the bytes of one complete event and before any other read. Only a row that names this room and its own number (`Event::row`) can be stepped past; the store writes the System line and the new position in one transaction (`step_past_damaged_event`). Every other failure (roster, local database, connection, another room's row, a number that goes back) is a `Trouble` and leaves the room where it is. Do not give `Damage` a source that can fail for another reason, and do not make `MessagePayload` refuse unknown fields: a newer Ocean's healthy message would be lost. `room_federation/behind.rs` owns the wait (up to five minutes, short again only after a connection that was of use, ended early by `wake_sender`), one warning per room and reason, and the list `rooms_behind` in `/health`. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon room_federation::`.
 - A post in a room may carry `message_id`; `room_messages` in `/health` is the level of that. Local rooms keep it in `room_message_ids`, shared rooms use it as `client_event_id`. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon persistent_rooms::tests::posts`.
 - Invite redemption initializes newly created rooms with owner-local
@@ -1338,11 +1437,10 @@ target.
   collapse to one canonical member ID and ambiguous names are ignored. The
   message body is unchanged; confirmed federation dispatch retains its existing
   admission rules (#688).
-- `GET /v1/rooms/persistent/{key}/events` is the open, non-call persistent-room merged SSE tail: it bootstraps full `room_access` and JS-safe decimal-string `room_read_cursor` projections without `event.id`, preserves id-bearing `room_message` replay via `Last-Event-ID` (numeric or 400; wins over `after_seq`), then tails three post-commit wake buses (`RoomAccessWakeBus`, `RoomReadCursorWakeBus`, `RoomWakeBus`). Wake hints are payload-free; relevant and lagged hints reread SQLite. Cursor tails use the daemon Local principal or the credential-owned federated human principal, suppress unsupported/transient projections rather than emitting false clears, and deduplicate the unified `{room_id,read_seq}` wire body. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404, `call:` rooms return the typed unsupported rejection, and the stream uses the shared 3-second keepalive plus shutdown wrapper. Every non-call production transcript writer must publish only after its allocating transaction commits. Tail tasks must select downstream `tx.closed()` so disconnected clients release state and wake receivers without a new hint. A tail that observes its room closed runs one final durable catch-up before ending, so a close committing between a page read and the openness check still delivers its marker.
+- `GET /v1/rooms/persistent/{key}/events` is the open, non-call persistent-room merged SSE tail: it bootstraps full `room_access` and JS-safe decimal-string `room_read_cursor` projections without `event.id`, preserves id-bearing `room_message` replay via `Last-Event-ID` (numeric or 400; wins over `after_seq`), then follows the hints of its room in one task per stream (`persistent_rooms/events.rs`). Hints carry no content; one read of SQLite answers all hints that wait, and missed ones. The read cursor uses the daemon Local principal or the credential-owned federated human principal, sends nothing for unsupported/transient projections rather than emitting false clears, and is deduplicated as the unified `{room_id,read_seq}` wire body. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404, `call:` rooms return the typed unsupported rejection, and the stream uses the shared 3-second keepalive plus shutdown wrapper. Every non-call production transcript writer must publish only after its allocating transaction commits. The task must select the closed end of its client so that a disconnected client releases state and watcher without a new hint. A stream stays open after its room is closed: it gets the marker, still the end of an agent's work, and nothing else.
 - Every read of a room's transcript (`GET /v1/rooms/persistent/{key}`, `/transcript`, `/snapshot`) takes one `TranscriptQuery`: rows after `after_seq`, the newest rows before `before_seq`, the newest of all with `tail=true`, or one `thread` by its root. Rows are always ascending; `next_seq` leads on after the page and `prev_seq` before it, each `null` at its end. Two of them that contradict each other are a 400, never a silent choice. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon a_room_opens_at_its_newest_rows`.
-- Room access and read-cursor tails discard other rooms' hints before locking the store. Same-room wakes and broadcast lag use `is_open` to check room openness without loading the roster or transcript. Closing a room publishes an access wake that reaches both tails.
 - Room wire fixtures: `tests/fixtures/room-wire/*.json` are the daemon's own answers on the room routes the Surface decodes (`GET /v1/me`, create, join, the open response, whole and at its newest rows, the 404 body, both pages of a forward transcript read, the page before the newest rows, one thread, both rooms-list pages with `read_states`/`next_cursor`/`muted`, read-cursor GET and PATCH, attachment upload and list, agent settings, agent bindings, invite mint and redeem against the disposable Bedrock, every `RoomAccessState` projection, and the merged `/events` tail grouped by event name with one `room_agent_run` frame per `RoomAgentRunState`). `persistent_rooms::tests::wire_fixtures::room_wire_fixtures_match_the_daemon_serializers` drives the real `room_routes()` router over a disposable store, rewrites only the run's clock readings under the timestamp keys and the one server-minted attachment id, and fails when a committed file differs from the live serialization or nothing generates a committed file any more. Regenerate with `OCEAN_UPDATE_WIRE_FIXTURES=1 cargo test -p ocean-daemon room_wire_fixtures` (never by hand) and land a wire change together with the regenerated files and a green `cargo test -p ocean-surface-ui wire_fixtures` from `apps/ocean-surface`, whose production decoders read these files; a field the Surface never decodes may still change without a Surface change. This replaces the hand-vendored snapshots of legacy ocean-surface#225/#233.
-- Room agent work cards (team-platform P3): `room_agent_runs.rs` owns `RunTracker`, which `spawn_room_agent_turn` starts in `Queued` after admission, the session lease and request registration and before it spawns the turn task, so the card is durable before the start returns `Ok` (a resumed answer settles its parked run `Done` on that `Ok`, and restart recovery reads the card as the successor; a task aborted before it settles fails the card through the turn finalizer), folds the turn's own runtime events from its `PromptControl` event sink into (`TurnStart`/deltas/`ToolExecutionEnd` → `Thinking`, `ToolExecutionStart` → `RunningTool{label}` + tool count + written paths; room turns have no product SSE bridge onto the agent bus), drains that watcher before the terminal write, and ends `Done{summary, reply_seq}`, `Failed{reason}`, or `Cancelled` — the card projects the request's authoritative terminal state, so a request the registry settled `Cancelled` (owner cancel, including a late success the cancel won) while its admission is still current ends `Cancelled`; an admission that lost authority ends `Failed{room_request_authority_changed}`. Each change is an ocean-store `put_room_agent_run_from_turn` followed by a room access wake: the turn's write never rewrites a run another writer already closed (the tracker adopts that row and stops) and always keeps the stored answer claim, so a late progress line or finish from an asking turn cannot reopen a claimed or settled answer; the merged room SSE tail runs a fourth subscriber on `RoomAccessWakeBus` that emits recent runs on connect and every changed run as a `room_agent_run` frame (dedup by full projection). `GET /v1/rooms/persistent/{key}/runs` lists the last 50. `RunTracker::start` stamps the card's `request_id` with the request `spawn_room_agent_turn` registered for the turn (the id the invoke response returns and `POST /v1/requests/{id}/cancel` accepts; auto-convene, thread-reply and federated dispatch turns carry their own registered id) — never a fresh id and never the decision token; both projections carry it, and rows stored before the field decode it as absent. Startup marks every non-terminal run `Failed` (restart interruption). Runs are owner-local and never cross federation; tool args, outputs, and diffs stay in the agent session, except the details of a call that needs a person, while it waits.
+- Room agent work cards (team-platform P3): `room_agent_runs.rs` owns `RunTracker`, which `spawn_room_agent_turn` starts in `Queued` after admission, the session lease and request registration and before it spawns the turn task, so the card is durable before the start returns `Ok` (a resumed answer settles its parked run `Done` on that `Ok`, and restart recovery reads the card as the successor; a task aborted before it settles fails the card through the turn finalizer), folds the turn's own runtime events from its `PromptControl` event sink into (`TurnStart`/deltas/`ToolExecutionEnd` → `Thinking`, `ToolExecutionStart` → `RunningTool{label}` + tool count + written paths; room turns have no product SSE bridge onto the agent bus), drains that watcher before the terminal write, and ends `Done{summary, reply_seq}`, `Failed{reason}`, or `Cancelled` — the card projects the request's authoritative terminal state, so a request the registry settled `Cancelled` (owner cancel, including a late success the cancel won) while its admission is still current ends `Cancelled`; an admission that lost authority ends `Failed{room_request_authority_changed}`. Each change is an ocean-store `put_room_agent_run_from_turn` followed by an access hint: the turn's write never rewrites a run another writer already closed (the tracker adopts that row and stops) and always keeps the stored answer claim, so a late progress line or finish from an asking turn cannot reopen a claimed or settled answer; the room event stream emits recent runs on connect and every changed run as a `room_agent_run` frame (dedup by full projection). `GET /v1/rooms/persistent/{key}/runs` lists the last 50. `RunTracker::start` stamps the card's `request_id` with the request `spawn_room_agent_turn` registered for the turn (the id the invoke response returns and `POST /v1/requests/{id}/cancel` accepts; auto-convene, thread-reply and federated dispatch turns carry their own registered id) — never a fresh id and never the decision token; both projections carry it, and rows stored before the field decode it as absent. Startup marks every non-terminal run `Failed` (restart interruption). Runs are owner-local and never cross federation; tool args, outputs, and diffs stay in the agent session, except the details of a call that needs a person, while it waits.
 - Room model selection uses a routable admission-snapshot override, otherwise the admitted package model, then the runtime's existing global fallback. Check overrides with the runtime resolver, not picker membership or provider readiness; explicit per-turn `model_id` keeps priority and no global selection is changed.
 - Run admission and `room_ask` parking propagate work-card store failures. No successor is admitted before its card commits; a failed park returns a tool error without ending the turn or retaining an in-memory parked state. The already-posted question remains in the append-only transcript. Progress-only projections remain best-effort.
 - Room agents in the conversation (team-platform P4): Local-room turns get two turn-bound tools from `room_tools.rs` through the opaque `AgentRuntime::admit_room_turn_tools` rail after the unchanged ambient capability intersection — `room_post_update` (posts into the run's thread and sets the card summary; at most 12 per run) and `room_ask` (posts the question, parks the run in `AwaitingReply`, and terminates the turn). `room_post_message` resumes parked runs: a human reply whose `thread_parent_seq` matches a parked run's thread root first claims the run with the store's durable compare-and-swap (`answer_seq`; a concurrent reply that loses the claim is ignored), then convenes the same (room, agent) session once, sharing the per-row `convened`/`admitted` sets, and only an admitted successor closes the run `Done`. A refused admission releases the claim and leaves the run parked for the next reply. The claim is an `AnswerClaim` guard held across the admission awaits: settled explicitly with the admission outcome, or, when the posting request's future is dropped mid-way (client disconnect), settled on drop from durable evidence exactly like the startup sweep, so a claim never outlives its request. Parked runs survive restart; the startup sweep settles an outstanding claim from durable evidence (a successor run triggered by that answer closes it, otherwise the claim is released) and never replays the ambiguous dispatch. Every room turn's permission waiters are bound to a per-run decision token held only in `room_agent_runs.rs` memory; `DaemonPermissionPolicy.wait_hook` mirrors each wait onto the card (`AwaitingPermission` + `pending_permission { permission_id, tool_label }`, and `details` only for a call that needs a person, never other raw args), and `POST /v1/rooms/persistent/{key}/runs/{run_id}/permission` resolves it through `resolve_permission_waiter`, the same authority as `/v1/permissions/{id}/decision`. The body must name the exact pending request (`permission_id`, plus the card's `tool` when the client has it); a missing id is 400, and anything but the run's current pending request — stale, already decided, another tool, or nothing pending — is 409 without touching any waiter, so a retried Allow/AllowSession never applies to a later request. Per-room agent overrides (`GET/PUT .../agents/{agent_id}/settings`: instructions overlay ≤4000 chars, model alias) are local only; membership is the local roster in Local rooms and, in federated rooms, a bound agent member the credential's local human owns and is eligible for (Live or Recovering room; `room_agent_authority::federated_owned_agent_member`; other members 404 `agent_not_in_room`), captured immutably in the admitted turn, revalidated before registration, and applied from that capture. Both mutation routes require the existing explicit operator header before lookup; by the operator's 2026-10-08 decision a first-party surface the operator is signed into attaches the operator key for exactly these routes and `PUT /v1/me` (web proxy: logged-in session only; Tauri: native shell; see the request-authority manifest below and `apps/ocean-surface/AGENTS.md`); the daemon gate itself is unchanged.
@@ -1600,7 +1698,7 @@ target.
   and the chat messages after `covers_seq`, never the lines that Ocean writes itself, makes one timed, permit-limited provider call
   without tools or a session, and saves the words and the new reach in one
   transaction (`write_room_summary`). It runs from `POST .../summarize`, and on its
-  own (`run_summaries`, woken by the room wake bus) after 200 new messages in a room
+  own (`run_summaries`, woken by `messages()`) after 200 new messages in a room
   with an active `room_history` agent. A pass that fails leaves the old summary and
   is not repeated on its own for 15 minutes. Prefer explicit `summarize`, then `fast`
   roles; otherwise preserve the bound provider/model pair. In a room that stays on its

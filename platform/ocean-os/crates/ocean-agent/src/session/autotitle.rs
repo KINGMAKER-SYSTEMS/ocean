@@ -5,7 +5,8 @@
 //! the sixth message for a second and last one, when the chat has shown what it
 //! is about. A call that fails is never repeated, and a title that a person gave
 //! is never replaced. Nobody leads the chats of the factory, of helpers, of
-//! programs and of Rooms, so those never cost a call.
+//! programs and of Rooms, so those never cost a call. Neither does the answer to a
+//! message that nobody wrote, when Ocean has woken the chat: the next one pays.
 //!
 //! The words of a chat go only to the provider that has just answered in it, and
 //! the call carries the chat's `local_only` mark. A title holds those words too: it
@@ -104,7 +105,11 @@ impl TitleCall {
             _ => false,
         };
         let named = session.title_source == Some(TitleSource::User);
-        if !due || named || !led_by_a_person(session, messages) {
+        let woken = session
+            .durable_turn
+            .as_ref()
+            .is_some_and(|turn| turn.is_wake());
+        if !due || named || woken || !led_by_a_person(session, messages) {
             return None;
         }
         let excerpt = excerpt(&session.messages);

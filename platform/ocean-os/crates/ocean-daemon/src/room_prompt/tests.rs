@@ -1,7 +1,7 @@
 use super::*;
 use chrono::Utc;
 use ocean_core::{RoomArtifactKind, RoomMessageKind, RoomParticipantKind};
-use ocean_store::{ArtifactChange, RoomStore as _, SummaryWrite};
+use ocean_store::{ArtifactChange, RoomStore as _, RoomWriter, SummaryWrite};
 
 fn newest(rows: impl IntoIterator<Item = RoomMessage>) -> RoomContext {
     RoomContext {
@@ -19,13 +19,13 @@ fn helper() -> RoomParticipant {
 }
 
 struct Room {
-    store: SqliteRoomStore,
+    store: RoomWriter,
     key: RoomKey,
 }
 
 impl Room {
     fn new() -> Self {
-        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let mut store = RoomWriter::open_in_memory().unwrap();
         let key = RoomKey::new("launch");
         store
             .create(key.clone(), "Launch", None, Utc::now())
