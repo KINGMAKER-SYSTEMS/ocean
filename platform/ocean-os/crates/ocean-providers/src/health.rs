@@ -160,6 +160,11 @@ impl LoginKey {
             token: key(token),
         }
     }
+
+    /// The name of the account in the file, which is a hash.
+    pub fn as_str(&self) -> &str {
+        &self.account
+    }
 }
 
 fn fingerprint(secret: &str) -> String {

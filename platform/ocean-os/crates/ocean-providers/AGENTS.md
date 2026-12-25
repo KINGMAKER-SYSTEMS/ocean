@@ -31,6 +31,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `HealthTable` is one reading of that file. It overlays configuration-ready
   catalog rows, `/ready` and hosted fallbacks, by the wire id. A provider is
   unready only when all its logins rest, since the account pool can use each.
+- `src/usage.rs` says what pays for a request (`login`) and what it costs at list
+  price (`list_cost`). Every price in `src/models.rs` is read from the provider's own
+  page. Whoever changes one reads that page again and moves its day in
+  `price_source`; a price that the page does not state stays out, and a model
+  without a price has no cost, never zero. `PriceChange` holds the hours or days in
+  which a provider charges a multiple. Verify with
+  `cargo test --locked -p ocean-providers usage`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.

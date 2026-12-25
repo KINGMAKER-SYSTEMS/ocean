@@ -13,6 +13,7 @@ mod models;
 mod native_claude;
 mod native_cli;
 mod operator_key;
+mod usage;
 pub use login_hub::{
     parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
 };
@@ -25,8 +26,8 @@ pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE
 pub use codex_token::codex_claim;
 pub use model_list::{token_count, ListedModel};
 pub use models::{
-    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PromptCache,
-    ThinkingLevel, ThinkingLevels,
+    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PriceSource,
+    PromptCache, ThinkingLevel, ThinkingLevels,
 };
 use models::{named_model, NAMED_MODELS};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
@@ -34,6 +35,7 @@ pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_status, split_antigravity_effort,
     NativeCliStatus,
 };
+pub use usage::{list_cost, login, PriceChange};
 
 pub use health::{
     HealthStore, HealthTable, LoginKey, Refusal, RefusalObservation, UnreadyDetails, UnreadyReason,

@@ -11,6 +11,7 @@ pub mod clients;
 mod inspect;
 mod permission;
 pub mod speech;
+pub mod usage;
 
 pub use inspect::*;
 pub use permission::{permission_answer, permission_details, PermissionDetail, ALWAYS_ALLOWED};
