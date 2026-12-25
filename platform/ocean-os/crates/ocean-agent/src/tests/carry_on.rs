@@ -2,7 +2,10 @@
 
 use super::*;
 use ocean_protocol::{AssistantMessageEvent, Context, Error, StopReason, StreamOptions, Usage};
-use ocean_runtime::undo::UndoStore;
+use ocean_runtime::{
+    jobs::{Job, JobHost},
+    undo::UndoStore,
+};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -236,6 +239,87 @@ async fn a_refused_round_goes_to_the_third_route_with_the_finished_ones() {
     assert!(private(2, "deepseek"), "its own reasoning goes back");
     assert!(!private(3, "deepseek") && !private(4, "deepseek"));
     assert!(private(5, "anthropic") && !private(5, "deepseek"));
+}
+
+/// Hands out one note for each question, and keeps those that it hears were saved.
+struct Jobs {
+    notes: Mutex<VecDeque<Option<&'static str>>>,
+    saved: Mutex<Vec<String>>,
+}
+
+fn notes(rows: &[Message]) -> Vec<String> {
+    let notes = rows.iter().filter(|row| row.is_runtime_note());
+    notes
+        .map(|note| json!(note)["content"][0]["text"].to_string())
+        .collect()
+}
+
+#[async_trait]
+impl JobHost for Jobs {
+    async fn create(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::path::Path,
+    ) -> Result<Option<Box<dyn Job>>, String> {
+        Ok(None)
+    }
+
+    async fn message_arrived(&self) {
+        std::future::pending().await
+    }
+
+    async fn list(&self) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    async fn stop(&self, _: &str, _: i64) -> Result<String, String> {
+        Err("there is none".into())
+    }
+
+    async fn news(&self) -> Option<Message> {
+        let note = self.notes.lock().unwrap().pop_front()??;
+        Some(Message::runtime_note(note))
+    }
+
+    async fn saved(&self, rows: &[Message]) {
+        self.saved.lock().unwrap().extend(notes(rows));
+    }
+}
+
+/// What jobs say comes once and in order, whichever provider hears it.
+#[tokio::test]
+async fn a_turn_that_moves_keeps_every_result_of_its_jobs() {
+    let turn = Turn::new(vec![
+        wrote("deepseek", "First.", "one.txt"),
+        refused("deepseek", 429, SPENT),
+        refused("glm", 402, "pay"),
+        wrote("anthropic", "Second.", "two.txt"),
+        said("anthropic", "Done."),
+    ]);
+    let jobs = Arc::new(Jobs {
+        // Before the request, in the refused round, at the start of both later runs
+        // and between their rounds.
+        notes: Mutex::new(
+            ["job 1", "job 2", "job 3", "job 4", "job 5"]
+                .map(Some)
+                .into(),
+        ),
+        saved: Mutex::default(),
+    });
+    let control = PromptControl::yolo(true).with_jobs(Some(jobs.clone()));
+    let (response, moves) = turn.run(control).await;
+    assert!(response.ok, "{}", response.stderr);
+    assert_eq!(response.stdout, "First.\nSecond.\nDone.\n");
+    assert_eq!(moves.len(), 2);
+
+    let told = [1, 2, 3, 4, 5].map(|n| format!("\"[Ocean runtime: job {n}]\""));
+    let session = turn.session();
+    assert_eq!(notes(&session.messages), told);
+    assert_eq!(*jobs.saved.lock().unwrap(), told);
+    let seen = turn.script.seen.lock().unwrap();
+    let heard = seen.iter().map(|context| notes(&context.messages).len());
+    assert_eq!(heard.collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
 }
 
 /// The chat goes on where it last worked, not at the head of the list.

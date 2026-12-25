@@ -1,6 +1,6 @@
-//! The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`: what the daemon
-//! knows about the session, its folder or the tool servers, to read and scroll
-//! through.
+//! The panel of `/context`, `/diff`, `/jobs`, `/rules`, `/lsp` and `/mcp`: what the
+//! daemon knows about the session, its folder or the tool servers, to read and
+//! scroll through.
 
 use std::{
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ use ratatui::{
 };
 
 use super::{
-    client::LspServer,
+    client::{Job, LspServer},
     components::{
         chat::{diff_line, sanitize_line},
         editor::wrap_ranges,
@@ -38,6 +38,7 @@ const WHEEL_ROWS: usize = 3;
 pub enum Topic {
     Context,
     Changes,
+    Jobs,
     Rules,
     LanguageServers,
     ToolServers,
@@ -48,6 +49,7 @@ impl Topic {
         match self {
             Self::Context => "CONTEXT",
             Self::Changes => "CHANGES",
+            Self::Jobs => "JOBS",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
             Self::ToolServers => "TOOL SERVERS",
@@ -56,7 +58,7 @@ impl Topic {
 
     fn widest(self) -> u16 {
         match self {
-            Self::Changes | Self::ToolServers => 120,
+            Self::Changes | Self::Jobs | Self::ToolServers => 120,
             _ => 76,
         }
     }
@@ -66,6 +68,7 @@ impl Topic {
 pub enum Answer {
     Context(Option<ContextBreakdown>),
     Changes(Changes),
+    Jobs(Vec<Job>),
     Rules(Vec<RulesFile>),
     LanguageServers(Vec<LspServer>),
     /// What `ocean mcp` says.
@@ -232,6 +235,7 @@ impl Panel {
                 Answer::Context(Some(context)) => page.context(context),
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Jobs(jobs) => page.jobs(jobs),
                 Answer::Rules(files) => page.rules(files, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
                 Answer::ToolServers(said) => {
@@ -544,6 +548,36 @@ impl Page {
                 let indent = Span::raw(" ".repeat(indent));
                 self.hang(vec![indent], vec![colored(problem, theme::YELLOW)]);
             }
+        }
+    }
+
+    fn jobs(&mut self, jobs: &[Job]) {
+        if jobs.is_empty() {
+            self.say("no command of this chat runs", theme::COMMENT);
+        }
+        for job in jobs {
+            let (mark, color, state) = match (job.finished_ms, job.exit) {
+                (None, _) => {
+                    let waits = if job.background {
+                        ""
+                    } else {
+                        ", the turn waits for it"
+                    };
+                    let state = format!("started {}{waits}", since(job.started_ms));
+                    (g("● ", "* "), theme::GREEN, state)
+                }
+                (Some(at), exit) => {
+                    let exit = exit.map_or(String::new(), |code| format!(", exit {code}"));
+                    let state = format!("{}{exit}, {}", job.state, since(at));
+                    (g("○ ", "o "), theme::COMMENT, state)
+                }
+            };
+            let text = vec![
+                bold(&format!("{}  ", job.job)),
+                colored(&job.command, theme::FG),
+                colored(&format!("  {state}"), color),
+            ];
+            self.hang(vec![colored(mark, color)], text);
         }
     }
 

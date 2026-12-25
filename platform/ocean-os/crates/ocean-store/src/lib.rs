@@ -98,6 +98,7 @@ use ocean_core::{
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 mod database_version;
+mod jobs;
 pub mod places;
 mod room_connection;
 mod room_mail_drafts;
@@ -107,6 +108,7 @@ mod room_retirement;
 mod session_messages;
 pub mod snapshot;
 pub use database_version::{database_version, refuse_newer, SCHEMA_VERSION};
+pub use jobs::{Job, JobEnd, JobNews, JobState};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_mail_drafts::{
     card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,

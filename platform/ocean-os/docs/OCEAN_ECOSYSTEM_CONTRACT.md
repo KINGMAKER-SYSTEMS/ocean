@@ -213,8 +213,9 @@ sessions. `GET /health` reports `session_messages` of `4` or more when it does.
 `GET /v1/messages/{id}`. Repeated, or for a message that has ended, it changes
 nothing. `POST /v1/messages/cancel` with `{"session_id": "<id>"}` stops all that a
 session has running or waiting, and answers with the messages that it stopped, as
-in the list. `POST /v1/requests/{id}/cancel` stops the turn and does the same for
-its session. A message stays `running` until its turn has stopped.
+in the list. That includes its [jobs](SESSION_MESSAGES.md#jobs), whose `kind` is
+`job`. `POST /v1/requests/{id}/cancel` stops the turn and does the same for its
+session, but its jobs go on. A message stays `running` until its turn has stopped.
 
 To be able to resume a turn, Ocean keeps its request until it is resumed or ends,
 without the pictures, the `decision_token` and the `client_context`. It never stores

@@ -371,6 +371,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   In a chat without a session it puts a first message into the composer that
   continues from the workspace's newest handover, and does not send it. Verify
   `cargo test --locked -p ocean-tui hand`.
+- `/jobs` is a topic of the read-only panel (`inspect.rs`). `/jobs stop <n>` and `/stop`
+  where no turn runs send `Action::StopJobs`. Esc never stops a job: it can come a
+  moment after the turn has ended.
+  `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.
 - Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped

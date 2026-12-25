@@ -41,6 +41,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "session",
     },
     SlashCommand {
+        name: "/jobs",
+        desc: "commands in the background (/jobs stop <number>)",
+        group: "session",
+    },
+    SlashCommand {
         name: "/restart",
         desc: "reopen this chat on the installed ocean and daemon",
         group: "session",

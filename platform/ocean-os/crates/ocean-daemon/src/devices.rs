@@ -25,6 +25,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use ocean_core::{bounded_prose, DeviceChangeKind, EventEnvelope, OceanEvent};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -46,6 +47,8 @@ pub(crate) struct Devices {
     list: List,
     live: Mutex<Live>,
     events: EventBus,
+    /// Wakes [`Self::removed_or_later`].
+    removed: Notify,
 }
 
 /// What a restart forgets.
@@ -111,6 +114,7 @@ impl Devices {
             list: List::new(state_dir),
             live: Mutex::default(),
             events,
+            removed: Notify::new(),
         }
     }
 
@@ -201,6 +205,15 @@ impl Devices {
         }
     }
 
+    /// Returns when a device was removed here, and otherwise when it is time to look in
+    /// the list again. For one caller.
+    pub(crate) async fn removed_or_later(&self) {
+        tokio::select! {
+            () = self.removed.notified() => {}
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+
     /// The chat that a code opens, for a device that is connected already.
     fn opens(&self, code: &str) -> Option<Uuid> {
         self.live().joining.opens(code, Instant::now())
@@ -254,6 +267,7 @@ impl Devices {
         if let Some(connection) = live.connections.remove(id) {
             connection.cancel();
         }
+        self.removed.notify_one();
         let device = removed?;
         self.announce(DeviceChangeKind::Removed, &device.name, &device.sign_in);
         Ok(())
