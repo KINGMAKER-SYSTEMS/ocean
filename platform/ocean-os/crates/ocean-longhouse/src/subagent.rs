@@ -146,7 +146,7 @@ pub struct SubagentRequest {
     pub model_policy: Option<String>,
     /// Optional working directory, so repo-local `./skills` are ranked alongside
     /// the home libraries (mirrors the skill librarian's `cwd`). Used by the
-    /// caller to pick `SkillRoots`; the assembler itself just takes the index.
+    /// caller to pick the folders of skills; the assembler itself just takes the index.
     #[serde(default)]
     pub cwd: Option<String>,
     /// Cap on how many skill ids the spec carries. Defaults to

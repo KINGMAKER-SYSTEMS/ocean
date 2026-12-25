@@ -162,6 +162,26 @@ fn an_address_opens_a_skill_and_the_files_in_its_folder() {
     }
 }
 
+#[test]
+fn only_a_file_that_an_address_can_name_is_given_one() {
+    let fixture = Fixture::new();
+    fixture.skill("skills", "zorp-widget");
+    fixture.write("skills/zorp-widget/Getting Started.md", "Start");
+    trust(&fixture.config, &fixture.project, &[ProjectSource::Codex]).unwrap();
+    let head = || {
+        let text = fixture.open("skill://zorp-widget").unwrap();
+        text.lines().next().unwrap().to_owned()
+    };
+    let alone = head();
+    assert!(!alone.contains("skill://"), "{alone}");
+    assert!(alone.ends_with("in that folder: Getting Started.md.]"));
+
+    fixture.write("skills/zorp-widget/setup.md", "Set it up");
+    let both = head();
+    assert!(both.contains("like skill://zorp-widget/setup.md: setup.md. No address"));
+    assert!(both.ends_with("in that folder: Getting Started.md.]"));
+}
+
 #[tokio::test]
 async fn a_hint_comes_again_once_a_summary_took_its_place() {
     let fixture = Fixture::new();

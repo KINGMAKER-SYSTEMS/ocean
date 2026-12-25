@@ -54,13 +54,13 @@ impl SkillIndex {
         self.skills().iter().find(|skill| skill.slug() == name)
     }
 
-    /// The skills that a turn is told of: those its prompt names, at most three.
+    /// The skills that a turn's prompt names, for [`hints`] to choose from.
     pub fn for_turn(&self, brief: &TurnBrief) -> Vec<SkillBrief> {
-        self.named_by(brief, DEFAULT_TOP_N)
+        self.named_by(brief, usize::MAX)
     }
 }
 
-/// The block that a message gets for `skills`, without those that one of the
+/// The block that a message gets for the first three of `skills` that none of the
 /// `earlier` messages of the chat told.
 pub fn hints<'a>(
     skills: &[SkillBrief],
@@ -69,11 +69,9 @@ pub fn hints<'a>(
     let told: HashSet<&str> = earlier.into_iter().flat_map(told).collect();
     let mut block = format!("{CONSULT_MARKER}{REST_OF_HEADER}");
     let header = block.len();
-    for skill in skills {
-        let address = skill.address();
-        if told.contains(address.as_str()) {
-            continue;
-        }
+    let addressed = skills.iter().map(|skill| (skill, skill.address()));
+    let new = addressed.filter(|(_, address)| !told.contains(address.as_str()));
+    for (skill, address) in new.take(DEFAULT_TOP_N) {
         block += &format!("\n- {address}");
         let when = one_line(&skill.description);
         if !when.is_empty() {
@@ -169,8 +167,13 @@ mod tests {
         assert_eq!(hints(&ask("docker and firebase"), earlier), None);
         assert_eq!(hints(&ask("ship it"), []), None);
 
-        let many = hints(&ask("docker firebase angular kubernetes"), []);
-        assert_eq!(many.unwrap().lines().count(), 1 + DEFAULT_TOP_N);
+        // The fourth one that a prompt names comes with the next message.
+        let all = ask("docker firebase angular kubernetes");
+        let first = hints(&all, []).unwrap();
+        assert_eq!(first.lines().count(), 1 + DEFAULT_TOP_N);
+        let second = hints(&all, [&*first]).unwrap();
+        assert_eq!(second.lines().count(), 2);
+        assert_eq!(hints(&all, [&*first, &*second]), None);
     }
 
     #[test]

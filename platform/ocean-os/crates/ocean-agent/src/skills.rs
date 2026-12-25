@@ -14,8 +14,8 @@ use anyhow::{Context, Result};
 use ocean_core::UntrustedSkills;
 use ocean_protocol::{Content, Message};
 use ocean_runtime::tools::resource_uri::{
-    ResolveError, ResolvedResource, ResourceAccess, ResourceKind, ResourceRegistry,
-    ResourceResolver, ResourceUri,
+    classify, Reference, ResolveError, ResolvedResource, ResourceAccess, ResourceKind,
+    ResourceRegistry, ResourceResolver, ResourceUri,
 };
 use ocean_skills::{
     home_roots, project_roots, Library, SkillBrief, SkillRoot, SkillSource, TurnBrief,
@@ -169,10 +169,21 @@ fn opened(skill: &SkillBrief) -> io::Result<Vec<u8>> {
         folder.display()
     );
     let (files, more) = skill.other_files()?;
-    if let Some(first) = files.first() {
-        head += &format!(" Read its other files like {}/{first}: ", skill.address());
-        head += &files.join(", ");
-        head += if more { " and more." } else { "." };
+    let address = skill.address();
+    let (addressed, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
+        let address = classify(&format!("{address}/{file}"));
+        matches!(address, Reference::Resource(_))
+    });
+    if let Some(first) = addressed.first() {
+        let files = addressed.join(", ");
+        head += &format!(" Read its other files like {address}/{first}: {files}.");
+    }
+    if !others.is_empty() {
+        let files = others.join(", ");
+        head += &format!(" No address can name these, so read them in that folder: {files}.");
+    }
+    if more {
+        head += " It has more files.";
     }
     head += "]\n\n";
     let mut text = head.into_bytes();
