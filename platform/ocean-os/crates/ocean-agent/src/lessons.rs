@@ -9,7 +9,7 @@ use ocean_protocol::{Content, Message, RUNTIME_NOTE_PREFIX};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    notes::{files_in, unix_secs},
+    notes::{unix_secs, Files},
     session::{self, Session},
     undo::is_factory,
     AgentRuntime, SessionOperationLease,
@@ -112,8 +112,8 @@ impl AgentRuntime {
         // The disk of the job may not answer, so ask it before the store is taken.
         let (texts, disk) = (lessons.clone(), self.git_projects.clone());
         let look = move |root: &Path| -> Vec<_> {
-            let files = texts.iter().map(|text| files_in(root, text));
-            files.collect()
+            let files = Files::of(root);
+            texts.iter().map(|text| files.named_in(text)).collect()
         };
         let files = tokio::task::spawn_blocking(move || disk.ask_one(&root, look)).await;
         let files = files.ok().flatten();
