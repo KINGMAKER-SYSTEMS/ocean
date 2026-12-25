@@ -1011,3 +1011,8 @@
   margin-right: 8px;
   color: var(--accent);
 }
+
+/* A form or a choice has no tool. */
+.waiting__tool:empty {
+  margin: 0;
+}

@@ -17,6 +17,7 @@
     "device:studio:restart",
     "device:studio:status"
   ],
+  "kept_grants": [],
   "ok": true,
   "owner_eligible": false,
   "owner_member_id": null,

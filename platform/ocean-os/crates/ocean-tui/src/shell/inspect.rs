@@ -1,14 +1,17 @@
-//! The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`: what the daemon
-//! knows about the session, its folder or the tool servers, to read and scroll
-//! through.
+//! The panel of `/context`, `/diff`, `/extensions`, `/jobs`, `/rules`, `/lsp` and
+//! `/mcp`: what the daemon knows about the session, its folder, the tool servers or
+//! itself, to read and scroll through.
 
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ocean_core::{ContextBreakdown, DiffFile, FileChange, RulesFile, SessionDiff};
+use ocean_core::{
+    extensions::ListedExtension, ContextBreakdown, DiffFile, FileChange, RulesFile, SessionDiff,
+};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -18,7 +21,7 @@ use ratatui::{
 };
 
 use super::{
-    client::LspServer,
+    client::{Job, LspServer},
     components::{
         chat::{diff_line, sanitize_line},
         editor::wrap_ranges,
@@ -30,6 +33,8 @@ use super::{
     theme::{self, g},
 };
 
+mod extensions;
+
 const NOT_MEASURED: &str = "Not measured yet. Ocean measures the window at each answer, except \
                             from models that run in their own command line program.";
 const WHEEL_ROWS: usize = 3;
@@ -37,7 +42,9 @@ const WHEEL_ROWS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Topic {
     Context,
+    Extensions,
     Changes,
+    Jobs,
     Rules,
     LanguageServers,
     ToolServers,
@@ -47,7 +54,9 @@ impl Topic {
     fn title(self) -> &'static str {
         match self {
             Self::Context => "CONTEXT",
+            Self::Extensions => "EXTENSIONS",
             Self::Changes => "CHANGES",
+            Self::Jobs => "JOBS",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
             Self::ToolServers => "TOOL SERVERS",
@@ -56,7 +65,9 @@ impl Topic {
 
     fn widest(self) -> u16 {
         match self {
-            Self::Changes | Self::ToolServers => 120,
+            Self::Changes | Self::Jobs | Self::ToolServers => 120,
+            // The digest in a command stays on one line.
+            Self::Extensions => 130,
             _ => 76,
         }
     }
@@ -65,7 +76,9 @@ impl Topic {
 #[derive(Debug)]
 pub enum Answer {
     Context(Option<ContextBreakdown>),
+    Extensions(Vec<ListedExtension>),
     Changes(Changes),
+    Jobs(Vec<Job>),
     Rules(Vec<RulesFile>),
     LanguageServers(Vec<LspServer>),
     /// What `ocean mcp` says.
@@ -99,6 +112,8 @@ pub struct Panel {
     page: Page,
     /// The row at the top.
     scroll: usize,
+    /// The extension whose reason and command are shown.
+    selected: usize,
     area: Rect,
 }
 
@@ -111,6 +126,7 @@ impl Panel {
             answer: None,
             page: Page::default(),
             scroll: 0,
+            selected: 0,
             area: Rect::default(),
         }
     }
@@ -124,9 +140,14 @@ impl Panel {
 
     /// Handles a key, and returns whether it closes the panel.
     pub fn key(&mut self, key: KeyEvent) -> bool {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            return true;
+        }
+        if self.select(key.code) {
+            return false;
+        }
         let files = || self.page.files.iter().map(|(row, _)| *row);
         let row = match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return true,
             KeyCode::Up | KeyCode::Char('k') => self.scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll + 1,
             KeyCode::PageUp => self.scroll.saturating_sub(self.visible()),
@@ -146,10 +167,17 @@ impl Panel {
     /// Handles the mouse, and returns whether it closes the panel.
     pub fn mouse(&mut self, mouse: MouseEvent) -> bool {
         match mouse.kind {
+            MouseEventKind::ScrollUp if self.select(KeyCode::Up) => {}
+            MouseEventKind::ScrollDown if self.select(KeyCode::Down) => {}
             MouseEventKind::ScrollUp => self.scroll_to(self.scroll.saturating_sub(WHEEL_ROWS)),
             MouseEventKind::ScrollDown => self.scroll_to(self.scroll + WHEEL_ROWS),
             MouseEventKind::Down(MouseButton::Left) => {
-                return !self.area.contains((mouse.column, mouse.row).into());
+                if !self.area.contains((mouse.column, mouse.row).into()) {
+                    return true;
+                }
+                if let Some(row) = mouse.row.checked_sub(self.area.y + 1) {
+                    self.select_at(self.scroll + usize::from(row));
+                }
             }
             _ => {}
         }
@@ -186,7 +214,7 @@ impl Panel {
             width,
             height,
         );
-        self.scroll_to(self.scroll);
+        self.scroll_to(self.row_of_selection());
 
         let mut title = format!(" {} ", self.topic.title());
         let files = self.page.files.iter();
@@ -231,7 +259,9 @@ impl Panel {
             Some(Ok(answer)) => match &**answer {
                 Answer::Context(Some(context)) => page.context(context),
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
+                Answer::Extensions(extensions) => page.list_extensions(extensions, self.selected),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Jobs(jobs) => page.jobs(jobs),
                 Answer::Rules(files) => page.rules(files, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
                 Answer::ToolServers(said) => {
@@ -250,6 +280,8 @@ struct Page {
     rows: Vec<Line<'static>>,
     /// The changed files whose patch is shown, each with the row it starts at.
     files: Vec<(usize, String)>,
+    /// The rows of each extension.
+    extensions: Vec<Range<usize>>,
 }
 
 impl Page {
@@ -544,6 +576,36 @@ impl Page {
                 let indent = Span::raw(" ".repeat(indent));
                 self.hang(vec![indent], vec![colored(problem, theme::YELLOW)]);
             }
+        }
+    }
+
+    fn jobs(&mut self, jobs: &[Job]) {
+        if jobs.is_empty() {
+            self.say("no command of this chat runs", theme::COMMENT);
+        }
+        for job in jobs {
+            let (mark, color, state) = match (job.finished_ms, job.exit) {
+                (None, _) => {
+                    let waits = if job.background {
+                        ""
+                    } else {
+                        ", the turn waits for it"
+                    };
+                    let state = format!("started {}{waits}", since(job.started_ms));
+                    (g("● ", "* "), theme::GREEN, state)
+                }
+                (Some(at), exit) => {
+                    let exit = exit.map_or(String::new(), |code| format!(", exit {code}"));
+                    let state = format!("{}{exit}, {}", job.state, since(at));
+                    (g("○ ", "o "), theme::COMMENT, state)
+                }
+            };
+            let text = vec![
+                bold(&format!("{}  ", job.job)),
+                colored(&job.command, theme::FG),
+                colored(&format!("  {state}"), color),
+            ];
+            self.hang(vec![colored(mark, color)], text);
         }
     }
 

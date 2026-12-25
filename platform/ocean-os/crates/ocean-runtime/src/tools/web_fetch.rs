@@ -1161,12 +1161,14 @@ mod tests {
             // successful write to that closed connection.
             let (mut socket, _) = source.accept().await.unwrap();
             let _ = socket.write_all(OK.as_bytes()).await;
+            std::future::pending::<()>().await;
         };
-        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(server, fetch_with_client(&client, &url, 16))
-        })
-        .await
-        .unwrap();
+        // On a stalled machine the first deadline ends the fetch before the redirect,
+        // and no second request comes.
+        let result = tokio::select! {
+            result = fetch_with_client(&client, &url, 16) => result,
+            () = server => unreachable!(),
+        };
         assert!(
             result.is_err(),
             "redirect must not reset the fetch deadline"

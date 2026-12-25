@@ -1,0 +1,8 @@
+time:      [06:20] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/clients-once
+type:      [feature-request]
+area:      [backend]
+
+The terminal, `ocean prompt`, the courier hub and `oceanmesh` never run a message twice. Each gives its turn an id, asks the daemon before every try whether it starts one id once, and sends the same request again after 1, 2, 4 and 8 seconds until it gets an answer. These are the rules of the web app, now written down in the ecosystem contract. The terminal reports an unknown outcome only when every try failed, and reads the session again when a turn ended before its answer came. `ocean prompt` waits on the saved message, also across a restart of the daemon, answers approvals from it, and stops its turn on Ctrl-C. The courier hub and `oceanmesh` stop a turn that takes too long; before, the hub ran it again. An older daemon gets no turn from these three, and from the terminal one without an id, as before. What a person typed still goes on after a restart now that it has an id; that part is the same change as on feat/phone-app. `/health` counts the calls of `POST /v1/prompt` and `POST /v1/requests` as `legacy_prompt_calls_total`, and both are marked as deprecated. Checked on Linux with clippy with `-D warnings`, the tests of `ocean-cli`, `ocean-tui` and `ocean-daemon`, the restart tests against a real daemon, the script tests and `docs-check`; and by hand with the command, the hub and the mesh tool against a real daemon with a fake model and a fake Slack.
+_________________________________________________________________________________

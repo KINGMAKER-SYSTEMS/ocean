@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest, ThinkingLevel};
+use ocean_agent_sdk::{
+    AgentSessionId, AgentTurnEvent, AgentTurnRequest, AgentTurnStatus, ThinkingLevel,
+};
 use ocean_core::{
     HandoffFile, PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
     SessionGoalUpdate,
@@ -392,6 +394,7 @@ fn native_cli_status_label(status: ocean_providers::NativeCliStatus) -> String {
         S::Ready => "cli signed in",
         S::Unauthenticated => "cli not signed in",
         S::OutOfCredit => "cli out of credit",
+        S::NoAnswer => "cli gave no answer",
         S::Unavailable => "cli not installed",
     }
     .into()
@@ -866,7 +869,7 @@ pub struct App {
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`, when open.
+    /// The panel of `inspect.rs`, when open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
@@ -1756,8 +1759,8 @@ impl App {
                 _ => return,
             }
         }
-        // The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp` is modal and
-        // has no text sink, so a paste must not reach the composer beneath it.
+        // The panel of `inspect.rs` is modal and has no text sink, so a paste must
+        // not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
             let closed = match evt {
                 CrosstermEvent::Key(key) => panel.key(key),
@@ -1765,6 +1768,10 @@ impl App {
                 _ => false,
             };
             if closed {
+                let enter = matches!(evt, CrosstermEvent::Key(key) if key.code == KeyCode::Enter);
+                if let Some(command) = panel.command().filter(|_| enter) {
+                    let _ = self.actions_tx.send(Action::CopyToClipboard(command));
+                }
                 self.inspect = None;
             }
             return;
@@ -2551,10 +2558,9 @@ impl App {
         }
     }
 
-    /// `/board <room-key>` — hydrate the room's transcript, fold it into a
-    /// board, and start the live tail. The app owns the async boundary; the
-    /// component owns rows + fold. Hydrate paging finishes at `last_seq`, then
-    /// the events SSE replays strictly after it — snapshot+tail with no seam.
+    /// `/board <room-key>` — ask the daemon for the room's board, then start the
+    /// live tail strictly after the message that board reaches. The app owns the
+    /// async boundary; the component goes on folding from there.
     fn open_board(&mut self, room_key: String) {
         self.board_generation = self.board_generation.wrapping_add(1);
         let generation = self.board_generation;
@@ -2567,61 +2573,12 @@ impl App {
         let client = self.client.clone();
         let tx = self.actions_tx.clone();
         tokio::spawn(async move {
-            let result = async {
-                let snapshot = client.room_snapshot(&room_key).await?;
-                // Join-if-absent: the daemon classifies post authors by exact
-                // id+kind roster match, so the operator must be on the roster
-                // before any card op can land.
-                if !snapshot.closed {
-                    let owner = client.room_owner().await?;
-                    let joined = snapshot.participants.iter().any(|participant| {
-                        participant.id == owner.participant_id
-                            && participant.kind == ocean_core::RoomParticipantKind::Human
-                    });
-                    if !joined {
-                        client
-                            .join_room(&room_key, &owner.participant_id, &owner.display_name)
-                            .await?;
-                    }
-                }
-                let mut rows: Vec<crate::shell::components::board::BoardRow> = snapshot
-                    .transcript
-                    .iter()
-                    .map(crate::shell::components::board::BoardRow::from_message)
-                    .collect();
-                let mut last_seq = snapshot.last_seq;
-                let mut has_more = snapshot.has_more;
-                let mut next_seq = snapshot.next_seq;
-                while has_more {
-                    let after =
-                        next_seq.ok_or_else(|| "missing room transcript cursor".to_string())?;
-                    let page = client.room_transcript_page(&room_key, after).await?;
-                    last_seq = page
-                        .messages
-                        .last()
-                        .map(|m| m.seq)
-                        .unwrap_or(last_seq)
-                        .max(last_seq);
-                    rows.extend(
-                        page.messages
-                            .iter()
-                            .map(crate::shell::components::board::BoardRow::from_message),
-                    );
-                    has_more = page.has_more;
-                    next_seq = page.next_seq;
-                    if has_more && next_seq.is_none_or(|next| next <= after) {
-                        return Err("room transcript cursor did not advance".into());
-                    }
-                }
-                Ok::<_, String>((rows, last_seq))
-            }
-            .await;
-            let action = match result {
-                Ok((rows, last_seq)) => Action::BoardHydrated {
+            let action = match client.open_room_board(&room_key).await {
+                Ok(opened) => Action::BoardHydrated {
                     generation,
                     room_key,
-                    rows,
-                    last_seq,
+                    board: Box::new(opened.board),
+                    last_seq: opened.last_seq,
                 },
                 Err(message) => Action::BoardOpFailed {
                     generation,
@@ -3016,6 +2973,16 @@ impl App {
                     );
                     self.kick_pending_new_session_reconciliation();
                 }
+            }
+            Action::TurnEndedUnheard {
+                submission_id,
+                session_id,
+            } if self.chat.has_pending_submission(*submission_id) => {
+                self.handle_session_invalidation(
+                    *session_id,
+                    self.session_binding_generation,
+                    "the turn has ended meanwhile · synchronizing context…",
+                );
             }
             Action::RequestNewSession { cwd } => {
                 self.pending_interrupt_send = None;
@@ -4081,8 +4048,8 @@ impl App {
                     None => self.set_notice("usage: /board <room-key>".to_string()),
                 }
             }
-            // Hydrate finished: start the live tail strictly after the last
-            // hydrated seq. The component folds the rows via its own update.
+            // The board arrived: start the live tail strictly after the message
+            // it reaches. The component takes the board via its own update.
             Action::BoardHydrated {
                 generation,
                 room_key,
@@ -4103,6 +4070,7 @@ impl App {
             // Stale-generation board traffic (A→B→A room switch) is dropped at
             // the app boundary; current traffic falls through to the component.
             Action::BoardRoomMessage { generation, .. }
+            | Action::BoardUnsent { generation, .. }
             | Action::BoardStreamGap { generation }
             | Action::BoardPostFinished { generation, .. } => {
                 if *generation != self.board_generation {
@@ -4130,6 +4098,22 @@ impl App {
                     }
                     .await;
                     let _ = tx.send(Action::BoardPostFinished { generation, result });
+                });
+            }
+            Action::BoardSettleUnsent {
+                client_event_id,
+                settle,
+            } => {
+                let Some(room_key) = self.board.room_key().map(str::to_string) else {
+                    return;
+                };
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                let (id, settle) = (client_event_id.clone(), *settle);
+                tokio::spawn(async move {
+                    if let Err(error) = client.settle_unsent(&room_key, &id, settle).await {
+                        let _ = tx.send(Action::Status(error));
+                    }
                 });
             }
             Action::BoardOpFailed {
@@ -4605,6 +4589,17 @@ impl App {
                 self.memory_sel = 0;
             }
             Action::Inspect(topic) => self.open_inspect(*topic),
+            Action::StopJobs(number) => match self.session_id {
+                None => self.set_notice("nothing is running".into()),
+                Some(session_id) => {
+                    let (client, tx) = (self.client.clone(), self.actions_tx.clone());
+                    let number = *number;
+                    tokio::spawn(async move {
+                        let said = client.stop_jobs(session_id, number).await;
+                        let _ = tx.send(Action::Status(said.unwrap_or_else(|error| error)));
+                    });
+                }
+            },
             Action::Mcp(line) => self.run_mcp(line.clone()),
             Action::InspectLoaded { request, answer } => {
                 if let Some(panel) = &mut self.inspect {
@@ -4818,7 +4813,7 @@ impl App {
                 let tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     let msg = match copy_to_clipboard(&text) {
-                        Ok(()) => "copied last reply to clipboard".to_string(),
+                        Ok(()) => "copied to clipboard".to_string(),
                         Err(e) => format!("copy failed: {e}"),
                     };
                     let _ = tx.send(Action::Status(msg));
@@ -6720,7 +6715,7 @@ impl App {
     /// Open the panel on `topic` and ask the daemon for what it shows.
     fn open_inspect(&mut self, topic: Topic) {
         let session_id = self.session_id;
-        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes) {
+        if session_id.is_none() && matches!(topic, Topic::Context | Topic::Changes | Topic::Jobs) {
             self.set_notice("no session yet — send a message first".into());
             return;
         }
@@ -6730,6 +6725,7 @@ impl App {
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
             let answer = match (topic, session_id) {
+                (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -6737,7 +6733,10 @@ impl App {
                     .session_diff(id)
                     .await
                     .map(|diff| Answer::Changes(diff.into())),
-                (Topic::Context | Topic::Changes, None) | (Topic::ToolServers, _) => return,
+                (Topic::Jobs, Some(id)) => client.jobs(id).await.map(Answer::Jobs),
+                (Topic::Context | Topic::Changes | Topic::Jobs, None) | (Topic::ToolServers, _) => {
+                    return
+                }
             };
             let answer = answer.map(Arc::new);
             let _ = tx.send(Action::InspectLoaded { request, answer });
@@ -8453,10 +8452,10 @@ impl App {
         let guidance = super::offshore::guidance(super::offshore::enabled());
 
         tokio::spawn(async move {
-            // Both the session mint and the turn POST ride the daemon-blip
-            // retry for definitely-unsent connect failures. Turn submission has
-            // no whole-request timeout; after connection, an interrupted result
-            // is outcome-unknown and MUST NOT restore/replay the prompt.
+            // Both the session mint and the turn POST ride out a daemon blip.
+            // The turn has an id of its own, so its request may go again until
+            // the daemon answers. When no try got an answer, the result is
+            // outcome-unknown and MUST NOT restore/replay the prompt.
             let retry_status = |what: &'static str, tx: mpsc::UnboundedSender<Action>| {
                 move |attempt: usize, total: usize| {
                     let _ = tx.send(Action::Status(format!(
@@ -8511,6 +8510,7 @@ impl App {
                 client_context: None,
                 max_turns: None,
                 advisor,
+                message_id: Some(ocean_agent_sdk::AgentTurnId::new_v4()),
                 ..Default::default()
             };
             let on_retry = retry_status("turn", tx.clone());
@@ -8520,6 +8520,16 @@ impl App {
                         submission_id,
                         turn_id: response.turn_id,
                     });
+                    let runs = matches!(
+                        response.status,
+                        AgentTurnStatus::Queued | AgentTurnStatus::Running
+                    );
+                    if !runs {
+                        let _ = tx.send(Action::TurnEndedUnheard {
+                            submission_id,
+                            session_id,
+                        });
+                    }
                 }
                 Err(error) => {
                     let action = match error {
@@ -15472,6 +15482,7 @@ mod tests {
         assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
 
+    mod late_answer;
     mod steering_delivered;
 
     #[tokio::test]
@@ -16277,41 +16288,12 @@ mod tests {
 
     #[tokio::test]
     async fn project_compat_command_palette_to_turn_http_preserves_intent() {
+        use crate::shell::client::tests::{client_of, health};
         use crossterm::event::KeyEvent;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                if let Some(boundary) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&bytes[..boundary]);
-                    let length: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap())
-                        })
-                        .unwrap();
-                    if bytes.len() >= boundary + 4 + length {
-                        let body: serde_json::Value =
-                            serde_json::from_slice(&bytes[boundary + 4..boundary + 4 + length])
-                                .unwrap();
-                        assert!(headers.starts_with("POST /v1/agent/turns "));
-                        socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
-                        return body;
-                    }
-                }
-            }
-        });
+        let refused = ("400 Bad Request", serde_json::json!({}));
+        let (client, daemon) = client_of(vec![health(5), Some(refused)]).await;
         let mut app = offline_app();
-        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.client = client;
         app.session_id = Some(AgentSessionId(uuid::Uuid::from_u128(532)));
         app.chat
             .set_project_commands(project_compat_command_test_catalog("/bound/root"));
@@ -16324,10 +16306,8 @@ mod tests {
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         app.dispatch(action);
-        let body = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
+        let (line, body) = daemon.await.unwrap().remove(1);
+        assert_eq!(line, "post /v1/agent/turns http/1.1");
         assert_eq!(body["project_command"]["root"], "/bound/root");
         assert_eq!(body["project_command"]["name"], "/review");
         assert_eq!(body["project_command"]["arguments"], "a  b $ARGUMENTS");
@@ -16652,11 +16632,129 @@ mod tests {
 
     use crate::shell::action::ComponentAnswer;
 
-    async fn recv_confirm(app: &mut App) -> Action {
+    async fn next_action(app: &mut App) -> Action {
         tokio::time::timeout(Duration::from_secs(2), app.actions_rx.recv())
             .await
-            .expect("timed out waiting for ComponentAnswerResult")
+            .expect("timed out waiting for the app's next action")
             .expect("actions channel open")
+    }
+
+    /// The board's key for a refused message asks the daemon for that one message.
+    #[tokio::test]
+    async fn a_message_that_was_not_sent_is_settled_by_its_id() {
+        use crate::shell::action::Settle;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = offline_app();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        app.client = DaemonClient::new(&base).unwrap();
+        app.board.begin("a room".into(), 1);
+        for (settle, path) in [(Settle::Retry, "retry"), (Settle::Discard, "discard")] {
+            app.dispatch(Action::BoardSettleUnsent {
+                client_event_id: "client-1".into(),
+                settle,
+            });
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the daemon is asked")
+                .unwrap();
+            let (line, body) = read_json_request(&mut socket).await;
+            assert_eq!(
+                line,
+                format!("POST /v1/rooms/persistent/a%20room/outbox/{path} HTTP/1.1")
+            );
+            assert_eq!(body, serde_json::json!({ "client_event_id": "client-1" }));
+            let refusal = r#"{"ok": false, "error": "it was sent"}"#;
+            socket
+                .write_all(http_json("409 Conflict", refusal).as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                next_action(&mut app).await,
+                Action::Status(message) if message == "it was sent"
+            ));
+        }
+    }
+
+    /// Whatever the length of the room, `/board` asks three times and then follows
+    /// it from the message that the board reaches.
+    #[tokio::test]
+    async fn a_board_opens_with_three_requests_and_follows_from_its_newest_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut board = ocean_board::Board::default();
+        let card = ocean_board::CardEnvelope::new(
+            "c1",
+            ocean_board::CardOp::Create {
+                title: "Ship it".into(),
+                column: "next".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        board.apply(ocean_board::BoardEvent {
+            clock: ocean_board::EventClock::Pending(4),
+            author_id: "ann",
+            body: &card,
+        });
+        let answers = [
+            serde_json::json!({
+                "ok": true,
+                "closed": false,
+                "participants": [{ "id": "ann", "kind": "human", "display_name": "Ann" }],
+                "transcript": [],
+                "has_more": true,
+            }),
+            serde_json::json!({ "participant_id": "ann", "display_name": "Ann" }),
+            serde_json::json!({ "ok": true, "board": board, "last_seq": 100_000 }),
+        ];
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            let mut answers = answers.iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                asked.push(head.lines().next().unwrap().to_string());
+                let Some(answer) = answers.next() else {
+                    return asked;
+                };
+                socket
+                    .write_all(http_json("200 OK", &answer.to_string()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut app = offline_app();
+        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.dispatch(Action::OpenBoard {
+            room_key: Some("factory".into()),
+        });
+        let opened = next_action(&mut app).await;
+        app.dispatch(opened);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("Ship it"), "{screen}");
+        let asked = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the board follows its room")
+            .unwrap();
+        assert_eq!(
+            asked,
+            [
+                "GET /v1/rooms/persistent/factory/snapshot?tail=true&limit=1 HTTP/1.1",
+                "GET /v1/me HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/board HTTP/1.1",
+                "GET /v1/rooms/persistent/factory/events?after_seq=100000 HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -16701,7 +16799,7 @@ mod tests {
             )
         );
 
-        match recv_confirm(&mut app).await {
+        match next_action(&mut app).await {
             Action::ComponentAnswerResult {
                 component_id: id,
                 answer: got,
@@ -16744,7 +16842,7 @@ mod tests {
         });
         server.await.expect("confirm error server finished");
 
-        let action = recv_confirm(&mut app).await;
+        let action = next_action(&mut app).await;
         match &action {
             Action::ComponentAnswerResult {
                 result: Err(err), ..
@@ -16824,7 +16922,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,
@@ -16943,7 +17041,7 @@ mod tests {
             )
         );
 
-        let result = recv_confirm(&mut app).await;
+        let result = next_action(&mut app).await;
         assert!(
             matches!(
                 &result,

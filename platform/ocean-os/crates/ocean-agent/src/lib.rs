@@ -28,10 +28,10 @@ pub use ocean_providers::{
     known_models, known_models_with_readiness, KnownModel, ProviderEnv, ReadyModel,
 };
 use ocean_runtime::{
-    context_checkpoint::context_budget, estimate_with_images, run_agent_with_history,
-    tools::grep::SearchEngine, AgentConfig, AgentError, AgentEvent, BuiltinProvider,
-    CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy, SessionContext,
-    SharedTool,
+    context_checkpoint::context_budget, estimate_with_images, jobs::JobHost,
+    run_agent_with_history, tools::grep::SearchEngine, AgentConfig, AgentError, AgentEvent,
+    BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
+    SessionContext, SharedTool,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2315,6 +2315,25 @@ impl AgentRuntime {
             .map(|session| session.map(session::session_detail))
     }
 
+    /// Whether a session has the result of a tool call that began at `since_ms`.
+    /// `None` when there is no such session. Some providers give an id out again in
+    /// a later step.
+    pub fn has_tool_result(
+        &self,
+        id: SessionId,
+        call: &str,
+        since_ms: i64,
+    ) -> anyhow::Result<Option<bool>> {
+        let is_it = |message: &Message| match message {
+            Message::ToolResult(result) => {
+                result.tool_call_id == call && result.timestamp >= since_ms
+            }
+            _ => false,
+        };
+        session::load_resumable(&self.config_dir, id)
+            .map(|session| session.map(|session| session.messages.iter().any(is_it)))
+    }
+
     /// Part of a session: what a client needs to open one of any length at its
     /// newest messages and scroll back. Unlike the whole detail it leaves out
     /// the raw persisted messages.
@@ -3228,20 +3247,21 @@ impl AgentRuntime {
     /// reason.
     fn preflight_error_for(snapshot: &RuntimeState) -> Option<String> {
         let readiness = snapshot.provider_config.readiness();
-        if readiness.ok {
-            return None;
-        }
+        (!readiness.ok).then(|| Self::unready_detail(&readiness))
+    }
 
+    /// Why a route is not ready.
+    fn unready_detail(readiness: &ProviderReadiness) -> String {
         let detail = readiness
             .error
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "provider is not ready".to_string());
-        Some(format!(
+        format!(
             "provider readiness failed for provider {} model {}: {detail}",
             readiness.provider.as_str(),
             readiness.model
-        ))
+        )
     }
 
     fn initialize_admitted_route(
@@ -3621,6 +3641,9 @@ impl AgentRuntime {
                 build_user_message(user_text, images.as_deref())
             })
             .await?;
+            if let Some(jobs) = &control.jobs {
+                session.messages.extend(jobs.news().await);
+            }
             session.messages.push(message);
         }
 
@@ -3670,6 +3693,9 @@ impl AgentRuntime {
                 tracing::info_span!("checkpoint", kind = "accepted", messages = history.len());
             let _accept = accept_span.enter();
             session::save(&self.config_dir, &session)?;
+        }
+        if let (None, Some(jobs), [.., news, _]) = (carried, &control.jobs, &session.messages[..]) {
+            jobs.saved(std::slice::from_ref(news)).await;
         }
         // The rows from here on are this turn's.
         let turn_start = match carried {
@@ -3772,6 +3798,7 @@ impl AgentRuntime {
             reroute_reason: _,
             steering,
             notices,
+            jobs,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
@@ -3787,6 +3814,7 @@ impl AgentRuntime {
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
             mutation_sink: undo.clone().map(|undo| undo as _),
+            jobs: jobs.clone(),
         };
         let mut missing_tools = std::collections::BTreeSet::new();
         let mut tools = if tools_disabled {
@@ -4014,6 +4042,7 @@ impl AgentRuntime {
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
         cfg.undo = undo;
+        cfg.jobs = jobs.clone();
         cfg.rounds_done = earlier_rounds;
         // Without `read` the model could not follow a link into the store.
         if cfg.tools.iter().any(|tool| tool.name() == "read") {
@@ -4234,15 +4263,20 @@ impl AgentRuntime {
                             .record_rewind(rewind);
                     }
                     session.edits.add(&messages, Path::new(&req.cwd));
+                    let rows = messages.len();
                     session.messages.extend(messages);
                     session.model_rounds = base_model_rounds.saturating_add(completed_model_rounds);
-                    let checkpoint_span =
-                        tracing::info_span!("checkpoint", messages = session.messages.len());
-                    let _checkpoint = checkpoint_span.enter();
                     session.updated_ms = ocean_protocol::now_ms();
-                    if let Err(error) = session::save(&self.config_dir, &session) {
+                    let saved =
+                        tracing::info_span!("checkpoint", messages = session.messages.len())
+                            .in_scope(|| session::save(&self.config_dir, &session));
+                    if let Err(error) = saved {
                         project_mcp::close(project_mcp_leases).await;
                         return Err(error);
+                    }
+                    if let Some(jobs) = &jobs {
+                        jobs.saved(&session.messages[session.messages.len() - rows..])
+                            .await;
                     }
                 }
                 _ => {}
@@ -4764,6 +4798,8 @@ pub struct PromptControl {
     /// Tells the `Notification` hooks when this turn needs a person. `None` for
     /// direct callers.
     notices: Option<TurnNotices>,
+    /// Set when the chat of this turn can have jobs.
+    jobs: Option<Arc<dyn JobHost>>,
 }
 
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
@@ -4807,7 +4843,8 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
 }
 
 /// Built-in tools a turn offers only under its harness profile or workspace.
-const TURN_GATED_TOOL_NAMES: [&str; 5] = [
+const TURN_GATED_TOOL_NAMES: [&str; 6] = [
+    "jobs",
     "lsp",
     "hashline_edit",
     "ast_grep",
@@ -5079,7 +5116,15 @@ impl PromptControl {
             reroute_reason: None,
             steering: None,
             notices: None,
+            jobs: None,
         }
+    }
+
+    /// Tell this turn about the jobs of its chat, and let its commands be jobs if they
+    /// may.
+    pub fn with_jobs(mut self, jobs: Option<Arc<dyn JobHost>>) -> Self {
+        self.jobs = jobs;
+        self
     }
 
     /// Tell the `Notification` hooks what this turn waits for.

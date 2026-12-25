@@ -258,10 +258,11 @@ fn a_secret_is_refused_and_not_repeated() {
 fn a_removed_server_takes_its_login_along_unless_another_uses_it() {
     let home = Home::new();
     let logins = home.path().join("mcp-logins.json");
-    let (a, b) = ("https://a.example.com/mcp", "https://b.example.com/mcp");
+    let (a, b) = ("https://a.example.com/", "https://b.example.com/mcp");
     fs::write(&logins, json!({a: {}, b: {}}).to_string()).unwrap();
     fs::set_permissions(&logins, fs::Permissions::from_mode(0o600)).unwrap();
-    for (name, url) in [("one", a), ("two", a), ("three", b)] {
+    // One address in two spellings.
+    for (name, url) in [("one", a), ("two", "https://A.example.com"), ("three", b)] {
         home.says(&["add", name, url]);
     }
     let left = || serde_json::from_slice::<Value>(&fs::read(&logins).unwrap()).unwrap();

@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub(super) type Body<T> = Result<Json<MapOnly<T>>, JsonRejection>;
-type Reply = Result<Json<Value>, ApiError>;
+pub(super) type Reply = Result<Json<Value>, ApiError>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,7 +192,7 @@ pub(super) fn fields<T>(body: Body<T>) -> Result<T, ApiError> {
     }
 }
 
-/// Everything about a device but the hash of its secret.
+/// Everything about a device but the hash of its secret and where its alerts go.
 fn shown(device: &Device) -> Value {
     json!({
         "id": device.id,

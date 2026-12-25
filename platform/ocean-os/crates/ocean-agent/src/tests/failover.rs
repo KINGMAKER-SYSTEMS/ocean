@@ -1226,6 +1226,40 @@ fn selection_failover_routes_degraded_primary_to_ready_alternate() {
     );
 }
 
+// Cursor, Grok Build and Antigravity are programs. One that does not say in time
+// who is signed in may only be slow, so it is tried if nothing else can answer.
+#[test]
+fn a_program_that_gave_no_answer_is_tried_when_nothing_else_is_ready() {
+    use ocean_providers::ProviderConfigError;
+
+    let grok = state_from_provider_config(provider_config(ProviderId::Grok, "grok-4.7", false));
+    let mut readiness = grok.provider_config.readiness();
+    let any = || PromptControl::yolo(false);
+    let choose = |readiness: &ProviderReadiness, control: PromptControl, vars: &[(&str, &str)]| {
+        let env = provider_env(vars);
+        AgentRuntime::stand_in_for(grok.clone(), readiness, &env, &control, None)
+            .map(|state| state.provider_config.selection.provider)
+    };
+    let claude = [
+        ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
+        ("OCEAN_PROVIDER_FALLBACK", "claude-sonnet-5-6"),
+    ];
+    let provider = String::from("grok");
+    readiness.ok = false;
+    readiness.error = Some(ProviderConfigError::NativeCliNoAnswer { provider });
+    let claude_code = Ok(ProviderId::ClaudeCode);
+    assert_eq!(choose(&readiness, any(), &claude), claude_code);
+    assert_eq!(choose(&readiness, any(), &[]), Ok(ProviderId::Grok));
+    // Whoever asked for this model alone still gets it.
+    let mut exact = any();
+    exact.exact_model = true;
+    assert_eq!(choose(&readiness, exact, &claude), Ok(ProviderId::Grok));
+
+    let provider = String::from("grok");
+    readiness.error = Some(ProviderConfigError::NativeCliUnavailable { provider });
+    assert!(choose(&readiness, any(), &[]).is_err());
+}
+
 // A degraded primary with NO ready alternate anywhere yields a clear
 // "all providers degraded" error — never a silent hang or a bare
 // single-provider message.
