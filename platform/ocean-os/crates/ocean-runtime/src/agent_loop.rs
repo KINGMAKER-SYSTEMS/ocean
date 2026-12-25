@@ -3742,9 +3742,6 @@ async fn cancelled(config: &AgentConfig) {
 
 #[cfg(test)]
 mod tests {
-    /// A round failure is logged with its kind and status, and its message
-    /// bounded with control characters escaped; Ocean's own messages read as
-    /// they are.
     #[test]
     fn only_the_note_of_the_loop_itself_tells_a_turn_to_answer() {
         let told = |note: &str| FinishedRounds::read(&[Message::runtime_note(note)]);
@@ -3753,6 +3750,9 @@ mod tests {
         assert!(!printed.told_to_answer && printed.forced_after.is_none());
     }
 
+    /// A round failure is logged with its kind and status, and its message
+    /// bounded with control characters escaped; Ocean's own messages read as
+    /// they are.
     #[test]
     fn a_round_failure_is_logged_bounded_with_its_kind() {
         let body = format!(

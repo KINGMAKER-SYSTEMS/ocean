@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 use super::access::local_store_write_gate;
+use crate::device::Feature;
 use crate::rooms::{encode, RoomMessageKind, Rooms};
 
 const SUMMARY_ID: &str = "room-summary";
@@ -190,6 +191,9 @@ pub(super) fn NotesSection(rooms: Rooms) -> impl IntoView {
             || rooms.identity_id.with(|id| id.trim().is_empty())
     };
 
+    // A connected device reads what stands here.
+    let manages = move || rooms.device.offers(Feature::ManageRooms);
+
     let title = RwSignal::new(String::new());
     let words = RwSignal::new(String::new());
     let add = move |_| {
@@ -223,7 +227,11 @@ pub(super) fn NotesSection(rooms: Rooms) -> impl IntoView {
             {move || {
                 let summary = state.summary.get();
                 let action = if summary.is_some() { "Update" } else { "Write" };
+                let missing = state.loaded.get() && summary.is_none() && !manages();
                 view! {
+                    {missing.then(|| view! {
+                        <div class="rooms-workspace__files-line">"There is none yet."</div>
+                    })}
                     {summary.map(|summary| view! {
                         <details class="rooms-workspace__note">
                             <summary>
@@ -235,20 +243,22 @@ pub(super) fn NotesSection(rooms: Rooms) -> impl IntoView {
                             <div class="rooms-workspace__note-body">{summary.body}</div>
                         </details>
                     })}
-                    <button
-                        class="rooms-workspace__files-add"
-                        type="button"
-                        disabled=locked
-                        on:click=move |_| state.send(
-                            vec![(
-                                "summarize".to_string(),
-                                json!({ "requested_by": state.author() }),
-                            )],
-                            || {},
-                        )
-                    >
-                        {format!("{action} summary")}
-                    </button>
+                    {manages().then(|| view! {
+                        <button
+                            class="rooms-workspace__files-add"
+                            type="button"
+                            disabled=locked
+                            on:click=move |_| state.send(
+                                vec![(
+                                    "summarize".to_string(),
+                                    json!({ "requested_by": state.author() }),
+                                )],
+                                || {},
+                            )
+                        >
+                            {format!("{action} summary")}
+                        </button>
+                    })}
                 }
             }}
         </div>
@@ -256,7 +266,11 @@ pub(super) fn NotesSection(rooms: Rooms) -> impl IntoView {
         <div class="rooms-workspace__notes">
             {move || (state.loaded.get() && state.notes.with(Vec::is_empty)).then(|| view! {
                 <div class="rooms-workspace__files-line">
-                    "What you pin here, every agent in the room reads."
+                    {if manages() {
+                        "What you pin here, every agent in the room reads."
+                    } else {
+                        "There are none yet."
+                    }}
                 </div>
             })}
             {move || state.notes.get().into_iter().map(|note| {
@@ -265,40 +279,44 @@ pub(super) fn NotesSection(rooms: Rooms) -> impl IntoView {
                     <details class="rooms-workspace__note">
                         <summary>{shown.title}</summary>
                         <div class="rooms-workspace__note-body">{shown.body}</div>
-                        <button
-                            class="rooms-workspace__files-add"
-                            type="button"
-                            disabled=locked
-                            on:click=move |_| state.pin(&note)
-                        >
-                            {if shown.pinned { "Unpin" } else { "Pin" }}
-                        </button>
+                        {manages().then(|| view! {
+                            <button
+                                class="rooms-workspace__files-add"
+                                type="button"
+                                disabled=locked
+                                on:click=move |_| state.pin(&note)
+                            >
+                                {if shown.pinned { "Unpin" } else { "Pin" }}
+                            </button>
+                        })}
                     </details>
                 }
             }).collect_view()}
-            <input
-                class="rooms-workspace__note-field"
-                type="text"
-                aria-label="Title of the new note"
-                placeholder="New note"
-                prop:value=move || title.get()
-                on:input=move |ev| title.set(event_target_value(&ev))
-            />
-            <textarea
-                class="rooms-workspace__note-field"
-                rows="3"
-                aria-label="Text of the new note"
-                prop:value=move || words.get()
-                on:input=move |ev| words.set(event_target_value(&ev))
-            ></textarea>
-            <button
-                class="rooms-workspace__files-add"
-                type="button"
-                disabled=move || locked() || title.with(|title| title.trim().is_empty())
-                on:click=add
-            >
-                "Pin note"
-            </button>
+            <Show when=manages>
+                <input
+                    class="rooms-workspace__note-field"
+                    type="text"
+                    aria-label="Title of the new note"
+                    placeholder="New note"
+                    prop:value=move || title.get()
+                    on:input=move |ev| title.set(event_target_value(&ev))
+                />
+                <textarea
+                    class="rooms-workspace__note-field"
+                    rows="3"
+                    aria-label="Text of the new note"
+                    prop:value=move || words.get()
+                    on:input=move |ev| words.set(event_target_value(&ev))
+                ></textarea>
+                <button
+                    class="rooms-workspace__files-add"
+                    type="button"
+                    disabled=move || locked() || title.with(|title| title.trim().is_empty())
+                    on:click=add
+                >
+                    "Pin note"
+                </button>
+            </Show>
             {move || state.status.get().map(|text| view! {
                 <div class="rooms-workspace__files-line" role="status">{text}</div>
             })}

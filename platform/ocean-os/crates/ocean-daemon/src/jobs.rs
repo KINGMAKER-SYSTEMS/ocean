@@ -220,8 +220,11 @@ impl Jobs {
                 // Nobody could ever read what it prints.
                 Ok(None) => (Whose::Nobody, true),
                 _ if job.background => {
+                    // An older Ocean takes the row for a turn that was cut off, and ends
+                    // it with any stop that it finds above. That stop is not for the job.
                     let message = lock(&self.store).get(job.id)?;
-                    let stop = message.is_some_and(|message| message.cancel_ms.is_some());
+                    let stop = message
+                        .is_some_and(|row| row.cancel_ms.is_some() && row.finished_ms.is_none());
                     (Whose::Chat, stop)
                 }
                 Ok(Some(true)) if running.folder.exit().is_some() => (Whose::Nobody, false),

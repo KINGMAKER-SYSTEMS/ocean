@@ -293,9 +293,9 @@ def run_on_seat(seat, msg, mid, timeout, default_cwd):
     if stopped is None:
         return None
     if not stopped:
-        # It has just ended by itself.
+        # It has just ended by itself, or the answer to an earlier stop got lost.
         s, m = ask_seat(seat, "GET", f"/v1/messages/{turn['message_id']}")
-        if s == 200 and m.get("state") not in (None, *OPEN):
+        if s == 200 and m.get("state") not in (None, "cancelled", *OPEN):
             return turn_result(seat, m)
     return {"status": "error", "session": turn["session_id"],
             "error": f"no answer after {timeout}s, so the turn was stopped"}
