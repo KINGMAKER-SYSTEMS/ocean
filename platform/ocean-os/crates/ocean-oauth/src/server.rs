@@ -24,29 +24,31 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outcome of a single callback hit.
 #[derive(Debug)]
-pub(crate) enum CallbackResult {
+pub enum CallbackResult {
     /// A valid authorization code + echoed state.
     Ok {
         code: String,
         state: String,
         client_id: Option<String>,
+        /// Who says it sent the browser here (RFC 9207), if it says so.
+        iss: Option<String>,
     },
     /// A terminal error detected at the callback after valid state (provider
     /// `error` or missing code).
     Err(String),
 }
 
-/// How and where to bind the callback server for a given provider.
-pub(crate) struct BindSpec {
-    pub callback_path: &'static str,
+/// How and where to bind the callback server.
+pub struct BindSpec {
+    pub callback_path: String,
     pub preferred_port: u16,
     pub allow_fallback: bool,
     /// When set, this exact URI is advertised to the provider and no port
     /// fallback is permitted (Codex only allows its registered URI).
-    pub fixed_redirect_uri: Option<&'static str>,
+    pub fixed_redirect_uri: Option<String>,
     /// Host to advertise for dynamically allocated ports.
-    pub redirect_host: &'static str,
-    pub label: &'static str,
+    pub redirect_host: String,
+    pub label: String,
 }
 
 struct ServerShared {
@@ -58,7 +60,8 @@ struct ServerShared {
     tx: Mutex<Option<oneshot::Sender<CallbackResult>>>,
 }
 
-pub(crate) struct CallbackServer {
+/// Waits on a local port for the browser to come back from a sign-in page.
+pub struct CallbackServer {
     pub redirect_uri: String,
     pub launch_url: String,
     shared: Arc<ServerShared>,
@@ -66,21 +69,87 @@ pub(crate) struct CallbackServer {
     accept_task: Option<JoinHandle<()>>,
 }
 
+/// Takes a callback that could not reach the [`CallbackServer`], because the
+/// browser runs on another machine.
+#[derive(Clone)]
+pub struct PastedCallback(Arc<ServerShared>);
+
+impl PastedCallback {
+    /// Resolve the login with the address the browser was sent to in the end.
+    /// Anything that does not belong to this login changes nothing.
+    pub fn accept(&self, address: &str) -> Result<()> {
+        let address = address.trim();
+        let address = address.split_once('#').map_or(address, |(page, _)| page);
+        let (_, query) = address
+            .split_once('?')
+            .context("that is not the address the sign-in page sent the browser to")?;
+        let (sender, result) = self
+            .0
+            .take(query)
+            .map_err(|rejected| anyhow!(rejected.why))?;
+        sender
+            .send(result)
+            .map_err(|_| anyhow!("this login has ended"))
+    }
+}
+
+/// Why a callback does not count, and the HTTP status that says so.
+struct Rejected {
+    status: u16,
+    why: &'static str,
+}
+
+impl ServerShared {
+    /// What the callback with this query says, and where to tell it. A callback
+    /// without the right state does not consume the one-shot sender: whoever
+    /// guesses the callback address must not be able to cancel the real login.
+    fn take(
+        &self,
+        query: &str,
+    ) -> Result<(oneshot::Sender<CallbackResult>, CallbackResult), Rejected> {
+        let get = |key| crate::util::query_get(query, key);
+        let state = get("state").unwrap_or_default();
+        if state != self.expected_state {
+            return Err(Rejected {
+                status: 500,
+                why: "state mismatch - possible CSRF attack",
+            });
+        }
+        let sender = self.tx.lock().take();
+        let sender = sender.ok_or(Rejected {
+            status: 409,
+            why: "login already completed",
+        })?;
+        let result = if let Some(error) = get("error") {
+            let detail = get("error_description").unwrap_or(error);
+            CallbackResult::Err(format!("authorization failed: {detail}"))
+        } else {
+            match get("code") {
+                None => CallbackResult::Err("missing authorization code".to_string()),
+                Some(code) => CallbackResult::Ok {
+                    code,
+                    state,
+                    client_id: get("client_id"),
+                    iss: get("iss"),
+                },
+            }
+        };
+        Ok((sender, result))
+    }
+}
+
 impl CallbackServer {
     pub async fn bind(spec: &BindSpec, expected_state: String) -> Result<Self> {
         let listener = bind_loopback(spec).await?;
         let port = listener.local_addr()?.port();
-        let redirect_uri = spec
-            .fixed_redirect_uri
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("http://{}:{port}{}", spec.redirect_host, spec.callback_path)
-            });
+        let redirect_uri = spec.fixed_redirect_uri.clone().unwrap_or_else(|| {
+            format!("http://{}:{port}{}", spec.redirect_host, spec.callback_path)
+        });
         let launch_url = format!("http://localhost:{port}{LAUNCH_PATH}");
 
         let (tx, rx) = oneshot::channel();
         let shared = Arc::new(ServerShared {
-            callback_path: spec.callback_path.to_string(),
+            callback_path: spec.callback_path.clone(),
             expected_state,
             pending: Mutex::new(None),
             tx: Mutex::new(Some(tx)),
@@ -119,6 +188,10 @@ impl CallbackServer {
             rx: Some(rx),
             accept_task: Some(accept_task),
         })
+    }
+
+    pub fn pasted(&self) -> PastedCallback {
+        PastedCallback(self.shared.clone())
     }
 
     pub fn set_pending_url(&self, url: String) {
@@ -165,7 +238,7 @@ async fn bind_loopback(spec: &BindSpec) -> Result<TcpListener> {
                 })?;
                 let ephemeral = listener.local_addr()?.port();
                 tracing::warn!(
-                    label = spec.label,
+                    label = %spec.label,
                     preferred = spec.preferred_port,
                     ephemeral,
                     "preferred callback port unavailable; using ephemeral port"
@@ -236,41 +309,11 @@ async fn handle_callback<W: AsyncWrite + Unpin>(
     query: &str,
     shared: &ServerShared,
 ) {
-    let code = crate::util::query_get(query, "code");
-    let state = crate::util::query_get(query, "state").unwrap_or_default();
-    let error = crate::util::query_get(query, "error");
-    let error_description = crate::util::query_get(query, "error_description");
-
-    if state != shared.expected_state {
-        // Reject forged callbacks without consuming the one-shot sender. A
-        // local request that guesses the callback URL must not be able to
-        // cancel the real browser flow before its valid state arrives.
-        let body = error_html("state mismatch - possible CSRF attack");
-        write_response(stream, 500, "text/html; charset=utf-8", &body).await;
-        return;
-    }
-    let Some(sender) = shared.tx.lock().take() else {
-        write_response(
-            stream,
-            409,
-            "text/html; charset=utf-8",
-            &error_html("login already completed"),
-        )
-        .await;
-        return;
-    };
-
-    let result = if let Some(err) = error.as_deref() {
-        let detail = error_description.unwrap_or_else(|| err.to_string());
-        CallbackResult::Err(format!("authorization failed: {detail}"))
-    } else {
-        match code {
-            None => CallbackResult::Err("missing authorization code".to_string()),
-            Some(code) => CallbackResult::Ok {
-                code,
-                state,
-                client_id: crate::util::query_get(query, "client_id"),
-            },
+    let (sender, result) = match shared.take(query) {
+        Ok(taken) => taken,
+        Err(Rejected { status, why }) => {
+            write_response(stream, status, "text/html; charset=utf-8", &error_html(why)).await;
+            return;
         }
     };
 
@@ -432,12 +475,12 @@ mod tests {
     /// port 0), so parallel tests never collide on 54545.
     fn ephemeral_spec() -> BindSpec {
         BindSpec {
-            callback_path: "/callback",
+            callback_path: "/callback".into(),
             preferred_port: 0,
             allow_fallback: true,
             fixed_redirect_uri: None,
-            redirect_host: "localhost",
-            label: "test",
+            redirect_host: "localhost".into(),
+            label: "test".into(),
         }
     }
 
@@ -678,6 +721,34 @@ mod tests {
                 assert_eq!(state, "S");
             }
             other => panic!("expected winning callback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pasted_callback_resolves_the_login_once_and_only_with_its_state() {
+        let mut server = CallbackServer::bind(&ephemeral_spec(), "GOOD".to_string())
+            .await
+            .expect("bind");
+        let pasted = server.pasted();
+        for wrong in [
+            "THECODE",
+            "http://localhost/callback?code=x",
+            "http://localhost/callback?code=x&state=BAD",
+        ] {
+            assert!(pasted.accept(wrong).is_err(), "{wrong}");
+        }
+        let address =
+            " http://localhost/callback?code=THECODE&state=GOOD&iss=https%3A%2F%2Fa.test#x\n";
+        pasted.accept(address).unwrap();
+        assert!(pasted.accept(address).is_err());
+        let resp = get(port_of(&server), "/callback?code=LATE&state=GOOD").await;
+        assert_eq!(status_and_body(&resp).0, 409);
+        match server.next_result().await.expect("result") {
+            CallbackResult::Ok { code, iss, .. } => {
+                assert_eq!(code, "THECODE");
+                assert_eq!(iss.as_deref(), Some("https://a.test"));
+            }
+            other => panic!("expected Ok, got {other:?}"),
         }
     }
 

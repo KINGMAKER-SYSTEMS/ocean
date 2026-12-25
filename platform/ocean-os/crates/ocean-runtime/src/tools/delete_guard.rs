@@ -31,12 +31,18 @@ mod host;
 #[cfg(unix)]
 mod program;
 #[cfg(unix)]
+mod record;
+#[cfg(unix)]
 pub mod rules;
 
+#[cfg(not(unix))]
+pub(crate) use host::refused_to;
 pub use host::DeleteGuard;
 pub(super) use host::Launch;
 #[cfg(unix)]
 pub use program::run_if_guard;
+#[cfg(unix)]
+pub(crate) use record::refused_to;
 
 /// There is no guard program on this system.
 #[cfg(not(unix))]

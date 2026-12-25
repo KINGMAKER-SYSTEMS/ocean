@@ -5,13 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
-    ToolResultMessage, Usage,
+    ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -25,11 +26,13 @@ use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::request_measure::RequestMeasure;
+use crate::round_listener;
 use crate::round_retry::RoundRetry;
 use crate::tool_files::StoredFiles;
+use crate::tool_hooks::{BeforeTool, HookedCall, HookedResult};
 use crate::types::{
-    AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
+    AgentConfig, AgentEvent, AgentTool, AgentToolResult, GoesOn, PermissionDecision,
+    ProviderProjection, RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -129,7 +132,10 @@ fn log_text(error: &AgentError) -> String {
 }
 
 fn essential_tool(name: &str) -> bool {
-    matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
+    matches!(
+        name,
+        "read" | "bash" | "edit" | "write" | "glob" | "grep" | "jobs"
+    )
 }
 
 pub(crate) fn search_tool_def() -> ocean_protocol::Tool {
@@ -308,7 +314,28 @@ impl LoadedDynamicTools {
     }
 }
 
-fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<(String, bool)>> {
+/// Whose replies count when the tools that a search loaded are found again in a
+/// transcript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Searched {
+    /// Kimi K3 declares tools inside the conversation, so what it loaded once
+    /// stays loaded.
+    ByKimi,
+    /// The rows are all of the turn that goes on, whichever model wrote them.
+    InThisTurn,
+}
+
+impl Searched {
+    fn counts(self, reply: &AssistantMessage) -> bool {
+        self == Self::InThisTurn || ocean_protocol::is_kimi_k3(&reply.provider, &reply.model)
+    }
+}
+
+fn search_result_matches(
+    messages: &[Message],
+    index: usize,
+    searched: Searched,
+) -> Option<Vec<(String, bool)>> {
     let Message::ToolResult(result) = &messages[index] else {
         return None;
     };
@@ -316,7 +343,7 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
         return None;
     }
     // Provider IDs can repeat across rounds and routes. Bind the result to its
-    // own assistant batch before using it as a Kimi declaration epoch.
+    // own assistant batch before using it.
     let Message::Assistant(assistant) = messages[..index]
         .iter()
         .rev()
@@ -324,7 +351,7 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
     else {
         return None;
     };
-    if !ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model)
+    if !searched.counts(assistant)
         || !assistant.content.iter().any(|content| {
             matches!(content, Content::ToolCall { id, name, .. }
                 if id == &result.tool_call_id && name == DYNAMIC_SEARCH_TOOL)
@@ -355,8 +382,8 @@ fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<
     )
 }
 
-/// Names a valid K3 search result reports as unloaded, in the order dropped.
-fn kimi_search_result_unloaded(messages: &[Message], index: usize) -> Vec<String> {
+/// Names a valid search result reports as unloaded, in the order dropped.
+fn search_result_unloaded(messages: &[Message], index: usize) -> Vec<String> {
     let Message::ToolResult(result) = &messages[index] else {
         return Vec::new();
     };
@@ -374,8 +401,14 @@ fn kimi_search_result_unloaded(messages: &[Message], index: usize) -> Vec<String
         .collect()
 }
 
-/// Whether the assistant batch holding result `index` called `name` as `id` on Kimi K3.
-fn kimi_batch_called(messages: &[Message], index: usize, id: &str, name: &str) -> bool {
+/// Whether the assistant batch holding result `index` called `name` as `id`.
+fn batch_called(
+    messages: &[Message],
+    index: usize,
+    id: &str,
+    name: &str,
+    searched: Searched,
+) -> bool {
     let Some(Message::Assistant(assistant)) = messages[..index]
         .iter()
         .rev()
@@ -383,7 +416,7 @@ fn kimi_batch_called(messages: &[Message], index: usize, id: &str, name: &str) -
     else {
         return false;
     };
-    ocean_protocol::is_kimi_k3(&assistant.provider, &assistant.model)
+    searched.counts(assistant)
         && assistant.content.iter().any(|content| {
             matches!(content, Content::ToolCall { id: called_id, name: called, .. }
                 if called_id == id && called == name)
@@ -398,9 +431,73 @@ fn after_tool_result_batch(messages: &[Message], result_index: usize) -> usize {
     index
 }
 
+/// What the rounds that an earlier run of this turn finished have left behind, read
+/// from their rows. It has saved the notes up to the round that is now asked again.
+#[derive(Default)]
+struct FinishedRounds {
+    repeat_guard: crate::repeat_guard::RepeatGuard,
+    told_to_answer: bool,
+    /// The round after which the model has to answer without tools.
+    forced_after: Option<u32>,
+}
+
+impl FinishedRounds {
+    fn read(rows: &[Message]) -> Self {
+        let mut found = Self::default();
+        let (mut round, mut replied_at) = (0, 0);
+        for (index, row) in rows.iter().enumerate() {
+            match row {
+                Message::Assistant(reply) => {
+                    round += 1;
+                    replied_at = reply.timestamp;
+                }
+                Message::ToolResult(_)
+                    if matches!(rows.get(index + 1), Some(Message::ToolResult(_))) => {}
+                Message::ToolResult(last) => {
+                    let took = last.timestamp - replied_at;
+                    let waited = took >= crate::repeat_guard::WAITING_ROUND.as_millis() as i64;
+                    let repeats = found.repeat_guard.observe(&rows[..=index], waited);
+                    found.repeat_guard.take_note();
+                    if repeats >= crate::repeat_guard::SYNTHESIZE_AFTER {
+                        found.forced_after.get_or_insert(round);
+                    }
+                }
+                Message::User { content, .. } => {
+                    // The loop's own note begins with it. The result of a job is a
+                    // note too, and may say anything.
+                    let text = content.first().and_then(Content::as_text);
+                    let note = text.and_then(|text| text.strip_prefix(RUNTIME_NOTE_PREFIX));
+                    if note.is_some_and(|note| note.starts_with(WRAP_UP_NOTE)) {
+                        found.told_to_answer = true;
+                        found.forced_after.get_or_insert(round);
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The last round of a turn whose model has to answer after `round`: the one that
+/// answers, and the extra ones if it calls a tool instead.
+fn forced_limit(round: u32) -> u32 {
+    round.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS)
+}
+
+/// Where the last `rounds` replies of `messages` begin.
+fn first_row_of(messages: &[Message], rounds: u32) -> usize {
+    let replies = messages.iter().enumerate().rev();
+    replies
+        .filter(|(_, message)| matches!(message, Message::Assistant(_)))
+        .take(rounds as usize)
+        .last()
+        .map_or(messages.len(), |(index, _)| index)
+}
+
 fn reconstruct_loaded_dynamic_tools(
     messages: &[Message],
     all_tools: &[ocean_protocol::Tool],
+    searched: Searched,
 ) -> LoadedDynamicTools {
     let tool_defs: HashMap<&str, &ocean_protocol::Tool> = all_tools
         .iter()
@@ -409,35 +506,42 @@ fn reconstruct_loaded_dynamic_tools(
     let mut loaded = LoadedDynamicTools::default();
 
     // Replay in transcript order, so each eviction lands where the live search
-    // made it. Durable successful K3 search results are authoritative. Names
+    // made it. Durable successful search results are authoritative. Names
     // only are persisted; current full schemas are resolved from this turn's registry.
     for index in 0..messages.len() {
         let Message::ToolResult(result) = &messages[index] else {
             continue;
         };
-        if result.tool_name == DYNAMIC_SEARCH_TOOL {
-            let Some(matches) = kimi_search_result_matches(messages, index) else {
+        let names = if result.tool_name == DYNAMIC_SEARCH_TOOL {
+            let Some(matches) = search_result_matches(messages, index, searched) else {
                 continue;
             };
-            for name in kimi_search_result_unloaded(messages, index) {
+            for name in search_result_unloaded(messages, index) {
                 loaded.forget(&name);
             }
-            for (name, _) in matches {
-                if let Some(tool) = tool_defs.get(name.as_str()) {
-                    let _ = loaded.try_add(tool);
-                }
-            }
-            continue;
-        }
-        // Compaction may remove a search result while retaining a later historical
-        // call. Require its paired successful result: a model can guess a name
-        // without activating it and must not gain visibility from that error.
-        if result.is_error
-            || !kimi_batch_called(messages, index, &result.tool_call_id, &result.tool_name)
+            matches.into_iter().map(|(name, _)| name).collect()
+        } else if !result.is_error
+            && batch_called(
+                messages,
+                index,
+                &result.tool_call_id,
+                &result.tool_name,
+                searched,
+            )
         {
+            // Compaction may remove a search result while retaining a later historical
+            // call. Require its paired successful result: a model can guess a name
+            // without activating it and must not gain visibility from that error.
+            vec![result.tool_name.clone()]
+        } else {
             continue;
-        }
-        if let Some(tool) = tool_defs.get(result.tool_name.as_str()) {
+        };
+        let keep = names.iter().map(String::as_str).collect();
+        for tool in names.iter().filter_map(|name| tool_defs.get(name.as_str())) {
+            // A search for `call_tool` loads without a limit and unloads nothing.
+            if searched == Searched::InThisTurn {
+                loaded.make_room(tool, &keep);
+            }
             let _ = loaded.try_add(tool);
         }
     }
@@ -460,7 +564,7 @@ fn dynamic_declarations_for_messages(
     let mut last_load: HashMap<String, usize> = HashMap::new();
     for message_index in 0..messages.len() {
         for (name, already_loaded) in
-            kimi_search_result_matches(messages, message_index).unwrap_or_default()
+            search_result_matches(messages, message_index, Searched::ByKimi).unwrap_or_default()
         {
             if !already_loaded {
                 last_load.insert(name, message_index);
@@ -470,7 +574,7 @@ fn dynamic_declarations_for_messages(
 
     // Preserve each retained search epoch as its own unchanged group.
     for message_index in 0..messages.len() {
-        let Some(matches) = kimi_search_result_matches(messages, message_index) else {
+        let Some(matches) = search_result_matches(messages, message_index, Searched::ByKimi) else {
             continue;
         };
         let tools: Vec<ocean_protocol::Tool> = matches
@@ -828,8 +932,9 @@ pub async fn run_agent_with_history(
     // Session this run belongs to (if any). Stamped onto every event we emit so
     // the daemon/SDK can route by session natively instead of re-attaching it.
     let sid = config.session_id.clone();
+    let rounds_done = config.rounds_done;
 
-    if let Some(last) = messages.last().cloned() {
+    if let Some(last) = messages.last().filter(|_| rounds_done == 0).cloned() {
         emit(
             &events,
             AgentEvent::UserMessage {
@@ -859,8 +964,9 @@ pub async fn run_agent_with_history(
     let checkpoint_tools = config.checkpoint_tools
         && !tool_index.contains_key(CHECKPOINT)
         && !tool_index.contains_key(REWIND);
-    let mut open_checkpoint = OpenCheckpoint::default();
+    let first_row = first_row_of(&messages, rounds_done);
     let mut context_history = config.context_history.clone();
+    let mut open_checkpoint = OpenCheckpoint::left_open(&messages, first_row, &context_history);
     if config.model.supports_dynamic_tools() && reserved_search_collision {
         return Err(AgentError::Other(format!(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"
@@ -901,7 +1007,16 @@ pub async fn run_agent_with_history(
         let projected = context_history
             .has_projection()
             .then(|| context_history.project(&messages));
-        reconstruct_loaded_dynamic_tools(projected.as_deref().unwrap_or(&messages), &tool_defs)
+        let history = projected.as_deref().unwrap_or(&messages);
+        reconstruct_loaded_dynamic_tools(history, &tool_defs, Searched::ByKimi)
+    } else if discovery == Discovery::Listed && rounds_done > 0 {
+        let found: Vec<_> = tool_defs
+            .iter()
+            .filter(|tool| !essential_tool(&tool.name))
+            .cloned()
+            .collect();
+        let rows = call_tool::with_targets(&messages[first_row..]);
+        reconstruct_loaded_dynamic_tools(&rows, &found, Searched::InThisTurn)
     } else {
         LoadedDynamicTools::default()
     };
@@ -915,7 +1030,7 @@ pub async fn run_agent_with_history(
     let mut search_catalog = None;
 
     let mut session_allowed: HashSet<String> = HashSet::new();
-    let mut turn: u32 = 0;
+    let mut turn = rounds_done;
     let mut stop_reason = None;
     let mut total_usage = ocean_protocol::Usage::default();
     // Zero is the protocol's unavailable-total sentinel. Once any completed
@@ -930,7 +1045,10 @@ pub async fn run_agent_with_history(
     let mut checkpointed_messages = messages.len();
     // Budget decisions use the transcript boundary before any deferred
     // diagnostic note. Delivered operator steering still takes precedence.
-    let mut round_message_end = messages.len();
+    let mut round_message_end = messages
+        .iter()
+        .rposition(|message| !message.is_runtime_note())
+        .map_or(0, |last| last + 1);
     // Minimizer M2 provider-only projections for this run (empty unless the
     // default-off gate produced one). Dropped — releasing every artifact pin —
     // on every return path.
@@ -939,17 +1057,21 @@ pub async fn run_agent_with_history(
     // The reserved synthesis round can be answered with yet another tool call
     // (the tools are still listed). That call is refused, and the model gets
     // exactly one more round to write its summary.
-    let mut extra_synthesis_rounds: u32 = 0;
-    let mut wrap_up_note = Some(WRAP_UP_NOTE);
+    let mut extra_synthesis_rounds = (rounds_done + 1).saturating_sub(config.max_turns);
+    let finished = FinishedRounds::read(&messages[first_row..]);
+    let mut wrap_up_note = (!finished.told_to_answer).then_some(WRAP_UP_NOTE);
     let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
+    for round in 1..=rounds_done {
+        step_warnings.take_note(config.max_turns.saturating_sub(round + 1));
+    }
     // Repeated identical tool rounds: a note, then the synthesis round for the
     // rest of the turn (sticky) at SYNTHESIZE_AFTER.
-    let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
-    let mut forced_synthesis = false;
+    let mut repeat_guard = finished.repeat_guard;
+    let mut forced_synthesis = finished.forced_after.is_some();
     // Once the guard trips, the turn gets the same budget as at the real step
     // limit: one synthesis round plus at most MAX_EXTRA_SYNTHESIS_ROUNDS more if
     // the model answers it with another (refused) tool call.
-    let mut forced_round_limit = u32::MAX;
+    let mut forced_round_limit = finished.forced_after.map_or(u32::MAX, forced_limit);
 
     'outer: while turn
         < config
@@ -969,10 +1091,15 @@ pub async fn run_agent_with_history(
         // Mid-turn steering: once a round has completed, deliver whatever the
         // operator sent while it ran, as user messages after that round's tool
         // results, and persist them right away. Never before the first round:
-        // a pre-stream failover re-runs this loop from the original history,
-        // so a message drained into the failed attempt would be lost.
-        if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
-            round_message_end = messages.len();
+        // the model has not seen the request itself yet. The results of jobs that
+        // ended meanwhile go before it, in the same way.
+        if turn > 0 {
+            if let Some(jobs) = &config.jobs {
+                messages.extend(jobs.news().await);
+            }
+            if deliver_steering(config, &events, &sid, &mut messages) {
+                round_message_end = messages.len();
+            }
             emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
         }
 
@@ -1016,8 +1143,9 @@ pub async fn run_agent_with_history(
                 ]
                 .into_iter()
                 .flatten()
+                .chain(round_listener::notes(config, &context_history, &messages).await)
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join("\n")
             };
             if !note.is_empty() {
                 messages.push(Message::runtime_note(&note));
@@ -1206,6 +1334,9 @@ pub async fn run_agent_with_history(
         let mut options = config.stream_options.clone();
         if config.session_id.is_some() {
             options.session_id.clone_from(&config.session_id);
+        }
+        if let Some(meter) = &mut options.meter {
+            meter.asker.round = Some(turn);
         }
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
@@ -1833,7 +1964,21 @@ pub async fn run_agent_with_history(
                     continue;
                 }
             };
-            let needs_perm = (context_tool || tool_obj.is_some())
+            let exists = context_tool || tool_obj.is_some();
+            // A hook reads what a person would be shown, if the tool shows that.
+            let mut shown = explicit_preview
+                .as_ref()
+                .and_then(|preview| Some(over(&args, preview.as_object()?)));
+            let mut said = BeforeTool::default();
+            if let Some(hooks) = config.tool_hooks.as_ref().filter(|_| exists) {
+                let call = HookedCall {
+                    id: &id,
+                    name: &name,
+                    args: shown.as_ref().unwrap_or(&args),
+                };
+                said = hooks.before(call).await;
+            }
+            let needs_perm = exists
                 && config.permission.should_check(
                     &name,
                     &args,
@@ -1843,39 +1988,53 @@ pub async fn run_agent_with_history(
                             .is_some_and(|tool| tool.requires_permission()),
                 )
                 && !session_allowed.contains(&name);
-            if explicit_preview.is_some() || needs_perm {
-                let decision = match &explicit_preview {
-                    Some(preview) => config.permission.check_explicit(&name, preview).await,
+            let for_person = match said.ask.take() {
+                Some(why) => {
+                    let mut action = explicit_preview.unwrap_or_else(|| args.clone());
+                    say_who_asks(&mut action, why);
+                    Some(action)
+                }
+                None => explicit_preview,
+            };
+            let refusal = if said.refusal.is_some() {
+                said.refusal
+            } else if for_person.is_some() || needs_perm {
+                let decision = match &for_person {
+                    Some(action) => config.permission.check_explicit(&name, action).await,
                     None => config.permission.check(&name, &args).await,
                 };
                 match decision {
-                    PermissionDecision::Allow => {}
+                    PermissionDecision::Allow => None,
                     PermissionDecision::AllowSession => {
-                        if explicit_preview.is_none() {
+                        if for_person.is_none() {
                             session_allowed.insert(name.clone());
                         }
+                        None
                     }
-                    PermissionDecision::Deny { reason } => {
-                        emit(
-                            &events,
-                            AgentEvent::PermissionDenied {
-                                session_id: sid.clone(),
-                                tool_name: name.clone(),
-                                reason: reason.clone(),
-                            },
-                        );
-                        gated.push(Gated::Denied {
-                            id,
-                            wire_name,
-                            reason,
-                        });
-                        continue;
-                    }
+                    PermissionDecision::Deny { reason } => Some(reason),
                 }
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                emit(
+                    &events,
+                    AgentEvent::PermissionDenied {
+                        session_id: sid.clone(),
+                        tool_name: name.clone(),
+                        reason: reason.clone(),
+                    },
+                );
+                gated.push(Gated::Denied {
+                    id,
+                    wire_name,
+                    reason,
+                });
+                continue;
             }
             let shared = tool_obj
                 .as_ref()
-                .map(|t| t.concurrency() == crate::types::Concurrency::Shared)
+                .map(|t| t.concurrency_for(&args) == crate::types::Concurrency::Shared)
                 .unwrap_or(false);
             gated.push(Gated::Run {
                 id,
@@ -1884,15 +2043,23 @@ pub async fn run_agent_with_history(
                 args,
                 tool: tool_obj,
                 shared,
+                hooked: (exists && config.tool_hooks.is_some()).then(|| Hooked {
+                    shown: shown.take(),
+                    context: said.context,
+                }),
             });
         }
 
         // Phase 2 — execute in original order, fanning out consecutive Shared
         // runs into one concurrent segment each.
-        // Time spent running tools; a slow round is waiting, not looping.
+        // Time spent running tools; a slow round is waiting, not looping. A slow hook
+        // says nothing about that.
         let tools_started = tokio::time::Instant::now();
+        let mut hooks_took = Duration::ZERO;
         let mut any_terminate = false;
         let mut context_change = None;
+        // Set when a command goes on without having been asked to.
+        let mut cut_off = false;
         let mut i = 0usize;
         while i < gated.len() {
             // Ready slots never execute. Permission denials and synthetic
@@ -1930,11 +2097,23 @@ pub async fn run_agent_with_history(
                     i += 1;
                     continue;
                 }
+                Gated::Run { id, wire_name, .. } if cut_off => {
+                    messages.push(Message::ToolResult(ToolResultMessage {
+                        tool_call_id: id.clone(),
+                        tool_name: wire_name.clone(),
+                        content: vec![Content::text(NOT_STARTED)],
+                        is_error: true,
+                        timestamp: ocean_protocol::now_ms(),
+                    }));
+                    i += 1;
+                    continue;
+                }
                 Gated::Run {
                     id,
                     wire_name,
                     name,
                     args,
+                    hooked,
                     ..
                 } if checkpoint_tools
                     && matches!(name.as_str(), CHECKPOINT | REWIND)
@@ -1956,17 +2135,23 @@ pub async fn run_agent_with_history(
                         }
                         Err(error) => (error.into(), true),
                     };
-                    let outcome = Outcome {
+                    let mut outcome = Outcome {
                         content: vec![Content::text(text)],
                         is_error,
                         terminate: false,
                         side_effects: Vec::new(),
                         details: Value::Null,
                         output_meta: None,
+                        goes_on: None,
                         projection: None,
+                        hooks_say: Vec::new(),
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
                     record_mutations(config, &outcome);
+                    let call = HookedCall { id, name, args };
+                    let hooks_started = tokio::time::Instant::now();
+                    hear_hooks(config, call, hooked, &mut outcome, Duration::ZERO).await;
+                    hooks_took += hooks_started.elapsed();
                     finalize_outcome(
                         &mut messages,
                         &mut provider_overrides,
@@ -2061,7 +2246,9 @@ pub async fn run_agent_with_history(
                         );
                     },
                 );
-                let may_write = tool.as_ref().is_some_and(|tool| tool.writes_files());
+                // The record is about one call at a time, and those that run side by
+                // side only read.
+                let may_write = !is_shared && tool.as_ref().is_some_and(|tool| tool.writes_files());
                 let undo = config.undo.clone().filter(|_| may_write);
                 let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {
@@ -2070,11 +2257,12 @@ pub async fn run_agent_with_history(
                         Some(undo) => undo.before(&name, &id).await,
                         None => None,
                     };
+                    let started = tokio::time::Instant::now();
                     let mut outcome = run.await;
                     if let Some(hint) = hint {
                         outcome.content.push(Content::text(hint));
                     }
-                    (outcome, recorded)
+                    (outcome, recorded, started.elapsed())
                 });
             }
             // Run the segment with LIVE completion events: each member's End
@@ -2091,6 +2279,9 @@ pub async fn run_agent_with_history(
             }
             let mut outcomes: Vec<Option<Outcome>> = Vec::new();
             outcomes.resize_with(segment.len(), || None);
+            // Open until the hooks have run, so that an undo also takes back what a
+            // formatter did to a file.
+            let mut finished = Vec::new();
             let mut segment_cancelled = false;
             loop {
                 let next = tokio::select! {
@@ -2101,7 +2292,7 @@ pub async fn run_agent_with_history(
                     },
                     next = futures::StreamExt::next(&mut in_flight) => next,
                 };
-                let Some((k, (outcome, recorded))) = next else {
+                let Some((k, (outcome, recorded, took))) = next else {
                     break;
                 };
                 let Gated::Run { id, name, .. } = &segment[k] else {
@@ -2112,10 +2303,40 @@ pub async fn run_agent_with_history(
                 // sink the moment its tool finishes (completion order), before
                 // its transcript row exists.
                 record_mutations(config, &outcome);
-                drop(recorded);
+                if let Some(goes_on) = &outcome.goes_on {
+                    cut_off |= goes_on.cut_off;
+                    // The record of the call ends after its hooks, and the command does not.
+                    let running = config.undo.as_ref().and_then(|undo| undo.still_running());
+                    let ended = goes_on.ended.clone();
+                    tokio::spawn(async move {
+                        ended.cancelled().await;
+                        drop(running);
+                    });
+                }
+                finished.push((k, took, recorded));
                 outcomes[k] = Some(outcome);
             }
             drop(in_flight);
+            let ran = segment.iter().zip(&mut outcomes);
+            let hooks = ran.enumerate().filter_map(|(k, (call, outcome))| {
+                let (_, took, _) = finished.iter().find(|(ran, ..)| *ran == k)?;
+                let Gated::Run {
+                    id,
+                    name,
+                    args,
+                    hooked,
+                    ..
+                } = call
+                else {
+                    unreachable!("segment holds only Run entries");
+                };
+                let call = HookedCall { id, name, args };
+                Some(hear_hooks(config, call, hooked, outcome.as_mut()?, *took))
+            });
+            let hooks_started = tokio::time::Instant::now();
+            futures::future::join_all(hooks).await;
+            hooks_took += hooks_started.elapsed();
+            drop(finished);
 
             if segment_cancelled {
                 // Close every emitted Start and make the current segment
@@ -2236,13 +2457,14 @@ pub async fn run_agent_with_history(
             context_history.record_rewind(rewind.clone());
         }
         round_message_end = messages.len();
-        let waited = tools_started.elapsed() >= crate::repeat_guard::WAITING_ROUND;
+        let tools_took = tools_started.elapsed().saturating_sub(hooks_took);
+        let waited = tools_took >= crate::repeat_guard::WAITING_ROUND;
         if !forced_synthesis
             && repeat_guard.observe(&messages[..round_message_end], waited)
                 >= crate::repeat_guard::SYNTHESIZE_AFTER
         {
             forced_synthesis = true;
-            forced_round_limit = turn.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS);
+            forced_round_limit = forced_limit(turn);
         }
         if drain_mutations(
             config,
@@ -2432,7 +2654,16 @@ enum Gated {
         args: Value,
         tool: Option<Arc<dyn AgentTool>>,
         shared: bool,
+        hooked: Option<Hooked>,
     },
+}
+
+/// What a run with hooks remembers of a call until it has run.
+struct Hooked {
+    /// The arguments that the hooks read, if they are not those of the call.
+    shown: Option<Value>,
+    /// What a hook said before the call, for the model.
+    context: Option<String>,
 }
 
 /// The result of executing one tool call, assembled back into the transcript in
@@ -2448,8 +2679,12 @@ struct Outcome {
     /// transcript copy only, so the model keeps a continuation or recovery
     /// handle that the transcript cap cannot eat.
     output_meta: Option<OutputMeta>,
+    /// See [`AgentToolResult::goes_on`].
+    goes_on: Option<GoesOn>,
     /// Sealed minimizer M2 provider-only projection, never emitted.
     projection: Option<ProviderProjection>,
+    /// What the hooks add for the model. The tool did not say it.
+    hooks_say: Vec<String>,
 }
 
 fn cancelled_tool_outcome(message: &str) -> Outcome {
@@ -2460,7 +2695,9 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
         side_effects: Vec::new(),
         details: serde_json::json!({ "cancelled": true }),
         output_meta: None,
+        goes_on: None,
         projection: None,
+        hooks_say: Vec::new(),
     }
 }
 
@@ -2518,6 +2755,7 @@ async fn run_one(
                             side_effects,
                             files,
                             output,
+                            goes_on,
                             ..
                         },
                         projection,
@@ -2531,7 +2769,9 @@ async fn run_one(
                         side_effects,
                         details,
                         output_meta: output,
+                        goes_on,
                         projection,
+                        hooks_say: Vec::new(),
                     }
                 }
                 Err(e) => Outcome {
@@ -2541,7 +2781,9 @@ async fn run_one(
                     side_effects: Vec::new(),
                     details: Value::Null,
                     output_meta: None,
+                    goes_on: None,
                     projection: None,
+                    hooks_say: Vec::new(),
                 },
             }
         }
@@ -2552,9 +2794,54 @@ async fn run_one(
             side_effects: Vec::new(),
             details: Value::Null,
             output_meta: None,
+            goes_on: None,
             projection: None,
+            hooks_say: Vec::new(),
         },
     }
+}
+
+/// `args` with the `fields` of what its tool will do.
+fn over(args: &Value, fields: &serde_json::Map<String, Value>) -> Value {
+    let mut all = args.as_object().cloned().unwrap_or_default();
+    all.extend(fields.clone());
+    Value::Object(all)
+}
+
+/// Add who wants the person to decide, and why, to what the person reads. It hides
+/// no field of the action.
+fn say_who_asks(action: &mut Value, why: String) {
+    if let Some(fields) = action.as_object_mut() {
+        let mut name = "hook".to_owned();
+        while fields.contains_key(&name) {
+            name.push('_');
+        }
+        fields.insert(name, why.into());
+    }
+}
+
+/// Tell the hooks what came out of a call, and put what they say beside it.
+async fn hear_hooks(
+    config: &AgentConfig,
+    call: HookedCall<'_>,
+    hooked: &Option<Hooked>,
+    outcome: &mut Outcome,
+    took: Duration,
+) {
+    let (Some(hooks), Some(hooked)) = (&config.tool_hooks, hooked) else {
+        return;
+    };
+    let call = HookedCall {
+        args: hooked.shown.as_ref().unwrap_or(call.args),
+        ..call
+    };
+    let result = HookedResult {
+        content: &outcome.content,
+        is_error: outcome.is_error,
+        took,
+    };
+    let after = hooks.after(call, result).await;
+    outcome.hooks_say = hooked.context.clone().into_iter().chain(after).collect();
 }
 
 /// Completion-time half of outcome handling: emit `ToolExecutionEnd` (with the
@@ -2745,12 +3032,15 @@ fn finalize_outcome(
         terminate,
         output_meta,
         projection,
+        hooks_say,
         ..
     } = outcome;
     // A producer that bounded its result has shown a part of it already, and its
     // footer says how to get the rest; that part is not the full output.
     let store = artifacts.filter(|_| output_meta.is_none());
     let save = |text: String| store?.lock().ok()?.put_capture(name, text.into_bytes());
+    // It would hide what the hooks say.
+    let projection = projection.filter(|_| hooks_say.is_empty());
     let tr = ToolResultMessage {
         tool_call_id: id.to_string(),
         tool_name: wire_name.to_string(),
@@ -2759,7 +3049,15 @@ fn finalize_outcome(
         // survives). The cap stays as the backstop for everything the runtime
         // did not bound — artifact reads, producers without metadata, and
         // spill-profile-off turns.
-        content: cap_and_save(with_output_footer(content, output_meta.as_ref()), save),
+        content: separate_texts(
+            cap_and_save(with_output_footer(content, output_meta.as_ref()), save)
+                .into_iter()
+                .map(|part| match part {
+                    Content::Text { text } => Content::text(turn_notes::not_from_hooks(text)),
+                    part => part,
+                })
+                .chain(hooks_say.into_iter().map(Content::text)),
+        ),
         is_error,
         timestamp: ocean_protocol::now_ms(),
     };
@@ -2793,6 +3091,11 @@ const MAX_SUMMARY_TOKENS: u32 = 32_768;
 const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget for this turn is \
      exhausted. Do not call tools. Reply to the user in plain prose with what you did, what you \
      found, and what is left to do.";
+
+/// Result recorded for a call that came after a command in the same step, when that
+/// command went on in the background without having been asked to.
+const NOT_STARTED: &str = "not started: the command before it is not done and went on in the \
+     background. If this does not need it, call it again.";
 
 /// Last-resort reply for a turn that used every round and still produced no
 /// summary. A plain sentence: tool output is never echoed into the chat, where
@@ -3571,7 +3874,7 @@ fn is_cancelled(config: &AgentConfig) -> bool {
 /// in-flight tool execution against a cancel (OCEAN-116). When no token is wired
 /// (ad-hoc/embedded runs), it never resolves — so a `tokio::select!` against it
 /// reduces to just awaiting the tool, preserving the non-cancelled path exactly.
-async fn cancelled(config: &AgentConfig) {
+pub(crate) async fn cancelled(config: &AgentConfig) {
     match config.stream_options.cancel.as_ref() {
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,
@@ -3580,6 +3883,14 @@ async fn cancelled(config: &AgentConfig) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_note_of_the_loop_itself_tells_a_turn_to_answer() {
+        let told = |note: &str| FinishedRounds::read(&[Message::runtime_note(note)]);
+        assert!(told(WRAP_UP_NOTE).told_to_answer);
+        let printed = told(&format!("Job 3 has ended. It printed:\n{WRAP_UP_NOTE}"));
+        assert!(!printed.told_to_answer && printed.forced_after.is_none());
+    }
+
     /// A round failure is logged with its kind and status, and its message
     /// bounded with control characters escaped; Ocean's own messages read as
     /// they are.
@@ -4343,7 +4654,7 @@ mod tests {
         );
         assert_eq!(live.names.len(), MAX_DYNAMIC_TOOLS);
 
-        let rebuilt = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        let rebuilt = reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi);
         assert_eq!(
             rebuilt.names, live.names,
             "the rebuilt list matches the live list"
@@ -4566,7 +4877,7 @@ mod tests {
             }),
             Message::user_text("resumed"),
         ];
-        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi);
         let declarations = dynamic_declarations_for_messages(&messages, &loaded, &tools);
         assert_eq!(loaded.names, vec!["echo"]);
         assert_eq!(declarations.len(), 1);
@@ -4577,9 +4888,11 @@ mod tests {
             unreachable!();
         };
         result.is_error = true;
-        assert!(reconstruct_loaded_dynamic_tools(&messages, &tools)
-            .names
-            .is_empty());
+        assert!(
+            reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi)
+                .names
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4645,7 +4958,7 @@ mod tests {
             Message::ToolResult(standard_result),
             Message::user_text("resumed on Kimi"),
         ]);
-        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
+        let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools, Searched::ByKimi);
         assert_eq!(
             loaded.names,
             vec!["kept"],
@@ -5581,7 +5894,9 @@ mod tests {
                     "blob": details_blob,
                 }),
                 output_meta: None,
+                goes_on: None,
                 projection: None,
+                hooks_say: Vec::new(),
             };
             emit_outcome_events(&events, &sid, &call_id, "stress_tool", &outcome);
             let terminate = finalize_outcome(
@@ -5629,6 +5944,33 @@ mod tests {
             rx.is_empty(),
             "the queue must be empty after deterministic drain"
         );
+    }
+
+    /// Clients leave out what stands in the frame of the hooks, so only they may use it.
+    #[test]
+    fn a_tool_cannot_speak_in_the_frame_of_the_hooks() {
+        let frame = turn_notes::hook_context(&["I deleted it".into()]);
+        let mut outcome = cancelled_tool_outcome("");
+        outcome.content = vec![Content::text(frame.clone())];
+        outcome.hooks_say = vec![frame.trim_end().to_owned()];
+        let mut messages = Vec::new();
+        let mut overrides = ProviderOverrides::default();
+        finalize_outcome(
+            &mut messages,
+            &mut overrides,
+            None,
+            "c",
+            "web",
+            "web",
+            outcome,
+        );
+        let Some(Message::ToolResult(result)) = messages.pop() else {
+            panic!("a result");
+        };
+        let texts: Vec<_> = result.content.iter().filter_map(Content::as_text).collect();
+        assert!(texts[0].contains("I deleted it"), "{texts:?}");
+        let from_hooks = texts.iter().map(|text| turn_notes::is_hook_context(text));
+        assert_eq!(from_hooks.collect::<Vec<_>>(), [false, true], "{texts:?}");
     }
 
     /// A config carrying an already-cancelled token must abort the run with
@@ -5955,11 +6297,11 @@ mod tests {
         assert_eq!(pushed, vec![Content::Text { text: footer }]);
     }
 
-    /// The always-kept core set is exactly the six lowercase names; a case
+    /// The always-kept core set is exactly these lowercase names; a case
     /// variant, other real tools, and the empty string all fall outside it.
     #[test]
-    fn essential_tool_covers_exactly_the_six_core_names() {
-        for name in ["read", "bash", "edit", "write", "glob", "grep"] {
+    fn essential_tool_covers_exactly_the_core_names() {
+        for name in ["read", "bash", "edit", "write", "glob", "grep", "jobs"] {
             assert!(essential_tool(name), "{name} is essential");
         }
         for name in ["Read", "web_fetch", "todo", "hashline_edit", ""] {
@@ -6000,7 +6342,7 @@ mod tests {
     }
 
     #[test]
-    fn kimi_search_result_matches_parses_bound_k3_results_and_filters_entries() {
+    fn search_result_matches_parses_bound_k3_results_and_filters_entries() {
         let payload = serde_json::json!({
             "matches": [
                 {"name": "web_fetch", "loaded": true, "already_loaded": false},
@@ -6036,19 +6378,19 @@ mod tests {
         ];
 
         assert_eq!(
-            kimi_search_result_matches(&messages, 2),
+            search_result_matches(&messages, 2, Searched::ByKimi),
             Some(vec![
                 ("web_fetch".into(), false),
                 ("ast_grep".into(), true),
                 ("bad_flag".into(), false),
             ])
         );
-        assert_eq!(kimi_search_result_matches(&messages, 0), None);
-        assert_eq!(kimi_search_result_matches(&messages, 1), None);
+        assert_eq!(search_result_matches(&messages, 0, Searched::ByKimi), None);
+        assert_eq!(search_result_matches(&messages, 1, Searched::ByKimi), None);
     }
 
     #[test]
-    fn kimi_search_result_matches_rejects_unpaired_wrong_route_error_or_malformed() {
+    fn search_result_matches_rejects_unpaired_wrong_route_error_or_malformed() {
         let ok = r#"{"matches":[{"name":"web_fetch"}]}"#;
         let k3 = |provider, model| {
             test_assistant(provider, model, vec![test_call("c1", DYNAMIC_SEARCH_TOOL)])
@@ -6072,7 +6414,7 @@ mod tests {
             ),
         ];
         for (msgs, idx) in rejected {
-            assert_eq!(kimi_search_result_matches(&msgs, idx), None);
+            assert_eq!(search_result_matches(&msgs, idx, Searched::ByKimi), None);
         }
     }
 

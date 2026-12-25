@@ -9,6 +9,7 @@
     too_many_tries: 'Too many wrong codes. Make a new code on your computer.',
     code_ended: 'This code has ended. Make a new one on your computer.',
     number_lost: 'This device no longer knows its number. Make a new code on your computer.',
+    gone: 'This device is no longer connected.',
     refused: 'The computer did not let this device in. To try again, make a new code there.',
     unreachable:
       'Ocean does not answer. Check that the computer is on, that Ocean runs there, ' +
@@ -112,6 +113,8 @@
   // ends both, so one in the link is that old code and of no more use.
   const last = { waiting: TEXTS.number_lost, refused: TEXTS.refused }[standing.state];
   const code = last ? '' : linked;
+  // The app sends a device here with `gone` when it was removed.
+  const gone = standing.state === 'unknown' && new URLSearchParams(location.search).has('gone');
   input.value = code;
   if (navigator.standalone === false) {
     // On an iPhone or iPad only the Home Screen app gets alerts. It does not
@@ -123,5 +126,5 @@
   } else {
     show('join');
   }
-  tell(last || problemOf(standing));
+  tell(last || (gone && TEXTS.gone) || problemOf(standing));
 })();

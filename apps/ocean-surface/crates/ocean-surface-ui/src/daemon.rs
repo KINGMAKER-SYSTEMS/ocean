@@ -37,15 +37,27 @@ use crate::agent_events_reset::{
     decide_agent_stream_error, describe_reset, reset_frame_data, AgentStreamErrorAction,
     AgentStreamItem, AGENT_EVENTS_RESET_EVENT,
 };
+use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
+use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
+use crate::waiting::{open_forms, OpenForm};
 
+pub(crate) mod kept;
+mod session_list;
 mod session_pages;
+mod unsent;
+mod update;
 
+pub use session_list::CHATS_AT_A_TIME;
 pub use session_pages::{fetch_run_turns, OlderTurns};
 use session_pages::{fetch_session, SESSION_PAGE};
+use unsent::{new_id, Outbox, Reply, Unsent};
+pub(crate) use unsent::{tab_storage, UnsentHere};
+use update::AppUpdate;
+pub use update::UpdateNotice;
 
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
@@ -160,18 +172,6 @@ pub(crate) fn percent_encode_query_component(value: &str) -> String {
     encoded
 }
 
-fn sessions_page_url(base: &str, cursor: Option<&str>) -> String {
-    let mut url = format!(
-        "{}/v1/agent/sessions?limit=1000",
-        base.trim_end_matches('/')
-    );
-    if let Some(cursor) = cursor {
-        url.push_str("&cursor=");
-        url.push_str(&percent_encode_query_component(cursor));
-    }
-    url
-}
-
 /// Normalize an explicit project-session root. Empty roots have no authority:
 /// callers must suppress the action instead of inheriting ambient cwd or
 /// silently creating a project session under `/tmp`.
@@ -227,12 +227,21 @@ pub(crate) struct ProxyConfig {
     tldraw_sync_uri: String,
     /// Only Ocean's door for connected devices sends this.
     #[serde(default)]
-    device: Option<serde::de::IgnoredAny>,
+    device: Option<ConnectedDevice>,
+    /// The computer that Ocean runs on, beside `device`.
+    #[serde(default)]
+    computer: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ConnectedDevice {
+    name: String,
+    send: bool,
 }
 
 /// Resolved before mounting either native view.
 pub(crate) enum NativeBootstrap {
-    Proxy(ProxyConfig),
+    Proxy(Box<ProxyConfig>),
     Direct(String),
 }
 
@@ -253,7 +262,7 @@ impl NativeBootstrap {
     ) -> Option<Self> {
         // The proxy budget covers both receiving headers and reading the JSON body.
         if let Some(config) = native_endpoint_before_timeout(proxy_config, start_timeout()).await {
-            return Some(Self::Proxy(config));
+            return Some(Self::Proxy(Box::new(config)));
         }
         // Start a fresh budget when we invoke the shell.
         native_endpoint_before_timeout(shell_endpoint, start_timeout())
@@ -276,24 +285,15 @@ async fn fetch_proxy_config() -> Option<ProxyConfig> {
     let response = Request::get("/api/config").send().await.ok()?;
     if response.status() == 401 {
         let refusal: Value = response.json().await.ok()?;
-        let location = web_sys::window()?.location();
-        let here = location.href().ok()?;
-        let here = here.strip_prefix(&location.origin().ok()?)?;
-        location.replace(&connect_page(&refusal, here)?).ok()?;
-        // Nothing here can go on without it.
-        std::future::pending::<()>().await;
+        if leave_if_not_connected(&refusal).await {
+            // Nothing here can go on without it.
+            std::future::pending::<()>().await;
+        }
     }
     if !response.ok() {
         return None;
     }
     response.json().await.ok()
-}
-
-/// Where a device that is not connected to Ocean goes from the page `here`, and
-/// comes back from. Other servers refuse with another error.
-fn connect_page(refusal: &Value, here: &str) -> Option<String> {
-    let next = percent_encode_query_component(here);
-    (refusal["error"] == "device_not_connected").then(|| format!("/connect?next={next}"))
 }
 
 /// A component interaction event sent from the client to the daemon.
@@ -954,6 +954,14 @@ pub enum AgentEvent {
         #[serde(default)]
         elapsed_s: u64,
     },
+    /// One of the owner's hooks stopped something in this turn or failed. `message`
+    /// is a whole line, shown as it is where it happened.
+    HookRan {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        message: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -1010,6 +1018,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "account_switched",
     "provider_retrying",
     "provider_waiting",
+    "hook_ran",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -1083,7 +1092,8 @@ impl AgentEvent {
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
-            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderWaiting { session_id, .. }
+            | AgentEvent::HookRan { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -1135,13 +1145,12 @@ pub struct RequestSnapshot {
     pub finished_at: Option<String>,
 }
 
-/// Pending cross-session permission metadata from `GET /v1/permissions`.
-/// Deliberately omits the daemon's raw `args` payload: the Island is a compact
-/// read-only signal, while the focused transcript permission card remains the
-/// detail and decision authority.
+/// A question that waits for an answer, from `GET /v1/permissions`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PermissionSnapshot {
     pub permission_id: String,
+    /// Empty from an older daemon.
+    #[serde(default)]
     pub request_id: String,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -1149,8 +1158,74 @@ pub struct PermissionSnapshot {
     pub tool: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, rename = "args", deserialize_with = "read_details")]
+    pub details: Vec<String>,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub person_required: bool,
+    #[serde(default)]
+    pub can_always_allow: bool,
+    /// The key of the room whose agent asks.
+    #[serde(default)]
+    pub room: Option<String>,
+}
+
+fn read_details<'de, D: serde::Deserializer<'de>>(args: D) -> Result<Vec<String>, D::Error> {
+    Value::deserialize(args).map(|args| detail_lines(&args))
+}
+
+impl PermissionSnapshot {
+    pub(crate) fn into_card(self, session_id: &str) -> PendingPermission {
+        PendingPermission {
+            permission_id: self.permission_id,
+            session_id: session_id.to_string(),
+            tool: self.tool,
+            reason: self.reason,
+            details: self.details,
+            person_required: self.person_required,
+            can_always_allow: self.can_always_allow,
+            deciding: false,
+            // Decision authority is resolved per card from the request;
+            // `actionable` is stamped from the local authority map on apply
+            // (TASK-44, finding 4).
+            request_id: Some(self.request_id).filter(|id| !id.is_empty()),
+            actionable: false,
+        }
+    }
+}
+
+/// The questions that wait now, newest first, whoever started the work.
+pub(crate) async fn waiting_permissions(base: &str) -> Result<Vec<PermissionSnapshot>, String> {
+    #[derive(Deserialize)]
+    struct PermissionsResponse {
+        ok: bool,
+        #[serde(default)]
+        permissions: Vec<PermissionSnapshot>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let url = format!("{}/v1/permissions", base.trim_end_matches('/'));
+    let response = in_time(Request::get(&url))
+        .await
+        .ok_or("permission snapshot failed: no answer")?;
+    if !response.ok() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "permission snapshot rejected: {}",
+            concise_error(&text)
+        ));
+    }
+    let response: PermissionsResponse = response
+        .json()
+        .await
+        .map_err(|error| format!("permission snapshot decode failed: {error}"))?;
+    if !response.ok {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "permission snapshot failed".into()));
+    }
+    Ok(response.permissions)
 }
 
 /// One bounded transcript-history match from the daemon-owned Recall search.
@@ -1203,6 +1278,8 @@ pub struct PendingPermission {
     pub details: Vec<String>,
     /// Only a person who saw the details may allow this one.
     pub person_required: bool,
+    /// One answer can cover later calls of this tool until the run ends.
+    pub can_always_allow: bool,
     /// True once a decision POST is in flight, so the buttons can disable.
     pub deciding: bool,
     /// The daemon request id that raised this gate. The daemon mints
@@ -1213,10 +1290,10 @@ pub struct PendingPermission {
     /// never be replayed against an earlier turn's gate (TASK-44, finding 4).
     pub request_id: Option<String>,
     /// True when THIS surface holds the decision token bound to `request_id`
-    /// (it submitted the originating turn). A card raised by another surface —
-    /// or one whose request has no local token — is non-actionable: the buttons
-    /// render read-only and `decide_permission` refuses to POST, so no
-    /// wrong/unbound token ever reaches the daemon (TASK-44, finding 4).
+    /// (it submitted the originating turn). Any other card is read-only and
+    /// `decide_permission` refuses to POST, so no wrong/unbound token ever
+    /// reaches the daemon (TASK-44, finding 4). A connected device answers
+    /// without a token: see `Daemon::can_answer`.
     pub actionable: bool,
 }
 
@@ -1448,6 +1525,8 @@ enum ControlEvent {
         args: Value,
         #[serde(default)]
         person_required: bool,
+        #[serde(default)]
+        can_always_allow: bool,
     },
     PermissionDecision {
         #[serde(default)]
@@ -1504,6 +1583,9 @@ pub struct ToolResult {
 struct RequestCancelResponse {
     #[serde(default)]
     ok: bool,
+    /// What the request does now.
+    #[serde(default)]
+    state: String,
     #[serde(default)]
     message: String,
 }
@@ -1589,6 +1671,10 @@ struct ClientContext {
 
 #[derive(Debug, Clone, Serialize)]
 struct AgentTurnRequest<'a> {
+    /// The daemon starts one id once, so a message can go out again after a lost
+    /// answer. See `unsent.rs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<&'a str>,
     prompt: &'a str,
     cwd: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1811,6 +1897,9 @@ pub struct AgentTurnResponse {
     pub event_id_prefix: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Ocean had started this turn before this request came.
+    #[serde(default)]
+    pub repeated: bool,
 }
 
 // ── Filesystem directory listing (GET /v1/fs/dirs) ────────────────────
@@ -2322,8 +2411,10 @@ pub struct Daemon {
     /// Google Maps JS API key from /api/config, used by the map component to
     /// load the Maps script. Empty until bootstrap (and when no key is set).
     pub maps_key: RwSignal<String>,
-    /// This is a connected device, which has no maps.
-    pub on_device: RwSignal<bool>,
+    /// Set where this app runs on a connected device.
+    pub device: Device,
+    /// How the last question on a connected device ended.
+    pub last_answer: LastAnswer,
     /// Map ID for the map's visual style (from /api/config).
     pub maps_map_id: RwSignal<String>,
     /// Default LiveKit room id for Ocean collaboration surfaces.
@@ -2364,15 +2455,14 @@ pub struct Daemon {
     agent_event_source: EventSourceSlot,
     #[cfg(target_arch = "wasm32")]
     permission_event_source: EventSourceSlot,
-    /// Legacy guard retained for older daemon/proxy builds. New surfaces create
-    /// sessions explicitly before posting turns, so this should stay false.
-    awaiting_session_adoption: RwSignal<bool>,
     /// Current session title (set on SessionCreated or when switching).
     pub session_title: RwSignal<String>,
     /// Fetched session list from the daemon.
     pub session_list: RwSignal<Vec<SessionSummary>>,
     /// What it means when that list is empty.
     pub session_list_state: RwSignal<SessionListState>,
+    /// How many of the newest chats a connected device loads.
+    pub chats_wanted: RwSignal<usize>,
     /// Global newest-request generation shared by the thin refresh spawner and the
     /// sessions-panel A1 poll rail. Only the latest claimant may replace
     /// `session_list`, so overlapping paginated drains cannot land out of order.
@@ -2382,6 +2472,8 @@ pub struct Daemon {
     /// after a successful snapshot decode.
     pub request_list: RwSignal<Vec<RequestSnapshot>>,
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
+    /// The forms and choices that wait, on a connected device.
+    pub open_forms: RwSignal<Vec<OpenForm>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
     /// authoritative (last poll settled); `Some(reason)` when the poll failed and
     /// the last-known list may be stale (already-resolved gates could still show).
@@ -2516,6 +2608,9 @@ pub struct Daemon {
     /// Consecutive busy (409) refusals for the head of the queue; reset once a
     /// send is accepted.
     queue_busy_retries: RwSignal<u32>,
+    /// Messages that wait for Ocean's answer.
+    outbox: Outbox,
+    app_update: AppUpdate,
     /// A busy-retry timer is pending: the drain waits for it instead of
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
@@ -2858,52 +2953,6 @@ enum SteeringOutcomeStatusWire {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct PermissionsResponse {
-    ok: bool,
-    #[serde(default)]
-    permissions: Vec<PermissionStatusWire>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct PermissionStatusWire {
-    permission_id: String,
-    /// Originating request/turn id (`PermissionStatus::request_id`). Required on
-    /// the wire from a current daemon; `Option` + default for older daemons.
-    /// Binds the card to this surface's decision token (TASK-44, finding 4).
-    #[serde(default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<String>,
-    tool: String,
-    reason: String,
-    #[serde(default)]
-    args: Value,
-    #[serde(default)]
-    person_required: bool,
-}
-
-impl PermissionStatusWire {
-    fn into_card(self, session_id: &str) -> PendingPermission {
-        PendingPermission {
-            permission_id: self.permission_id,
-            session_id: session_id.to_string(),
-            tool: self.tool,
-            reason: self.reason,
-            details: detail_lines(&self.args),
-            person_required: self.person_required,
-            deciding: false,
-            // Carry the originating request id so decision authority can
-            // be resolved per card; `actionable` is stamped on apply from
-            // the local authority map (TASK-44, finding 4).
-            request_id: self.request_id,
-            actionable: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct SessionTranscriptEntry {
     role: String,
     #[serde(default)]
@@ -2970,7 +3019,8 @@ impl Daemon {
             cwd: RwSignal::new(default_cwd()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
-            on_device: RwSignal::new(false),
+            device: Device::new(),
+            last_answer: LastAnswer::new(),
             maps_map_id: RwSignal::new(String::new()),
             livekit_room_id: RwSignal::new(String::new()),
             livekit_token_path: RwSignal::new(String::new()),
@@ -2988,13 +3038,14 @@ impl Daemon {
             agent_event_source: Arc::new(Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
             permission_event_source: Arc::new(Mutex::new(None)),
-            awaiting_session_adoption: RwSignal::new(false),
             session_title: RwSignal::new(String::new()),
             session_list: RwSignal::new(Vec::new()),
             session_list_state: RwSignal::new(SessionListState::Loading),
+            chats_wanted: RwSignal::new(CHATS_AT_A_TIME),
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3033,6 +3084,8 @@ impl Daemon {
             steering_prompts: RwSignal::new(Vec::new()),
             queued_prompt_seq: RwSignal::new(0),
             queue_busy_retries: RwSignal::new(0),
+            outbox: Outbox::new(),
+            app_update: AppUpdate::new(),
             queue_retry_pending: RwSignal::new(false),
             canvas_patches: RwSignal::new(Vec::new()),
             pinned_widgets: RwSignal::new(Vec::new()),
@@ -3044,7 +3097,7 @@ impl Daemon {
             activity_revision: RwSignal::new(0),
         };
         match native {
-            Some(NativeBootstrap::Proxy(config)) => daemon.finish_endpoint_bootstrap(Some(config)),
+            Some(NativeBootstrap::Proxy(config)) => daemon.finish_endpoint_bootstrap(Some(*config)),
             Some(NativeBootstrap::Direct(url)) => {
                 daemon.url.set(url);
                 daemon.finish_endpoint_bootstrap(None);
@@ -3071,7 +3124,8 @@ impl Daemon {
             cwd: RwSignal::new("/".into()),
             voice_ready: RwSignal::new(false),
             maps_key: RwSignal::new(String::new()),
-            on_device: RwSignal::new(false),
+            device: Device::new(),
+            last_answer: LastAnswer::new(),
             maps_map_id: RwSignal::new(String::new()),
             livekit_room_id: RwSignal::new(String::new()),
             livekit_token_path: RwSignal::new(String::new()),
@@ -3089,13 +3143,14 @@ impl Daemon {
             agent_event_source: Arc::new(Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
             permission_event_source: Arc::new(Mutex::new(None)),
-            awaiting_session_adoption: RwSignal::new(false),
             session_title: RwSignal::new(String::new()),
             session_list: RwSignal::new(Vec::new()),
             session_list_state: RwSignal::new(SessionListState::Loading),
+            chats_wanted: RwSignal::new(CHATS_AT_A_TIME),
             session_fetch_ticket: RwSignal::new(0),
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
+            open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
             history_searching: RwSignal::new(false),
@@ -3128,6 +3183,8 @@ impl Daemon {
             steering_prompts: RwSignal::new(Vec::new()),
             queued_prompt_seq: RwSignal::new(0),
             queue_busy_retries: RwSignal::new(0),
+            outbox: Outbox::new(),
+            app_update: AppUpdate::new(),
             queue_retry_pending: RwSignal::new(false),
             canvas_patches: RwSignal::new(Vec::new()),
             pinned_widgets: RwSignal::new(Vec::new()),
@@ -3146,7 +3203,11 @@ impl Daemon {
             // An empty URL routes daemon requests through the page's proxy.
             self.url.set(cfg.daemon_url.trim().to_owned());
             self.maps_key.set(cfg.maps_key.trim().to_owned());
-            self.on_device.set(cfg.device.is_some());
+            self.device.set_mode(cfg.device.map(|device| DeviceMode {
+                name: device.name,
+                send: device.send,
+                computer: cfg.computer,
+            }));
             self.maps_map_id.set(cfg.maps_map_id.trim().to_owned());
             self.livekit_room_id
                 .set(cfg.livekit_room_id.trim().to_owned());
@@ -3204,7 +3265,9 @@ impl Daemon {
                 return;
             }
             if !daemon.endpoint_ready.get_untracked() {
+                daemon.device.resume().await;
                 daemon.finish_endpoint_bootstrap(fetch_proxy_config().await);
+                daemon.fetch_attention();
             }
             // The packaged native shell has no proxy to seed LiveKit settings.
             // Seed its default room so the header can offer "Join room call".
@@ -3228,15 +3291,18 @@ impl Daemon {
             // TUI's `/web` and `/beam` hand a session to this surface. It wins
             // over the session this browser last used. A link to a session this
             // daemon does not have falls through to that one, untouched.
-            if let Some(requested) = requested_session() {
-                // A link is honoured once. Left in the address bar it would
-                // pull a later reload back to that session after the user had
-                // moved on.
+            let linked = requested_session();
+            // A link is honoured once. Left in the address bar it would
+            // pull a later reload back to that session after the user had
+            // moved on.
+            if linked.is_some() {
                 clear_requested_session();
-                if let Some(id) = should_restore_session(
-                    Some(&requested),
-                    daemon.session_id.get_untracked().as_deref(),
-                ) {
+            }
+            // Next comes the chat of a message that this tab could not send.
+            for id in linked.into_iter().chain(daemon.outbox.any_chat()) {
+                if let Some(id) =
+                    should_restore_session(Some(&id), daemon.session_id.get_untracked().as_deref())
+                {
                     match try_restore_session(&daemon, id, boot_intent).await {
                         // Restored, or the user already opened a session of
                         // their own: either way it is connected, and a fresh
@@ -3251,7 +3317,7 @@ impl Daemon {
                             // The status chip is rewritten by whatever loads
                             // next, so this has nowhere lasting to show.
                             log::warn!(
-                                "linked session {id} is not on this daemon; opening the last session instead"
+                                "session {id} is not on this daemon; opening the last session instead"
                             );
                         }
                     }
@@ -3334,7 +3400,6 @@ impl Daemon {
         let browser_active = self.browser_active;
         let browser_last_action = self.browser_last_action;
         let canvas_patches = self.canvas_patches;
-        let awaiting_session_adoption = self.awaiting_session_adoption;
         // Captured so the reconnect path can re-hydrate the transcript (and
         // restore title/cwd) after a stream gap — see the rehydrate call below.
         let session_title = self.session_title;
@@ -3404,6 +3469,7 @@ impl Daemon {
                 // atomic commit either way (TASK-44, finding 3, and the 13:45
                 // Tauri/web split it reproduces).
                 if connected_once {
+                    daemon.device.find_computer().await;
                     if let Err(error) = daemon
                         .recover_session_projection(&active_session_id, generation)
                         .await
@@ -3458,6 +3524,7 @@ impl Daemon {
                 // Mark that we have opened the stream at least once for this
                 // generation. From here on, any loop re-entry is a reconnect and
                 // triggers the re-hydrate/stuck-streaming recovery at the top.
+                let is_back = connected_once;
                 connected_once = true;
 
                 // EventSource delivers events by `event:` name. The daemon
@@ -3509,6 +3576,12 @@ impl Daemon {
                     &active_session_id,
                     generation,
                 ));
+                daemon.outbox.new_connection();
+                daemon.connection_is_back();
+                if is_back {
+                    // The Ocean that answers now may be another one.
+                    daemon.look_for_update();
+                }
                 set_stream_source(
                     &planner_stream_sources,
                     &active_session_id,
@@ -3622,6 +3695,9 @@ impl Daemon {
                             .provider_wait
                             .set(Some((turn_id.clone(), *elapsed_s)));
                     }
+                    if let AgentEvent::TurnStarted { turn_id, .. } = &evt {
+                        daemon.hears_of(std::slice::from_ref(turn_id), true);
+                    }
                     if let AgentEvent::TurnFinished { turn_id, .. } = &evt {
                         if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
                             daemon.requeue_undelivered_steering();
@@ -3644,7 +3720,6 @@ impl Daemon {
                         browser_last_action,
                         canvas_patches,
                         pinned_widgets,
-                        awaiting_session_adoption,
                         activity_revision,
                         session_title,
                         cwd,
@@ -3713,7 +3788,11 @@ impl Daemon {
             // The first open is paired with the switch/create commit that already
             // reconciled permissions; only a RE-open needs the gap recovery.
             let mut connected_once = false;
+            let mut again = false;
             loop {
+                if std::mem::replace(&mut again, true) {
+                    daemon.device.find_computer().await;
+                }
                 if sse_generation.get_untracked() != generation {
                     break;
                 }
@@ -3827,6 +3906,10 @@ impl Daemon {
                         continue;
                     }
                     permission_revision.update(|revision| *revision = revision.wrapping_add(1));
+                    daemon.follow_waiting(&evt);
+                    if daemon.changes_what_waits(&evt) {
+                        daemon.fetch_attention();
+                    }
                     let authority = decision_authority.get_untracked();
                     apply_control_event(
                         &evt,
@@ -3854,57 +3937,104 @@ impl Daemon {
         });
     }
 
-    /// Record an allow/deny decision for a pending permission by POSTing
-    /// `/v1/permissions/{id}/decision`. The body matches the daemon's
-    /// `PermissionDecisionRequest`: `{ "permission_id": <id>, "decision":
-    /// "allow" }` or `{ "permission_id": <id>, "decision": "deny" }` (the
-    /// `decision` enum is `#[serde(tag = "decision")]`, flattened into the
-    /// request). Includes `decision_token` (OCEAN-185 / OCEAN-314) — the same
-    /// per-turn secret sent on the originating turn — so the daemon's gate can
-    /// verify the decision comes from this surface and not a sniffed replay.
-    /// On success the entry is removed; the daemon also broadcasts a
-    /// `permission_decision` frame which removes it too (whichever lands first).
+    /// Whether an answer to `card` can come from here: this surface started the
+    /// work, or it is a connected device.
+    pub fn can_answer(&self, card: &PendingPermission) -> bool {
+        card.actionable || self.device.is_on()
+    }
+
+    /// Whether to load what waits after this event. The snapshot alone knows the
+    /// room and the time of a new question. Off a device the next one is never more
+    /// than three seconds away.
+    fn changes_what_waits(&self, event: &ControlEvent) -> bool {
+        match event {
+            ControlEvent::PermissionRequest { .. } => true,
+            ControlEvent::PermissionDecision { .. } => self.device.now().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Take an answered question off the list of what waits, and say how it ended.
+    fn follow_waiting(&self, event: &ControlEvent) {
+        let ControlEvent::PermissionDecision {
+            permission_id: Some(id),
+            allowed,
+            reason,
+            device,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let known = self.permission_list.with_untracked(|waiting| {
+            let one = waiting.iter().find(|one| one.permission_id == *id)?;
+            let place = one.room.as_ref().or(one.session_id.as_ref())?;
+            Some((place.clone(), one.tool.clone()))
+        });
+        let known = known.or_else(|| {
+            self.permission_view.with_untracked(|view| {
+                let mut cards = view.cards().iter();
+                let card = cards.find(|card| card.permission_id == *id)?;
+                Some((card.session_id.clone(), card.tool.clone()))
+            })
+        });
+        if let (Some(mine), Some((asked_in, tool))) = (self.device.now(), known) {
+            let from = device.as_deref().filter(|name| *name != mine.name);
+            let answer = permission_answer(*allowed, reason.as_deref(), from);
+            // A denial can also come from a stop or from the time limit.
+            let there = match device {
+                None if *allowed => " on your computer",
+                _ => "",
+            };
+            let line = format!("{tool}: {answer}{there}");
+            self.last_answer.tell(&asked_in, line);
+        }
+        self.forget_waiting(id);
+    }
+
+    /// The question is answered, so it waits no more.
+    pub(crate) fn forget_waiting(&self, permission_id: &str) {
+        // A list that is on its way still has it.
+        self.permission_revision
+            .update(|revision| *revision = revision.wrapping_add(1));
+        self.permission_list
+            .update(|waiting| waiting.retain(|one| one.permission_id != permission_id));
+    }
+
+    /// Answer a pending question of the open chat, and close its card once the
+    /// answer is recorded or somebody else was faster. The daemon also broadcasts
+    /// a `permission_decision` frame that closes it, whichever lands first.
+    ///
+    /// The answer carries the decision token of the turn that asks (OCEAN-185 /
+    /// OCEAN-314), so the daemon can tell that it comes from the surface that
+    /// started the turn and is not a sniffed replay. A connected device needs none.
     ///
     /// `by_person` belongs only to a click on the card that shows the whole call:
     /// the daemon lets nothing else allow a call that needs a person.
-    pub fn decide_permission(&self, permission_id: String, allow: bool, by_person: bool) {
+    pub fn decide_permission(&self, permission_id: String, answer: Answer, by_person: bool) {
         let url = self.url.get_untracked();
         let status = self.status;
         let pending = self.permission_view;
         let tombstones = self.permission_tombstones;
         let permission_revision = self.permission_revision;
-        // Resolve decision authority for THIS card, not from a session-global
-        // slot (TASK-44, finding 4). Look up the card's originating request id and
-        // resolve the token bound to it. A card this surface never submitted —
-        // remote-origin, or a request with no local grant — has no token and is
-        // non-actionable: refuse the POST outright rather than send a
-        // wrong/unbound token the daemon would 403 (or, worse, one bound to a
-        // DIFFERENT turn).
-        // Capture the token AND the exact card identity (session + request id):
-        // every post-await completion must target THIS card instance, or write
-        // nothing (codex HOLD on 9c584d0).
-        let resolved = pending.with_untracked(|view| {
-            view.cards()
-                .iter()
-                .find(|p| p.permission_id == permission_id)
-                .and_then(|p| {
-                    self.decision_authority.with_untracked(|authority| {
-                        resolve_decision_authority(
-                            p.request_id.as_deref(),
-                            &p.session_id,
-                            authority,
-                        )
-                        .map(|token| {
-                            (
-                                token.to_string(),
-                                p.session_id.clone(),
-                                p.request_id.clone(),
-                            )
-                        })
-                    })
-                })
+        // Decision authority belongs to THIS card's request, not to a
+        // session-global slot (TASK-44, finding 4). The exact card identity
+        // (session + request id) is captured too: a completion after the await
+        // targets THIS card instance or writes nothing (codex HOLD on 9c584d0).
+        let card = pending.with_untracked(|view| {
+            let mut cards = view.cards().iter();
+            cards
+                .find(|card| card.permission_id == permission_id)
+                .cloned()
         });
-        let Some((token, card_session, card_request)) = resolved else {
+        let token = card.as_ref().and_then(|card| {
+            self.decision_authority.with_untracked(|authority| {
+                let request = card.request_id.as_deref();
+                resolve_decision_authority(request, &card.session_id, authority).map(String::from)
+            })
+        });
+        let on_device = self.device.now().is_some();
+        let Some(card) = card.filter(|_| token.is_some() || on_device) else {
             log::warn!(
                 "refusing permission decision for {permission_id}: no local authority (remote-origin card)"
             );
@@ -3916,60 +4046,34 @@ impl Daemon {
         // double-submitted.
         pending.update(|view| view.set_deciding(&permission_id, true));
 
+        let daemon = self.clone();
         spawn_local(async move {
-            let card_request = card_request.as_deref();
-            let complete = |completion: DecisionCompletion| {
-                apply_permission_decision_completion(
-                    pending,
-                    tombstones,
-                    permission_revision,
-                    status,
-                    &permission_id,
-                    &card_session,
-                    card_request,
-                    completion,
-                );
-            };
-            let post_url = format!(
-                "{}/v1/permissions/{permission_id}/decision",
-                url.trim_end_matches('/')
-            );
-            // Replay the request-bound decision token so the daemon's OCEAN-185
-            // gate can verify this decision came from the turn submitter.
-            let body = permission_decision_body(&permission_id, allow, by_person, &token);
-            let res = Request::post(&post_url)
-                .header("content-type", "application/json")
-                .json(&body);
-            let res = match res {
-                Ok(req) => req.send().await,
-                Err(err) => {
-                    let raw = err.to_string();
-                    log::error!("permission encode error: {raw}");
-                    complete(DecisionCompletion::Failed {
-                        message: format!("permission encode error: {}", concise_error(&raw)),
-                    });
-                    return;
-                }
-            };
-            match res {
-                Ok(resp) if resp.ok() => {
-                    complete(DecisionCompletion::Succeeded { allow });
-                }
-                Ok(resp) => {
-                    let text = resp.text().await.unwrap_or_default();
-                    log::error!("permission decision failed: {text}");
-                    complete(DecisionCompletion::Failed {
-                        message: format!("permission decision failed: {}", concise_error(&text)),
-                    });
-                }
-                Err(err) => {
-                    let raw = err.to_string();
-                    log::error!("permission post error: {raw}");
-                    complete(DecisionCompletion::Failed {
-                        message: format!("permission post error: {}", concise_error(&raw)),
-                    });
-                }
+            let device = daemon.device;
+            let token = token.as_deref();
+            let outcome = send_answer(&url, device, &permission_id, answer, by_person, token).await;
+            if on_device {
+                let line = outcome.line(answer, &card.tool);
+                daemon.last_answer.tell(&card.session_id, line);
             }
+            if !matches!(outcome, Outcome::Failed(_)) {
+                daemon.forget_waiting(&permission_id);
+            }
+            apply_permission_decision_completion(
+                pending,
+                tombstones,
+                permission_revision,
+                status,
+                &permission_id,
+                &card.session_id,
+                card.request_id.as_deref(),
+                match outcome {
+                    Outcome::Recorded => DecisionCompletion::Succeeded {
+                        allow: answer.allows(),
+                    },
+                    Outcome::Settled(line) => DecisionCompletion::Settled { line },
+                    Outcome::Failed(message) => DecisionCompletion::Failed { message },
+                },
+            );
         });
     }
 
@@ -4201,11 +4305,12 @@ impl Daemon {
     }
 
     /// True while a send must wait: a turn is streaming, earlier prompts are
-    /// already queued (a new one goes behind them), or the head of the queue
-    /// is waiting out a busy daemon.
+    /// already queued (a new one goes behind them), the last one has no answer yet,
+    /// or the head of the queue is waiting out a busy daemon.
     fn session_is_busy(&self) -> bool {
         self.streaming.get_untracked()
             || self.queue_retry_pending.get_untracked()
+            || self.unsent_untracked().is_some()
             || self.queued_prompts.with_untracked(|q| !q.is_empty())
     }
 
@@ -4275,12 +4380,12 @@ impl Daemon {
     }
 
     /// Send the oldest queued prompt if the session is free. A no-op while a
-    /// turn streams, a busy-retry timer is pending, a lazy session create is
-    /// still being adopted, or the queue is empty.
+    /// turn streams, the last message has no answer yet, a busy-retry timer is
+    /// pending, or the queue is empty.
     fn drain_queued_prompt(&self) {
         if self.streaming.get_untracked()
             || self.queue_retry_pending.get_untracked()
-            || self.awaiting_session_adoption.get_untracked()
+            || self.unsent_untracked().is_some()
         {
             return;
         }
@@ -4317,7 +4422,7 @@ impl Daemon {
         let streaming = self.streaming;
         let daemon = self.clone();
         Effect::new(move |_| {
-            if !streaming.get() {
+            if !streaming.get() && daemon.unsent_here().is_none() {
                 daemon.drain_queued_prompt();
             }
         });
@@ -4325,11 +4430,12 @@ impl Daemon {
 
     /// The daemon refused a send because another operation holds the session
     /// (`409 session has an active operation`): another client's turn, or a
-    /// turn this Surface could not see yet. Rather than an error block, take
+    /// turn this Surface could not see yet. Or no session could be created for it.
+    /// `why` says which. Rather than an error block, take
     /// the echoed user row back as the head of the queue and try again
     /// shortly. After [`QUEUE_BUSY_RETRY_LIMIT`] refusals in a row this
     /// returns `false` and the caller shows the error as before.
-    fn requeue_busy_send(&self, prompt: &str, client_type: &'static str) -> bool {
+    fn requeue_send(&self, prompt: &str, client_type: &'static str, why: &str) -> bool {
         let retries = self.queue_busy_retries.get_untracked() + 1;
         if retries > QUEUE_BUSY_RETRY_LIMIT {
             self.queue_busy_retries.set(0);
@@ -4357,14 +4463,11 @@ impl Daemon {
             )
         });
         let waiting = self.queued_prompts.with_untracked(|q| q.len());
-        self.status.set(format!(
-            "session is busy — will send when it frees · {waiting} waiting"
-        ));
+        self.status.set(format!("{why} · {waiting} waiting"));
         self.status_detail.set(None);
         // Arm the timer BEFORE releasing `streaming`, so the drain effect that
         // fires on the release sees the pending retry and waits for it.
         self.schedule_queue_retry();
-        self.awaiting_session_adoption.set(false);
         self.streaming.set(false);
         true
     }
@@ -4465,23 +4568,24 @@ impl Daemon {
     /// retry once as a fresh session — so a daemon restart is invisible to the
     /// user instead of dead-ending the turn.
     fn dispatch_prompt(&self, prompt: String, is_retry: bool, client_type: &'static str) {
-        let url = self.url.get_untracked();
+        self.dispatch(prompt, is_retry, client_type, false);
+    }
+
+    /// [`Self::dispatch_prompt`], also for the `first` message of a chat that this
+    /// app has just made.
+    fn dispatch(&self, prompt: String, is_retry: bool, client_type: &'static str, first: bool) {
         let session_id = self.session_id.get_untracked();
         // Bind this submit to the current session-intent generation. If we take
         // the lazy-create path below, the created session is adopted only while
         // this captured value is still current — a switch or a second New Session
         // in flight bumps it and retires this create (TASK-43, finding 1).
         let launch_intent = self.session_intent_generation.get_untracked();
-        self.awaiting_session_adoption.set(false);
         let project = self.project.get_untracked();
         // Always send the cwd the surface is displaying. Project sessions pin
         // this to the project's real workspace root in `begin_project_session`;
         // sending an empty cwd made the first turn fall back to the launch/dev
         // directory when the daemon could not resolve the project eagerly.
         let cwd = self.cwd.get_untracked();
-        let streaming = self.streaming;
-        let status = self.status;
-        let status_detail = self.status_detail;
         // Per-turn overrides (OCEAN-79). Captured untracked so the async block
         // sends whatever was selected at dispatch time. Both default to `None`,
         // which omits the field and leaves the daemon's global defaults in force.
@@ -4491,10 +4595,13 @@ impl Daemon {
         // composer selector sets it via `set_agent`; rides on the request below.
         let agent_override = self.agent_override.get_untracked();
         // Images staged for this turn (OCEAN-138). Read untracked at dispatch
-        // time; an empty vec serializes as no `images` field. They are cleared
-        // only after the turn POST succeeds (below), so a failed send keeps the
-        // attachment around to retry rather than silently dropping it.
+        // time; an empty vec serializes as no `images` field. The message takes
+        // them along, and a refused one gives them back.
         let pending_images = self.pending_images.get_untracked();
+        self.pending_images.set(Vec::new());
+        let echo = self
+            .turns
+            .with_untracked(|turns| echoed_user_text(turns).unwrap_or_else(|| prompt.clone()));
         // Canvas ledger snapshot for this turn. Read untracked at dispatch time
         // — the same shape as the other per-turn signals above — and folded
         // through the identical merge-gated `MultiCanvasLedger` path the render
@@ -4511,10 +4618,18 @@ impl Daemon {
         // session-create + turn-submit path and the existing-session path.
         let decision_token = mint_decision_token();
         self.active_decision_token.set(Some(decision_token.clone()));
-        let daemon = self.clone();
-
-        spawn_local(async move {
-            if session_id.is_none() {
+        let Some(session_id) = session_id else {
+            let id = new_id();
+            self.outbox.begin(Unsent::first(
+                id.clone(),
+                &prompt,
+                client_type,
+                pending_images,
+                echo,
+                is_retry,
+            ));
+            let daemon = self.clone();
+            spawn_local(async move {
                 let title_hint = session_title_hint(&prompt);
                 let workspace_root = effective_session_create_cwd(&cwd, project.as_deref());
                 let body = AgentSessionCreateRequest {
@@ -4531,351 +4646,180 @@ impl Daemon {
                     // carries the per-turn `client_type` (leo-voice for voice).
                     client_type: Some(surface_client_type()),
                 };
-                let create_url = format!("{}/v1/agent/sessions", url.trim_end_matches('/'));
-                let res = Request::post(&create_url)
-                    .header("content-type", "application/json")
-                    .json(&body);
-                let res = match res {
-                    Ok(req) => req.send().await,
-                    Err(err) => {
-                        let raw = err.to_string();
-                        log::error!("session encode error: {raw}");
-                        status.set(format!("session encode error: {}", concise_error(&raw)));
-                        streaming.set(false);
-                        return;
-                    }
-                };
-
-                match res {
-                    Ok(resp) => match resp.json::<AgentSessionCreateResponse>().await {
-                        Ok(r) if r.ok => {
-                            let Some(new_session_id) = r.session_id else {
-                                status.set("session create failed: missing session id".into());
-                                streaming.set(false);
-                                return;
-                            };
-                            // Phase 1 admission: the surface may have switched
-                            // sessions or started a second New Session while this
-                            // create POST was in flight. Adopt only when the
-                            // captured intent is still current AND the active
-                            // session is still empty. A rejected create may refresh
-                            // the list so the new session is discoverable, but must
-                            // not steal focus, dispatch this prompt, or clobber the
-                            // status the newer intent now owns (TASK-43, finding 1).
-                            if admit_create_intent(
-                                launch_intent,
-                                daemon.session_intent_generation.get_untracked(),
-                                None,
-                                daemon.session_id.get_untracked().as_deref(),
-                            ) == CreateAdmission::Reject
-                            {
-                                daemon.fetch_sessions();
-                                return;
-                            }
-                            persist_session(&new_session_id);
-                            daemon.session_id.set(Some(new_session_id.clone()));
-                            if let Some(title) = r.title.filter(|title| !title.trim().is_empty()) {
-                                daemon.session_title.set(title);
-                            }
-                            if let Some(root) = r.workspace_root.or(r.cwd) {
-                                if !root.is_empty() {
-                                    daemon.cwd.set(root);
-                                }
-                            }
-                            status.set("session ready".into());
-                            // Connect BOTH live tails (agent + permission) for the
-                            // freshly-installed session, then withhold the first
-                            // turn until both EventSources are OPEN for this
-                            // session+generation. The endpoint is a live tail with
-                            // no replay, so dispatching before the surface is
-                            // listening would lose `turn_started` and early frames
-                            // (TASK-43, finding 5). `connect` bumps `sse_generation`
-                            // and opens the permission stream internally.
-                            daemon.connect();
+                let body = serde_json::to_string(&body).expect("a request for a chat is JSON");
+                match daemon.post_new_chat(body).await {
+                    Reply::Ocean(AgentSessionCreateResponse {
+                        ok: true,
+                        session_id: Some(new_session_id),
+                        title,
+                        workspace_root,
+                        cwd,
+                        ..
+                    }) => {
+                        // The surface may have switched sessions or started a
+                        // second New Session while this create POST was in
+                        // flight. Adopt only when the captured intent is still
+                        // current, the active session is still empty AND nobody
+                        // pressed Stop. A rejected create may refresh
+                        // the list so the new session is discoverable, but must
+                        // not steal focus, dispatch this prompt, or clobber the
+                        // status the newer intent now owns (TASK-43, finding 1).
+                        let admission = admit_create_intent(
+                            launch_intent,
+                            daemon.session_intent_generation.get_untracked(),
+                            daemon.session_id.get_untracked().as_deref(),
+                        );
+                        let first = daemon.take_first(&id);
+                        let (CreateAdmission::Adopt, Some(first)) = (admission, first) else {
                             daemon.fetch_sessions();
-                            let generation = daemon.sse_generation.get_untracked();
-                            match daemon
-                                .await_streams_ready(&new_session_id, generation)
-                                .await
-                            {
-                                Ok(()) => {
-                                    // Phase 2 admission: a switch or New Session may
-                                    // have settled during the handshake. Dispatch the
-                                    // first turn only while this create still owns the
-                                    // cockpit (intent unchanged, focus still ours).
-                                    if admit_create_intent(
-                                        launch_intent,
-                                        daemon.session_intent_generation.get_untracked(),
-                                        Some(&new_session_id),
-                                        daemon.session_id.get_untracked().as_deref(),
-                                    ) == CreateAdmission::Adopt
-                                    {
-                                        daemon.dispatch_prompt(prompt, is_retry, client_type);
-                                    }
-                                }
-                                Err(error) => {
-                                    // Timeout or focus move before both streams
-                                    // opened. Never dispatch into an unobserved
-                                    // stream. Surface the failure only while this
-                                    // session is still focused, so a newer intent's
-                                    // status is not clobbered (TASK-43, findings 1 + 5).
-                                    if admit_create_intent(
-                                        launch_intent,
-                                        daemon.session_intent_generation.get_untracked(),
-                                        Some(&new_session_id),
-                                        daemon.session_id.get_untracked().as_deref(),
-                                    ) == CreateAdmission::Adopt
-                                    {
-                                        log::error!("session stream not ready: {error}");
-                                        status.set(format!(
-                                            "session stream not ready: {}",
-                                            concise_error(&error)
-                                        ));
-                                        streaming.set(false);
-                                    }
-                                }
+                            return;
+                        };
+                        persist_session(&new_session_id);
+                        daemon.session_id.set(Some(new_session_id.clone()));
+                        if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                            daemon.session_title.set(title);
+                        }
+                        if let Some(root) = workspace_root.or(cwd) {
+                            if !root.is_empty() {
+                                daemon.cwd.set(root);
                             }
                         }
-                        Ok(r) => {
-                            let raw = r.error.unwrap_or_else(|| "unknown error".into());
-                            log::error!("session create failed: {raw}");
-                            status.set(format!("session create failed: {}", concise_error(&raw)));
-                            streaming.set(false);
-                        }
-                        Err(err) => {
-                            let raw = err.to_string();
-                            log::error!("session decode error: {raw}");
-                            status.set(format!("session decode error: {}", concise_error(&raw)));
-                            streaming.set(false);
-                        }
-                    },
-                    Err(err) => {
-                        let raw = err.to_string();
-                        log::error!("session post error: {raw}");
-                        status.set(format!("session post error: {}", concise_error(&raw)));
-                        streaming.set(false);
+                        daemon.status.set("session ready".into());
+                        // Both live tails (agent + permission) of the new
+                        // session; the message waits for them in the outbox.
+                        daemon.connect();
+                        daemon.fetch_sessions();
+                        let (prompt, client_type, is_retry) = first;
+                        daemon.dispatch(prompt, is_retry, client_type, true);
                     }
+                    answer => daemon.no_new_chat(&id, answer),
                 }
-                return;
-            }
+            });
+            return;
+        };
 
-            // TASK-76: the freeform browser-context GUIDANCE path is gone.
-            //
-            // Tab titles are page-controlled: any site the operator has open
-            // authors `document.title`. That text was interpolated raw (no
-            // escaping, no cap, no delimiter) and shipped as `guidance`, which
-            // the daemon HONORS (`apply_turn_guidance`) and renders under
-            // "Operator guidance for this turn:" — so a website's text reached
-            // a tool-executing agent wearing OPERATOR authority. Zero-click:
-            // the operator only had to have the tab open and type anything.
-            //
-            // The structured `client_context.browser` path below carries the
-            // same snapshot and is sanitized daemon-side
-            // (`sanitize_browser_field`: length cap, control chars collapsed,
-            // markdown neutralized), so dropping the prose path loses no
-            // capability — it removes a second, unsanitized channel that
-            // existed only for historical reasons.
-            //
-            // Structured counterpart (OCEAN-377):
-            // the daemon now consumes `client_context.browser` directly, so we
-            // ship the same active-tab/open-tab snapshot in the structured shape.
-            // The browser snapshot is `None` off the extension.
-            //
-            // Key it on the SURFACE identity (`surface-extension`/`surface-tauri`/`surface-web`),
-            // NOT the flat turn `client_type`: a voice turn from the side panel
-            // threads `VOICE_CLIENT_TYPE` ("leo-voice", a *routing* tag) as the
-            // flat type, but the daemon's `apply_browser_context()` only treats
-            // the context as a browser surface when its `client_type` is a
-            // surface identity. Tagging it "leo-voice" would make the daemon
-            // ignore the snapshot. Flat type stays the routing tag (unchanged);
-            // the context carries the surface identity (OCEAN-377 P2).
-            let surface = surface_client_type();
-            let mut client_context = browser_client_context(surface);
-            // Legacy Surface clients also send a decision token. Advertise the
-            // preview capability only from the UI with the full approval card.
-            if client_type != VOICE_CLIENT_TYPE {
-                client_context
-                    .get_or_insert_with(|| ClientContext {
-                        client_type: surface.to_owned(),
-                        ..Default::default()
-                    })
-                    .structural_edit_previews = true;
-            }
-            let body = AgentTurnRequest {
-                prompt: &prompt,
-                cwd: &cwd,
-                session_id: session_id.as_deref(),
-                project_id: project.as_deref(),
-                client_type: Some(client_type),
-                // TASK-86: routed through `turn_guidance()` so the invariant
-                // is pinned by a real unit test rather than by a string match
-                // against this file (the previous assertion matched its own
-                // source and could not fail).
-                guidance: turn_guidance(),
-                // Deliberately `None`: the daemon's turn `room_id` is the
-                // closed Track-0 set (pm/writers/orch_mesh/review), NOT the
-                // surface's persistent-room keys — those rooms post through
-                // /v1/rooms/persistent/{key}/messages and never reach this
-                // path (room mode unmounts the composer and voice orb).
-                room_id: None,
-                // Per-turn overrides selected in the composer (OCEAN-79). Both
-                // are `None` until the user touches a control, preserving the
-                // daemon-default behavior. `thinking_level` is already the
-                // lowercase `ThinkingLevel` string the daemon deserializes.
-                thinking_level: thinking_level.as_deref(),
-                model_id: model_override.as_deref(),
-                // Captured/picked images ride along on the FIRST user message of
-                // the turn (OCEAN-138). Omitted when nothing was staged, so the
-                // daemon's `images: Option<Vec<TurnImage>>` stays `None`.
-                images: if pending_images.is_empty() {
-                    None
-                } else {
-                    Some(pending_images.clone())
-                },
-                // Per-turn gate secret (OCEAN-185 / OCEAN-314). Minted once
-                // per `dispatch_prompt` call and stored in the daemon signal
-                // so `decide_permission` replays the same token.
-                decision_token: Some(&decision_token),
-                client_context,
-                // Folder-as-agent override (OCEAN-378). `None` today (no selector
-                // ships yet), so the daemon keeps the surface-profile system
-                // prompt and the wire shape is unchanged; a value flows straight
-                // through to `<agents_root>/<agent>/instructions.md` once set.
-                agent: agent_override.as_deref(),
-                // Live canvas state as surface context. Only present when the
-                // canvas actually holds placed components (see the field doc
-                // and `CanvasContext::from_entries`).
-                canvas: canvas_context,
-            };
-            let post_url = format!("{}/v1/agent/turns", url.trim_end_matches('/'));
-            let res = Request::post(&post_url)
-                .header("content-type", "application/json")
-                .json(&body);
-            let res = match res {
-                Ok(req) => req.send().await,
-                Err(err) => {
-                    let raw = err.to_string();
-                    log::error!("encode error: {raw}");
-                    status.set(format!("encode error: {}", concise_error(&raw)));
-                    streaming.set(false);
-                    daemon.awaiting_session_adoption.set(false);
+        // TASK-76: the freeform browser-context GUIDANCE path is gone.
+        //
+        // Tab titles are page-controlled: any site the operator has open
+        // authors `document.title`. That text was interpolated raw (no
+        // escaping, no cap, no delimiter) and shipped as `guidance`, which
+        // the daemon HONORS (`apply_turn_guidance`) and renders under
+        // "Operator guidance for this turn:" — so a website's text reached
+        // a tool-executing agent wearing OPERATOR authority. Zero-click:
+        // the operator only had to have the tab open and type anything.
+        //
+        // The structured `client_context.browser` path below carries the
+        // same snapshot and is sanitized daemon-side
+        // (`sanitize_browser_field`: length cap, control chars collapsed,
+        // markdown neutralized), so dropping the prose path loses no
+        // capability — it removes a second, unsanitized channel that
+        // existed only for historical reasons.
+        //
+        // Structured counterpart (OCEAN-377):
+        // the daemon now consumes `client_context.browser` directly, so we
+        // ship the same active-tab/open-tab snapshot in the structured shape.
+        // The browser snapshot is `None` off the extension.
+        //
+        // Key it on the SURFACE identity (`surface-extension`/`surface-tauri`/`surface-web`),
+        // NOT the flat turn `client_type`: a voice turn from the side panel
+        // threads `VOICE_CLIENT_TYPE` ("leo-voice", a *routing* tag) as the
+        // flat type, but the daemon's `apply_browser_context()` only treats
+        // the context as a browser surface when its `client_type` is a
+        // surface identity. Tagging it "leo-voice" would make the daemon
+        // ignore the snapshot. Flat type stays the routing tag (unchanged);
+        // the context carries the surface identity (OCEAN-377 P2).
+        let surface = surface_client_type();
+        let mut client_context = browser_client_context(surface);
+        // Legacy Surface clients also send a decision token. Advertise the
+        // preview capability only from the UI with the full approval card.
+        if client_type != VOICE_CLIENT_TYPE {
+            client_context
+                .get_or_insert_with(|| ClientContext {
+                    client_type: surface.to_owned(),
+                    ..Default::default()
+                })
+                .structural_edit_previews = true;
+        }
+        let message_id = new_id();
+        let body = AgentTurnRequest {
+            message_id: Some(&message_id),
+            prompt: &prompt,
+            cwd: &cwd,
+            session_id: Some(&session_id),
+            project_id: project.as_deref(),
+            client_type: Some(client_type),
+            // TASK-86: routed through `turn_guidance()` so the invariant
+            // is pinned by a real unit test rather than by a string match
+            // against this file (the previous assertion matched its own
+            // source and could not fail).
+            guidance: turn_guidance(),
+            // Deliberately `None`: the daemon's turn `room_id` is the
+            // closed Track-0 set (pm/writers/orch_mesh/review), NOT the
+            // surface's persistent-room keys — those rooms post through
+            // /v1/rooms/persistent/{key}/messages and never reach this
+            // path (room mode unmounts the composer and voice orb).
+            room_id: None,
+            // Per-turn overrides selected in the composer (OCEAN-79). Both
+            // are `None` until the user touches a control, preserving the
+            // daemon-default behavior. `thinking_level` is already the
+            // lowercase `ThinkingLevel` string the daemon deserializes.
+            thinking_level: thinking_level.as_deref(),
+            model_id: model_override.as_deref(),
+            // Captured/picked images ride along on the FIRST user message of
+            // the turn (OCEAN-138). Omitted when nothing was staged, so the
+            // daemon's `images: Option<Vec<TurnImage>>` stays `None`.
+            images: if pending_images.is_empty() {
+                None
+            } else {
+                Some(pending_images)
+            },
+            // Per-turn gate secret (OCEAN-185 / OCEAN-314). Minted once
+            // per `dispatch_prompt` call and stored in the daemon signal
+            // so `decide_permission` replays the same token.
+            decision_token: Some(&decision_token),
+            client_context,
+            // Folder-as-agent override (OCEAN-378). `None` today (no selector
+            // ships yet), so the daemon keeps the surface-profile system
+            // prompt and the wire shape is unchanged; a value flows straight
+            // through to `<agents_root>/<agent>/instructions.md` once set.
+            agent: agent_override.as_deref(),
+            // Live canvas state as surface context. Only present when the
+            // canvas actually holds placed components (see the field doc
+            // and `CanvasContext::from_entries`).
+            canvas: canvas_context,
+        };
+        let body = serde_json::to_string(&body).expect("a turn request is JSON");
+        self.send_new(
+            Unsent::new(message_id, session_id, body, echo, is_retry),
+            first,
+        );
+    }
+
+    /// There is no chat for the first message with this id.
+    fn no_new_chat(&self, id: &str, answer: Reply<AgentSessionCreateResponse>) {
+        let Some((prompt, client_type, _)) = self.take_first(id) else {
+            return;
+        };
+        let error = match answer {
+            Reply::Ocean(answer) => answer.error.unwrap_or_else(|| "missing session id".into()),
+            Reply::Refused(error) => error,
+            Reply::Lost(error) => {
+                let why = "Ocean does not answer — will send when it does";
+                if self.requeue_send(&prompt, client_type, why) {
                     return;
                 }
-            };
-            match res {
-                Ok(resp) => match resp.json::<AgentTurnResponse>().await {
-                    Ok(r) if r.ok => {
-                        daemon.queue_busy_retries.set(0);
-                        // Bind decision authority for this turn (TASK-44, finding
-                        // 4). The daemon's turn id IS the request id, so a later
-                        // permission gate on this turn resolves to exactly the
-                        // token minted here — never a subsequent turn's token. The
-                        // grant is tagged with the turn's session so a projection
-                        // commit prunes it per-session once the turn terminates.
-                        // Bound before any gate can fire (the POST returns on turn
-                        // acceptance, before the model emits a tool call).
-                        daemon.decision_authority.update(|authority| {
-                            authority.insert(
-                                r.turn_id.clone(),
-                                DecisionGrant {
-                                    token: decision_token.clone(),
-                                    session_id: r.session_id.clone(),
-                                },
-                            );
-                        });
-                        // Do not let a late HTTP response from an older submit
-                        // switch the visible cockpit back to another session.
-                        // Active session changes only via explicit create/select
-                        // paths, not passive turn responses or SSE.
-                        if daemon.session_id.get_untracked().as_deref() == session_id.as_deref() {
-                            persist_session(&r.session_id);
-                            daemon.session_id.set(Some(r.session_id));
-                        }
-                        // The staged images were accepted with this turn — drain
-                        // them so they don't ride along on the next one
-                        // (OCEAN-138). On any failure path we leave them in place
-                        // so the user can retry without re-capturing.
-                        if !pending_images.is_empty() {
-                            daemon.pending_images.set(Vec::new());
-                        }
-                        // Reply text streams over the scoped SSE connection;
-                        // streaming flips off on turn_finished.
-                    }
-                    Ok(r) => {
-                        let err = r.error.unwrap_or_else(|| "unknown error".into());
-                        // Strict-resume recovery: our session id is stale (e.g.
-                        // the daemon restarted). Drop it and retry once fresh.
-                        if !is_retry && session_id.is_some() && err.contains("session not found") {
-                            daemon.session_id.set(None);
-                            clear_persisted_session();
-                            daemon.reset_token_stats();
-                            // TASK-69 (codex HOLD on af82ee8): this is a
-                            // session-IDENTITY transition too — it retires the
-                            // expired session and adopts a fresh one below. Route
-                            // through the same reset/invalidation helper as
-                            // select/new so old-session cards + their request-bound
-                            // authority never carry into the replacement session,
-                            // and any in-flight publisher is superseded. Does not
-                            // touch `turns`, so the prompt is not re-echoed.
-                            daemon.retire_permission_state();
-                            daemon.older_turns.meet(None, false);
-                            status.set("session expired — starting fresh".into());
-                            daemon.dispatch_prompt(prompt, true, client_type);
-                            return;
-                        }
-                        // Another operation holds the session: queue instead
-                        // of erroring, and try again once it frees.
-                        if err.contains(SESSION_BUSY_MARKER)
-                            && daemon.requeue_busy_send(&prompt, client_type)
-                        {
-                            return;
-                        }
-                        surface_turn_failure(
-                            daemon.turns,
-                            status,
-                            status_detail,
-                            &r.turn_id,
-                            "turn failed",
-                            &err,
-                        );
-                        streaming.set(false);
-                        daemon.awaiting_session_adoption.set(false);
-                    }
-                    Err(err) => {
-                        let raw = err.to_string();
-                        let turn_id = daemon.active_turn_id.get_untracked().unwrap_or_else(|| {
-                            format!("dispatch-error-{}", daemon.turns.get_untracked().len())
-                        });
-                        surface_turn_failure(
-                            daemon.turns,
-                            status,
-                            status_detail,
-                            &turn_id,
-                            "decode error",
-                            &raw,
-                        );
-                        streaming.set(false);
-                        daemon.awaiting_session_adoption.set(false);
-                    }
-                },
-                Err(err) => {
-                    let raw = err.to_string();
-                    let turn_id = daemon.active_turn_id.get_untracked().unwrap_or_else(|| {
-                        format!("dispatch-error-{}", daemon.turns.get_untracked().len())
-                    });
-                    surface_turn_failure(
-                        daemon.turns,
-                        status,
-                        status_detail,
-                        &turn_id,
-                        "post error",
-                        &raw,
-                    );
-                    streaming.set(false);
-                    daemon.awaiting_session_adoption.set(false);
-                }
+                error
             }
-        });
+        };
+        surface_turn_failure(
+            self.turns,
+            self.status,
+            self.status_detail,
+            &format!("dispatch-error-{}", self.turns.with_untracked(Vec::len)),
+            "session create failed",
+            &error,
+        );
+        self.streaming.set(false);
     }
 
     /// Claim the global session-list request ticket before starting a complete
@@ -4919,64 +4863,6 @@ impl Daemon {
         }
     }
 
-    /// Fetch the complete session list through the thin refresh spawner. It
-    /// claims the same global write ticket as the sessions-panel A1 poll rail.
-    pub fn fetch_sessions(&self) {
-        let claimed = self.claim_session_fetch_ticket();
-        let daemon = self.clone();
-        spawn_local(async move {
-            let outcome = daemon.fetch_all_sessions().await;
-            daemon.store_sessions_if_current(claimed, outcome);
-        });
-    }
-
-    /// Async pagination rail: drain all pages from the daemon and return the
-    /// full session list. Owned by `async move` so the panel's 2s interval
-    /// callback can clone the daemon and await this directly.
-    ///
-    /// Returns `Err(msg)` on network/parse failure so callers can decide
-    /// whether to retry or suppress a stale write.
-    ///
-    /// The daemon paginates: each page caps at DEFAULT_LIST_LIMIT (100) and
-    /// returns `next_cursor` while `has_more` (OCEAN-250). The panel groups
-    /// by project and sessions come back sorted by workspace root, so a
-    /// project's sessions can sit ANYWHERE in the list, well past the first
-    /// 100 — fetching one page left every deeper-nested project invisible
-    /// once the store grew past ~100 sessions. Bounded at 50 pages so a
-    /// stuck cursor can never spin forever.
-    pub async fn fetch_all_sessions(&self) -> Result<Vec<SessionSummary>, String> {
-        let base = self.url.get_untracked();
-        #[derive(Deserialize)]
-        struct SessionsResponse {
-            ok: bool,
-            #[serde(default)]
-            sessions: Vec<SessionSummary>,
-            #[serde(default)]
-            next_cursor: Option<String>,
-            #[serde(default)]
-            has_more: bool,
-        }
-        let mut all: Vec<SessionSummary> = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..50 {
-            let get_url = sessions_page_url(&base, cursor.as_deref());
-            let resp = Request::get(&get_url)
-                .send()
-                .await
-                .map_err(|e| format!("fetch: {e}"))?;
-            let r: SessionsResponse = resp.json().await.map_err(|e| format!("decode: {e}"))?;
-            if !r.ok {
-                return Err("sessions fetch not ok".into());
-            }
-            all.extend(r.sessions);
-            match r.next_cursor.filter(|_| r.has_more) {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
-            }
-        }
-        Ok(all)
-    }
-
     /// Refresh the daemon's authoritative cross-session work snapshots.
     ///
     /// This intentionally polls the existing read-only request and permission
@@ -4984,10 +4870,16 @@ impl Daemon {
     /// signal keeps its last good value when its endpoint or decoder fails, so
     /// a transient poll cannot erase real attention from the Island.
     pub fn fetch_attention(&self) {
-        if self.attention_fetching.get_untracked() {
+        if self.attention_fetching.get_untracked()
+            || untrack(|| self.device.is_lost())
+            || !self.device.may_ask()
+        {
             return;
         }
         self.attention_fetching.set(true);
+        let daemon = self.clone();
+        let permission_revision = self.permission_revision;
+        let revision = permission_revision.get_untracked();
         let base = self.url.get_untracked().trim_end_matches('/').to_string();
         let request_list = self.request_list;
         let permission_list = self.permission_list;
@@ -5001,20 +4893,24 @@ impl Daemon {
                 #[serde(default)]
                 requests: Vec<RequestSnapshot>,
             }
-            #[derive(Deserialize)]
-            struct PermissionsResponse {
-                ok: bool,
-                #[serde(default)]
-                permissions: Vec<PermissionSnapshot>,
+            let (requests_response, permission_result, forms) = futures_util::join!(
+                in_time(Request::get(&format!("{base}/v1/requests"))),
+                waiting_permissions(&base),
+                async {
+                    daemon.device.now()?;
+                    open_forms(&base).await
+                },
+            );
+            attention_fetching.set(false);
+            if let Some(forms) = forms {
+                daemon.open_forms.set(forms);
+            }
+            if permission_result.is_err() {
+                daemon.device.look_for_computer();
             }
 
-            let (requests_response, permissions_response) = futures_util::join!(
-                Request::get(&format!("{base}/v1/requests")).send(),
-                Request::get(&format!("{base}/v1/permissions")).send(),
-            );
-
             match requests_response {
-                Ok(resp) => match resp.json::<RequestsResponse>().await {
+                Some(resp) => match resp.json::<RequestsResponse>().await {
                     Ok(snapshot) if snapshot.ok => {
                         request_cancellations.update(|pending| {
                             pending.retain(|request_id| {
@@ -5033,21 +4929,17 @@ impl Daemon {
                     Ok(_) => log::warn!("attention requests fetch not ok"),
                     Err(err) => log::warn!("attention requests decode error: {err}"),
                 },
-                Err(err) => log::warn!("attention requests fetch error: {err}"),
+                None => log::warn!("attention requests got no answer"),
             }
 
+            if permission_revision.get_untracked() != revision {
+                // Something was asked or answered on the way.
+                daemon.fetch_attention();
+                return;
+            }
             // TASK-69 seam 2: a failed poll no longer silently leaves the stale
             // list as authoritative. Classify the outcome; on error keep the
             // last-known list but publish a stale marker the Island surfaces.
-            let permission_result: Result<Vec<PermissionSnapshot>, String> =
-                match permissions_response {
-                    Ok(resp) => match resp.json::<PermissionsResponse>().await {
-                        Ok(snapshot) if snapshot.ok => Ok(snapshot.permissions),
-                        Ok(_) => Err("attention permissions fetch not ok".into()),
-                        Err(err) => Err(format!("attention permissions decode error: {err}")),
-                    },
-                    Err(err) => Err(format!("attention permissions fetch error: {err}")),
-                };
             match classify_permission_poll(permission_result) {
                 PermissionPollOutcome::Fresh(permissions) => {
                     permission_list.set(permissions);
@@ -5058,7 +4950,6 @@ impl Daemon {
                     permission_list_stale.set(Some(reason));
                 }
             }
-            attention_fetching.set(false);
         });
     }
 
@@ -5328,6 +5219,12 @@ impl Daemon {
         });
     }
 
+    /// Whether [`Self::halt`] has something to stop in the open chat: a turn, or a
+    /// message on its way, which can be there although the turn before has ended.
+    pub(crate) fn can_stop(&self) -> bool {
+        self.streaming.get() || self.unsent_here().is_some_and(|unsent| unsent.sending)
+    }
+
     /// Halt the focused in-flight turn, if any. The composer and Island share
     /// the same explicit request-cancel path so their status/error behavior
     /// cannot drift.
@@ -5340,7 +5237,11 @@ impl Daemon {
                 .set(format!("stopping · {cleared} queued message(s) cleared"));
             self.status_detail.set(None);
         }
+        let unsent = self.stop_unsent();
         let Some(turn_id) = self.active_turn_id.get_untracked() else {
+            if unsent {
+                self.streaming.set(false);
+            }
             return;
         };
         self.halted_turn.set(Some(turn_id.clone()));
@@ -5469,7 +5370,9 @@ impl Daemon {
 
     fn select_session_state(&self, id: &str, title: String) {
         self.clear_transcript();
-        self.streaming.set(false);
+        self.turns
+            .update(|turns| turns.extend(self.outbox.display(id).map(Turn::user)));
+        self.streaming.set(self.outbox.is_sending(id));
         self.active_turn_id.set(None);
         self.browser_active.set(false);
         self.browser_last_action.set(None);
@@ -5488,7 +5391,6 @@ impl Daemon {
         // fresh-session create so its late response cannot yank focus back
         // (TASK-43, finding 1).
         self.bump_session_intent();
-        self.awaiting_session_adoption.set(false);
         self.session_title.set(title);
         self.status.set("loading session…".into());
         self.status_detail.set(None);
@@ -5614,6 +5516,8 @@ impl Daemon {
             return Err(SESSION_PROJECTION_RETIRED.into());
         }
         let (detail, settle) = result?;
+        self.hears_of(&detail.active_requests, true);
+        self.hears_of(&detail.finished_requests, false);
         apply_session_projection(
             &self.commit_signals(),
             id,
@@ -5695,6 +5599,7 @@ impl Daemon {
             steering_prompts: self.steering_prompts,
             queued_prompts: self.queued_prompts,
             queued_prompt_seq: self.queued_prompt_seq,
+            outbox: self.outbox,
         }
     }
 
@@ -5850,6 +5755,7 @@ impl Daemon {
     /// fresh-session create that captured an earlier generation is retired
     /// (TASK-43, finding 1).
     fn bump_session_intent(&self) {
+        self.outbox.forget_first();
         self.session_intent_generation
             .update(|generation| *generation = generation.wrapping_add(1));
     }
@@ -5876,7 +5782,6 @@ impl Daemon {
         // active session `None` — is retired and cannot adopt over this intent
         // (TASK-43, finding 1).
         self.bump_session_intent();
-        self.awaiting_session_adoption.set(false);
         self.session_title.set(String::new());
         self.status.set("new session".into());
         self.status_detail.set(None);
@@ -6027,6 +5932,9 @@ impl Daemon {
     /// agent side, it resolves immediately; otherwise the event is queued for
     /// the next turn.
     pub fn send_component_event(&self, component_id: String, payload: Value) {
+        if !self.device.offers(Feature::Sending) {
+            return;
+        }
         let sid = self.session_id.get_untracked();
         let Some(session_id) = sid else {
             self.status.set("no session — send a prompt first".into());
@@ -6276,6 +6184,7 @@ impl Daemon {
         });
         self.streaming.set(true);
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: markdown,
             cwd: &context.workspace_root,
             session_id: Some(session_id),
@@ -6593,18 +6502,17 @@ fn admit_turn_terminal(active_turn_id: Option<&str>, event_turn_id: &str) -> Ter
 // Session while the POST is in flight — a stale response must not yank the
 // cockpit, dispatch its prompt, or clobber status — and, because the event
 // endpoint is a live tail with no replay, the first turn must not be POSTed until
-// both live streams are actually being observed. Both are gated by binding the
-// create to the session-INTENT generation captured when the prompt was
-// submitted; a New Session or switch bumps that generation (see
+// both live streams are actually being observed (`Daemon::send_new`). The first is
+// gated by binding the create to the session-INTENT generation captured when the
+// prompt was submitted; a New Session or a switch bumps that generation (see
 // `bump_session_intent`), so even the New-Session case — which also leaves the
 // active session `None` — is caught by the generation alone.
 
-/// Whether a completed fresh-session create (or its post-readiness first-turn
-/// dispatch) may still act on the cockpit.
+/// Whether a completed fresh-session create may still act on the cockpit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateAdmission {
-    /// The captured intent is still current and focus matches the caller's
-    /// expectation — install the created session / dispatch its first turn.
+    /// The captured intent is still current and no session has the focus —
+    /// install the created session and dispatch its first turn.
     Adopt,
     /// A newer intent (a switch or a second New Session) superseded this create.
     /// The caller may refresh the session list, but must change no focus,
@@ -6615,21 +6523,15 @@ enum CreateAdmission {
 /// Pure admission for the fresh-session bootstrap (TASK-43, findings 1 + 5).
 ///
 /// `launch_generation` is the session-intent generation captured at submit;
-/// `current_generation` is the surface's intent generation now. `expected_session`
-/// is the focus the caller requires: `None` before the created id is installed
-/// (phase 1, immediately after the create POST returns), `Some(id)` after install
-/// and stream readiness (phase 2, immediately before the first turn POST).
-/// Adoption requires BOTH an unchanged generation AND a matching focus, so a
-/// second New Session (generation bumped, focus back to `None`) is rejected in
-/// phase 1 and a focus/intent move during the stream handshake is rejected in
-/// phase 2.
+/// `current_generation` is the surface's intent generation now. Adoption requires
+/// BOTH an unchanged generation AND no focused session, so a second New Session
+/// (generation bumped, focus back to `None`) is rejected too.
 fn admit_create_intent(
     launch_generation: u64,
     current_generation: u64,
-    expected_session: Option<&str>,
     current_session: Option<&str>,
 ) -> CreateAdmission {
-    if launch_generation == current_generation && current_session == expected_session {
+    if launch_generation == current_generation && current_session.is_none() {
         CreateAdmission::Adopt
     } else {
         CreateAdmission::Reject
@@ -6946,6 +6848,7 @@ struct SessionCommitSignals {
     steering_prompts: RwSignal<Vec<SteeringPrompt>>,
     queued_prompts: RwSignal<Vec<QueuedPrompt>>,
     queued_prompt_seq: RwSignal<u64>,
+    outbox: Outbox,
 }
 
 // #148 supersession note (PR #129 reconciliation): this surface carries the
@@ -7155,6 +7058,8 @@ fn apply_session_projection(
     // The transcript has a call only when it has ended, so the running ones stay. Only
     // the stream says when they end, see `agent_stream_opened`.
     rebuilt_turns.extend(sig.turns.with_untracked(|turns| running_calls(turns)));
+    // The snapshot cannot have a message that Ocean has not acknowledged.
+    rebuilt_turns.extend(sig.outbox.display(id).map(Turn::user));
     let authority = sig.decision_authority.get_untracked();
     // Publish the two-state permission view through the shared signal seam: reads
     // prior view + tombstones from their signals, folds `detail_ids − tombstones`,
@@ -7202,7 +7107,9 @@ fn apply_session_projection(
         sig.streaming.set(local_streaming);
     } else {
         sig.active_turn_id.set(projection.active_turn_id);
-        sig.streaming.set(projection.streaming);
+        // Stop also ends the tries to send a message.
+        sig.streaming
+            .set(projection.streaming || sig.outbox.is_sending(id));
     }
     // permission_view + tombstones already published by commit_permission_view
     // (or skipped if a newer epoch superseded this claim).
@@ -7258,7 +7165,6 @@ fn apply_event(
     browser_last_action: RwSignal<Option<String>>,
     canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     pinned_widgets: RwSignal<Vec<PinnedWidget>>,
-    awaiting_session_adoption: RwSignal<bool>,
     // Captured at projection start; bumped by every admitted mutation of fields
     // that a session snapshot replaces, including live transcript and pinned content.
     activity_revision: RwSignal<u64>,
@@ -7315,7 +7221,6 @@ fn apply_event(
         AgentEvent::SessionCreated {
             title, cwd: dir, ..
         } => {
-            awaiting_session_adoption.set(false);
             // Reflect the daemon's authoritative session identity in the header.
             // Guard each field: a `session_created` frame can omit them (serde
             // default → empty), and clobbering a good local value (set when this
@@ -7341,7 +7246,6 @@ fn apply_event(
         AgentEvent::TurnStarted {
             turn_id, model: m, ..
         } => {
-            awaiting_session_adoption.set(false);
             // Track the in-flight turn so the halt button can cancel it, and
             // reflect the live model (covers a mid-session swap).
             active_turn_id.set(Some(turn_id.clone()));
@@ -7480,10 +7384,6 @@ fn apply_event(
             // Bump the activity revision so stale in-flight projections
             // (fetched while this turn was still live) are rejected at commit.
             activity_revision.update(|r| *r = r.wrapping_add(1));
-            // Adoption is session-scoped, not turn-scoped: the frame is already
-            // gated to the active session above, so any finish for it resolves a
-            // pending adoption regardless of which turn ended.
-            awaiting_session_adoption.set(false);
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
@@ -7699,6 +7599,14 @@ fn apply_event(
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
             }
+        }
+        AgentEvent::HookRan {
+            turn_id, message, ..
+        } => {
+            turns.update(|t| {
+                let turn = ensure_assistant_turn(t, turn_id);
+                turn.blocks.push(Block::Notice(message.clone()));
+            });
         }
         AgentEvent::ProviderWaiting { turn_id, .. } => {
             // Same live-turn gate as `ProviderRetrying`: a stale frame from an
@@ -7928,33 +7836,11 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
 
     fn fetch<'a>(&'a mut self) -> LocalBoxFuture<'a, Result<Vec<PendingPermission>, String>> {
         async move {
-            let url = self.daemon.url.get_untracked();
-            let get_url = format!("{}/v1/permissions", url.trim_end_matches('/'));
-            let resp = Request::get(&get_url)
-                .send()
-                .await
-                .map_err(|error| format!("permission snapshot failed: {error}"))?;
-            if !resp.ok() {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(format!(
-                    "permission snapshot rejected: {}",
-                    concise_error(&text)
-                ));
-            }
-            let response = resp
-                .json::<PermissionsResponse>()
-                .await
-                .map_err(|error| format!("permission snapshot decode failed: {error}"))?;
-            if !response.ok {
-                return Err(response
-                    .error
-                    .unwrap_or_else(|| "permission snapshot failed".into()));
-            }
+            let waiting = waiting_permissions(&self.daemon.url.get_untracked()).await?;
             if self.daemon.session_id.get_untracked().as_deref() != Some(self.session_id) {
                 return Err("session changed during permission snapshot".into());
             }
-            Ok(response
-                .permissions
+            Ok(waiting
                 .into_iter()
                 .filter(|permission| permission.session_id.as_deref() == Some(self.session_id))
                 .map(|permission| permission.into_card(self.session_id))
@@ -8051,6 +7937,7 @@ fn apply_control_event(
             reason,
             args,
             person_required,
+            can_always_allow,
         } => {
             // Hard session isolation, matching the agent stream: a frame must
             // carry exactly the active session id, else drop it.
@@ -8074,6 +7961,7 @@ fn apply_control_event(
                 reason: reason.clone(),
                 details: detail_lines(args),
                 person_required: *person_required,
+                can_always_allow: *can_always_allow,
                 deciding: false,
                 request_id: request_id.clone(),
                 actionable,
@@ -8142,6 +8030,9 @@ enum DecisionCompletion {
     /// The daemon accepted the decision — remove + tombstone the card, bump the
     /// revision, and report allow/deny.
     Succeeded { allow: bool },
+    /// The question is gone and this answer did not decide it: remove the card
+    /// and say so.
+    Settled { line: &'static str },
     /// The POST could not be encoded / was rejected / errored — re-enable the
     /// card and report the message.
     Failed { message: String },
@@ -8190,6 +8081,11 @@ fn apply_permission_decision_completion(
             } else {
                 "permission denied".into()
             });
+        }
+        DecisionCompletion::Settled { line } => {
+            remove_pending_permission(pending, permission_id);
+            tombstone_permission(tombstones, permission_id);
+            status.set(line.into());
         }
         DecisionCompletion::Failed { message } => {
             status.set(message);
@@ -8279,20 +8175,6 @@ fn summarize_surface_patch(patch: &SurfacePatch) -> String {
     }
 }
 
-fn permission_decision_body(
-    permission_id: &str,
-    allow: bool,
-    by_person: bool,
-    token: &str,
-) -> Value {
-    json!({
-        "permission_id": permission_id,
-        "decision": if allow { "allow" } else { "deny" },
-        "decision_token": token,
-        "by_person": by_person,
-    })
-}
-
 fn detail_lines(args: &Value) -> Vec<String> {
     permission_details(args)
         .iter()
@@ -8305,22 +8187,21 @@ fn detail_lines(args: &Value) -> Vec<String> {
 /// (no daemon turn id, no assistant turn opened after it); anything else is
 /// left alone and `None` tells the caller to fall back to the wire prompt.
 fn take_echoed_user_turn(turns: &mut Vec<Turn>) -> Option<String> {
-    let is_echo = turns
+    let text = echoed_user_text(turns)?;
+    turns.pop();
+    Some(text)
+}
+
+/// The text of that row.
+fn echoed_user_text(turns: &[Turn]) -> Option<String> {
+    let echo = turns
         .last()
-        .is_some_and(|turn| matches!(turn.role, Role::User) && turn.turn_id.is_none());
-    if !is_echo {
-        return None;
-    }
-    turns.pop().map(|turn| {
-        turn.blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Text(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+        .filter(|turn| matches!(turn.role, Role::User) && turn.turn_id.is_none())?;
+    let texts = echo.blocks.iter().filter_map(|b| match b {
+        Block::Text(s) => Some(s.as_str()),
+        _ => None,
+    });
+    Some(texts.collect::<Vec<_>>().join("\n"))
 }
 
 /// Append an expanded error tool block to the transcript for a failed turn.
@@ -8397,7 +8278,7 @@ fn surface_turn_failure(
 /// chip text: (1) extract `error.message` if a JSON object is embedded, else
 /// the first line; (2) collapse whitespace; (3) hard-cap at ~120 chars with a
 /// trailing ellipsis.
-fn concise_error(err: &str) -> String {
+pub(crate) fn concise_error(err: &str) -> String {
     // (1) Lift the provider message out of an embedded JSON object. The blob is
     //     wrapped in prose like `... (status 401): { "error": { ... } }`, so
     //     parse the substring from the first '{' to the last '}' and read
@@ -8545,6 +8426,17 @@ fn turns_from_session_transcript(
                 });
                 turns.push(turn);
             }
+            // A line that the chat says about itself, as it was live.
+            "notice" => match turns.last_mut() {
+                Some(turn) if turn.role == Role::Assistant => {
+                    turn.blocks.push(Block::Notice(entry.text));
+                }
+                _ => {
+                    let mut turn = Turn::assistant(format!("snapshot-notice-{}", turns.len()));
+                    turn.blocks.push(Block::Notice(entry.text));
+                    turns.push(turn);
+                }
+            },
             _ => {}
         }
     }
@@ -9001,7 +8893,7 @@ fn session_title_hint(prompt: &str) -> Option<String> {
 const PROJECT_STORAGE_KEY: &str = "ocean.project_id";
 
 /// localStorage handle, if available (it isn't in SSR / some embeddings).
-fn local_storage() -> Option<web_sys::Storage> {
+pub(crate) fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
 }
 
@@ -9078,11 +8970,15 @@ fn clear_persisted_model_override() {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const SESSION_STORAGE_KEY: &str = "ocean.session_id";
 
+/// The chat that this tab showed, or in a new tab the last one of this browser.
+/// Another tab may have another chat open.
 fn load_persisted_session() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
-        local_storage()
-            .and_then(|s| s.get_item(SESSION_STORAGE_KEY).ok().flatten())
+        let saved = |s: web_sys::Storage| s.get_item(SESSION_STORAGE_KEY).ok().flatten();
+        tab_storage()
+            .and_then(saved)
+            .or_else(|| local_storage().and_then(saved))
             .filter(|s| !s.is_empty())
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -9094,8 +8990,8 @@ fn load_persisted_session() -> Option<String> {
 fn persist_session(_id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
-        if let Some(s) = local_storage() {
-            let _ = s.set_item(SESSION_STORAGE_KEY, _id);
+        for storage in [local_storage(), tab_storage()].into_iter().flatten() {
+            let _ = storage.set_item(SESSION_STORAGE_KEY, _id);
         }
     }
 }
@@ -9105,6 +9001,10 @@ fn clear_persisted_session() {
     {
         if let Some(s) = local_storage() {
             let _ = s.remove_item(SESSION_STORAGE_KEY);
+        }
+        // This tab shows a new chat, whatever another one opens.
+        if let Some(s) = tab_storage() {
+            let _ = s.set_item(SESSION_STORAGE_KEY, "");
         }
     }
 }
@@ -9226,7 +9126,7 @@ fn query_without_session(search: &str) -> String {
 }
 
 /// The session the page URL asks for (`?session=<id>`), if any.
-fn requested_session() -> Option<String> {
+pub(crate) fn requested_session() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         web_sys::window()
@@ -9776,7 +9676,6 @@ mod tests {
             daemon.browser_last_action,
             daemon.canvas_patches,
             daemon.pinned_widgets,
-            daemon.awaiting_session_adoption,
             daemon.activity_revision,
             daemon.session_title,
             daemon.cwd,
@@ -10487,7 +10386,7 @@ mod tests {
 
     // ── TASK-43: fresh-session bootstrap admission + two-stream handshake ──────
     //
-    // Seven regressions for the create path (verdict TASK A). The admission logic
+    // The admission logic
     // is a pure decider (`admit_create_intent`); the two-stream handshake gate is
     // `planner_streams_ready` over the readiness markers. Both are exercised off
     // the browser, mirroring the other daemon-client deciders.
@@ -10503,7 +10402,7 @@ mod tests {
     fn switch_during_create_rejects_late_response() {
         // launch captured intent 5; a switch to "session-b" advanced it to 6.
         assert_eq!(
-            admit_create_intent(5, 6, None, Some("session-b")),
+            admit_create_intent(5, 6, Some("session-b")),
             CreateAdmission::Reject
         );
     }
@@ -10513,16 +10412,10 @@ mod tests {
     // catch this — the `None` focus check would pass. Load-bearing case.
     #[test]
     fn new_session_during_create_rejects_on_generation_alone() {
-        assert_eq!(
-            admit_create_intent(5, 6, None, None),
-            CreateAdmission::Reject
-        );
+        assert_eq!(admit_create_intent(5, 6, None), CreateAdmission::Reject);
         // Sanity: with the generation unchanged, the same `None`/`None` focus is
         // admitted — proving it is the generation, not the focus, doing the work.
-        assert_eq!(
-            admit_create_intent(5, 5, None, None),
-            CreateAdmission::Adopt
-        );
+        assert_eq!(admit_create_intent(5, 5, None), CreateAdmission::Adopt);
     }
 
     // 3. Agent stream not ready blocks dispatch: permission tail is OPEN but the
@@ -10546,8 +10439,7 @@ mod tests {
         assert!(!planner_streams_ready("session-a", 7, Some(&agent), None));
     }
 
-    // 5. Both ready dispatches: both markers OPEN for the exact session+generation
-    // AND the create intent still owns the cockpit → the first turn is dispatched.
+    // 5. Both markers are OPEN for the exact session+generation.
     #[test]
     fn both_streams_ready_admits_first_turn() {
         let agent = open_marker("session-a", 7);
@@ -10558,61 +10450,10 @@ mod tests {
             Some(&agent),
             Some(&permission)
         ));
-        assert_eq!(
-            admit_create_intent(5, 5, Some("session-a"), Some("session-a")),
-            CreateAdmission::Adopt
-        );
-    }
-
-    // 6. Stale generation after readiness does not dispatch: the streams opened,
-    // but a newer intent (New Session / switch) settled before the first turn
-    // POST. Focus still points at the created session, yet the generation moved —
-    // phase-2 admission rejects, so no turn is sent.
-    #[test]
-    fn stale_generation_after_readiness_does_not_dispatch() {
-        let agent = open_marker("session-a", 7);
-        let permission = open_marker("session-a", 7);
-        assert!(planner_streams_ready(
-            "session-a",
-            7,
-            Some(&agent),
-            Some(&permission)
-        ));
-        assert_eq!(
-            admit_create_intent(5, 6, Some("session-a"), Some("session-a")),
-            CreateAdmission::Reject
-        );
-    }
-
-    // 7. Timeout leaves a visible failure and sends no turn: the streams never
-    // both opened (agent marker absent), so the handshake gate never admits a
-    // dispatch. While the created session is still focused, the failure IS
-    // surfaced (phase-2 admission Adopt gates the status write); if a newer intent
-    // took over, the failure is swallowed rather than clobbering its status.
-    #[test]
-    fn timeout_surfaces_failure_and_sends_no_turn() {
-        let permission = open_marker("session-a", 7);
-        // Handshake never completed → no dispatch path is ever taken.
-        assert!(!planner_streams_ready(
-            "session-a",
-            7,
-            None,
-            Some(&permission)
-        ));
-        // Still focused on the created session → surface the timeout failure.
-        assert_eq!(
-            admit_create_intent(5, 5, Some("session-a"), Some("session-a")),
-            CreateAdmission::Adopt
-        );
-        // A newer intent settled during the timeout → do not clobber its status.
-        assert_eq!(
-            admit_create_intent(5, 6, Some("session-a"), Some("session-a")),
-            CreateAdmission::Reject
-        );
     }
 
     // New Session and session switch must each advance the intent generation —
-    // the mechanism tests 1, 2, and 6 rely on. `new_session` leaves the active
+    // the mechanism tests 1 and 2 rely on. `new_session` leaves the active
     // session `None`; both bump the generation. `connect()` early-returns on a
     // `None` session, so `new_session` is safe to drive off the browser here.
     #[test]
@@ -10653,6 +10494,7 @@ mod tests {
             reason: "run check".into(),
             details: vec![],
             person_required: false,
+            can_always_allow: false,
             deciding: false,
             request_id: request_id.map(str::to_string),
             actionable: false,
@@ -11083,7 +10925,7 @@ mod tests {
 
     #[test]
     fn permission_status_wire_decodes_request_id() {
-        let wire: PermissionStatusWire = serde_json::from_value(serde_json::json!({
+        let wire: PermissionSnapshot = serde_json::from_value(serde_json::json!({
             "permission_id": "permission-1",
             "request_id": "request-1",
             "session_id": "session-a",
@@ -11092,7 +10934,7 @@ mod tests {
             "args": { "cmd": "ls" },
         }))
         .expect("permission status decodes");
-        assert_eq!(wire.request_id.as_deref(), Some("request-1"));
+        assert_eq!(wire.request_id, "request-1");
     }
 
     #[test]
@@ -12481,6 +12323,7 @@ mod tests {
         // Defaults preserved: with no per-turn overrides, the override fields are
         // skipped from the wire shape entirely (daemon applies global defaults).
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12511,6 +12354,7 @@ mod tests {
         // key the daemon's `AgentTurnRequest::agent` deserializes, so the turn
         // runs under `<agents_root>/<agent>/instructions.md`.
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12535,6 +12379,7 @@ mod tests {
         // Back-compat guard: with `agent: None` the key is absent, so an older
         // daemon (which never saw the field) deserializes the payload unchanged.
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12557,6 +12402,7 @@ mod tests {
     #[test]
     fn turn_request_emits_selected_overrides() {
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12583,6 +12429,7 @@ mod tests {
         // so the daemon's `images: Option<Vec<TurnImage>>` stays `None` and
         // existing text-only turns are byte-for-byte unchanged.
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12608,6 +12455,7 @@ mod tests {
         // `TurnImage` (ocean-agent-sdk) deserializes — `{mime_type, data}` —
         // under the `images` array, so it reaches the model as a Content::Image.
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "what is on screen?",
             cwd: "/",
             session_id: Some("s1"),
@@ -12691,6 +12539,7 @@ mod tests {
         // Build that exact wire body the way dispatch does for the voice path
         // and assert it serializes `client_type=leo-voice`.
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hey",
             cwd: "/",
             session_id: Some("s1"),
@@ -12718,6 +12567,7 @@ mod tests {
         // touch the typed path. (`surface_client_type()` can't be called off-wasm
         // because it reads `web_sys`, so we pin the web literal it returns.)
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hey",
             cwd: "/",
             session_id: Some("s1"),
@@ -12771,6 +12621,7 @@ mod tests {
     fn turn_request_emits_decision_token_when_set() {
         let token = "deadbeef".repeat(8); // 64 hex chars, like mint_decision_token
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12796,6 +12647,7 @@ mod tests {
     #[test]
     fn turn_request_omits_decision_token_when_none() {
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "hi",
             cwd: "/",
             session_id: Some("s1"),
@@ -12832,6 +12684,7 @@ mod tests {
         // [{url, title, active}]}}` — so the agent sees the structured browser
         // state, not just the freeform guidance lines.
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "what's on this page?",
             cwd: "/",
             session_id: Some("s1"),
@@ -13100,22 +12953,6 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_is_not_connected_goes_to_the_connect_page_and_back() {
-        let refusal = json!({ "ok": false, "error": "device_not_connected" });
-        assert_eq!(
-            connect_page(&refusal, "/?session=a1&x=b#c").as_deref(),
-            Some("/connect?next=%2F%3Fsession%3Da1%26x%3Db%23c")
-        );
-        for other in [
-            json!({ "error": "unauthorized" }),
-            json!("sign in"),
-            json!({}),
-        ] {
-            assert_eq!(connect_page(&other, "/"), None, "{other}");
-        }
-    }
-
-    #[test]
     fn only_the_door_for_devices_makes_this_a_connected_device() {
         let daemon = Daemon::dummy();
         for (config, on_device) in [
@@ -13127,7 +12964,8 @@ mod tests {
             ),
         ] {
             daemon.finish_endpoint_bootstrap(serde_json::from_str(config).unwrap());
-            assert_eq!(daemon.on_device.get_untracked(), on_device);
+            assert_eq!(daemon.device.now().is_some(), on_device);
+            assert!(daemon.device.offers(Feature::Sending) != on_device);
             assert_eq!(daemon.url.get_untracked(), "");
         }
     }
@@ -13228,18 +13066,6 @@ mod tests {
             answer(Err("refused".into())),
             SessionListState::Loaded,
             "the last list still stands"
-        );
-    }
-
-    #[test]
-    fn session_page_url_percent_encodes_reserved_cursor_bytes() {
-        assert_eq!(
-            sessions_page_url("https://surface.test/", Some("a&b=c+d/e?f#g %z"),),
-            "https://surface.test/v1/agent/sessions?limit=1000&cursor=a%26b%3Dc%2Bd%2Fe%3Ff%23g%20%25z",
-        );
-        assert_eq!(
-            sessions_page_url("https://surface.test/", None),
-            "https://surface.test/v1/agent/sessions?limit=1000",
         );
     }
 
@@ -13410,6 +13236,7 @@ mod tests {
     fn planner_start_turn_wire_has_one_prompt_token_and_no_power_fields() {
         let token = "ab".repeat(32);
         let body = AgentTurnRequest {
+            message_id: None,
             prompt: "# Plan",
             cwd: "/work/tree",
             session_id: Some("s1"),
@@ -13507,6 +13334,7 @@ mod tests {
                     reason: "test".into(),
                     details: vec![],
                     person_required: false,
+                    can_always_allow: false,
                     deciding: false,
                     request_id: None,
                     actionable: false,
@@ -13717,6 +13545,7 @@ mod tests {
             reason: "run".to_string(),
             args: serde_json::Value::Null,
             person_required: false,
+            can_always_allow: false,
         }
     }
 
@@ -13779,12 +13608,120 @@ mod tests {
             live.details,
             ["number: 7", "The agent says: all", "  green"]
         );
-        let reloaded: PermissionStatusWire = serde_json::from_value(call).unwrap();
+        let reloaded: PermissionSnapshot = serde_json::from_value(call).unwrap();
         assert_eq!(reloaded.into_card("s1"), live);
 
-        let body = permission_decision_body("perm-1", true, true, "token");
-        assert_eq!(body["decision"], "allow");
-        assert_eq!(body["by_person"], true);
+        assert!(!live.can_always_allow);
+    }
+
+    /// A question that another screen raised, as the snapshot and the control
+    /// stream carry it.
+    fn asked(id: &str, session: &str, room: Option<&str>) -> Value {
+        serde_json::json!({
+            "type": "permission_request",
+            "permission_id": id,
+            "request_id": "r1",
+            "session_id": session,
+            "tool": "bash",
+            "reason": "permission required for bash",
+            "args": { "command": "cargo test" },
+            "created_at": "2026-12-24T10:00:00Z",
+            "can_always_allow": true,
+            "room": room,
+        })
+    }
+
+    fn on_a_device(daemon: &Daemon) {
+        daemon.device.set_mode(Some(DeviceMode {
+            name: "Ana's phone".into(),
+            send: false,
+            computer: "studio".into(),
+        }));
+    }
+
+    #[test]
+    fn a_connected_device_answers_what_another_screen_started() {
+        let daemon = wrapper_daemon();
+        drive_frame(
+            &daemon,
+            &serde_json::from_value(asked("p1", "s1", None)).unwrap(),
+        );
+        let card = daemon.permission_view.get_untracked().cards()[0].clone();
+        assert!(card.can_always_allow && !card.actionable);
+
+        // Elsewhere the click sends nothing.
+        assert!(!daemon.can_answer(&card));
+        daemon.decide_permission("p1".into(), Answer::Allow, true);
+        assert_eq!(
+            daemon.status.get_untracked(),
+            "permission awaiting the surface that requested it"
+        );
+        assert!(!daemon.permission_view.get_untracked().cards()[0].deciding);
+
+        on_a_device(&daemon);
+        assert!(daemon.can_answer(&card));
+    }
+
+    #[test]
+    fn an_answer_from_elsewhere_leaves_the_list_and_is_told_where_it_was_asked() {
+        let snapshot = |questions: &[Value]| -> Vec<PermissionSnapshot> {
+            serde_json::from_value(questions.into()).unwrap()
+        };
+        let daemon = wrapper_daemon();
+        on_a_device(&daemon);
+        let questions = [asked("p1", "s1", None), asked("p2", "s2", Some("studio"))];
+        daemon.permission_list.set(snapshot(&questions));
+        for (id, allowed, device, told) in [
+            ("p1", true, None, ("s1", "bash: allowed on your computer")),
+            (
+                "p2",
+                true,
+                Some("Tablet"),
+                ("studio", "bash: allowed from Tablet"),
+            ),
+            // This device's own answer, and an end that may have been a stop.
+            ("p1", true, Some("Ana's phone"), ("s1", "bash: allowed")),
+            ("p2", false, None, ("studio", "bash: denied")),
+        ] {
+            daemon.permission_list.set(snapshot(&questions));
+            let frame = serde_json::json!({
+                "type": "permission_decision",
+                "permission_id": id,
+                "allowed": allowed,
+                "device": device,
+            });
+            let answer = serde_json::from_value(frame).unwrap();
+            assert!(daemon.changes_what_waits(&answer));
+            assert!(!Daemon::dummy().changes_what_waits(&answer));
+            daemon.follow_waiting(&answer);
+            let (place, line) = daemon.last_answer.told().unwrap();
+            assert_eq!((place.as_str(), line.as_str()), told);
+            let waiting = daemon.permission_list.get_untracked();
+            assert!(waiting.len() == 1 && waiting[0].permission_id != id);
+        }
+    }
+
+    #[test]
+    fn an_answer_that_came_too_late_closes_its_card() {
+        let daemon = wrapper_daemon();
+        drive_frame(
+            &daemon,
+            &serde_json::from_value(asked("p1", "s1", None)).unwrap(),
+        );
+        assert!(apply_permission_decision_completion(
+            daemon.permission_view,
+            daemon.permission_tombstones,
+            daemon.permission_revision,
+            daemon.status,
+            "p1",
+            "s1",
+            Some("r1"),
+            DecisionCompletion::Settled {
+                line: "already answered"
+            },
+        ));
+        assert!(daemon.permission_view.get_untracked().cards().is_empty());
+        assert_eq!(daemon.status.get_untracked(), "already answered");
     }
 
     /// Run the real post-fetch commit wrapper with injected fetch results,
@@ -13795,6 +13732,161 @@ mod tests {
         let signals = daemon.commit_signals();
         apply_session_projection(&signals, "s1", generation, 0, epoch, detail, settle)
             .expect("admission passes for the focused session")
+    }
+
+    /// A reconnect loads the chat again while a message still goes out.
+    #[test]
+    fn a_projection_keeps_an_unanswered_message_until_ocean_names_it() {
+        let id = "0194f6a3-9d6b-41d0-8236-b56c5f59b7e6";
+        let body = serde_json::json!({
+            "prompt": "and now?", "client_type": "surface-web", "decision_token": "secret",
+        });
+        let daemon = wrapper_daemon();
+        daemon.outbox.begin(Unsent::new(
+            id.into(),
+            "s1".into(),
+            body.to_string(),
+            "and now?".into(),
+            false,
+        ));
+        let read = |detail: SessionDetail| {
+            let snapshot = std::future::ready(Ok((detail, SnapshotSettle::Fresh(Vec::new()))));
+            daemon.activity_revision.set(0);
+            let committed = daemon.commit_session_projection_with("s1", 5, snapshot);
+            committed.now_or_never().unwrap().unwrap();
+            let turns = daemon.turns.get_untracked();
+            turns
+                .into_iter()
+                .map(|turn| echoed_user_text(&[turn]).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let one = || wrapper_detail(vec![], vec![user_entry("hello")]);
+        assert_eq!(read(one()), ["hello", "and now?"]);
+        assert_eq!(read(one()), ["hello", "and now?"], "once, not twice");
+        assert!(daemon.unsent_untracked().is_some());
+
+        let both = vec![user_entry("hello"), user_entry("and now?")];
+        let detail = SessionDetail {
+            active_requests: vec![id.into()],
+            state: Some(SessionRunState::Running),
+            ..wrapper_detail(vec![], both)
+        };
+        assert_eq!(read(detail), ["hello", "and now?"]);
+        assert!(daemon.unsent_untracked().is_none());
+        let authority = daemon.decision_authority.get_untracked();
+        assert_eq!(authority[id].token, "secret");
+    }
+
+    /// The way back from an outage loads the chat and sends the message at once.
+    #[test]
+    fn a_projection_from_before_a_message_does_not_hide_it() {
+        let id = "0194f6a3-9d6b-41d0-8236-b56c5f59b7e6";
+        let body = serde_json::json!({
+            "prompt": "and now?", "client_type": "surface-web", "decision_token": "secret",
+        });
+        let daemon = wrapper_daemon();
+        daemon.streaming.set(true);
+        let (body, words) = (body.to_string(), "and now?".to_string());
+        let message = Unsent::new(id.into(), "s1".into(), body, words, false);
+        daemon.outbox.begin(message);
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let daemon = daemon.clone();
+            let first = reads.get() == 1;
+            async move {
+                let mut detail = wrapper_detail(vec![], vec![user_entry("hello")]);
+                if first {
+                    // Ocean reads the chat, and takes the message after that.
+                    let answer = serde_json::json!({
+                        "ok": true, "turn_id": id, "session_id": "s1", "status": "running",
+                        "event_id_prefix": "p", "message_id": id,
+                    });
+                    let answer = serde_json::from_value(answer).unwrap();
+                    daemon.answered(&daemon, id, Reply::Ocean(answer));
+                } else {
+                    detail.transcript.push(user_entry("and now?"));
+                    detail.active_requests = vec![id.into()];
+                    detail.state = Some(SessionRunState::Running);
+                }
+                Ok((detail, SnapshotSettle::Fresh(Vec::new())))
+            }
+        };
+        let quiet = || std::future::ready(());
+        let committed = daemon.recover_session_projection_with("s1", 5, read, quiet);
+        committed.now_or_never().unwrap().unwrap();
+        assert_eq!(reads.get(), 2);
+        assert_eq!(daemon.turns.get_untracked().len(), 2);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some(id));
+        let authority = daemon.decision_authority.get_untracked();
+        assert_eq!(authority[id].token, "secret");
+    }
+
+    fn first_message() -> Unsent {
+        let picture = TurnImage {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        Unsent::first(
+            "0194f6a3-9d6b-41d0-8236-b56c5f59b7e6".into(),
+            "tidy up",
+            "surface-web",
+            vec![picture],
+            "tidy up".into(),
+            false,
+        )
+    }
+
+    /// The first message of a new chat, while Ocean is asked to make the chat.
+    fn asks_for_a_chat() -> (Daemon, String) {
+        let daemon = Daemon::dummy();
+        daemon.turns.set(vec![Turn::user("tidy up")]);
+        daemon.streaming.set(true);
+        // A retry waits for a timer, which only a browser has.
+        daemon.queue_retry_pending.set(true);
+        daemon.outbox.begin(first_message());
+        let id = daemon.unsent_untracked().unwrap().id;
+        (daemon, id)
+    }
+
+    #[test]
+    fn stop_ends_the_first_message_of_a_new_chat() {
+        let (daemon, id) = asks_for_a_chat();
+        daemon.halt();
+        assert!(!daemon.streaming.get_untracked());
+        let unsent = daemon.unsent_untracked().expect("not sent, and it says so");
+        assert_eq!((&unsent.id, unsent.sending), (&id, false));
+        // The request for the chat fails, or it comes back with one.
+        daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
+        assert_eq!(daemon.take_first(&id), None);
+        assert!(daemon.queued_prompts.get_untracked().is_empty());
+        assert_eq!(daemon.turns.get_untracked().len(), 1);
+        assert_eq!(daemon.unsent_untracked(), Some(unsent));
+
+        // Whoever goes elsewhere leaves it behind.
+        daemon.select_session_state("s1", "Chat".into());
+        daemon.session_id.set(None);
+        assert_eq!(daemon.unsent_untracked(), None);
+    }
+
+    #[test]
+    fn a_first_message_goes_again_only_without_an_answer() {
+        let (daemon, id) = asks_for_a_chat();
+        daemon.no_new_chat(&id, Reply::Lost("no answer".into()));
+        let queued = daemon.queued_prompts.get_untracked();
+        assert_eq!(queued.len(), 1);
+        assert_eq!((&*queued[0].prompt, queued[0].images.len()), ("tidy up", 1));
+
+        let (daemon, id) = asks_for_a_chat();
+        let refused = Reply::Refused("401: authentication required".into());
+        daemon.no_new_chat(&id, refused);
+        assert!(daemon.queued_prompts.get_untracked().is_empty());
+        assert!(!daemon.streaming.get_untracked());
+        assert_eq!(daemon.unsent_untracked(), None);
+        assert_eq!(daemon.pending_images.get_untracked().len(), 1);
+        let status = daemon.status.get_untracked();
+        assert!(status.ends_with("authentication required"), "{status}");
     }
 
     /// A reconnect replaces the live window. The pages read back stay in front
@@ -15019,6 +15111,37 @@ mod tests {
         assert_eq!(preview.chars().count(), 60);
     }
 
+    /// Such as a hook that stopped something, or a move to another model.
+    #[test]
+    fn a_line_that_the_chat_says_about_itself_is_there_again() {
+        let said = |role: &str, text: &str| SessionTranscriptEntry {
+            role: role.into(),
+            text: text.into(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: None,
+        };
+        let entries = vec![
+            said("user", "go"),
+            said("notice", "moved"),
+            said("assistant", "Done."),
+            said("notice", "Hook `a` stopped Write"),
+        ];
+        let (turns, _) = turns_from_session_transcript(entries, &[], &[]);
+        let shown: Vec<_> = turns.iter().map(|turn| &turn.blocks[..]).collect();
+        assert!(
+            matches!(
+                shown[..],
+                [
+                    [Block::Text(_)],
+                    [Block::Notice(moved)],
+                    [Block::Text(_), Block::Notice(stopped)]
+                ] if moved == "moved" && stopped == "Hook `a` stopped Write"
+            ),
+            "{turns:?}"
+        );
+    }
+
     // -- session persistence (should_restore_session pure helper) --
 
     /// The TUI's `/web` and `/beam` build `<surface>/?session=<id>`. Nothing
@@ -15501,6 +15624,42 @@ mod tests {
         serde_json::from_str(&json.to_string()).expect("daemon frame parses")
     }
 
+    #[test]
+    fn a_hook_that_stopped_something_gets_a_line_where_it_happened() {
+        let daemon = Daemon::dummy();
+        daemon.session_id.set(Some("s1".into()));
+        let delta = |text: &str| {
+            notice_frame(serde_json::json!({
+                "type": "assistant_text_delta", "session_id": "s1", "turn_id": "t1", "delta": text
+            }))
+        };
+        apply_test_event(&daemon, delta("Before."));
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "hook_ran", "session_id": "s1", "turn_id": "t1", "hook": "block-rm",
+                "event": "PreToolUse", "result": "blocked",
+                "message": "Hook `block-rm` stopped Bash"
+            })),
+        );
+        apply_test_event(&daemon, delta("After."));
+
+        let turns = daemon.turns.get_untracked();
+        let [turn] = &turns[..] else {
+            panic!("one turn: {turns:?}");
+        };
+        assert!(
+            matches!(
+                &turn.blocks[..],
+                [Block::Text(before), Block::Notice(line), Block::Text(after)]
+                    if before == "Before."
+                        && line == "Hook `block-rm` stopped Bash"
+                        && after == "After."
+            ),
+            "{turn:?}"
+        );
+    }
+
     fn reroute_frame(turn: &str) -> AgentEvent {
         notice_frame(serde_json::json!({
             "type": "model_rerouted",
@@ -15621,7 +15780,6 @@ mod tests {
 
         assert_eq!(daemon.session_title.get_untracked(), "test session");
         assert_eq!(daemon.cwd.get_untracked(), "/work");
-        assert!(!daemon.awaiting_session_adoption.get_untracked());
     }
 
     #[test]
@@ -16349,7 +16507,7 @@ mod tests {
             "retry pending"
         );
         daemon.queue_retry_pending.set(false);
-        daemon.awaiting_session_adoption.set(true);
+        daemon.outbox.begin(first_message());
         daemon.drain_queued_prompt();
         assert_eq!(
             daemon.queued_prompts.get_untracked().len(),

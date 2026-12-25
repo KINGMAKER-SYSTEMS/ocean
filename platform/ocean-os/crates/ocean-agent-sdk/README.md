@@ -227,11 +227,10 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-For a **real, compiling** end-to-end integration — including the SSE reader and
-the permission bridge — read `crates/ocean-cli/src/commands/prompt.rs`. (Note: the CLI
-currently drives the *legacy* `/v1/prompt` + `/v1/events` rail using `ocean-core`
-types; the `/v1/agent/*` rail described here is the product-level equivalent the
-TUI, ACP bridge, and ocean-surface use.)
+For a **real, compiling** program that waits for a turn instead of streaming it,
+read `crates/ocean-cli/src/commands/prompt.rs` and `crates/ocean-cli/src/once.rs`. It
+sends the turn with a `message_id`, so that a lost answer never runs it twice, and
+gets its permission questions and its result from `GET /v1/messages/{id}`.
 
 ---
 
@@ -247,13 +246,15 @@ gating predates the `/v1/agent/*` rail and lives in `ocean-core`:
 
 - The `PermissionRequest` arrives on the **legacy `OceanEvent` stream**
   (`GET /v1/events`), as
-  `OceanEvent::PermissionRequest { tool, reason, args, person_required }`, with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
+  `OceanEvent::PermissionRequest { tool, reason, args, person_required,
+  can_always_allow }`, with the `permission_id` on the event envelope — **not** as an `AgentTurnEvent`
   on `/v1/agent/events`. To answer permission prompts you subscribe to
   `/v1/events` in addition to `/v1/agent/events`.
 - You answer it with `POST /v1/permissions/{id}/decision`, body
   [`ocean_core::PermissionDecisionRequest`]
   `{ permission_id, decision, decision_token, by_person }`. `decision` is one of
-  `allow`, `allow_session` (remember the choice for this run), or
+  `allow`, `allow_session` (remember the choice for this run, if the request has
+  `can_always_allow`), or
   `deny { reason? }`. `decision_token` is the secret the client sent with the
   turn; without it the daemon answers 403.
 - When `person_required` is true, show the whole call

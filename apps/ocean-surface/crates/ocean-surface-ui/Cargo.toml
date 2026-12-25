@@ -26,6 +26,9 @@ base64        = "0.22"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 web-sys = { version = "0.3", features = [
   "Window",
+  # A request that took too long must not go out later (device.rs).
+  "AbortController",
+  "AbortSignal",
   "Performance",
   "Location",
   "History",
@@ -111,6 +114,23 @@ web-sys = { version = "0.3", features = [
   "CanvasGradient",
   "TextMetrics",
   "CssStyleDeclaration",
+  # The sign on an approval card that more of it is below (approvals.rs).
+  "IntersectionObserver",
+  "IntersectionObserverEntry",
+  "IntersectionObserverInit",
+  # Alerts on a connected device (alerts.rs).
+  "PushManager",
+  "PushSubscription",
+  "PushSubscriptionOptions",
+  "PushSubscriptionOptionsInit",
+  "ServiceWorkerContainer",
+  "ServiceWorkerRegistration",
+  # A connected device that leaves clears what it saved (device.rs).
+  "CacheStorage",
+  # The look for a newer version of the app (daemon/update.rs).
+  "HtmlHeadElement",
+  "RequestCache",
+  "Response",
 ] }
 js-sys = "0.3"
 # Satisfies on_cleanup's Send+Sync bound for the wave-badge rAF Rc state

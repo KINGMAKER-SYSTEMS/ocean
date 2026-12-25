@@ -1,8 +1,9 @@
-//! Listens to running turns, and tells the `TurnEnd` and `Notification` hooks of
-//! `ocean.toml` about them. The hooks run beside Ocean: no turn waits for one.
+//! Listens to running turns, and tells the `TurnEnd`, `Notification` and `SessionEnd`
+//! hooks of `ocean.toml` about them. These hooks run beside Ocean: no turn waits for
+//! one. It also reads the hooks for a turn, see `step_hooks`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -14,19 +15,20 @@ use std::{
 use anyhow::Context as _;
 use ocean_core::{classify_session, RequestId, SessionId};
 use ocean_hooks::{
-    turn::{tell, News, Outcome, TurnPayload, Waiting},
-    HookEvent, HooksConfig, PAYLOAD_VERSION,
+    payload::{About, EndReason, News, Outcome, Payload, Waiting},
+    HookEvent, HooksConfig,
 };
 use ocean_runtime::AgentEvent;
 use tokio::{
     runtime::Handle,
-    sync::mpsc::UnboundedReceiver,
+    sync::{mpsc::UnboundedReceiver, watch},
     task::spawn_blocking,
     time::{timeout, Instant},
 };
 use tokio_util::task::TaskTracker;
 
 use crate::{
+    hook_log::{warn, HookLog},
     session::{self, Session},
     AgentRuntime, Settings, SettingsProblem,
 };
@@ -40,6 +42,12 @@ const SILENCE: Duration = Duration::from_secs(10 * 60);
 const TOOL_PATIENCE: u32 = 3;
 /// The tool that waits until somebody answers a form or a choice.
 const QUESTION_TOOL: &str = "component_wait";
+/// A chat that nobody has used for this long has ended, as far as the hooks know. It
+/// goes on with the next message.
+const CHAT_IDLE: Duration = Duration::from_secs(30 * 60);
+/// How often the clock is looked at while a chat is idle. A computer that slept has
+/// missed the time, and Tokio would only then start to wait.
+const LOOK: Duration = Duration::from_secs(60);
 /// How long the hooks that still run may hold up the end of the daemon.
 const LAST_HOOKS: Duration = Duration::from_secs(5);
 
@@ -48,6 +56,11 @@ impl AgentRuntime {
     pub fn turn_notices(&self, turn: RequestId, session_id: SessionId) -> TurnNotices {
         self.turn_hooks
             .notices(turn, session_id, self.turn_hooks.silence)
+    }
+
+    /// Changes whenever a `Notification` hook is told: a turn needs a person now.
+    pub fn somebody_needed(&self) -> watch::Receiver<()> {
+        self.turn_hooks.somebody_needed.subscribe()
     }
 
     /// What was last heard of a turn. `None` unless it runs.
@@ -72,11 +85,25 @@ impl AgentRuntime {
 #[derive(Debug, Clone)]
 pub(crate) struct TurnHooks {
     config_dir: PathBuf,
+    state_dir: Option<PathBuf>,
     in_effect: Arc<Mutex<InEffect>>,
+    pub(crate) log: HookLog,
     running: TaskTracker,
     silence: Duration,
     /// The turns that run now.
     turns: Arc<Mutex<HashMap<RequestId, Weak<NoticedTurn>>>>,
+    /// The chats that will end if nobody uses them.
+    idle: Arc<Mutex<HashMap<String, IdleChat>>>,
+    /// The chats that have ended, until a turn has started them again.
+    over: Arc<Mutex<HashSet<String>>>,
+    pub(crate) chat_idle: Duration,
+    somebody_needed: watch::Sender<()>,
+}
+
+#[derive(Debug)]
+struct IdleChat {
+    ends_ms: i64,
+    end: Payload,
 }
 
 /// The hooks of the last file that could be read, and what is wrong with them
@@ -91,10 +118,12 @@ impl TurnHooks {
     pub(crate) fn new(config_dir: PathBuf, settings: &Settings) -> Self {
         Self {
             config_dir,
+            state_dir: settings.state_dir.clone(),
             in_effect: Arc::new(Mutex::new(InEffect {
                 hooks: settings.config.hooks.clone(),
                 problems: settings.hook_problems(),
             })),
+            log: HookLog::default(),
             running: TaskTracker::new(),
             silence: std::env::var("OCEAN_STUCK_SECONDS")
                 .ok()
@@ -102,15 +131,38 @@ impl TurnHooks {
                 .filter(|seconds| *seconds > 0)
                 .map_or(SILENCE, Duration::from_secs),
             turns: Arc::default(),
+            idle: Arc::default(),
+            over: Arc::default(),
+            chat_idle: CHAT_IDLE,
+            somebody_needed: watch::Sender::default(),
         }
     }
 
+    /// The hooks for a turn that starts now. `Err` says why none can, because one
+    /// that must be able to stop it is not in effect.
+    pub(crate) async fn for_turn(&self) -> Result<HooksConfig, String> {
+        let hooks = self.clone();
+        let read = spawn_blocking(move || hooks.read()).await;
+        read.unwrap_or_else(|error| Err(format!("ocean.toml could not be read: {error}")))
+    }
+
+    /// [`Self::config`] for a caller that must not wait for a disk.
+    pub(crate) async fn now(&self) -> HooksConfig {
+        let hooks = self.clone();
+        let read = spawn_blocking(move || hooks.config()).await;
+        read.unwrap_or_default()
+    }
+
     /// The hooks of the file as it is now, so `ocean hooks add` counts at once.
-    /// While it is not TOML, the last ones stay in effect. A new mistake is
-    /// logged, because `/health` shows only those of the start.
+    /// While it is not TOML, the last ones stay in effect. A new mistake is logged.
     pub(crate) fn config(&self) -> HooksConfig {
+        let _ = self.read();
+        lock(&self.in_effect).hooks.clone()
+    }
+
+    fn read(&self) -> Result<HooksConfig, String> {
         let mut in_effect = lock(&self.in_effect);
-        let now = Settings::load(&self.config_dir);
+        let now = Settings::load_and_keep(&self.config_dir, self.state_dir.as_deref());
         let problems = now.hook_problems();
         let broken = now.broken();
         if problems != in_effect.problems {
@@ -125,39 +177,53 @@ impl TurnHooks {
                 }
             }
         }
+        let refusal = now.refusal();
         if broken.is_none() {
             in_effect.hooks = now.config.hooks;
         }
         in_effect.problems = problems;
-        in_effect.hooks.clone()
+        match refusal {
+            Some(reason) => Err(reason),
+            None => Ok(in_effect.hooks.clone()),
+        }
+    }
+
+    /// What was wrong with the hooks, or with the whole file, when it was last read.
+    pub(crate) fn problems(&self) -> Vec<SettingsProblem> {
+        lock(&self.in_effect).problems.clone()
     }
 
     fn tell(
         &self,
         event: HookEvent,
-        payload: impl FnOnce(&Path) -> anyhow::Result<TurnPayload> + Send + 'static,
+        payload: impl FnOnce(&Path) -> anyhow::Result<Payload> + Send + 'static,
     ) {
         // Without a runtime the daemon is on its way out.
         let Ok(runtime) = Handle::try_current() else {
             return;
         };
         let hooks = self.clone();
+        let log = self.log.clone();
         let read = move || -> anyhow::Result<_> {
             let config = hooks.config();
-            if config.count_for(event) == 0 {
+            if config.commands_for(event).is_empty() {
                 return Ok(None);
             }
             Ok(Some((payload(&hooks.config_dir)?, config)))
         };
         let run = async move {
-            let warnings = match spawn_blocking(read).await {
-                Ok(Ok(Some((payload, config)))) => tell(&config, &payload).await,
+            let (payload, config) = match spawn_blocking(read).await {
+                Ok(Ok(Some(told))) => told,
                 Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(error)) => vec![format!("{error:#}")],
+                Ok(Err(error)) => {
+                    let event = event.as_str();
+                    tracing::warn!(event, %error, "the hooks could not be told");
+                    return;
+                }
             };
-            for warning in warnings {
-                tracing::warn!(event = event.as_str(), %warning, "hook failed");
-            }
+            let runs = ocean_hooks::run(&config, &payload).await.runs;
+            log.note(&payload.about, &runs);
+            runs.iter().for_each(warn);
         };
         self.running.spawn_on(run, &runtime);
     }
@@ -166,10 +232,83 @@ impl TurnHooks {
     /// `until_ms`. Its hooks run when the note is dropped.
     pub(crate) fn ended(&self, session: &Session, until_ms: i64) -> Option<Ended> {
         let outcome = outcome(session)?;
+        let duration_ms = duration_ms(session, until_ms)?;
+        let news = News::TurnEnd {
+            outcome,
+            duration_ms,
+        };
         Some(Ended {
             hooks: self.clone(),
-            payload: Some(payload(session, News::TurnEnd { outcome }, until_ms)?),
+            payload: Some(Payload::new(news, about(session))),
         })
+    }
+
+    /// Tell the `SessionEnd` hooks once nobody has used the chat of `about` for a
+    /// while.
+    fn idles(&self, about: About) {
+        let told = !lock(&self.in_effect)
+            .hooks
+            .commands_for(HookEvent::SessionEnd)
+            .is_empty();
+        let Some(runtime) = Handle::try_current().ok().filter(|_| told) else {
+            return;
+        };
+        let id = about.session_id.clone();
+        let reason = EndReason::Other;
+        let end = Payload::new(News::SessionEnd { reason }, about);
+        let ends_ms = ocean_protocol::now_ms() + millis(self.chat_idle);
+        lock(&self.idle).insert(id.clone(), IdleChat { ends_ms, end });
+
+        let hooks = self.clone();
+        runtime.spawn(async move {
+            while let Ok(left @ 1..) = u64::try_from(ends_ms - ocean_protocol::now_ms()) {
+                tokio::time::sleep(Duration::from_millis(left).min(LOOK)).await;
+            }
+            let ended = {
+                let mut idle = lock(&hooks.idle);
+                // A turn since then has a wait of its own.
+                let waited = idle.get(&id).is_some_and(|chat| chat.ends_ms == ends_ms);
+                waited.then(|| idle.remove(&id)).flatten()
+            };
+            if let Some(chat) = ended {
+                hooks.end(chat);
+            }
+        });
+    }
+
+    fn end(&self, chat: IdleChat) {
+        lock(&self.over).insert(chat.end.about.session_id.clone());
+        self.tell(HookEvent::SessionEnd, |_| Ok(chat.end));
+    }
+
+    /// Somebody uses this chat again. Says whether its end was still to come or to be
+    /// told.
+    pub(crate) fn goes_on(&self, id: SessionId) -> bool {
+        let Some(chat) = lock(&self.idle).remove(&id.to_string()) else {
+            return false;
+        };
+        if chat.ends_ms <= ocean_protocol::now_ms() {
+            self.end(chat);
+        }
+        true
+    }
+
+    /// Whether a chat has to start again. Without `known`, it can have ended before the
+    /// daemon started or without a hook to tell, and `last_ms`, when something was last
+    /// said in it, decides. It has to until [`Self::started`]: a turn can fail before a
+    /// model gets to know what the hooks say.
+    pub(crate) fn is_over(&self, id: SessionId, known: bool, last_ms: i64) -> bool {
+        let id = id.to_string();
+        let mut over = lock(&self.over);
+        if !known && ocean_protocol::now_ms() - last_ms >= millis(self.chat_idle) {
+            over.insert(id.clone());
+        }
+        over.contains(&id)
+    }
+
+    /// A turn starts in this chat, and its hooks have been told.
+    pub(crate) fn started(&self, id: SessionId) {
+        lock(&self.over).remove(&id.to_string());
     }
 
     pub(crate) fn notices(
@@ -196,18 +335,23 @@ impl TurnHooks {
     }
 }
 
+fn millis(time: Duration) -> i64 {
+    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) struct Ended {
     hooks: TurnHooks,
-    payload: Option<TurnPayload>,
+    payload: Option<Payload>,
 }
 
 impl Drop for Ended {
     fn drop(&mut self) {
         if let Some(payload) = self.payload.take() {
+            self.hooks.idles(payload.about.clone());
             self.hooks.tell(HookEvent::TurnEnd, |_| Ok(payload));
         }
     }
@@ -219,35 +363,43 @@ pub(crate) fn outcome(session: &Session) -> Option<Outcome> {
     if status == "failed" && session.last_turn_error.as_deref() == Some("cancelled") {
         return Some(Outcome::Cancelled);
     }
-    Outcome::ALL
-        .into_iter()
-        .find(|outcome| outcome.as_str() == status)
+    let mut outcomes = Outcome::ALL.iter().copied();
+    outcomes.find(|outcome| outcome.as_str() == status)
 }
 
-fn payload(session: &Session, news: News, until_ms: i64) -> Option<TurnPayload> {
+/// How long the latest turn of a session had run at `until_ms`.
+fn duration_ms(session: &Session, until_ms: i64) -> Option<u64> {
     let turn = session.durable_turn.as_ref()?;
-    let folder = [&turn.cwd, &session.cwd, &session.workspace_root];
+    Some(u64::try_from(until_ms - turn.started_ms).unwrap_or_default())
+}
+
+/// Where a session is, with its latest turn.
+pub(crate) fn about(session: &Session) -> About {
+    let turn = session.durable_turn.as_ref();
+    let folder = [
+        turn.and_then(|turn| turn.cwd.as_ref()),
+        session.cwd.as_ref(),
+        session.workspace_root.as_ref(),
+    ];
     let cwd = folder.into_iter().flatten().next().cloned();
     let cwd = cwd.unwrap_or_default();
     let messages = session::count_real_user_messages(&session.messages);
     let kind = classify_session(session.client_type.as_deref(), messages, &cwd).kind;
-    Some(TurnPayload {
-        version: PAYLOAD_VERSION,
-        news,
+    About {
         cwd,
         session_id: session.id.to_string(),
         session_title: session::session_display_title(session),
-        turn_id: turn.request_id.to_string(),
+        turn_id: turn.map_or_else(String::new, |turn| turn.request_id.to_string()),
         client_type: session.client_type.clone(),
         kind,
-        agent: turn.agent.clone(),
+        agent: turn.and_then(|turn| turn.agent.clone()),
         model: session
             .effective_model
             .as_ref()
             .unwrap_or(&session.model)
             .clone(),
-        duration_ms: u64::try_from(until_ms - turn.started_ms).unwrap_or_default(),
-    })
+        permission_mode: None,
+    }
 }
 
 /// Hears one turn, and tells the `Notification` hooks when it needs a person.
@@ -375,13 +527,18 @@ impl TurnNotices {
     }
 
     fn tell(&self, notification_type: Waiting) {
+        self.0.hooks.somebody_needed.send_replace(());
         let id = self.0.session_id;
-        let news = News::Notification { notification_type };
         let now = ocean_protocol::now_ms();
         self.0.hooks.tell(HookEvent::Notification, move |dir| {
-            session::load_resumable(dir, id)?
-                .and_then(|session| payload(&session, news, now))
-                .with_context(|| format!("session {id} has no turn"))
+            let session = session::load_resumable(dir, id)?;
+            let session = session.with_context(|| format!("session {id} is gone"))?;
+            let duration_ms = duration_ms(&session, now);
+            let news = News::Notification {
+                notification_type,
+                duration_ms: duration_ms.with_context(|| format!("session {id} has no turn"))?,
+            };
+            Ok(Payload::new(news, about(&session)))
         });
     }
 

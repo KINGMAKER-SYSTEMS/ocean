@@ -92,9 +92,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Slash command names are case-insensitive. The palette claims Tab only while
   a command matches the query; with no match Tab cycles focus as usual.
 - `/login <provider> [label]` keeps an omitted label on the provider's primary
-  credential and stores a valid optional label as a backup account. ChatGPT
-  plan OAuth does not accept backup labels; reject invalid requests before
-  starting the browser flow.
+  credential and stores a valid optional label as a backup account. Reject
+  invalid requests before starting the browser flow.
 - While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
   (passing the known active turn ID in `expected_turn_id`, and falling back to
   the follow-up queue before an active turn ID is known so a late request cannot
@@ -113,6 +112,27 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   refused or oversized steer goes back to the composer. Results for a session
   or binding generation the view no longer holds are dropped. Verify with
   `cargo test --locked -p ocean-tui steer`.
+- `/connect` (`shell/app/connect.rs`) lets a phone or laptop use Ocean, or after `m` lets
+  Ocean ask a machine (`For::Machine`), and `/devices`
+  (`shell/app/devices.rs`) lists and removes them. The daemon decides and its sentences
+  are shown as they are. Both ask in a card (`shell/app/card.rs`), and a key answers a
+  card only if the whole card is on the screen and the keyboard rested for a second since
+  it came up, so that held keys, pasted text and typing for the chat say nothing. Keep
+  new questions behind `Attention::counts`. The daemon never tells the number that a device shows; do
+  not ask for it. A card with a code looks every two seconds whether the code is still
+  its own, and Esc ends that code only. A daemon whose `/health` has no `web_app` is
+  too old, not one without the app. Verify with
+  `cargo test --locked -p ocean-tui -- connect devices` and
+  `cargo test --locked -p ocean-tui --test connect_terminal`, which runs the program in
+  a terminal of three sizes.
+- `/logout` (`shell/app/logout.rs`) lists the logins in the daemon's own file, asks once
+  in such a card and says whether the provider confirmed. A login of Codex, of Claude Code
+  or of the environment is named but not offered, because the daemon cannot end it.
+  Verify with `cargo test --locked -p ocean-tui -- logout`.
+- Requests that need the owner's key go through `DaemonClient::owner`
+  (`shell/client/owner.rs`): only to this computer, past proxies and redirects.
+  Turns and `/compact` go through `post_for_person` there, which adds the key as
+  proof of a person where it can and works without one.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
@@ -130,11 +150,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the project may have changed. An answer carries the id of its request, and one that
   the open overlay does not wait for is not shown in it. Verify with
   `cargo test --locked -p ocean-tui rewind`.
-- `/beam` is the cross-device half of that contract: it copies the same
-  `?session=<id>` URL and renders it as an inverted Unicode half-block QR in
-  the transcript (dark modules on a light field for dark terminals). Point
-  `OCEAN_SURFACE_URL` at the public surface (e.g.
-  `https://ocean.agentsworld.org`) so beams land on reachable URLs.
+- `/beam` opens `/connect`. Only with `OCEAN_SURFACE_URL`, the address of a web proxy
+  that other devices reach, does it copy the same `?session=<id>` URL there and render
+  it as an inverted Unicode half-block QR in the transcript (dark modules on a light
+  field for dark terminals).
 - `/cd <path>` is the runtime half of `--project` / `OCEAN_PROJECT`: it routes
   through the same `set_active_project` re-root the session rail already uses,
   so the turn cwd, file tree, graph, and `@` picker all follow. Relative paths
@@ -166,6 +185,20 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   of `ocean_protocol::Message::is_runtime_note`) never becomes a title, a counted
   message or a history row. A message that carries
   `ocean_core::CONTINUATION_MARKER` was not typed and does not count as one.
+- A chat that is opened, found again after a gap or read back page by page is
+  rebuilt by one function, `Story::of_session` (`shell/components/chat/story.rs`),
+  from the `window` of the daemon's answer, and looks like the live chat did: each
+  call and its result are one closed card, an edit has its change, and a line of
+  `ocean_agent_sdk::notices` is a `Turn::Aside`, live and later. Give a new kind of
+  turn a place in both. `shell/app/open_chat.rs` asks for the window and holds back
+  prompts until it is there. In a running chat the rows come first and the events
+  after them; a call that began before the newest saved result is not added again.
+  Only without an answer from the daemon is the text of the session file shown
+  (`load_transcript`), until the stream connects. The first line counts the messages
+  that are not loaded; PageUp and the wheel load them at the top.
+  Verify with `cargo test --locked -p ocean-tui -- story open_chat` and
+  `cargo test --locked -p ocean-tui --test open_chat_terminal`, which runs the program
+  in a terminal (`tests/terminal`).
 - `--session` (`resolve`) matches an id or its prefix against the names of the
   session files and reads only the files that match.
 - Those files are the daemon's own store: `sessions_dir()` is the daemon config
@@ -345,17 +378,34 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   that is no longer open is dropped. A typed goal goes into the prompt history,
   so ↑ brings back one the daemon refused. Verify
   `cargo test --locked -p ocean-tui goal`.
-- `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
+- `/extensions` shows the installed extensions in the panel of `/context`. Its words
+  and commands come from `ocean_core::extensions`; the web client shows the same.
+  ↑ and ↓ select one, and Enter copies its command. The panel sends one GET and
+  never a change. Tool servers are another thing and do not belong in it.
+- `/context`, `/diff`, `/spend`, `/rules` and `/lsp` open one read-only panel
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
-  panel is dropped. A number that the provider did not count carries `~`. Long
+  panel is dropped. `/rules` is the one that can change something: `y` trusts the
+  project whose skills it counts, with the owner's key. A number that the provider
+  did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/spend` (`src/shell/inspect/spend.rs`) answers twice: the sums at once, and the
+  limits when the daemon has asked the programs that know them. "Today" begins at
+  midnight here, so this client says when. What is not known is shown as `no price`
+  or `unknown`, never as zero. Verify `cargo test --locked -p ocean-tui spend`.
+- `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
+  and shows its text in the same panel. A command goes on when the panel is
+  closed, and its last line is also a notice. Add a command there, not here.
 - `/handoff [what is next]` has the daemon write a handover of the open session.
   In a chat without a session it puts a first message into the composer that
   continues from the workspace's newest handover, and does not send it. Verify
   `cargo test --locked -p ocean-tui hand`.
+- `/jobs` is a topic of the read-only panel (`inspect.rs`). `/jobs stop <n>` and `/stop`
+  where no turn runs send `Action::StopJobs`. Esc never stops a job: it can come a
+  moment after the turn has ended.
+  `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.
 - Every command in `slash.rs` works. Do not list one before it does.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped
@@ -504,13 +554,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   wholly on screen (`approval: 12 more lines above`).
   Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
-  its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
+  its viewport anchored when live content grows. Rows are counted in `usize`, and
+  only the lines in the window go to Ratatui, whose offset has 16 bits. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
   `SessionSyncSnapshot`, then restart the scoped SSE stream strictly after its
   `SessionEventFence`; never bridge compact with an independent raw-session GET.
   Binding, stream, operation, activity-probe, and local submission generations
   must reject A→B→A, finish-before-ack, and queued stale completions. Resuming a
-  session probes the same bounded `/sync` surface: an active-operation conflict
+  session probes the same `/sync` surface: an active-operation conflict
   latches the composer until authoritative `TurnFinished` or a fenced snapshot;
   an idle fenced snapshot replaces history. A busy turn-submit 409 is a typed UX
   state, never raw HTTP: remove only the tagged rejected optimistic user row,
@@ -579,18 +630,33 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   through the normal token-bound decision POST. Clear that authorization at
   request completion; a stale global display must never approve a new turn, and
   no mode releases a call that needs a person (`person_required`).
-- Approval cards (`shell/components/approval.rs`) show every field of the call,
-  cut to the panel's width so that each row keeps its bar. `Ctrl+Y`/`Ctrl+N` act
-  only on a card that the last frame showed: the first one on screen, marked `❯`
-  when several wait. With none in view the press scrolls to one. A frame that
-  hides or covers the transcript forgets the cards. A call that needs a person is
-  allowed only one second after all of its rows have been on screen: `Ctrl+Y`
-  brings unread rows into view, and a press inside that second starts it again,
-  because terminals send a held key as a run of presses. `press_approval` is the
-  only code that sends `by_person`.
+- Approval cards (`shell/components/approval.rs`) show `ocean_core::permission_card`:
+  what the call does, every field, an edit as a diff, then the answers. Rows are
+  cut to the panel's width so that each keeps its bar. `Ctrl+Y`, `Ctrl+R` (only
+  with `can_always_allow`) and `Ctrl+N` act only on a card that the last frame
+  showed: the first one on screen, marked `❯` when several wait. With none in view
+  the press scrolls to one. A frame that hides or covers the transcript forgets the
+  cards. A call is allowed only one second after all of its rows have been on
+  screen: a yes brings unread rows into view, and a press inside that second starts
+  it again, because terminals send a held key as a run of presses. `Ctrl+N` opens a
+  line for a sentence to the agent (`components/denial.rs`); its text never reaches
+  the composer. `press_approval` and `denial_key` are the only code that sends
+  `by_person`. The folder in the title is the one of the turn that asks
+  (`turn_folders`), known only when this terminal started it.
   A settled card shows `ocean_core::permission_answer`, which names the connected
   device that answered.
-  Verify: `cargo test --locked -p ocean-tui -- approval needs_a_person ctrl_y`.
+  Verify: `cargo test --locked -p ocean-tui -- approval allowed ctrl_ a_no_ a_card`
+  and `cargo test --locked -p ocean-tui --test approval_terminal`, which runs the
+  program in a terminal.
+- `shell/app/alerts.rs` calls somebody for a new question: a bell and, where
+  `TERM_PROGRAM` is known to show OSC 9, a desktop alert. It speaks once per
+  question, only for a turn that this terminal started and only while the terminal
+  reported that its window is not in front. `ocean_cli::call_for_permission` reads
+  `[alerts]` and stays quiet when a hook that runs `ocean notify` hears of the same
+  question on this computer; keep that the only place that decides who speaks. The
+  text is the title of the chat, never the call.
+  Verify: `cargo test --locked -p ocean-tui alerts` and
+  `cargo test --locked -p ocean-cli --test tell_me`.
 - Prefer clear status/error presentation over hidden failures (see
   `ModelRerouted` — resilience must never silently lie to the operator).
 - Keep the launch cwd as the active surface root; resuming a session must not overwrite it with a stored session root.
@@ -612,6 +678,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   horizontally, mouse-wheel scrolling stays independent until the next keyboard
   edit/navigation, and rendered text/cursor geometry share terminal sanitization
   plus Unicode cell widths.
+- The editor never writes over a file that somebody else changed
+  (`shell/editor/on_disk.rs`). A tab remembers size, time and hash of its file. Saving
+  writes a new file beside it, looks once more and renames; where the folder refuses that,
+  or the file has another owner, a second name, or an access list or other labels that the
+  new one cannot get, it writes in place. If the file is not the known one, it writes nothing and the tab asks (`shell/components/editor/question.rs`), by the
+  rules of the cards above, so that typing on answers nothing. A failure stays above the
+  text and the tab stays unsaved. The tab on the screen looks at its file once a second
+  and reloads it, unless it has changes of its own.
+  Verify with `cargo test --locked -p ocean-tui -- on_disk question` and
+  `cargo test --locked -p ocean-tui --test editor_terminal`.
 - Inline image rendering is local-only and PNG-native at the terminal boundary: descriptor-confine regular-file sources to the active Markdown/workspace base on Unix and fail closed on platforms without exact descriptor identity, accept only complete CRC- and decoder-validated byte/dimension-bounded local PNGs, snapshot them read-only into a private per-process 64-entry/64-MiB cache removed on exit, bound negative resolution attempts, and never decode data URIs, invoke converters, or fetch remote/embedded resources. Reserve stable logical rows, place only fully visible beds from the currently painted center, clear out-of-band Kitty pixels across scrolling/resize/overlay/viewer transitions, and preserve ratatui's real cursor around every placement. Unknown terminals, multiplexers, other formats, and remote/escaping paths keep a text fallback.
 - Coordinate API/event changes with `ocean-daemon` and `ocean-core`.
 - The model registry lives in `ocean-providers` (`known_models` + resolver
@@ -658,11 +734,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   outcome-unknown only while the TUI lacks acknowledgement. An authoritative
   failed `TurnFinished` is definitive, must never claim an unknown outcome, and
   must state that any completed tool checkpoints remain saved.
-- Turn submission uses a dedicated HTTP client with a 30-minute deadman timeout
-  and opens a fresh connection for each non-idempotent POST; do not reuse idle
+- Each submission has a `message_id` of its own, and `ocean_cli::once::send_by` sends
+  the same request again until the daemon answers, each time with what
+  `post_for_person` has put into it: the owner's key, for a daemon on this computer. When an answer comes so late that the
+  turn has ended, `TurnEndedUnheard` reads the session again, because no stream may
+  tell, unless the next message is already on its way. A daemon below level 5 of
+  `session_messages` would not resume the turn after a restart, so it gets the request
+  without the id and only once. For it, turn submission uses a dedicated HTTP client with a
+  30-minute deadman timeout
+  and opens a fresh connection for each POST; do not reuse idle
   keep-alive sockets whose server-side close can race the next acknowledgement.
-  Provider rounds own their runtime timeout. Retry/restore only definitely-unsent
-  connect failures or pre-execution 4xx rejection. HTTP 408 is a known executed
+  Provider rounds own their runtime timeout. Restore the prompt only after
+  definitely-unsent tries or a rejection. HTTP 408 is a known executed
   runtime failure in Ocean and must decode its normal response. On
   `TurnOutcomeUnknown`, never restore or replay the prompt because tools may
   have run; keep input latched and reconcile through the generation-scoped
@@ -736,7 +819,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
-  `editor` (which reveals files), or `open graph`. Startup never auto-resumes;
+  `editor` (which reveals files), or `open graph`. A letter or a paste closes it and
+  goes into the message box. Startup never auto-resumes;
   explicit `--session` remains direct opt-in. Resume is a nested picker
   (interactive sessions by default, `Ctrl+a` for every client, type-to-filter
   on title, cwd, and id prefix, global
@@ -801,7 +885,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Editor tab peek transition and git gutter loading: `cargo test -p ocean-tui commit_peek` and `cargo test -p ocean-tui load_git`.
 - File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
 - @-mention file index scan (gitignore, hidden files and directories excluded): `cargo test --locked -p ocean-tui mentions::`.
-- Kanban board replay, transcript-row clock choice (`BoardRow::from_message`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`.
+- Kanban board: `/board` takes the daemon's folded board (`DaemonClient::open_room_board`) and folds the live tail into it from `last_seq`; it never reads the room's transcript. The `room_access` frames of the tail bring the messages that a shared room refused; `R` sends the oldest again and `D` discards it. Replay, clock choice (`board_event`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`; the requests it makes: `cargo test --locked -p ocean-tui --bin ocean-tui a_board_opens`.
 - FLOW rail, its polls and what Enter opens: `cargo test --locked -p ocean-tui flow`.
 - Workflow node activity across all execution phases: `cargo test -p ocean-tui workflow_node_is_active`.
 - Repaint pacing (idle, busy, live shell, dictation, FLOW rail, polls): `cargo test --locked -p ocean-tui --bin ocean-tui repaint`.

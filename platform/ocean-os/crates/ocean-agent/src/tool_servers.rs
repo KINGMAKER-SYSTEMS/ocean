@@ -5,15 +5,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ocean_mcp::{McpServers, ServerStatus};
-use serde::Serialize;
+use ocean_mcp::{Logins, McpServers, ServerStatus};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::WebSearchConfig;
 use crate::{AgentRuntime, Settings, SettingsProblem};
 
 /// Every tool server and its state.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ToolServers {
     pub servers: Vec<ServerStatus>,
     /// Why they may not be those of `ocean.toml`, as the last turn found it.
@@ -36,11 +36,11 @@ impl ConfiguredServers {
     /// environment, or else from `tools.env`, read anew at each attempt.
     pub(crate) fn start(config_dir: &Path, settings: &Settings) -> Self {
         let env_dir = config_dir.to_owned();
-        let servers = McpServers::new(move |name| {
-            std::env::var(name)
-                .ok()
-                .or_else(|| crate::load_tools_env(&env_dir).remove(name))
-        });
+        let lookup = move |name: &str| {
+            let given = std::env::var(name).ok();
+            given.or_else(|| crate::load_tools_env(&env_dir).remove(name))
+        };
+        let servers = McpServers::new(lookup, Logins::in_dir(config_dir));
         let configured = Self {
             config_dir: config_dir.to_owned(),
             state_dir: settings.state_dir.clone(),
@@ -115,6 +115,13 @@ fn problems_of(settings: &Settings) -> Vec<SettingsProblem> {
         .collect()
 }
 
+/// Those of the variables that have no value in `tools.env`.
+pub fn without_value<'a>(config_dir: &Path, mut variables: Vec<&'a str>) -> Vec<&'a str> {
+    let values = crate::load_tools_env(config_dir);
+    variables.retain(|name| values.get(*name).is_none_or(String::is_empty));
+    variables
+}
+
 impl AgentRuntime {
     /// Get the tool servers ready for a turn, unless `cancel` stops it. `named`
     /// are the tools its agent asks for by name: the turn waits until their
@@ -150,6 +157,14 @@ impl AgentRuntime {
         unlisted.cloned().collect()
     }
 
+    /// The tool servers after a look at `ocean.toml`, for what the owner asks of
+    /// them. None if this runtime connects to none.
+    pub fn current_tool_servers(&self) -> Option<Arc<McpServers>> {
+        let configured = self.tool_servers.as_ref()?;
+        configured.follow();
+        Some(configured.provider())
+    }
+
     /// The tool servers in use and their states.
     pub fn tool_servers(&self) -> ToolServers {
         self.tool_servers
@@ -161,17 +176,27 @@ impl AgentRuntime {
             .unwrap_or_default()
     }
 
-    /// What of `ocean.toml` is not in effect. The tool servers follow the file,
-    /// and everything else is as it was at the start.
+    /// What of `ocean.toml` is not in effect. The tool servers and the hooks follow
+    /// the file, and everything else is as it was at the start.
     pub fn settings_problems(&self) -> Vec<SettingsProblem> {
-        let at_start = self.settings.problems.iter().cloned();
-        let Some(configured) = &self.tool_servers else {
-            return at_start.collect();
-        };
-        let now = configured.problems().into_iter();
-        at_start
-            .filter(|problem| !problem.is_about_tool_servers())
-            .chain(now.filter(SettingsProblem::is_about_tool_servers))
-            .collect()
+        let mut problems = self.settings.problems.clone();
+        let hooks = self.turn_hooks.problems();
+        // Whether turns start depends on the file as it is now.
+        problems.retain(|problem| !problem.is_about_hooks() || hooks.contains(problem));
+        for problem in &mut problems {
+            problem.refuses_turns &= hooks.contains(problem);
+        }
+        for problem in hooks {
+            let new = problem.is_about_hooks() || problem.refuses_turns;
+            if new && !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+        if let Some(configured) = &self.tool_servers {
+            problems.retain(|problem| !problem.is_about_tool_servers());
+            let now = configured.problems().into_iter();
+            problems.extend(now.filter(SettingsProblem::is_about_tool_servers));
+        }
+        problems
     }
 }

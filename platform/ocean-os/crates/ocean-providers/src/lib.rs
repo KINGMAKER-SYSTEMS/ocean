@@ -5,37 +5,40 @@
 //! resolved config into legacy runtime structs at the edge.
 
 mod auth_file;
+mod codex_token;
+mod health;
 mod login_hub;
 mod model_list;
 mod models;
 mod native_claude;
 mod native_cli;
 mod operator_key;
+mod usage;
 pub use login_hub::{
     parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
 };
-mod refusals;
 
 #[cfg(unix)]
 pub use operator_key::validate_operator_key_file;
-pub use operator_key::{is_loopback_url, read_operator_key, OPERATOR_KEY_FILE};
+pub use operator_key::{is_loopback_url, operator_key_for, read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
+pub use codex_token::codex_claim;
 pub use model_list::{token_count, ListedModel};
 pub use models::{
-    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PromptCache,
-    ThinkingLevel, ThinkingLevels,
+    model_facts, named_model_facts, undated, LongPrompt, ModelFacts, Price, PriceSource,
+    PromptCache, ThinkingLevel, ThinkingLevels,
 };
 use models::{named_model, NAMED_MODELS};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
-    antigravity_models, native_cli_executable, native_cli_status, split_antigravity_effort,
-    NativeCliStatus,
+    antigravity_models, native_cli_executable, native_cli_executable_with, native_cli_status,
+    split_antigravity_effort, NativeCliStatus,
 };
+pub use usage::{list_cost, login, PriceChange};
 
-pub use refusals::{
-    account_key, RefusalAccount, RefusalObservation, RefusalProjection, RefusalStore,
-    UnreadyDetails, UnreadyReason, MAX_REFUSAL_TTL,
+pub use health::{
+    HealthStore, HealthTable, LoginKey, Refusal, RefusalObservation, UnreadyDetails, UnreadyReason,
 };
 
 use std::{
@@ -118,6 +121,11 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
+    /// Whether a vendor's own program runs the turn.
+    pub fn is_native_cli(&self) -> bool {
+        matches!(self, Self::Grok | Self::Cursor | Self::Antigravity)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::DeepSeek => "deepseek",
@@ -858,7 +866,9 @@ pub fn discovered_model_routes(
     discovered: &[DiscoveredLocalModels],
 ) -> Vec<ModelRoute> {
     let mut rows = configured_discovered_routes(env, discovered);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut [], &mut rows);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut [], &mut rows);
     rows
 }
 
@@ -911,7 +921,9 @@ pub fn discovered_ready_models(
     discovered: &[DiscoveredLocalModels],
 ) -> Vec<ReadyModel> {
     let mut rows = configured_discovered_models(env, discovered);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut rows, &mut []);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut rows, &mut []);
     rows
 }
 
@@ -1284,10 +1296,14 @@ impl ProviderConfig {
 
     /// Readiness for status displays. Turns use configuration-only readiness
     /// so explicit requests can re-prove availability.
-    pub fn readiness_with_refusals(&self, refusals: &RefusalProjection) -> ProviderReadiness {
+    pub fn readiness_with_health(
+        &self,
+        env: &ProviderEnv,
+        health: &HealthTable,
+    ) -> ProviderReadiness {
         let mut readiness = self.readiness();
         if readiness.ok {
-            if let Some(details) = refusals.for_config(self) {
+            if let Some(details) = health.for_config(env, self) {
                 readiness.ok = false;
                 readiness.unready = details;
             }
@@ -1303,10 +1319,7 @@ fn provider_readiness(
     let credential_present = config.credential.is_some();
     let credential_source = config.credential.as_ref().map(|cred| cred.source.clone());
     let credential_kind = config.credential.as_ref().map(|cred| cred.kind.clone());
-    let native = matches!(
-        config.selection.provider,
-        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity
-    );
+    let native = config.selection.provider.is_native_cli();
     let ok = if let Some(hub) = &config.hub {
         credential_present && login_hub::healthy(&hub.base_url)
     } else if native {
@@ -1329,6 +1342,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit {
             provider: config.selection.provider.as_str().to_string(),
         })
+    } else if native_status == NativeCliStatus::NoAnswer {
+        Some(ProviderConfigError::NativeCliNoAnswer {
+            provider: config.selection.provider.as_str().to_string(),
+        })
     } else if native {
         Some(ProviderConfigError::NativeCliUnavailable {
             provider: config.selection.provider.as_str().to_string(),
@@ -1346,9 +1363,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliOutOfCredit { .. }) => {
             UnreadyReason::QuotaExhausted.into()
         }
-        Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
-            UnreadyReason::CliUnavailable.into()
-        }
+        Some(
+            ProviderConfigError::NativeCliUnavailable { .. }
+            | ProviderConfigError::NativeCliNoAnswer { .. },
+        ) => UnreadyReason::CliUnavailable.into(),
         Some(ProviderConfigError::LoginHubUnavailable { .. }) => {
             UnreadyReason::LoginHubUnavailable.into()
         }
@@ -1413,6 +1431,10 @@ pub enum ProviderConfigError {
     NativeCliUnavailable {
         provider: String,
     },
+    /// Its program did not say in time who is signed in, so a turn may try it.
+    NativeCliNoAnswer {
+        provider: String,
+    },
     NativeCliUnauthenticated {
         provider: String,
     },
@@ -1450,6 +1472,12 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::NativeCliUnavailable { provider } => {
                 write!(f, "native {provider} CLI executable is unavailable")
+            }
+            Self::NativeCliNoAnswer { provider } => {
+                write!(
+                    f,
+                    "native {provider} CLI did not say in time who is signed in"
+                )
             }
             Self::NativeCliUnauthenticated { provider } => {
                 write!(f, "native {provider} CLI is not signed in")
@@ -1658,14 +1686,8 @@ pub fn resolve_provider_config(env: &ProviderEnv) -> Result<ProviderConfig, Prov
 // Provider fallback / failover (OCEAN-275)
 // ---------------------------------------------------------------------------
 //
-// Readiness already tells us whether *the selected* provider can serve a turn,
-// but a degraded/credential-missing primary used to just fail the turn — nothing
-// routed to a ready alternate. This block resolves an ordered list of ready
-// *alternate* providers so a caller (the agent layer) can fail over at SELECTION
-// time, and on a connect-failure before any output streamed. It deliberately
-// does NOT decide *when* to fail over (that's the agent layer, which owns the
-// turn lifecycle and the mid-stream-safety boundary); it only answers "given the
-// environment, what ready providers could serve this request, in what order?".
+// Which route a turn goes on with when the one it asked for cannot serve it. The
+// agent layer decides when that is; this block only names the routes.
 
 /// Env var holding the ordered fallback list (OCEAN-275), comma-separated model
 /// aliases — e.g. `claude-sonnet-5-6,gpt-6-astra,deepseek-v4-pro`. Each alias is
@@ -1680,11 +1702,11 @@ pub const ENV_PROVIDER_FALLBACK: &str = "OCEAN_PROVIDER_FALLBACK";
 /// Default cross-provider fallback order when [`ENV_PROVIDER_FALLBACK`] is unset.
 ///
 /// One representative model alias per real, credential-backed provider, ordered
-/// most- to least-capable. Only the entries whose credential is actually present
-/// in the environment survive [`fallback_candidates`]; the rest are silently
-/// unavailable. `Fake` is intentionally excluded — failing a production turn over
-/// to a canned echo would hide an outage rather than route around it (an operator
-/// who wants that can still list `fake` explicitly in the env override).
+/// most- to least-capable. Nobody chose these, so one is used only when its login
+/// has answered a turn with that model before. `Fake` is intentionally excluded:
+/// failing a production turn over to a canned echo would hide an outage rather
+/// than route around it (an operator who wants that can still list `fake`
+/// explicitly in the env override).
 ///
 /// Each entry must be a model the provider's subscription route still serves:
 /// a failover to a retired id turns an outage into a second, misleading error
@@ -1699,135 +1721,146 @@ pub const DEFAULT_FALLBACK_ORDER: &[&str] = &[
     "MiniMax-M3.1-Flash", // minimax
 ];
 
-/// Parse the configured fallback order into a list of model aliases.
-///
-/// Returns the [`ENV_PROVIDER_FALLBACK`] entries (trimmed, empties dropped) when
-/// set and non-empty, otherwise [`DEFAULT_FALLBACK_ORDER`]. A set-but-blank value
-/// (e.g. `OCEAN_PROVIDER_FALLBACK=""` or all-commas) falls back to the default
-/// rather than yielding an empty list, so an exported-but-empty var can never
-/// silently disable failover.
+/// The [`ENV_PROVIDER_FALLBACK`] entries, trimmed and without empty ones. `None`
+/// for a value that is unset or holds no entry, so an exported-but-empty var can
+/// never silently disable failover.
+fn listed_fallbacks(env: &ProviderEnv) -> Option<Vec<String>> {
+    let entries = env.get(ENV_PROVIDER_FALLBACK)?.split(',').map(str::trim);
+    let listed: Vec<String> = entries
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!listed.is_empty()).then_some(listed)
+}
+
+/// What the person listed, otherwise [`DEFAULT_FALLBACK_ORDER`].
 fn fallback_order(env: &ProviderEnv) -> Vec<String> {
-    if let Some(raw) = env.get(ENV_PROVIDER_FALLBACK) {
-        let parsed: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
-    DEFAULT_FALLBACK_ORDER
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
-}
-
-/// Whether a failed primary may use a Claude subscription fallback, even if
-/// its renewable login is currently expired. Shares the normal fallback policy.
-pub fn has_claude_fallback(env: &ProviderEnv, primary: &ModelSelection) -> bool {
-    has_claude_fallback_matching(env, primary, |_| true)
-}
-
-/// Check for a renewable Claude fallback that the turn permits. A Claude
-/// primary and any local route (see [`is_local_selection`]) never has one.
-pub fn has_claude_fallback_matching(
-    env: &ProviderEnv,
-    primary: &ModelSelection,
-    permits: impl Fn(&ModelSelection) -> bool,
-) -> bool {
-    if primary.provider == ProviderId::ClaudeCode || is_local_selection(primary) {
-        return false;
-    }
-    fallback_order(env).iter().any(|alias| {
-        let mut probe = env.clone();
-        probe.vars.remove("OCEAN_PROVIDER");
-        probe.vars.insert("OCEAN_MODEL".into(), alias.clone());
-        resolve_model_selection(&probe)
-            .is_ok_and(|c| c.provider == ProviderId::ClaudeCode && permits(&c))
+    listed_fallbacks(env).unwrap_or_else(|| {
+        let default = DEFAULT_FALLBACK_ORDER.iter();
+        default.map(|alias| alias.to_string()).collect()
     })
 }
 
-/// Resolve the ordered list of **ready alternate** provider configs for failover.
-///
-/// Walks the configured [`fallback_order`], resolving each model alias against the
-/// same `env` snapshot the primary used (so credentials line up), and keeps only
-/// configs that are *ready* (`readiness().ok` — credential present, or the
-/// provider needs none). The result is:
-/// - deduped by [`ProviderId`] (first ready alias per provider wins), since two
-///   aliases on the same degraded provider are not independent failover targets;
-/// - excludes `exclude_provider` (the primary), so we never "fail over" to the
-///   same provider that just failed.
-///
-/// An alias that doesn't resolve (unknown model, missing base url) is skipped — a
-/// bad fallback entry must not break the turn (the agent layer logs the overall
-/// failover decision; this crate stays dependency-light and silent). The returned
-/// vec is in priority order; an empty vec means "no ready alternate exists".
-pub fn fallback_candidates(
-    env: &ProviderEnv,
-    exclude_provider: &ProviderId,
-) -> Vec<ProviderConfig> {
-    fallback_candidates_matching(env, exclude_provider, false, |_| true)
+/// `env` with `alias` as the selected model. An `OCEAN_PROVIDER` pin is meant for
+/// the primary and would force every alias onto its provider.
+fn select_alias(env: &ProviderEnv, alias: &str) -> ProviderEnv {
+    let mut env = env.clone();
+    env.vars.remove("OCEAN_PROVIDER");
+    env.vars.insert("OCEAN_MODEL".into(), alias.into());
+    env
 }
 
-fn fallback_candidates_matching(
+/// The providers that [`turn_fallback_candidates`] may name, also those whose
+/// login has expired: a renewal can bring it back.
+pub fn stand_in_providers(
     env: &ProviderEnv,
-    exclude_provider: &ProviderId,
-    hub_unavailable: bool,
+    tried: &[ProviderConfig],
+    chat_route: Option<&str>,
     permits: impl Fn(&ModelSelection) -> bool,
-) -> Vec<ProviderConfig> {
-    // An unavailable local service must never send its session history to a hosted model.
-    if matches!(
-        exclude_provider,
-        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
-    ) {
-        return Vec::new();
-    }
-    let refusals = RefusalProjection::for_env(env);
-    let mut out: Vec<ProviderConfig> = Vec::new();
-    let order = fallback_order(env);
-    let additional_local_logins = hub_unavailable
-        .then(|| model_routes().into_iter().map(|route| route.id))
-        .into_iter()
-        .flatten();
-    for (alias, require_credential) in order
-        .into_iter()
-        .map(|alias| (alias, false))
-        .chain(additional_local_logins.map(|alias| (alias, true)))
+) -> Vec<ProviderId> {
+    let mut providers = Vec::new();
+    if tried
+        .first()
+        .is_none_or(|asked| is_local_selection(&asked.selection))
     {
-        // Resolve this alias as if it were the selected model: same env, so the
-        // OCEAN_MODEL override is the only thing that changes.
-        let mut alias_env = env.clone();
-        alias_env
-            .vars
-            .insert("OCEAN_MODEL".to_string(), alias.clone());
-        // A fallback alias must route purely on the alias itself, not inherit an
-        // OCEAN_PROVIDER pin meant for the primary (which would force every
-        // candidate onto the same provider and defeat failover).
-        alias_env.vars.remove("OCEAN_PROVIDER");
-        let Ok(config) = resolve_provider_config(&alias_env) else {
-            // Unknown model / missing base url for this entry — skip it.
+        return providers;
+    }
+    let mut routes = fallback_order(env);
+    routes.extend(chat_route.map(str::to_string));
+    routes.extend(HealthStore::for_env(env).table().proven_routes());
+    for alias in routes {
+        let Ok(route) = resolve_model_selection(&select_alias(env, &alias)) else {
             continue;
         };
-        let provider = config.selection.provider.clone();
-        if &provider == exclude_provider
-            || (hub_unavailable && config.hub.is_some())
-            || (require_credential && config.credential.is_none())
-            || out.iter().any(|c| c.selection.provider == provider)
-            || !permits(&config.selection)
-        {
-            continue;
+        let asked = tried
+            .iter()
+            .any(|it| it.selection.provider == route.provider);
+        if !asked && !providers.contains(&route.provider) && permits(&route) {
+            providers.push(route.provider);
         }
-        if !config.readiness_with_refusals(&refusals).ok {
-            // Not ready (e.g. its own credential is missing) — not a usable
-            // failover target right now. Skip silently; this is the common,
-            // expected case for providers the operator hasn't configured.
-            continue;
-        }
-        out.push(config);
     }
-    out
+    providers
+}
+
+/// The ready routes that a turn can go on with when none of `tried` can serve it,
+/// best first and one per provider. `tried` starts with the route that the turn
+/// asked for, and a provider in it is not named again.
+///
+/// First comes `chat_route`, on which this chat last finished a turn, then the
+/// route that last answered in any chat, then [`fallback_order`]. A route that has
+/// never answered a turn with this person's login is used only when they listed it, in
+/// [`ENV_PROVIDER_FALLBACK`] or, with `named`, one by one in what `permits` allows.
+///
+/// A local or mesh route gets only the other local routes in
+/// [`ENV_LOCAL_FALLBACK`]: a local service that is down must never send its
+/// session history to a hosted model. A native CLI runs its own agent, which
+/// cannot go on with this turn, so it is never named.
+///
+/// An alias that does not resolve is skipped: a bad entry must not break the turn.
+pub fn turn_fallback_candidates(
+    env: &ProviderEnv,
+    tried: &[ProviderConfig],
+    chat_route: Option<&str>,
+    named: bool,
+    permits: impl Fn(&ModelSelection) -> bool,
+) -> Vec<ProviderConfig> {
+    let Some(asked) = tried.first() else {
+        return Vec::new();
+    };
+    if is_local_selection(&asked.selection) {
+        return local_fallback_candidates(env, tried, permits);
+    }
+    // A login hub that is down takes all its logins with it. Then those of this
+    // machine step in, although no turn has needed them so far.
+    let hub_down = tried
+        .iter()
+        .any(|route| route.hub.is_some() && !route.readiness().ok);
+    let health = HealthStore::for_env(env).table();
+    let usable = |alias: &String| {
+        let config = resolve_provider_config(&select_alias(env, alias)).ok()?;
+        let provider = &config.selection.provider;
+        let usable = !provider.is_native_cli()
+            && !tried.iter().any(|it| it.selection.provider == *provider)
+            && !(hub_down && config.hub.is_some())
+            && permits(&config.selection)
+            && config.readiness_with_health(env, &health).ok;
+        usable.then_some(config)
+    };
+    let configured: Vec<_> = fallback_order(env).iter().filter_map(usable).collect();
+    let listed = listed_fallbacks(env).is_some();
+    let allowed = |route: &ProviderConfig| {
+        named
+            || (listed && configured.iter().any(|it| it.selection == route.selection))
+            || (hub_down && route.credential.is_some())
+            || health.proven(env, route)
+    };
+    let last_good = health
+        .proven_routes()
+        .iter()
+        .filter_map(usable)
+        .find(|route| health.proven(env, route));
+    let local_logins: Vec<_> = hub_down
+        .then(|| model_routes().into_iter().map(|route| route.id))
+        .into_iter()
+        .flatten()
+        .filter_map(|alias| usable(&alias).filter(|route| route.credential.is_some()))
+        .collect();
+
+    let mut routes: Vec<ProviderConfig> = Vec::new();
+    for route in chat_route
+        .and_then(|alias| usable(&alias.to_string()))
+        .into_iter()
+        .chain(last_good)
+        .chain(configured.iter().cloned())
+        .chain(local_logins)
+        .filter(allowed)
+    {
+        let provider = &route.selection.provider;
+        if routes.iter().all(|it| it.selection.provider != *provider) {
+            routes.push(route);
+        }
+    }
+    routes
 }
 
 /// Env var holding local routes a failed local route falls back to, in order,
@@ -1899,82 +1932,34 @@ pub fn is_local_selection(selection: &ModelSelection) -> bool {
     is_local_route(selection.provider.as_str(), &selection.base_url)
 }
 
-/// [`fallback_candidates`] for the route that failed. A local or mesh route
-/// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
-/// route, never a hosted model); every other route keeps the hosted policy.
-pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
-    fallback_candidates_for_matching(env, failed, |_| true)
-}
-
-/// Filter routes before deduplication so an earlier disallowed model cannot
-/// hide an allowed model from the same alternate provider.
-pub fn fallback_candidates_for_matching(
+/// The routes in [`ENV_LOCAL_FALLBACK`] that are ready and not in `tried`.
+fn local_fallback_candidates(
     env: &ProviderEnv,
-    failed: &ModelSelection,
+    tried: &[ProviderConfig],
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
-    if !is_local_selection(failed) {
-        return fallback_candidates_matching(env, &failed.provider, false, permits);
-    }
-    let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
-        return Vec::new();
+    let same_route = |a: &ModelSelection, b: &ModelSelection| {
+        a.provider == b.provider
+            && a.model == b.model
+            && (a.provider != ProviderId::OpenAiCompatible || a.base_url == b.base_url)
     };
     let mut out: Vec<ProviderConfig> = Vec::new();
-    for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let mut alias_env = env.clone();
-        alias_env
-            .vars
-            .insert("OCEAN_MODEL".to_string(), alias.to_string());
-        alias_env.vars.remove("OCEAN_PROVIDER");
-        let Ok(config) = resolve_provider_config(&alias_env) else {
+    let listed = env.get(ENV_LOCAL_FALLBACK).unwrap_or_default().split(',');
+    for alias in listed.map(str::trim).filter(|alias| !alias.is_empty()) {
+        let Ok(config) = resolve_provider_config(&select_alias(env, alias)) else {
             continue;
         };
         let selection = &config.selection;
-        if !is_local_selection(selection)
-            || !permits(selection)
-            || (selection.provider == failed.provider
-                && selection.model == failed.model
-                && (selection.provider != ProviderId::OpenAiCompatible
-                    || selection.base_url == failed.base_url))
-            || !config.readiness().ok
-            || out.iter().any(|c| c.selection == *selection)
+        if is_local_selection(selection)
+            && permits(selection)
+            && !tried.iter().any(|it| same_route(&it.selection, selection))
+            && config.readiness().ok
+            && !out.iter().any(|it| it.selection == *selection)
         {
-            continue;
+            out.push(config);
         }
-        out.push(config);
     }
     out
-}
-
-/// Resolve fallbacks for a turn, widening the search to other local logins
-/// if the selected hub cannot serve it. Per-agent policy still filters routes.
-pub fn turn_fallback_candidates(
-    env: &ProviderEnv,
-    failed: &ProviderConfig,
-    permits: impl Fn(&ModelSelection) -> bool,
-) -> Vec<ProviderConfig> {
-    // A local route never widens to hosted logins, whatever hub it has.
-    if failed.hub.is_some() && !failed.readiness().ok && !is_local_selection(&failed.selection) {
-        fallback_candidates_matching(env, &failed.selection.provider, true, permits)
-    } else {
-        fallback_candidates_for_matching(env, &failed.selection, permits)
-    }
-}
-
-/// Resolve the single best ready alternate provider for failover, or `None` when
-/// every configured fallback is unavailable.
-///
-/// Thin convenience over [`fallback_candidates`] returning just the first (
-/// highest-priority) ready alternate. The agent layer uses this both at
-/// selection time (primary not ready) and after a connect-failure (primary
-/// returned an availability error before streaming any output).
-pub fn resolve_fallback_config(
-    env: &ProviderEnv,
-    exclude_provider: &ProviderId,
-) -> Option<ProviderConfig> {
-    fallback_candidates(env, exclude_provider)
-        .into_iter()
-        .next()
 }
 
 // ---------------------------------------------------------------------------
@@ -2532,7 +2517,9 @@ pub struct ReadyModel {
 /// right now", which is what a model picker needs.
 pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
     let mut rows = configured_models(env);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut rows, &mut []);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut rows, &mut []);
     rows
 }
 
@@ -2741,7 +2728,9 @@ fn mesh_catalog_model(spec: &str) -> Option<KnownModel> {
 
 pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
     let mut rows = configured_routes(env);
-    RefusalProjection::for_env(env).apply_catalog(env, &mut [], &mut rows);
+    HealthStore::for_env(env)
+        .table()
+        .apply_catalog(env, &mut [], &mut rows);
     rows
 }
 
@@ -4791,6 +4780,56 @@ mod tests {
         );
     }
 
+    /// The routes after `failed`, when nothing says that a chat used one before.
+    fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
+        let failed = ProviderConfig {
+            selection: failed.clone(),
+            credential: None,
+            hub: None,
+            account_id: None,
+        };
+        turn_fallback_candidates(env, &[failed], None, false, |_| true)
+    }
+
+    fn fallback_candidates(env: &ProviderEnv, failed: &ProviderId) -> Vec<ProviderConfig> {
+        let failed = ModelSelection {
+            provider: failed.clone(),
+            model: "failed".into(),
+            base_url: "https://api.example.com/v1".into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        fallback_candidates_for(env, &failed)
+    }
+
+    /// Notes that the login of `route` answered a turn with it at `now`.
+    fn answered(env: &ProviderEnv, route: &str, now: i64) {
+        let route = resolve_provider_config(&select_alias(env, route)).unwrap();
+        let login = LoginKey::new(
+            &route.selection.provider,
+            &route.credential.as_ref().unwrap().secret,
+        );
+        HealthStore::for_env(env)
+            .succeeded(&login, &route.selection.model, now)
+            .unwrap();
+    }
+
+    /// The routes that follow `tried`, as `provider/model`.
+    fn next_routes(env: &ProviderEnv, tried: &[&str], chat_route: Option<&str>) -> Vec<String> {
+        let tried: Vec<_> = tried
+            .iter()
+            .map(|route| resolve_provider_config(&select_alias(env, route)).unwrap())
+            .collect();
+        turn_fallback_candidates(env, &tried, chat_route, false, |_| true)
+            .iter()
+            .map(|it| format!("{}/{}", it.selection.provider.as_str(), it.selection.model))
+            .collect()
+    }
+
+    fn resolve_fallback_config(env: &ProviderEnv, failed: &ProviderId) -> Option<ProviderConfig> {
+        fallback_candidates(env, failed).into_iter().next()
+    }
+
     #[test]
     fn a_mesh_session_never_falls_back_to_a_hosted_model() {
         let env = mesh_env(&[
@@ -4981,14 +5020,20 @@ mod tests {
             ("XAI_API_KEY", "local-xai-key"),
         ]);
         let failed = resolve_provider_config(&env).unwrap();
-        assert!(turn_fallback_candidates(&env, &failed, |_| true).is_empty());
+        assert!(
+            turn_fallback_candidates(&env, std::slice::from_ref(&failed), None, false, |_| true)
+                .is_empty()
+        );
         let listed = own_server_env(&[
             (LOGIN_HUB_URL_ENV, "http://127.0.0.1:9"),
             (LOGIN_HUB_KEY_ENV, "operator-test-key"),
             ("XAI_API_KEY", "local-xai-key"),
             (ENV_LOCAL_FALLBACK, "ollama/z, xai/grok-4"),
         ]);
-        let routes: Vec<_> = turn_fallback_candidates(&listed, &failed, |_| true)
+        let routes: Vec<_> =
+            turn_fallback_candidates(&listed, std::slice::from_ref(&failed), None, false, |_| {
+                true
+            })
             .into_iter()
             .map(|c| c.selection.provider)
             .collect();
@@ -5779,25 +5824,19 @@ mod tests {
         baseline.iter().for_each(assert_ready);
         assert_eq!(fallback(&env), ["glm-5.4", "deepseek-flash"]);
 
-        let store = RefusalStore::in_config_dir(dir.path());
+        let store = HealthStore::in_config_dir(dir.path());
         let config = resolve_provider_config(&env).unwrap();
-        let account = account_key(
+        let login = LoginKey::new(
             &ProviderId::Glm,
-            config.credential.as_ref().map(|c| &c.secret),
+            &config.credential.as_ref().unwrap().secret,
         );
         let now = unix_epoch_secs();
         let write = |model, expiry| {
-            store
-                .record(
-                    &account,
-                    model,
-                    Some(RefusalObservation {
-                        reason: UnreadyReason::NoBalance,
-                        ready_again_at: Some(expiry),
-                    }),
-                    now,
-                )
-                .unwrap()
+            let seen = RefusalObservation {
+                reason: UnreadyReason::NoBalance,
+                ready_again_at: Some(expiry),
+            };
+            store.refused(&login, model, seen, now).unwrap()
         };
         write(None, now + 60);
         for row in catalog(&env) {
@@ -5806,7 +5845,7 @@ mod tests {
             assert_eq!(row["ready_again_at"], now + 60);
         }
         assert!(config.readiness().ok);
-        assert!(!config.readiness_with_refusals(&store.projection()).ok);
+        assert!(!config.readiness_with_health(&env, &store.table()).ok);
         assert_eq!(fallback(&env), ["deepseek-flash"]);
 
         env.vars
@@ -5814,7 +5853,7 @@ mod tests {
         assert_eq!(catalog(&env), baseline);
         env.vars.insert("OCEAN_GLM_API_KEY".into(), "first".into());
 
-        store.record(&account, None, None, now).unwrap();
+        store.succeeded(&login, "glm-5.3", now).unwrap();
         assert_eq!(catalog(&env), baseline);
         write(Some("glm-5.4"), now + 60);
         for row in catalog(&env) {
@@ -5828,34 +5867,111 @@ mod tests {
         assert_eq!(fallback(&env), ["glm-5.3", "deepseek-flash"]);
         write(Some("glm-5.4"), now);
         assert_eq!(catalog(&env), baseline);
+        store.succeeded(&login, "glm-5.4", now + 1).unwrap();
         assert_eq!(fallback(&env), ["glm-5.4", "deepseek-flash"]);
     }
 
     // ---- Fallback / failover (OCEAN-275) ----------------------------------
 
+    /// The chat's own last route goes first, then the last good one of all chats,
+    /// then the list, and no provider that this turn has tried.
     #[test]
-    fn fallback_picks_a_ready_alternate_when_primary_provider_is_degraded() {
-        // Primary = deepseek (its key is intentionally absent → degraded), but a
-        // Claude Code OAuth bearer IS present. The default order leads with
-        // claude-sonnet-5 (now ClaudeCode), so the first ready alternate must be
-        // ClaudeCode.
-        let e = env(&[
-            ("OCEAN_MODEL", "deepseek-v4-pro"),
-            ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
+    fn a_turn_goes_on_with_what_worked_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = env(&[
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
+            ("OPENAI_API_KEY", "openai"),
+            ("DEEPSEEK_API_KEY", "deepseek"),
+            ("OCEAN_GLM_API_KEY", "glm"),
+            ("GEMINI_API_KEY", "google"),
         ]);
-        let alt = resolve_fallback_config(&e, &ProviderId::DeepSeek)
-            .expect("a ready claude-code alternate should be found");
-        assert_eq!(alt.selection.provider, ProviderId::ClaudeCode);
-        assert!(alt.readiness().ok);
-        assert!(alt.credential.is_some());
+        let now = unix_epoch_secs();
+        // Nobody listed a route and none has answered yet.
+        let asked = "deepseek/deepseek-v4-pro";
+        assert_eq!(next_routes(&env, &[asked], None), [""; 0]);
+
+        answered(&env, "gemini-4-hydrogen", now - 300);
+        answered(&env, "glm/glm-5.3", now - 200);
+        answered(&env, "glm/glm-5.4", now - 100);
+        answered(&env, asked, now);
+        let (glm, google) = ("glm/glm-5.4", "google/gemini-4-hydrogen");
+        assert_eq!(next_routes(&env, &[asked], None), [glm, google]);
+        assert_eq!(next_routes(&env, &[asked], Some(google)), [google, glm]);
+        assert_eq!(next_routes(&env, &[asked, glm], None), [google]);
+        assert_eq!(next_routes(&env, &[asked, glm, google], None), [""; 0]);
+        // The chat's route is no exception: its login has to be the one it had.
+        let chat = Some("openai/gpt-6-astra");
+        assert_eq!(next_routes(&env, &[asked], chat), [glm, google]);
+
+        // The person's own list needs no proof, and it is the whole list.
+        env.vars
+            .insert(ENV_PROVIDER_FALLBACK.into(), "openai/gpt-6-astra".into());
+        let openai = "openai/gpt-6-astra";
+        assert_eq!(next_routes(&env, &[asked], None), [glm, openai]);
+        assert_eq!(next_routes(&env, &[asked], chat), [openai, glm]);
+
+        // Another key of the same provider has proven nothing.
+        env.vars.insert("OCEAN_GLM_API_KEY".into(), "new".into());
+        assert_eq!(next_routes(&env, &[asked], None), [google, openai]);
+    }
+
+    /// The CLI of a plan renews its login every few hours and tells nobody. The person
+    /// uses the same plan as before.
+    #[test]
+    fn a_plan_stays_proven_when_its_own_program_renews_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |token: &str| {
+            let login = serde_json::json!({"claudeAiOauth": {
+                "accessToken": token, "expiresAt": i64::MAX, "scopes": ["user:inference"],
+            }});
+            std::fs::write(dir.path().join(".credentials.json"), login.to_string()).unwrap();
+        };
+        let env = env(&[
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap()),
+        ]);
+        let claude = "claude-code/claude-opus-5-5";
+        write("morning");
+        assert_eq!(next_routes(&env, &["fake-ok"], Some(claude)), [""; 0]);
+        answered(&env, claude, unix_epoch_secs());
+        assert_eq!(next_routes(&env, &["fake-ok"], None), [claude]);
+        write("evening");
+        assert_eq!(next_routes(&env, &["fake-ok"], None), [claude]);
+        assert_eq!(next_routes(&env, &["fake-ok"], Some(claude)), [claude]);
+    }
+
+    /// A helper's answer ends a rest, but titles run on the cheapest model.
+    #[test]
+    fn a_helper_does_not_choose_where_a_turn_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(&[
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
+            ("OCEAN_GLM_API_KEY", "glm"),
+        ]);
+        let login = LoginKey::new(&ProviderId::Glm, &SecretString::new("glm").unwrap());
+        let store = HealthStore::in_config_dir(dir.path());
+        let now = unix_epoch_secs();
+        let seen = RefusalObservation {
+            reason: UnreadyReason::RateLimited,
+            ready_again_at: None,
+        };
+        for model in [None, Some("glm-5.4")] {
+            store.refused(&login, model, seen, now).unwrap();
+        }
+        store.helper_succeeded(&login, "glm-5.4", now).unwrap();
+        assert!(store.at(now).resting(&login, "glm-5.4").is_none());
+        assert_eq!(next_routes(&env, &["ollama/z"], None), [""; 0]);
+        assert_eq!(next_routes(&env, &["fake-ok"], None), [""; 0]);
     }
 
     #[test]
-    fn google_fallback_uses_hydrogen() {
-        let e = env(&[("GEMINI_API_KEY", "gemini-secret")]);
-        let fallback = resolve_fallback_config(&e, &ProviderId::DeepSeek).unwrap();
-        assert_eq!(fallback.selection.provider, ProviderId::Google);
-        assert_eq!(fallback.selection.model, "gemini-4-hydrogen");
+    fn a_native_program_is_never_a_target() {
+        let env = env(&[
+            (ENV_PROVIDER_FALLBACK, "grok, cursor/auto, deepseek-flash"),
+            ("DEEPSEEK_API_KEY", "deepseek"),
+        ]);
+        let next = next_routes(&env, &["fake-ok"], Some("cursor/auto"));
+        assert_eq!(next, ["deepseek/deepseek-flash"]);
     }
 
     #[test]
@@ -5891,10 +6007,13 @@ mod tests {
     #[test]
     fn fallback_dedupes_by_provider_and_honors_priority_order() {
         // Both deepseek and Claude Code bearers present. Primary = google
-        // (degraded). Default order is claude-code, then codex, then deepseek…
-        // → the first ready alternate is ClaudeCode, and the candidate list holds
-        // at most one entry per provider.
+        // (degraded). The list names Claude first, and deepseek two times: the
+        // candidate list holds at most one entry per provider.
         let e = env(&[
+            (
+                ENV_PROVIDER_FALLBACK,
+                "claude-sonnet-5-6, deepseek-flash, deepseek-v4-pro",
+            ),
             ("OCEAN_MODEL", "gemini-4-hydrogen"),
             ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
             ("OCEAN_DEEPSEEK_API_KEY", "ds-secret"),
@@ -5954,19 +6073,6 @@ mod tests {
         }
         // Nobody asked for the model that costs five times as much.
         assert!(!DEFAULT_FALLBACK_ORDER.contains(&"deepseek-v4-pro"));
-    }
-
-    #[test]
-    fn blank_env_override_falls_back_to_the_default_order() {
-        // An exported-but-empty override must not silently disable failover; it
-        // falls back to the default order (claude-code-first here).
-        let e = env(&[
-            ("OCEAN_MODEL", "deepseek-v4-pro"),
-            ("OCEAN_PROVIDER_FALLBACK", "  , ,"),
-            ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
-        ]);
-        let alt = resolve_fallback_config(&e, &ProviderId::DeepSeek).unwrap();
-        assert_eq!(alt.selection.provider, ProviderId::ClaudeCode);
     }
 
     #[test]
@@ -6817,6 +6923,13 @@ mod native_readiness_tests {
             assert_eq!(status.unready, UnreadyReason::Unauthenticated.into());
             let unavailable = provider_readiness(&cfg, NativeCliStatus::Unavailable);
             assert_eq!(unavailable.unready, UnreadyReason::CliUnavailable.into());
+            let silent = provider_readiness(&cfg, NativeCliStatus::NoAnswer);
+            assert!(!silent.ok);
+            assert_eq!(silent.unready, UnreadyReason::CliUnavailable.into());
+            assert!(matches!(
+                silent.error,
+                Some(ProviderConfigError::NativeCliNoAnswer { .. })
+            ));
             let spent = provider_readiness(&cfg, NativeCliStatus::OutOfCredit);
             assert!(!spent.ok);
             assert!(spent

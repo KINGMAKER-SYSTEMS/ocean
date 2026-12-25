@@ -2,7 +2,8 @@
 #
 # Copy this to devices.toml in Ocean's config folder and replace every value:
 # box.example does not exist, the host key is all zeros, and the key file is
-# not there. The grant for a room agent is device:box:status.
+# not there. Your own chats may use every action in this file. A room agent needs
+# the grant device:box:status.
 
 [devices.box]
 host = "box.example"

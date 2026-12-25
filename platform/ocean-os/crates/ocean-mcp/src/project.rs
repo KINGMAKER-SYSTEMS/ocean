@@ -63,6 +63,7 @@ pub async fn connect_project(
             let (_, server) = watch::channel(State {
                 status: Status::Ready(client),
                 tools: Some(tool::specs(name, defs, None)),
+                attempt: 0,
             });
             Ok((tool::tools(&server), lease))
         }

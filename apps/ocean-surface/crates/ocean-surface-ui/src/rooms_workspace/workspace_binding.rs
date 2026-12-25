@@ -19,6 +19,7 @@ use leptos::prelude::*;
 use super::access::local_store_write_gate;
 use super::working_directory::WorkingDirectoryPicker;
 use crate::daemon::ProjectInfo;
+use crate::device::Feature;
 use crate::rooms::Rooms;
 
 /// The row's value: the bound root verbatim, or an explicit unbound indicator.
@@ -64,9 +65,21 @@ pub(super) fn reseed_needed(
     previous != Some(current)
 }
 
-/// The drawer's "Default folder" section for the open room.
+/// The drawer's "Default folder" section for the open room. A connected device
+/// has none: it cannot change the folder.
 #[component]
 pub(super) fn DefaultFolderSection(
+    rooms: Rooms,
+    projects: Signal<Vec<ProjectInfo>>,
+) -> impl IntoView {
+    move || {
+        let offered = rooms.device.offers(Feature::ManageRooms);
+        offered.then(|| view! { <DefaultFolder rooms=rooms projects=projects /> })
+    }
+}
+
+#[component]
+fn DefaultFolder(
     rooms: Rooms,
     /// The daemon's project catalogue, shared with the create form.
     projects: Signal<Vec<ProjectInfo>>,

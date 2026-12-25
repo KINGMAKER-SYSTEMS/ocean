@@ -100,7 +100,7 @@ pub struct Recorder {
     /// A copy that took longer than [`WAIT`].
     late: Mutex<Option<AbortHandle>>,
     /// Tells other chats that this one runs something without a record.
-    unrecorded: Mutex<Option<Entry>>,
+    unrecorded: Mutex<Option<StillRunning>>,
     /// Files that an edit tool reported during the running call.
     reported: Mutex<HashSet<String>>,
 }
@@ -144,14 +144,7 @@ impl Recorder {
             Err(why) => {
                 self.off.fetch_or(why.lasts(), Ordering::Relaxed);
                 self.store.note(self, why);
-                *lock(&self.unrecorded) = self.folder.get().map(|folder| {
-                    let call = Running {
-                        n: self.store.next_number(),
-                        session: self.session,
-                        ..Running::default()
-                    };
-                    Entry::add(&folder.shared, call)
-                });
+                *lock(&self.unrecorded) = self.still_running();
                 None
             }
         }
@@ -240,6 +233,19 @@ impl Recorder {
         })))
     }
 
+    /// Tells other chats that something of this one still runs, for as long as the
+    /// returned value lives. What it changes is not recorded, and they do not take it
+    /// for theirs. `None` where nothing is recorded.
+    pub(crate) fn still_running(&self) -> Option<StillRunning> {
+        let folder = self.folder.get()?;
+        let call = Running {
+            n: self.store.next_number(),
+            session: self.session,
+            ..Running::default()
+        };
+        Some(StillRunning(Entry::add(&folder.shared, call)))
+    }
+
     /// Names files that the running call wrote.
     pub(super) fn report(&self, files: impl IntoIterator<Item = String>) {
         lock(&self.reported).extend(files);
@@ -278,6 +284,9 @@ impl MutationSink for Recorder {
         None
     }
 }
+
+/// See [`Recorder::still_running`].
+pub(crate) struct StillRunning(#[expect(dead_code, reason = "it is only held")] Entry);
 
 /// A call that is being recorded. Dropping it ends the call: the copy after it
 /// is made in the background, and the next call in this folder waits for that.

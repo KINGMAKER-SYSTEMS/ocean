@@ -15,28 +15,15 @@ pub enum ReadinessReason {
     NoBalance,
     NoSubscription,
     QuotaExhausted,
-    /// A rate limit that outlasted the whole retry loop. Short cooling, unless
-    /// the provider stated a longer wait: per-minute limits clear on their own,
-    /// so this must not hide the model for long — but the next turn should route
-    /// around it instead of burning another full retry loop on a provider that
-    /// just refused eight times.
+    /// A rate limit that outlasted the whole request retry.
     RateLimited,
 }
-
-/// How long a [`ReadinessReason::RateLimited`] observation cools the account at
-/// least.
-pub const RATE_LIMIT_COOLING_SECS: i64 = 90;
-
-/// How long a spent quota or balance rests the account when the provider
-/// stated no reset. Set explicitly: the refusal store reads a missing time as
-/// its own, much longer, cap.
-const SPENT_COOLING_SECS: i64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadinessObservation {
     pub reason: ReadinessReason,
     pub model_scoped: bool,
-    /// Provider reset time in Unix seconds.
+    /// The reset that the provider stated, in Unix seconds.
     pub ready_again_at: Option<i64>,
 }
 
@@ -63,18 +50,38 @@ impl fmt::Debug for ReadinessObserver {
     }
 }
 
+/// What a failure says about the account, read from the failure table.
 fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
     let Error::ProviderError { status, body } = error.root() else {
         return None;
     };
-    // Refused content says nothing about the account, and the body can quote it.
-    if error.failure().class == FailureClass::Declined {
-        return None;
-    }
-    let status = *status;
-    if status == 429 {
-        return classify_limit(error, body);
-    }
+    let failure = error.failure();
+    let (reason, model_scoped) = match failure.class {
+        FailureClass::LoginRejected => (ReadinessReason::Unauthenticated, false),
+        FailureClass::NoBalance => (ReadinessReason::NoBalance, false),
+        // Google names the quotas it counts per model.
+        FailureClass::QuotaSpent => (ReadinessReason::QuotaExhausted, body.contains("PerModel")),
+        FailureClass::ModelUnavailable => (ReadinessReason::NoSubscription, true),
+        // One 429 is a blip. One that survived the request retry refuses the
+        // account right now, so the next turn need not repeat the wait.
+        FailureClass::RateLimited if matches!(error, Error::RetryExhausted { .. }) => {
+            (ReadinessReason::RateLimited, false)
+        }
+        FailureClass::BadRequest => refused_access(*status, body, model)?,
+        _ => return None,
+    };
+    Some(ReadinessObservation {
+        reason,
+        model_scoped,
+        ready_again_at: failure
+            .resets_in
+            .map(|wait| (crate::now_ms() / 1_000).saturating_add_unsigned(wait.as_secs())),
+    })
+}
+
+/// A refused request that is about the account after all, which only the words
+/// of its body say.
+fn refused_access(status: u16, body: &str, model: &str) -> Option<(ReadinessReason, bool)> {
     let body = body.to_ascii_lowercase();
     let mentions = |words: &[&str]| words.iter().any(|word| body.contains(word));
     let model_specific = mentions(&[
@@ -85,77 +92,26 @@ fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
         "unsupported model",
     ]) || (body.contains(&model.to_ascii_lowercase())
         && mentions(&["permission", "access", "plan", "not available"]));
-    let ready_again_at = crate::error::quota_reset_secs(&body)
-        .map(|seconds| (crate::now_ms() / 1_000).saturating_add(seconds as i64));
-    let reason = if crate::error::quota_exhausted_body(&body) && ready_again_at.is_some() {
-        ReadinessReason::QuotaExhausted
-    } else {
-        match status {
-            401 => ReadinessReason::Unauthenticated,
-            403 if mentions(&[
-                "authentication",
-                "invalid api key",
-                "invalid_api_key",
-                "invalid token",
-                "invalid credential",
-            ]) =>
-            {
-                ReadinessReason::Unauthenticated
-            }
-            402 => ReadinessReason::NoBalance,
-            403 if mentions(&["balance", "billing", "payment", "credit"]) => {
-                ReadinessReason::NoBalance
-            }
-            403 if mentions(&["subscription", "permission", "access", "plan"]) => {
-                ReadinessReason::NoSubscription
-            }
-            400 | 403 | 404 if model_specific => ReadinessReason::NoSubscription,
-            _ => return None,
+    match status {
+        403 if mentions(&[
+            "authentication",
+            "invalid api key",
+            "invalid_api_key",
+            "invalid token",
+            "invalid credential",
+        ]) =>
+        {
+            Some((ReadinessReason::Unauthenticated, false))
         }
-    };
-    Some(ReadinessObservation {
-        reason,
-        model_scoped: model_specific && reason == ReadinessReason::NoSubscription,
-        ready_again_at,
-    })
-}
-
-/// A 429, read from the failure table.
-fn classify_limit(error: &Error, body: &str) -> Option<ReadinessObservation> {
-    let now = crate::now_ms() / 1_000;
-    let failure = error.failure();
-    let resets_at = failure
-        .resets_in
-        .map(|wait| now.saturating_add_unsigned(wait.as_secs()));
-    // Z.AI states its reset only inside the message ("Your limit will reset
-    // at ..."), in no documented format or time zone. It is not parsed, so the
-    // default applies.
-    let spent_until = Some(resets_at.unwrap_or(now.saturating_add(SPENT_COOLING_SECS)));
-    let (reason, model_scoped, ready_again_at) = match failure.class {
-        FailureClass::QuotaSpent => (
-            ReadinessReason::QuotaExhausted,
-            // Google names the quotas it counts per model.
-            body.contains("PerModel"),
-            spent_until,
-        ),
-        FailureClass::NoBalance => (ReadinessReason::NoBalance, false, spent_until),
-        FailureClass::ModelUnavailable => (ReadinessReason::NoSubscription, true, resets_at),
-        // A 429 that survived the full retry loop is no longer a
-        // per-minute blip: the account is being refused right now.
-        // Cool it briefly so the next turn reroutes at selection time
-        // (and the picker shows why) instead of repeating the wait.
-        _ if matches!(error, Error::RetryExhausted { .. }) => (
-            ReadinessReason::RateLimited,
-            false,
-            resets_at.max(Some(now.saturating_add(RATE_LIMIT_COOLING_SECS))),
-        ),
-        _ => return None,
-    };
-    Some(ReadinessObservation {
-        reason,
-        model_scoped,
-        ready_again_at,
-    })
+        403 if mentions(&["balance", "billing", "payment", "credit"]) => {
+            Some((ReadinessReason::NoBalance, false))
+        }
+        403 if mentions(&["subscription", "permission", "access", "plan"]) => {
+            Some((ReadinessReason::NoSubscription, model_specific))
+        }
+        400 | 403 | 404 if model_specific => Some((ReadinessReason::NoSubscription, true)),
+        _ => None,
+    }
 }
 
 async fn record(
@@ -171,7 +127,10 @@ async fn record(
     }
 }
 
-pub(crate) async fn observe(
+/// Tell the observer in `options` what `result` says about the account.
+/// [`crate::stream_simple`] does it for every request; a caller that puts its own
+/// reply in place of one does it here.
+pub async fn observe(
     model: &Model,
     options: &StreamOptions,
     result: Result<AssistantMessageEventStream>,
@@ -264,6 +223,12 @@ mod tests {
             // A single 429 is a per-minute blip; never durable on its own.
             (429, "rate_limit_error", None),
             (500, "billing", None),
+            // The failure table knows a revoked token by its words.
+            (
+                403,
+                "OAuth token has been invalidated",
+                Some(ReadinessReason::Unauthenticated),
+            ),
         ] {
             let error = Error::ProviderError {
                 status,
@@ -282,87 +247,87 @@ mod tests {
         assert!(classify(&wrapped, "model-a").unwrap().model_scoped);
     }
 
+    /// How long an account rests is for the memory of the caller to say. Here it
+    /// gets the reset that the provider stated, or none.
     #[test]
-    fn rate_limit_that_outlasts_the_retry_loop_cools_briefly() {
-        // Anthropic's subscription-off 429 carries no reset time and no
-        // quota marker. After the full retry loop it must still be recorded,
-        // provider-wide, with a short horizon — so the next turn reroutes at
-        // selection instead of spending another minute on the same wall.
-        let cooled_for = |retry_after| {
+    fn a_limit_carries_only_a_stated_reset() {
+        let gemini = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{
+            "@type":"type.googleapis.com/google.rpc.QuotaFailure",
+            "violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#;
+        // Anthropic's words when it refuses for the limit of a minute.
+        let minute = r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#;
+        let seconds = Duration::from_secs;
+        for (body, retry_after, reason, model_scoped, stated) in [
+            (minute, None, ReadinessReason::RateLimited, false, None),
+            (
+                minute,
+                Some(seconds(14_400)),
+                ReadinessReason::RateLimited,
+                false,
+                Some(14_400),
+            ),
+            (
+                r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#,
+                None,
+                ReadinessReason::QuotaExhausted,
+                false,
+                Some(3_600),
+            ),
+            (
+                r#"{"error":{"code":"1310","message":"Your limit will reset at 2026-12-29 08:00:00"}}"#,
+                None,
+                ReadinessReason::QuotaExhausted,
+                false,
+                None,
+            ),
+            (
+                r#"{"error":{"code":"1113","message":"Insufficient balance"}}"#,
+                None,
+                ReadinessReason::NoBalance,
+                false,
+                None,
+            ),
+            // Google counts this quota per model.
+            (gemini, None, ReadinessReason::QuotaExhausted, true, None),
+        ] {
             let before = crate::now_ms() / 1_000;
-            let exhausted = Error::RetryExhausted {
+            let refused = Error::RetryExhausted {
                 attempts: 8,
                 retry_after,
                 source: Box::new(Error::ProviderError {
                     status: 429,
-                    body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.into(),
+                    body: body.into(),
                 }),
             };
-            let observation = classify(&exhausted, "claude-opus-5-5").expect("recorded");
-            assert_eq!(observation.reason, ReadinessReason::RateLimited);
-            assert!(
-                !observation.model_scoped,
-                "cools the account, not one model"
-            );
-            observation.ready_again_at.expect("short horizon") - before
-        };
-        let short = RATE_LIMIT_COOLING_SECS..=RATE_LIMIT_COOLING_SECS + 5;
-        assert!(short.contains(&cooled_for(None)));
-        assert!(short.contains(&cooled_for(Some(Duration::from_secs(5)))));
-        // A limit that lasts for hours keeps its own horizon.
-        let hours = cooled_for(Some(Duration::from_secs(4 * 3_600)));
-        assert!((14_400..=14_405).contains(&hours), "{hours}");
-
-        let before = crate::now_ms() / 1_000;
-        // A quota 429 with a reset time keeps its longer, provider-supplied horizon.
-        let quota = Error::RetryExhausted {
-            attempts: 8,
-            retry_after: None,
-            source: Box::new(Error::ProviderError {
-                status: 429,
-                body: r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#.into(),
-            }),
-        };
-        let observation = classify(&quota, "gpt-6-astra").expect("recorded");
-        assert_eq!(observation.reason, ReadinessReason::QuotaExhausted);
-        assert!(observation.ready_again_at.unwrap() >= before + 3_600);
-    }
-
-    /// A spent quota or balance with no stated reset is remembered for 30
-    /// minutes. A missing time would become the refusal store's 6-hour cap.
-    #[test]
-    fn a_spent_account_without_a_reset_is_recorded_for_thirty_minutes() {
-        let gemini = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{
-            "@type":"type.googleapis.com/google.rpc.QuotaFailure",
-            "violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}"#;
-        for (body, reason, model_scoped) in [
-            (
-                r#"{"error":{"code":"1113","message":"Insufficient balance"}}"#,
-                ReadinessReason::NoBalance,
-                false,
-            ),
-            (
-                r#"{"error":{"code":"1310","message":"Your limit will reset at 2026-12-29 08:00:00"}}"#,
-                ReadinessReason::QuotaExhausted,
-                false,
-            ),
-            // Google counts this quota per model.
-            (gemini, ReadinessReason::QuotaExhausted, true),
-        ] {
-            let before = crate::now_ms() / 1_000;
-            let error = Error::ProviderError {
-                status: 429,
-                body: body.into(),
-            };
-            let observation = classify(&error, "model-a").expect("recorded");
-            assert_eq!(observation.reason, reason, "{body}");
-            assert_eq!(observation.model_scoped, model_scoped, "{body}");
-            let ready_again_at = observation.ready_again_at.expect("a stated time");
-            assert!(
-                (before + 1_800..=before + 1_805).contains(&ready_again_at),
+            let seen = classify(&refused, "model-a").expect("recorded");
+            assert_eq!(
+                (seen.reason, seen.model_scoped),
+                (reason, model_scoped),
                 "{body}"
             );
+            let wait = seen.ready_again_at.map(|at| at - before);
+            assert_eq!(wait.is_some(), stated.is_some(), "{body}");
+            if let (Some(wait), Some(stated)) = (wait, stated) {
+                assert!((stated..=stated + 5).contains(&wait), "{body}: {wait}");
+            }
         }
+    }
+
+    /// A login hub answers with what the refusal of its own login means.
+    #[test]
+    fn a_refusal_behind_a_login_hub_is_recorded_too() {
+        let spent = Error::ProviderError {
+            status: 429,
+            body: r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#.into(),
+        };
+        let refusal = crate::providers::hub::HubRefusal::new("kimi", &spent);
+        let relayed = Error::ProviderError {
+            status: 502,
+            body: serde_json::to_string(&refusal).unwrap(),
+        };
+        let seen = classify(&relayed, "model-a").expect("recorded");
+        assert_eq!(seen.reason, ReadinessReason::QuotaExhausted);
+        assert!(seen.ready_again_at.is_some());
     }
 
     #[test]

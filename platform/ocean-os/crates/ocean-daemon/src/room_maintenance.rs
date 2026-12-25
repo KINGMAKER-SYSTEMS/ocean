@@ -8,7 +8,7 @@
 //! blob write and the row commit "leaves it for a future GC sweep" — this is
 //! that sweep, and the retention half beside it.
 //!
-//! Two jobs, one loop:
+//! Three jobs, one loop:
 //!
 //! 1. **Transcript retention.** A room CLOSED longer than the operator's window
 //!    loses its transcript, its attachment rows, its read cursors and
@@ -21,6 +21,9 @@
 //!    claims. This is the residue the upload path's deliberate write-then-commit
 //!    order produces, plus whatever a retention cut left behind if the daemon
 //!    died between the commit and the unlink.
+//!
+//! 3. **Missing files.** An attachment row whose bytes are not on disk. Nothing is
+//!    changed: the row names what was lost, and the count makes it known.
 //!
 //! They share one loop because they share one shape — walk the store, touch the
 //! filesystem, report — and because two independent timers over the same lock
@@ -205,6 +208,10 @@ pub(super) struct RoomMaintenanceReport {
     /// Bytes the last sweep ACTUALLY reclaimed — a blob counts only once its
     /// file is gone, never merely because its row was deleted.
     pub(super) bytes_reclaimed: u64,
+    /// Attached files that rooms name and this computer does not have, or not
+    /// whole. Counted at startup and by every sweep.
+    #[serde(default)]
+    pub(super) attachments_missing: u64,
     /// The last sweep's error, or `None` if it was clean. A fixed, bounded
     /// string — never a path, a room key, or a store message that could carry
     /// one. It is deliberately NOT cleared by a later clean run's absence of
@@ -243,6 +250,7 @@ impl RoomMaintenanceReport {
             orphan_dirs_removed: 0,
             blobs_unlink_failed: 0,
             bytes_reclaimed: 0,
+            attachments_missing: 0,
             last_error: None,
             stage: MaintenanceStage::Queued,
             classification: MaintenanceClassification::NotRun,
@@ -323,6 +331,7 @@ pub(super) struct SweepOutcome {
     pub(super) orphan_dirs_removed: u64,
     pub(super) blobs_unlink_failed: u64,
     pub(super) bytes_reclaimed: u64,
+    pub(super) attachments_missing: u64,
     pub(super) error: Option<String>,
     stage: MaintenanceStage,
     failure_stage: Option<MaintenanceStage>,
@@ -413,9 +422,45 @@ fn run_sweep_into(
     ) {
         outcome.error.get_or_insert(error);
     }
+    match missing_attachments(rooms, blob_root) {
+        Ok(missing) => outcome.attachments_missing = missing,
+        Err(error) => {
+            outcome.error.get_or_insert(error);
+        }
+    }
     if outcome.error.is_some() {
         outcome.failure_stage.get_or_insert(outcome.stage);
     }
+}
+
+/// How many attached files the rooms name that are not on disk with their size.
+/// Reads no file: a download still checks the bytes.
+fn missing_attachments(rooms: &RoomStoreHandle, blob_root: &Path) -> Result<u64, String> {
+    let failed = |_| "could not list the attached files".to_string();
+    let keys =
+        with_rooms_handle(rooms, |store| store.room_keys_including_closed()).map_err(failed)?;
+    let mut missing = 0;
+    for key in keys {
+        let files = with_rooms_handle(rooms, |store| store.attachments(&key)).map_err(failed)?;
+        if files.is_empty() {
+            continue;
+        }
+        let dir = crate::room_attachments::BlobDir::open(
+            &crate::room_attachments::room_dir(blob_root, &key),
+            false,
+        );
+        for file in files {
+            let there = dir.as_ref().is_ok_and(|dir| {
+                dir.entry_metadata(file.id.as_ref())
+                    .is_ok_and(|found| found.is_file() && found.len() == file.byte_len)
+            });
+            if !there {
+                missing += 1;
+                tracing::warn!(room = %key, attachment = %file.id, "an attached file is missing");
+            }
+        }
+    }
+    Ok(missing)
 }
 
 /// Cut every room closed longer than the window.
@@ -769,6 +814,7 @@ fn record_sweep(
     guard.orphan_dirs_removed = outcome.orphan_dirs_removed;
     guard.blobs_unlink_failed = outcome.blobs_unlink_failed;
     guard.bytes_reclaimed = outcome.bytes_reclaimed;
+    guard.attachments_missing = outcome.attachments_missing;
     guard.last_error = outcome.error.clone();
     guard.stage = outcome.failure_stage.unwrap_or(outcome.stage);
     guard.classification = outcome.failure.unwrap_or(if outcome.error.is_some() {
@@ -801,6 +847,7 @@ fn log_sweep(outcome: &SweepOutcome, retention_days: u32, elapsed: Duration) {
         orphan_dirs_removed = outcome.orphan_dirs_removed,
         blobs_unlink_failed = outcome.blobs_unlink_failed,
         bytes_reclaimed = outcome.bytes_reclaimed,
+        attachments_missing = outcome.attachments_missing,
         retention_days,
         elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
         error = outcome.error.as_deref().unwrap_or("none"),
@@ -1033,12 +1080,34 @@ fn settle_abandoned_sweep(handle: &MaintenanceHandle) {
     record_sweep(handle, &outcome, Utc::now(), Duration::ZERO);
 }
 
+/// The first sweep is hours away, and a computer that lost files says so at once.
+async fn count_missing_attachments(
+    rooms: RoomStoreHandle,
+    blob_root: Arc<PathBuf>,
+    handle: &MaintenanceHandle,
+) {
+    let counted =
+        tokio::task::spawn_blocking(move || missing_attachments(&rooms, &blob_root)).await;
+    match counted {
+        Ok(Ok(missing)) => {
+            handle
+                .report
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .attachments_missing = missing;
+        }
+        Ok(Err(error)) => tracing::warn!(%error, "startup could not look for attached files"),
+        Err(_) => tracing::warn!("the startup look for attached files panicked"),
+    }
+}
+
 pub(super) fn spawn_maintenance_loop(state: &AppState) {
     let rooms = state.rooms.clone();
     let blob_root = state.room_attachments_root.clone();
     let config = state.room_maintenance_config;
     let handle = state.room_maintenance.clone();
     tokio::spawn(async move {
+        count_missing_attachments(rooms.clone(), blob_root.clone(), &handle).await;
         maintenance_loop(handle.clone(), config.interval, || {
             sweep_once(rooms.clone(), blob_root.clone(), config, handle.clone())
         })
@@ -1720,6 +1789,32 @@ mod tests {
                 3
             );
         });
+    }
+
+    #[tokio::test]
+    async fn attached_files_that_are_gone_are_counted_and_stay_in_their_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rooms, blob_root) = fixture(tmp.path());
+        let key = RoomKey::new("lost-files");
+        seed_room(&rooms, &key, Utc::now());
+        let (kept, lost, short) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        for id in [&kept, &lost, &short] {
+            seed_attachment(&rooms, &blob_root, &key, id, b"eight by", Utc::now());
+        }
+        let dir = crate::room_attachments::room_dir(&blob_root, &key);
+        std::fs::remove_file(dir.join(&lost)).unwrap();
+        std::fs::write(dir.join(&short), b"cut").unwrap();
+        with_rooms_handle(&rooms, |store| store.close(&key)).unwrap();
+
+        let config = MaintenanceConfig::default();
+        let handle = new_handle(&config);
+        count_missing_attachments(rooms.clone(), Arc::new(blob_root.clone()), &handle).await;
+        assert_eq!(report_snapshot(&handle).attachments_missing, 2);
+
+        let outcome = run_sweep(&rooms, &blob_root, &config, Utc::now());
+        assert_eq!((outcome.attachments_missing, outcome.error), (2, None));
+        let rows = with_rooms_handle(&rooms, |store| store.attachments(&key)).unwrap();
+        assert_eq!(rows.len(), 3, "the rows still say what was lost");
     }
 
     #[test]
