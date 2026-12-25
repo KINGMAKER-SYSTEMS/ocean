@@ -5674,6 +5674,13 @@ impl Component for ChatComponent {
                 } if extension == "advisor" => self.push_advisor(payload),
                 AgentTurnEvent::Extension {
                     extension, payload, ..
+                } if extension == "ocean.local_only" => {
+                    if let Some(text) = payload["text"].as_str() {
+                        self.turns.push(Turn::Notice(sanitize_line(text)));
+                    }
+                }
+                AgentTurnEvent::Extension {
+                    extension, payload, ..
                 } => self.hear_provider_wait(extension, payload),
                 _ => {}
             }
@@ -7186,6 +7193,17 @@ mod tests {
             }
             _ => panic!("expected an advisor turn"),
         }
+    }
+
+    #[test]
+    fn a_chat_that_stays_on_the_owners_computers_says_so_once() {
+        let mut chat = ChatComponent::default();
+        let text = "This chat stays on your own computers.";
+        chat.update(&extension("ocean.local_only", json!({ "text": text })));
+        assert!(matches!(&chat.turns[..], [Turn::Notice(told)] if told == text));
+        // What a later Ocean may send without words.
+        chat.update(&extension("ocean.local_only", json!({})));
+        assert_eq!(chat.turns.len(), 1);
     }
 
     #[test]

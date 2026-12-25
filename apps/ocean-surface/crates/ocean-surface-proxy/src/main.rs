@@ -29,7 +29,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -831,6 +831,10 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
             post(proxy_session_message_append),
         )
         .route("/v1/agent/sessions/{id}/steer", post(proxy_session_steer))
+        .route(
+            "/v1/agent/sessions/{id}/config",
+            patch(proxy_session_config),
+        )
         // Longhouse council CONTROL endpoints (convene / demo) reach the daemon
         // through this origin, so the native in-app council surface can drive a
         // real council same-origin (e.g. POST /v1/longhouse/demo). The resulting
@@ -1896,6 +1900,18 @@ async fn proxy_session_steer(
         return invalid_path();
     };
     proxy_post_json(&state, &path, body).await
+}
+
+/// Reverse-proxy PATCH /v1/agent/sessions/{id}/config (the model of a chat).
+async fn proxy_session_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(path) = daemon_path_with_segment("/v1/agent/sessions/", &id, "/config") else {
+        return invalid_path();
+    };
+    proxy_method_json(&state, reqwest::Method::PATCH, &path, body).await
 }
 
 /// Reverse-proxy POST /v1/rooms/{room_id}/livekit-token.

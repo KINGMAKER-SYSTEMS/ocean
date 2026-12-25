@@ -467,7 +467,7 @@ fn refresh_error_class(error: &ocean_protocol::Error) -> (&'static str, Option<u
         Error::Io(_) => ("io", None),
         Error::MissingApiKey(_) => ("missing_credential", None),
         Error::UnsupportedProvider(_) => ("unsupported_provider", None),
-        Error::Other(_) => ("other", None),
+        Error::LeavesOwnComputers { .. } | Error::Other(_) => ("other", None),
     }
 }
 

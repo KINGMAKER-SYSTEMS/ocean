@@ -241,11 +241,16 @@ Use `local` or a configured Ollama mesh peer name as the endpoint. Model names
 can also use the `hf.co/` form. `context` is optional: omit it or send null for
 a plain download, `"max"` for the model's trained context, or a positive token
 count, capped at the trained maximum when Ollama reports one. Any other value
-returns 400. A running job on the endpoint returns 409.
+returns 400. A server gets one download at a time, and further ones wait in line. A
+download beyond sixteen waiting ones returns 409.
 
 A successful start returns 202 with `{"ok":true,"job":"<id>"}`. Poll
 `GET /v1/models/pull/{id}` for `pulling`, `creating`, `done`, or `failed` and
-the total and completed bytes. The response includes tool capability, a warning
+the total and completed bytes. A job that waits in line is `pulling` with the model
+before it in `waits_behind`. `DELETE` on that path stops a job, which ends as `failed`
+with the error `cancelled`; `x` does it in the terminal's model list. Ocean asks Ollama
+again for a download that got no new byte for 60 seconds, and Ollama goes on with what
+it has. After five times in a row without a new byte the job fails. The response includes tool capability, a warning
 when the model cannot call tools, an error on failure, and `long_context_model`.
 After a pull, a model with tools whose served context is below the target gets a
 copy named `<base>:long-context` (tag and `hf.co/<org>/` removed, lower case),
@@ -1152,8 +1157,8 @@ GET    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  per-room agent ove
 PUT    /v1/rooms/persistent/{key}/agents/{agent_id}/settings  replace per-room agent overrides; empty body fields clear them
 GET    /v1/rooms/persistent/{key}/search                  ?q=&limit= case-insensitive chat-message body search, newest first (q 2..200 chars, else 400 query_too_short / query_too_long; limit 1..50, default 20)
 GET    /v1/rooms/inbox                                    ?limit= mentions of and thread replies to the local owner across the 50 most recently active open rooms, newest first (limit 1..100, default 30)
-GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted}; local only, never federated
-PUT    /v1/rooms/persistent/{key}/prefs                   replace per-room owner prefs ({"muted":bool})
+GET    /v1/rooms/persistent/{key}/prefs                   per-room owner prefs {muted, archived, local_only}; never federated
+PUT    /v1/rooms/persistent/{key}/prefs                   change per-room owner prefs ({"muted":bool,"archived":bool,"local_only":bool})
 GET    /v1/rooms/persistent/{key}/events                  SSE: initial full room_access projection (no id) + id-bearing room_message frames via ?after_seq=N / Last-Event-ID replay, then post-commit access-update + message tail; open non-call rooms only
 GET    /v1/rooms/persistent/{key}/read-cursor             fetch the daemon-owned read cursor projection for Local/Live rooms; closed/pending/revoked return typed unsupported
 PATCH  /v1/rooms/persistent/{key}/read-cursor             advance the daemon-owned read cursor { read_seq }; Local/Live only, monotonic, publishes room_read_cursor wake on success
@@ -1235,6 +1240,7 @@ POST   /v1/models/load                    preload a listed local Ollama model in
 GET    /v1/models                         available models plus non-secret provider account readiness
 POST   /v1/models/pull                    start a background Ollama download, 202 with job ID
 GET    /v1/models/pull/{id}                read Ollama download progress and outcome
+DELETE /v1/models/pull/{id}                stop an Ollama download, or take it out of the line
 
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories

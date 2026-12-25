@@ -662,7 +662,10 @@ target.
   each native `/api/tags` before returning the endpoint and its discovery
   source. It owns the `POST /v1/models/pull` and status
   `GET /v1/models/pull/{id}` routes beside model selection. One job runs per
-  endpoint, and final states are retained in memory for one hour.
+  server, and the others wait in line for it (`waits_behind`). A download without a new
+  byte for a minute is asked for again, because Ollama's progress lines go on without
+  one. `DELETE` on the status path cancels. Final states are retained in memory for one
+  hour. The state names stay those that older terminals can read.
   `GET /v1/models?pull_peers=true` returns verified Ollama peer names in
   configuration order, including peers with empty inventories. Pull status
   includes the effective `context_tokens` once a copy is underway. Optional
@@ -1431,6 +1434,14 @@ target.
 - Deferred: Room metrics/sampler, attachment context/maintenance,
   profile/resource writes,
   retirement/summary/maintenance/workspace bridge, client onboarding/UI, extension
+- `local_only.rs` holds the one sentence that the owner gets when a chat begins or stops
+  to stay on their own computers, as the event `ocean.local_only`. The rule is in
+  `ocean-agent`. The daemon passes on the mark of the agent, of
+  the room (`local_only` in its prefs) and of the chat that sent a message
+  (`SavedRequest::local_only`). Verify with `cargo test --locked -p ocean-daemon --test
+  local_only`.
+- The advisor's model gives its own severity (`advisor.rs`). Do not read one from the
+  words of a note.
 - `room_summary.rs` owns the bounded summarize candidate: one timed, permit-
   limited provider call, no tools/session creation, then post-commit artifact
   wake publication. Prefer explicit `summarize`, then `fast` roles; otherwise

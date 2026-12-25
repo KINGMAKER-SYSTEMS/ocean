@@ -135,8 +135,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   The same holds for an `openai-compatible` server on the operator's own
   network (`own_network_url`): a loopback, private, link-local or tailnet
   address, a host name without a dot, or a name under `.localhost`, `.local`,
-  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `is_local_route` is the one
-  test for it: `ocean-protocol` uses it for the first-token wait, the context
+  `.lan`, `.internal`, `.home.arpa` or `.ts.net`. `stays_local` is the stricter test
+  for what a `local_only` chat may use: a local engine must have such an address too,
+  and a model of Ollama's cloud is not local. For the rest `is_local_route` is the one
+  test: `ocean-protocol` uses it for the first-token wait, the context
   probe and printed tool calls, and `ocean-runtime` for its trim.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible

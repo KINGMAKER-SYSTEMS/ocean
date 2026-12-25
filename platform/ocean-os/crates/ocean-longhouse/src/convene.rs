@@ -65,6 +65,8 @@ pub struct ConveneRequest {
     /// call budget of `(max_rounds - 1) * seated_workers`; legacy net-weight
     /// mode retains one static reassertion pass per remaining round.
     pub max_rounds: usize,
+    /// The question is from a chat that stays on its owner's own computers.
+    pub local_only: bool,
 }
 
 impl ConveneRequest {
@@ -88,6 +90,7 @@ impl ConveneRequest {
             quorum: QuorumConfig::default(),
             deadline_ms_from_now: 120_000,
             max_rounds: 4,
+            local_only: false,
         })
     }
 }
@@ -243,7 +246,9 @@ pub async fn convene<F>(req: ConveneRequest, clock: &dyn Clock, emit: F) -> Conv
 where
     F: FnMut(LonghouseEvent),
 {
-    convene_with_resolver(req, clock, emit, ModelHandle::resolve).await
+    let local_only = req.local_only;
+    let resolve = |alias: &str| Ok(ModelHandle::resolve(alias)?.with_local_only(local_only));
+    convene_with_resolver(req, clock, emit, resolve).await
 }
 
 /// Generic only over handle resolution so integration tests can script the LLM
@@ -1918,6 +1923,7 @@ mod tests {
             },
             deadline_ms_from_now,
             max_rounds,
+            local_only: false,
         }
     }
 

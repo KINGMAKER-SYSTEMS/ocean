@@ -476,6 +476,7 @@ async fn main() -> AcpResult<()> {
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                let client = client.clone();
                 async move |req: SetSessionModeRequest, responder, conn: ConnectionTo<Client>| {
                     // ACP mode id == Ocean model id. OCEAN-36: store the choice
                     // on THIS session and ride it on each turn as `model_id`,
@@ -493,6 +494,16 @@ async fn main() -> AcpResult<()> {
                         tracing::warn!(%model_id, "set_mode for unknown session; ack without pinning");
                     } else {
                         tracing::info!(%model_id, "model pinned for session (per-turn override)");
+                        // It is a choice for the chat too, which may stay on local models
+                        // until then. The editor does not wait for it.
+                        let chat = sessions.daemon_id(acp_session.0.as_ref());
+                        let chat = chat.unwrap_or_else(|| acp_session.0.to_string());
+                        let (client, model) = (client.clone(), model_id.clone());
+                        tokio::spawn(async move {
+                            if let Err(error) = client.choose_model(&chat, &model).await {
+                                tracing::warn!(%error, "the daemon did not take the model for the chat");
+                            }
+                        });
                     }
                     // Confirm the selection back to Zed regardless.
                     let _ = conn.send_notification(SessionNotification::new(
@@ -1368,7 +1379,7 @@ fn event_session_id(event: &ocean_agent_sdk::AgentTurnEvent) -> Option<String> {
         | E::SessionConfigChanged { session_id, .. }
         | E::SlackCanvas { session_id, .. }
         | E::SteeringDelivered { session_id, .. } => session_id.0.to_string(),
-        E::Extension { .. } => return None,
+        E::Extension { scope, .. } => return scope.map(|session| session.0.to_string()),
     };
     Some(id)
 }

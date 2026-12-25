@@ -1940,6 +1940,10 @@ the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
   provider can serve it. It follows the event `ocean.turn_waiting`, and asks
   `GET /v1/running` once when a chat is opened. The turn that stopped is no failure
   there. Choosing a model (`set_model_override`) lets the chat go on with it.
+- Choosing a model also sends `PATCH /v1/agent/sessions/{id}/config` for the open chat.
+  Only that lets a chat leave its owner's own computers (`local_only` in the daemon),
+  because the composer keeps its model across chats. The daemon's sentence about it
+  comes as the event `ocean.local_only` and goes into the status line.
   A device needs the right to send for "Go on now" and not for "Cancel".
 - A device loads the 30 newest chats, with one request, and 30 more on "More". An open
   list (the Island's, or the sessions panel) refreshes every 10 s, and

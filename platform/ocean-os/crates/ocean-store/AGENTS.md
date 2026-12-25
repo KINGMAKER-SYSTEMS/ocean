@@ -59,7 +59,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   Opening the store never lowers the number.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page
-  limit. Missing preferences and legacy bodies default to unarchived.
+  limit. Missing preferences and legacy bodies default to unarchived. An older Ocean
+  refuses a body with a field that it does not know, so a new preference gets a table
+  of its own, as `room_local_only` has (`src/room_local_only.rs`).
 - `rooms`, `participants`, `messages` — durable rooms, rosters and transcripts.
   `messages.attachment_id` is nullable; migration preserves existing rows.
 - `room_agent_owners` records local attribution; `room_local_roles` separately

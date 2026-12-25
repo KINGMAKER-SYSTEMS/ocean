@@ -504,6 +504,12 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
             false,
         ),
         ("GET", "/v1/running", "/v1/running", false),
+        (
+            "PATCH",
+            "/v1/agent/sessions/s%2F1/config",
+            "/v1/agent/sessions/s%2F1/config",
+            false,
+        ),
         ("GET", "/v1/browser/boxes", "/v1/browser/boxes", false),
         (
             "POST",
@@ -683,6 +689,7 @@ async fn a_captured_dot_segment_is_refused_on_every_id_family() {
         ("DELETE", "/v1/projects/%2e%2e"),
         ("POST", "/v1/agent/sessions/%2e%2e/messages"),
         ("POST", "/v1/agent/sessions/%2e%2e/steer"),
+        ("PATCH", "/v1/agent/sessions/%2e%2e/config"),
         ("POST", "/v1/permissions/../decision"),
         ("POST", "/v1/requests/%2e%2e/cancel"),
         ("POST", "/v1/requests/%2e%2e/start"),
@@ -860,6 +867,7 @@ const CROSS_SITE_TARGETS: &[(&str, &str)] = &[
     ("DELETE", "/v1/projects/p1"),
     ("POST", "/v1/requests/r1/cancel"),
     ("POST", "/v1/requests/r1/start"),
+    ("PATCH", "/v1/agent/sessions/s1/config"),
     ("POST", "/v1/component/event"),
     ("POST", "/v1/calls/place"),
     ("POST", "/v1/voice/realtime/client-secret"),

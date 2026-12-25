@@ -101,8 +101,12 @@ impl AgentRuntime {
             .into_iter()
             .collect();
         let mut first_error = None;
+        // The finished rounds when a round was fitted to a smaller window. A second
+        // refusal of the same round is final.
+        let mut refitted = None;
         let turn = loop {
-            let goes_on = first_error.is_some() || failure.earlier_rows.is_some();
+            let goes_on =
+                first_error.is_some() || refitted.is_some() || failure.earlier_rows.is_some();
             let carried = goes_on.then_some(&*failure);
             let error = match self
                 .dispatch_turn(req.clone(), control.clone(), &state, carried)
@@ -113,7 +117,12 @@ impl AgentRuntime {
             };
             let moves_on = failover_eligible(&error);
             let reason = reroute_reason_for(&error);
+            let needs_refit = local_window::needs_refit(&error, &state);
             let error = take_turn_failure(error, failure);
+            if needs_refit && refitted != Some(failure.model_rounds) {
+                refitted = Some(failure.model_rounds);
+                continue;
+            }
             let from = state.provider_config.selection.clone();
             if !moves_on {
                 return Err(stand_in_failed(&refusals, first_error, &from.model, error));

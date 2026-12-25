@@ -263,6 +263,11 @@ pub struct StreamOptions {
     /// daemon-owned skip-all policy. Not inferred from tool schemas or API keys.
     pub native_cli_authorized: bool,
     pub native_cli_cwd: Option<std::path::PathBuf>,
+    /// The request belongs to a chat, an agent or a room that stays on its owner's own
+    /// computers. [`crate::stream_simple`] refuses one that would leave them.
+    pub local_only: bool,
+    /// The answer has to be JSON of this shape, as far as the provider can enforce it.
+    pub answer_shape: Option<crate::AnswerShape>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,

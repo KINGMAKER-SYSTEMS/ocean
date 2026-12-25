@@ -42,16 +42,17 @@ impl ocean_protocol::Provider for Provider {
             self.asked.lock().unwrap().push(asked);
             self.may_answer.acquire().await.unwrap().forget();
             let title = self.titles.lock().unwrap().pop_front();
-            title.ok_or(ocean_protocol::Error::InvalidResponse(
+            let title = title.ok_or(ocean_protocol::Error::InvalidResponse(
                 "private words".into(),
-            ))?
+            ))?;
+            serde_json::json!({ "title": title }).to_string()
         } else {
-            "the lighthouse is painted"
+            "the lighthouse is painted".into()
         };
         Ok(Box::pin(futures::stream::iter(vec![Ok(
             AssistantMessageEvent::Done {
                 reason: StopReason::Stop,
-                message: scripted_assistant(reply),
+                message: scripted_assistant(&reply),
             },
         )])))
     }
@@ -135,6 +136,7 @@ async fn a_chat_gets_a_title_and_later_a_better_one() {
     assert!(text.contains("User: can you please look at this"), "{text}");
     assert!(text.contains("Assistant: the lighthouse is painted"));
     assert!(options.max_tokens.unwrap() <= 2_048);
+    assert!(options.answer_shape.is_some() && !options.local_only);
     assert_eq!(options.effective_retry_config().max_attempts, 1);
 }
 

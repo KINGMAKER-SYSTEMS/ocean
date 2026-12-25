@@ -398,6 +398,7 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
         };
         let fetch = provider
@@ -428,6 +429,7 @@ mod tests {
             structural_edits: false,
             command_output_minimization: false,
             context_window: None,
+            local_only: false,
             mutation_sink: None,
         };
         let fetch = provider

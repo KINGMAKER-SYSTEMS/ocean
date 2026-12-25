@@ -96,6 +96,20 @@ impl DaemonClient {
         ))
     }
 
+    /// Choose the model of one chat: `PATCH /v1/agent/sessions/{id}/config`.
+    pub async fn choose_model(&self, session_id: &str, model: &str) -> Result<()> {
+        let url = format!("{}/v1/agent/sessions/{session_id}/config", self.base_url);
+        self.http
+            .patch(&url)
+            .json(&serde_json::json!({ "model": model }))
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url}"))?
+            .error_for_status()
+            .context("daemon rejected the model of the chat")?;
+        Ok(())
+    }
+
     /// Create (mint + persist) a daemon session up front, binding it to `cwd`.
     /// Mirrors `POST /v1/agent/sessions`. Returns the daemon's freshly-minted
     /// session id and the workspace-bound cwd.

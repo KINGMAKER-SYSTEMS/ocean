@@ -471,6 +471,8 @@ fn local_client() -> reqwest::Client {
         .get_or_init(|| {
             crate::http::streaming_client_builder()
                 .read_timeout(local_first_token_window())
+                // A redirect could take the words of a local chat to another server.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("build local streaming reqwest client")
         })
@@ -904,6 +906,11 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
     if context.tool_choice != crate::types::ToolChoice::Auto {
         body["tool_choice"] = json!(context.tool_choice.as_str());
     }
+    let base_url = options.base_url.as_deref().unwrap_or(&model.base_url);
+    let shape = options.answer_shape.as_ref();
+    if let Some(format) = shape.and_then(|shape| shape.chat_format(&model.provider, base_url)) {
+        body["response_format"] = format;
+    }
     Ok(body)
 }
 
@@ -1159,21 +1166,23 @@ fn gate_key(base_url: &str, model: &str) -> u64 {
     hash
 }
 
-/// Longest a turn waits in a local model's line, in seconds:
+/// Longest a request waits in a local model's line, in seconds:
 /// `OCEAN_LOCAL_GATE_WAIT_SECS`. Past it the turn fails with
 /// [`crate::error::LOCAL_UNAVAILABLE`] so it can fail over to another local
-/// route. Unset, zero or unparsable means wait as long as it takes.
+/// route. Unset or unparsable means [`DEFAULT_LOCAL_GATE_WAIT_SECS`], and zero
+/// means wait as long as it takes.
 pub const LOCAL_GATE_WAIT_ENV: &str = "OCEAN_LOCAL_GATE_WAIT_SECS";
+pub const DEFAULT_LOCAL_GATE_WAIT_SECS: u64 = 5 * 60;
 
-/// The configured wait limit, if any.
+/// The wait limit in force, if any.
 fn gate_wait_limit() -> Option<std::time::Duration> {
     gate_wait_limit_from(std::env::var(LOCAL_GATE_WAIT_ENV).ok().as_deref())
 }
 
 fn gate_wait_limit_from(raw: Option<&str>) -> Option<std::time::Duration> {
-    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .map(std::time::Duration::from_secs)
+    let secs = raw.and_then(|raw| raw.trim().parse().ok());
+    let secs = secs.unwrap_or(DEFAULT_LOCAL_GATE_WAIT_SECS);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
 /// Run `wait` (a line for `model`) for at most `limit`. A wait that runs out
@@ -1211,8 +1220,9 @@ pub(crate) async fn take_turn(
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<GatePermit>> {
     if provider == "mesh" {
+        let turn = acquire_mesh_gate(provider, base_url, model, cancel);
         return Ok(Some(GatePermit {
-            _process: acquire_mesh_gate(provider, base_url, model, cancel).await?,
+            _process: within_gate_wait(gate_wait_limit(), model, turn).await?,
             _server: None,
             _host: None,
         }));
@@ -4782,8 +4792,13 @@ mod tests {
 
     #[test]
     fn the_gate_wait_limit_is_parsed_from_seconds() {
-        assert_eq!(gate_wait_limit_from(None), None);
-        for (raw, want) in [("30", Some(30)), (" 5 ", Some(5)), ("0", None), ("x", None)] {
+        assert_eq!(gate_wait_limit_from(None).unwrap().as_secs(), 300);
+        for (raw, want) in [
+            ("30", Some(30)),
+            (" 5 ", Some(5)),
+            ("0", None),
+            ("x", Some(300)),
+        ] {
             assert_eq!(
                 gate_wait_limit_from(Some(raw)).map(|d| d.as_secs()),
                 want,

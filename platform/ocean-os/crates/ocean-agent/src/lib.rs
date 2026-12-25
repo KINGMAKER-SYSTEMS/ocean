@@ -53,6 +53,7 @@ pub use config::{
     SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 mod settings;
+mod shaped_answer;
 pub use settings::{Settings, SettingsProblem};
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -66,11 +67,14 @@ mod durable;
 pub use durable::replace as replace_file;
 mod failover;
 mod handoff;
+mod local_only;
+mod local_window;
 pub use handoff::HandoffError;
 mod memory_tools;
 pub mod settings_file;
 mod turn_hooks;
 mod web_search;
+use local_window::WatchedWindow;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
@@ -264,11 +268,14 @@ pub struct SessionModelConfig {
     pub title_source: Option<TitleSource>,
     /// The session goal, active or done. `None` when there is none.
     pub goal: Option<SessionGoal>,
+    /// No request of this chat leaves its owner's own computers.
+    pub local_only: bool,
 }
 
 impl SessionModelConfig {
     fn from_session(session: session::Session) -> Self {
         Self {
+            local_only: session.stays_local(),
             model: session.model,
             provider: session.provider,
             config_revision: session.config_revision,
@@ -1438,12 +1445,54 @@ impl AgentRuntime {
     /// side call that can never perturb an operator turn. Errors (bad alias,
     /// missing credential, provider failure) are returned to the caller, which
     /// logs and drops them — the advisor is fully best-effort.
+    ///
+    /// With `local_only` the text is from a chat or a room that stays on its owner's
+    /// computers, and a model elsewhere is an error.
     pub async fn complete_once(
         &self,
         model_spec: &str,
         system_prompt: &str,
         user_text: &str,
+        local_only: bool,
     ) -> anyhow::Result<(String, String)> {
+        let state = self.state_for_one_call(model_spec, local_only).await?;
+        let ctx = ocean_protocol::Context {
+            system_prompt: Some(system_prompt.to_string()),
+            messages: vec![Message::user_text(user_text)],
+            ..Default::default()
+        };
+        let options = self.request_options(&state, local_only);
+        let stream = self.stream_once(&state, &ctx, &options).await?;
+        let (text, _usage) = read_reply(stream).await?;
+        Ok((text, state.model.id))
+    }
+
+    /// [`Self::complete_once`] for an answer of the given shape.
+    pub async fn complete_shaped<T: serde::de::DeserializeOwned>(
+        &self,
+        model_spec: &str,
+        system_prompt: &str,
+        user_text: &str,
+        shape: ocean_protocol::AnswerShape,
+        local_only: bool,
+    ) -> anyhow::Result<(T, String)> {
+        let state = &self.state_for_one_call(model_spec, local_only).await?;
+        let options = self.request_options(state, local_only);
+        let ask = |ctx, options| async move {
+            read_reply(self.stream_once(state, &ctx, &options).await?).await
+        };
+        let answer =
+            shaped_answer::shaped_answer(shape, system_prompt, user_text, options, ask).await?;
+        Ok((answer.0, state.model.id.clone()))
+    }
+
+    async fn state_for_one_call(
+        &self,
+        model_spec: &str,
+        local_only: bool,
+    ) -> anyhow::Result<RuntimeState> {
+        self.resolve_state_for_model(model_spec)?
+            .ensure_stays_local(local_only)?;
         let state = self
             .state_with_fresh_login(Some(model_spec), &self.turn_env())
             .await?;
@@ -1452,17 +1501,7 @@ impl AgentRuntime {
                 anyhow::bail!("{reason}");
             }
         }
-        let ctx = ocean_protocol::Context {
-            system_prompt: Some(system_prompt.to_string()),
-            messages: vec![Message::user_text(user_text)],
-            tools: Vec::new(),
-            dynamic_tool_declarations: Vec::new(),
-            tool_choice: ocean_protocol::ToolChoice::Auto,
-        };
-        let options = self.request_options(&state);
-        let stream = self.stream_once(&state, &ctx, &options).await?;
-        let (text, _usage) = read_reply(stream).await?;
-        Ok((text, state.model.id))
+        Ok(state)
     }
 
     /// Send one request outside the agent loop, with the login that can answer.
@@ -1481,9 +1520,14 @@ impl AgentRuntime {
     }
 
     /// The address and credentials of a request outside the agent loop.
-    fn request_options(&self, state: &RuntimeState) -> ocean_protocol::StreamOptions {
+    fn request_options(
+        &self,
+        state: &RuntimeState,
+        local_only: bool,
+    ) -> ocean_protocol::StreamOptions {
         let provider = &state.provider_config.selection.provider;
         let mut options = ocean_protocol::StreamOptions {
+            local_only,
             api_key: state.api_key.clone(),
             readiness_provider: Some(provider.as_str().into()),
             readiness_observer: Some(readiness_observer(
@@ -1701,7 +1745,10 @@ impl AgentRuntime {
         // sessions acquire their marker at their first transcript checkpoint.
         let mut failure = FailedTurnOutput::default();
         let admission = (|| -> anyhow::Result<()> {
-            if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
+            let session = session::load_resumable(&self.config_dir, lease.id)?;
+            let serves = &effective.provider_config.selection;
+            control.settle_local_only(lease.id, session.as_ref(), &requested.selection, serves)?;
+            if let Some(session) = session {
                 // The daemon may compose advisory context after recording the
                 // original prompt. Only the lease that recorded it can do so.
                 let admitted = *lease.admitted_request.lock().unwrap() == Some(request_id);
@@ -1719,12 +1766,17 @@ impl AgentRuntime {
             Ok(())
         })();
         if let Err(error) = admission {
+            let stop_reason = if error.is::<local_only::WouldLeave>() {
+                local_only::WouldLeave::STOP_REASON
+            } else {
+                "invalid_request"
+            };
             return PromptResponse {
                 ok: false,
                 request_id: Some(request_id),
                 session_id: req.session_id,
                 code: Some(409),
-                stop_reason: "invalid_request".into(),
+                stop_reason: stop_reason.into(),
                 model_rounds: 0,
                 wall_ms: start.elapsed().as_millis() as u64,
                 stdout: String::new(),
@@ -2405,6 +2457,7 @@ impl AgentRuntime {
         let Some(mut session) = session::load_resumable(&self.config_dir, id)? else {
             return Ok(None);
         };
+        session.local_only = self.mark_of_choice(&session, &model, &provider);
         session.set_model(model, provider);
         session::save(&self.config_dir, &session)?;
         Ok(Some(session::session_detail(session)))
@@ -2948,6 +3001,15 @@ impl AgentRuntime {
         let pinned = config.is_session_pinned(&self.snapshot().model.id);
         let model_spec = pinned.then(|| config.model_spec());
         let env = self.turn_env();
+        let asked = match &model_spec {
+            Some(spec) => self.resolve_state_for_model(spec),
+            None => Ok(self.snapshot()),
+        };
+        let local_only = session.stays_local();
+        let stays = asked.and_then(|state| state.ensure_stays_local(local_only));
+        if let Err(error) = stays {
+            return Ok(fail(format!("compact: {error}"), &start));
+        }
         let snapshot = self.state_with_fresh_login(model_spec.as_deref(), &env);
         let mut snapshot = match snapshot.await {
             Ok(state) => state,
@@ -3078,7 +3140,7 @@ impl AgentRuntime {
             ));
         }
 
-        let mut options = self.request_options(&snapshot);
+        let mut options = self.request_options(&snapshot, local_only);
         options.max_tokens = Some(summary_max_tokens);
         // Keeps provider prompt-cache routing stable for the session.
         options.session_id = Some(id.to_string());
@@ -3255,6 +3317,7 @@ impl AgentRuntime {
         control: &PromptControl,
         snapshot: &RuntimeState,
     ) {
+        session.local_only = Some(control.local_only);
         // A daemon-created admission has no route until dispatch selects one.
         // Preserve the requested route on failover, just as for direct creation.
         if session.model.is_empty() && session.provider.is_empty() && session.durable_turn.is_some()
@@ -3753,6 +3816,7 @@ impl AgentRuntime {
             agent_model: _,
             agent_fallback: _,
             exact_model: _,
+            local_only,
             tool_allowlist,
             strict_tool_allowlist,
             agent_name,
@@ -3795,6 +3859,7 @@ impl AgentRuntime {
             structural_edits,
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
+            local_only,
             mutation_sink: undo.clone().map(|undo| undo as _),
         };
         let mut missing_tools = std::collections::BTreeSet::new();
@@ -4065,6 +4130,7 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
             cfg.stream_options.native_cli_authorized = true;
         }
+        cfg.stream_options.local_only = local_only;
         cfg.stream_options.api_key = snapshot.api_key.clone();
         cfg.stream_options.retry_config = Some(provider_retry_config(
             &self.settings.config.provider_retry,
@@ -4122,6 +4188,8 @@ impl AgentRuntime {
             let session_id = Some(session_id.to_string());
             if let Some(pool) = self.account_pool(snapshot, Some(tx.downgrade()), session_id) {
                 cfg = cfg.with_provider(std::sync::Arc::new(pool));
+            } else if let Some(local) = WatchedWindow::of(snapshot, self.turn_env()) {
+                cfg = cfg.with_provider(std::sync::Arc::new(local));
             }
         }
         // Parent-side durable transcript. The runtime sends only completed-round
@@ -4665,6 +4733,9 @@ pub struct PromptControl {
     agent_fallback: Option<agentdir::ModelFallback>,
     /// The caller asked for this model or a failure, never another provider.
     exact_model: bool,
+    /// See [`PromptControl::with_local_only`]. From admission on it holds for the
+    /// whole chat.
+    local_only: bool,
     /// A folder-as-agent's declared tier-1 subprocess capabilities plus the agent
     /// folder they resolve relative to (A2 capability binding). When `Some`, the
     /// turn launches each spec as an `ocean-plugin` subprocess and merges its
@@ -5072,6 +5143,7 @@ impl PromptControl {
             agent_model: None,
             agent_fallback: None,
             exact_model: false,
+            local_only: false,
             agent_capabilities: None,
             authorized_capabilities: None,
             memory: PromptMemory::Operator,
@@ -5275,8 +5347,9 @@ impl PromptControl {
     }
 
     fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
-        self.fallback_policy()
-            .is_none_or(|policy| policy.allows(selection))
+        let stays = !self.local_only || ocean_providers::selection_stays_local(selection);
+        let policy = self.fallback_policy();
+        stays && policy.is_none_or(|policy| policy.allows(selection))
     }
 
     pub fn yolo(allow_mutating: bool) -> Self {
@@ -6468,6 +6541,7 @@ mod tests {
     mod context_checkpoint;
     mod cut_results;
     mod failover;
+    mod local_only;
     mod logins;
     mod saved_history;
     #[cfg(unix)]
@@ -10458,6 +10532,8 @@ mod tests {
             .with_event_sink(sink);
         let cancel_the_load = async {
             let first = events.recv().await;
+            assert!(matches!(first, Some(AgentEvent::LocalOnly { .. })));
+            let first = events.recv().await;
             let Some(AgentEvent::ProviderWaiting { phase, .. }) = first else {
                 panic!("{first:?}");
             };
@@ -12461,6 +12537,7 @@ done
             title: None,
             title_source: None,
             goal: None,
+            local_only: false,
         };
 
         assert!(config(1).is_session_pinned("fake-ok"));
@@ -12490,6 +12567,7 @@ done
                 title: None,
                 title_source: None,
                 goal: None,
+                local_only: false,
             };
             assert_eq!(config.model_spec(), format!("{provider}/{model}"));
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
@@ -13713,7 +13791,7 @@ done
 
             // A title or the advisor knows the refusal too.
             let (text, _) = runtime
-                .complete_once("openai-codex/gpt-6-astra", "", "third")
+                .complete_once("openai-codex/gpt-6-astra", "", "third", false)
                 .await
                 .unwrap();
             assert!(text.contains("backup served"));

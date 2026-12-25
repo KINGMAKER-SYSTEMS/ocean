@@ -223,6 +223,36 @@ async fn queued_messages_of_a_session_run_in_order_also_after_a_restart() {
     fixture.falls_asleep().await;
 }
 
+/// The words of a chat that stays on its owner's computers go along with its work.
+#[tokio::test]
+async fn work_of_a_chat_that_stays_here_does_not_go_elsewhere() {
+    let mut fixture = Fixture::new().await;
+    let model = fixture.model(1);
+    fixture.dispatch();
+    let marked = Uuid::new_v4();
+    let first = fixture.enqueue(fixture.task(marked, "secret")).await;
+    fixture.over(first).await;
+    let here = ("qwen4:35b".into(), "ollama".into());
+    let runtime = &fixture.state.runtime;
+    let chosen = runtime.set_session_model(marked, here.0, here.1).await;
+    assert!(chosen.unwrap().is_some() && runtime.stays_local(marked));
+
+    let parent = fixture.enqueue(fixture.task(Uuid::new_v4(), "work")).await;
+    fixture.has_started(parent).await;
+    let mut helper = fixture.task_of(parent, Uuid::new_v4()).await;
+    helper.sender.as_mut().unwrap().session_id = marked;
+    let helper = fixture.enqueue(helper).await;
+    let row = fixture.over(helper).await;
+    let refused = (SessionMessageState::Failed, "local_only");
+    assert_eq!(ended_as(&row), refused, "{row:?}");
+
+    // The same work of a chat without the mark.
+    let other = fixture.task_of(parent, Uuid::new_v4()).await;
+    let other = fixture.enqueue(other).await;
+    model.answers.add_permits(ALL);
+    assert_eq!(fixture.over(other).await.state, SessionMessageState::Done);
+}
+
 #[tokio::test]
 async fn a_message_waits_for_whatever_has_its_session() {
     let mut fixture = Fixture::new().await;

@@ -163,6 +163,7 @@ pub(crate) struct Draft {
     request: AgentTurnRequest,
     device: Option<String>,
     tools: Option<Vec<String>>,
+    local_only: bool,
     message: Option<RequestId>,
     before: Option<Wait>,
     restarted: bool,
@@ -192,6 +193,7 @@ impl Draft {
             },
             device: device.map(|device| device.id.clone()),
             tools: message.and_then(|message| message.saved_tools()),
+            local_only: message.is_some_and(MessageClaim::local_only),
             message: message.map(|message| message.message_id().0),
             restarted: message.is_some_and(MessageClaim::is_restarted)
                 || before.is_some_and(|before| before.restarted),
@@ -245,6 +247,7 @@ impl Waiter {
             mut request,
             device,
             tools,
+            local_only,
             message,
             before,
             restarted,
@@ -259,6 +262,7 @@ impl Waiter {
             config_dir,
             device,
             tools,
+            local_only,
             request,
             wait: Some(wait),
         };

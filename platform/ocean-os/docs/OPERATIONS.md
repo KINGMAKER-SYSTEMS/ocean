@@ -196,6 +196,30 @@ Never replaced: a model asked for with `exact_model`, a model whose agent sets
 exist stops and says so. The Grok, Cursor and Antigravity programs can hand a turn
 over before they have done anything, but never take one.
 
+### Chats that stay on your own computers
+
+A chat that starts on a local model stays on your own computers, and the client says
+so: "This chat stays on your own computers." No request of it goes to a hosted model:
+not a turn, a stand-in, its title, its summary, a council, its advisor or work that it
+gives to another chat. A turn, a role or an agent that names a hosted model for it fails
+with that reason. The chat may leave again when you choose a hosted model for it, with
+`/model`, in the web app or in the editor, and the client says that too.
+
+Your own computers are this one, those on your network or tailnet and your mesh peers.
+A local engine behind a public address is not one of them, and neither is a model of
+Ollama's cloud (`...:cloud`, `...-cloud`), which an Ollama server on this computer only
+passes on.
+
+An agent and a room can have the same mark:
+
+- `local_only = true` in the `agent.toml` of an agent.
+- `PUT /v1/rooms/persistent/{key}/prefs` with `{"local_only":true}` for a room. Its
+  agents and its summary then need a local model, so name one as `summarize` in
+  `[roles]`.
+
+Nobody can choose these away in a chat. The mark is about requests to models. Tools
+still do what you allow them to, such as a web search, and so does speech.
+
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
@@ -258,11 +282,12 @@ exits gives up its place. Cloud providers are not gated. By default one request
 per model runs at once. `OCEAN_LOCAL_PARALLEL` raises it for a batching server,
 as comma-separated `url=n` entries by base URL or `*` for every server, for
 example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
-`OCEAN_LOCAL_GATE_WAIT_SECS` caps how long a turn waits in that line; a turn
-still waiting after that many seconds fails as a busy local model (message
+A request waits in that line for five minutes at most, and at a mesh peer as well;
+`OCEAN_LOCAL_GATE_WAIT_SECS` sets another limit in seconds, and `0` none. After that
+the turn fails as a busy local model (message
 starting `local model unavailable:`) and moves on to `OCEAN_LOCAL_FALLBACK`
 instead of queueing, never to a hosted model. A cancelled wait is not counted
-as busy. Unset or `0` waits without limit.
+as busy.
 `OCEAN_LOCAL_GATE_DIR` moves the lock directory (default `ocean-model-gate`
 under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
@@ -371,7 +396,7 @@ one that began before Ocean had titles.
   of programs or of rooms.
 - The words go to the provider that has just answered in this chat, to its
   cheapest model that is ready, and to no other provider. A chat on a local model
-  asks that same model. When the provider is not ready, and in a chat on the Grok,
+  asks that same model. An answer of the wrong shape is asked for once more. When the provider is not ready, and in a chat on the Grok,
   Cursor or Antigravity CLI, the first words stay.
 - A call that fails, or takes longer than 20 seconds, is not repeated. A refusal
   does not change which providers and logins count as ready.

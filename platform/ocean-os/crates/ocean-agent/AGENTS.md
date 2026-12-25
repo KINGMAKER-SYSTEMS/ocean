@@ -523,6 +523,26 @@ transcripts by session id.
   tokens, because the turn before it has reported the others.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
+- `src/local_only.rs` decides whether a chat stays on its owner's own computers.
+  `Session::local_only` holds the answer, and every request of the chat carries it in
+  `StreamOptions::local_only`, which `ocean_protocol::stream_simple` enforces. A new
+  small call about a chat or a room takes the mark as a parameter
+  (`complete_once`, `complete_shaped`) and must never leave it out. The route of the
+  first turn decides, then only a choice for the chat itself (`set_session_model`, the
+  config PATCH), never the `model_id` of a turn, which a client may have left from
+  another chat. `with_local_only` is the mark of an agent, a room or a sending chat,
+  which no choice takes away. A room's own sessions follow nothing but that. A tool
+  that asks models itself reads `SessionContext::local_only`. Verify with
+  `cargo test --locked -p ocean-agent --lib local_only`, `cargo test --locked -p
+  ocean-protocol --lib local_only` and `cargo test --locked -p ocean-daemon --test
+  local_only`.
+- `src/local_window.rs` asks a local server for its window again before every round
+  after the first. A round that no longer fits is not sent, and `failover.rs` runs it
+  once more with the history fitted to the new window, as it does after a server's own
+  refusal for lack of room.
+- `src/shaped_answer.rs`: an answer that Ocean reads itself comes as JSON of an
+  `AnswerShape`, never from the words of a model. One of the wrong shape gets one more
+  try.
 - A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
   eligible alternate reports “The mesh model is not answering.” Verify with
@@ -939,7 +959,7 @@ execution context while retaining the original durable prompt.
   brings a third one. The rules hold for every change here: only a chat whose
   client is a person's, never one that a Room used; only the provider that has
   just answered, checked again on the resolved route; one call at a time, 20
-  seconds, sent once to one login, and its refusal is recorded nowhere, because
+  seconds, sent to one login and again only for an answer of the wrong shape, and its refusal is recorded nowhere, because
   the small model can have limits of its own. Neither a title nor the error of such a call may reach a log
   line, because both can hold the words of a chat. Saving never queues for the
   session lane: it would get the lane just when the person's next message comes.

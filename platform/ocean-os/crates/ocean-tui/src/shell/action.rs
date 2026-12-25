@@ -470,7 +470,7 @@ pub enum Action {
     SwitchProject(String),
     /// The async `GET /v1/models` fetch for the picker came back.
     ModelsLoaded(crate::shell::client::ModelsResponse),
-    ModelPullProgress(String),
+    ModelPullProgress(uuid::Uuid, String),
     ModelPullFinished {
         notice: Option<String>,
         catalog: Option<crate::shell::client::ModelsResponse>,

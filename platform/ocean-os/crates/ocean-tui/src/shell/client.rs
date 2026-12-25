@@ -1466,6 +1466,9 @@ pub enum ModelPullStatus {
     Pulling {
         completed_bytes: u64,
         total_bytes: u64,
+        /// The model whose download runs first.
+        #[serde(default)]
+        waits_behind: Option<String>,
     },
     Creating {
         context_tokens: Option<u32>,
@@ -1476,6 +1479,8 @@ pub enum ModelPullStatus {
     },
     Failed {
         context_tokens: Option<u32>,
+        #[serde(default)]
+        error: Option<String>,
     },
 }
 
@@ -1720,7 +1725,7 @@ impl DaemonClient {
                 .map(|started| started.job)
                 .map_err(|_| "The daemon returned an invalid download job.".into()),
             reqwest::StatusCode::CONFLICT => {
-                Err("This machine is already downloading a model.".into())
+                Err("Too many downloads already wait for this machine.".into())
             }
             reqwest::StatusCode::BAD_REQUEST => {
                 Err("Check the model name, context, and Ollama machine.".into())
@@ -1771,6 +1776,15 @@ impl DaemonClient {
             .json()
             .await
             .map_err(|_| "The daemon returned invalid download progress.".to_owned())
+    }
+
+    /// Stop a download. Whoever polls it learns how that went.
+    pub async fn cancel_model_pull(&self, job: uuid::Uuid) {
+        let path = format!("{}/v1/models/pull/{}", self.base, job.simple());
+        let request = self.http.delete(path).timeout(Duration::from_secs(10));
+        if let Err(error) = request.send().await {
+            tracing::warn!(%error, "could not cancel a model download");
+        }
     }
 
     /// Preloading uses the owner's key.

@@ -14,6 +14,7 @@ mod native_claude;
 mod native_cli;
 mod operator_key;
 mod resting;
+mod stays_local;
 pub use login_hub::{
     parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
 };
@@ -40,6 +41,7 @@ pub use health::{
     HealthStore, HealthTable, LoginKey, Refusal, RefusalObservation, UnreadyDetails, UnreadyReason,
 };
 pub use resting::{resting_routes, route_rests, RestingRoute};
+pub use stays_local::{selection_stays_local, stays_local};
 
 use std::{
     collections::BTreeMap,

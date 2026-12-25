@@ -393,7 +393,10 @@ async fn a_request_outside_a_turn_renews_an_expired_login_too() {
     let env = machine(dir.path(), &url, logins);
     let runtime = runtime_on(dir.path(), &env);
     let model = "openai-codex/gpt-6-astra";
-    let (advice, _) = runtime.complete_once(model, "", "advise").await.unwrap();
+    let (advice, _) = runtime
+        .complete_once(model, "", "advise", false)
+        .await
+        .unwrap();
     assert_eq!(advice, "advice");
 
     // Compaction asks the same way, and did not get past an expired login before.

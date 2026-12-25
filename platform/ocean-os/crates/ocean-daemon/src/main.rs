@@ -166,6 +166,7 @@ mod identity;
 mod local_model_discovery;
 /// Real Longhouse convene: ready-model admission, awaited council orchestration,
 /// registry-first projection, durable title grant/bind, and raw-token delivery.
+mod local_only;
 mod longhouse_convene;
 /// Persisted-title and read-projection mutation HTTP adapters.
 mod longhouse_governance_control;
@@ -1046,7 +1047,10 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
         .route("/v1/models/pull", post(model_pull::pull_start))
-        .route("/v1/models/pull/{id}", get(model_pull::pull_status))
+        .route(
+            "/v1/models/pull/{id}",
+            get(model_pull::pull_status).delete(model_pull::pull_cancel),
+        )
         // Login hub relay (issue #970): stream a provider model through this
         // daemon's own credential. Operator-gated inside the handler, exactly
         // like the login surface below.
@@ -2315,6 +2319,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models",
         "POST /v1/models/pull",
         "GET /v1/models/pull/{id}",
+        "DELETE /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
         "GET /v1/mcp/servers",
@@ -2531,6 +2536,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/models",
             "POST /v1/models/pull",
             "GET /v1/models/pull/{id}",
+            "DELETE /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
             "GET /v1/mcp/servers",
@@ -7508,6 +7514,7 @@ pub(crate) async fn agent_turn_admission(
         subprocess_caps: agent_capabilities,
         capability_limit: agent_capability_limit,
         yolo: agent_yolo,
+        local_only,
     } = resolved_agent;
 
     // Approval policy is daemon-owned and captured at turn start. The default
@@ -7921,6 +7928,9 @@ pub(crate) async fn agent_turn_admission(
                         effective,
                         reason,
                     });
+                }
+                AgentEvent::LocalOnly { local_only, .. } => {
+                    bridge_bus.emit(local_only::told(bridge_session_id, local_only));
                 }
                 // A spent plan that quietly hands work to a backup login must
                 // be visible too, or a burned-out account hides behind it.
@@ -8398,8 +8408,10 @@ pub(crate) async fn agent_turn_admission(
         .runtime
         .open_steering(core_sid(session_id), request_id);
     let after = message.as_ref().and_then(MessageClaim::goes_on_after);
+    let local_only = local_only || message.as_ref().is_some_and(MessageClaim::local_only);
     let control = control
         .with_steering(steering.inbox())
+        .with_local_only(local_only)
         .going_on_after(after);
     let resting = control.resting.clone();
     let waiter = waits.map(|draft| draft.admitted(&prompt_req, &prompt, control.cancel.clone()));
@@ -8587,8 +8599,8 @@ pub(crate) async fn agent_turn_admission(
                                 operator_prompt,
                                 assistant_response: assistant_text,
                             },
-                            move |alias, system, user| async move {
-                                runtime.complete_once(&alias, &system, &user).await
+                            move |alias, system, user| {
+                                advisor::ask(runtime, core_sid(session_id), alias, system, user)
                             },
                         )
                         .await;
@@ -9571,6 +9583,7 @@ fn session_config_json(
             "env_override": permission_env_override().is_some(),
         },
         "model_source": model_source,
+        "local_only": config.local_only,
     })
 }
 
@@ -9863,6 +9876,7 @@ async fn agent_session_config_patch(
     // Do not also emit the generic transcript-invalidation signal: model
     // metadata does not mutate transcript history, and forcing `/sync` here can
     // race a surface's post-save queued-prompt release.
+    let stayed_local = state.runtime.stays_local(core_sid(session_id));
     match state.runtime.set_session_model_with_lease(
         &session_lease,
         known.id.clone(),
@@ -9873,12 +9887,17 @@ async fn agent_session_config_patch(
             // Re-read the persisted session so the projection reports the
             // stored title (this PATCH's or a previous one's) and goal, not a
             // pre-patch snapshot.
-            let (title, title_source, goal) = match state
+            let (title, title_source, goal, local_only) = match state
                 .runtime
                 .session_model_config_optional(core_sid(session_id))
             {
-                Ok(Some(fresh)) => (fresh.title, fresh.title_source, fresh.goal),
-                _ => (None, None, None),
+                Ok(Some(fresh)) => (
+                    fresh.title,
+                    fresh.title_source,
+                    fresh.goal,
+                    fresh.local_only,
+                ),
+                _ => (None, None, None, stayed_local),
             };
             let config = ocean_agent::SessionModelConfig {
                 model: detail.model,
@@ -9888,6 +9907,7 @@ async fn agent_session_config_patch(
                 title,
                 title_source,
                 goal,
+                local_only,
             };
             emit_agent(
                 &state.events,
@@ -9900,6 +9920,14 @@ async fn agent_session_config_patch(
                     config_revision,
                 },
             );
+            if local_only != stayed_local {
+                emit_agent(
+                    &state.events,
+                    &state.agent_events,
+                    session_id,
+                    local_only::told(session_id, local_only),
+                );
+            }
             (
                 StatusCode::OK,
                 Json(session_config_json(&state, session_id, &config)),
@@ -12023,6 +12051,7 @@ mod tests {
             // Relayed onto the SSE wire (see the bridge match arms).
             AgentEvent::TextDelta { .. }
             | AgentEvent::ModelRerouted { .. }
+            | AgentEvent::LocalOnly { .. }
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
@@ -35490,11 +35519,12 @@ esac
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
-        // two message reads, the two message cancels, the two undo routes and
-        // the one that starts a waiting turn.
+        // two message reads, the two message cancels, the two undo routes,
+        // the one that starts a waiting turn and the one that stops a model
+        // download.
         assert_eq!(
             banner.len(),
-            200,
+            201,
             "route baseline changed; review the manifest"
         );
 

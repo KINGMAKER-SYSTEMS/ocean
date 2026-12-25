@@ -2,7 +2,11 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
+use ocean_agent::AgentRuntime;
 use ocean_agent_sdk::AgentTurnId;
+use ocean_core::SessionId;
+use ocean_protocol::AnswerShape;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::metrics::{AdvisorInFlightGuard, AdvisorOutcome, TurnMetrics};
@@ -48,13 +52,69 @@ pub(super) enum AdvisorExecution {
     Saturated,
 }
 
+/// What the advisor's model answers. Without a note nothing is wrong.
+#[derive(Debug, Deserialize)]
+pub(super) struct Advice {
+    note: String,
+    severity: Severity,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Severity {
+    Info,
+    Concern,
+    Blocker,
+}
+
+impl Severity {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Concern => "concern",
+            Self::Blocker => "blocker",
+        }
+    }
+}
+
+fn advice_shape() -> AnswerShape {
+    AnswerShape {
+        name: "advice",
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "note": {"type": "string"},
+                "severity": {"type": "string", "enum": ["info", "concern", "blocker"]},
+            },
+            "required": ["note", "severity"],
+            "additionalProperties": false,
+        }),
+    }
+}
+
+/// Ask the advisor's model about a turn of this chat. One that runs elsewhere hears
+/// nothing of a chat that stays on its owner's own computers.
+pub(super) async fn ask(
+    runtime: Arc<AgentRuntime>,
+    chat: SessionId,
+    alias: String,
+    system: String,
+    user: String,
+) -> anyhow::Result<(Advice, String)> {
+    let local_only = runtime.stays_local(chat);
+    runtime
+        .complete_shaped(&alias, &system, &user, advice_shape(), local_only)
+        .await
+}
+
 /// The advisor's tight system instruction. It watches, it does not chat: a real
 /// concern in 1-2 sentences, or exactly nothing.
 fn advisor_system_prompt() -> &'static str {
     "You are an advisor silently watching another coding agent. Review the \
      exchange below. If you see a real correctness concern, risk, or blocker, \
-     state it in 1-2 sentences. If nothing is wrong, reply with exactly the \
-     empty string / NOTHING."
+     state it in the note in 1-2 sentences. If nothing is wrong, the note is \
+     empty. The severity is `blocker` for work that breaks something or loses \
+     data, `info` for a matter of taste, and `concern` for the rest."
 }
 
 /// Build the advisor's user turn from the completed main turn. This content is
@@ -62,51 +122,8 @@ fn advisor_system_prompt() -> &'static str {
 fn advisor_user_prompt(operator_prompt: &str, assistant_response: &str) -> String {
     format!(
         "OPERATOR PROMPT:\n{operator_prompt}\n\nASSISTANT RESPONSE:\n{assistant_response}\n\n\
-         Now give your advisor note (1-2 sentences), or NOTHING."
+         Now give your advisor note (1-2 sentences), or an empty one."
     )
-}
-
-fn advisor_note_if_actionable(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let sentinel = trimmed
-        .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_ascii_lowercase();
-    if sentinel.is_empty() || sentinel == "nothing" || sentinel == "none" {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn advisor_severity(note: &str) -> &'static str {
-    let lower = note.to_ascii_lowercase();
-    const BLOCKER: &[&str] = &[
-        "must not",
-        "will break",
-        "data loss",
-        "will fail",
-        "security vulnerability",
-        "critical",
-        "corrupt",
-        "irreversible",
-    ];
-    const MILD: &[&str] = &[
-        "minor",
-        "nitpick",
-        "consider",
-        "might want",
-        "optional",
-        "cosmetic",
-    ];
-    if BLOCKER.iter().any(|w| lower.contains(w)) {
-        "blocker"
-    } else if MILD.iter().any(|w| lower.contains(w)) {
-        "info"
-    } else {
-        "concern"
-    }
 }
 
 /// Run one post-turn advisor attempt. The dedicated permit is acquired without
@@ -120,7 +137,7 @@ pub(super) async fn execute_advisor<F, Fut, E>(
 ) -> AdvisorExecution
 where
     F: FnOnce(String, String, String) -> Fut,
-    Fut: Future<Output = Result<(String, String), E>>,
+    Fut: Future<Output = Result<(Advice, String), E>>,
 {
     let AdvisorInput {
         timeout,
@@ -163,14 +180,14 @@ where
             tracing::warn!(turn_id = %turn_id, "advisor observer provider error; dropping");
             AdvisorExecution::ProviderError
         }
-        Ok(Ok((note, model))) => match advisor_note_if_actionable(&note) {
-            None => {
+        Ok(Ok((Advice { note, severity }, model))) => match note.trim() {
+            "" => {
                 metrics.record_advisor(AdvisorOutcome::Suppressed, started.elapsed());
                 tracing::info!(turn_id = %turn_id, model = %model, "advisor observer suppressed");
                 AdvisorExecution::Suppressed
             }
-            Some(note) => {
-                let severity = advisor_severity(&note);
+            note => {
+                let severity = severity.as_str();
                 metrics.record_advisor(AdvisorOutcome::Emitted, started.elapsed());
                 tracing::info!(
                     turn_id = %turn_id,
@@ -180,7 +197,7 @@ where
                 );
                 AdvisorExecution::Emitted(AdvisorEmission {
                     turn_id,
-                    note,
+                    note: note.to_owned(),
                     severity,
                     model,
                 })
@@ -216,35 +233,42 @@ mod tests {
         assert_eq!(ADVISOR_TIMEOUT, Duration::from_secs(30));
     }
 
-    #[test]
-    fn note_normalization_and_severity_preserve_rendering_behavior() {
-        for suppressed in [
-            "",
-            "   \n  ",
-            "NOTHING",
-            "nothing",
-            "  NOTHING.  ",
-            "\"NOTHING\"",
-            "None",
-        ] {
-            assert_eq!(advisor_note_if_actionable(suppressed), None);
-        }
-        assert_eq!(
-            advisor_note_if_actionable("  The retry loop never breaks on cancel.  "),
-            Some("The retry loop never breaks on cancel.".to_string())
-        );
-        assert_eq!(
-            advisor_severity("This will break and cause data loss."),
-            "blocker"
-        );
-        assert_eq!(advisor_severity("Minor nitpick: rename this."), "info");
-        assert_eq!(advisor_severity("The error path hides failure."), "concern");
+    /// A provider that answers with this advice.
+    fn advice(note: &str, severity: &str) -> Result<(Advice, String), &'static str> {
+        let advice = json!({"note": note, "severity": severity});
+        Ok((serde_json::from_value(advice).unwrap(), "model".into()))
+    }
 
+    #[tokio::test]
+    async fn the_severity_is_the_advisors_own_and_an_empty_note_is_none() {
+        let run = |note: &'static str, severity: &'static str| async move {
+            let metrics = Arc::new(TurnMetrics::default());
+            let input = input(Duration::from_secs(1));
+            let reply = |_, _, _| async move { advice(note, severity) };
+            match execute_advisor(limiter(1), metrics, input, reply).await {
+                AdvisorExecution::Emitted(emission) => Some((emission.note, emission.severity)),
+                other => {
+                    assert_eq!(other, AdvisorExecution::Suppressed);
+                    None
+                }
+            }
+        };
+        // The words of a note say nothing about its severity.
+        let told = run("  Not critical: no data loss.  ", "info").await;
+        assert_eq!(told, Some(("Not critical: no data loss.".into(), "info")));
+        let told = run("Consider that this deletes the backups.", "blocker").await;
+        assert_eq!(told.unwrap().1, "blocker");
+        assert_eq!(run(" \n ", "concern").await, None);
+
+        let schema = advice_shape().schema;
+        let severities = &schema["properties"]["severity"]["enum"];
+        for severity in severities.as_array().unwrap() {
+            let severity = severity.as_str().unwrap();
+            assert_eq!(advice("", severity).unwrap().0.severity.as_str(), severity);
+        }
         let prompt = advisor_user_prompt("do X", "I did Y");
-        assert!(prompt.contains("do X"));
-        assert!(prompt.contains("I did Y"));
-        assert!(prompt.contains("OPERATOR PROMPT"));
-        assert!(prompt.contains("ASSISTANT RESPONSE"));
+        assert!(prompt.contains("OPERATOR PROMPT:\ndo X"));
+        assert!(prompt.contains("ASSISTANT RESPONSE:\nI did Y"));
     }
 
     #[tokio::test]
@@ -255,7 +279,7 @@ mod tests {
         input.turn_id = turn_id;
         input.advisor_alias = "advisor-alias".into();
         let result = execute_advisor(limiter(2), metrics.clone(), input, |_, _, _| async {
-            Ok::<_, &'static str>(("A real concern".into(), "resolved-model".into()))
+            advice("A real concern", "concern")
         })
         .await;
 
@@ -281,7 +305,7 @@ mod tests {
             limiter.clone(),
             metrics.clone(),
             input(Duration::from_millis(10)),
-            |_, _, _| std::future::pending::<Result<(String, String), &'static str>>(),
+            |_, _, _| std::future::pending::<Result<(Advice, String), &'static str>>(),
         )
         .await;
 
@@ -308,7 +332,7 @@ mod tests {
             move |_, _, _| async move {
                 let _ = started_tx.send(());
                 let _ = release_rx.await;
-                Ok::<_, &'static str>(("NOTHING".into(), "model".into()))
+                advice("", "info")
             },
         ));
         started_rx.await.expect("provider call must start");
@@ -322,7 +346,7 @@ mod tests {
             input(Duration::from_secs(1)),
             move |_, _, _| {
                 invoked_for_call.store(true, Ordering::SeqCst);
-                async { Ok::<_, &'static str>(("NOTHING".into(), "model".into())) }
+                async { advice("", "info") }
             },
         )
         .await;
@@ -362,7 +386,7 @@ mod tests {
             metrics.clone(),
             input(Duration::from_secs(1)),
             |_, _, _| async {
-                Err::<(String, String), _>(SecretProviderError {
+                Err::<(Advice, String), _>(SecretProviderError {
                     _secret: "must-never-be-formatted-or-logged",
                 })
             },

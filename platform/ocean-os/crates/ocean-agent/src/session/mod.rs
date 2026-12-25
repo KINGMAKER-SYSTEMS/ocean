@@ -163,6 +163,10 @@ pub struct Session {
     /// Files that an undo changed since the last turn. The next prompt names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) undone: Vec<String>,
+    /// Whether no request of this chat leaves its owner's own computers. `None` until
+    /// a turn decides it, also after an Ocean without this field has saved the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_only: Option<bool>,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -235,6 +239,8 @@ struct SessionWire {
     rows_dropped: bool,
     #[serde(default, deserialize_with = "read_stored")]
     edits: Option<EditRecord>,
+    #[serde(default)]
+    local_only: Option<bool>,
 }
 
 impl SessionWire {
@@ -333,6 +339,7 @@ impl From<SessionWire> for Session {
             rows_dropped,
             edits,
             undone: raw.undone,
+            local_only: raw.local_only,
         };
         session.settle_room_use();
         session
@@ -404,6 +411,7 @@ impl Session {
             rows_dropped: false,
             edits: EditRecord::default(),
             undone: Vec::new(),
+            local_only: None,
         }
     }
 
@@ -493,6 +501,11 @@ impl Session {
         self.updated_ms = ocean_protocol::now_ms();
     }
 
+    /// Whether every request of this chat has to stay on its owner's computers.
+    pub(crate) fn stays_local(&self) -> bool {
+        self.local_only.unwrap_or_default()
+    }
+
     /// Mint a continuation session from `parent`, preserving the parent's route,
     /// workspace/surface metadata, and display title + [`TitleSource`].
     pub fn new_continuation(id: SessionId, parent: &Session) -> Self {
@@ -514,6 +527,7 @@ impl Session {
         session.git_branch = parent.git_branch.clone();
         session.git_commit = parent.git_commit.clone();
         session.client_type = parent.client_type.clone();
+        session.local_only = parent.local_only;
         session.inherit_title_from(parent);
         session
     }
@@ -1849,6 +1863,7 @@ mod history_search_tests {
             rows_dropped: false,
             edits: EditRecord::default(),
             undone: Vec::new(),
+            local_only: None,
         }
     }
 

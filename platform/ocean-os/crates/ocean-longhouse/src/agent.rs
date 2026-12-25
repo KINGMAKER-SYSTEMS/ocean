@@ -41,6 +41,8 @@ pub struct ModelHandle {
     auth: AuthMethod,
     api_key: Option<String>,
     base_url: String,
+    /// The council belongs to a chat that stays on its owner's own computers.
+    local_only: bool,
 }
 
 impl ModelHandle {
@@ -69,16 +71,26 @@ impl ModelHandle {
     /// council can mix models per-agent without touching the daemon's globally
     /// selected model.
     pub fn resolve(alias: &str) -> anyhow::Result<Self> {
+        let config = ocean_providers::resolve_provider_config(&Self::env(alias))
+            .map_err(|e| anyhow::anyhow!("resolve model '{alias}': {e}"))?;
+        Ok(Self::from_provider_config(alias, config))
+    }
+
+    /// Whether requests to this model would leave the owner's own computers.
+    pub fn runs_elsewhere(alias: &str) -> bool {
+        ocean_providers::resolve_model_selection(&Self::env(alias))
+            .is_ok_and(|selection| !ocean_providers::selection_stays_local(&selection))
+    }
+
+    /// The environment with the model selection pinned to the requested alias. We
+    /// intentionally drop any inherited OCEAN_MODEL/OCEAN_PROVIDER so the alias
+    /// decides routing.
+    fn env(alias: &str) -> ProviderEnv {
         let mut env = ProviderEnv::from_process();
-        // Pin the model selection to the requested alias. We intentionally drop
-        // any inherited OCEAN_MODEL/OCEAN_PROVIDER so the alias decides routing.
         env.vars
             .insert("OCEAN_MODEL".to_string(), alias.to_string());
         env.vars.remove("OCEAN_PROVIDER");
-
-        let config = ocean_providers::resolve_provider_config(&env)
-            .map_err(|e| anyhow::anyhow!("resolve model '{alias}': {e}"))?;
-        Ok(Self::from_provider_config(alias, config))
+        env
     }
 
     /// Build a handle from an already-resolved provider config.
@@ -94,7 +106,13 @@ impl ModelHandle {
                 .filter(|_| config.hub.is_none())
                 .map(|c| c.secret.expose().to_string()),
             base_url: config.selection.base_url,
+            local_only: false,
         }
+    }
+
+    pub fn with_local_only(mut self, local_only: bool) -> Self {
+        self.local_only = local_only;
+        self
     }
 
     fn options(&self) -> StreamOptions {
@@ -114,6 +132,7 @@ impl ModelHandle {
             api_key: self.api_key.clone(),
             auth: self.auth,
             base_url: Some(self.base_url.clone()),
+            local_only: self.local_only,
             ..Default::default()
         }
     }
@@ -222,6 +241,23 @@ mod tests {
 
     fn deepseek(key: Option<&str>) -> ProviderConfig {
         config(ProviderId::DeepSeek, "deepseek-v4-flash", key)
+    }
+
+    #[tokio::test]
+    async fn a_council_of_a_local_chat_asks_no_hosted_model() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = deepseek(Some("sk-x"));
+        config.selection.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seat = ModelHandle::from_provider_config("seat", config);
+        let asked = async {
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_ok()
+        };
+        let seat = seat.with_local_only(true);
+        let (answer, asked) = tokio::join!(seat.ask("", "secret"), asked);
+        assert_eq!(answer, None);
+        assert!(!asked);
     }
 
     #[test]

@@ -839,6 +839,8 @@ pub struct App {
     models_pull_peers: Option<Vec<String>>,
     models_pull_form: Option<ModelPullForm>,
     models_pull_running: bool,
+    /// The download that runs, once the daemon has named it.
+    models_pull_job: Option<uuid::Uuid>,
     models_pull_text: Option<String>,
     models_current: String,
     models_sel: usize,
@@ -1132,6 +1134,7 @@ impl App {
             models_pull_peers: None,
             models_pull_form: None,
             models_pull_running: false,
+            models_pull_job: None,
             models_pull_text: None,
             models_current: String::new(),
             models_sel: 0,
@@ -4526,9 +4529,13 @@ impl App {
                 self.models_loading = false;
                 self.models_load_notice = Some(error.clone());
             }
-            Action::ModelPullProgress(text) => self.models_pull_text = Some(text.clone()),
+            Action::ModelPullProgress(job, text) => {
+                self.models_pull_job = Some(*job);
+                self.models_pull_text = Some(text.clone());
+            }
             Action::ModelPullFinished { notice, catalog } => {
                 self.models_pull_running = false;
+                self.models_pull_job = None;
                 self.models_pull_text = notice.clone();
                 if let Some(catalog) = catalog {
                     self.models_update_loads(catalog.clone());
@@ -6148,7 +6155,11 @@ impl App {
                 tokio::spawn(async move {
                     let (notice, catalog) =
                         match client.start_model_pull(&endpoint, &name, context).await {
-                            Ok(job) => poll_model_pull(&client, &tx, job, &name).await,
+                            Ok(job) => {
+                                let text = format!("↓ {name}  starting…");
+                                let _ = tx.send(Action::ModelPullProgress(job, text));
+                                poll_model_pull(&client, &tx, job, &name).await
+                            }
                             Err(error) => (Some(error), None),
                         };
                     let _ = tx.send(Action::ModelPullFinished { notice, catalog });
@@ -6199,6 +6210,12 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.models_apply(),
             KeyCode::Char('r') => self.dispatch(Action::OpenModels),
+            KeyCode::Char('x') if self.models_sel == self.models_entries.len() => {
+                if let Some(job) = self.models_pull_job {
+                    let client = self.client.clone();
+                    tokio::spawn(async move { client.cancel_model_pull(job).await });
+                }
+            }
             _ => {}
         }
     }
@@ -7231,7 +7248,11 @@ impl App {
                 Some(i) if *i == add_index => {
                     let selected = self.models_sel == *i;
                     let marker = if selected { g("▎", "|") } else { " " };
-                    let text = self.models_pull_text.as_deref().unwrap_or("+ Add model…");
+                    let mut text = self.models_pull_text.as_deref().unwrap_or("+ Add model…");
+                    let cancels = format!("{text}  · x cancels");
+                    if selected && self.models_pull_job.is_some() {
+                        text = &cancels;
+                    }
                     let bed = if selected { theme::BG_HL } else { theme::SLATE };
                     let rect = Rect::new(inner.x, ry, inner.width, 1);
                     frame.render_widget(
@@ -9254,8 +9275,13 @@ async fn poll_model_pull(
         };
         let text = match status {
             ModelPullStatus::Pulling {
+                waits_behind: Some(first),
+                ..
+            } => format!("↓ {name}  waits for {}", truncate_str(&first, 32)),
+            ModelPullStatus::Pulling {
                 completed_bytes,
                 total_bytes,
+                ..
             } => {
                 if total_bytes == 0 {
                     format!("↓ {name}  downloading…")
@@ -9292,17 +9318,22 @@ async fn poll_model_pull(
             }
             ModelPullStatus::Done { .. } => break None,
             ModelPullStatus::Failed {
+                error: Some(error), ..
+            } if error == "cancelled" => break Some("The download was cancelled."),
+            ModelPullStatus::Failed {
                 context_tokens: Some(_),
+                ..
             } => {
                 break Some("Ollama could not make the long-context copy.");
             }
             ModelPullStatus::Failed {
                 context_tokens: None,
+                ..
             } => {
                 break Some("Ollama could not finish downloading this model.");
             }
         };
-        if tx.send(Action::ModelPullProgress(text)).is_err() {
+        if tx.send(Action::ModelPullProgress(job, text)).is_err() {
             return (None, None);
         }
     };

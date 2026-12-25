@@ -866,7 +866,7 @@ pub enum AgentEvent {
     /// (`scope: Some`) belongs to a session and is filtered like any
     /// session-bearing event; an unscoped one (`scope: None`) is council-wide
     /// and only reaches the `?all=1` firehose. `turn_waiting.rs` reads one of
-    /// them; the reducer logs and ignores the rest.
+    /// them and the reducer another; it logs and ignores the rest.
     Extension {
         extension: String,
         #[serde(default)]
@@ -5128,9 +5128,37 @@ impl Daemon {
             Some(id) => {
                 persist_model_override(&id);
                 self.go_on(Some(&id));
+                self.choose_for_chat(&id);
             }
             None => clear_persisted_model_override(),
         }
+    }
+
+    /// Choose the model for the open chat too. The composer keeps its model when another
+    /// chat is opened, so a turn that names one says nothing about the chat, and one
+    /// that stays on its owner's own computers may leave them only after this. A chat
+    /// without a turn is unknown to the daemon and needs no choice.
+    fn choose_for_chat(&self, model: &str) {
+        let Some(chat) = self.session_id.get_untracked() else {
+            return;
+        };
+        if !untrack(|| self.device.offers(Feature::Sending)) {
+            return;
+        }
+        let url = self.url.get_untracked();
+        let url = format!(
+            "{}/v1/agent/sessions/{chat}/config",
+            url.trim_end_matches('/')
+        );
+        let body = serde_json::json!({ "model": model });
+        spawn_local(async move {
+            let Ok(request) = Request::patch(&url).json(&body) else {
+                return;
+            };
+            if let Err(error) = request.send().await {
+                log::warn!("the chat did not get its model: {error}");
+            }
+        });
     }
 
     /// Select the per-turn folder-as-agent (OCEAN-378). Purely client-side: the
@@ -7507,6 +7535,13 @@ fn apply_event(
                     entries.drain(0..len - MAX_CANVAS_PATCHES);
                 }
             });
+        }
+        AgentEvent::Extension {
+            extension, payload, ..
+        } if extension == "ocean.local_only" => {
+            if let Some(text) = payload["text"].as_str() {
+                status.set(text.to_owned());
+            }
         }
         AgentEvent::Extension { extension, .. } => {
             // Extension frames carry no transcript state, so there is nothing

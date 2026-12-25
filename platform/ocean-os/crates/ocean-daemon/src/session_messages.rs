@@ -321,6 +321,9 @@ pub(crate) struct SavedRequest {
     /// All that its turns may ever use, whatever the agent lists by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tools: Option<Vec<String>>,
+    /// The chat that sent it stays on its owner's own computers, and so does this work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
     /// Set while it waits for a provider and in the turn after that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait: Option<Wait>,
@@ -615,14 +618,15 @@ impl SessionMessages {
         };
         let body_hash = body_hash(&serde_json::to_vec(&request).expect("turn request serializes"));
         let client_type = request.client_type.clone();
+        let sender = task.sender.as_ref();
         let body = SavedRequest {
             config_dir: config_dir(runtime),
             device: task.device,
             tools: task.tools,
+            local_only: sender.is_some_and(|sender| runtime.stays_local(sender.session_id)),
             wait: None,
             request,
         };
-        let sender = task.sender.as_ref();
         let row = SessionMessage {
             body_hash,
             from_label: client_type.unwrap_or_else(|| UNKNOWN_CLIENT.into()),
@@ -842,6 +846,7 @@ impl SessionMessages {
             turn_id: AgentTurnId::new_v4(),
             start: Start::Resumed,
             tools: request.tools.clone(),
+            local_only: request.local_only,
             wait: request.wait.clone(),
             unattended: request.request.on_restart.is_some(),
             _admission: admission,
@@ -893,6 +898,7 @@ impl SessionMessages {
                 resume: saved.request.on_restart == Some(OnRestart::Resume),
             },
             tools: saved.tools.clone(),
+            local_only: saved.local_only,
             wait: None,
             unattended: true,
             _admission: admission,
@@ -1069,6 +1075,7 @@ impl SessionMessages {
                     resumable: resumable(&submission.request),
                 }),
                 tools: None,
+                local_only: false,
                 wait: None,
                 unattended: false,
                 _admission: admission,
@@ -1165,6 +1172,7 @@ pub(crate) struct MessageClaim {
     start: Start,
     /// See [`SavedRequest`].
     tools: Option<Vec<String>>,
+    local_only: bool,
     wait: Option<Wait>,
     unattended: bool,
     _admission: OwnedMutexGuard<()>,
@@ -1210,6 +1218,11 @@ impl MessageClaim {
         matches!(self.start, Start::Queued { .. } | Start::GoesOn { .. })
     }
 
+    /// Whether the chat that sent it stays on its owner's own computers.
+    pub(crate) fn local_only(&self) -> bool {
+        self.local_only
+    }
+
     /// All the tools that the turn may use, if that was saved with the message:
     /// what was saved, less what its agent no longer lists.
     pub(crate) fn tools(&self, agent: Option<&[String]>) -> Option<Vec<String>> {
@@ -1252,6 +1265,7 @@ impl MessageClaim {
                     config_dir: config_dir(runtime),
                     device,
                     tools: None,
+                    local_only: false,
                     wait: None,
                     request: AgentTurnRequest {
                         session_id: admitted.session_id.map(AgentSessionId),

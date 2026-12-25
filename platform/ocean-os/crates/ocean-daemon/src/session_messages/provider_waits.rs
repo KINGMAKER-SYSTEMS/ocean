@@ -121,6 +121,7 @@ impl SessionMessages {
                 resume: goes_on(&saved.request) && !restarted,
             },
             tools: saved.tools.clone(),
+            local_only: saved.local_only,
             wait: saved.wait.clone(),
             unattended: saved.request.on_restart.is_some(),
             _admission: admission,

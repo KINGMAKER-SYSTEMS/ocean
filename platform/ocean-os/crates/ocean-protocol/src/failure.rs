@@ -105,6 +105,7 @@ impl Error {
             Self::StreamDropped(_) => FailureClass::Interrupted,
             Self::Http(_) => FailureClass::Unreachable,
             Self::Cancelled => FailureClass::Cancelled,
+            Self::LeavesOwnComputers { .. } => FailureClass::BadRequest,
             Self::Other(text) if text.starts_with(ANTIGRAVITY_QUOTA_SPENT) => {
                 FailureClass::QuotaSpent
             }

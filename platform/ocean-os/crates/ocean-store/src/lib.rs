@@ -100,6 +100,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 mod database_version;
 pub mod places;
 mod room_connection;
+mod room_local_only;
 mod room_mail_drafts;
 mod room_profile;
 mod room_resources;
@@ -2467,6 +2468,8 @@ impl SqliteRoomStore {
         // Rooms Phase 2b tables (idempotent; see `room_profile.rs`).
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
+        self.conn
+            .execute_batch(room_local_only::ROOM_LOCAL_ONLY_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
         // Serialize inspection and ALTER across concurrent store openers.
         let tx = self

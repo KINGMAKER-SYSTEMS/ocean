@@ -106,6 +106,14 @@ pub fn event_to_update(
             "⚠ {requested} unavailable — turn running on {effective} (fallback)\n"
         )))),
 
+        AgentTurnEvent::Extension {
+            extension, payload, ..
+        } if extension == "ocean.local_only" => {
+            let text = payload["text"].as_str()?;
+            let line = text_chunk(format!("{text}\n"));
+            Some(SessionUpdate::AgentMessageChunk(line))
+        }
+
         // A spent plan handing work to a backup login is said out loud too.
         AgentTurnEvent::AccountSwitched {
             provider, from, to, ..
@@ -361,6 +369,23 @@ mod tests {
     use ocean_agent_sdk::{AgentSessionId, AgentTurnId};
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn a_chat_that_stays_on_the_owners_computers_says_so() {
+        let told = |extension: &str| {
+            let event = AgentTurnEvent::Extension {
+                extension: extension.into(),
+                payload: json!({"local_only": true, "text": "This chat stays."}),
+                scope: Some(AgentSessionId(Uuid::from_u128(1))),
+            };
+            event_to_update(&event, &mut RunningCalls::new())
+        };
+        let Some(SessionUpdate::AgentMessageChunk(chunk)) = told("ocean.local_only") else {
+            panic!("the editor is not told");
+        };
+        assert_eq!(chunk.content, text_block("This chat stays.\n"));
+        assert!(told("ocean.session_title_changed").is_none());
+    }
 
     #[test]
     fn tool_kind_classifies_names_case_insensitively_and_in_order() {
