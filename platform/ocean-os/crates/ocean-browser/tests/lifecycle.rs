@@ -84,7 +84,7 @@ fn fake_browser() -> PathBuf {
         .join("examples/fake_browser");
     assert!(
         fake.is_file(),
-        "run without --test, or with --examples too, so that cargo builds {}",
+        "run without --test, so that cargo builds {}",
         fake.display()
     );
     fake

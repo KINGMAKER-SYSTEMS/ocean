@@ -66,6 +66,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 # Isolated, auto-cleaned temp roots for the system_prompt tests so they never
 # read (or mutate) the operator's real ~/.config/ocean-rs/assistants (OCEAN-285).
 # Unique per test, dropped on scope exit — no shared process env, no save/restore

@@ -8,10 +8,11 @@
 //! **Permission contract:** actuation tools (navigate, click, type, key, eval_js,
 //! tab open/switch/close, enable-downloads) are permission-gated. Read-only
 //! perception/inspect (read_page, screenshot, console, network, scroll), the
-//! network capture and the read-only shell listers are permission-free. The shared
-//! browser is also a person's, so there the reads only reach tabs that Ocean opened,
-//! switched to, acted on or had as its active one, and starting the capture, which
-//! listens to every tab, is gated.
+//! network capture, the list of downloads and the read-only shell listers are
+//! permission-free. The shared browser is also a person's, so there the reads only
+//! reach tabs that Ocean opened, switched to, acted on or had as its active one.
+//! Starting the capture, which listens to every tab, and the list of downloads,
+//! which names the person's own files too, are gated there.
 //!
 //! **BrowserActivity contract:** every tool that performs a *live browser action*
 //! (a CDP round-trip to the running Chrome) emits a `BrowserActivity { active: true }`

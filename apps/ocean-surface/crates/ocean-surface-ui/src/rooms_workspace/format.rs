@@ -43,6 +43,7 @@ pub(super) fn participant_kind_label(kind: RoomParticipantKind) -> &'static str 
         RoomParticipantKind::Bot => "bot",
         RoomParticipantKind::Tool => "tool",
         RoomParticipantKind::System => "system",
+        RoomParticipantKind::Service => "service",
     }
 }
 

@@ -806,7 +806,7 @@ pub struct SessionDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
     /// Cumulative provider model rounds executed across this session, including
-    /// rounds whose transcript rows were trimmed by storage caps or compaction.
+    /// rounds whose rows an earlier version of Ocean dropped.
     #[serde(default)]
     pub model_rounds: u32,
     /// Provider model rounds executed during the most recent turn.

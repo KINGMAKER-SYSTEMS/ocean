@@ -559,10 +559,10 @@ with `XDG_STATE_HOME`. Otherwise its copies stay until you delete them by hand.
 | `ocean.toml`, `projects.json`, `member.toml`, `devices.toml` | Links, and `.git` folders in `agents`, `assistants` and `skills` |
 | The approval mode and the last model (`permission_mode_pref`, `yolo_pref`, `last_model`) | The prompts typed in the terminal (`tui_history`), and what Ocean makes again by itself, such as `session-index.db` |
 
-Nothing else in the state folder is copied. The log and the reports of the
-watchdog are about this computer and stay where they are after a restore. The
-last good `ocean.toml` in `settings/` is a copy itself, and the next start or turn
-with a correct file renews it.
+Nothing else in the state folder is copied. The downloads of private browsers, the
+undo record, the log and the reports of the watchdog stay where they are after a
+restore. The last good `ocean.toml` in `settings/` is a copy itself, and the next
+start or turn with a correct file renews it.
 
 The keys of shared rooms are in `rooms.db`, so they are in the copies too. A key
 that stands in a chat or in an agent's own text is copied with it.
@@ -577,7 +577,9 @@ that stands in a chat or in an agent's own text is copied with it.
   change is the same file on disk in several copies and takes no more space, so
   never change anything inside a copy.
 - In a test with 770 MB of data, the first copy took 220 MB and all copies of two
-  weeks together 1.6 GB, almost half of that for `observatory.db`.
+  weeks together 1.6 GB, almost half of that for `observatory.db`. Chats were cut
+  to 200 messages then. A chat that changed is in each copy as a whole, so one of
+  100 MB that is in use every day needs several GB.
 
 ### Put a copy back
 
@@ -607,7 +609,14 @@ systemctl --user disable --now ocean-daemon
 moves to `replaced-<time>` in the state folder, and only then the data from the copy
 takes its place. Nothing is deleted. What the copy does not have stays where it is.
 A copy leaves out logins, keys, links and `.git` folders. If an agent, a skill or a
-chat misses one, take it from `replaced-<time>`. Then start the daemon again:
+chat misses one, take it from `replaced-<time>`.
+
+Turns that programs sent with a `message_id` go back to their state in the copy as
+well. One that ran at that moment and was sent with `on_restart: "resume"` runs once
+more. One that was sent later is unknown, so a program that sends it again starts it
+anew.
+
+Then start the daemon again:
 
 ```bash
 # macOS

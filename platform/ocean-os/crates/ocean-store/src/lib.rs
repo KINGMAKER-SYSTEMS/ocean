@@ -4508,7 +4508,7 @@ impl SqliteRoomStore {
         // The per-owner cap, inside the same transaction as the insert: an
         // already-recorded service re-joining does not consume a new slot
         // (its binding row is the one the cap already counted), so the count
-        // excludes this service's own row.
+        // excludes this service's own row. The owner's agents have rows here too.
         let owned: i64 = tx.query_row(
             "SELECT COUNT(*) FROM room_agent_owners o
               WHERE o.room_id = ?1 AND o.owner_id = ?2
@@ -4516,7 +4516,7 @@ impl SqliteRoomStore {
                 AND EXISTS (
                     SELECT 1 FROM participants p
                      WHERE p.room_id = o.room_id AND p.id = o.agent_id
-                       AND p.kind IN ('agent', 'service')
+                       AND p.kind = 'service'
                 )",
             params![key.as_str(), owner_id, participant.id],
             |r| r.get(0),
@@ -13734,6 +13734,9 @@ mod tests {
         let key = RoomKey::new("service-cap");
         s.create(key.clone(), "Service Cap", None, now()).unwrap();
         s.add_participant(&key, human("alice", "Alice"), now())
+            .unwrap();
+        // An agent of the same owner takes no place of a service.
+        s.add_agent_participant_with_owner(&key, owned_agent("scribe", "Scribe"), "alice", now())
             .unwrap();
         for n in 0..8 {
             s.add_service_participant_with_owner(
