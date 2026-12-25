@@ -55,9 +55,9 @@
 
 use crate::claim::{Anchor, Claim};
 use crate::seams::{is_repo_relative, Baseline, Resolution, Resolver, WORKTREE};
+use ocean_ast::definitions;
 use std::path::PathBuf;
 use std::process::Command;
-use tree_sitter::{Node, Parser};
 
 /// Symbol-presence + signature-hash resolver. Layer B1 organ behind the
 /// `Resolver` seam — same trait, same path-traversal guard, same
@@ -388,30 +388,8 @@ fn fnv1a64(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Rust: tree-sitter symbol location + signature shape
+// Rust and TypeScript: symbol location + signature shape
 // ---------------------------------------------------------------------------
-
-/// Item kinds whose `name` field can match an anchor symbol.
-const NAMED_ITEM_KINDS: &[&str] = &[
-    "function_item",
-    "function_signature_item",
-    "struct_item",
-    "enum_item",
-    "union_item",
-    "trait_item",
-    "mod_item",
-    "const_item",
-    "static_item",
-    "type_item",
-    "macro_definition",
-];
-
-/// Kinds whose signature excludes the `body`: a function's body, a module's
-/// contents and an impl's items may churn freely without changing what the
-/// anchor attests (the declaration shape). Everything else (struct fields,
-/// enum variants, a trait's method set, const/static/type values) IS the
-/// shape and hashes in full.
-const BODYLESS_SIG_KINDS: &[&str] = &["function_item", "mod_item", "impl_item"];
 
 /// Three-way outcome of probing a source blob for a symbol: presence with a
 /// shape hash, attested absence, or a blob we cannot parse — which is no
@@ -432,320 +410,68 @@ impl SymbolProbe {
     }
 }
 
-/// Probe for the signature shapes of every item named `symbol` in `source`,
-/// in document order. `Absent` = parsed clean, no such symbol; `Unparseable`
-/// = the source can't be parsed well enough to attest absence. A
-/// path-qualified symbol (`module::name`) matches on its last segment.
+/// `a::run` anchors `run` inside a scope named `a` — the qualifier is matched
+/// against enclosing mod/impl/trait names, not discarded, so an unrelated
+/// same-named item in another module can never corrupt the hash (leading
+/// `crate`/`self` are path noise, not scopes).
 fn rust_sig_hash(source: &str, symbol: &str) -> SymbolProbe {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .expect("tree-sitter-rust grammar version matches tree-sitter core");
-    let Some(tree) = parser.parse(source, None) else {
-        return SymbolProbe::Unparseable;
-    };
-    // `a::run` anchors `run` inside a scope named `a` — the qualifier is
-    // matched against enclosing mod/impl/trait names, not discarded, so an
-    // unrelated same-named item in another module can never corrupt the
-    // hash (leading `crate`/`self` are path noise, not scopes).
-    let segs: Vec<&str> = symbol
+    let segs = symbol
         .split("::")
-        .filter(|s| !s.is_empty() && *s != "crate" && *s != "self")
-        .collect();
-    let (want, qual) = match segs.split_last() {
-        Some((w, q)) => (*w, q),
-        None => return SymbolProbe::Absent,
-    };
-    let mut sigs: Vec<String> = Vec::new();
-    let mut scope: Vec<Vec<String>> = Vec::new();
-    collect_rust_sigs(tree.root_node(), source, want, qual, &mut scope, &mut sigs);
-    if sigs.is_empty() {
-        // tree-sitter recovers around syntax errors; a miss in a broken tree
-        // can be the breakage hiding the item, not evidence of removal.
-        if tree.root_node().has_error() {
-            return SymbolProbe::Unparseable;
-        }
-        return SymbolProbe::Absent;
-    }
-    SymbolProbe::Found(fnv1a64(&sigs.join("\n")))
+        .filter(|s| !s.is_empty() && *s != "crate" && *s != "self");
+    sig_hash(source, ocean_ast::Lang::Rust, &Vec::from_iter(segs))
 }
 
-fn collect_rust_sigs(
-    node: Node,
-    source: &str,
-    want: &str,
-    qual: &[&str],
-    scope: &mut Vec<Vec<String>>,
-    sigs: &mut Vec<String>,
-) {
-    let mut matched = false;
-    if NAMED_ITEM_KINDS.contains(&node.kind()) {
-        if let Some(name) = node.child_by_field_name("name") {
-            matched = node_text(name, source) == want;
-        }
-    } else if node.kind() == "impl_item" {
-        // `impl Foo` / `impl Trait for Foo` anchors by the type or trait name.
-        matched = ["type", "trait"].iter().any(|f| {
-            node.child_by_field_name(f)
-                .is_some_and(|n| base_type_name(node_text(n, source)) == want)
-        });
-    }
-    // A qualified anchor must sit in a scope whose innermost names spell the
-    // qualifier (`a::run` = `run` directly inside something named `a`).
-    if matched && scope_matches(scope, qual) {
-        sigs.push(signature_text(node, source));
-    }
-    // Entering a named scope? mods, impls, and traits qualify their contents.
-    // An impl scope answers to EVERY name it carries: `impl MyTrait for Gate`
-    // qualifies its methods as both `Gate::method` and `MyTrait::method` —
-    // recording only the implementor would kill trait-qualified anchors.
-    let entered: Option<Vec<String>> = match node.kind() {
-        "mod_item" | "trait_item" => node
-            .child_by_field_name("name")
-            .map(|n| vec![node_text(n, source).to_string()]),
-        "impl_item" => {
-            let names: Vec<String> = ["type", "trait"]
-                .iter()
-                .filter_map(|f| {
-                    node.child_by_field_name(f)
-                        .map(|n| base_type_name(node_text(n, source)).to_string())
-                })
-                .collect();
-            (!names.is_empty()).then_some(names)
-        }
-        _ => None,
+/// Qualified anchors accept both `.` and `::` separators (handoffs write
+/// `Class.method`; the extractor emits `ns::name`).
+fn ts_sig_hash(source: &str, symbol: &str, tsx: bool) -> SymbolProbe {
+    let lang = match tsx {
+        true => ocean_ast::Lang::Tsx,
+        false => ocean_ast::Lang::TypeScript,
     };
-    let pushed = entered.is_some();
-    if let Some(names) = entered {
-        scope.push(names);
-    }
-    // Always recurse: methods inside impls, items inside mods, nested fns.
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_rust_sigs(child, source, want, qual, scope, sigs);
-    }
-    if pushed {
-        scope.pop();
+    let dotted = symbol.replace("::", ".");
+    let segs = dotted.split('.').filter(|s| !s.is_empty());
+    sig_hash(source, lang, &Vec::from_iter(segs))
+}
+
+/// Hash the shapes of every item that `segs`, a name after its qualifiers, names
+/// in `source`, in document order. `Absent` = parsed clean, no such symbol;
+/// `Unparseable` = the source can't be parsed well enough to attest absence.
+fn sig_hash(source: &str, lang: ocean_ast::Lang, segs: &[&str]) -> SymbolProbe {
+    let Some(found) = definitions(source, lang) else {
+        return SymbolProbe::Unparseable;
+    };
+    let Some((want, qual)) = segs.split_last() else {
+        return SymbolProbe::Absent;
+    };
+    let sigs: Vec<&str> = found
+        .items
+        .iter()
+        .filter(|item| item.names.iter().any(|name| name == want))
+        .filter(|item| scope_matches(&item.scope, qual))
+        .map(|item| item.shape.as_str())
+        .collect();
+    if !sigs.is_empty() {
+        SymbolProbe::Found(fnv1a64(&sigs.join("\n")))
+    } else if found.has_errors {
+        // tree-sitter recovers around syntax errors; a miss in a broken tree
+        // can be the breakage hiding the item, not evidence of removal.
+        SymbolProbe::Unparseable
+    } else {
+        SymbolProbe::Absent
     }
 }
 
 /// True when `qual` is the innermost suffix of the current scope chain — an
 /// unqualified anchor (empty `qual`) matches anywhere, preserving the
 /// existing all-same-named-items hashing for bare symbols. Each scope level
-/// carries every name it answers to (an impl: implementor type AND trait).
+/// carries every name it answers to: `impl MyTrait for Gate` qualifies its
+/// methods as both `Gate::method` and `MyTrait::method`.
 fn scope_matches(scope: &[Vec<String>], qual: &[&str]) -> bool {
-    if qual.is_empty() {
-        return true;
-    }
-    if qual.len() > scope.len() {
-        return false;
-    }
-    scope[scope.len() - qual.len()..]
-        .iter()
-        .zip(qual.iter())
-        .all(|(names, q)| names.iter().any(|s| s == q))
-}
-
-/// `FileExistsResolver` from `FileExistsResolver<'a, T>` / `crate::seams::FileExistsResolver`.
-fn base_type_name(type_text: &str) -> &str {
-    let head = type_text.split('<').next().unwrap_or(type_text).trim();
-    head.rsplit("::").next().unwrap_or(head)
-}
-
-/// The item's shape as a canonical token stream — minus its `body` for kinds
-/// where the body is not part of the attested shape. Token-level (tree-sitter
-/// leaves joined by single spaces) rather than text-level, so formatting
-/// churn (rustfmt reflow, re-indents, newline placement) can never read as a
-/// shape change while string-literal contents stay byte-exact. Comments are
-/// skipped: prose churn is not structure.
-fn signature_text(node: Node, source: &str) -> String {
-    let end_limit = if BODYLESS_SIG_KINDS.contains(&node.kind()) {
-        node.child_by_field_name("body")
-            .map_or(node.end_byte(), |b| b.start_byte())
-    } else {
-        node.end_byte()
-    };
-    let mut tokens: Vec<&str> = Vec::new();
-    collect_tokens(node, source, end_limit, &mut tokens);
-    tokens.join(" ")
-}
-
-fn collect_tokens<'s>(node: Node, source: &'s str, end_limit: usize, tokens: &mut Vec<&'s str>) {
-    if node.start_byte() >= end_limit {
-        return;
-    }
-    if node.child_count() == 0 {
-        // `line_comment`/`block_comment` are Rust's kinds; `comment` is
-        // TypeScript's. Prose churn is not structure in either grammar.
-        if !matches!(node.kind(), "line_comment" | "block_comment" | "comment") {
-            tokens.push(node_text(node, source));
-        }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_tokens(child, source, end_limit, tokens);
-    }
-}
-
-fn node_text<'s>(node: Node, source: &'s str) -> &'s str {
-    &source[node.start_byte()..node.end_byte()]
-}
-
-// ---------------------------------------------------------------------------
-// TypeScript / TSX: tree-sitter symbol location + signature shape
-// ---------------------------------------------------------------------------
-
-/// TS declaration kinds whose `name` field can match an anchor symbol.
-/// `variable_declarator`/`public_field_definition` cover the
-/// `const requiresPermission = (...) => ...` and class-property-arrow
-/// patterns; `method_definition` covers methods, getters and setters.
-const TS_NAMED_KINDS: &[&str] = &[
-    "function_declaration",
-    "generator_function_declaration",
-    "function_signature",
-    "class_declaration",
-    "abstract_class_declaration",
-    "interface_declaration",
-    "type_alias_declaration",
-    "enum_declaration",
-    "method_definition",
-    "method_signature",
-    "abstract_method_signature",
-    "variable_declarator",
-    "public_field_definition",
-    "internal_module",
-    "module",
-];
-
-/// TS kinds whose `body` is excluded from the shape — implementation churn
-/// inside a function/method/class/namespace must not read as a signature
-/// change. Interfaces, type aliases, enums and method signatures hash in
-/// full: their contents ARE the shape.
-const TS_BODYLESS_SIG_KINDS: &[&str] = &[
-    "function_declaration",
-    "generator_function_declaration",
-    "method_definition",
-    "class_declaration",
-    "abstract_class_declaration",
-    "internal_module",
-    "module",
-];
-
-/// TS scopes that qualify their contents for qualified anchors:
-/// `Class.method` / `ns.fn` (namespaces, modules, classes, interfaces).
-const TS_SCOPE_KINDS: &[&str] = &[
-    "class_declaration",
-    "abstract_class_declaration",
-    "interface_declaration",
-    "internal_module",
-    "module",
-];
-
-/// Probe TypeScript/TSX source for `symbol` — the exact mirror of
-/// [`rust_sig_hash`]'s three-state epistemics. Qualified anchors accept both
-/// `.` and `::` separators (handoffs write `Class.method`; the extractor
-/// emits `ns::name`); the qualifier matches enclosing namespace/module/class
-/// names via the same scope-chain walk as Rust.
-fn ts_sig_hash(source: &str, symbol: &str, tsx: bool) -> SymbolProbe {
-    let mut parser = Parser::new();
-    let grammar = if tsx {
-        tree_sitter_typescript::LANGUAGE_TSX
-    } else {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT
-    };
-    parser
-        .set_language(&grammar.into())
-        .expect("tree-sitter-typescript grammar version matches tree-sitter core");
-    let Some(tree) = parser.parse(source, None) else {
-        return SymbolProbe::Unparseable;
-    };
-    let dotted = symbol.replace("::", ".");
-    let segs: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
-    let (want, qual) = match segs.split_last() {
-        Some((w, q)) => (*w, q),
-        None => return SymbolProbe::Absent,
-    };
-    let mut sigs: Vec<String> = Vec::new();
-    let mut scope: Vec<Vec<String>> = Vec::new();
-    collect_ts_sigs(tree.root_node(), source, want, qual, &mut scope, &mut sigs);
-    if sigs.is_empty() {
-        // Same epistemics as Rust: a miss inside an error-bearing tree can be
-        // the breakage hiding the item, not evidence of removal.
-        if tree.root_node().has_error() {
-            return SymbolProbe::Unparseable;
-        }
-        return SymbolProbe::Absent;
-    }
-    SymbolProbe::Found(fnv1a64(&sigs.join("\n")))
-}
-
-fn collect_ts_sigs(
-    node: Node,
-    source: &str,
-    want: &str,
-    qual: &[&str],
-    scope: &mut Vec<Vec<String>>,
-    sigs: &mut Vec<String>,
-) {
-    let matched = TS_NAMED_KINDS.contains(&node.kind())
-        && node
-            .child_by_field_name("name")
-            .is_some_and(|n| node_text(n, source) == want);
-    if matched && scope_matches(scope, qual) {
-        sigs.push(ts_signature_text(node, source));
-    }
-    // TS scopes are single-named (class/interface/namespace/enum) — one
-    // alternative per level, unlike Rust impls which answer to two.
-    let entered = if TS_SCOPE_KINDS.contains(&node.kind()) {
-        node.child_by_field_name("name")
-            .map(|n| vec![node_text(n, source).to_string()])
-    } else {
-        None
-    };
-    let pushed = entered.is_some();
-    if let Some(names) = entered {
-        scope.push(names);
-    }
-    // Always recurse: export statements wrap declarations, methods sit
-    // inside class bodies, namespaces nest.
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_ts_sigs(child, source, want, qual, scope, sigs);
-    }
-    if pushed {
-        scope.pop();
-    }
-}
-
-/// TS shape end: like Rust's, the body is cut for function-like and
-/// container kinds; a declarator whose value is a function expression /
-/// arrow keeps the parameter list + return type but drops the function body
-/// (`const f = (a: A): B => …` hashes as `const f = (a: A): B =>`).
-fn ts_signature_text(node: Node, source: &str) -> String {
-    let mut end_limit = node.end_byte();
-    if TS_BODYLESS_SIG_KINDS.contains(&node.kind()) {
-        if let Some(body) = node.child_by_field_name("body") {
-            end_limit = body.start_byte();
-        }
-    } else if matches!(
-        node.kind(),
-        "variable_declarator" | "public_field_definition"
-    ) {
-        if let Some(value) = node.child_by_field_name("value") {
-            if matches!(
-                value.kind(),
-                "arrow_function" | "function_expression" | "generator_function"
-            ) {
-                if let Some(body) = value.child_by_field_name("body") {
-                    end_limit = body.start_byte();
-                }
-            }
-        }
-    }
-    let mut tokens: Vec<&str> = Vec::new();
-    collect_tokens(node, source, end_limit, &mut tokens);
-    tokens.join(" ")
+    scope.len() >= qual.len()
+        && scope[scope.len() - qual.len()..]
+            .iter()
+            .zip(qual)
+            .all(|(names, q)| names.iter().any(|s| s == q))
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +521,58 @@ mod tests {
         // A signature change (return type) MUST flip it.
         let c = "const requiresPermission = function(action: string): number { return 1; }\n";
         assert_ne!(ha, ts_sig_hash(c, "requiresPermission", false));
+    }
+
+    /// Handoffs and memories hold these hashes: whatever changes one here makes
+    /// every saved claim of its kind stale.
+    #[test]
+    fn saved_hashes_stay_what_they_were() {
+        let rust = "mod gates {\n    /// Doc.\n    pub(crate) async fn pass<'a, T: Copy>(a: &'a T, // why\n        b: u8) -> bool where T: Send { inner() }\n    pub struct Gate<T> { pub level: T, /* c */ name: &'static str }\n    impl<T: Copy> crate::Check for Gate<T> { type Out = T; const N: usize = 4; fn check(&self) {} }\n    pub trait Check { type Out; fn check(&self); fn twice(&self) { self.check() } }\n    pub enum Mode { Open(u8), Closed { why: String } }\n    static NAMES: [&str; 2] = [\"a  b\", \"c\"];\n    macro_rules! gate { ($a:expr) => { $a }; }\n}\n";
+        let typescript = "export abstract class Gate<T> extends Base {\n  private open = async (a: string): Promise<void> => { go(a); };\n  static limit: number = 4;\n  constructor(private level: T) { super(); }\n  get level(): T { return 1; } // why\n  abstract close(): void;\n}\nexport interface Check { (a: string): boolean; pass(a?: number): void; }\nnamespace gates { export function* all() { yield 1; } }\nexport const pick = function <T>(a: T) { return a; }, LIMIT = [1, 2];\nexport type Mode = 'open' | { closed: string };\nenum Level { Low = 1, High }\n";
+        for (symbol, hash) in [
+            ("pass", "4ff4371dd7ad9c59"),
+            ("gates::pass", "4ff4371dd7ad9c59"),
+            ("Gate", "b1c1734faf5e4436"),
+            ("Check", "edc8cc44ddab1bcf"),
+            ("Gate::check", "2cebb04f5b9e3e6c"),
+            ("Check::check", "3840c3b2119660f4"),
+            ("check", "3840c3b2119660f4"),
+            ("twice", "94be0b29e8385314"),
+            ("Out", "4c7d896b9ff5b17b"),
+            ("N", "ff50fa424aa6d518"),
+            ("Mode", "c3adf0fbde10157d"),
+            ("NAMES", "5fd03628e3f83275"),
+            ("gate", "24b837bfbfc9f6b7"),
+            ("gates", "4bacbff776356337"),
+        ] {
+            assert_eq!(
+                rust_sig_hash(rust, symbol).found().as_deref(),
+                Some(hash),
+                "{symbol}"
+            );
+        }
+        for (symbol, hash) in [
+            ("Gate", "a68a1dfc356748d2"),
+            ("Gate.open", "7cf36da7df708c8c"),
+            ("limit", "051c938634cfdd14"),
+            ("constructor", "d5719f5c469e55c3"),
+            ("level", "bbdc053eb601f0e0"),
+            ("close", "a2d7e5ee46f28ca8"),
+            ("Check", "63939002569a9d7a"),
+            ("pass", "43a267c5556387a6"),
+            ("gates", "9e9242ec263be04c"),
+            ("gates.all", "3c568d0de2af3863"),
+            ("pick", "a3a1e2044c6f66a1"),
+            ("LIMIT", "dadc704cf4739798"),
+            ("Mode", "4ffd60c2205bc21b"),
+            ("Level", "6407dd1ded8a5b14"),
+        ] {
+            assert_eq!(
+                ts_sig_hash(typescript, symbol, false).found().as_deref(),
+                Some(hash),
+                "{symbol}"
+            );
+        }
     }
 
     const RUST_SRC: &str = r#"
@@ -1449,20 +1227,6 @@ export enum Mode { Open, Closed }
         assert!(language_of("x.jsx").is_none());
         assert!(language_of("Makefile").is_none());
         assert!(language_of("").is_none());
-    }
-
-    #[test]
-    fn base_type_name_reduces_to_the_bare_identifier() {
-        assert_eq!(
-            base_type_name("FileExistsResolver<'a, T>"),
-            "FileExistsResolver"
-        );
-        assert_eq!(
-            base_type_name("crate::seams::FileExistsResolver"),
-            "FileExistsResolver"
-        );
-        assert_eq!(base_type_name("Foo"), "Foo");
-        assert_eq!(base_type_name(" a::B<C<D>> "), "B");
     }
 
     /// One scope level: every name it answers to (an impl: implementor AND trait).

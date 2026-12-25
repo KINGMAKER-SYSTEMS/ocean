@@ -1,4 +1,5 @@
-//! Read-time structural code summarization powered by tree-sitter.
+//! Read-time structural code summarization powered by tree-sitter, and what a
+//! source file defines ([`definitions`]).
 //!
 //! [`summarize_code`] folds function/method/struct/enum bodies (and long
 //! comment / import runs) into one-line elided placeholders while keeping the
@@ -24,10 +25,12 @@
 //! API here is reshaped for Ocean OS and the grammar set is trimmed to the
 //! languages Ocean ingests.
 
+mod definitions;
 mod lang;
 mod query;
 mod summary;
 
+pub use definitions::{definitions, Definition, Definitions};
 pub use lang::Lang;
 pub use query::{query_targets, validate_syntax};
 pub use summary::{summarize_code, SegmentKind, Summary, SummaryOptions, SummarySegment};
