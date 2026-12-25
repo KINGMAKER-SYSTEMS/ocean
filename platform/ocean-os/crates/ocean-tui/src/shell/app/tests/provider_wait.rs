@@ -1,0 +1,124 @@
+use super::*;
+use crate::shell::{client::tests::prepared_daemon, running::RunningList};
+use ocean_agent_sdk::{AgentTurnEvent, AgentTurnStatus};
+use serde_json::{json, Value};
+
+const CHAT: uuid::Uuid = uuid::Uuid::from_u128(7);
+const TURN: uuid::Uuid = uuid::Uuid::from_u128(9);
+
+fn wait() -> Value {
+    let until_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    json!({
+        "message": TURN, "turn": TURN, "provider": "Claude", "model": "claude-opus-5-5",
+        "until_ms": until_ms,
+    })
+}
+
+fn told(waiting: Value) -> Action {
+    Action::AgentEvent(Box::new(AgentTurnEvent::Extension {
+        extension: "ocean.turn_waiting".into(),
+        payload: json!({ "session_id": CHAT, "waiting": waiting }),
+        scope: Some(AgentSessionId(CHAT)),
+    }))
+}
+
+fn finished() -> Action {
+    let event = json!({
+        "type": "turn_finished", "session_id": CHAT, "turn_id": TURN,
+        "status": AgentTurnStatus::Failed, "error": "usage limit reached",
+    });
+    Action::AgentEvent(Box::new(serde_json::from_value(event).unwrap()))
+}
+
+fn listed(chat: uuid::Uuid, waiting: Value) -> Action {
+    let turn = json!({
+        "turn": TURN, "chat": chat, "title": "Fix the build", "model": "claude-opus-5-5",
+        "folder": "/w/coast", "state": "waiting", "started_ms": null, "tool": null,
+        "waiting": waiting,
+    });
+    let list: RunningList =
+        serde_json::from_value(json!({ "running": [turn], "needs_you": [] })).unwrap();
+    Action::FlowRunning(Ok(list))
+}
+
+fn app_in_chat() -> App {
+    let mut app = offline_app();
+    app.session_id = Some(AgentSessionId(CHAT));
+    app
+}
+
+#[tokio::test]
+async fn a_chat_says_until_when_it_waits_and_what_can_be_done() {
+    let mut app = app_in_chat();
+    app.dispatch(told(wait()));
+    app.dispatch(finished());
+    let screen = render_app_to_string(&mut app, 110, 24);
+    assert!(screen.contains("waiting for Claude until "), "{screen}");
+    assert!(screen.contains("Esc cancels"), "{screen}");
+    assert!(screen.contains("Claude is at its limit."), "{screen}");
+    assert!(!screen.contains("turn failed"), "{screen}");
+
+    // It went on, or somebody cancelled it on another screen.
+    app.dispatch(told(Value::Null));
+    let screen = render_app_to_string(&mut app, 110, 24);
+    assert!(!screen.contains("waiting for Claude"), "{screen}");
+}
+
+#[tokio::test]
+async fn the_daemons_list_tells_a_terminal_that_was_not_there_and_only_about_its_chat() {
+    let mut app = app_in_chat();
+    app.dispatch(listed(CHAT, wait()));
+    let screen = render_app_to_string(&mut app, 110, 24);
+    assert!(screen.contains("waiting for Claude until "), "{screen}");
+    assert!(screen.contains("waits for Claude · back in 1h"), "{screen}");
+    app.dispatch(listed(uuid::Uuid::from_u128(8), wait()));
+    let screen = render_app_to_string(&mut app, 110, 24);
+    assert!(!screen.contains("waiting for Claude until "), "{screen}");
+}
+
+#[tokio::test]
+async fn esc_cancels_and_now_and_another_model_start_it() {
+    let done = json!({ "ok": true, "message": "cancelled" }).to_string();
+    let gone = json!({ "ok": false, "error": "not_waiting" }).to_string();
+    let answers = [
+        ("200 OK", done.clone()),
+        ("202 Accepted", done.clone()),
+        ("404 Not Found", gone),
+    ];
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
+    let mut app = app_in_chat();
+    app.client = client;
+    app.dispatch(told(wait()));
+    let answered = async |app: &mut App| {
+        let answer = async {
+            loop {
+                let action = app.actions_rx.recv().await.unwrap();
+                if matches!(action, Action::ProviderWait(_)) {
+                    app.dispatch(action);
+                    break;
+                }
+            }
+        };
+        let wait = std::time::Duration::from_secs(10);
+        tokio::time::timeout(wait, answer).await.unwrap();
+        app.status.clone()
+    };
+    app.on_crossterm(key_event(KeyCode::Esc));
+    assert!(answered(&mut app).await.starts_with("cancelled"));
+    app.dispatch(Action::ProviderWait(provider_wait::WaitAction::Start(None)));
+    assert_eq!(answered(&mut app).await, "goes on now");
+    let other = provider_wait::WaitAction::Start(Some("xai/grok-4.7".into()));
+    app.dispatch(Action::ProviderWait(other));
+    let notice = answered(&mut app).await;
+    assert!(notice.contains("this chat no longer waits"), "{notice}");
+
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests[0].0,
+        format!("POST /v1/requests/{TURN}/cancel HTTP/1.1")
+    );
+    let start = format!("POST /v1/requests/{TURN}/start HTTP/1.1");
+    let started = |model| (start.clone(), json!({ "model_id": model }));
+    assert_eq!(requests[1], started(Value::Null));
+    assert_eq!(requests[2], started(json!("xai/grok-4.7")));
+}

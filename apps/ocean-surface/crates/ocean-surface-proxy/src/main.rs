@@ -791,6 +791,8 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         )
         .route("/v1/requests", get(proxy_requests))
         .route("/v1/requests/{id}/cancel", post(proxy_cancel))
+        .route("/v1/requests/{id}/start", post(proxy_start))
+        .route("/v1/running", get(proxy_running))
         // The browser pane is same-origin on the PWA: relay its long-lived
         // daemon screencast and bounded input through the existing session
         // auth boundary. Keep these as exact routes; this is not a wildcard
@@ -2022,6 +2024,24 @@ async fn proxy_cancel(
         return invalid_path();
     };
     proxy_post_json(&state, &path, Bytes::new()).await
+}
+
+/// Reverse-proxy POST /v1/requests/{id}/start (let a turn that waits for a provider
+/// go on now).
+async fn proxy_start(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(path) = daemon_path_with_segment("/v1/requests/", &id, "/start") else {
+        return invalid_path();
+    };
+    proxy_post_json(&state, &path, body).await
+}
+
+/// Reverse-proxy GET /v1/running (the turns that run or wait now).
+async fn proxy_running(State(state): State<Arc<AppState>>) -> Response {
+    proxy_get_json(&state, "/v1/running", None).await
 }
 
 fn livekit_token_daemon_path(room_id: &str) -> String {

@@ -203,6 +203,7 @@ mod persistent_rooms;
 mod project_registry;
 /// Operator-authenticated coding-plan logins over HTTP (web identity program M3).
 mod provider_auth;
+mod provider_wait;
 /// In-memory quorum-of-recall tally storage and bounded synchronous mutations.
 mod recall_registry;
 /// In-memory request and permission control records plus bounded lifecycle mutations.
@@ -986,6 +987,7 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/prompt", post(prompt))
         .route("/v1/requests", get(requests).post(create_request))
         .route("/v1/requests/{id}/cancel", post(cancel_request))
+        .route("/v1/requests/{id}/start", post(provider_wait::start))
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
         .merge(room_routes())
@@ -2207,6 +2209,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/requests",
         "POST /v1/requests",
         "POST /v1/requests/{id}/cancel",
+        "POST /v1/requests/{id}/start",
         "GET /v1/permissions",
         "POST /v1/permissions/{id}/decision",
         "POST /v1/rooms/{room_id}/livekit-token",
@@ -2422,6 +2425,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/requests",
             "POST /v1/requests",
             "POST /v1/requests/{id}/cancel",
+            "POST /v1/requests/{id}/start",
             "GET /v1/permissions",
             "POST /v1/permissions/{id}/decision",
             "POST /v1/rooms/{room_id}/livekit-token",
@@ -3424,7 +3428,7 @@ async fn cancel_request(
             ok: true,
             request_id,
             state: RequestState::Cancelled,
-            message: "cancelled before the turn could resume after a restart".into(),
+            message: "cancelled before the turn could go on".into(),
         });
     };
     tell_turn_to_stop(&state, request_id, turn_id).await
@@ -7311,6 +7315,7 @@ pub(crate) async fn agent_turn_admission(
     message: Option<MessageClaim>,
     device: Option<DeviceCaller>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
+    let waits = provider_wait::Draft::of(&req, message.as_ref(), device.as_ref());
     let AgentTurnRequest {
         project_command,
         session_id,
@@ -7462,6 +7467,7 @@ pub(crate) async fn agent_turn_admission(
         Some(config) => clients::turn_client(config.client_type.as_deref(), client_type.as_deref()),
         None => client_type.as_deref(),
     };
+    let waits = waits.filter(|_| clients::client(runs_as).waits);
     // W0 / M2c — resolve the effective per-surface harness behaviors applied to
     // the turn. Memory is registered globally; stream rules and rich context
     // remain unwired and therefore are not claimed by this effective bundle.
@@ -7626,7 +7632,7 @@ pub(crate) async fn agent_turn_admission(
         }
     });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
-    let continues = ocean_starts_it && !message.as_ref().is_some_and(MessageClaim::is_queued);
+    let continues = ocean_starts_it && !message.as_ref().is_some_and(MessageClaim::is_due);
     let turn_origin = continues.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
@@ -7689,6 +7695,8 @@ pub(crate) async fn agent_turn_admission(
         }
     };
     durable.message = running_message;
+    let messages = &state.session_messages;
+    messages.replace_wait(core_sid(session_id)).await;
     // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
     // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
     // prompt against the CACHED local skill libraries (off the hot path via
@@ -8389,7 +8397,12 @@ pub(crate) async fn agent_turn_admission(
     let steering = state
         .runtime
         .open_steering(core_sid(session_id), request_id);
-    let control = control.with_steering(steering.inbox());
+    let after = message.as_ref().and_then(MessageClaim::goes_on_after);
+    let control = control
+        .with_steering(steering.inbox())
+        .going_on_after(after);
+    let resting = control.resting.clone();
+    let waiter = waits.map(|draft| draft.admitted(&prompt_req, &prompt, control.cancel.clone()));
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
     // client correlates the SSE stream (/v1/agent/events) that delivers ALL turn
@@ -8436,6 +8449,8 @@ pub(crate) async fn agent_turn_admission(
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
         durable.finish(&session_lease, &res);
+        let row = durable.message.as_mut();
+        provider_wait::begin(&bg_state, &session_lease, waiter, &resting, &res, row).await;
         let settled_message = durable.finish_message(&res).await;
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and

@@ -57,6 +57,10 @@ kinds = ["chat", "foreman"]
 - `interrupted`: the daemon died. This is told after the restart. The turn ran
   for at least `duration_ms`, which counts to the last time it was saved.
 
+A turn that no provider could serve and whose chat
+[waits](OPERATIONS.md#when-a-provider-stops) tells nothing. The turn that finishes the
+work does.
+
 Each turn ends once. A daemon that is told to stop gives the hooks of its last
 turns five seconds. If it dies between saving a turn and running its hooks, that
 one is lost.

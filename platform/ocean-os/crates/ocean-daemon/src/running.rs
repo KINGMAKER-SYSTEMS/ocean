@@ -1,4 +1,5 @@
-//! `GET /v1/running`: every turn that runs now, and what needs a person.
+//! `GET /v1/running`: every turn that runs now or waits for a provider, and what
+//! needs a person.
 //!
 //! It joins what the daemon already knows: the request registry and the open
 //! permissions, what was heard of each turn (`AgentRuntime::turn_signs`, which
@@ -24,8 +25,8 @@ use axum::{extract::State, Json};
 use chrono::{DateTime, Utc};
 use ocean_agent::{AgentRuntime, BadEnding, SessionOverview, TurnEnding, TurnSigns};
 use ocean_core::{
-    classify_session, PermissionStatus, RequestId, RequestState, RequestStatus, SessionId,
-    SessionKind, SessionSummary,
+    classify_session, PermissionStatus, RequestId, RequestStatus, SessionId, SessionKind,
+    SessionSummary,
 };
 use ocean_observatory::{AttentionItem, AttentionPriority};
 use serde::{Deserialize, Serialize, Serializer};
@@ -33,6 +34,7 @@ use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
 use crate::provider_auth::{spent_logins, SpentLogin};
+use crate::provider_wait::{self, Shown};
 use crate::{
     pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError, AppState,
 };
@@ -40,7 +42,7 @@ use crate::{
 /// A chat that ended badly longer ago does not need anybody any more.
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// A turn that runs now.
+/// A turn that runs now, or that waits until a provider can serve it.
 #[derive(Serialize)]
 struct Running {
     turn: RequestId,
@@ -51,11 +53,13 @@ struct Running {
     kind: SessionKind,
     model: Option<String>,
     folder: Option<String>,
-    state: RequestState,
+    state: Value,
     started_ms: Option<i64>,
     last_event_ms: Option<i64>,
     /// The tool at work.
     tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<Shown>,
 }
 
 #[derive(Clone, Copy)]
@@ -212,7 +216,12 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         .chain(permissions.iter().filter_map(|asked| asked.session_id))
         .collect();
     let runtime = state.runtime.clone();
-    let ids = ids.into_iter().collect::<Vec<_>>();
+    let waiting = provider_wait::waiting(state).await.map_err(|error| {
+        tracing::warn!(%error, "the waiting turns could not be read");
+        unavailable()
+    })?;
+    let waits = waiting.iter().map(|(chat, _)| *chat);
+    let ids: Vec<_> = ids.into_iter().chain(waits).collect();
     let provider_logins = state.provider_logins.clone();
     let read = spawn_blocking(move || {
         let logins = spent_logins(&provider_logins.provider_env());
@@ -231,6 +240,7 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         permissions,
         sessions,
         logins,
+        waiting,
         now_ms: Utc::now().timestamp_millis(),
     };
     Ok(facts.joined(&state.runtime))
@@ -243,6 +253,7 @@ struct Facts {
     permissions: Vec<PermissionStatus>,
     sessions: SessionOverview,
     logins: Vec<SpentLogin>,
+    waiting: Vec<(SessionId, Shown)>,
     now_ms: i64,
 }
 
@@ -284,6 +295,7 @@ impl Facts {
             .requests
             .iter()
             .map(|request| request.session_id)
+            .chain(self.waiting.iter().map(|(chat, _)| Some(*chat)))
             .collect();
         let oldest_ms = self.now_ms - FORGET_AFTER.as_millis() as i64;
         let endings = self.sessions.bad_endings.into_iter();
@@ -296,6 +308,8 @@ impl Facts {
                 })
                 .map(failure),
         );
+        let waits = self.waiting.into_iter();
+        running.extend(waits.map(|(chat, shown)| at_rest(chat, shown, chats.get(&chat))));
         needs_you.extend(self.logins.into_iter().map(empty_plan));
         needs_you.sort_by_key(|entry| Reverse(entry.since_ms));
         Overview { running, needs_you }
@@ -382,6 +396,23 @@ fn empty_plan(login: SpentLogin) -> NeedsYou {
     }
 }
 
+fn at_rest(id: SessionId, waiting: Shown, chat: Option<&SessionSummary>) -> Running {
+    Running {
+        turn: waiting.message,
+        chat: Some(id),
+        title: chat.map(|chat| chat.title.clone()).unwrap_or_default(),
+        client: chat.and_then(|chat| chat.client_type.clone()),
+        kind: chat.map_or(SessionKind::Chat, kind_of),
+        model: Some(waiting.model.clone()),
+        folder: chat.and_then(folder).map(str::to_owned),
+        state: json!("waiting"),
+        started_ms: None,
+        last_event_ms: None,
+        tool: None,
+        waiting: Some(waiting),
+    }
+}
+
 fn at_work(
     request: &RequestStatus,
     signs: Option<TurnSigns>,
@@ -397,10 +428,11 @@ fn at_work(
         kind: chat.map_or(SessionKind::Headless, kind_of),
         model: chat.map(|chat| chat.model.clone()),
         folder: chat.and_then(folder).map(str::to_owned),
-        state: request.state,
+        state: json!(request.state),
         started_ms: started,
         last_event_ms: heard_ms.or(started),
         tool: signs.and_then(|signs| signs.tool),
+        waiting: None,
     }
 }
 

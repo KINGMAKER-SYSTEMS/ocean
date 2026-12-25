@@ -1006,7 +1006,7 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
-GET    /v1/running                       the turns that run now, and what needs a person (see Running turns below)
+GET    /v1/running                       the turns that run now or wait for a provider, and what needs a person (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
@@ -1091,7 +1091,8 @@ POST   /v1/extensions/{id}/update         replace a disabled package, same body 
 DELETE /v1/extensions/{id}                remove a disabled package {expected_state_revision, purge_state}; its data stays unless purge_state is true
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
+POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart or for a provider
+POST   /v1/requests/{id}/start            let a turn that waits for a provider go on now { model_id: optional }; 404 not_waiting, 400 model_unavailable
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests
@@ -1347,7 +1348,10 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
 
 Both lists have the newest entry first. All times are milliseconds since 1970.
 `kind` of a turn is `chat`, `foreman`, `factory` or `headless`, and `state` is that
-of `GET /v1/requests`. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
+of `GET /v1/requests`, or `waiting`. Such a turn does not run: no provider can serve it
+now, and it [goes on by itself](OPERATIONS.md#when-a-provider-stops). It has a field
+`waiting` with `provider` and `model`, `until_ms`, the `turn` that stopped and the
+`message`, whose id cancels it or starts it now. `title` is the chat's [title](OPERATIONS.md#chat-titles), or
 its first words. A field that is not known is `null`; a title that is not known is
 empty.
 

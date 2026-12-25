@@ -28,6 +28,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   them again. A file that
   cannot be parsed or has another version is replaced, one that cannot be read is
   left alone. Verify with `cargo test --locked -p ocean-providers health`.
+- `src/resting.rs` names the routes that can serve a turn once their limit is over, from
+  the same file and the same order as the fallback. Only a quota and a rate limit count:
+  the other reasons need a person.
 - `HealthTable` is one reading of that file. It overlays configuration-ready
   catalog rows, `/ready` and hosted fallbacks, by the wire id. A provider is
   unready only when all its logins rest, since the account pool can use each.

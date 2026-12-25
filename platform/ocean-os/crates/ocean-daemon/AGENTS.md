@@ -390,7 +390,8 @@ target.
   A row whose admission unwound is settled as failed when `RunningMessage` is
   dropped. `message_not_saved` promises that nothing ran; an id that cannot be
   looked up answers `message_lookup_failed` instead.
-  A turn with a row never runs twice, except that a restart resumes it once.
+  A turn with a row never runs twice, except that a restart resumes it once. A
+  message that waited for a provider gets a new turn, which repeats nothing.
   `after_restart` is the one place that decides this, from the row and the
   session file: before intake for every row a dead daemon left `running`, and
   again under the session lease just before the turn is admitted. It resumes only
@@ -427,7 +428,8 @@ target.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
   `TurnLimiter::freed`; both have this one listener. Whatever else can make a
-  message startable has to wake it, and a pass that changes nothing must not.
+  message startable has to wake it, and a pass that changes nothing must not. Only
+  while a message waits for a provider does it also look every 30 s.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
   gone. `POST /v1/requests/{id}/cancel` stops the whole session; removing a
@@ -547,13 +549,28 @@ target.
   `cargo test -p ocean-daemon identity::` covers the resolver and directly
   checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `provider_wait.rs` lets a person's chat wait when no provider can serve it, and owns
+  `POST /v1/requests/{id}/start`. The turn ends for good. `begin` turns its message
+  into a `waiting` row before clients hear of the end, and gives a turn without a row
+  one. `Watch` tells the dispatcher what may go on: at its time, early when a route no
+  longer rests, when the clock was set back, or when its device is gone. `Watch` also
+  tells clients every change (`ocean.turn_waiting`), so nothing else has to. The next
+  turn has a new id and goes through `agent_turn_admission` like any other, but
+  `PromptControl::going_on_after` makes it ask the unanswered round without a new
+  message. That holds only while the turn that stopped is the last one of the
+  session: `claim_wait` checks it under the lease, and every admitted turn and every
+  undo ends the wait (`replace_wait`). `Wait` in the saved request bounds the repeats;
+  a row that is started without it would be asked without end. Which clients wait is
+  `Client::waits` in `ocean-core`: set it only for one that shows the wait and can
+  stop it. Verify with `cargo test --locked -p ocean-daemon provider_wait` and
+  `--bin ocean-daemon session_messages`.
 - `running.rs` owns `GET /v1/running` and `POST /v1/running/seen`: one entry per
-  request that did not end, joined with the session index, and what needs a
+  request that did not end and per chat that waits for a provider, joined with the session index, and what needs a
   person (`question`, `failed`, `stuck`, `plan_empty`). It keeps no clock and no
   table of its own: `AgentRuntime::turn_signs` says when a turn was last heard and
   whether that counts as silent, and `session_overview` which last turns ended
   badly. A chat counts as failed for seven days, if it is a person's
-  (`classify_session`) and no turn runs in it. Only the ids that a person has seen
+  (`classify_session`) and no turn runs or waits in it. Only the ids that a person has seen
   are saved, in `needs-you-seen.json` in the config directory; each save drops
   those of entries that are over. An id holds the kind, the chat, the turn and
   which question, silence or ending it is, so a new one appears again. Connected

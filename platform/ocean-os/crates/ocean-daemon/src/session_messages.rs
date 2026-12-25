@@ -30,9 +30,14 @@
 //!   once, and that ends those without a turn. The dispatcher tells the turns of
 //!   the others. A deadline that has passed is such a stop.
 //!
-//! A turn without `message_id` has no row, but stopping it stops what else its
-//! session has running or waiting. The design that this is a part of is in
+//! - A message whose turn no provider can serve now waits, and goes on when one can
+//!   (`provider_wait.rs`).
+//!
+//! A turn without `message_id` has no row unless it has to wait, but stopping it stops
+//! what else its session has running or waiting. The design that this is a part of is in
 //! `docs/SESSION_MESSAGES.md`.
+
+mod provider_waits;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -77,15 +82,16 @@ use tokio_util::sync::CancellationToken;
 use super::{
     devices::{DeviceCaller, DEVICE_CLIENT},
     pending_permissions_snapshot,
+    provider_wait::Wait,
     turn_continuation::continuation_prompt,
     turn_failure, AppState, PermissionWaitHook, RequestRegistry, TURN_ADMISSION_FAILED,
 };
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
 /// this daemon honours `message_id` (1), serves `/v1/messages` (2), honours
-/// `on_restart` and `create_if_missing` (3) and cancels messages with all beneath
-/// them (4).
-pub(crate) const VERSION: u32 = 4;
+/// `on_restart` and `create_if_missing` (3), cancels messages with all beneath
+/// them (4) and lets the turn of a person wait for a provider (5).
+pub(crate) const VERSION: u32 = 5;
 
 /// The id could not be saved, so nothing ran.
 pub(crate) const NOT_SAVED: &str = "message_not_saved";
@@ -272,6 +278,23 @@ impl Outcome {
         }
     }
 
+    /// The same, with the time at which a provider may answer again.
+    fn free_again(mut self, at_ms: Option<i64>) -> Self {
+        if let (
+            Self::Finished {
+                result: Some(result),
+                ..
+            },
+            Some(at_ms),
+        ) = (&mut self, at_ms)
+        {
+            let mut told: Value = serde_json::from_str(result).unwrap_or_default();
+            told["free_again_ms"] = json!(at_ms);
+            *result = told.to_string();
+        }
+        self
+    }
+
     /// Admission will never start this message. Its refusals begin with a code,
     /// or are a sentence.
     pub(crate) fn not_admitted(refusal: &str) -> Self {
@@ -298,6 +321,9 @@ pub(crate) struct SavedRequest {
     /// All that its turns may ever use, whatever the agent lists by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<String>>,
+    /// Set while it waits for a provider and in the turn after that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wait: Option<Wait>,
     pub(crate) request: AgentTurnRequest,
 }
 
@@ -329,7 +355,7 @@ pub(crate) struct Sender {
 }
 
 /// The folder with this daemon's sessions, whatever alias it was given.
-fn config_dir(runtime: &AgentRuntime) -> String {
+pub(crate) fn config_dir(runtime: &AgentRuntime) -> String {
     let dir = runtime.config_dir();
     let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
     real.to_string_lossy().into_owned()
@@ -593,6 +619,7 @@ impl SessionMessages {
             config_dir: config_dir(runtime),
             device: task.device,
             tools: task.tools,
+            wait: None,
             request,
         };
         let sender = task.sender.as_ref();
@@ -815,22 +842,29 @@ impl SessionMessages {
             turn_id: AgentTurnId::new_v4(),
             start: Start::Resumed,
             tools: request.tools.clone(),
+            wait: request.wait.clone(),
             unattended: request.request.on_restart.is_some(),
             _admission: admission,
         };
         Some((request, claim))
     }
 
-    /// The request of a queued message, with the right to admit its turn. The
-    /// caller holds the lease of its session. `None` when it no longer waits.
-    pub(crate) async fn claim_queued(
+    /// The request of a queued message or of one that waits for a provider, with the
+    /// right to admit its next turn. The caller holds the lease of its session. `None`
+    /// when it no longer waits.
+    pub(crate) async fn claim_due(
         self: &Arc<Self>,
         id: AgentTurnId,
-        runtime: &AgentRuntime,
+        runtime: &Arc<AgentRuntime>,
     ) -> anyhow::Result<Option<(SavedRequest, MessageClaim)>> {
         let admission = self.admission(id).await;
         let row = self.lookup(id).await?;
-        let Some(row) = row.filter(|row| row.state == SessionMessageState::Queued) else {
+        let is_due = |row: &SessionMessage| match row.state {
+            SessionMessageState::Queued => true,
+            SessionMessageState::Waiting => row.not_before_ms.is_some(),
+            _ => false,
+        };
+        let Some(row) = row.filter(is_due) else {
             return Ok(None);
         };
         let body = row.body.as_deref().unwrap_or_default();
@@ -841,6 +875,16 @@ impl SessionMessages {
             self.end(id, Outcome::interrupted(UNKNOWN_OUTCOME)).await;
             return Ok(None);
         };
+        if row.state == SessionMessageState::Waiting {
+            let claim = self.claim_wait(&row, &saved, runtime, admission).await;
+            return Ok(match claim {
+                Ok(claim) => Some((saved, claim)),
+                Err(outcome) => {
+                    self.end(id, outcome).await;
+                    None
+                }
+            });
+        }
         let claim = MessageClaim {
             messages: Arc::clone(self),
             id,
@@ -849,6 +893,7 @@ impl SessionMessages {
                 resume: saved.request.on_restart == Some(OnRestart::Resume),
             },
             tools: saved.tools.clone(),
+            wait: None,
             unattended: true,
             _admission: admission,
         };
@@ -872,7 +917,7 @@ impl SessionMessages {
     /// is being admitted. A resumed turn goes by its own id and by that of its
     /// message. One without a message has its session in the request list.
     /// Returns the turn to stop. `None` when none runs: the message was waiting
-    /// to be resumed and has now ended.
+    /// to be resumed or for a provider, and has now ended.
     pub(crate) async fn stop_turn(
         self: &Arc<Self>,
         turn_id: RequestId,
@@ -890,6 +935,8 @@ impl SessionMessages {
                 tokio::spawn(async move {
                     messages.try_stop(StopMessages::Session(session_id)).await;
                 });
+            } else if self.stop_wait(turn_id).await {
+                return None;
             }
             return Some(turn_id);
         };
@@ -1022,6 +1069,7 @@ impl SessionMessages {
                     resumable: resumable(&submission.request),
                 }),
                 tools: None,
+                wait: None,
                 unattended: false,
                 _admission: admission,
             }),
@@ -1113,6 +1161,7 @@ pub(crate) struct MessageClaim {
     start: Start,
     /// See [`SavedRequest`].
     tools: Option<Vec<String>>,
+    wait: Option<Wait>,
     unattended: bool,
     _admission: OwnedMutexGuard<()>,
 }
@@ -1125,6 +1174,9 @@ enum Start {
     Queued { resume: bool },
     /// One more, after a restart.
     Resumed,
+    /// One more, when a provider may answer again. It goes on `after` this row of
+    /// the session, and a restart may `resume` it.
+    GoesOn { after: Option<usize>, resume: bool },
 }
 
 struct NewMessage {
@@ -1148,9 +1200,10 @@ impl MessageClaim {
         self.id
     }
 
-    /// Whether this is the first turn of a queued message.
-    pub(crate) fn is_queued(&self) -> bool {
-        matches!(self.start, Start::Queued { .. })
+    /// Whether Ocean starts this turn because its time has come, and not because a
+    /// restart cut another one off.
+    pub(crate) fn is_due(&self) -> bool {
+        matches!(self.start, Start::Queued { .. } | Start::GoesOn { .. })
     }
 
     /// All the tools that the turn may use, if that was saved with the message:
@@ -1179,11 +1232,14 @@ impl MessageClaim {
             id: self.id,
             refusal: match self.start {
                 Start::New(_) => Outcome::Refused,
-                Start::Queued { .. } => Outcome::not_admitted(TURN_ADMISSION_FAILED),
+                Start::Queued { .. } | Start::GoesOn { .. } => {
+                    Outcome::not_admitted(TURN_ADMISSION_FAILED)
+                }
                 Start::Resumed => Outcome::interrupted(DAEMON_RESTARTED),
             },
             // There is no row to settle yet.
             settled: true,
+            free_again_ms: None,
         };
         lock(&self.messages.unfinished).insert(self.id, Some(turn_id));
         let saved = match &self.start {
@@ -1192,6 +1248,7 @@ impl MessageClaim {
                     config_dir: config_dir(runtime),
                     device,
                     tools: None,
+                    wait: None,
                     request: AgentTurnRequest {
                         session_id: admitted.session_id.map(AgentSessionId),
                         create_if_missing: admitted.create_if_missing,
@@ -1224,6 +1281,12 @@ impl MessageClaim {
                 let resume = move |store: &SessionMessageStore| store.resume(id, turn_id, now);
                 self.messages.with_store(resume).await
             }
+            Start::GoesOn { resume, .. } => {
+                let resume = *resume;
+                let go_on =
+                    move |store: &SessionMessageStore| store.go_on(id, turn_id, resume, now);
+                self.messages.with_store(go_on).await
+            }
         };
         self.messages.changed.notify_waiters();
         match saved {
@@ -1251,11 +1314,17 @@ pub(crate) struct RunningMessage {
     /// What becomes of the row when admission refuses the turn after all.
     refusal: Outcome,
     settled: bool,
+    /// When a provider may answer again, if a limit is all that stopped the turn.
+    pub(crate) free_again_ms: Option<i64>,
 }
 
 impl RunningMessage {
     pub(crate) async fn finish(&mut self, result: &PromptResponse) {
-        let mut outcome = Outcome::of(result);
+        if self.settled {
+            // The message waits for a provider.
+            return;
+        }
+        let mut outcome = Outcome::of(result).free_again(self.free_again_ms);
         if !result.ok && result.stop_reason == CANCELLED {
             let stop = self.messages.saved_stop(self.id).await;
             if stop.is_none() && self.messages.shutdown.is_cancelled() {
@@ -1328,6 +1397,7 @@ fn listed(row: &SessionMessage) -> Value {
         "finished_ms": row.finished_ms,
         "parent_id": row.parent_id,
         "deadline_ms": row.deadline_ms,
+        "not_before_ms": row.not_before_ms,
         "cancel_ms": row.cancel_ms,
     })
 }
@@ -1341,6 +1411,7 @@ fn rev(row: &SessionMessage, permissions: &[PermissionStatus]) -> String {
         .collect();
     parts.sort();
     parts.push(format!("{} {}", row.state.as_str(), row.turn_id));
+    parts.extend(row.not_before_ms.map(|at| at.to_string()));
     let mut rev = format!("{:x}", Sha256::digest(parts.join("\n")));
     rev.truncate(16);
     rev

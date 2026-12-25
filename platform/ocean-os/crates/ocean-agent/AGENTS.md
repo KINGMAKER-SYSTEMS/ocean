@@ -516,6 +516,11 @@ transcripts by session id.
   When every route refuses, the first refusal is reported and the others are named.
   When a stand-in fails in another way, its error also says why the model that was
   asked for did not run.
+- `src/resting.rs`: when every route refuses, `PromptControl::resting` gets those whose
+  limit ends, and the daemon decides whether the chat waits. The turn that goes on
+  hours later is another one (`going_on_after`): it takes over the request's
+  `accepted_user_boundary`, adds no message, and counts only its own rounds and
+  tokens, because the turn before it has reported the others.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
 - A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.

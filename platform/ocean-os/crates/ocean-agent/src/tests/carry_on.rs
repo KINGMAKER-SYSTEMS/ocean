@@ -325,6 +325,52 @@ async fn when_every_route_refuses_the_first_refusal_is_told_and_the_others_named
     assert_eq!(turn.session().messages.len(), 3);
 }
 
+/// Hours later another turn asks the round that nobody answered, with the same
+/// history and no message of its own. If that is refused too, it waits once more.
+#[tokio::test]
+async fn a_turn_that_waited_goes_on_with_the_round_that_nobody_answered() {
+    let mut turn = Turn::new(vec![
+        wrote("deepseek", "First.", "one.txt"),
+        refused("deepseek", 429, SPENT),
+        refused("deepseek", 429, SPENT),
+        wrote("deepseek", "Second.", "two.txt"),
+        said("deepseek", "Done."),
+    ]);
+    let id = turn.request.session_id.unwrap();
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        let lease = turn.runtime.session_operation(id).await;
+        let before = session::load_resumable(&turn.runtime.config_dir, id).unwrap();
+        let request = before.and_then(|chat| chat.durable_turn?.accepted_user_boundary);
+        let control = PromptControl::yolo(true).with_exact_model(true);
+        let control = control.going_on_after(request);
+        turn.request.request_id = Some(RequestId::new_v4());
+        let request = turn.request.clone();
+        let answer = turn.runtime.prompt_with_lease(request, control, &lease);
+        responses.push(answer.await);
+    }
+    let told: Vec<_> = responses
+        .iter()
+        .map(|it| (it.ok, it.model_rounds, it.usage.input))
+        .collect();
+    // Each turn counts what it did itself.
+    assert_eq!(told, [(false, 1, 100), (false, 0, 0), (true, 2, 200)]);
+
+    let seen = turn.script.seen.lock().unwrap();
+    let sent = |request: usize| serde_json::to_string(&seen[request].messages).unwrap();
+    assert_eq!(sent(1), sent(2));
+    assert_eq!(sent(1), sent(3));
+    let session = turn.session();
+    assert_eq!(
+        session.messages.len(),
+        6,
+        "one request, two rounds of two and the answer"
+    );
+    let record = session.durable_turn.as_ref().unwrap();
+    assert_eq!(Some(record.request_id), turn.request.request_id);
+    assert_eq!(record.accepted_user_boundary, Some(1));
+}
+
 /// A stand-in fails in its own way. The person asked for another model and has to know
 /// why that one did not run.
 #[tokio::test]

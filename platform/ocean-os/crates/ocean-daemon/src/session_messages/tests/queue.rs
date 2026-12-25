@@ -729,3 +729,111 @@ async fn a_daemon_on_a_copy_of_the_table_runs_nothing() {
     assert_eq!(ended_as(&row), unknown);
     assert_eq!(fixture.turns_started(), 0);
 }
+
+impl Fixture {
+    /// A chat whose last turn stopped at a limit. Its message goes on at this time.
+    async fn waiting(&self, turn: Uuid, until: Option<i64>, device: Option<&str>) -> Uuid {
+        let session = self.session(turn, Some("provider_rejected"));
+        let now = Utc::now().timestamp_millis();
+        let mut body = self.saved(&json!({
+            "session_id": session,
+            "prompt": "ping",
+            "cwd": canonical_test_workspace(self.dir.path()),
+            "client_type": "tui",
+        }));
+        body["device"] = json!(device);
+        body["wait"] = json!({
+            "routes": [{ "provider": "glm", "model": "glm-5.4", "until": until.unwrap() / 1000 }],
+            "since_ms": now, "began_ms": now, "at_least_ms": 0, "refusals": 0, "restarted": false,
+        });
+        let row = SessionMessage {
+            state: SessionMessageState::Waiting,
+            not_before_ms: until,
+            started_ms: Some(now),
+            body: Some(body.to_string()),
+            ..SessionMessage::new(turn, Some(session), now)
+        };
+        let messages = &self.state.session_messages;
+        assert!(messages.wait_for_provider(row, None).await);
+        session
+    }
+
+    /// What the clients of the chat were told, in order.
+    fn told(&self) -> Vec<Value> {
+        let (events, _) = self.state.agent_events.subscribe_with_full_replay();
+        let waiting = events.iter().filter_map(|event| match &event.event {
+            AgentTurnEvent::Extension {
+                extension, payload, ..
+            } if extension == "ocean.turn_waiting" => Some(payload["waiting"].clone()),
+            _ => None,
+        });
+        waiting.collect()
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_waited_runs_at_its_time_and_a_restart_may_resume_it() {
+    let mut fixture = Fixture::new().await;
+    let model = fixture.model(0);
+    let id = Uuid::new_v4();
+    let until = in_ms(1500);
+    let session = fixture.waiting(id, until, None).await;
+    fixture.dispatch();
+    fixture.has_started(id).await;
+    assert!(Utc::now().timestamp_millis() >= until.unwrap());
+    wait_for(async || (fixture.told().len() == 2).then_some(())).await;
+    let told = fixture.told();
+    assert_eq!(told[0]["message"], json!(id));
+    assert_eq!(told[0]["until_ms"], json!(until));
+    assert_eq!(told[1], Value::Null);
+    let row = fixture.row(id).await.unwrap();
+    assert!(row.body.is_some(), "a person wrote it");
+
+    // The daemon stops in the middle of that turn.
+    drop(model);
+    let owed = fixture.restart().await;
+    assert_eq!(owed.messages, [AgentTurnId(id)]);
+    fixture.model(ALL);
+    take_up(fixture.state.clone(), owed).await;
+    let row = fixture.over(id).await;
+    assert_eq!((row.state, row.attempt), (SessionMessageState::Done, 3));
+    let prompts = fixture.prompts(session);
+    assert!(prompts[0].starts_with(CONTINUATION_MARKER), "{prompts:?}");
+}
+
+/// An older Ocean knows nothing of the wait, and lets the chat go on beside it.
+#[tokio::test]
+async fn a_message_whose_chat_went_on_without_it_does_not_run() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let id = Uuid::new_v4();
+    let session = fixture.waiting(id, in_ms(300), None).await;
+    let runtime = &fixture.state.runtime;
+    let lease = runtime.try_session_operation(session).unwrap();
+    let newer = runtime.record_turn_started_with_lease(&lease, Uuid::new_v4(), "newer");
+    newer.unwrap();
+    drop(lease);
+    fixture.dispatch();
+    let row = fixture.over(id).await;
+    let replaced = (SessionMessageState::Cancelled, SessionMessage::REPLACED);
+    assert_eq!(ended_as(&row), replaced);
+    assert_eq!(fixture.turns_started(), 0);
+}
+
+#[tokio::test]
+async fn a_wait_ends_with_its_device_and_a_day_after_its_time() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let (gone, late) = (Uuid::new_v4(), Uuid::new_v4());
+    fixture.waiting(gone, in_ms(3_600_000), Some("gone")).await;
+    fixture.waiting(late, in_ms(-1000), None).await;
+    fixture.sql(&format!(
+        "UPDATE session_messages SET deadline_ms = 1 WHERE id = '{late}'"
+    ));
+    fixture.dispatch();
+    let row = fixture.over(gone).await;
+    let no_device = (SessionMessageState::Failed, "device_not_connected");
+    assert_eq!(ended_as(&row), no_device);
+    assert_eq!(ended_as(&fixture.over(late).await), LATE);
+    assert_eq!(fixture.turns_started(), 0);
+}

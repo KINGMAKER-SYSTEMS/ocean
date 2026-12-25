@@ -102,7 +102,8 @@ impl AgentRuntime {
             .collect();
         let mut first_error = None;
         let turn = loop {
-            let carried = first_error.is_some().then_some(&*failure);
+            let goes_on = first_error.is_some() || failure.earlier_rows.is_some();
+            let carried = goes_on.then_some(&*failure);
             let error = match self
                 .dispatch_turn(req.clone(), control.clone(), &state, carried)
                 .await
@@ -123,8 +124,12 @@ impl AgentRuntime {
             let chat_route = self.chat_route(lease.id);
             renew_stand_ins(env, &tried, &control, chat_route.as_deref()).await;
             let Some(next) = next_route(env, &tried, &control, chat_route.as_deref()) else {
+                let resting = resting_routes(env, &tried, &control, chat_route.as_deref());
                 let error = first_error.unwrap_or(error);
-                return Err(all_refused(&control, &tried[0].selection, &refusals, error));
+                let error = all_refused(&control, &tried[0].selection, &refusals, error);
+                let error = with_free_again(error, resting.first());
+                control.resting.set(resting);
+                return Err(error);
             };
             let to = &next.provider_config.selection;
             tracing::warn!(
@@ -213,15 +218,49 @@ fn next_route(
     control: &PromptControl,
     chat_route: Option<&str>,
 ) -> Option<RuntimeState> {
-    let policy = control.fallback_policy();
-    // An agent's list names its stand-ins one by one.
-    let named = matches!(policy, Some(agentdir::ModelFallback::Allow(_)));
+    let named = names_stand_ins(control);
     ocean_providers::turn_fallback_candidates(env, tried, chat_route, named, |it| {
         control.permits_fallback(it)
     })
     .into_iter()
     .next()
     .map(state_from_provider_config)
+}
+
+/// Whether the turn's agent lists its stand-ins one by one.
+fn names_stand_ins(control: &PromptControl) -> bool {
+    let policy = control.fallback_policy();
+    matches!(policy, Some(agentdir::ModelFallback::Allow(_)))
+}
+
+/// The routes that could go on with this turn once their limit is over.
+fn resting_routes(
+    env: &ProviderEnv,
+    tried: &[ProviderConfig],
+    control: &PromptControl,
+    chat_route: Option<&str>,
+) -> Vec<RestingRoute> {
+    let named = names_stand_ins(control);
+    ocean_providers::resting_routes(env, tried, chat_route, named, |it| {
+        control.permits_fallback(it)
+    })
+}
+
+/// `error` with the time when `first` can answer again.
+fn with_free_again(error: anyhow::Error, first: Option<&RestingRoute>) -> anyhow::Error {
+    let again = first.and_then(|route| {
+        let at = chrono::DateTime::from_timestamp(route.until, 0)?;
+        let at = at.with_timezone(&chrono::Local);
+        let at = at.format("%Y-%m-%d %H:%M %:z");
+        Some(format!("{} can answer again at {at}.", route.model))
+    });
+    match again {
+        Some(again) => {
+            let told = format!("{error}\n{again}");
+            error.context(told)
+        }
+        None => error,
+    }
 }
 
 /// `error`, the first refusal, with the others named beside it.

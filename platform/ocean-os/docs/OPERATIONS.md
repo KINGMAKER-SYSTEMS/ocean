@@ -176,7 +176,20 @@ one that worked in any chat, then `OCEAN_PROVIDER_FALLBACK` in order
 (`OCEAN_PROVIDER_FALLBACK=glm/glm-5.4,deepseek-flash`). Without that list Ocean tries
 its own order, but only routes that have answered a turn with the key or on the plan
 you have now. Each provider is asked once. The client shows every move. When all refuse, the
-turn ends with the first refusal and names the others.
+turn ends with the first refusal, names the others and says when the first of them can
+answer again.
+
+A chat in the terminal or the web app then waits and goes on by itself at that time, if it
+is less than a day away: "waiting for Claude until 14:20". It repeats nothing that it
+finished, and a restart of Ocean does not change it. Meanwhile you can
+
+- cancel it: Esc in the terminal, or Cancel;
+- let it go on now: `/now`, or Go on now;
+- choose another model, which goes on at once;
+- write something else, which takes its place and has the unfinished work before it.
+
+A login without credit, a rejected login and a model outside the plan do not come back by
+themselves, so nothing waits for those.
 
 Never replaced: a model asked for with `exact_model`, a model whose agent sets
 `fallback = "none"`, and a local model by a hosted one. An agent whose model does not

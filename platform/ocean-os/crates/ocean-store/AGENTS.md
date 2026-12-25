@@ -37,7 +37,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   the turn's state and its result, never a token. `body` has the request, and is
   the right to run it: `start` keeps it only for a turn that may be resumed,
   `resume` uses it up, and `finish` clears it. `cancel_ms` says that the message was
-  asked to stop, and `resume` leaves such a row alone; `SessionMessage::stopped`
+  asked to stop, and `resume` leaves such a row alone. A `waiting` row with
+  `not_before_ms` waits for a provider and has the queries of its own in
+  `src/session_messages/provider_waits.rs`; `SessionMessage::stopped`
   tells from it and `deadline_ms` how such a row ends. `stop`, `finish` and `due`
   stop whole trees along `parent_id` in one transaction: rows without a turn end
   there, and the running ones are returned for the daemon to tell. Opening the

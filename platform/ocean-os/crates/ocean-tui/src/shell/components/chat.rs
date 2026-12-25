@@ -6,6 +6,8 @@
 //! inline `code`/**bold**/*italic*), tool cards with ⌃O collapse/expand,
 //! multi-line input (⌃J newline), and wheel/PageUp scrollback.
 
+mod provider_wait;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
@@ -35,7 +37,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::approval::{self, ApprovalCards, Press};
 use crate::shell::{
     action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
-    app::{connect::ConnectAction, devices::DevicesAction, rewind::RewindAction},
+    app::{
+        connect::ConnectAction, devices::DevicesAction, provider_wait::WaitAction,
+        rewind::RewindAction,
+    },
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
@@ -45,7 +50,9 @@ use crate::shell::{
     inspect::Topic,
     kitty::{self, LogicalImage, Placement},
     markdown::Markdown,
-    panel, slash,
+    panel,
+    running::ProviderWait,
+    slash,
     theme::{self, g},
 };
 
@@ -572,6 +579,8 @@ pub struct ChatComponent {
     /// local-route turn sits at the model gate or for its first token. Cleared
     /// the same way as `retry_status`: by the next delta or the turn's edges.
     waiting_status: Option<String>,
+    /// What this chat waits for, as last heard. See `chat/provider_wait.rs`.
+    provider_wait: Option<ProviderWait>,
     /// Monotonic local identity for optimistic user echoes. Daemon admission
     /// failures may arrive after unrelated stream events, so prompt text or a
     /// tail index alone cannot safely identify the row to roll back.
@@ -2344,11 +2353,13 @@ impl ChatComponent {
     /// retaining follow-ups that never belonged to that snapshot. Session
     /// switches use `load_history` directly and intentionally drop this queue.
     pub fn load_synchronized_history(&mut self, msgs: Vec<crate::shell::sessions::HistoryMsg>) {
+        let wait = self.provider_wait.take();
         let queued = std::mem::take(&mut self.queued_prompts);
         let queue_was_paused = self.queued_prompts_paused;
         let queue_pause_owner = self.queued_prompts_pause_owner;
         let queue_model_generation = self.queued_prompts_model_generation;
         self.load_history(msgs);
+        self.provider_wait = wait;
         self.queued_prompts = queued;
         self.queued_prompts_paused = queue_was_paused;
         self.queued_prompts_pause_owner = queue_pause_owner;
@@ -3236,6 +3247,7 @@ impl ChatComponent {
     pub(crate) fn reset_session_usage(&mut self) {
         self.last_tok_per_s = None;
         self.last_provider_footprint = None;
+        self.provider_wait = None;
     }
 
     /// The model driving turns (the header pill), for the status bar. `None`
@@ -3467,12 +3479,15 @@ impl ChatComponent {
         let args = args.trim();
         match name {
             "/quit" => Some(Action::Quit),
+            "/now" => Some(Action::ProviderWait(WaitAction::Start(None))),
             "/restart" => Some(Action::Restart),
             "/stop" | "/abort" => {
                 let cleared = self.discard_queued_prompts();
                 if self.busy {
                     self.pause_queued_prompts_for_interrupt();
                     Some(Action::InterruptTurn)
+                } else if let Some(cancel) = self.cancel_wait() {
+                    Some(cancel)
                 } else {
                     Some(Action::Status(if cleared == 0 {
                         "nothing is running".into()
@@ -4774,6 +4789,7 @@ impl Component for ChatComponent {
                 Some(self.take_interrupt_and_send())
             }
             (KeyCode::Esc, _) if self.busy => Some(Action::InterruptTurn),
+            (KeyCode::Esc, _) if self.input.trim().is_empty() => self.cancel_wait(),
             (KeyCode::Enter, m) if self.busy && m.contains(KeyModifiers::CONTROL) => None,
             (KeyCode::PageUp, _) => {
                 self.scroll_back += 10;
@@ -5373,6 +5389,7 @@ impl Component for ChatComponent {
                     // …and any reconnect or queue notice from the turn before it.
                     self.retry_status = None;
                     self.waiting_status = None;
+                    self.provider_wait = None;
                     if let Some(m) = model {
                         self.model = Some(m.clone());
                     }
@@ -5603,6 +5620,8 @@ impl Component for ChatComponent {
                         || error.is_some();
                     if cancelled {
                         self.turns.push(Turn::Interrupted);
+                    } else if let Some(note) = self.wait_note(*turn_id) {
+                        self.turns.push(Turn::ErrorNotice { note });
                     } else if failed {
                         let note = if let Some(e) = error {
                             format!(
@@ -5651,6 +5670,9 @@ impl Component for ChatComponent {
                 AgentTurnEvent::Extension {
                     extension, payload, ..
                 } if extension == "advisor" => self.push_advisor(payload),
+                AgentTurnEvent::Extension {
+                    extension, payload, ..
+                } => self.hear_provider_wait(extension, payload),
                 _ => {}
             }
         }
@@ -5699,14 +5721,15 @@ impl Component for ChatComponent {
         } else {
             0
         };
+        let composer_lines = input_lines + 1 + self.wait_rows();
         let constraints: Vec<Constraint> = if pinned_lines > 0 {
             vec![
                 Constraint::Min(3),
                 Constraint::Length(pinned_lines),
-                Constraint::Length(input_lines + 1),
+                Constraint::Length(composer_lines),
             ]
         } else {
-            vec![Constraint::Min(3), Constraint::Length(input_lines + 1)]
+            vec![Constraint::Min(3), Constraint::Length(composer_lines)]
         };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -5717,6 +5740,7 @@ impl Component for ChatComponent {
         } else {
             (chunks[0], chunks[1])
         };
+        let composer_area = self.draw_wait(frame, composer_area);
 
         // Command palette state for this frame (empty unless in `/`-mode, and
         // suppressed while the ⌃R search overlay owns the screen). Clamp the

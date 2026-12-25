@@ -104,6 +104,9 @@ pub use room_resources::{
 mod rooms;
 mod sent_history;
 pub use rooms::{RoomRecord, RoomRegistry, RoomStoreError};
+mod resting;
+pub use ocean_providers::RestingRoute;
+pub use resting::{rounds_left, RestingRoutes};
 
 /// How long a turn waits for its project's own MCP servers.
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1696,6 +1699,7 @@ impl AgentRuntime {
         }
         // Existing sessions are admitted only after pure preflight. Fresh
         // sessions acquire their marker at their first transcript checkpoint.
+        let mut failure = FailedTurnOutput::default();
         let admission = (|| -> anyhow::Result<()> {
             if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
                 // The daemon may compose advisory context after recording the
@@ -1708,6 +1712,9 @@ impl AgentRuntime {
                     .map_or(req.prompt.as_str(), |turn| turn.prompt.as_str())
                     .to_owned();
                 self.admit_turn(session, request_id, &prompt)?;
+            }
+            if let Some(request) = control.goes_on_after {
+                failure.earlier_rows = Some(self.take_over_request(lease, request)?);
             }
             Ok(())
         })();
@@ -1750,7 +1757,6 @@ impl AgentRuntime {
             tried.push(requested);
         }
 
-        let mut failure = FailedTurnOutput::default();
         let result = self
             .run_turn_with_failover(
                 req.clone(),
@@ -3681,6 +3687,7 @@ impl AgentRuntime {
             mut stderr,
             usage: earlier_usage,
             model_rounds: earlier_rounds,
+            earlier_rows,
             ..
         } = carried.cloned().unwrap_or_default();
 
@@ -3772,6 +3779,8 @@ impl AgentRuntime {
             reroute_reason: _,
             steering,
             notices,
+            goes_on_after: _,
+            resting: _,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
@@ -4257,7 +4266,8 @@ impl AgentRuntime {
                 // A native program that went silent may have done anything. Only its
                 // own refusal says that it did not start.
                 streamed_output |= native_cli && !matches!(e, AgentError::Provider(_));
-                let mut usage_messages = session.messages[turn_start..].to_vec();
+                let own_rows = earlier_rows.unwrap_or(turn_start);
+                let mut usage_messages = session.messages[own_rows..].to_vec();
                 if let Some(usage) = native_usage {
                     usage_messages.push(Message::Assistant(ocean_protocol::AssistantMessage {
                         usage,
@@ -4488,6 +4498,8 @@ fn unwrap_turn_failure(err: anyhow::Error) -> anyhow::Error {
 #[derive(Clone, Default)]
 struct FailedTurnOutput {
     session_id: Option<SessionId>,
+    /// The rows that the turn found when it goes on for an earlier one.
+    earlier_rows: Option<usize>,
     stdout: String,
     stderr: String,
     usage: TokenUsage,
@@ -4764,6 +4776,10 @@ pub struct PromptControl {
     /// Tells the `Notification` hooks when this turn needs a person. `None` for
     /// direct callers.
     notices: Option<TurnNotices>,
+    /// See [`PromptControl::going_on_after`].
+    goes_on_after: Option<usize>,
+    /// Which routes to wait for if none can serve this turn.
+    pub resting: RestingRoutes,
 }
 
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
@@ -5079,6 +5095,8 @@ impl PromptControl {
             reroute_reason: None,
             steering: None,
             notices: None,
+            goes_on_after: None,
+            resting: RestingRoutes::default(),
         }
     }
 

@@ -1936,6 +1936,11 @@ the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
 - `approvals::send_answer` never takes a missing reply for a yes. It looks whether the
   question still waits. A 404 is "already answered".
 - `waiting.rs` is the list on top of the chats. Its rows have no Allow.
+- `turn_waiting.rs` is the line above the message box of a chat that waits until a
+  provider can serve it. It follows the event `ocean.turn_waiting`, and asks
+  `GET /v1/running` once when a chat is opened. The turn that stopped is no failure
+  there. Choosing a model (`set_model_override`) lets the chat go on with it.
+  A device needs the right to send for "Go on now" and not for "Cancel".
 - A device loads the 30 newest chats, with one request, and 30 more on "More". An open
   list (the Island's, or the sessions panel) refreshes every 10 s, and
   `fetch_attention` runs every 30 s and after each question or answer on the control

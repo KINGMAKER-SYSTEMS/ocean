@@ -22,6 +22,7 @@
 mod card;
 pub(in crate::shell) mod connect;
 pub(in crate::shell) mod devices;
+pub(in crate::shell) mod provider_wait;
 pub(in crate::shell) mod rewind;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2847,6 +2848,7 @@ impl App {
                 self.workflow_graph.graph.mark_disconnected();
             }
             Action::FlowRunning(answer) => {
+                self.see_wait(answer);
                 self.flow.open_chat = self.chat_on_screen();
                 let news = self.flow.set_running(answer.clone());
                 if news && !self.show_tree && !self.tree_auto_reveal_suppressed {
@@ -4223,6 +4225,9 @@ impl App {
                 let id = &normalized;
                 self.model_override = Some(id.clone());
                 self.model_config_generation = self.model_config_generation.wrapping_add(1);
+                if self.chat.waits_for().is_some() {
+                    self.wait_action(&provider_wait::WaitAction::Start(Some(id.clone())));
+                }
                 if let Some(session_id) = self.session_id {
                     let queue_pause_generation = self.chat.pause_queued_prompts_for_model();
                     let generation = self.model_config_generation;
@@ -4577,6 +4582,7 @@ impl App {
             // off-thread (read-only). Overlay shows "loading…" until it lands.
             Action::OpenResume => self.open_resume_picker(),
             Action::Rewind(action) => self.rewind_action(action),
+            Action::ProviderWait(action) => self.wait_action(action),
             Action::Connect(action) => self.connect_action(action),
             Action::Devices(action) => self.devices_action(action),
             Action::OpenMemory => {
@@ -5450,6 +5456,7 @@ impl App {
         let replaces_loaded_history = !replay_first;
         if self.session_id != Some(id) || replaces_loaded_history {
             self.chat.reset_session_usage();
+            self.flow_poll.ask_now();
             self.chat.reset_session_steer_state();
             // Switching/resuming replaces visible history. Increment even for
             // A→B→A or an explicit A→A resume so queued old envelopes cannot
@@ -11055,6 +11062,7 @@ mod tests {
     mod goal;
     mod inspect;
     mod model_pull;
+    mod provider_wait;
     mod rename;
     mod rewind;
 

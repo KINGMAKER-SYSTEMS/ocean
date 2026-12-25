@@ -241,19 +241,21 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
       "reason": null,               # why, when the turn is not done
       "session_id": "<id>",
       "turn_id": "<id>",
-      "attempt": 1,                 # 2 once a restart has resumed the turn
+      "attempt": 1,                 # one more for each turn after a restart or a wait
       "from_label": "acp-zed",      # the client_type of the request
       "created_ms": 1797940800000,
       "started_ms": 1797940800000,
       "finished_ms": 1797940860412,
       "parent_id": null,            # the message that its sender worked on
       "deadline_ms": null,          # when it has to be finished
+      "not_before_ms": null,        # until when it waits
       "cancel_ms": null,            # when it was asked to stop
       "question": null,             # always null for now
       "permissions": [],            # this turn's part of GET /v1/permissions
       "result": {                   # null while the turn runs
         "text": "All tests pass now.\n",
         "error": null,              # the message of a failed turn
+        "free_again_ms": 1798208400000,  # only when a limit stopped it: when to try again
         "truncated": false,
         "stop_reason": "completed",
         "model_rounds": 3,
@@ -282,6 +284,11 @@ GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wai
   text is never saved, so after an hour or a restart `error` is only the kind of
   failure, such as `provider returned an error (status 429)`. `reason` is a short
   code, such as `provider_rejected`, and stays the same.
+- `free_again_ms` is there when no route could serve the turn and at least one will
+  be back when its limit ends. A program decides itself whether to send the work
+  again then. A person's chat in the terminal or the web app does it by itself: its
+  message is `waiting` with the reason `provider_limit`
+  ([design](SESSION_MESSAGES.md#waiting-for-a-provider)).
 - `result` is cleared 7 days after the turn. It is also null when Ocean stopped
   before it had saved the result. The session still has the text.
 - After 90 days the message is removed, and its id would start a new turn. An

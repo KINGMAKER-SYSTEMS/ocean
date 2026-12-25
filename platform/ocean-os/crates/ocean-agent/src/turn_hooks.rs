@@ -205,6 +205,13 @@ pub(crate) struct Ended {
     payload: Option<TurnPayload>,
 }
 
+impl Ended {
+    /// The work is not over, so nobody is told.
+    pub(crate) fn withdraw(&mut self) {
+        self.payload = None;
+    }
+}
+
 impl Drop for Ended {
     fn drop(&mut self) {
         if let Some(payload) = self.payload.take() {

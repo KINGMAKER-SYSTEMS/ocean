@@ -864,15 +864,11 @@ pub enum AgentEvent {
     /// raw payload and an optional session `scope` (OCEAN-56). A scoped event
     /// (`scope: Some`) belongs to a session and is filtered like any
     /// session-bearing event; an unscoped one (`scope: None`) is council-wide
-    /// and only reaches the `?all=1` firehose. We don't render these yet, but
-    /// we name the variant so they deserialize cleanly instead of being mapped
-    /// to `Other` (or, on a stricter enum, failing) — then log + ignore them.
+    /// and only reaches the `?all=1` firehose. `turn_waiting.rs` reads one of
+    /// them; the reducer logs and ignores the rest.
     Extension {
         extension: String,
-        // Carried for completeness; per the variant doc above these aren't
-        // rendered yet (only logged), so the payload is wire-contract only.
         #[serde(default)]
-        #[allow(dead_code)]
         payload: Value,
         #[serde(default)]
         scope: Option<String>,
@@ -2505,6 +2501,8 @@ pub struct Daemon {
     /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
     /// in `app.rs` turns it into at most one spoken notice per turn.
     pub provider_wait: RwSignal<Option<(String, u64)>>,
+    /// What the open chat waits for while no provider can serve it.
+    pub turn_waiting: RwSignal<crate::turn_waiting::TurnWaiting>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -3045,6 +3043,7 @@ impl Daemon {
             active_turn_id: RwSignal::new(None),
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
+            turn_waiting: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3146,6 +3145,7 @@ impl Daemon {
             active_turn_id: RwSignal::new(None),
             halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
+            turn_waiting: RwSignal::default(),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3665,6 +3665,7 @@ impl Daemon {
                             .provider_wait
                             .set(Some((turn_id.clone(), *elapsed_s)));
                     }
+                    let evt = daemon.hear_turn_waiting(evt);
                     if let AgentEvent::TurnStarted { turn_id, .. } = &evt {
                         daemon.hears_of(std::slice::from_ref(turn_id), true);
                     }
@@ -5121,7 +5122,10 @@ impl Daemon {
     pub fn set_model_override(&self, id: Option<String>) {
         self.model_override.set(id.clone());
         match id {
-            Some(id) => persist_model_override(&id),
+            Some(id) => {
+                persist_model_override(&id);
+                self.go_on(Some(&id));
+            }
             None => clear_persisted_model_override(),
         }
     }
@@ -5369,6 +5373,7 @@ impl Daemon {
     /// Stop state. Session switching never enters a client-side detail
     /// quarantine or requires a manual refresh.
     async fn recover_session_projection(&self, id: &str, generation: u64) -> Result<(), String> {
+        self.fetch_turn_waiting(id);
         self.recover_session_projection_with(
             id,
             generation,

@@ -56,6 +56,7 @@ mod speech;
 mod team_connection;
 mod transcript;
 mod tts;
+mod turn_waiting;
 mod voice;
 mod wait_notice;
 mod waiting;

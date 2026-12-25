@@ -10,6 +10,8 @@
 //! everything beneath. The daemon decides what a repeat means, what a request and
 //! a result hold and when a turn starts; this store keeps the rows.
 
+mod provider_waits;
+
 use std::path::Path;
 
 use ocean_core::{RequestId, SessionId};
@@ -680,7 +682,7 @@ mod tests {
     use super::*;
     use crate::SqliteRoomStore;
 
-    fn message(id: u128, state: SessionMessageState) -> SessionMessage {
+    pub(super) fn message(id: u128, state: SessionMessageState) -> SessionMessage {
         let session = SessionId::from_u128(9);
         SessionMessage {
             body_hash: "hash".into(),
@@ -692,7 +694,7 @@ mod tests {
     }
 
     /// A queued message for one of the sessions, sent at this time.
-    fn queued(id: u128, session: u128, created_ms: i64) -> SessionMessage {
+    pub(super) fn queued(id: u128, session: u128, created_ms: i64) -> SessionMessage {
         let (id, session) = (RequestId::from_u128(id), SessionId::from_u128(session));
         SessionMessage {
             body: Some("{}".into()),
@@ -700,11 +702,11 @@ mod tests {
         }
     }
 
-    fn enqueue(store: &SessionMessageStore, row: &SessionMessage) {
+    pub(super) fn enqueue(store: &SessionMessageStore, row: &SessionMessage) {
         assert_eq!(store.enqueue(row, 16).unwrap(), Enqueued::Saved);
     }
 
-    fn row(store: &SessionMessageStore, id: u128) -> SessionMessage {
+    pub(super) fn row(store: &SessionMessageStore, id: u128) -> SessionMessage {
         store.get(RequestId::from_u128(id)).unwrap().unwrap()
     }
 
