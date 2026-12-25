@@ -2,7 +2,8 @@
 
 use super::{
     build_prompt_control, emit_session_changed, turn_log, voice_default_model, AgentSessionId,
-    AppState, BusSink, CancellationToken, PermissionMode, PromptRequest, SessionId, Uuid,
+    AppState, BusSink, CancellationToken, DurableTurnGuard, PermissionMode, PromptRequest,
+    SessionId, Uuid,
 };
 use axum::{
     extract::{Path, State},
@@ -307,6 +308,18 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .session_operation_soon(session_id)
             .await
             .map_err(|_| anyhow::anyhow!("call session already has an active operation"))?;
+        let origin = Some(ocean_core::TURN_ORIGIN_CALL.to_owned());
+        let mut durable = DurableTurnGuard::admit_with_provenance(
+            &self.state.runtime,
+            &session_lease,
+            &prompt_req,
+            origin,
+            None,
+            false,
+            None,
+            None,
+        )
+        .map_err(anyhow::Error::msg)?;
         emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
         tracing::info!(
             room = %self.room_label,
@@ -318,6 +331,7 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .runtime
             .prompt_with_lease(prompt_req, control, &session_lease)
             .await;
+        durable.finish(&session_lease, &res);
         turn_log::finished(request_id, &res, None);
         emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
         if res.ok {
@@ -995,9 +1009,44 @@ mod tests {
             )
         };
         std::fs::write(tmp.path().join("ocean.toml"), hook(1) + &hook(2)).unwrap();
+        let runtime = state.runtime.clone();
         let mut runner = DaemonTurnRunner::new(state, "call:example".into());
         let error = runner.run("hello").await.unwrap_err();
         assert_eq!(format!("{error:?}"), "agent turn failed: hook_blocked");
+
+        // What was asked stays in the chat.
+        let window = ocean_agent::SessionWindow {
+            limit: Some(9),
+            ..Default::default()
+        };
+        let chat = runtime.session_window(runner.session_id.unwrap(), window);
+        let chat = chat.unwrap().expect("the chat of the call");
+        assert_eq!(chat.transcript[0].text, "hello");
+    }
+
+    /// Nobody is on the line any more.
+    #[tokio::test]
+    async fn a_restart_does_not_continue_the_turn_of_a_call() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let runtime = state.runtime.clone();
+        let mut runner = DaemonTurnRunner::new(state, "call:example".into());
+        runner.run("hello").await.unwrap();
+        // As it was while it ran.
+        let mut chat = runtime.session_write_for_test(runner.session_id.unwrap());
+        chat.durable_turn.as_mut().unwrap().finished_ms = None;
+        chat.last_turn_status = Some("running".into());
+        runtime.save_session_for_test(chat);
+        assert!(runtime.interrupt_unfinished_turns().is_empty());
+        assert!(runtime.pending_continuations().is_empty());
     }
 
     #[test]

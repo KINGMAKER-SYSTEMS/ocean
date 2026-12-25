@@ -991,6 +991,9 @@ target.
   wins. A voice model that can't resolve is left out here, because the
   runtime fails a turn whose agent model is missing.
   Verify with `cargo test --locked -p ocean-daemon voice_role`.
+- A `call-voice` turn is admitted through `DurableTurnGuard` like every other, so a
+  failed one leaves its message in the chat. Its origin, `call`, keeps a restart from
+  continuing it: nobody is on the line any more, and it would run with tools.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
   Verify with `cargo test --locked -p ocean-daemon call_runner_`.

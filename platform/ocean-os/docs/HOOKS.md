@@ -359,7 +359,10 @@ comes without a tool, so no tool hook sees it. A chat in which a `PreToolUse` ho
 
 A reason and a context become a part of the chat, so do not put anything secret in them.
 
-A message that is stopped goes to no model, and its turn fails with `hook_blocked`. The
+A message that is stopped goes to no model, and its turn fails with `hook_blocked`. It
+stays in the chat for people, and no later request holds it: to try again, send it again,
+and the hooks look at it again. The same goes for a message whose hooks were cut short or
+never ran, for example because no provider was ready. The
 model reads why a tool did not run. After a tool, there is nothing left to stop: the model
 reads the reason beside the result. From `SessionStart` and `UserPromptSubmit`, output that is
 not JSON goes to the model too, and from `PreCompact` it says what the summary should have.

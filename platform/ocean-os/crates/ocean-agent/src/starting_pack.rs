@@ -38,8 +38,8 @@ impl AgentRuntime {
         self
     }
 
-    /// The note with the code that `asked` names, or an empty string. Only a chat
-    /// without a message gets one, so it has one at most.
+    /// The note with the code that `asked` names, or an empty string. Only a chat that
+    /// has asked no model yet gets one, so it has one at most.
     pub(crate) async fn starting_pack(
         &self,
         session: &Session,
@@ -61,7 +61,7 @@ impl AgentRuntime {
         // A native CLI looks for itself, and in a small window the code would push the
         // task out.
         let has_room = context_budget(model).is_some();
-        if !session.messages.is_empty() || !has_room || !control.may_read_the_project() {
+        if !session.is_unasked() || !has_room || !control.may_read_the_project() {
             return String::new();
         }
         let start = Instant::now();

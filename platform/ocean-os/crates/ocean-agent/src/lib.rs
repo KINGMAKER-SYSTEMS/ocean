@@ -13,7 +13,8 @@ use ocean_core::{
     HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
     PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
     SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
-    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
+    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CALL, TURN_ORIGIN_CONTINUATION,
+    TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{
     AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
@@ -143,16 +144,22 @@ fn readiness_observer(
 ) -> ocean_protocol::ReadinessObserver {
     let store = HealthStore::in_config_dir(config_dir);
     ocean_protocol::ReadinessObserver::new(move |credential, model, observation| {
-        let credential = SecretString::new(credential).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "empty provider credential",
-            )
-        })?;
-        let login = LoginKey::new(&provider, &credential);
+        let native = provider.is_native_cli();
+        let login = if native {
+            LoginKey::of_native_cli(&provider)
+        } else {
+            let credential = SecretString::new(credential).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "empty provider credential",
+                )
+            })?;
+            LoginKey::new(&provider, &credential)
+        };
         let now = ocean_protocol::now_ms() / 1_000;
         let Some(observation) = observation else {
-            let learned = if turn {
+            // No turn moves to a native CLI, so its success is no proof for one.
+            let learned = if turn && !native {
                 store.succeeded(&login, model, now)
             } else {
                 store.helper_succeeded(&login, model, now)
@@ -467,6 +474,13 @@ fn compose_surface_switch_notice(flag: &str, from: &str) -> String {
 }
 
 fn build_user_message(text: String, images: Option<&[PromptImage]>) -> Message {
+    Message::User {
+        content: user_content(text, images),
+        timestamp: ocean_protocol::now_ms(),
+    }
+}
+
+fn user_content(text: String, images: Option<&[PromptImage]>) -> Vec<Content> {
     let mut content = vec![Content::text(text)];
     if let Some(images) = images {
         for img in images {
@@ -477,10 +491,7 @@ fn build_user_message(text: String, images: Option<&[PromptImage]>) -> Message {
             });
         }
     }
-    Message::User {
-        content,
-        timestamp: ocean_protocol::now_ms(),
-    }
+    content
 }
 
 /// If `s` is a `data:<mime>;base64,<body>` URL, return just `<body>`; otherwise
@@ -555,6 +566,8 @@ pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     admitted_request: std::sync::Mutex<Option<RequestId>>,
+    /// What the turn under this lease has not saved yet.
+    unsaved: session::UnsavedTurn,
     /// Fields are dropped in this order, so these two follow once the lane is
     /// free: whoever waits for that is told, and the hooks run of a turn that
     /// ended under this lease.
@@ -624,6 +637,7 @@ impl SessionOperationLease {
             id,
             _guard: guard,
             admitted_request: Default::default(),
+            unsaved: Default::default(),
             _freed: freed,
             ended: Default::default(),
         }
@@ -1636,6 +1650,8 @@ impl AgentRuntime {
         let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
         let mut req = req;
         req.request_id = Some(request_id);
+        control.unsaved = lease.unsaved.clone();
+        control.unsaved.begin(&req, &control);
 
         let hooks = self.step_hooks(&req, request_id, lease.id, &control).await;
         let (hooks, source) = match hooks {
@@ -1660,6 +1676,8 @@ impl AgentRuntime {
                 };
             }
         };
+        control.hooks = hooks.clone();
+        control.unsaved.has_hooks(hooks.clone());
 
         let start = Instant::now();
         // Report the turn/session cwd the daemon resolved from the client request,
@@ -1744,6 +1762,7 @@ impl AgentRuntime {
             Err(error) => {
                 self.wait_until_ready(&env, &requested, &control, lease)
                     .await;
+                self.keep_for_models(lease, &control, &requested.selection);
                 return provider_unavailable(error);
             }
         };
@@ -1767,6 +1786,7 @@ impl AgentRuntime {
         // Control refusals belong to the resolved route and must precede
         // admission, including a repeated unfinished request identity.
         if let Err(error) = validate_dispatch_control(&effective, &control, &req.cwd) {
+            self.keep_for_models(lease, &control, &requested.selection);
             let (code, stop_reason) = prompt_error_status(&error);
             return PromptResponse {
                 ok: false,
@@ -1866,8 +1886,8 @@ impl AgentRuntime {
         };
         if opened.is_ok() {
             self.turn_hooks.started(lease.id);
+            control.unsaved.may_go_to_models(control.local_only);
         }
-        control.hooks = hooks.clone();
         let result = match opened {
             Ok(()) => {
                 let req = req.clone();
@@ -2060,7 +2080,6 @@ impl AgentRuntime {
                 }
             }
         }
-        self.keep_last_lines(session_id, hooks);
         (
             session_id,
             stdout,
@@ -2690,6 +2709,7 @@ impl AgentRuntime {
             let last_saved_ms = std::mem::replace(&mut session.updated_ms, now);
             session.last_turn_status = Some("interrupted".into());
             session.last_turn_error = Some("daemon_restarted".into());
+            session.keep_unsaved(session::Unsaved::default());
             // #635: an interrupted ordinary turn is owed one continuation,
             // decided and persisted here so a daemon that exits before
             // admitting it still finds the decision on the next boot. Room
@@ -2706,14 +2726,14 @@ impl AgentRuntime {
     }
 
     /// The continuation the sweep owes a just-settled session, if any. A Room
-    /// work card needs live Room authority this path cannot revalidate, and an
-    /// interrupted continuation has already had its one retry, so neither is
-    /// owed another.
+    /// work card needs live Room authority this path cannot revalidate, nobody waits
+    /// for the turn of a call any more, and an interrupted continuation has already
+    /// had its one retry, so none of them is owed another.
     fn pending_continuation_for(session: &session::Session) -> Option<PendingContinuation> {
         let turn = session.durable_turn.as_ref()?;
         if matches!(
             turn.origin.as_deref(),
-            Some(TURN_ORIGIN_ROOM | TURN_ORIGIN_CONTINUATION)
+            Some(TURN_ORIGIN_ROOM | TURN_ORIGIN_CALL | TURN_ORIGIN_CONTINUATION)
         ) {
             return None;
         }
@@ -2832,6 +2852,7 @@ impl AgentRuntime {
             .into(),
         );
         session.last_turn_error = result.saved_failure();
+        session.keep_unsaved(lease.unsaved.take());
         if let (true, Some(provider), Some(model)) = (
             result.ok,
             &session.effective_provider,
@@ -3657,7 +3678,7 @@ impl AgentRuntime {
             disk: self.git_projects.clone(),
         };
         let note_hint = match (&saved_notes, &self.memory_factory) {
-            (Some(reach), Some(store)) if session.messages.is_empty() && control.may_recall() => {
+            (Some(reach), Some(store)) if session.is_unasked() && control.may_recall() => {
                 notes::tell(store, reach, &note_chat, asked).await
             }
             _ => None,
@@ -3857,6 +3878,7 @@ impl AgentRuntime {
             permission_mode: _,
             hooks,
             jobs,
+            unsaved,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
@@ -4247,7 +4269,7 @@ impl AgentRuntime {
         // asked again on another route ([`failover_eligible`]). The rounds before it
         // are checkpointed by then, so nothing of them runs again.
         let mut streamed_output = false;
-        let mut round_output_start = (0, 0);
+        let mut round_output_start = (stdout.len(), stderr.len());
         let mut native_usage = None;
         let mut completed_model_rounds = earlier_rounds;
         let base_model_rounds = session.model_rounds.saturating_sub(earlier_rounds);
@@ -4283,6 +4305,7 @@ impl AgentRuntime {
                     streamed_output = false;
                     native_usage = None;
                     round_output_start = (stdout.len(), stderr.len());
+                    unsaved.round_starts(&snapshot.model);
                 }
                 AgentEvent::ProviderRetrying {
                     scope: ocean_runtime::types::RetryScope::Round,
@@ -4290,10 +4313,12 @@ impl AgentRuntime {
                 } => {
                     stdout.truncate(round_output_start.0);
                     stderr.truncate(round_output_start.1);
+                    unsaved.round_is_repeated();
                 }
                 AgentEvent::TextDelta { delta, .. } => {
                     streamed_output = true;
-                    stdout.push_str(&delta)
+                    stdout.push_str(&delta);
+                    unsaved.shows(&delta);
                 }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     streamed_output = true;
@@ -4369,6 +4394,7 @@ impl AgentRuntime {
                         project_mcp::close(project_mcp_leases).await;
                         return Err(error);
                     }
+                    unsaved.forget_reply();
                     if let Some(jobs) = &jobs {
                         jobs.saved(&session.messages[session.messages.len() - rows..])
                             .await;
@@ -4383,6 +4409,10 @@ impl AgentRuntime {
         let run = match joined.context("agent task join failed")? {
             Ok(run) => run,
             Err(e) => {
+                if is_declined(&e) {
+                    // The provider takes back what it has shown.
+                    unsaved.forget_reply();
+                }
                 // A native program that went silent may have done anything. Only its
                 // own refusal says that it did not start.
                 streamed_output |= native_cli && !matches!(e, AgentError::Provider(_));
@@ -4602,6 +4632,13 @@ impl std::error::Error for TurnFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.error.source()
     }
+}
+
+fn is_declined(error: &AgentError) -> bool {
+    let AgentError::Provider(error) = error else {
+        return false;
+    };
+    error.failure().class == ocean_protocol::FailureClass::Declined
 }
 
 /// Strip the internal [`TurnFailure`] wrapper, returning the underlying
@@ -4922,6 +4959,8 @@ pub struct PromptControl {
     hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+    /// That of the lease of the turn.
+    unsaved: session::UnsavedTurn,
 }
 
 /// A message needs words: those of whoever sent it, or of a hook that makes the turn go
@@ -5276,6 +5315,7 @@ impl PromptControl {
             permission_mode: None,
             hooks: None,
             jobs: None,
+            unsaved: Default::default(),
         }
     }
 
@@ -6733,6 +6773,7 @@ mod tests {
     #[cfg(unix)]
     mod turn_hooks;
     mod undo;
+    mod unsaved;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod walls;
     #[cfg(unix)]

@@ -196,6 +196,24 @@ transcripts by session id.
   writer shutdown. Verify with
   `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery` and
   `cargo test --locked -p ocean-agent --lib first_turn_of_a_session`.
+- `src/session/unsaved.rs` keeps what a turn has said and shown that its session does
+  not hold yet, on the lease and in the `PromptControl`. `record_turn_completed_with_lease`
+  saves it, and the sweep after a restart, so it is there however the turn ends, also
+  when its future was dropped. Every way for a turn to end goes through one of them, so
+  do not save such a thing anywhere else. Before its first request a turn can wait, be
+  stopped or be refused; its message is then saved once.
+  - The message becomes a row only after `may_go_to_models`: its hooks let it through
+    (or there are none), and it is known whether the chat stays on its owner's
+    computers. Any other message, such as one that a hook refused, is an unsent
+    `Notice`: people see it in the chat, and nothing that a model reads may hold it.
+    That is also why a handover names no message of an ended turn that is not a row.
+  - The text of a round that failed or was stopped becomes an answer of its own: the
+    last 16,000 characters and a line that it was cut off, without thinking and tool
+    calls. A reply that the provider declined is dropped, because it takes back what it
+    has shown.
+  - `Session::is_unasked` tells whether any request was built from the chat, for what
+    only the first one gets.
+  Verify with `cargo test --locked -p ocean-agent --lib tests::unsaved`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget, and `"repeat"` when it ends a turn that kept repeating the same step
@@ -242,8 +260,9 @@ transcripts by session id.
   `native-cli` turn waits at least 600 seconds, and only a longer setting
   changes that. Native heartbeat lines reset it and open native commands
   suspend it (not the ceiling).
-  Native failures retain the latest CLI-reported usage snapshot without saving
-  a partial assistant transcript. Unreported usage cannot be reconstructed.
+  Native failures retain the latest CLI-reported usage snapshot. Unreported usage
+  cannot be reconstructed. The text that the CLI had shown is saved like that of any
+  other round; what it had done is not saved yet.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
@@ -382,7 +401,7 @@ transcripts by session id.
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
 - `src/starting_pack.rs` puts the code that a task names in front of the first message
   of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
-  message: only a chat without messages gets one, a turn that goes on (`carried`) none,
+  message: only a chat that has asked no model gets one, a turn that goes on (`carried`) none,
   and it never changes. The work runs in a thread of its own and goes on when the
   message stops waiting, so a slow repository is ready for the next chat. A request that
   a summary repeats is without it, and it does not count where a trim asks how long the
@@ -396,7 +415,7 @@ transcripts by session id.
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,
   the changed files and those that an undo changed since that answer, each with a
-  size limit. A request without a row yet is
+  size limit. The request of a running turn without a row yet is
   taken from `durable_turn`, and only a real compaction counts as a summary of
   the earlier part. A runtime note and the daemon's continuation of a turn are
   no requests. A room session is refused, because a Room's words stay in the
@@ -746,7 +765,8 @@ transcripts by session id.
 - What a chat tells people about itself is one line in the live chat and the same
   line when it is read again. `ocean_agent_sdk::notices` words it for both, and
   `src/session/notices.rs` puts it before the row it belongs to, in windows only.
-  A switch of model or login and what hooks stopped are saved once in `Session.notices`;
+  A switch of model or login, what hooks stopped, and a message that no model may read
+  are saved once in `Session.notices`;
   jobs, summaries and changes that `/rewind` made follow from rows that are saved anyway. Verify with
   `cargo test --locked -p ocean-agent --lib notice`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.

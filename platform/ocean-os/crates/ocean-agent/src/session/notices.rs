@@ -4,45 +4,89 @@
 
 use ocean_agent_sdk::notices;
 use ocean_core::SessionTranscriptEntry;
-use ocean_protocol::{Content, Message};
+use ocean_protocol::{now_ms, Content, Message};
 use serde::{Deserialize, Serialize};
 
-use super::{undone_files_in, Session};
+use super::{strip_injected_turn_prep, transcript_entry, undone_files_in, Session};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Notice {
     row: usize,
     text: String,
+    /// Set when a person said this and no model may read it. Versions without this
+    /// field show it as a notice, and send it no more than this one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsent: Option<Unsent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Unsent {
+    at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<Content>,
+}
+
+impl Notice {
+    fn entry(&self) -> SessionTranscriptEntry {
+        let Some(unsent) = &self.unsent else {
+            return entry(self.text.clone());
+        };
+        let mut content = vec![Content::text(&self.text)];
+        content.extend(unsent.images.iter().cloned());
+        transcript_entry(&Message::User {
+            content,
+            timestamp: unsent.at_ms,
+        })
+    }
 }
 
 impl Session {
     /// Save `text` as said after the newest message.
     pub(crate) fn add_notice(&mut self, text: String) {
-        let row = self.messages.len();
-        self.notices.push(Notice { row, text });
+        self.notices.push(Notice {
+            row: self.messages.len(),
+            text,
+            unsent: None,
+        });
+    }
+
+    /// Save the user message `content` for people, who see it after the newest one. No
+    /// model reads it.
+    pub(super) fn add_unsent(&mut self, mut content: Vec<Content>) {
+        let text = content.remove(0);
+        let text = text.as_text().unwrap_or_default();
+        self.notices.push(Notice {
+            row: self.messages.len(),
+            text: strip_injected_turn_prep(text).to_owned(),
+            unsent: Some(Unsent {
+                at_ms: now_ms(),
+                images: content,
+            }),
+        });
     }
 
     /// What a client shows before the message at `row`.
     pub(super) fn notices_before(&self, row: usize) -> Vec<SessionTranscriptEntry> {
         let message = self.messages.get(row);
-        let mut said: Vec<String> = Vec::new();
+        let mut said = Vec::new();
         let history = self.context_history.as_ref();
         if let Some((at, messages)) = history.and_then(|history| history.compacted_at()) {
-            said.extend((at == row).then(|| notices::compacted(messages)));
+            said.extend((at == row).then(|| entry(notices::compacted(messages))));
         }
         let saved = self.notices.iter().filter(|notice| notice.row == row);
-        said.extend(saved.map(|notice| notice.text.clone()));
+        said.extend(saved.map(Notice::entry));
         let undone = match message {
             Some(message) => undone_files_in(message).map(str::to_owned),
             // No message has told the model yet.
             None => Some(self.undone_files()).filter(|files| !files.is_empty()),
         };
-        said.extend(undone.map(|files| notices::undone(&files)));
+        said.extend(undone.map(|files| entry(notices::undone(&files))));
         if let Some(Message::User { content, .. }) = message {
             let note = content.first().and_then(Content::as_text);
-            said.extend(note.map(notices::jobs).unwrap_or_default());
+            let jobs = note.map(notices::jobs).unwrap_or_default();
+            said.extend(jobs.into_iter().map(entry));
         }
-        said.into_iter().map(entry).collect()
+        said
     }
 }
 

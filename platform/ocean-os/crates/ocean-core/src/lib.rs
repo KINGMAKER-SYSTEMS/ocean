@@ -683,7 +683,7 @@ pub struct DurableSessionTurn {
     /// Admission provenance. `None` (and every legacy file) is an ordinary
     /// operator turn. `"room"` marks a Room agent work card, which keeps its
     /// fail-on-restart sweep and is never continued by ordinary restart
-    /// recovery. `"continuation"` marks a turn the daemon itself submitted to
+    /// recovery, and neither is `"call"`, a turn of a voice call. `"continuation"` marks a turn the daemon itself submitted to
     /// continue an interrupted one, so an interrupted continuation is settled
     /// without scheduling another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,6 +760,9 @@ pub enum SessionGoalUpdate {
 
 /// [`DurableSessionTurn::origin`] of a Room agent work card.
 pub const TURN_ORIGIN_ROOM: &str = "room";
+/// [`DurableSessionTurn::origin`] of a turn that a voice call waits for. After a
+/// restart nobody is on the line any more.
+pub const TURN_ORIGIN_CALL: &str = "call";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
 pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
 /// First line of every restart continuation prompt, so the transcript shows

@@ -14,6 +14,7 @@ mod notices;
 mod saved_job;
 mod search;
 mod undone;
+mod unsaved;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
 pub(crate) use edits::{successful_calls, written_by, EditRecord};
@@ -23,6 +24,7 @@ pub(crate) use index::SessionIndex;
 pub use index::{BadEnding, SessionOverview};
 pub use saved_job::SavedJob;
 pub(crate) use undone::undone_files_in;
+pub(crate) use unsaved::{Unsaved, UnsavedTurn};
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
 
