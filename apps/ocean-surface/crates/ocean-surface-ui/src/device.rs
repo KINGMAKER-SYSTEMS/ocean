@@ -50,6 +50,8 @@ pub enum Feature {
     ManageRooms,
     /// The list of installed extensions.
     Extensions,
+    /// The commands that go on in the background.
+    Jobs,
     /// What is wrong with Ocean itself.
     Upkeep,
 }
@@ -68,6 +70,7 @@ fn available_on_device(feature: Feature, send: bool) -> bool {
         | Feature::ManageProjects
         | Feature::ManageRooms
         | Feature::Extensions
+        | Feature::Jobs
         | Feature::Upkeep => false,
     }
 }
@@ -537,6 +540,7 @@ mod tests {
             (Feature::ProviderSignIn, &["GET /v1/auth/providers"]),
             (Feature::ManageProjects, &["POST /v1/projects"]),
             (Feature::Extensions, &["GET /v1/extensions"]),
+            (Feature::Jobs, &["GET /v1/jobs", "POST /v1/jobs/{n}/stop"]),
             (Feature::Upkeep, &["GET /v1/status"]),
             (
                 Feature::ManageRooms,

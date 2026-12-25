@@ -41,6 +41,7 @@ use crate::approvals::{send_answer, Answer, LastAnswer, Outcome};
 use crate::canvas::CanvasContext;
 use crate::chat_model::ChatModel;
 use crate::device::{in_time, leave_if_not_connected, Device, DeviceMode, Feature};
+use crate::jobs::running_jobs;
 use crate::live_output::LiveCall;
 use crate::model::{Block, ComponentPlacement, Role, ToolStatus, Turn};
 use crate::permission::{permission_answer, permission_details, PermissionDetail};
@@ -2475,6 +2476,8 @@ pub struct Daemon {
     pub permission_list: RwSignal<Vec<PermissionSnapshot>>,
     /// What chats have given to helpers, of all chats (`helpers.rs`).
     pub helpers: RwSignal<Vec<crate::helpers::Helper>>,
+    /// The commands that go on in the background, of all chats (`jobs.rs`).
+    pub jobs: crate::jobs::Jobs,
     /// The forms and choices that wait, on a connected device.
     pub open_forms: RwSignal<Vec<OpenForm>>,
     /// TASK-69 seam 2: `None` when the cross-session permission attention list is
@@ -3053,6 +3056,7 @@ impl Daemon {
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
             helpers: RwSignal::new(Vec::new()),
+            jobs: crate::jobs::Jobs::new(),
             open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
@@ -3161,6 +3165,7 @@ impl Daemon {
             request_list: RwSignal::new(Vec::new()),
             permission_list: RwSignal::new(Vec::new()),
             helpers: RwSignal::new(Vec::new()),
+            jobs: crate::jobs::Jobs::new(),
             open_forms: RwSignal::new(Vec::new()),
             permission_list_stale: RwSignal::new(None),
             history_results: RwSignal::new(Vec::new()),
@@ -4915,12 +4920,19 @@ impl Daemon {
             // Forms are listed on a connected device, helpers below the chat that sent them.
             let on_device = daemon.device.now().is_some();
             let wants_list = on_device || daemon.session_id.with_untracked(Option::is_some);
-            let (requests_response, permission_result, list) = futures_util::join!(
+            let may_see_jobs = untrack(|| daemon.device.offers(Feature::Jobs));
+            let (requests_response, permission_result, list, jobs) = futures_util::join!(
                 in_time(Request::get(&format!("{base}/v1/requests"))),
                 waiting_permissions(&base),
                 async {
                     match wants_list {
                         true => running_list(&base).await,
+                        false => None,
+                    }
+                },
+                async {
+                    match may_see_jobs {
+                        true => running_jobs(&base).await,
                         false => None,
                     }
                 },
@@ -4931,6 +4943,9 @@ impl Daemon {
                     daemon.open_forms.set(list.forms);
                 }
                 daemon.helpers.set(list.helpers);
+            }
+            if let Some(jobs) = jobs {
+                daemon.jobs.running.set(jobs);
             }
             if permission_result.is_err() {
                 daemon.device.look_for_computer();

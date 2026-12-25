@@ -6,7 +6,11 @@ use serde_json::json;
 #[tokio::test]
 async fn a_signed_in_browser_reaches_these_routes_without_the_operator_key() {
     let (app, seen, _dist) = proxy(StatusCode::OK, r#"{"ok":true}"#.into()).await;
-    for (method, uri) in [("GET", "/v1/status")] {
+    for (method, uri) in [
+        ("GET", "/v1/status"),
+        ("GET", "/v1/jobs?running=true"),
+        ("POST", "/v1/jobs/12/stop"),
+    ] {
         let (status, _) = send(&app, method, uri, false).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         assert!(seen.lock().unwrap().is_empty(), "{uri}");

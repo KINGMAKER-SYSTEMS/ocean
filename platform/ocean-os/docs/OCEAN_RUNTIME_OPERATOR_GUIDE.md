@@ -1071,7 +1071,7 @@ GET    /v1/messages/{id}                  state, pending permissions and result 
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
 POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
-GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=); see Commands in the background below
+GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
 POST   /v1/jobs/{n}/stop                  kill a job; answers with it, unchanged once it has ended
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -1474,8 +1474,10 @@ write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a jo
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,
 `/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
-Zed and the Surface clients cannot show or stop them yet: their Stop ends only the running turn, and the command goes on for up to
-six hours. Ask the agent there, or use the terminal or these routes:
+In Zed, `/jobs` and `/jobs stop 12` do the same. The web app shows the commands below the
+chat and among the running work, each with Stop; Stop beside the message box ends only
+the running turn, and the command goes on for up to six hours. A connected device shows
+no commands. The routes on this computer:
 
 ```bash
 curl -sS 'http://127.0.0.1:4780/v1/jobs?session_id=<session-id>'

@@ -812,6 +812,10 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         .route("/v1/requests/{id}/start", post(proxy_start))
         .route("/v1/running", get(proxy_running))
         .route("/v1/status", get(proxy_status))
+        // Commands in the background. What they printed is not passed on, because
+        // the app does not show it.
+        .route("/v1/jobs", get(proxy_jobs))
+        .route("/v1/jobs/{n}/stop", post(proxy_job_stop))
         // The browser pane is same-origin on the PWA: relay its long-lived
         // daemon screencast and bounded input through the existing session
         // auth boundary. Keep these as exact routes; this is not a wildcard
@@ -2020,6 +2024,19 @@ async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 /// Reverse-proxy GET /v1/status: what is wrong with Ocean itself.
 async fn proxy_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/status", None).await
+}
+
+/// Reverse-proxy GET /v1/jobs: the commands that go on in the background.
+async fn proxy_jobs(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    proxy_get_json(&state, "/v1/jobs", req.uri().query()).await
+}
+
+/// Reverse-proxy POST /v1/jobs/{n}/stop.
+async fn proxy_job_stop(
+    State(state): State<Arc<AppState>>,
+    Path(number): Path<i64>,
+) -> impl IntoResponse {
+    proxy_post_json(&state, &format!("/v1/jobs/{number}/stop"), Bytes::new()).await
 }
 
 /// Stream the daemon browser screencast through the authenticated PWA origin.

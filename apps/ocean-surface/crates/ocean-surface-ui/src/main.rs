@@ -33,6 +33,7 @@ mod host;
 mod icons;
 mod island;
 mod island_dynamic;
+mod jobs;
 mod live_output;
 mod livekit;
 mod markdown;

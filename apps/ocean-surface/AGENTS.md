@@ -83,6 +83,15 @@ which also works while no turn of the helper runs. "Cancel" of a chat that waits
 provider leaves its helpers at work. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui helpers`.
 
+## Commands in the background
+
+`jobs.rs` shows the running jobs (`GET /v1/jobs?running=true`): those of the open chat in
+one line each below its helpers, those of all chats among the running work of the Island.
+`Daemon::fetch_attention` keeps the list; a call that its turn still waits for is not in
+it. Stop sends the number to `POST /v1/jobs/{n}/stop`. The door for connected devices
+refuses both routes, so a device does not ask and shows none. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui background`.
+
 ## When something is wrong with Ocean itself
 
 `upkeep.rs` shows one line below the header while `GET /v1/status` has a sentence about a
