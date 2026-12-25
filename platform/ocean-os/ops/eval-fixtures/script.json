@@ -1,0 +1,191 @@
+{
+  "revision": "9f0baddcd0a094e8f0f8e835d87947e14edb088c",
+  "cases": [
+    {
+      "id": "error-then-answer",
+      "prompt": "Do the task.",
+      "model": "xai/grok-4.7",
+      "steps": [
+        {"expect": {"start": "nothing before it"}, "reply": {"status": 503, "headers": {"Retry-After": "0"}}},
+        {"expect": {"start": "unchanged", "messages.-1.role": "user"}, "reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "error-inside-the-stream",
+      "prompt": "Do the task.",
+      "model": "anthropic/claude-opus-5",
+      "steps": [
+        {"reply": {"text": "half", "end": {"type": "overloaded_error", "message": "busy"}}},
+        {"reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "cut-stream",
+      "prompt": "Do the task.",
+      "model": "google/gemini-9",
+      "steps": [
+        {"reply": {"text": "half", "end": "cut"}},
+        {"reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "killed-between-steps",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "env": {"OCEAN_YOLO": "1"},
+      "steps": [
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran >> ran.txt"}}]}},
+        {"expect": {"messages.-1.role": "tool"}, "reply": {"end": "hold"}},
+        {"http": "GET /v1/sessions/$session", "expect": {"session.messages.-1.role": "toolResult"}},
+        {"restart": "kill"},
+        {"expect": {"messages.-1.role": "user", "text": {"has": "ran.txt"}}, "reply": "Done."}
+      ],
+      "test": ["sh", "-ec", "test \"$(cat ran.txt)\" = ran; test $(wc -l < ../requests.jsonl) -eq 3"]
+    },
+    {
+      "id": "stopped-daemon-resumes",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "profile": "tui",
+      "env": {"OCEAN_SHUTDOWN_GRACE_SECS": "1"},
+      "steps": [
+        {"turn": {"message_id": "5d7a1d50-6a0e-4c4f-9f6b-0d8a4b1f2c3e", "on_restart": "resume"}},
+        {"reply": {"text": "half", "end": "hold"}},
+        {"event": {"type": "assistant_text_delta", "delta": "half"}},
+        {"restart": "stop"},
+        {"reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "cancelled-turn-and-a-new-message",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "steps": [
+        {"reply": {"text": "half", "end": "hold"}},
+        {"event": {"type": "assistant_text_delta", "delta": "half"}},
+        {"http": "POST /v1/requests/$turn/cancel", "expect": {"http": 200, "ok": true}},
+        {"event": {"type": "turn_finished", "turn_id": "$turn", "status": "cancelled"}},
+        {"turn": {"prompt": "Another task."}},
+        {"expect": {"new": {"has": "Another task."}}, "reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "second-login",
+      "prompt": "Do the task.",
+      "model": "openai-codex/gpt-6.2-sol",
+      "logins": ["openai-codex", "openai-codex#2"],
+      "steps": [
+        {"expect": {"login": "openai-codex"}, "reply": {"status": 429, "body": {"error": {"type": "usage_limit_reached", "resets_in_seconds": 3600}}}},
+        {"event": {"type": "account_switched", "to": "2"}},
+        {"expect": {"login": "openai-codex#2"}, "reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "another-provider",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "logins": ["glm", "anthropic"],
+      "env": {"OCEAN_YOLO": "1", "OCEAN_PROVIDER_FALLBACK": "anthropic/claude-opus-5"},
+      "steps": [
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran >> ran.txt"}}]}},
+        {"expect": {"provider": "glm"}, "reply": {"status": 429, "body": {"error": {"code": "1308", "message": "spent"}}}},
+        {"event": {"type": "model_rerouted"}},
+        {"expect": {"provider": "anthropic", "messages.-1.role": "tool"}, "reply": "Done."}
+      ],
+      "test": ["grep", "-x", "ran", "ran.txt"]
+    },
+    {
+      "id": "wait-for-the-provider",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "profile": "tui",
+      "steps": [
+        {"reply": {"status": 429, "body": {"error": {"code": "1308", "message": "spent"}}}},
+        {"event": {"type": "turn_finished", "status": "failed"}},
+        {"http": "GET /v1/running", "expect": {"running.0.state": "waiting"}},
+        {"http": "POST /v1/requests/$turn/start", "body": {}},
+        {"reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "three-answers-to-a-question",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "steps": [
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo one >> ran.txt"}}]}},
+        {"http": "GET /v1/permissions", "expect": {"permissions.0.tool": "bash"}, "keep": {"permission": "permissions.0.permission_id"}},
+        {"http": "POST /v1/permissions/$permission/decision", "body": {"permission_id": "$permission", "decision": "deny", "decision_token": "$token", "reason": "not that one"}},
+        {"expect": {"messages.-1.role": "tool", "new": {"has": "not that one"}}, "reply": {"calls": [{"name": "bash", "arguments": {"command": "echo two >> ran.txt"}}]}},
+        {"http": "GET /v1/permissions", "expect": {"permissions.0.tool": "bash"}, "keep": {"permission": "permissions.0.permission_id"}},
+        {"http": "POST /v1/permissions/$permission/decision", "body": {"permission_id": "$permission", "decision": "allow", "decision_token": "$token"}},
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo three >> ran.txt"}}]}},
+        {"http": "GET /v1/permissions", "expect": {"permissions.0.tool": "bash"}, "keep": {"permission": "permissions.0.permission_id"}},
+        {"http": "POST /v1/permissions/$permission/decision", "body": {"permission_id": "$permission", "decision": "allow_session", "decision_token": "$token"}},
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo four >> ran.txt"}}]}},
+        {"reply": "Done."}
+      ],
+      "test": ["sh", "-ec", "test \"$(echo $(cat ran.txt))\" = 'two three four'"]
+    },
+    {
+      "id": "note-between-two-steps",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "env": {"OCEAN_YOLO": "1"},
+      "steps": [
+        {"event": {"type": "turn_started"}},
+        {"http": "POST /v1/agent/sessions/$session/steer", "body": {"text": "Turn left."}},
+        {"expect": {"text": {"lacks": "Turn left."}}, "reply": {"calls": [{"name": "bash", "arguments": {"command": "echo hello"}}]}},
+        {"expect": {"new": {"has": ["hello", "Turn left."]}}, "reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "command-as-a-job",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "profile": "tui",
+      "env": {"OCEAN_YOLO": "1"},
+      "steps": [
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "sleep 1; echo ended", "background": true}}]}},
+        {"reply": "Done."},
+        {"event": {"type": "turn_finished", "status": "completed"}},
+        {"http": "GET /v1/jobs?session_id=$session", "expect": {"jobs.0.state": "ended", "jobs.0.exit": 0}},
+        {"turn": {"prompt": "What came of it?"}},
+        {"expect": {"new": {"has": "ended"}}, "reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "saved-result",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "env": {"OCEAN_YOLO": "1"},
+      "steps": [
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "seq 1 60000"}}]}},
+        {"expect": {"new": {"lacks": "\n30001\n"}}, "keep": {"saved": ["new", "artifact://[\\w-]+"]}, "reply": {"calls": [{"name": "read", "arguments": {"path": "$saved", "offset": 30000, "limit": 3}}]}},
+        {"expect": {"new": {"has": "30001"}, "messages.-2.calls.0.arguments.path": "$saved"}, "reply": "Done."}
+      ],
+      "test": ["true"]
+    },
+    {
+      "id": "hook-stops-a-tool",
+      "prompt": "Do the task.",
+      "model": "glm/glm-5.4",
+      "env": {"OCEAN_YOLO": "1"},
+      "settings": "[[hooks.PreToolUse]]\nname = \"never\"\nmatcher = \"Bash\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo not here >&2; exit 2\"]\n",
+      "steps": [
+        {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo ran > ran.txt"}}]}},
+        {"event": {"type": "hook_ran", "hook": "never", "result": "blocked"}},
+        {"expect": {"new": {"has": "not here"}}, "reply": "Done."}
+      ],
+      "test": ["sh", "-ec", "! test -e ran.txt"]
+    }
+  ]
+}

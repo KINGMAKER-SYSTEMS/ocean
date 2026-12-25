@@ -1,0 +1,19 @@
+{
+  "fix": "#875",
+  "fault": "Gemini signs its tool calls and refuses one that comes back without the signature. Ocean dropped it.",
+  "prompt": "Do the task.",
+  "model": "google/gemini-9",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"frames": [{"candidates": [{"content": {"role": "model", "parts": [
+      {"functionCall": {"id": "a", "name": "bash", "args": {"command": "echo one"}}, "thoughtSignature": "c2lnbmVkLWE="},
+      {"functionCall": {"id": "b", "name": "bash", "args": {"command": "echo two"}}, "thoughtSignature": "c2lnbmVkLWI="}
+    ]}}]}]}},
+    {"expect": {
+      "body.contents.1.parts.0.functionCall.args.command": "echo one",
+      "body.contents.1.parts.0.thoughtSignature": "c2lnbmVkLWE=",
+      "body.contents.1.parts.1.thoughtSignature": "c2lnbmVkLWI="
+    }, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

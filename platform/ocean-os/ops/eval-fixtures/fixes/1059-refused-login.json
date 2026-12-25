@@ -1,0 +1,15 @@
+{
+  "fix": "#1059",
+  "fault": "A login that the provider had withdrawn failed the turn, although a second one was ready.",
+  "prompt": "Do the task.",
+  "model": "openai-codex/gpt-6.2-sol",
+  "logins": ["openai-codex", "openai-codex#2"],
+  "steps": [
+    {"expect": {"login": "openai-codex"}, "reply": {"status": 401, "body": {"error": {"code": "token_revoked", "message": "revoked"}}}},
+    {"expect": {"login": "openai-codex#2"}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"prompt": "Another task."}},
+    {"expect": {"login": "openai-codex#2"}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

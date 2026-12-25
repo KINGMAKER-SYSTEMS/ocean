@@ -1,0 +1,13 @@
+{
+  "fix": "#2581",
+  "fault": "An edit that matched nothing did not say what stands in the file, so the model read all of it again.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "env": {"OCEAN_YOLO": "1"},
+  "steps": [
+    {"reply": {"calls": [{"name": "write", "arguments": {"path": "total.rs", "content": "fn total() {\n    let a = first();\n    let b = second(7);\n    a + b\n}\n"}}]}},
+    {"reply": {"calls": [{"name": "edit", "arguments": {"path": "total.rs", "old_string": "    let a = first();\n    let b = second();\n    a + b\n", "new_string": "    0\n"}}]}},
+    {"expect": {"messages.-1.role": "tool", "new": {"has": "let b = second(7);"}}, "reply": "Done."}
+  ],
+  "test": ["grep", "-q", "second(7)", "total.rs"]
+}

@@ -98,7 +98,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
   | --- | --- | --- | --- |
   | `scope` | Linux | always | selects the jobs below |
   | `rules` | Linux | always | rustfmt, `cargo xtask docs-check`, the script tests |
-  | `daemon` | Linux | Ocean | builds the five programs by name, tests ocean-daemon |
+  | `daemon` | Linux | Ocean | builds the five programs by name, reports a score, tests ocean-daemon |
   | `packages` | Linux | Ocean | tests every other package of the workspace |
   | `mac-daemon` | macOS | Ocean, where a Mac may differ | tests ocean-daemon, ocean-runtime, ocean-hands, ocean-spawn, ocean-walker and both Swift integrations, compiles ocean-tui |
   | `lint` | Linux | Ocean | Clippy with denied warnings, `cargo deny`, the feature `legacy-chromium` |
@@ -134,6 +134,10 @@ Root GitHub Actions builds for the public Ocean monorepo.
   itself, and each push to main builds everything since the last green commit.
 - Surface's native tests read the daemon's source (event names, browser keys,
   room fixtures), so `surface-linux` runs for a change on either side.
+- `daemon` takes the score of its build on the old faults
+  (`platform/ocean-os/ops/README.md`) before the tests, which play the same cases, so that a
+  build that loses one has a score too. Its two steps are the only ones that may fail without
+  failing their job, and they take three minutes at most. What must hold is in the tests.
 - No suite filters or skips a test, and a failure does not hide the next one
   (`--no-fail-fast`). Fix a failing test; never skip it to make a
   pull request pass. `platform/ocean-os/docs/ignored-tests.txt` names each
