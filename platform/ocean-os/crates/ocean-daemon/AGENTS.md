@@ -570,6 +570,9 @@ target.
     task. A wake of the chat itself leaves such a message alone.
   - The session file counts the wakes in a row (`DurableSessionTurn::wakes`), at admission.
     Never count them by the text of messages: a `Stop` hook writes some too.
+  - A web client names its model with every turn and never pins the session, so admission
+    keeps one that the session would not choose by itself (`DurableSessionTurn::model`)
+    for the wake. `Session::set_model` clears it: a later pin wins.
   - It has no decision token, like a continuation: its questions wait for the person,
     and `check_explicit` denies.
   Verify with `--bin ocean-daemon wakes::`.

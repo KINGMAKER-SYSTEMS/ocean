@@ -26,6 +26,7 @@ use crate::{
 };
 
 const ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
     "OCEAN_AGENTS_DIR",
     "OCEAN_AUTH_FILE",
     "OCEAN_CODEX_AUTH_FILE",
@@ -33,6 +34,7 @@ const ENV: &[&str] = &[
     "OCEAN_LONGHOUSE_PREPARE",
     "OCEAN_MODEL",
     "OCEAN_YOLO",
+    "OPENAI_API_KEY",
 ];
 
 enum Answer {
@@ -48,18 +50,22 @@ struct Model {
     /// The tools that came with each request.
     asked: Mutex<Vec<Vec<String>>>,
     thought: Mutex<Vec<Option<ThinkingLevel>>>,
+    /// The provider and the model that each request went to.
+    ran_on: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
 impl ocean_protocol::Provider for Model {
     async fn stream(
         &self,
-        _: &ocean_protocol::Model,
+        model: &ocean_protocol::Model,
         context: &ocean_protocol::Context,
         options: &ocean_protocol::StreamOptions,
     ) -> ocean_protocol::Result<AssistantMessageEventStream> {
         let mut tools: Vec<_> = context.tools.iter().map(|tool| tool.name.clone()).collect();
         tools.sort();
+        let ran_on = format!("{}/{}", model.provider, model.id);
+        self.ran_on.lock().unwrap().push(ran_on);
         self.asked.lock().unwrap().push(tools);
         self.thought.lock().unwrap().push(options.reasoning);
         let next = self.next.lock().unwrap().pop_front();
@@ -588,6 +594,38 @@ async fn a_wake_thinks_as_much_as_the_turn_before() {
     assert_eq!(asked, [Some(ThinkingLevel::High); 3]);
     assert_ne!(others[0], Some(ThinkingLevel::High));
     assert_eq!(others, [others[0]; 3]);
+}
+
+/// The web app names its model with every turn and leaves that of the chat as it was.
+#[tokio::test]
+async fn a_wake_runs_on_the_model_of_the_turn_before() {
+    const CLAUDE: &str = "anthropic/claude-opus-5-6";
+    const GPT: &str = "openai/gpt-5.5-pro";
+    let mut fixture = Fixture::new().await;
+    std::env::set_var("ANTHROPIC_API_KEY", "synthetic");
+    std::env::set_var("OPENAI_API_KEY", "synthetic");
+    fixture.state.runtime.set_model(CLAUDE).unwrap();
+    let web = |model: Option<&str>| json!({ "client_type": "surface-web", "model_id": model });
+    for (first, second) in [(None, GPT), (Some(GPT), CLAUDE)] {
+        fixture.chat = SessionId::new_v4();
+        fixture.say(web(first)).await;
+        fixture.say(web(Some(second))).await;
+        fixture.wake().await;
+        fixture.wake().await;
+        let ran_on = std::mem::take(&mut *fixture.model.ran_on.lock().unwrap());
+        assert_eq!(ran_on, [first.unwrap_or(CLAUDE), second, second, second]);
+    }
+
+    // The chat is on GPT, and its last turn chose the other one. A later pin wins.
+    let (provider, model) = GPT.split_once('/').unwrap();
+    let pinned =
+        fixture
+            .state
+            .runtime
+            .set_session_model(fixture.chat, model.into(), provider.into());
+    pinned.await.unwrap().unwrap();
+    fixture.wake().await;
+    assert_eq!(*fixture.model.ran_on.lock().unwrap(), [GPT]);
 }
 
 /// It has the tools of the agent, and no others. When that is gone, or has no jobs, the

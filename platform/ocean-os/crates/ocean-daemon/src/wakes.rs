@@ -8,8 +8,9 @@
 //! what it sends counts in the same chain and a stop finds it.
 //!
 //! - Only the chat of a person is woken who sees it (`Client::woken`), on the settings of
-//!   its last turn: folder, agent, model, thinking level and connected device. Nothing is approved with it. A call that needs
-//!   a permission waits for the person, as in the turns that he sends.
+//!   its last turn: folder, agent, model, thinking level and connected device. Nothing is
+//!   approved with it. A call that needs a permission waits for the person, as in the
+//!   turns that he sends.
 //! - A chat that somebody stopped rests until somebody writes to it. So does one that
 //!   Ocean woke [`MOST_IN_A_ROW`] times without a word from anybody.
 //! - A wake that got no answer from its model is tried again, a few times. One that
@@ -155,7 +156,7 @@ async fn begin(state: &AppState, lease: SessionOperationLease) -> anyhow::Result
         cwd,
         client_type: Some(CLIENT.into()),
         exact_model: turn.exact_model.is_some(),
-        model_id: turn.exact_model,
+        model_id: turn.exact_model.or(turn.model),
         thinking_level: thinking_level.and_then(ThinkingLevel::from_name),
         agent: turn.agent,
         require_named_agent: turn.agent_strict,

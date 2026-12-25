@@ -214,8 +214,10 @@ whatever it sends belongs to the same chain and a stop finds it.
 - Results that come within three seconds of the first one share its wake. A result
   that comes while a turn runs goes into that turn, between two steps.
 - The wake has the settings of the chat's last turn: folder, named agent with its tool
-  list, exact model, thinking level, connected device. When the agent is gone or the device is no longer
-  connected, there is no wake, and no job wakes an agent that lists no `jobs`.
+  list, model, thinking level, connected device. That is also the model that a client
+  named for this turn only, until somebody pins the chat to another one. When the agent
+  is gone or the device is no longer connected, there is no wake, and no job wakes an
+  agent that lists no `jobs`.
 - It approves nothing. A call that needs a permission waits for the person, as in a
   turn that he sent.
 - A result has arrived once the model has answered. If it never does, Ocean tries

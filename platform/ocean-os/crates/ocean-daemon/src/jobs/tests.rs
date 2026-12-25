@@ -436,6 +436,13 @@ async fn a_job_whose_runner_was_killed_is_lost_once() {
     let command = "echo $PPID > runner; echo $$ > pid; echo begun; sleep 5";
     let number = fixture.start(&turn, command).await;
     let (runner, pid) = (fixture.line("runner").await, fixture.line("pid").await);
+    // What the runner has not saved by then is lost with it.
+    let id = fixture.job(number).await.unwrap().id;
+    let folder = fixture.jobs().place.as_ref().unwrap().folder(number, id);
+    wait_for("what the command printed", async || {
+        (folder.printed(Stream::Out) > 0).then_some(())
+    })
+    .await;
     // SAFETY: the runner is a child of this process, which has not reaped it.
     unsafe { libc::kill(runner.parse().unwrap(), libc::SIGKILL) };
     let job = fixture.ended(number).await;
@@ -458,11 +465,11 @@ async fn an_agent_sees_and_stops_only_the_jobs_of_its_chat() {
     let other = fixture.turn(SessionId::new_v4(), None);
     assert_eq!(turn.list().await.unwrap(), "this chat has no jobs");
     let number = fixture
-        .start(&turn, "echo $$ > pid; echo ready; sleep 60")
+        .start(&turn, "echo ready; echo $$ > pid; sleep 60")
         .await;
     let pid = fixture.line("pid").await;
     let listed = turn.list().await.unwrap();
-    let expected = format!("job {number}: `echo $$ > pid; echo ready; sleep 60` in ");
+    let expected = format!("job {number}: `echo ready; echo $$ > pid; sleep 60` in ");
     assert!(listed.starts_with(&expected), "{listed}");
     assert!(listed.contains("has been running for "), "{listed}");
     assert_eq!(other.list().await.unwrap(), "this chat has no jobs");

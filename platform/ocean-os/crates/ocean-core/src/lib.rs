@@ -680,6 +680,10 @@ pub struct DurableSessionTurn {
     /// it or fails, whatever model the session itself is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_model: Option<String>,
+    /// The model of a turn that chose another one than its session would run on by
+    /// itself. A wake runs on it too, until somebody pins the session to a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The thinking level that the turn asked for, by its name. A turn that goes on
     /// with this one asks for the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]

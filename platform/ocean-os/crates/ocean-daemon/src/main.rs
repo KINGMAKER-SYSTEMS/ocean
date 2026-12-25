@@ -7600,14 +7600,17 @@ pub(crate) async fn agent_turn_admission(
     let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
     let model_resolved =
         model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
-    // What the turn runs on, for whatever has to run on it later. The bare name of the
-    // global model can belong to another provider.
-    let global_route = format!("{global_provider}/{global_model}");
-    let route = if !model_resolved && ocean_providers::catalog_model(&global_route).is_some() {
-        global_route
-    } else {
-        model_resolution.announced_model.clone()
-    };
+    let route = model_resolution.route(&global_provider, &global_model);
+    // What a turn that chooses no model would run on here.
+    let own_route = resolve_turn_model(
+        None,
+        None,
+        &state.roles,
+        agent_model.as_deref(),
+        session_model.as_deref(),
+        &global_model,
+    )
+    .route(&global_provider, &global_model);
     // Nobody waits for the first words of such a turn, so its model has to be there.
     let needed_model = ocean_starts_it.then(|| route.clone());
     let exact_name = (exact_model && model_resolved).then(|| route.clone());
@@ -7696,6 +7699,7 @@ pub(crate) async fn agent_turn_admission(
             agent_strict: require_named_agent,
             // A restart continuation runs on it or fails.
             exact_model: exact_model.then(|| route.clone()),
+            model: (route != own_route).then(|| route.clone()),
             thinking_level,
             device: device_id.clone(),
         },
@@ -15341,6 +15345,7 @@ mod tests {
             agent: None,
             agent_strict: false,
             exact_model: None,
+            model: None,
             thinking_level: None,
             device: None,
             wakes: 0,

@@ -9,6 +9,7 @@ pub struct TurnProvenance {
     pub agent: Option<String>,
     pub agent_strict: bool,
     pub exact_model: Option<String>,
+    pub model: Option<String>,
     pub thinking_level: Option<ThinkingLevel>,
     pub device: Option<String>,
 }

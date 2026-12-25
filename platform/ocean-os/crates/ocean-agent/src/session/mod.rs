@@ -485,11 +485,15 @@ impl Session {
 
     /// Pin this session to a model + provider (session-config RPC v1). The pair
     /// always moves together — `provider` is derived from the model catalog by
-    /// the caller, never trusted independently.
+    /// the caller, never trusted independently. It also takes the place of a model
+    /// that the last turn chose for itself.
     pub fn set_model(&mut self, model: String, provider: String) {
         self.model = model;
         self.provider = provider;
         self.config_revision = self.config_revision.saturating_add(1);
+        if let Some(turn) = self.durable_turn.as_mut() {
+            turn.model = None;
+        }
         self.updated_ms = ocean_protocol::now_ms();
     }
 

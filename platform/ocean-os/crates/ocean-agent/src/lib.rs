@@ -2635,6 +2635,7 @@ impl AgentRuntime {
             agent: provenance.agent,
             agent_strict: provenance.agent_strict,
             exact_model: provenance.exact_model,
+            model: provenance.model,
             thinking_level: provenance.thinking_level.map(|level| level.as_str().into()),
             device: provenance.device,
             wakes,
