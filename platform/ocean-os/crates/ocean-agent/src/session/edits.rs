@@ -132,6 +132,7 @@ pub(crate) fn written_by(call: &SessionToolContext, result: &str) -> Vec<(String
     };
     match call.tool_name.as_str() {
         "write" => vec![(argument("path"), signed('+', &argument("content")))],
+        "edit" if result.starts_with("nothing to change") => Vec::new(),
         "edit" => vec![(
             argument("path"),
             signed('-', &argument("old_string")) + &signed('+', &argument("new_string")),
@@ -251,7 +252,12 @@ mod tests {
             (
                 "edit",
                 json!({"path": "c.rs", "old_string": "a\nb", "new_string": "c"}),
-                "",
+                "edited c.rs: 1 replacement(s)",
+            ),
+            (
+                "edit",
+                json!({"path": "no.rs", "old_string": "x", "new_string": "x"}),
+                "nothing to change in no.rs: the new text is the same as the old one",
             ),
             ("ast_edit", json!({"path": "no.rs"}), "{}"),
             (

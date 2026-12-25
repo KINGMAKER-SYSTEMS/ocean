@@ -151,9 +151,9 @@ fn lsp_title(asked: &str, args: &Value) -> Option<String> {
             ))
         }
         _ => {
-            let number = args.get("number")?.as_u64()?;
+            let (number, file) = (args.get("number")?.as_u64()?, visible(text("file")?));
             Some(format!(
-                "Write change {number} of the list that the language server offered"
+                "Write change {number} that the language server offered for {file}"
             ))
         }
     });
@@ -352,7 +352,7 @@ mod tests {
             ),
             (
                 "lsp apply",
-                Some("Write change 2 of the list that the language server offered"),
+                Some("Write change 2 that the language server offered for a.rs"),
             ),
             ("lsp reload", None),
             ("lsp", None),

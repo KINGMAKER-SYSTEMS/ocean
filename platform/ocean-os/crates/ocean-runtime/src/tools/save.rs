@@ -36,8 +36,9 @@ mod moving;
 #[cfg(all(test, unix))]
 mod tests;
 
+pub use folder::is_unfinished;
+pub(crate) use folder::remove_if_left_behind;
 use folder::{is_gone, Folder};
-pub(crate) use folder::{is_unfinished, remove_if_left_behind};
 pub use moving::Move;
 use moving::Moving;
 
@@ -476,14 +477,16 @@ impl<'a> Place<'a> {
         written
     }
 
+    /// Takes the save back, unless somebody else has changed the file since.
     fn put_back(&mut self) {
-        let back = match (&self.beside, &self.found.bytes) {
-            (Some(old), _) => self
-                .folder
-                .swap(old, self.name)
-                .map(|new| self.beside = Some(new)),
-            (None, Some(before)) => self.overwrite(self.text.as_bytes(), before),
-            (None, None) => self.folder.remove(self.name),
+        let back = match (self.beside.take(), &self.found.bytes) {
+            (Some(old), _) => self.swap_back(old),
+            (None, Some(before)) => self
+                .is_as_written(self.name)
+                .and_then(|()| self.overwrite(self.text.as_bytes(), before)),
+            (None, None) => self
+                .is_as_written(self.name)
+                .and_then(|()| self.folder.remove(self.name)),
         };
         self.is_written = back.is_err();
         if let Err(error) = back {
@@ -498,6 +501,44 @@ impl<'a> Place<'a> {
                 }
             }
             self.left = Some(left);
+        }
+    }
+
+    /// Exchanges the target with the file `old`, and once more when the one that comes out
+    /// is not what this save wrote.
+    fn swap_back(&mut self, old: OsString) -> io::Result<()> {
+        let new = match self.folder.swap(&old, self.name) {
+            Ok(new) => new,
+            Err(error) => {
+                self.beside = Some(old);
+                return Err(error);
+            }
+        };
+        let is_ours = self.is_as_written(&new);
+        if is_ours.is_ok() {
+            self.beside = Some(new);
+            return is_ours;
+        }
+        match self.folder.swap(&new, self.name) {
+            Ok(old) => self.beside = Some(old),
+            // Then their text stays beside the target.
+            Err(error) => {
+                let theirs = self.found.path.with_file_name(new);
+                return Err(io::Error::other(format!(
+                    "somebody else has changed it, their text is in {}: {error}",
+                    theirs.display()
+                )));
+            }
+        }
+        is_ours
+    }
+
+    /// Fails unless the file with this `name` in the folder holds what this save wrote.
+    fn is_as_written(&self, name: &OsStr) -> io::Result<()> {
+        let mut file = self.folder.open_file(name, false)?;
+        match holds(&mut file, self.text.as_bytes())? {
+            true => Ok(()),
+            false => Err(io::Error::other("somebody else has changed it meanwhile")),
         }
     }
 

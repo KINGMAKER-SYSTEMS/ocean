@@ -254,8 +254,9 @@ pub trait PermissionPolicy: Send + Sync {
 
     async fn check(&self, tool_name: &str, args: &Value) -> PermissionDecision;
 
-    /// Ask the operator for this exact action. Static or bypass policies must
-    /// fail closed unless they implement a real explicit decision path.
+    /// Ask the operator for this exact action, with `tool_name` as in `check`. Static or
+    /// bypass policies must fail closed unless they implement a real explicit decision
+    /// path.
     async fn check_explicit(&self, _tool_name: &str, _preview: &Value) -> PermissionDecision {
         PermissionDecision::Deny {
             reason: "this action requires explicit operator approval".into(),
@@ -334,6 +335,10 @@ pub trait AgentTool: Send + Sync + Any {
     /// waits or keeps its data elsewhere says no.
     fn writes_files(&self) -> bool {
         self.concurrency() == Concurrency::Exclusive
+    }
+    /// The same for one call, for a tool whose arguments decide it.
+    fn writes_files_for(&self, _args: &Value) -> bool {
+        self.writes_files()
     }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {

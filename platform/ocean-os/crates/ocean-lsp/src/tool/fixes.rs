@@ -4,7 +4,7 @@
 //!
 //! A server can also offer a command that it would run. Ocean never asks for that.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 
 use super::rename::{applied, CHANGING, TRIES};
-use super::{LspTool, DIAGNOSTICS_WAIT};
+use super::{LspTool, Symbol, DIAGNOSTICS_WAIT};
 use crate::client::{uri_for, utf16_col, Diagnostic, LspClient};
 use crate::new_errors::one_line;
 use crate::workspace_edit::{edited_files, to_save, Edited};
@@ -41,6 +41,8 @@ const ACTIONS: &str = "/codeActionProvider";
 pub(super) struct Offers {
     /// How many there were in earlier lists.
     earlier: usize,
+    /// What they were asked for.
+    file: PathBuf,
     shown: Vec<Arc<Offer>>,
 }
 
@@ -50,8 +52,9 @@ struct Offer {
 }
 
 impl Offers {
-    fn replace(&mut self, offers: Vec<Offer>) {
+    fn replace(&mut self, file: PathBuf, offers: Vec<Offer>) {
         self.earlier += self.shown.len();
+        self.file = file;
         self.shown = offers.into_iter().map(Arc::new).collect();
     }
 
@@ -62,10 +65,10 @@ impl Offers {
 
 /// Where repairs are wanted, in lines that begin at 0.
 #[derive(Clone, Copy)]
-enum Place {
+enum Place<'a> {
     File,
     Line(u64),
-    Symbol(u32, u32),
+    Symbol(Symbol<'a>),
 }
 
 #[derive(Default)]
@@ -81,10 +84,7 @@ impl LspTool {
     pub(super) async fn fixes(&self, args: &Value) -> Result<AgentToolResult, String> {
         let path = self.resolve_file(args, "file")?;
         let place = match (args["line"].as_u64(), args["symbol"].as_str()) {
-            (Some(_), Some(_)) => {
-                let (_, line, col) = self.resolve_position(args).await?;
-                Place::Symbol(line, col)
-            }
+            (Some(_), Some(_)) => Place::Symbol(Symbol::of(args)?),
             (Some(line), None) => Place::Line(line.saturating_sub(1)),
             (None, Some(_)) => return Err("missing 'line' (1-based) of the symbol".into()),
             (None, None) => Place::File,
@@ -115,7 +115,7 @@ impl LspTool {
                 .to_owned(),
         };
         let mut shown = self.offers();
-        shown.replace(offers);
+        shown.replace(path, offers);
         for (number, offer) in shown.numbered() {
             answer += &format!("\n\n{number}. {}", offer.title);
             for file in &offer.change {
@@ -139,15 +139,26 @@ impl LspTool {
     ) -> Result<AgentToolResult, String> {
         let number = args["number"].as_u64();
         let number = number.ok_or("missing 'number' of a change that fixes listed")?;
+        let file = self.resolve_file(args, "file")?;
         let offer = {
             let offers = self.offers();
             let mut all = offers.numbered();
             let found = all.find(|(n, _)| *n as u64 == number);
-            found.map(|(_, offer)| offer.clone())
+            let (_, offer) = found.ok_or_else(|| {
+                format!(
+                    "there is no change {number} in the last list of this turn; call fixes again"
+                )
+            })?;
+            // Whoever allowed the call or judged it saw only this name.
+            if offers.file != file {
+                return Err(format!(
+                    "nothing was written: change {number} was offered for {}, not for {}",
+                    offers.file.display(),
+                    file.display()
+                ));
+            }
+            offer.clone()
         };
-        let offer = offer.ok_or_else(|| {
-            format!("there is no change {number} in the last list of this turn; call fixes again")
-        })?;
         let saved = save_all(to_save(offer.change.clone()), progress).await;
         let notes = saved.map_err(|error| match error {
             SaveError::Changed(file) => format!(
@@ -178,12 +189,17 @@ impl LspTool {
 }
 
 /// All offers for `place`, counted in the texts that the files have now.
-async fn ask(client: &LspClient, path: &Path, place: Place) -> Result<Answer, String> {
+async fn ask(client: &LspClient, path: &Path, place: Place<'_>) -> Result<Answer, String> {
+    let failed = |error| format!("{error:#}");
     for _ in 0..TRIES {
+        let text = client.current(path).await.map_err(failed)?;
         let report = client.wait_for_diagnostics(path, DIAGNOSTICS_WAIT).await;
-        let answer = ask_once(client, path, place, &report).await?;
+        let questions = questions(path, &text, place, &report)?;
+        let sent = client.sent();
+        let answer = ask_once(client, path, place, &text, questions).await?;
         let files = answer.offers.iter().flat_map(|offer| &offer.change);
-        if client.knew(files).await? {
+        let used = files.map(Edited::counted_in).chain([(path, &*text)]);
+        if client.knew(&sent, used).await.map_err(failed)? {
             return Ok(answer);
         }
     }
@@ -193,14 +209,13 @@ async fn ask(client: &LspClient, path: &Path, place: Place) -> Result<Answer, St
 async fn ask_once(
     client: &LspClient,
     path: &Path,
-    place: Place,
-    report: &[Diagnostic],
+    place: Place<'_>,
+    text: &str,
+    questions: Vec<Question>,
 ) -> Result<Answer, String> {
-    let text = tokio::fs::read_to_string(path).await;
-    let text = text.map_err(|error| format!("read {}: {error}", path.display()))?;
     let mut answer = Answer::default();
     if client.offers(ACTIONS) {
-        for (range, only, problems) in questions(&text, place, report) {
+        for (range, only, problems) in questions {
             let params = json!({
                 "textDocument": { "uri": uri_for(path) },
                 "range": range,
@@ -215,7 +230,7 @@ async fn ask_once(
     if matches!(place, Place::File) && client.offers("/documentFormattingProvider") {
         let params = json!({
             "textDocument": { "uri": uri_for(path) },
-            "options": indentation(&text)
+            "options": indentation(text)
         });
         match client.request("textDocument/formatting", params).await {
             Ok(edits) => {
@@ -230,12 +245,16 @@ async fn ask_once(
     Ok(answer)
 }
 
-/// The questions for a place: a range, the kinds of changes, and the problems there.
+/// A range, the kinds of changes that are wanted, and the problems there.
+type Question = (Value, &'static [&'static str], Vec<Value>);
+
+/// The questions for a place in the `text` of `path`.
 fn questions(
+    path: &Path,
     text: &str,
-    place: Place,
+    place: Place<'_>,
     report: &[Diagnostic],
-) -> Vec<(Value, &'static [&'static str], Vec<Value>)> {
+) -> Result<Vec<Question>, String> {
     let on = |line: u64| {
         report
             .iter()
@@ -246,7 +265,7 @@ fn questions(
             })
     };
     const REPAIRS: &[&str] = &["quickfix"];
-    match place {
+    Ok(match place {
         Place::File => {
             let last = text.rsplit('\n').next().unwrap_or_default();
             let end = json!({
@@ -261,12 +280,13 @@ fn questions(
         Place::Line(line) => on(line)
             .map(|problem| (problem["range"].clone(), REPAIRS, vec![problem.clone()]))
             .collect(),
-        Place::Symbol(line, col) => {
-            let at = json!({ "line": line, "character": col });
+        Place::Symbol(symbol) => {
+            let at = symbol.position(path, text)?;
+            let line = at["line"].as_u64().unwrap_or_default();
             let range = json!({ "start": at, "end": at });
-            vec![(range, REPAIRS, on(line.into()).cloned().collect())]
+            vec![(range, REPAIRS, on(line).cloned().collect())]
         }
-    }
+    })
 }
 
 impl Answer {

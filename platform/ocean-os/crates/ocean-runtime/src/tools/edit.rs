@@ -176,11 +176,14 @@ fn replaced(
         Some(end) => (with_line_end(old, end), with_line_end(new, end)),
         None => (old.into(), new.into()),
     };
-    let count = text.matches(&*old).count();
+    let count = match all {
+        true => text.matches(&*old).count(),
+        false => starts_of(text, &old).count(),
+    };
     if count > 1 && !all {
         return Err(format!(
             "old_string occurs {count} times in {path}; pass replace_all=true or expand the match\n{}",
-            match_lines(text, text.match_indices(&*old).map(|(at, _)| at), count)
+            match_lines(text, starts_of(text, &old), count)
         ));
     }
     if count > 0 {
@@ -215,6 +218,17 @@ fn replaced(
     }
     let updated = [&text[..place.start], &new, &text[place.end..]].concat();
     Ok((updated, 1))
+}
+
+/// Where `part` starts in `text`, also where two of these places overlap: then it is not
+/// clear either which one is meant.
+fn starts_of<'a>(text: &'a str, part: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut from = Some(0);
+    std::iter::from_fn(move || {
+        let at = from? + text[from?..].find(part)?;
+        from = text[at..].chars().next().map(|c| at + c.len_utf8());
+        Some(at)
+    })
 }
 
 /// How all lines of `text` end, if they agree.
@@ -258,9 +272,8 @@ fn loose_places(text: &str, old: &str) -> Vec<Range<usize>> {
         let line = starts.partition_point(|(loose, _)| *loose <= at) - 1;
         starts[line].1 + at - starts[line].0
     };
-    loose
-        .match_indices(&wanted)
-        .map(|(at, found)| in_text(at)..in_text(at + found.len()))
+    starts_of(&loose, &wanted)
+        .map(|at| in_text(at)..in_text(at + wanted.len()))
         .collect()
 }
 
@@ -540,6 +553,28 @@ mod tests {
         );
         assert!(error.ends_with("Matches start at line(s) 1, 3."), "{error}");
         assert!(replaced("a\n \nb\n", " \t\n", "x", false, "a.txt").is_err());
+        // Also when they overlap, whether or not line ends count.
+        for (text, all, updated) in [
+            ("a \na \na \n", false, None),
+            ("a\na\na\n", false, None),
+            ("a\na\na\n", true, Some("x\na\n")),
+            ("é\né\n", false, Some("x\n")),
+        ] {
+            let old = if text.starts_with('a') {
+                "a\na\n"
+            } else {
+                "é\né\n"
+            };
+            let result = replaced(text, old, "x\n", all, "a.txt");
+            match updated {
+                Some(updated) => assert_eq!(result, Ok((updated.to_owned(), 1))),
+                None => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains("occurs 2 times"), "{error}");
+                    assert!(error.ends_with("start at line(s) 1, 2."), "{error}");
+                }
+            }
+        }
     }
 
     /// Both agents wait for the other's save, or read again. None overwrites.

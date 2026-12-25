@@ -33,7 +33,7 @@ fn new_name() -> OsString {
 }
 
 /// Whether a file with this name belongs to a save and not to the project.
-pub(crate) fn is_unfinished(name: &OsStr) -> bool {
+pub fn is_unfinished(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(PREFIX.as_bytes())
 }
 

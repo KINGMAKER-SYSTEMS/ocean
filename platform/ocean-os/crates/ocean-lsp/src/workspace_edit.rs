@@ -22,6 +22,11 @@ impl Edited {
     pub(crate) fn before(&self) -> &str {
         self.found.text().unwrap_or_default()
     }
+
+    /// The file, and the text in which the server has to have counted.
+    pub(crate) fn counted_in(&self) -> (&Path, &str) {
+        (&self.name, self.before())
+    }
 }
 
 /// What [`save_all`](ocean_runtime::tools::save::save_all) takes.

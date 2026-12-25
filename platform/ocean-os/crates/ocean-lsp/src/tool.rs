@@ -149,55 +149,6 @@ impl LspTool {
         Ok((client, doubt))
     }
 
-    /// Resolve `{file, line, symbol, occurrence}` args to (path, 0-based line,
-    /// utf16 col at the symbol).
-    async fn resolve_position(&self, args: &Value) -> Result<(PathBuf, u32, u32), String> {
-        let path = self.resolve_file(args, "file")?;
-        // An error shows the line, so only a file of a server is read.
-        self.server_for(&path)?;
-        let line_no = args
-            .get("line")
-            .and_then(|v| v.as_u64())
-            .ok_or("missing 'line' (1-based)")? as usize;
-        let symbol = args
-            .get("symbol")
-            .and_then(|v| v.as_str())
-            .ok_or("missing 'symbol' (a substring of the target line)")?;
-        let occurrence = args
-            .get("occurrence")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .max(1) as usize;
-        let text = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        let line = text
-            .lines()
-            .nth(line_no.saturating_sub(1))
-            .ok_or_else(|| format!("{} has no line {line_no}", path.display()))?;
-        // Nth occurrence of the symbol on the line; error (never guess) when
-        // absent — the model re-reads rather than acting on a wrong target.
-        let mut at = None;
-        let mut from = 0usize;
-        for _ in 0..occurrence {
-            match line[from..].find(symbol) {
-                Some(i) => {
-                    at = Some(from + i);
-                    from = from + i + symbol.len().max(1);
-                }
-                None => {
-                    return Err(format!(
-                        "symbol {symbol:?} not found {occurrence} time(s) on line {line_no} of {} \
-                         (line is: {line:?}); re-read the file",
-                        path.display()
-                    ))
-                }
-            }
-        }
-        let col = utf16_col(line, at.unwrap_or(0));
-        Ok((path, line_no as u32 - 1, col))
-    }
-
     fn resolve_file(&self, args: &Value, name: &str) -> Result<PathBuf, String> {
         let file = args
             .get(name)
@@ -217,6 +168,49 @@ fn applies(args: &Value) -> bool {
     args["apply"].as_bool().unwrap_or(false)
 }
 
+/// What a call names in a file.
+#[derive(Clone, Copy)]
+struct Symbol<'a> {
+    /// From 1 on.
+    line: usize,
+    name: &'a str,
+    /// Which one of that name on the line, from 1 on.
+    occurrence: usize,
+}
+
+impl<'a> Symbol<'a> {
+    fn of(args: &'a Value) -> Result<Self, String> {
+        let line = args["line"].as_u64().ok_or("missing 'line' (1-based)")?;
+        let name = args["symbol"].as_str();
+        Ok(Self {
+            line: line as usize,
+            name: name.ok_or("missing 'symbol' (a substring of the target line)")?,
+            occurrence: args["occurrence"].as_u64().unwrap_or(1).max(1) as usize,
+        })
+    }
+
+    /// Where it is in the `text` of the file `path`, as a server counts. When it is not
+    /// there, that is an error and never a guess: the model has to read the file again.
+    fn position(self, path: &Path, text: &str) -> Result<Value, String> {
+        let Self {
+            line: number,
+            name,
+            occurrence,
+        } = self;
+        let path = path.display();
+        let at = number.checked_sub(1);
+        let line = at.and_then(|at| text.lines().nth(at));
+        let line = line.ok_or_else(|| format!("{path} has no line {number}"))?;
+        let Some((col, _)) = line.match_indices(name).nth(occurrence - 1) else {
+            return Err(format!(
+                "symbol {name:?} not found {occurrence} time(s) on line {number} of {path} \
+                 (line is: {line:?}); re-read the file"
+            ));
+        };
+        Ok(json!({ "line": number - 1, "character": utf16_col(line, col) }))
+    }
+}
+
 #[async_trait]
 impl AgentTool for LspTool {
     fn name(&self) -> &str {
@@ -232,7 +226,7 @@ impl AgentTool for LspTool {
          preview by default, apply:true to write. \
          fixes: numbered diffs that the server offers, nothing is written; pass file and line (and symbol) for repairs \
          there, or file alone for its imports and formatting. \
-         apply: pass the number of one of those to write it. \
+         apply: writes one of those; pass its number and the same file. \
          symbols: pass query for a workspace symbol search."
     }
     fn requires_permission(&self) -> bool {
@@ -262,6 +256,14 @@ impl AgentTool for LspTool {
         };
         let asked: Vec<_> = start.into_iter().chain(other).collect();
         (!asked.is_empty()).then(|| format!("lsp {}", asked.join(" and ")))
+    }
+    /// A question can take minutes while a server loads the project, and the undo record
+    /// of other chats waits for calls that write.
+    fn writes_files_for(&self, args: &Value) -> bool {
+        match args["action"].as_str() {
+            Some("rename" | "rename_file") => applies(args),
+            action => action == Some("apply"),
+        }
     }
     fn parameters(&self) -> Value {
         json!({
@@ -375,8 +377,10 @@ impl LspTool {
                 Ok(AgentToolResult::text(out))
             }
             "definition" | "references" | "hover" => {
-                let (path, line, col) = self.resolve_position(&args).await?;
+                let path = self.resolve_file(&args, "file")?;
+                let symbol = Symbol::of(&args)?;
                 let (client, doubt) = self.ready_for(&path).await?;
+                let text = client.current(&path).await.map_err(|e| format!("{e:#}"))?;
                 let method = match action {
                     "definition" => "textDocument/definition",
                     "references" => "textDocument/references",
@@ -384,7 +388,7 @@ impl LspTool {
                 };
                 let mut params = json!({
                     "textDocument": { "uri": uri_for(&path) },
-                    "position": { "line": line, "character": col }
+                    "position": symbol.position(&path, &text)?
                 });
                 if action == "references" {
                     params["context"] = json!({ "includeDeclaration": true });

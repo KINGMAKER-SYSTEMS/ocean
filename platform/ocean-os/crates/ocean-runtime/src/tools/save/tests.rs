@@ -424,6 +424,37 @@ fn a_file_that_cannot_be_put_back_leaves_its_old_text_and_says_where() {
     project.assert_no_traces();
 }
 
+/// A later file of the call fails, and meanwhile somebody has gone on from the new text.
+#[test]
+fn a_file_that_somebody_changed_after_the_save_is_not_put_back() {
+    // With a file beside it, as a new file, and in place.
+    let mut ways = vec![(0o755, "a.txt"), (0o755, "new.txt")];
+    ways.extend((!is_root()).then_some((0o555, "a.txt")));
+    for (mode, name) in ways {
+        let project = Project::new();
+        let src = project.root.join("src");
+        set_mode(&src, mode);
+        let found = project.found(name);
+        let mut place = Place::prepare(&found, NEW).unwrap();
+        place.put().unwrap();
+        std::fs::write(project.path(name), "theirs\n").unwrap();
+        place.put_back();
+        let (is_written, left) = (place.is_written, place.left.take().unwrap());
+        drop(place);
+        set_mode(&src, 0o755);
+        assert!(is_written, "{mode:o} {name}");
+        let why = format!("{name} could not be put back: somebody else has changed it meanwhile");
+        assert!(left.starts_with(&why), "{left}");
+        if let Some((_, copy)) = left.split_once("; its old text is in ") {
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), OLD);
+            std::fs::remove_file(copy).unwrap();
+        }
+        assert_eq!(project.read(name), "theirs\n");
+        let _ = std::fs::remove_file(project.path("new.txt"));
+        project.assert_no_traces();
+    }
+}
+
 /// Some disks cannot exchange two files.
 #[test]
 fn a_swap_without_an_exchange_keeps_the_old_file_too() {

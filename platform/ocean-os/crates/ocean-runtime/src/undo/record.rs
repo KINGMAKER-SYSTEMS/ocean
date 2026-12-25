@@ -454,7 +454,8 @@ impl Shared {
     }
 
     /// Returns the calls with these numbers, once it is known what the edit tools
-    /// among them wrote. Those take only a moment.
+    /// among them wrote. Those take only a moment, so a tool that can take long says of
+    /// each call whether it writes.
     async fn with_their_edits(&self, numbers: Vec<u64>) -> Vec<Running> {
         let asked = |call: &&Running| numbers.contains(&call.n);
         self.wait_for(|call| call.edits && asked(&call)).await;

@@ -18,7 +18,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -33,7 +33,6 @@ use url::Url;
 
 use crate::framing::{read_frame, write_frame};
 use crate::servers::find_root;
-use crate::workspace_edit::Edited;
 
 /// Per-request deadline. A language server that never answers must not hang a
 /// turn — the request errors out and the tool surfaces it.
@@ -130,6 +129,15 @@ struct Document {
     text: u64,
     /// Whether it was told that this text was saved.
     saved: bool,
+}
+
+/// The hashes of the texts that a server had at one time.
+pub(crate) struct Sent(HashMap<PathBuf, u64>);
+
+impl Sent {
+    fn has(&self, path: &Path, text: &str) -> bool {
+        self.0.get(path) == Some(&hash_of(text))
+    }
 }
 
 struct Lifecycle {
@@ -494,6 +502,16 @@ impl LspClient {
         self.sync(path, false).await
     }
 
+    /// The text of `path` as it is now, after the server has heard of it.
+    pub(crate) async fn current(&self, path: &Path) -> Result<String> {
+        let text = read(path).await?;
+        let known = self.documents().get(path).map(|document| document.text);
+        if known != Some(hash_of(&text)) {
+            self.tell(path, &text, false)?;
+        }
+        Ok(text)
+    }
+
     /// Tell the server that a tool has written `path`. Servers run their slow checks,
     /// such as `cargo check`, when they hear this.
     pub async fn saved(&self, path: &Path) -> Result<()> {
@@ -501,11 +519,12 @@ impl LspClient {
     }
 
     async fn sync(&self, path: &Path, written: bool) -> Result<()> {
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .with_context(|| format!("read {}", path.display()))?;
-        let hash = hash_of(&text);
-        let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
+        self.tell(path, &read(path).await?, written)
+    }
+
+    fn tell(&self, path: &Path, text: &str, written: bool) -> Result<()> {
+        let hash = hash_of(text);
+        let mut docs = self.documents();
         let uri = uri_for(path);
         // Hold the store lock through queueing the sync so a fast publish cannot
         // race with invalidation. Keep the old value only as a timeout fallback.
@@ -560,22 +579,31 @@ impl LspClient {
         Ok(())
     }
 
-    /// Whether the server already counted in these texts. It reads a file that it has not
-    /// open by itself, and perhaps too late, so it gets the ones that it did not have.
-    pub(crate) async fn knew(
+    /// The texts that the server has now. All chats share it, so they can be others when
+    /// it answers.
+    pub(crate) fn sent(&self) -> Sent {
+        let docs = self.documents();
+        let texts = docs.iter().map(|(path, doc)| (path.clone(), doc.text));
+        Sent(texts.collect())
+    }
+
+    fn documents(&self) -> MutexGuard<'_, HashMap<PathBuf, Document>> {
+        self.open_docs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the server counted in these texts when it was asked and had `sent`. It
+    /// reads a file that it has not open by itself, and perhaps too late, so it gets the
+    /// ones that it did not have.
+    pub(crate) async fn knew<'a>(
         &self,
-        files: impl Iterator<Item = &Edited>,
-    ) -> std::result::Result<bool, String> {
+        sent: &Sent,
+        texts: impl Iterator<Item = (&'a Path, &'a str)>,
+    ) -> Result<bool> {
         let mut knew = true;
-        for file in files {
-            let known = {
-                let docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
-                docs.get(&file.name).map(|document| document.text)
-            };
-            if known != Some(hash_of(file.before())) {
+        for (path, text) in texts {
+            if !sent.has(path, text) {
                 knew = false;
-                let opened = self.ensure_open(&file.name).await;
-                opened.map_err(|error| format!("{error:#}"))?;
+                self.current(path).await?;
             }
         }
         Ok(knew)
@@ -591,7 +619,7 @@ impl LspClient {
     }
 
     fn close(&self, path: &Path) -> Result<()> {
-        let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut docs = self.documents();
         if docs.remove(path).is_some() {
             self.notify(
                 "textDocument/didClose",
@@ -605,18 +633,10 @@ impl LspClient {
     /// takes our word for those, so a rename could otherwise count its places in a
     /// text that a shell command has changed since.
     pub async fn refresh_open(&self) -> Result<()> {
-        let open: Vec<(PathBuf, u64)> = {
-            let docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
-            docs.iter()
-                .map(|(path, document)| (path.clone(), document.text))
-                .collect()
-        };
-        for (path, known) in open {
-            match tokio::fs::read_to_string(&path).await {
-                Ok(text) if hash_of(&text) == known => {}
-                Ok(_) => self.ensure_open(&path).await?,
+        for path in self.sent().0.into_keys() {
+            if self.current(&path).await.is_err() {
                 // It is gone, or no text any more.
-                Err(_) => self.close(&path)?,
+                self.close(&path)?;
             }
         }
         Ok(())
@@ -830,6 +850,11 @@ fn route_incoming(
         }
         _ => {}
     }
+}
+
+async fn read(path: &Path) -> Result<String> {
+    let text = tokio::fs::read_to_string(path).await;
+    text.with_context(|| format!("read {}", path.display()))
 }
 
 fn hash_of(text: &str) -> u64 {

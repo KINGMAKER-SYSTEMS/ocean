@@ -389,6 +389,62 @@ async fn a_file_that_got_another_name_gets_the_old_one_back() {
     assert!(!world.project.join("sub/b.txt").exists());
 }
 
+/// Asks a language server until it is dropped. Only a call that applies would write.
+struct Question(tokio::sync::Notify);
+
+#[async_trait]
+impl AgentTool for Question {
+    fn name(&self) -> &str {
+        "lsp"
+    }
+
+    fn description(&self) -> &str {
+        ""
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn writes_files_for(&self, args: &Value) -> bool {
+        args["apply"] == true
+    }
+
+    async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Otherwise the call of another chat could not end before the server has answered.
+#[tokio::test]
+async fn a_question_that_takes_long_holds_up_no_other_chat() {
+    let world = World::new(&[("a.txt", "one\n")]);
+    let (asking, chat) = (Uuid::new_v4(), Uuid::new_v4());
+    let question = Arc::new(Question(Default::default()));
+    let replies = vec![vec![call("1", "lsp", json!({"action": "hover"}))]];
+    let config = world
+        .config(Some(world.turn(asking)), replies)
+        .with_tools(vec![Arc::new(SpillingTool::new(
+            question.clone(),
+            new_shared(),
+        ))]);
+    let run = run_agent(&config, Message::user_text("go"), None);
+    let work = async {
+        question.0.notified().await;
+        let command = || world.write("a.txt", "two\n");
+        world.call(chat, "bash", command).await.unwrap()
+    };
+    let work = tokio::time::timeout(Duration::from_secs(20), work);
+    let done = tokio::select! {
+        _ = run => unreachable!("the question has no answer"),
+        done = work => done.expect("the command has ended"),
+    };
+    assert_eq!(changed(&done).await, ["a.txt"]);
+    assert_eq!(done.record.shared, BTreeMap::new());
+    assert_eq!(world.recorded(asking).await, []);
+}
+
 #[tokio::test]
 async fn a_tool_that_is_stopped_is_recorded() {
     let world = World::new(&[("a.txt", "one\n")]);

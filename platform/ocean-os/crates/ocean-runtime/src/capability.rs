@@ -994,6 +994,9 @@ impl AgentTool for SpillingTool {
     fn writes_files(&self) -> bool {
         self.inner.writes_files()
     }
+    fn writes_files_for(&self, args: &Value) -> bool {
+        self.inner.writes_files_for(args)
+    }
     async fn execute(&self, tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
         // Direct callers never see a projection; dropping it releases the pin.
         self.execute_for_run(tool_call_id, args)

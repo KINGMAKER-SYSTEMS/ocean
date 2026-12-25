@@ -283,12 +283,12 @@ async fn real_rust_analyzer_changes() {
     });
     let list = call(place).await;
     let import = number(&list, "Import `std::collections::HashMap`");
-    call(json!({ "action": "apply", "number": import })).await;
+    call(json!({ "action": "apply", "file": "src/old.rs", "number": import })).await;
     assert!(read("src/old.rs").starts_with("use std::collections::HashMap;\n"));
 
     let list = call(json!({ "action": "fixes", "file": "src/old.rs" })).await;
     let format = number(&list, "Format the file");
-    call(json!({ "action": "apply", "number": format })).await;
+    call(json!({ "action": "apply", "file": "src/old.rs", "number": format })).await;
     assert!(read("src/old.rs").contains("pub fn one() -> HashMap"));
 
     let args = json!({

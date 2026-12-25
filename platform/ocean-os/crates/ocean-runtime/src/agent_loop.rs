@@ -2010,7 +2010,7 @@ pub async fn run_agent_with_history(
                 said.refusal
             } else if for_person.is_some() || needs_perm {
                 let decision = match &for_person {
-                    Some(action) => config.permission.check_explicit(&name, action).await,
+                    Some(action) => config.permission.check_explicit(&permission, action).await,
                     None => config.permission.check(&permission, &args).await,
                 };
                 match decision {
@@ -2257,7 +2257,8 @@ pub async fn run_agent_with_history(
                 );
                 // The record is about one call at a time, and those that run side by
                 // side only read.
-                let may_write = !is_shared && tool.as_ref().is_some_and(|tool| tool.writes_files());
+                let writes = |tool: &Arc<dyn AgentTool>| tool.writes_files_for(args);
+                let may_write = !is_shared && tool.as_ref().is_some_and(writes);
                 let undo = config.undo.clone().filter(|_| may_write);
                 let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {

@@ -1507,7 +1507,7 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
 
-`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it. With `"can_always_allow": true` the decision `allow_session` also covers later calls of the tool until the run ends; without it that decision counts for the one call. `"room"` is the key of the room whose agent asks.
+`GET /v1/permissions` marks a [call that needs a person](#calls-that-need-a-person) with `"person_required": true`. Send `"by_person": true` with its Allow only when a person saw all of its `args` and allowed it. `"tool"` is the name of the tool, or one kind of its calls, such as `lsp rename` or `lsp start gopls`. With `"can_always_allow": true` the decision `allow_session` also covers later calls of what `"tool"` names until the run ends; without it that decision counts for the one call. `"room"` is the key of the room whose agent asks.
 
 ### Connected devices
 

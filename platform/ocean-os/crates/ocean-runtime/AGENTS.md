@@ -29,7 +29,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `AgentConfig::tool_hooks` (`src/tool_hooks.rs`) hears of each call of a real tool twice.
   `before` comes just ahead of the permission check, on the tool that runs and not on
   `call_tool`, and sees what a person would be shown. It can refuse the call or have a
-  person asked through `check_explicit`, and never allow it. `after` comes once the end of
+  person asked through `check_explicit`, with the words of `permission_for`, and never
+  allow it. `after` comes once the end of
   every tool of the segment is out and its writes are recorded, so a stop during it loses no
   result; the undo record of the call is still open then. A new tool that runs commands or
   changes files needs its name and its fields in `claude_code_inputs`, or a hook for `Bash`
@@ -153,6 +154,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     opened without following a link. So the old file can still be compared after the
     rename, and it goes back when somebody else was faster, when the path leads
     somewhere else by then, or when a later file of the call fails.
+  - A file is put back only while it still holds what the save wrote. When somebody has
+    changed it since, their text stays and the answer says so.
   - The new file must be able to stand in for the old one: owner, group, rights,
     attributes. Where it cannot, or where the folder takes no new file, the target is
     written in place, with a copy of the old text in the temporary folder. Never fail
@@ -180,7 +183,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   ever. Relative names in the store start in the turn's folder
   (`SnapshotStore::resolve_in`).
 - `edit` needs the exact text, except for line ends and the spaces before them when only
-  one place fits then: `read` shows neither. The file keeps its line ends. When it
+  one place fits then: `read` shows neither. Two places that overlap are two. The file keeps its line ends. When it
   changes while the edit is made, the edit is tried once more on the new text. A failed
   match adds advice after the first sentence and applies nothing: the closest current
   lines in the `read` format (at most 40 lines or 4,000 bytes), or the line numbers of
@@ -474,7 +477,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     folder. A new tool that names every file it writes belongs in `EDIT_TOOLS`. A call
     waits for the edits that overlap it before it judges. A file that edits of two
     chats named is shared, but commands do not make another chat's edit shared.
-  - Only a tool whose `AgentTool::writes_files` is true is recorded. Everything that
+  - Only a tool whose `AgentTool::writes_files` is true is recorded, or a call for which
+    `writes_files_for` is, when the arguments decide it, as for `lsp`. A wrapper must
+    forward both. Everything that
     changes meanwhile counts as its work, so a tool that waits, works on another
     machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The

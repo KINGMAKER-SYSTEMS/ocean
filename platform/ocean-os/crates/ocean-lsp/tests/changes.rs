@@ -3,13 +3,16 @@
 //! server or the model has seen.
 
 use std::path::Path;
+use std::time::Duration;
 
-use ocean_lsp::{ServerDef, Servers};
+use ocean_lsp::{NewErrors, ServerDef, Servers};
+use ocean_runtime::AgentTool;
 use serde_json::{json, Value};
 
 mod common;
 use common::{call, project, receipt, server, tool, HOUR, ONE, RECEIPT};
 
+static GATED: [ServerDef; 1] = [server("gated", &["gated", RECEIPT], &["one.toml"])];
 static PLAIN: [ServerDef; 1] = [server("plain", &["plain", RECEIPT], &["one.toml"])];
 
 const FIRST: &str = "use a;\nfn b() {}\n";
@@ -34,7 +37,12 @@ fn fixes(line: Option<u32>) -> Value {
 }
 
 fn apply(number: u32) -> Value {
-    json!({ "action": "apply", "number": number })
+    json!({ "action": "apply", "file": "a.rs", "number": number })
+}
+
+fn rename() -> Value {
+    json!({ "action": "rename", "file": "a.rs", "line": 1, "symbol": "foo", "new_name": "bar",
+            "apply": true })
 }
 
 #[tokio::test]
@@ -106,6 +114,88 @@ async fn places_are_counted_in_the_texts_that_are_on_the_disk() {
     write(&root, &[("b.rs", "// new line\nuse a;\n")]);
     call(&tool, rename_file("z.rs", true)).await.1.unwrap();
     assert_eq!(read(&root, "b.rs"), "// new line\nuse z;\n");
+}
+
+/// Waits until the server has written `line` in its receipt, but not for ever.
+async fn until_noted(root: &Path, line: impl Fn(&str) -> bool) {
+    let noted = async {
+        while !receipt(root).iter().any(|noted| line(noted)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let noted = tokio::time::timeout(Duration::from_secs(20), noted);
+    noted.await.expect("the server never came to that");
+}
+
+/// All chats share the server. Another one tells it of a new text while it works out its
+/// answer, so by then it has the text of the disk and yet has counted in the old one.
+#[tokio::test]
+async fn an_answer_that_was_counted_in_an_older_text_changes_nothing() {
+    for (args, asked) in [(rename(), "rename"), (fixes(Some(1)), "codeAction")] {
+        let (_folder, root) = project();
+        write(&root, &[("a.rs", "fn foo() {} // BUG\n"), ("loaded", "")]);
+        let servers = Servers::new(&GATED, HOUR);
+        let tool = tool(&servers, &root);
+        let theirs = "// theirs\nfn foo() {} // BUG\n";
+        let another_chat = async {
+            until_noted(&root, |line| line == asked).await;
+            write(&root, &[("a.rs", theirs)]);
+            let listener = NewErrors::among(servers.clone(), &root);
+            listener.wrote(&root.join("a.rs"));
+            listener.note(&[]).await;
+            write(&root, &[("answer", "")]);
+        };
+        let ((_, answer), ()) = tokio::join!(call(&tool, args), another_chat);
+        match asked {
+            "rename" => {
+                let error = answer.unwrap_err();
+                assert!(error.contains("not found 1 time(s) on line 1"), "{error}");
+            }
+            _ => {
+                let answer = answer.unwrap();
+                assert!(answer.contains("offers no change"), "{answer}");
+            }
+        }
+        assert_eq!(read(&root, "a.rs"), theirs);
+    }
+}
+
+/// A server can load for a while, and the line can be another one afterwards.
+#[tokio::test]
+async fn a_symbol_is_looked_up_when_the_server_is_ready() {
+    let (_folder, root) = project();
+    write(&root, &[("answer", "")]);
+    let tool = tool(&Servers::new(&GATED, HOUR), &root);
+    let theirs = "fn zzz() {}\nfn foo() {}\n";
+    let another_chat = async {
+        until_noted(&root, |line| line.parse::<u32>().is_ok()).await;
+        write(&root, &[("a.rs", theirs), ("loaded", "")]);
+    };
+    let ((_, answer), ()) = tokio::join!(call(&tool, rename()), another_chat);
+    let error = answer.unwrap_err();
+    assert!(error.contains("not found 1 time(s) on line 1"), "{error}");
+    assert_eq!(read(&root, "a.rs"), theirs);
+}
+
+/// The undo record of other chats waits for calls that write.
+#[tokio::test]
+async fn only_a_call_that_writes_says_so() {
+    let (_folder, root) = project();
+    let tool = tool(&Servers::new(&ONE, HOUR), &root);
+    let mut preview = rename();
+    preview["apply"] = json!(false);
+    for (args, writes) in [
+        (rename(), true),
+        (preview, false),
+        (rename_file("z.rs", true), true),
+        (rename_file("z.rs", false), false),
+        (apply(1), true),
+        (fixes(None), false),
+        (json!({ "action": "hover", "apply": true }), false),
+        (json!({ "action": "reload" }), false),
+    ] {
+        assert_eq!(tool.writes_files_for(&args), writes, "{args}");
+    }
 }
 
 #[tokio::test]
@@ -181,7 +271,21 @@ async fn a_number_never_means_a_change_of_another_list() {
     let error = call(&tool, apply(1)).await.1.unwrap_err();
     assert!(error.starts_with("there is no change 1"), "{error}");
 
+    // Whoever allows the call sees only the file that it names.
     call(&tool, fixes(Some(1))).await.1.unwrap();
+    for (file, why) in [
+        (
+            json!("b.rs"),
+            "nothing was written: change 1 was offered for",
+        ),
+        (Value::Null, "missing 'file'"),
+    ] {
+        let mut args = apply(1);
+        args["file"] = file;
+        let error = call(&tool, args).await.1.unwrap_err();
+        assert!(error.starts_with(why), "{error}");
+    }
+    assert_eq!(read(&root, "a.rs"), "BUG\nfine\n");
     let mut at_a_symbol = fixes(Some(1));
     at_a_symbol["symbol"] = json!("BUG");
     let list = call(&tool, at_a_symbol).await.1.unwrap();

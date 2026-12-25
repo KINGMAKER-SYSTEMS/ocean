@@ -7,7 +7,7 @@ use ocean_runtime::types::AgentToolResult;
 use ocean_runtime::ToolProgress;
 use serde_json::{json, Value};
 
-use super::{applies, LspTool};
+use super::{applies, LspTool, Symbol};
 use crate::client::{rename_params, uri_for, LspClient};
 use crate::workspace_edit::{edited_files, outside, to_save, Edited};
 
@@ -23,15 +23,18 @@ impl LspTool {
         progress: &ToolProgress,
     ) -> Result<AgentToolResult, String> {
         let new_name = args["new_name"].as_str().ok_or("missing 'new_name'")?;
-        let (path, line, col) = self.resolve_position(args).await?;
+        let path = self.resolve_file(args, "file")?;
+        let symbol = Symbol::of(args)?;
         let (client, doubt) = self.ready_for(&path).await?;
         refuse_doubt(args, &doubt)?;
-        let params = json!({
-            "textDocument": { "uri": uri_for(&path) },
-            "position": { "line": line, "character": col },
-            "newName": new_name
-        });
-        let change = change(&client, "textDocument/rename", params).await?;
+        let params = |text: &str| {
+            Ok(json!({
+                "textDocument": { "uri": uri_for(&path) },
+                "position": symbol.position(&path, text)?,
+                "newName": new_name
+            }))
+        };
+        let change = change(&client, "textDocument/rename", &path, params).await?;
         if change.is_empty() {
             return Err("server returned no rename edit (symbol not renameable here)".into());
         }
@@ -76,8 +79,8 @@ impl LspTool {
             ));
         }
         refuse_doubt(args, &doubt)?;
-        let params = rename_params(&from, &to);
-        let mut change = change(&client, "workspace/willRenameFiles", params).await?;
+        let params = |_: &str| Ok(rename_params(&from, &to));
+        let mut change = change(&client, "workspace/willRenameFiles", &from, params).await?;
         let no_imports = match change.is_empty() {
             true => format!(
                 "\n({server} names no import to change. It may not say so when it cannot tell, for \
@@ -108,12 +111,24 @@ impl LspTool {
     }
 }
 
-/// What the server answers with, counted in the texts that the files have now.
-async fn change(client: &LspClient, method: &str, params: Value) -> Result<Vec<Edited>, String> {
+/// What the server answers with, counted in the texts that the files have now. `params`
+/// makes the question out of the text of `path`.
+async fn change(
+    client: &LspClient,
+    method: &str,
+    path: &Path,
+    params: impl Fn(&str) -> Result<Value, String>,
+) -> Result<Vec<Edited>, String> {
+    let failed = |error| format!("{error:#}");
     for _ in 0..TRIES {
-        let edit = client.request(method, params.clone()).await?;
+        let text = client.current(path).await.map_err(failed)?;
+        let params = params(&text)?;
+        let sent = client.sent();
+        let edit = client.request(method, params).await?;
         let change = edited_files(&edit, &client.project).await?;
-        if client.knew(change.iter()).await? {
+        let used = change.iter().map(Edited::counted_in);
+        let used = used.chain([(path, &*text)]);
+        if client.knew(&sent, used).await.map_err(failed)? {
             return Ok(change);
         }
     }

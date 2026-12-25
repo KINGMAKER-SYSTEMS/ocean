@@ -21,6 +21,9 @@
 //! - `textDocument/formatting` → no spaces at the ends of lines
 //! - `shutdown` / `exit`
 //!
+//! In the mode `gated` it loads until the folder has a file `loaded`, and it answers a
+//! rename and a question for repairs only when there is a file `answer`.
+//!
 //! Deliberately synchronous, std-only: no tokio, no deps beyond serde_json.
 
 use std::collections::HashMap;
@@ -83,13 +86,17 @@ fn main() {
                 respond(&mut out, id, json!({ "capabilities": capabilities }));
             }
             "initialized" => {
-                if mode == "loading" {
+                if mode == "loading" || mode == "gated" {
                     let loading = Duration::from_secs(1);
                     loaded_at = Instant::now() + loading;
+                    let gate = (mode == "gated").then(|| root.clone());
                     let progress = |kind| json!({ "token": 1, "value": { "kind": kind } });
                     notify(&mut out, "$/progress", progress("begin"));
                     std::thread::spawn(move || {
-                        std::thread::sleep(loading);
+                        match gate {
+                            Some(root) => wait_for(&root, "loaded"),
+                            None => std::thread::sleep(loading),
+                        }
                         notify(&mut std::io::stdout(), "$/progress", progress("end"));
                     });
                 }
@@ -168,6 +175,10 @@ fn main() {
                 );
             }
             "textDocument/rename" => {
+                if mode == "gated" {
+                    note("rename".into());
+                    wait_for(&root, "answer");
+                }
                 let uri = v["params"]["textDocument"]["uri"].as_str().unwrap_or("");
                 let new_name = v["params"]["newName"].as_str().unwrap_or("renamed");
                 respond(
@@ -202,6 +213,10 @@ fn main() {
                 note(format!("didRename {} {}", name("oldUri"), name("newUri")));
             }
             "textDocument/codeAction" => {
+                if mode == "gated" {
+                    note("codeAction".into());
+                    wait_for(&root, "answer");
+                }
                 let uri = v["params"]["textDocument"]["uri"].as_str().unwrap_or("");
                 let context = &v["params"]["context"];
                 let mut actions = Vec::new();
@@ -308,6 +323,15 @@ fn read_folder(root: &str, texts: &mut HashMap<String, String>) {
                 texts.insert(format!("{root}/{name}"), text);
             }
         }
+    }
+}
+
+/// Wait until the folder `root` has a file with this name, but not for ever.
+fn wait_for(root: &str, name: &str) {
+    let file = std::path::Path::new(root.strip_prefix("file://").unwrap_or(root)).join(name);
+    let started = Instant::now();
+    while !file.exists() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
