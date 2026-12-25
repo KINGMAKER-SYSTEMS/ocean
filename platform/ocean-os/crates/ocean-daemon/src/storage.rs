@@ -319,8 +319,8 @@ fn remove_build(home: &Path) -> io::Result<()> {
             path: home.join(PROGRAMS).join("update/.lock"),
             held: false,
         };
-        // Deleting takes a while. The updater need not wait for that.
-        if lock.no_update_runs()? && move_build(&target, &old, &mut lock)? {
+        if move_build(&target, &old, &mut lock)? {
+            // Deleting takes a while. The updater need not wait for that.
             drop(lock);
             remove_folder(&old)?;
         }
@@ -334,22 +334,31 @@ struct UpdateLock {
     held: bool,
 }
 
+enum Updater {
+    /// An update runs.
+    AtWork,
+    /// None can start: this holds the lock, or there is no updater.
+    KeptOut,
+    /// A full disk has no room for the lock, so no update can take it either. One can as
+    /// soon as something is deleted.
+    NoRoom,
+}
+
 impl UpdateLock {
-    /// Takes the lock if it can. False while an update has it. A full disk has no room
-    /// for it: then no update can take it either, but one can as soon as something is
-    /// deleted. So ask before each step.
-    fn no_update_runs(&mut self) -> io::Result<bool> {
+    fn take(&mut self) -> io::Result<Updater> {
         if self.held {
-            return Ok(true);
+            return Ok(Updater::KeptOut);
         }
         match fs::create_dir(&self.path) {
             Ok(()) => self.held = true,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(false),
-            // Not found: the updater is gone and left its build.
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::StorageFull) => {}
-            Err(error) => return Err(error),
+            Err(error) => match error.kind() {
+                ErrorKind::AlreadyExists => return Ok(Updater::AtWork),
+                ErrorKind::StorageFull => return Ok(Updater::NoRoom),
+                ErrorKind::NotFound => {}
+                _ => return Err(error),
+            },
         }
-        Ok(true)
+        Ok(Updater::KeptOut)
     }
 }
 
@@ -361,45 +370,71 @@ impl Drop for UpdateLock {
     }
 }
 
-/// APFS has no room for a new name on a full disk, so there most of the build goes before
-/// the move. Cargo's tag stays until then: without it nobody deletes the rest. False when
-/// an update began meanwhile.
+/// Moves the build out of the updater's way. A full disk has no room for the lock, and
+/// APFS none for a new name. There the first files go one by one until there is some.
+/// False while an update runs.
 fn move_build(target: &Path, old: &Path, lock: &mut UpdateLock) -> io::Result<bool> {
-    match fs::rename(target, old) {
-        Err(error) if error.kind() == ErrorKind::StorageFull => {}
-        moved => return moved.map(|()| true),
-    }
-    for entry in fs::read_dir(target)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && !empty(&entry.path(), lock)? {
-            return Ok(false);
+    let mut files = None;
+    loop {
+        match lock.take()? {
+            Updater::AtWork => return Ok(false),
+            Updater::NoRoom => {}
+            Updater::KeptOut => match fs::rename(target, old) {
+                Err(error) if error.kind() == ErrorKind::StorageFull => {}
+                moved => return moved.map(|()| true),
+            },
         }
+        let files = match &mut files {
+            Some(files) => files,
+            None => files.insert(FilesBelow::of(target)?),
+        };
+        let file = files.next().unwrap_or(Err(ErrorKind::StorageFull.into()));
+        fs::remove_file(file?)?;
     }
-    let goes_on = lock.no_update_runs()?;
-    if goes_on {
-        fs::rename(target, old)?;
-    }
-    Ok(goes_on)
 }
 
-/// Deletes what is in the folder, file by file until there is room for the lock. False
-/// when an update began meanwhile.
-fn empty(folder: &Path, lock: &mut UpdateLock) -> io::Result<bool> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        if !lock.no_update_runs()? {
-            return Ok(false);
+/// The files in the folders of a build, without those beside the folders: Cargo's tag is
+/// there, and without it nobody deletes the rest. Links are not followed.
+struct FilesBelow(Vec<fs::ReadDir>);
+
+impl FilesBelow {
+    fn of(build: &Path) -> io::Result<Self> {
+        let mut folders = Vec::new();
+        for entry in fs::read_dir(build)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(fs::read_dir(entry.path())?);
+            }
         }
-        let path = entry.path();
-        if !entry.file_type()?.is_dir() {
-            fs::remove_file(path)?;
-        } else if lock.held {
-            fs::remove_dir_all(path)?;
-        } else if !empty(&path, lock)? {
-            return Ok(false);
-        }
+        Ok(Self(folders))
     }
-    Ok(true)
+
+    /// The next entry, whose folder is opened if it is one.
+    fn step(&mut self) -> io::Result<Option<PathBuf>> {
+        let Some(entry) = self.0.last_mut().and_then(Iterator::next) else {
+            self.0.pop();
+            return Ok(None);
+        };
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            self.0.push(fs::read_dir(entry.path())?);
+            return Ok(None);
+        }
+        Ok(Some(entry.path()))
+    }
+}
+
+impl Iterator for FilesBelow {
+    type Item = io::Result<PathBuf>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.0.is_empty() {
+            if let Some(file) = self.step().transpose() {
+                return Some(file);
+            }
+        }
+        None
+    }
 }
 
 fn remove_folder(path: &Path) -> io::Result<()> {

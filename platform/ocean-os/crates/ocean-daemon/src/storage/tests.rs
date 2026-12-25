@@ -473,34 +473,41 @@ fn a_build_is_left_alone_while_an_update_runs() {
     assert!(elsewhere.join("CACHEDIR.TAG").exists());
 }
 
-/// On a full disk the first files go without the lock. As soon as there is room, this has
-/// it or an update does.
 #[test]
-fn what_is_left_of_a_build_belongs_to_the_update_that_began_meanwhile() {
+fn an_update_that_runs_keeps_its_build_and_the_lock() {
     let ocean = Ocean::new(temporary(), 1);
     let home = ocean.folder.path();
     let path = home.join(PROGRAMS).join("update/.lock");
-    let lock = || UpdateLock {
-        path: path.clone(),
-        held: false,
+    let (target, old) = (ocean.target(), home.join("old"));
+    let lock = || {
+        let path = path.clone();
+        let mut lock = UpdateLock { path, held: false };
+        move_build(&target, &old, &mut lock).unwrap()
     };
-    let part = home.join("part");
-    for name in ["a", "b/c", "b/d/e"] {
-        write(&part.join(name), b"x", MINUTE);
-    }
     fs::create_dir(&path).unwrap();
-    assert!(!empty(&part, &mut lock()).unwrap());
-    let left = ocean.files();
-    assert!(["a", "c", "e"].iter().all(|name| left.contains(*name)));
+    assert!(!lock());
+    assert!(target.exists() && path.exists());
     fs::remove_dir(&path).unwrap();
+    assert!(lock());
+    assert!(old.exists() && !path.exists());
+}
 
-    let mut mine = lock();
-    assert!(empty(&part, &mut mine).unwrap());
-    assert!(mine.held && path.exists());
-    let left = ocean.files();
-    assert!(!["a", "c", "e"].iter().any(|name| left.contains(*name)));
-    drop(mine);
-    assert!(!path.exists());
+#[test]
+fn the_files_of_a_build_are_those_in_its_folders() {
+    let folder = temporary();
+    let build = folder.path().join("build");
+    for name in ["CACHEDIR.TAG", "debug/a", "debug/deps/b", "release/c/d/e"] {
+        write(&build.join(name), b"x", MINUTE);
+    }
+    let elsewhere = folder.path().join("elsewhere");
+    write(&elsewhere.join("not-from-cargo"), b"x", MINUTE);
+    std::os::unix::fs::symlink(&elsewhere, build.join("debug/link")).unwrap();
+    let files = FilesBelow::of(&build).unwrap().map(|file| {
+        let file = file.unwrap();
+        file.file_name().unwrap().to_str().unwrap().to_owned()
+    });
+    let files: BTreeSet<_> = files.collect();
+    assert_eq!(files, ["a", "b", "e", "link"].map(String::from).into());
 }
 
 /// A disk of 100 MB with the usual file system, which goes with it.

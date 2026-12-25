@@ -156,7 +156,7 @@ impl Copies {
                 .and_then(|()| sync_folder(&self.root))
                 .with_context(|| format!("creating {}", copy.display()))?;
             for old in outdated(&finished(&self.root)?) {
-                work.remove(&old.path)?;
+                work.remove_copy(&old.path)?;
             }
         }
         last_check.set_len(0)?;
@@ -181,7 +181,7 @@ pub fn remove_before(root: &Path, cutoff: DateTime<Utc>, stop: &dyn Fn() -> bool
     let work = Work::new(root)?;
     for copy in finished(root)?.iter().skip(1) {
         if copy.time < cutoff && !stop() {
-            work.remove(&copy.path)?;
+            work.remove_copy(&copy.path)?;
         }
     }
     Ok(())
@@ -610,24 +610,33 @@ impl Work {
         }
     }
 
-    /// Moves a finished copy here first, so that half of one never looks whole. A full
-    /// APFS disk has no room for the new name. There the copy goes where it is, and its
-    /// list goes first: nothing is restored from a copy without one. If this is
-    /// interrupted, the rest keeps its name and goes with the next old copies.
-    fn remove(&self, copy: &Path) -> Result<()> {
-        let gone = |removed: std::io::Result<()>| match removed {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
-        gone(fs::remove_dir_all(&self.0))
-            .and_then(|()| match fs::rename(copy, &self.0) {
-                Err(error) if error.kind() == ErrorKind::StorageFull => {
-                    gone(fs::remove_file(copy.join(LIST)))?;
-                    fs::remove_dir_all(copy)
-                }
-                moved => moved.and_then(|()| fs::remove_dir_all(&self.0)),
-            })
-            .with_context(|| format!("removing {}", copy.display()))
+    /// Moves a folder here first, so that half of it never looks whole.
+    fn remove(&self, folder: &Path) -> std::io::Result<()> {
+        gone(fs::remove_dir_all(&self.0))?;
+        fs::rename(folder, &self.0)?;
+        fs::remove_dir_all(&self.0)
+    }
+
+    /// The same for a finished copy. A full APFS disk has no room for a new name. There
+    /// the copy goes where it is, and its list goes first: nothing is restored from a
+    /// copy without one. If this is interrupted, the rest keeps its name and goes with
+    /// the next old copies.
+    fn remove_copy(&self, copy: &Path) -> Result<()> {
+        match self.remove(copy) {
+            Err(error) if error.kind() == ErrorKind::StorageFull => {
+                gone(fs::remove_file(copy.join(LIST))).and_then(|()| fs::remove_dir_all(copy))
+            }
+            removed => removed,
+        }
+        .with_context(|| format!("removing {}", copy.display()))
+    }
+}
+
+/// Whether it was there or not.
+fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
+    match removed {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
