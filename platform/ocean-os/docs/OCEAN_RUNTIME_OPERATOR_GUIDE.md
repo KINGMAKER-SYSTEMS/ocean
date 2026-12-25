@@ -388,10 +388,13 @@ is in effect.
 
 - A broken section is off, not back at its default. A broken `[browser]` means
   no browser, and a broken `[voice.tts]` means that nobody reads replies aloud,
-  so a mistake cannot send work or text somewhere else.
+  so a mistake cannot send work or text somewhere else. Without a readable
+  `[storage]` there is no [limit](OPERATIONS.md#disk-space), and so there is none when
+  an unknown section may stand for it.
 - Two servers with one `name`, or two grants for one `root`, are both left out.
 - A file that is not TOML when the daemon starts: it uses the last good copy, but
-  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries.
+  not that copy's `[[project_compatibility]]` and `[[project_mcp]]` entries, nor its
+  `[storage]`.
   Without a copy none of the settings are in effect. The daemon renews the copy at
   each start and each turn, in Ocean's state folder under `settings/`.
 - `on_failure = "block"` on a hook says that nothing may happen without it. While
@@ -426,7 +429,7 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 - `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`. `/v1/browser/screencast` and `/v1/browser/input` take an optional `session_id` and attach only to that session's Chrome; omit it and they follow the most recently active session. A session with no live browser answers `no-browser`. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; locally it is copied into each session's private profile, without the files of a running Chrome, and is never written to, so every session starts with its logins; an everyday Chrome profile is refused. On the remote backend it names a profile on the pool host.
 - `remote` (always per session; `local_mode` is ignored): the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back `release_after_turn_secs` after the session's last turn finished (Ocean has no "session ended" event, so this stands in for it; a later turn simply leases again), when the browser idles out, or when the daemon stops. `/v1/browser/screencast` and `/v1/browser/input` report `no-browser` in this mode, even if a Chrome from an earlier shared-mode run is still open. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}` (`api_key` also works); it is never set in `ocean.toml`.
 - With `remote`, every session turn also gets the `desktop_*` tools (screenshot, click, move, drag, type, key, scroll) for the whole leased computer, not only its browser page; with `phones = true` it also gets the `phone_*` tools, and the phone is leased the first time one runs. They are plain HTTP to the pool and work in default builds. Their errors start with `desktop_` or `phone_` followed by `host_unavailable:`, `busy:`, `invalid_request:`, `action_failed:` or `operator_control:`. The phone, and a computer only the `desktop_*` tools used, are given back after `idle_secs` unused or `release_after_turn_secs` after the session's last turn, and at daemon shutdown. The pool must be new enough to have these routes: against an older pool the tools answer `desktop_host_unavailable:` / `phone_host_unavailable:` and say to update the pool.
-- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser. An agent copies a file that is to stay: the folder is part of the state folder, so it cannot move or delete files there, the file routes do not open them, and the copies of Ocean's data leave them out. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
+- Files that a chat downloads in a private browser (`local_mode = "per_session"`) are kept in `<state dir>/browser-files/chat-<session>/` (the state dir is `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`), readable only by the daemon's user. A chat keeps at most 500 MB there, and files are deleted after seven days, at the next start of the daemon or of a private browser, or sooner when Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space). An agent copies a file that is to stay: the folder is part of the state folder, so it cannot move or delete files there, the file routes do not open them, and the copies of Ocean's data leave them out. Files of the shared browser stay where that Chrome puts them, and those of a leased one stay on its computer.
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; `DELETE` the same path to hand the browser back. To keep a takeover alive send the same `POST` with body `{"refresh": true}`; it answers `409 takeover_lapsed` once the takeover has run out or was handed back, and never starts a new one; any other non-empty body is `400 invalid_takeover_body`. An unknown session is `404 browser_box_not_found`. A takeover nobody refreshes ends by itself. A takeover stops browser tool calls that start while it runs; a page load already in flight finishes.
 - Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime. The refresh form (`{"refresh": true}`, `409 takeover_lapsed`) works the same for a phone. An agent action already running in the box when you take over finishes; actions that were waiting do not run.
@@ -696,8 +699,9 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - `legacy_prompt_calls_total` counts the calls of `POST /v1/prompt` and `POST /v1/requests` since the daemon started. Both are deprecated and go once it stays at `0`.
 - `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
-  [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
-  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
+  [the list of codes](OPERATIONS.md#codes-for-what-is-wrong). Empty is healthy. Mistakes in
+  `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml). `GET /v1/status`
+  answers with both, and with what takes up the [disk space](OPERATIONS.md#disk-space).
 - `usage_rows` is the level of [what requests use](OPERATIONS.md#what-requests-use)
   (`1`: `GET /v1/usage` and `GET /v1/limits` answer).
 - `usage_rows_lost` counts requests to a model that are missing in `usage.db`
@@ -1054,6 +1058,7 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
+GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); storage null until the first look
 GET    /v1/running                       the turns that run now or wait for a provider, and what needs a person (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
@@ -1467,7 +1472,8 @@ higher than what you asked for, the part between is no longer kept.
 The output is in `jobs` below the state folder, `~/.local/state/ocean` or
 `$XDG_STATE_HOME/ocean`, and only the owner can read it. Each Ocean has a folder of its
 own there. `out` and `err` have the first 64 MiB, and files such as `out-67108864` the
-last one or two MiB. They are deleted after seven days.
+last one or two MiB. They are deleted after seven days, or sooner once the chat has read
+the result and Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space).
 
 Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
 systemd otherwise kills everything that a service started; launchd leaves them alone.

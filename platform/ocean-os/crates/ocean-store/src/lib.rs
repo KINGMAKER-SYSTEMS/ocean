@@ -113,6 +113,7 @@ mod room_resources;
 mod room_retirement;
 mod session_messages;
 pub mod snapshot;
+pub mod storage;
 mod usage;
 
 pub use agent_definitions::RoomOfAgent;

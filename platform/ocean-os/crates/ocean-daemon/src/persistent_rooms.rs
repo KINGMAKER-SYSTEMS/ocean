@@ -16198,6 +16198,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_retirement.rs"),
             include_str!("../../ocean-store/src/session_messages.rs"),
             include_str!("../../ocean-store/src/snapshot.rs"),
+            include_str!("../../ocean-store/src/storage.rs"),
             include_str!("../../ocean-store/src/usage.rs"),
         ];
         let store_modules =

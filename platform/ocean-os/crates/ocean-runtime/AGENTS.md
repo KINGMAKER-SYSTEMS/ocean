@@ -433,6 +433,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     machine or keeps its data outside the project must say false. Plugins say it with `writes_files`.
   - Recording never makes a tool fail, and holds it back for `WAIT` at most. The
     reason goes to `UndoStore::not_recorded`.
+  - `clean` and `shorten` never drop what the last day changed, and only one of them
+    works on a store at a time. Call `pack` once, after the last `shorten`.
+    What `shorten` returns must be what packing frees: count no index of Git in it.
   - Several daemons can share one store, and any of them can stop at any time.
     Replace an index only by a finished one, and end each open call. `recover`
     removes the locks that a killed Git left.

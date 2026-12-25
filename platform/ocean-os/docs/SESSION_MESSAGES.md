@@ -294,7 +294,8 @@ hours. A person there asks the agent to stop it, or uses `/jobs` in the terminal
 A chat has at most 64 jobs in the background. A `timeout_ms` is the limit of the command
 itself. A job without one, and what a command leaves behind when it has ended, such as a
 server, is killed after six hours. Its output is kept for seven days: the first 64 MiB of each stream and the
-end. One note to a chat holds at most 32 KiB of results, and the longest ones lose
+end. When Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space), output of
+which the chat has read the result goes sooner. One note to a chat holds at most 32 KiB of results, and the longest ones lose
 their middle.
 
 ## Who may reach whom

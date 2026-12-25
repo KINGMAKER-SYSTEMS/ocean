@@ -594,6 +594,20 @@ target.
   a daemon whose `/health` waits. Verify with
   `cargo test --locked -p ocean-daemon --test copies`, which restores a real
   daemon's data in the middle of a turn, and `--bin ocean-daemon copies`.
+- `storage.rs` looks at the disk 20 seconds after the start and then every hour, in
+  `spawn_blocking` with a break after each folder, and keeps the last result for
+  `GET /v1/status` (`status.rs`). When everything that `ocean_store::storage` calls
+  `limited` needs more than `[storage] limit_gb`, it shortens the age for all of it,
+  step by step. It deletes only through the clean-up of each part (`Jobs::clean_up_read`,
+  `UndoStore::shorten`, `snapshot::remove_before`, ...), which knows what may never
+  go; a new part needs such a function. The undo record is packed once at the end of a
+  look, because Git frees nothing that an earlier pack has just written. The build of
+  the updater goes first, under the updater's own lock and only with Cargo's
+  `CACHEDIR.TAG`. A full disk has no room for the lock, and then no update can take it
+  either, so the first files go without it, and it is taken as soon as there is room. A build that stays, because an update holds the
+  lock or for an error, counts as free, so that nothing else goes for it. Without a usable `[storage]` nothing is deleted. `status::problems` is the one list of codes, for `/health` too.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon storage` and
+  `--test status`.
 - `usage.rs` saves a row for each request to a model in `usage.db`, through
   `ocean_store::UsageDatabase`. One thread writes every 250 ms, and prices the rows.
   Senders never wait: a full queue or a failed save loses rows and counts them in

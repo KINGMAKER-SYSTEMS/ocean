@@ -3762,7 +3762,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "fs2",
  "libc",
  "ocean-agent",
  "ocean-agent-sdk",
