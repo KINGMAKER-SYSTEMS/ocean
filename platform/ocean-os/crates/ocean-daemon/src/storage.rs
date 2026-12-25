@@ -191,15 +191,10 @@ impl Keeper {
         // The updater makes it again, and nobody misses anything.
         let home = self.home.clone();
         let removed = blocking(move || Ok(home.map_or(Ok(()), |home| remove_build(&home))?));
-        let removed = removed.await;
-        let build_stays = removed.is_err();
-        warn("build", removed);
-        // A build that an update works on goes in a later look, so nothing else has to go
+        warn("build", removed.await);
+        // A build that could not go now goes in a later look, so nothing else has to go
         // for it.
-        let used = |found: &Found| match build_stays {
-            true => found.limited_bytes,
-            false => found.limited_bytes - found.bytes(Part::Build),
-        };
+        let used = |found: &Found| found.limited_bytes - found.bytes(Part::Build);
         // What packing the undo record can free. That is possible once in a look, so it
         // comes last, and until then this counts as free. At first only what is too old
         // anyway.
@@ -321,21 +316,43 @@ fn remove_build(home: &Path) -> io::Result<()> {
         if !storage::is_from_cargo(&target) {
             continue;
         }
-        match fs::create_dir(&lock) {
+        let locked = match fs::create_dir(&lock) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            // The updater is gone and left its build.
-            Err(error) if error.kind() == ErrorKind::NotFound => fs::rename(&target, &old)?,
+            // The updater is gone and left its build, or the disk is full. Then no update
+            // can take the lock either, and none builds without much free space.
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::StorageFull) => {
+                false
+            }
             locked => {
                 locked?;
-                // Deleting takes a while. The updater need not wait for that.
-                let moved = fs::rename(&target, &old);
-                fs::remove_dir(&lock)?;
-                moved?;
+                true
             }
+        };
+        // Deleting takes a while. The updater need not wait for that.
+        let moved = move_build(&target, &old);
+        if locked {
+            fs::remove_dir(&lock)?;
         }
+        moved?;
         remove_folder(&old)?;
     }
     Ok(())
+}
+
+/// APFS has no room for a new name on a full disk, so there most of the build goes before
+/// the move. Cargo's tag stays until then: without it nobody deletes the rest.
+fn move_build(target: &Path, old: &Path) -> io::Result<()> {
+    match fs::rename(target, old) {
+        Err(error) if error.kind() == ErrorKind::StorageFull => {}
+        moved => return moved,
+    }
+    for entry in fs::read_dir(target)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    fs::rename(target, old)
 }
 
 fn remove_folder(path: &Path) -> io::Result<()> {

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
@@ -423,6 +424,23 @@ async fn nothing_goes_for_a_build_that_an_update_still_uses() {
     assert!(!ocean.is_over());
 }
 
+#[tokio::test]
+async fn nothing_goes_for_a_build_that_cannot_be_deleted() {
+    let mut ocean = Ocean::new(temporary(), u64::MAX);
+    ocean.keeper.look().await;
+    ocean.keeper.limit = Some(ocean.limited() - FILE / 2);
+    let update = ocean.folder.path().join(PROGRAMS).join("update");
+    let allow = |mode| fs::set_permissions(&update, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    assert_eq!(ocean.deleted().await, [""; 0]);
+    assert!(ocean.is_over());
+
+    allow(0o700);
+    let build = ["CACHEDIR.TAG", "build-of-the-updater"];
+    assert_eq!(ocean.deleted().await, build);
+    assert!(!ocean.is_over());
+}
+
 #[test]
 fn a_build_is_left_alone_while_an_update_runs() {
     let ocean = Ocean::new(temporary(), 1);
@@ -453,38 +471,98 @@ fn a_build_is_left_alone_while_an_update_runs() {
     assert!(elsewhere.join("CACHEDIR.TAG").exists());
 }
 
-/// A disk of 60 MB, which goes with it.
-struct SmallDisk(TempDir);
+/// A disk of 100 MB with the usual file system, which goes with it.
+struct SmallDisk {
+    folder: TempDir,
+}
 
 impl SmallDisk {
     /// `None` where this test must not mount one: it does so only on the throwaway
     /// machines that test pull requests.
     fn new() -> Option<Self> {
-        if !cfg!(target_os = "linux") || std::env::var_os("CI").is_none() {
-            return None;
-        }
-        let folder = temporary();
-        // SAFETY: always succeeds.
-        let user = unsafe { libc::geteuid() };
-        let mounted = Command::new("sudo")
-            .args(["-n", "mount", "-t", "tmpfs", "-o"])
-            .arg(format!("size=60m,mode=700,uid={user}"))
-            .args([Path::new("tmpfs"), folder.path()])
-            .status();
-        mounted
-            .is_ok_and(|status| status.success())
-            .then_some(Self(folder))
+        std::env::var_os("CI")?;
+        let disk = Self {
+            folder: temporary(),
+        };
+        let root = disk.root();
+        fs::create_dir(&root).unwrap();
+        let run = |program: &str, arguments: &[&str], paths: &[&Path]| {
+            let mut command = Command::new(program);
+            let status = command.args(arguments).args(paths).status();
+            status.is_ok_and(|status| status.success())
+        };
+        let mounted = if cfg!(target_os = "macos") {
+            let image = disk.folder.path().join("disk.dmg");
+            let create = ["create", "-quiet", "-size", "100m", "-fs", "APFS"];
+            let attach = ["attach", "-quiet", "-nobrowse", "-mountpoint"];
+            run("hdiutil", &create, &[&image]) && run("hdiutil", &attach, &[&root, &image])
+        } else {
+            let image = disk.folder.path().join("disk");
+            let file = fs::File::create(&image).unwrap();
+            file.set_len(100_000_000).unwrap();
+            // SAFETY: both always succeed.
+            let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+            let owner = format!("root_owner={user}:{group}");
+            let mount = ["-n", "mount", "-o", "loop"];
+            run("mkfs.ext4", &["-q", "-E", &owner], &[&image])
+                && run("sudo", &mount, &[&image, &root])
+        };
+        mounted.then_some(disk)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.folder.path().join("root")
+    }
+
+    /// Leaves no room, not even for an empty folder, and returns the largest file.
+    fn fill(&self) -> PathBuf {
+        let folder = self.root().join("of-somebody-else");
+        fs::create_dir(&folder).unwrap();
+        let film = folder.join("film");
+        let mut file = fs::File::create(&film).unwrap();
+        let full = loop {
+            if let Err(error) = io::Write::write_all(&mut file, &[1; 4096]) {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), ErrorKind::StorageFull);
+        file.sync_all().unwrap();
+        let mut folders = (0..).map(|number| fs::create_dir(folder.join(number.to_string())));
+        let full = folders.find_map(Result::err).unwrap();
+        assert_eq!(full.kind(), ErrorKind::StorageFull);
+        film
     }
 }
 
 impl Drop for SmallDisk {
     fn drop(&mut self) {
-        // `-l`, because a database on it can still be open.
-        let _ = Command::new("sudo")
-            .args(["-n", "umount", "-l"])
-            .arg(self.0.path())
-            .status();
+        // By force, because a database on it can still be open.
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = Command::new("hdiutil");
+            command.args(["detach", "-quiet", "-force"]);
+            command
+        } else {
+            let mut command = Command::new("sudo");
+            command.args(["-n", "umount", "-l"]);
+            command
+        };
+        let _ = command.arg(self.root()).status();
     }
+}
+
+#[tokio::test]
+async fn on_a_full_disk_the_build_still_goes_before_anything_else() {
+    let Some(disk) = SmallDisk::new() else {
+        eprintln!("skipped: no small disk can be made here");
+        return;
+    };
+    let mut ocean = Ocean::new(tempfile::tempdir_in(disk.root()).unwrap(), u64::MAX);
+    ocean.keeper.look().await;
+    ocean.keeper.limit = Some(ocean.limited() - FILE / 2);
+    disk.fill();
+    let build = ["CACHEDIR.TAG", "build-of-the-updater"];
+    assert_eq!(ocean.deleted().await, build);
+    assert!(!ocean.is_over());
 }
 
 #[tokio::test]
@@ -493,16 +571,9 @@ async fn a_full_disk_gets_room_again_and_loses_nothing_that_is_protected() {
         eprintln!("skipped: no small disk can be made here");
         return;
     };
-    let ocean = Ocean::new(tempfile::tempdir_in(disk.0.path()).unwrap(), 1);
-    let filler = ocean.folder.path().join("somebody-elses-film");
-    let mut film = fs::File::create(&filler).unwrap();
-    let error = loop {
-        if let Err(error) = io::Write::write_all(&mut film, &[1; 4096]) {
-            break error;
-        }
-    };
-    assert_eq!(error.kind(), ErrorKind::StorageFull);
-    let size = film.metadata().unwrap().len();
+    let ocean = Ocean::new(tempfile::tempdir_in(disk.root()).unwrap(), 1);
+    let film = disk.fill();
+    let size = fs::metadata(&film).unwrap().len();
 
     let deleted = ocean.deleted().await;
     for name in [
@@ -524,7 +595,7 @@ async fn a_full_disk_gets_room_again_and_loses_nothing_that_is_protected() {
     ] {
         assert!(left.contains(name), "{name}: {left:?}");
     }
-    assert_eq!(fs::metadata(&filler).unwrap().len(), size);
+    assert_eq!(fs::metadata(&film).unwrap().len(), size);
     let problems = ocean.keeper.report.problems();
     assert_eq!(problems, ["disk-low", "storage-limit"]);
 }
