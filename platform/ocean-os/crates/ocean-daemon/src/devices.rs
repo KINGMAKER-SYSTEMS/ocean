@@ -5,6 +5,7 @@
 //! to show, and the owner types that number on the computer with a yes. From
 //! then on the device's own secret lets it in, until it ends or is removed.
 
+mod alerts;
 mod door;
 mod joining;
 mod list;
@@ -28,11 +29,12 @@ use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub(crate) use self::{door::Door, tailnet::Tailscale};
 use self::{
+    alerts::{Internet, Push},
     joining::{Answer, Joining, Knock, Request},
     list::{Device, List, MAX_NAME_CHARS},
 };
+pub(crate) use self::{door::Door, tailnet::Tailscale};
 use crate::{bus::EventBus, room_agent_authority::ApiError};
 
 /// The `client_type` of all that a device sends, whatever it says itself. So none
@@ -46,6 +48,7 @@ pub(crate) struct Devices {
     list: List,
     live: Mutex<Live>,
     events: EventBus,
+    push: Box<dyn Push>,
 }
 
 /// What a restart forgets.
@@ -54,6 +57,8 @@ struct Live {
     joining: Joining,
     /// One for each device that was here since the start.
     connections: HashMap<String, CancellationToken>,
+    /// When a device last asked for a test alert.
+    tests: HashMap<String, tokio::time::Instant>,
 }
 
 /// A connected device that makes a request.
@@ -111,6 +116,7 @@ impl Devices {
             list: List::new(state_dir),
             live: Mutex::default(),
             events,
+            push: Box::new(Internet),
         }
     }
 

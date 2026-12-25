@@ -213,7 +213,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         created_at: Utc::now(),
         person_required: true,
         can_always_allow: false,
-        room: None,
+        room: Some("studio".into()),
     };
     let login = |plan_spent| CoolingAccount {
         provider: "claude-code".into(),
@@ -239,7 +239,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
                 "id": format!("question::{}:{}", asked.request_id, asked.permission_id),
                 "kind": "question", "chat": null, "title": "", "folder": null,
                 "since_ms": asked.created_at.timestamp_millis(),
-                "text": "It asks to use `bash`."
+                "text": "It asks to use `bash`.", "tool": "bash", "room": "studio"
             },
             {
                 "id": "plan_empty:claude-code:work:1000", "kind": "plan_empty", "chat": null,

@@ -91,10 +91,11 @@ machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 `src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
 `joining.rs` the one-time code and the owner's yes, `door.rs` the port they come
 through, `tailnet.rs` the way to that port, `web.rs` the web app and the Connect
-page that the door serves, `web/bundle.rs` how the app is packed, `routes.rs` the
+page that the door serves, `web/bundle.rs` how the app is packed, `alerts.rs` the
+alerts of a device that is locked, `routes.rs` the
 owner's routes. They are not the machines in `devices.toml`, which Ocean acts on
 over SSH (see Device actions). Both use paths under `/v1/devices` and the folder `devices/` in the
-state folder: `devices.json` and `devices.lock` belong here, `keys/` and
+state folder: `devices.json`, `devices.lock` and `alert-key.pk8` belong here, `keys/` and
 `known_hosts/` to device actions.
 
 - `devices/devices.json` in the state folder is read for every question and
@@ -169,6 +170,16 @@ state folder: `devices.json` and `devices.lock` belong here, `keys/` and
 - `tailnet.rs` changes port 4783 in Tailscale and no other, and only if nothing
   else has it. Tests use the fake `Tailnet` in `door/tests.rs`. Never run
   `tailscale` in a test.
+- `alerts.rs` sends an empty push when a question has waited ten seconds. What waits is
+  `running::questions`, the same entries as in `GET /v1/running`, and
+  `AgentRuntime::somebody_needed` wakes it, which changes with each `Notification`
+  hook. Do not add a second way to find out. It runs only while the door is open, and
+  all devices share one pause of a minute. Nothing about the work may go into a push:
+  the page that it wakes (`public/sw.js` of the web app) asks for it. `endpoint()` names
+  the only addresses that Ocean calls, and is asked again before each call. An endpoint
+  is as good as a secret: no answer and no log may have it. A damaged
+  `alert-key.pk8` stays, because a new key ends every subscription. Tests put a fake
+  `Push` in `Devices`; none may call a real push service.
 - `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
   older Ocean could not read it.
 
@@ -558,7 +569,7 @@ target.
   which question, silence or ending it is, so a new one appears again. Connected
   devices may read the list. So `text` names the tool of a question and nothing
   else of the call, and an entry has no field that another of their routes would
-  refuse. The Observatory snapshot takes its `attention` from the same list, as
+  refuse. `questions` is the part of the list that alerts a locked device. The Observatory snapshot takes its `attention` from the same list, as
   ids and fixed codes; a title must never get there. Verify with
   `cargo test --locked -p ocean-daemon running` and
   `cargo test --locked -p ocean-daemon --bin ocean-daemon the_snapshot_never_carries`.

@@ -12,7 +12,7 @@
 //! can also use the owner's port, so the door does not try to stop it.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     future::IntoFuture as _,
@@ -38,6 +38,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    alerts,
     list::{write_private, LIFE},
     routes::fields,
     tailnet::{Computer, Problem, Tailnet},
@@ -57,7 +58,7 @@ const PORT: u16 = 4783;
 const COOKIE: &str = "__Host-ocean-device";
 
 /// What every connected device may do, as `GET /` names it: read, answer an
-/// approval and stop work. A new route is closed to devices until it is added
+/// approval, stop work and get alerts. A new route is closed to devices until it is added
 /// here or to [`SEND`]. None of these may start work or say something to an
 /// agent.
 const RULES: &[&str] = &[
@@ -102,6 +103,10 @@ const RULES: &[&str] = &[
     "GET /v1/rooms/persistent/{key}/events",
     "GET /v1/rooms/persistent/{key}/read-cursor",
     "PATCH /v1/rooms/persistent/{key}/read-cursor",
+    "GET /v1/devices/self/alerts",
+    "PUT /v1/devices/self/alerts",
+    "DELETE /v1/devices/self/alerts",
+    "POST /v1/devices/self/alerts/test",
     "POST /v1/permissions/{id}/decision",
     "POST /v1/requests/{id}/cancel",
 ];
@@ -121,8 +126,8 @@ const SEND: &[&str] = &[
     "POST /api/tts",
 ];
 
-/// The routes of the daemon and the two that the web app has under a name of its
-/// own.
+/// The routes of the daemon, and those that only a device has: its alerts, and two
+/// that the web app has under a name of its own.
 fn routes(longhouse_enabled: bool) -> Router<AppState> {
     crate::daemon_routes(longhouse_enabled)
         .route(
@@ -130,6 +135,13 @@ fn routes(longhouse_enabled: bool) -> Router<AppState> {
             crate::with_stt_body_limit(post(crate::voice_stt)),
         )
         .route("/api/tts", post(crate::voice_tts))
+        .route(
+            "/v1/devices/self/alerts",
+            get(alerts::show)
+                .put(alerts::turn_on)
+                .delete(alerts::turn_off),
+        )
+        .route("/v1/devices/self/alerts/test", post(alerts::test))
 }
 
 pub(crate) struct Door {
@@ -307,6 +319,8 @@ impl Door {
         let serving = axum::serve(listener, app)
             .with_graceful_shutdown(closed.clone().cancelled_owned())
             .into_future();
+        let alerts = alerts::watch(state.clone());
+        tokio::spawn(closed.clone().run_until_cancelled_owned(alerts));
         tracing::info!(address = %computer.address, "connected devices can come in");
         *self.now() = Now {
             open: Some(Open {
@@ -340,7 +354,7 @@ impl Door {
 
     fn save(&self, open: Option<&Computer>) -> Result<(), ApiError> {
         let contents = json!({ "open": open });
-        write_private(&self.config_dir, "device-door", &contents).map_err(|error| {
+        write_private(&self.file(), contents.to_string().as_bytes()).map_err(|error| {
             tracing::warn!(%error, "access for connected devices was not saved");
             ApiError::internal("access_not_saved")
                 .saying("Ocean could not save this. Look at Ocean's log, then try again.")

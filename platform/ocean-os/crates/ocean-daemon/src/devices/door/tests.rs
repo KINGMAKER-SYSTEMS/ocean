@@ -128,16 +128,16 @@ async fn take(port: u16) -> TcpListener {
 }
 
 /// An Ocean whose door uses a free port and the fake `tailscale`.
-struct Ocean {
-    state: AppState,
+pub(in crate::devices) struct Ocean {
+    pub(in crate::devices) state: AppState,
     tailnet: Arc<Fake>,
     port: u16,
-    folder: TempDir,
+    pub(in crate::devices) folder: TempDir,
     client: reqwest::Client,
 }
 
 impl Ocean {
-    fn new() -> Self {
+    pub(in crate::devices) fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let (state, _) = daemon(&folder);
         let mut ocean = Self {
@@ -181,12 +181,12 @@ impl Ocean {
         self.state.door.reopen(&self.state).await;
     }
 
-    async fn owner(&self, route: &str, body: Value) -> (StatusCode, Value) {
+    pub(in crate::devices) async fn owner(&self, route: &str, body: Value) -> (StatusCode, Value) {
         let app = crate::app_router(Default::default(), Default::default(), true);
         send(&app.with_state(self.state.clone()), &[OWNER], route, body).await
     }
 
-    async fn access(&self, on: bool) -> (StatusCode, Value) {
+    pub(in crate::devices) async fn access(&self, on: bool) -> (StatusCode, Value) {
         self.owner("POST /v1/devices/access", json!({ "on": on }))
             .await
     }
@@ -221,7 +221,7 @@ impl Ocean {
     }
 
     /// What Tailscale and a browser on Ocean's own page send along.
-    fn headers(&self, secret: &str) -> HeaderMap {
+    pub(in crate::devices) fn headers(&self, secret: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         for (name, value) in [
             ("host", self.host()),
@@ -249,7 +249,12 @@ impl Ocean {
         router(routes, checks).with_state(self.state.clone())
     }
 
-    async fn send(&self, route: &str, headers: HeaderMap, body: Value) -> reqwest::Response {
+    pub(in crate::devices) async fn send(
+        &self,
+        route: &str,
+        headers: HeaderMap,
+        body: Value,
+    ) -> reqwest::Response {
         let (method, path) = route.split_once(' ').unwrap();
         let url = format!("http://127.0.0.1:{}{path}", self.port);
         let request = self.client.request(method.parse().unwrap(), url);
@@ -257,7 +262,11 @@ impl Ocean {
         request.send().await.unwrap()
     }
 
-    async fn ask(&self, route: &str, headers: HeaderMap) -> (StatusCode, Value) {
+    pub(in crate::devices) async fn ask(
+        &self,
+        route: &str,
+        headers: HeaderMap,
+    ) -> (StatusCode, Value) {
         let answer = self.send(route, headers, json!({})).await;
         let status = answer.status();
         let body = answer.bytes().await.unwrap();
@@ -893,7 +902,9 @@ async fn a_device_gets_what_the_rules_name_and_nothing_else() {
     let routes = crate::banner_routes();
     let rules = [RULES, SEND].concat();
     for rule in &rules {
-        assert!(routes.contains(rule) || rule.contains(" /api/"), "{rule}");
+        let own = [" /api/", "/devices/self/alerts"];
+        let own = own.iter().any(|part| rule.contains(part));
+        assert!(routes.contains(rule) || own, "{rule}");
         assert_eq!(ask(rule).await.0, StatusCode::IM_A_TEAPOT, "{rule}");
     }
     // The web app is at `/`.

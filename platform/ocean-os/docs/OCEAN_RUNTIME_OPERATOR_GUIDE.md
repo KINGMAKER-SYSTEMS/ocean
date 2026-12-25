@@ -1324,7 +1324,7 @@ empty.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
-| `question` | A tool waits for a permission, or a form or a choice for its answer. `text` never says what the call would do; `GET /v1/permissions` does. |
+| `question` | A tool waits for a permission, or a form or a choice for its answer. `text` never says what the call would do; `GET /v1/permissions` does. For a permission, `tool` is the tool and `room` the key of the room whose agent asks, if it is one. |
 | `failed` | A person's chat failed, was interrupted, used up its model rounds or kept repeating itself in the last seven days. It leaves the list when the chat goes on. |
 | `stuck` | A turn is [silent](HOOKS.md#events). |
 | `plan_empty` | The plan of one of several logins is used up. `title` is the provider, `chat` is `null`, and `until_ms` says when the login is used again. |
@@ -1389,6 +1389,31 @@ can do in any browser. Removing it does not take back what it approved or wrote 
 
 The computer has to be on, with Ocean and Tailscale running. If nothing starts Ocean
 after a restart of the computer, open it once; `/connect` says so when that is the case.
+
+#### Alerts when Ocean needs you
+
+A connected device can get an alert when a question waits for you, also when its screen
+is locked. Alerts are off until you turn them on: the app offers it in a line at the
+top, and "Alerts" in the menu has it later, with "Send a test alert". An iPhone or iPad
+has alerts only in the app on the Home Screen, from iOS 16.4.
+
+A question is a call that needs an approval, or a form or choice that waits for its
+answer: the entries of the kind `question` in [`GET /v1/running`](#running-turns).
+One that you answered, or took off the list in `/flow`, alerts nobody. A chat that
+ended or failed does not either. Ocean waits ten seconds before it sends an alert, and
+sends each device at most one a minute.
+
+The alert travels over the push service of the browser's maker: Apple, Google,
+Microsoft or Mozilla. That company learns that the device got an alert from Ocean, and
+nothing about your work. The device then asks Ocean over Tailscale what waits. The
+alert names the chat and the tool, never what the call would do. With Tailscale off it
+says only that Ocean needs an answer. A device that is offline for more than ten
+minutes does not get the alert later. A test alert says that nothing waits, if that is
+so.
+
+If no alert comes, look at the test alert's answer in the app and at Ocean's log. A
+wrong clock on this computer makes the push services refuse alerts, and without internet
+Ocean cannot reach them.
 
 `/beam` opens `/connect`. If `OCEAN_SURFACE_URL` names a web proxy that you publish
 yourself, it copies the chat's address there and shows its QR code instead.
@@ -1480,7 +1505,7 @@ is on screen stays, and a line says so until Ocean answers again. "Disconnect th
 device" in the menu ends the connection from the device's side.
 
 Every connected device can read chats, rooms, projects, models, waiting approvals
-and live events, mark a room as read, stop work and answer approvals. It answers
+and live events, mark a room as read, get alerts, stop work and answer approvals. It answers
 for work that was started anywhere, room agents included: allow once, always allow
 or deny, with `POST /v1/permissions/{id}/decision` and no `decision_token`. "Always
 allow" (`allow_session`) covers that tool until the run ends or the device is
@@ -1522,12 +1547,23 @@ A request that is still on its way in then gets `401` with
 The Connect page sends the code to `POST /v1/devices/knock`. At the door a device can
 ask `GET /v1/devices/self` whether it is `waiting`, `connected`, `refused` or
 `unknown`, and leave with `DELETE /v1/devices/self`. `GET /api/config` tells the web
-app its device's name and rights, and the computer's name. A browser keeps the device's secret in a cookie. It sends cookies to every port of
+app its device's name and rights, and the computer's name.
+
+A device turns its alerts on with `PUT /v1/devices/self/alerts` and the `endpoint` of
+its browser's push subscription, and off with `DELETE`. `GET` there answers with `on`
+and the public `key` to subscribe with, and `POST /v1/devices/self/alerts/test` sends
+an alert now. Ocean calls only the push services named [above](#alerts-when-ocean-needs-you),
+and no route shows an endpoint. The private key is `devices/alert-key.pk8` in the state
+folder. If Ocean cannot read it, alerts are off (`alert_key_unreadable`). Put it back,
+or remove it: Ocean then makes a new one, and each device gets alerts again after its
+app was opened once.
+
+A browser keeps the device's secret in a cookie. It sends cookies to every port of
 the same computer name, so serve only pages that you trust from that name.
 
 The list is `devices/devices.json` in Ocean's state folder
 (`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each
-device's secret, not the secret. If the file is damaged
+device's secret, not the secret, and the push address of a device with alerts on. If the file is damaged
 (`device_list_unreadable`) or from a newer Ocean
 (`device_list_from_newer_ocean`), no device is connected, the routes that need
 the list answer 503 with that code, and Ocean does not write over the file.

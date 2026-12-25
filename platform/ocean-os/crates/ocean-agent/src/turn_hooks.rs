@@ -20,7 +20,7 @@ use ocean_hooks::{
 use ocean_runtime::AgentEvent;
 use tokio::{
     runtime::Handle,
-    sync::mpsc::UnboundedReceiver,
+    sync::{mpsc::UnboundedReceiver, watch},
     task::spawn_blocking,
     time::{timeout, Instant},
 };
@@ -50,6 +50,11 @@ impl AgentRuntime {
             .notices(turn, session_id, self.turn_hooks.silence)
     }
 
+    /// Changes whenever a `Notification` hook is told: a turn needs a person now.
+    pub fn somebody_needed(&self) -> watch::Receiver<()> {
+        self.turn_hooks.somebody_needed.subscribe()
+    }
+
     /// What was last heard of a turn. `None` unless it runs.
     pub fn turn_signs(&self, turn: RequestId) -> Option<TurnSigns> {
         let noticed = lock(&self.turn_hooks.turns)
@@ -77,6 +82,7 @@ pub(crate) struct TurnHooks {
     silence: Duration,
     /// The turns that run now.
     turns: Arc<Mutex<HashMap<RequestId, Weak<NoticedTurn>>>>,
+    somebody_needed: watch::Sender<()>,
 }
 
 /// The hooks of the last file that could be read, and what is wrong with them
@@ -102,6 +108,7 @@ impl TurnHooks {
                 .filter(|seconds| *seconds > 0)
                 .map_or(SILENCE, Duration::from_secs),
             turns: Arc::default(),
+            somebody_needed: watch::Sender::default(),
         }
     }
 
@@ -375,6 +382,7 @@ impl TurnNotices {
     }
 
     fn tell(&self, notification_type: Waiting) {
+        self.0.hooks.somebody_needed.send_replace(());
         let id = self.0.session_id;
         let news = News::Notification { notification_type };
         let now = ocean_protocol::now_ms();

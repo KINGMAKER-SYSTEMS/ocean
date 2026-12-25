@@ -49,6 +49,8 @@ transcripts by session id.
   It keeps when the turn was last heard, the tools at work and the open
   questions; `turn_signs` shows them for a turn that runs. `SILENCE` there is the
   one place that says what silent means, for the hooks and for `GET /v1/running`.
+  `somebody_needed` changes whenever a `Notification` hook is told, for the daemon's
+  alerts on connected devices.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
   [Hooks](../../docs/HOOKS.md).
