@@ -121,7 +121,7 @@ pub(crate) const UNKNOWN_OUTCOME: &str = "unknown_outcome";
 const NOT_ADMITTED: &str = "not_admitted";
 
 /// The most bytes a result keeps of the turn's text. The session has all of it.
-pub(crate) const RESULT_TEXT_LIMIT: usize = 32 * 1024;
+const RESULT_TEXT_LIMIT: usize = 32 * 1024;
 const LONGEST_WAIT_SECS: u64 = 55;
 const LONGEST_LIST: u32 = 200;
 /// The most messages that wait for one session.

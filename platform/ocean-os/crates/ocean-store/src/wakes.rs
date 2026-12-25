@@ -49,11 +49,17 @@ pub struct Wake {
     pub open: u32,
 }
 
-/// The chats that are owed a wake, each with the time for it.
+/// The chats that are owed a wake, each with the time for it. One with a message that
+/// runs, or that a restart is to resume, gets its results in that turn, and is looked at
+/// again when that has ended.
 pub(super) fn due_on(conn: &Connection) -> Result<Vec<(SessionId, i64)>> {
     let mut statement = conn.prepare(
-        "SELECT from_session, min(reply_after_ms) FROM session_messages
-         WHERE reply = 'owed' AND reply_after_ms IS NOT NULL
+        "SELECT from_session, min(reply_after_ms) FROM session_messages AS owed
+         WHERE reply = 'owed' AND reply_after_ms IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM session_messages AS busy
+             WHERE busy.finished_ms IS NULL AND busy.to_session = owed.from_session
+               AND busy.state = 'running'
+         )
          GROUP BY from_session ORDER BY 2",
     )?;
     let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;

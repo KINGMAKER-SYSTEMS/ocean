@@ -1,0 +1,8 @@
+time:      [11:30] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/session-helpers
+type:      [feature-request]
+area:      [backend]
+
+A chat can give work to helpers and is woken with their results. session_send saves a task in session_messages beneath the message of the turn, which gets one in the same transaction if it has none, and the dispatcher starts it in a session of its own that runs as an installed folder agent; session_list shows the helpers. The message of the chat is waiting until every result has been read, and its wakes go on with it, so a stop of the chat finds the helpers, the limits (2 deep, 8 open, 50 in one chain, 32 KiB, 1 to 4 hours) count over all wakes, and a killed daemon loses neither a helper nor a result. A helper that sends helpers waits and wakes in the same way, with the settings saved in the new column settings; the new column woken tells a restart that a wake is not to be continued. Helpers only read for now: ocean-runtime/src/reading.rs is the one list of what they may use, their shell runs only what the list of reading commands accepts and exists only where Ocean does not ask, and the web tools are left out because a request sends something out. The tools exist for tui, acp-zed and the three Surface clients while an agent is installed that can be a helper, and an ordinary chat can still move to a native command line route, which goes without them. A wake also waits now for a turn that a restart is still to resume. Checked on Linux with Clippy and the tests of the touched packages, among them one that kills and stops real daemons while helpers run, while the chat is at work and during the wake.
+_________________________________________________________________________________

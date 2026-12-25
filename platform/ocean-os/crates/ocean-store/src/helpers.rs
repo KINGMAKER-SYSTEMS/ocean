@@ -351,6 +351,9 @@ mod tests {
         // One is faster than the turn that sent it.
         end(&store, 2, 1_000);
         assert_eq!(row(&store, 2).reply.as_deref(), Some("owed"));
+        // Its own turn, also one that a restart has yet to resume, comes first.
+        let due = store.due(9_000).unwrap();
+        assert_eq!((due.wakes, due.next_ms), (vec![], None));
         end(&store, 1, 1_500);
         assert_eq!(
             (state(&store, 1), row(&store, 1).finished_ms),

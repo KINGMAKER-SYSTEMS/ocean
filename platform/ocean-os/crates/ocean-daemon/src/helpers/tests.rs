@@ -222,6 +222,11 @@ impl Fixture {
         *self.model.script.lock().unwrap() = Box::new(script);
     }
 
+    fn next_chat(&mut self) {
+        self.chat = SessionId::new_v4();
+        self.model.asked.lock().unwrap().clear();
+    }
+
     fn goes_on(&self, answers: usize) {
         self.model.go.lock().unwrap().add_permits(answers);
     }
@@ -732,7 +737,7 @@ async fn a_restart_loses_no_helper_and_no_result() {
     }
 
     // While the chat is still at work, and has no message from its client.
-    fixture.chat = SessionId::new_v4();
+    fixture.next_chat();
     fixture.sends(vec![send("reader", "three")], |asked| {
         match asked.last.contains("Sent to") {
             true => Answer::waits(),
@@ -751,20 +756,19 @@ async fn a_restart_loses_no_helper_and_no_result() {
     assert!(saved.contains(ocean_core::CONTINUATION_MARKER));
 
     // While the wake is at work.
-    fixture.chat = SessionId::new_v4();
+    fixture.next_chat();
     fixture.sends(vec![send("reader", "four")], |asked| {
         match asked.begins(ocean_core::wake::MARKER) {
             true => Answer::waits(),
             false => Answer::Says("done"),
         }
     });
-    let asked = fixture.model.asked.lock().unwrap().len();
     let turn = fixture.say(json!({})).await;
     let wakes = |asked: &Asked| asked.begins(ocean_core::wake::MARKER);
     wait_for("the wake", async || {
         let _ = fixture.is(turn, Running).await;
         let all = fixture.model.asked.lock().unwrap();
-        all[asked..].iter().any(wakes).then_some(())
+        all.iter().any(wakes).then_some(())
     })
     .await;
     fixture.plays(|_| Answer::Says("done"));

@@ -56,7 +56,12 @@ fn reply(model: &mut Model, request: &Value) -> Option<Value> {
         return says("a title");
     }
     let (who, answer) = if request.to_string().contains("This chat is a helper") {
-        let task = if last.contains("look here") { 41 } else { 42 };
+        // After a restart only an earlier message has the whole task.
+        let task = if request.to_string().contains("look here") {
+            41
+        } else {
+            42
+        };
         (Silent::Helpers, says(&format!("{task}-report")))
     } else {
         model.asked = Value::from(messages.clone()).to_string();
