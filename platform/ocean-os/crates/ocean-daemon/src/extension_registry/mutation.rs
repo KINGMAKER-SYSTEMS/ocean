@@ -1,4 +1,5 @@
-//! Changing the registry over HTTP: install, trust, enable and disable.
+//! Changing the registry over HTTP: install, update, trust, enable, disable and
+//! remove.
 //!
 //! This file is what a change looks like from outside: who may ask for one, and
 //! every way to be refused. `apply` does the work, with the registry writer and
@@ -31,10 +32,11 @@ use crate::{host_guard, AppState};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod apply;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use apply::{disable, enable, install, trust};
+pub(crate) use apply::{disable, enable, install, remove, trust, update};
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) use unsupported::{
-    refuse as disable, refuse as enable, refuse as install, refuse as trust,
+    refuse as disable, refuse as enable, refuse as install, refuse as remove, refuse as trust,
+    refuse as update,
 };
 
 /// Every change on a platform that has no registry writer.

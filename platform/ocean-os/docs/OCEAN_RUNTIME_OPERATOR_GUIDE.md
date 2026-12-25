@@ -786,14 +786,13 @@ curl http://127.0.0.1:4780/v1/sessions
 
 ### Changing extensions
 
-Only a terminal on the daemon's own machine can install, trust, enable or disable
-an extension. A change has to reach the daemon at its loopback address, name that
-address in `Host`, and carry the key from `operator.key`. The web client and other
-machines are refused. So is a front on this machine that keeps the name its caller
-used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header; an HTTPS
-`tailscale serve` does. A daemon that listens only on another address therefore
-takes no changes. There is no `ocean-rs` command for changes yet, and no way to
-update or remove an extension.
+Only a terminal on the daemon's own machine can install, trust, enable, disable,
+update or remove an extension. A change has to reach the daemon at its loopback
+address, name that address in `Host`, and carry the key from `operator.key`. The web
+client and other machines are refused. So is a front on this machine that keeps the
+name its caller used, or that adds a `Forwarded`, `Via` or `X-Forwarded-*` header;
+an HTTPS `tailscale serve` does. A daemon that listens only on another address
+therefore takes no changes.
 
 The daemon cannot tell a front from a local terminal when it forwards plain TCP,
 such as `socat`, or when it sends a loopback `Host` and none of those headers, such
@@ -802,45 +801,75 @@ other machines out. Do not put one before a daemon whose operator key other
 machines have, such as a [login hub](OPERATIONS.md#login-hub).
 
 ```bash
-KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
-change() {
-  curl -s -X POST "http://127.0.0.1:4780/v1/extensions/$1" \
-    -H "X-Ocean-Operator: $KEY" -H 'content-type: application/json' -d "$2"
-}
-
 # Copy a folder and record it. This grants nothing and runs nothing.
-change install '{"expected_state_revision":0,"source":{"kind":"local-path","path":"/absolute/folder"}}'
+ocean extension install --path ./noop
 
 # Show what a grant would change, and save nothing. The digest is in the answer
 # to the install.
-change example.noop/trust '{"expected_state_revision":1,"digest":"sha256:<hex>","service_grants":[{"service_id":"lifecycle","native_process_ack":true,"secret_bindings":[]}]}'
-# To grant it, send the same body with "confirm_grant_diff":"<preview.confirmation>".
+ocean extension trust example.noop --digest sha256:<hex> --ack-native-process lifecycle
+# To save it, add --confirm-grant-diff with the confirmation of that answer.
 
-# Run it everywhere, or in one project with {"kind":"project","project_id":"<uuid>"}.
-change example.noop/enable '{"expected_state_revision":2,"scope":{"kind":"global"}}'
-change example.noop/disable '{"expected_state_revision":3,"scope":{"kind":"global"}}'
+# Run it everywhere, or in one project with --project-id.
+ocean extension enable example.noop
+ocean extension disable example.noop
+
+# Replace it with another folder. The new version has to be trusted and enabled again.
+ocean extension update example.noop --path ./noop-2
+
+# Remove it. Its data stays for a later install, unless you add --purge-state.
+ocean extension remove example.noop
 ```
+
+[`examples/extensions/turn-counter`](examples/extensions/turn-counter/README.md) is a
+small package to try this with.
+
+`trust` also takes `--grant-env NAME`, `--grant-secret REF` and
+`--bind-secret SERVICE:TARGET=REF`. `ocean extension inspect` shows what a package
+asks for.
 
 A service that you acknowledge runs with every right of the daemon's user; what
 its package declares does not confine it. Where the package is already enabled, a
 confirmed trust takes effect at once: services start, restart or stop.
 
-Each change names the `state_revision` it expects, from the previous answer or
-from `GET /v1/extensions`. After any other change it is refused with
-`state_revision_conflict`. The answer says what became of it:
+Disable a package in every scope before you update or remove it. Until its
+processes are gone both are refused with `extension_active`, and while the daemon
+is still starting or stopping services with `reconciliation_in_progress`, which
+only needs another try. An update that fails before it is saved
+(`mutation.committed` is `false`) leaves the old version installed and trusted, with
+its data; enable it to go on with it. An update that was saved is never undone by
+itself. If the new version does not run, disable it, update to the old folder, then
+trust and enable that.
 
-- `200`: it is saved, and a service that you disabled is gone. After an enable or a
-  confirmed trust the service was only handed over to be started:
-  `GET /v1/extensions/{id}/status` shows whether it became healthy.
-- `202`: it is saved, but a service still has to start or stop. Do not send it
-  again; `GET /v1/extensions/{id}/status` shows the rest.
-- An error: `mutation.committed` is `false` if nothing was saved, and `true` if a
-  change was saved but not finished (`registry_recovery_required`). That can be an
-  earlier change, because the daemon finishes that one first: the change that you
-  just sent may then not be saved. The next change or start of the daemon tries
-  again. If the same error comes back, the registry files in
-  `~/.config/ocean-rs/extensions` need repair. `null` means that this is not known,
-  also for `mutation.state_revision`. Read `GET /v1/extensions` before you go on.
+Each command reads the present `state_revision` with `GET /v1/extensions`, names it
+in the change and sends that once; it never tries again by itself. After any other
+change in between, it is refused with `state_revision_conflict`. The JSON on stdout
+is the answer of the daemon. What it proves is on stderr, with `unknown` for the
+rest, and in the exit code:
+
+- `0` (HTTP 200): it is saved, and a service that you disabled is gone. After an
+  enable or a confirmed trust the service was only handed over to be started:
+  `ocean extension status` shows whether it became healthy. Showing a grant is `0`
+  too, and saves nothing.
+- `1`: it was refused or could not be sent, and nothing was saved.
+- `3` (HTTP 202): it is saved, but a service still has to start or stop. Do not send
+  it again; `ocean extension list` shows the rest. After a removal,
+  `mutation.reap` is `pending` when some of its files could not be deleted. The
+  next change or start of the daemon tries again. If the package was installed
+  again by then, its data stays.
+- `4` (`registry_recovery_required`): a change was saved but not finished. That can
+  be an earlier change, because the daemon finishes that one first: the change that
+  you just sent may then not be saved. Restart the daemon, which tries again. If the
+  same error comes back, the registry files in `~/.config/ocean-rs/extensions` need
+  repair.
+- `5`: the answer was lost, or it does not prove whether something was saved or which
+  revision is there now. Look at `ocean extension list` before you go on.
+  `committed=false` on stderr means that your change was not saved, such as for a
+  folder that is not a valid package.
+
+Another program on this machine can use the routes themselves. They are in the
+[quick reference](#http-api-quick-reference), and the
+[Stage A manifest](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md#15-exact-http-and-cli-contract)
+has their bodies and answers.
 
 ### TUI steering client
 
@@ -1020,7 +1049,7 @@ GET    /v1/observatory/snapshot           consistent projection at a watermark c
 GET    /v1/observatory/events             SSE live tail with durable resume (Last-Event-ID or ?after=), reset/gap frames, 3s keepalive
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
-# Extensions (`runtime` and `services` are the supervisor's cached status; a POST needs the operator key and the loopback address, see "Changing extensions")
+# Extensions (`runtime` and `services` are the supervisor's cached status; a POST or DELETE needs the operator key and the loopback address, see "Changing extensions")
 GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
 GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
 GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
@@ -1029,6 +1058,8 @@ POST   /v1/extensions/install             copy a local folder and record it {exp
 POST   /v1/extensions/{id}/trust          show what a grant changes, or apply it with the confirm_grant_diff of that preview
 POST   /v1/extensions/{id}/enable         run it {expected_state_revision, scope:{kind:"global"} or {kind:"project", project_id}}
 POST   /v1/extensions/{id}/disable        same body as enable; 200 only once its services are gone, otherwise 202
+POST   /v1/extensions/{id}/update         replace a disabled package, same body as install; the new version is untrusted
+DELETE /v1/extensions/{id}                remove a disabled package {expected_state_revision, purge_state}; its data stays unless purge_state is true
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request and all messages that its session has running or waiting; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
