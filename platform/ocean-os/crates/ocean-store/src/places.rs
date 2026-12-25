@@ -45,6 +45,7 @@ impl Places {
             in_config("permission_mode_pref", Kind::File),
             in_config("yolo_pref", Kind::File),
             in_config("last_model", Kind::File),
+            in_config("needs-you-seen.json", Kind::File),
         ];
         Ok(Self {
             config: config.to_owned(),
