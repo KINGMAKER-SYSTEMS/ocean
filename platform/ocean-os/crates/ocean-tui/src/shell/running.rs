@@ -77,11 +77,11 @@ pub enum Need {
     Other,
 }
 
-impl Need {
-    /// Whether nothing is left to do once a person has opened the chat. A
+impl NeedsYou {
+    /// Whether nothing is left to do once a person has looked at `chat`. A
     /// question stays until it is answered, or no other screen would show it.
-    fn is_over_when_opened(self) -> bool {
-        matches!(self, Self::Failed | Self::Stuck)
+    pub fn is_over_when_seen_in(&self, chat: AgentSessionId) -> bool {
+        self.chat == Some(chat) && matches!(self.kind, Need::Failed | Need::Stuck)
     }
 }
 
@@ -218,15 +218,15 @@ impl DaemonClient {
         answer.map(drop).map_err(|error| error.to_string())
     }
 
-    /// A person opened this chat, so what it had to report is seen.
+    /// A person looked at this chat, so what it had to report is seen.
     pub async fn see_chat(&self, chat: AgentSessionId, poll: &FlowPoll) {
         let Ok(list) = self.running().await else {
             return;
         };
         for entry in list.needs_you {
-            if entry.chat == Some(chat) && entry.kind.is_over_when_opened() {
+            if entry.is_over_when_seen_in(chat) {
                 if let Err(error) = self.see(&entry.id, poll).await {
-                    tracing::warn!(%error, "the daemon did not hear that a chat was opened");
+                    tracing::warn!(%error, "the daemon did not hear that a chat was seen");
                 }
             }
         }

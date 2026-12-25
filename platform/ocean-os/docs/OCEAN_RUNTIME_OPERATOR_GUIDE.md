@@ -1287,8 +1287,8 @@ id as opaque.
 In the terminal, `/flow` shows both lists, with the sessions of Claude Code, Codex
 and Pi on this computer below them. Enter opens a chat, or goes on with the other
 program's session in the terminal pane, and `x` takes an entry off the list. A
-chat that was opened there counts as seen, but its question stays until somebody
-answers it.
+chat that was opened there counts as seen, and so does the chat on screen at the
+next key or click, but its question stays until somebody answers it.
 
 ### Permission decision
 

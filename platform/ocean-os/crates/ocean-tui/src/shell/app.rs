@@ -1245,7 +1245,7 @@ impl App {
         self.see_chat(id);
     }
 
-    /// Somebody opened this chat, so its failure needs nobody any more.
+    /// Somebody looked at this chat, so its failure needs nobody any more.
     fn see_chat(&self, id: AgentSessionId) {
         let (client, poll) = (self.client.clone(), self.flow_poll.clone());
         tokio::spawn(async move { client.see_chat(id, &poll).await });
@@ -1414,7 +1414,7 @@ impl App {
                     }
                 }
                 Event::Crossterm(evt) => {
-                    self.on_crossterm(evt);
+                    self.on_input(evt);
                     immediate = true; // paint this frame now — no timer wait
                 }
             }
@@ -1639,6 +1639,23 @@ impl App {
             // Terminal.app and terminals without enhanced-key reporting may
             // encode macOS Option+Space as a literal non-breaking space.
             || (key.code == KeyCode::Char('\u{a0}') && key.modifiers.is_empty()))
+    }
+
+    /// Whoever types or clicks has seen how the chat on screen ended. A terminal
+    /// that nobody touches leaves it to the other screens.
+    fn on_input(&mut self, evt: CrosstermEvent) {
+        let by_a_person = !matches!(evt, CrosstermEvent::Resize(..));
+        self.on_crossterm(evt);
+        if by_a_person {
+            self.flow.open_chat = self.chat_on_screen();
+            if let Some(chat) = self.flow.open_chat.filter(|_| self.flow.forget_open_chat()) {
+                self.see_chat(chat);
+            }
+        }
+    }
+
+    fn chat_on_screen(&self) -> Option<AgentSessionId> {
+        self.session_id.filter(|_| self.center == Center::Chat)
     }
 
     fn on_crossterm(&mut self, evt: CrosstermEvent) {
@@ -2798,6 +2815,7 @@ impl App {
                 self.workflow_graph.graph.mark_disconnected();
             }
             Action::FlowRunning(answer) => {
+                self.flow.open_chat = self.chat_on_screen();
                 let news = self.flow.set_running(answer.clone());
                 if news && !self.show_tree && !self.tree_auto_reveal_suppressed {
                     self.right_rail_mode = RightRailMode::Flow;

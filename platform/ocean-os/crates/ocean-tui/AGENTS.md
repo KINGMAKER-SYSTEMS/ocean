@@ -379,7 +379,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
     shell that somebody has open. `x` takes an entry off the list, `g` shows the
     graph and `f` the files. `/flow` shows the rail.
   - Opening a chat, from anywhere, marks its `failed` and `stuck` entries as seen
-    (`show_session`). A `question` stays until it is answered, because it would
+    (`show_session`), and so does a key or a click while the chat is on screen
+    (`on_input`). Those entries of the chat on screen never open a hidden rail,
+    but a terminal that nobody touches leaves them to other screens. A `question` stays until it is answered, because it would
     be gone from every other screen too. Opening also asks for the permissions
     that wait, through the global event stream, so that the card appears and no
     newer event is undone.

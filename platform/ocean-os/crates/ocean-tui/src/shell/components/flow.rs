@@ -6,6 +6,7 @@ use std::{ops::Range, path::Path};
 
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ocean_agent_sdk::AgentSessionId;
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
@@ -52,6 +53,8 @@ pub struct FlowComponent {
     /// AgentsWorld counts; `None` hides the factory line.
     pub factory: Option<FactoryCounts>,
     pub focused: bool,
+    /// The chat on screen beside the rail.
+    pub open_chat: Option<AgentSessionId>,
     selected: usize,
     /// What a person selected, so that it stays selected in a new list. The top
     /// row is until then.
@@ -197,7 +200,8 @@ fn last_name(folder: &Path) -> Option<String> {
 impl FlowComponent {
     /// Take a new list. Returns whether it has something that a hidden rail
     /// should open for: the first turn that runs, or something new for a person.
-    /// What already waited when this terminal started does not count.
+    /// What already waited when this terminal started does not count, nor what
+    /// the chat on screen shows by itself.
     pub fn set_running(&mut self, answer: Result<RunningList, NoList>) -> bool {
         let had_list = matches!(self.source, Source::Current | Source::Stale);
         let (list, source) = match answer {
@@ -206,7 +210,9 @@ impl FlowComponent {
             Err(NoList::Unreachable) if had_list => (std::mem::take(&mut self.list), Source::Stale),
             Err(NoList::Unreachable) => return false,
         };
-        let known = |entry: &NeedsYou| self.list.needs_you.iter().any(|old| old.id == entry.id);
+        let known = |entry: &NeedsYou| {
+            self.is_shown_by_chat(entry) || self.list.needs_you.iter().any(|old| old.id == entry.id)
+        };
         let news = source == Source::Current
             && (self.list.running.is_empty() && !list.running.is_empty()
                 || had_list && !list.needs_you.iter().all(known));
@@ -214,6 +220,22 @@ impl FlowComponent {
         self.source = source;
         self.keep_selection();
         news
+    }
+
+    /// Take off the list what the chat on screen shows by itself. Returns whether
+    /// there was something.
+    pub fn forget_open_chat(&mut self) -> bool {
+        let mut needs_you = std::mem::take(&mut self.list.needs_you);
+        let before = needs_you.len();
+        needs_you.retain(|entry| !self.is_shown_by_chat(entry));
+        self.list.needs_you = needs_you;
+        self.keep_selection();
+        self.list.needs_you.len() < before
+    }
+
+    fn is_shown_by_chat(&self, entry: &NeedsYou) -> bool {
+        self.open_chat
+            .is_some_and(|chat| entry.is_over_when_seen_in(chat))
     }
 
     /// Whether [`Self::set_running`] would change anything that can be seen.

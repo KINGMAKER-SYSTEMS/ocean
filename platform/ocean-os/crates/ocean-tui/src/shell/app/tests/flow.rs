@@ -113,6 +113,52 @@ async fn an_opened_chat_is_seen_but_its_question_stays() {
 }
 
 #[tokio::test]
+async fn the_chat_on_screen_is_no_news_and_seen_when_somebody_touches_the_terminal() {
+    let entry = |id: &str, kind: &str, chat: u128| {
+        json!({
+            "id": id, "kind": kind, "chat": uuid::Uuid::from_u128(chat), "title": "t",
+            "since_ms": 1, "text": "x",
+        })
+    };
+    let mine = [entry("failed", "failed", 7), entry("silent", "stuck", 7)];
+    let answer = json!({ "ok": true, "running": [], "needs_you": mine });
+    let ok = json!({ "ok": true }).to_string();
+    let answers = [answer.to_string(), ok.clone(), ok].map(|body| ("200 OK", body));
+    let (client, server) = prepared_daemon(answers.to_vec()).await;
+    let mut app = offline_app();
+    app.client = client;
+    app.session_id = Some(AgentSessionId(CHAT));
+    app.dispatch(listed(vec![], vec![]));
+    let ended = listed(vec![], needs(json!(mine)));
+    app.dispatch(ended.clone());
+    assert!(!app.show_tree, "the chat shows it already");
+    app.on_input(CrosstermEvent::Resize(80, 24));
+    assert!(!app.action_repaints(&ended), "nobody was there to see it");
+
+    app.on_input(key_event(KeyCode::Char('a')));
+    let requests = server.await.unwrap();
+    let seen = "POST /v1/running/seen HTTP/1.1".to_owned();
+    assert_eq!(requests[1], (seen.clone(), json!({ "id": "failed" })));
+    assert_eq!(requests[2], (seen, json!({ "id": "silent" })));
+    assert!(
+        !app.flow.forget_open_chat(),
+        "the next key asks for nothing"
+    );
+
+    // Its question and another chat's failure are news.
+    app.dispatch(listed(vec![], needs(json!([entry("asks", "question", 7)]))));
+    assert!(app.flow_rail_visible());
+    app.show_tree = false;
+    app.dispatch(listed(vec![], needs(json!([entry("other", "failed", 8)]))));
+    assert!(app.flow_rail_visible());
+    // So is this chat's while another center covers it.
+    app.show_tree = false;
+    app.center = Center::WorkflowGraph;
+    app.dispatch(listed(vec![], needs(json!(mine))));
+    assert!(app.flow_rail_visible());
+}
+
+#[tokio::test]
 async fn an_older_daemon_answers_404_and_the_rail_says_so() {
     let answers = vec![("404 Not Found", String::new()), ("200 OK", "[]".into())];
     let (client, _server) = prepared_daemon(answers).await;
