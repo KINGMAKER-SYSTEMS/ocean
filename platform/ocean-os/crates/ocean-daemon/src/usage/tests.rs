@@ -2,7 +2,7 @@ use super::*;
 use ocean_core::usage::{Login, Pays, Tokens};
 use rusqlite::Connection;
 
-fn row() -> ModelRequest {
+pub(super) fn row() -> ModelRequest {
     ModelRequest {
         at_ms: ocean_protocol::now_ms(),
         asker: Asker::new(Purpose::Turn),
@@ -24,6 +24,7 @@ fn row() -> ModelRequest {
         cost: None,
         failure: None,
         request_id: None,
+        limits: None,
     }
 }
 

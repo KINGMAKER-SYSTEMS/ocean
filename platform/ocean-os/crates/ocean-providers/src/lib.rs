@@ -32,8 +32,8 @@ pub use models::{
 use models::{named_model, NAMED_MODELS};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
-    antigravity_models, native_cli_executable, native_cli_status, split_antigravity_effort,
-    NativeCliStatus,
+    antigravity_models, native_cli_executable, native_cli_executable_with, native_cli_status,
+    split_antigravity_effort, NativeCliStatus,
 };
 pub use usage::{list_cost, login, PriceChange};
 

@@ -664,6 +664,8 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
+- `usage_rows` is the level of [what requests use](OPERATIONS.md#what-requests-use)
+  (`1`: `GET /v1/usage` and `GET /v1/limits` answer).
 - `usage_rows_lost` counts requests to a model that are missing in `usage.db`
   since the daemon started. `0` is healthy; see
   [What requests use](OPERATIONS.md#what-requests-use).
@@ -1167,6 +1169,10 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 
 # Room media — retained independently from the retired projection API
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
+
+# What models used
+GET    /v1/usage                          tokens and list-price cost (?by=model|login|client|session&since=<Unix ms>&session=<id>)
+GET    /v1/limits                         what each login's provider last said is used of its limits
 
 # Sessions (legacy view)
 GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)

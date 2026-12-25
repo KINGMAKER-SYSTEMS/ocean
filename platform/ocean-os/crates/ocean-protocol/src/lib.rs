@@ -9,6 +9,7 @@ pub mod call_tool;
 pub mod error;
 pub mod failure;
 pub mod http;
+mod limits;
 pub mod local_context;
 mod meter;
 mod model_list;
@@ -25,6 +26,7 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use failure::{Failure, FailureClass};
+pub use limits::{limit_windows, window_seconds};
 pub use local_context::WindowLookup;
 pub use meter::{Meter, MeterSink};
 pub use model_list::listed_model;

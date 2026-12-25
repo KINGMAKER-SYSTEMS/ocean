@@ -67,7 +67,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    inspect::{self, Answer, Topic},
+    inspect::{self, spend, Answer, Topic},
     kitty, restart,
     resume::Reporter as ResumeReporter,
     running::{self, FlowPoll},
@@ -866,7 +866,8 @@ pub struct App {
     memory_entries: Vec<crate::shell::client::MemoryEntry>,
     memory_query: String,
     memory_sel: usize,
-    /// The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`, when open.
+    /// The panel of `/context`, `/diff`, `/spend`, `/rules`, `/lsp` and `/mcp`, when
+    /// open.
     inspect: Option<inspect::Panel>,
     inspect_request: u64,
     /// `/image` full-screen viewer: `Some(abs_path)` when open. `image_body` is
@@ -1756,7 +1757,7 @@ impl App {
                 _ => return,
             }
         }
-        // The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp` is modal and
+        // The panel of `/context`, `/diff`, `/spend`, `/rules`, `/lsp` and `/mcp` is modal and
         // has no text sink, so a paste must not reach the composer beneath it.
         if let Some(panel) = &mut self.inspect {
             let closed = match evt {
@@ -6729,7 +6730,12 @@ impl App {
         let tx = self.actions_tx.clone();
         let cwd = self.workspace_root.clone();
         tokio::spawn(async move {
+            let show = |answer: Result<Answer, String>| {
+                let answer = answer.map(Arc::new);
+                let _ = tx.send(Action::InspectLoaded { request, answer });
+            };
             let answer = match (topic, session_id) {
+                (Topic::Spend, _) => return spend::ask(&client, session_id, show).await,
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
@@ -6739,8 +6745,7 @@ impl App {
                     .map(|diff| Answer::Changes(diff.into())),
                 (Topic::Context | Topic::Changes, None) | (Topic::ToolServers, _) => return,
             };
-            let answer = answer.map(Arc::new);
-            let _ = tx.send(Action::InspectLoaded { request, answer });
+            show(answer);
         });
     }
 

@@ -25,6 +25,7 @@ use ocean_agent_sdk::{
     AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId, AgentTurnEvent,
     AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
+use ocean_core::usage_answers::{LoginLimits, UsageReport};
 use ocean_core::{
     CompactResponse, ContextBreakdown, EventEnvelope, HandoffFile, HandoffRequest, HealthResponse,
     PermissionControlResponse, PermissionDecision, PermissionDecisionRequest, PermissionId,
@@ -1904,6 +1905,28 @@ impl DaemonClient {
     pub async fn session_diff(&self, session_id: AgentSessionId) -> Result<SessionDiff, String> {
         let url = format!("{}/v1/sessions/{session_id}/diff", self.base);
         self.ask("/diff", self.http.get(url), "/diff").await
+    }
+
+    /// `GET /v1/usage`: what the requests since `since_ms` used, by login, all of
+    /// them or those of one session.
+    pub async fn usage(
+        &self,
+        since_ms: i64,
+        session: Option<AgentSessionId>,
+    ) -> Result<UsageReport, String> {
+        let request = self
+            .http
+            .get(format!("{}/v1/usage", self.base))
+            .query(&[("by", "login")])
+            .query(&[("since", since_ms)])
+            .query(&session.map(|id| [("session", id.to_string())]));
+        self.ask("/spend", request, "/usage").await
+    }
+
+    /// `GET /v1/limits`: what is left of each login's limits.
+    pub async fn limits(&self) -> Result<Vec<LoginLimits>, String> {
+        let request = self.http.get(format!("{}/v1/limits", self.base));
+        self.ask("/spend", request, "/limits").await
     }
 
     /// `GET /v1/agent/rules`: the instruction files a turn in `cwd` loads.

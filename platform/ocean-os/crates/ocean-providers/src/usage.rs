@@ -144,6 +144,7 @@ mod tests {
             cost: None,
             failure: None,
             request_id: None,
+            limits: None,
         };
         let cost = list_cost(&request)?;
         let source = model_facts(provider, model).price.unwrap().source;

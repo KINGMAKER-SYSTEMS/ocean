@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use ocean_core::usage::{Asker, Login, ModelRequest, RequestFailure, Tokens};
+use ocean_core::usage::{Asker, LimitReading, Login, ModelRequest, RequestFailure, Tokens};
 use reqwest::header::HeaderMap;
 
 use crate::{
-    failure, now_ms, AssistantMessageEvent, AssistantMessageEventStream, Error, FailureClass,
-    Model, Result, StopReason, StreamOptions, Usage,
+    failure, limits, now_ms, AssistantMessageEvent, AssistantMessageEventStream, Error,
+    FailureClass, Model, Result, StopReason, StreamOptions, Usage,
 };
 
 /// Where the rows go.
@@ -56,14 +56,21 @@ tokio::task_local! {
 #[derive(Default)]
 struct Wire {
     tries: AtomicU32,
+    said: Mutex<Said>,
+}
+
+/// What the headers of the answers say.
+#[derive(Default)]
+struct Said {
     /// Of the last answer.
-    request_id: Mutex<Option<String>>,
+    request_id: Option<String>,
+    /// Of the last answer that had any.
+    limits: Option<LimitReading>,
 }
 
 impl Wire {
-    fn request_id(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        let id = self.request_id.lock();
-        id.unwrap_or_else(PoisonError::into_inner)
+    fn said(&self) -> std::sync::MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -77,7 +84,13 @@ pub(crate) fn answered(headers: &HeaderMap) {
     let id = ["request-id", "x-request-id"]
         .iter()
         .find_map(|name| headers.get(*name)?.to_str().ok());
-    let _ = WIRE.try_with(|wire| *wire.request_id() = id.map(str::to_owned));
+    let _ = WIRE.try_with(|wire| {
+        let mut said = wire.said();
+        said.request_id = id.map(str::to_owned);
+        if let Some(limits) = limits::read(headers) {
+            said.limits = Some(limits);
+        }
+    });
 }
 
 /// Send `request` and measure it, if `options` have a meter.
@@ -134,6 +147,7 @@ impl Reading {
             cost: None,
             failure: None,
             request_id: None,
+            limits: None,
         };
         Self {
             meter,
@@ -200,13 +214,14 @@ impl Reading {
         let Some(row) = self.row.take() else {
             return;
         };
-        let request_id = self.wire.request_id().take();
+        let Said { request_id, limits } = std::mem::take(&mut *self.wire.said());
         self.meter.sink.send(ModelRequest {
             tokens,
             total_ms: self.elapsed_ms(),
             tries: self.wire.tries.load(Relaxed),
             failure,
             request_id: request_id.and_then(|id| self.name(&id)),
+            limits,
             ..row
         });
     }

@@ -1,6 +1,8 @@
-//! The panel of `/context`, `/diff`, `/rules`, `/lsp` and `/mcp`: what the daemon
-//! knows about the session, its folder or the tool servers, to read and scroll
-//! through.
+//! The panel of `/context`, `/diff`, `/spend`, `/rules`, `/lsp` and `/mcp`: what the
+//! daemon knows about the session, its folder, the use of the models or the tool
+//! servers, to read and scroll through.
+
+pub mod spend;
 
 use std::{
     path::{Path, PathBuf},
@@ -38,6 +40,7 @@ const WHEEL_ROWS: usize = 3;
 pub enum Topic {
     Context,
     Changes,
+    Spend,
     Rules,
     LanguageServers,
     ToolServers,
@@ -48,6 +51,7 @@ impl Topic {
         match self {
             Self::Context => "CONTEXT",
             Self::Changes => "CHANGES",
+            Self::Spend => "SPEND",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
             Self::ToolServers => "TOOL SERVERS",
@@ -66,6 +70,7 @@ impl Topic {
 pub enum Answer {
     Context(Option<ContextBreakdown>),
     Changes(Changes),
+    Spend(Box<spend::Spend>),
     Rules(Vec<RulesFile>),
     LanguageServers(Vec<LspServer>),
     /// What `ocean mcp` says.
@@ -232,6 +237,7 @@ impl Panel {
                 Answer::Context(Some(context)) => page.context(context),
                 Answer::Context(None) => page.say(NOT_MEASURED, theme::COMMENT),
                 Answer::Changes(changes) => page.changes(changes, &self.home),
+                Answer::Spend(spend) => page.spend(spend),
                 Answer::Rules(files) => page.rules(files, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
                 Answer::ToolServers(said) => {

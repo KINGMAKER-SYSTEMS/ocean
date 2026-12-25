@@ -1,5 +1,5 @@
-//! `usage.db`: a row for each request to a model, and what the requests of each day
-//! add up to.
+//! `usage.db`: a row for each request to a model, what the requests of each day add
+//! up to, and the last numbers that the providers gave for the limits of a login.
 //!
 //! It is a file of its own, so that no turn waits for it and nothing in `rooms.db`
 //! does. The rows go after [`KEEP_ROWS_DAYS`], the sums stay.
@@ -11,6 +11,8 @@ use ocean_core::usage::ModelRequest;
 use rusqlite::{named_params, Connection};
 
 use crate::{enforce_owner_only_db_mode, refuse_newer, BUSY_TIMEOUT};
+
+pub use read::{LoginReadings, UsageReader};
 
 /// The number of `usage.db`. Raise it only when an older Ocean cannot use the
 /// file: that Ocean then leaves it alone.
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_at ON requests (at_ms);
+CREATE INDEX IF NOT EXISTS requests_session ON requests (session, at_ms);
 CREATE TABLE IF NOT EXISTS days (
     day TEXT NOT NULL,
     provider TEXT NOT NULL,
@@ -74,7 +77,29 @@ CREATE TABLE IF NOT EXISTS days (
     nano_usd INTEGER NOT NULL,
     PRIMARY KEY (day, provider, model, login, pays, client, purpose)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS limits (
+    provider TEXT NOT NULL,
+    login TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value REAL NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, login, name)
+) WITHOUT ROWID;
 ";
+
+/// What one row of `requests` adds to a sum, in the order of `days`.
+macro_rules! counts {
+    () => {
+        "1 AS requests, failure IS NOT NULL AS failed, fresh IS NULL AS unknown_tokens,
+        nano_usd IS NULL AS unknown_cost, ifnull(fresh, 0) AS fresh,
+        ifnull(cached, 0) AS cached, ifnull(written, 0) AS written,
+        ifnull(output, 0) AS output, ifnull(reasoning, 0) AS reasoning, total_ms,
+        ifnull(nano_usd, 0) AS nano_usd"
+    };
+}
+
+// After the macro, which it uses.
+mod read;
 
 const ADD_ROW: &str = "
 INSERT INTO requests (
@@ -89,14 +114,14 @@ INSERT INTO requests (
 )";
 
 /// Adds the row that [`ADD_ROW`] has just saved to the sums of its day, in UTC.
-const ADD_TO_DAY: &str = "
+const ADD_TO_DAY: &str = concat!(
+    "
 INSERT INTO days
 SELECT
     date(at_ms / 1000, 'unixepoch'), provider, model, ifnull(login, ''),
-    ifnull(pays, ''), ifnull(client, ''), purpose, 1, failure IS NOT NULL,
-    fresh IS NULL, nano_usd IS NULL, ifnull(fresh, 0), ifnull(cached, 0),
-    ifnull(written, 0), ifnull(output, 0), ifnull(reasoning, 0), total_ms,
-    ifnull(nano_usd, 0)
+    ifnull(pays, ''), ifnull(client, ''), purpose, ",
+    counts!(),
+    "
 FROM requests WHERE id = last_insert_rowid()
 ON CONFLICT DO UPDATE SET
     requests = requests + 1,
@@ -109,7 +134,19 @@ ON CONFLICT DO UPDATE SET
     output = output + excluded.output,
     reasoning = reasoning + excluded.reasoning,
     total_ms = total_ms + excluded.total_ms,
-    nano_usd = nano_usd + excluded.nano_usd";
+    nano_usd = nano_usd + excluded.nano_usd"
+);
+
+/// Requests end in another order than their answers came.
+const SET_LIMIT: &str = "
+INSERT INTO limits VALUES (:provider, ifnull(:login, ''), :name, :value, :at_ms)
+ON CONFLICT DO UPDATE SET value = excluded.value, at_ms = excluded.at_ms
+WHERE excluded.at_ms >= at_ms";
+
+/// The rows from this moment on are all kept.
+fn oldest_row_ms(now_ms: i64) -> i64 {
+    (now_ms.div_euclid(DAY_MS) - KEEP_ROWS_DAYS) * DAY_MS
+}
 
 pub struct UsageDatabase {
     conn: Connection,
@@ -143,6 +180,7 @@ impl UsageDatabase {
         {
             let mut add_row = work.prepare_cached(ADD_ROW)?;
             let mut add_to_day = work.prepare_cached(ADD_TO_DAY)?;
+            let mut set_limit = work.prepare_cached(SET_LIMIT)?;
             for request in requests {
                 let ModelRequest {
                     asker,
@@ -182,10 +220,22 @@ impl UsageDatabase {
                     ":request_id": request.request_id,
                 })?;
                 add_to_day.execute([])?;
+                if let Some(limits) = &request.limits {
+                    for (name, value) in &limits.numbers {
+                        set_limit.execute(named_params! {
+                            ":provider": login.provider,
+                            ":login": login.label,
+                            ":name": name,
+                            ":value": value,
+                            ":at_ms": limits.at_ms,
+                        })?;
+                    }
+                }
             }
             if self.cleaned_on != Some(today) {
-                let oldest = (today - KEEP_ROWS_DAYS) * DAY_MS;
-                work.execute("DELETE FROM requests WHERE at_ms < ?1", [oldest])?;
+                let oldest = [oldest_row_ms(now_ms)];
+                work.execute("DELETE FROM requests WHERE at_ms < ?1", oldest)?;
+                work.execute("DELETE FROM limits WHERE at_ms < ?1", oldest)?;
             }
         }
         work.commit()?;
@@ -201,9 +251,9 @@ mod tests {
     use rusqlite::types::Value;
 
     /// 2026-12-25 12:00 UTC.
-    const NOON: i64 = 1_798_200_000_000;
+    pub(super) const NOON: i64 = 1_798_200_000_000;
 
-    fn answered(at_ms: i64) -> ModelRequest {
+    pub(super) fn answered(at_ms: i64) -> ModelRequest {
         ModelRequest {
             at_ms,
             asker: Asker {
@@ -236,10 +286,11 @@ mod tests {
             }),
             failure: None,
             request_id: Some("req_1".into()),
+            limits: None,
         }
     }
 
-    fn refused(at_ms: i64) -> ModelRequest {
+    pub(super) fn refused(at_ms: i64) -> ModelRequest {
         ModelRequest {
             tokens: None,
             first_token_ms: None,

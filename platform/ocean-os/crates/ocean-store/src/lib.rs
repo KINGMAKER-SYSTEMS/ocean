@@ -128,7 +128,7 @@ pub use room_retirement::{
 pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
 };
-pub use usage::{UsageDatabase, USAGE_SCHEMA_VERSION};
+pub use usage::{LoginReadings, UsageDatabase, UsageReader, USAGE_SCHEMA_VERSION};
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///

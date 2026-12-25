@@ -1,6 +1,8 @@
 //! What one request to a model leaves behind: who asked, how long it took, what it
 //! used and cost. Numbers and names only, never the text of a request or a key.
 
+use serde::{Deserialize, Serialize};
+
 /// One request to a model, which can have been sent several times.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRequest {
@@ -25,6 +27,17 @@ pub struct ModelRequest {
     pub failure: Option<RequestFailure>,
     /// The provider's own name for it.
     pub request_id: Option<String>,
+    /// What the answer said about the limits of the login, if it said anything.
+    pub limits: Option<LimitReading>,
+}
+
+/// The limit headers of one answer: their names and their numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitReading {
+    /// When the answer came, in Unix milliseconds.
+    pub at_ms: i64,
+    /// A reset is a Unix time in seconds, however the provider writes it.
+    pub numbers: Vec<(String, f64)>,
 }
 
 /// Who sends a request, and what for.
@@ -121,7 +134,7 @@ impl Pays {
 }
 
 /// The tokens of a request. No token is in two of the first four counts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     /// Prompt tokens that no cache had a part in.
     pub fresh: u64,

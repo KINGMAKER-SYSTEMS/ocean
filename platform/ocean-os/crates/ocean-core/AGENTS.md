@@ -56,7 +56,7 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   older daemon leaves it out.
 - `src/usage.rs` is what one request to a model leaves behind. `None` there means
   unknown, never zero, and no field may hold text of a request, a key or an account
-  name.
+  name. `src/usage_answers.rs` is what `GET /v1/usage` and `GET /v1/limits` answer.
 - `PermissionMode` wire names are stable (`manual`, `automatic`, `skip_all`);
   clients display daemon-reported saved/effective settings rather than deriving
   policy locally.

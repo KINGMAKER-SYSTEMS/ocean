@@ -446,7 +446,7 @@ pub enum Action {
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
     },
-    /// `/context`, `/diff`, `/rules` or `/lsp` — open the read-only panel and
+    /// `/context`, `/diff`, `/spend`, `/rules` or `/lsp` — open the read-only panel and
     /// ask the daemon what it shows.
     Inspect(inspect::Topic),
     /// `/mcp [command]` — run it as `ocean mcp` would, and show in the panel what

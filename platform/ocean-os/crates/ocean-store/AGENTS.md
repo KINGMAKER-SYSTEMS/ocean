@@ -55,7 +55,9 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
 - `src/usage.rs` owns `usage.db`, a file of its own: `requests` has a row for each
   request to a model and keeps it for 90 days, `days` has their sums per UTC day for
   good. Both change in one transaction. NULL in a row means unknown; `days` counts
-  such rows in `unknown_tokens` and `unknown_cost`. Verify with
+  such rows in `unknown_tokens` and `unknown_cost`. `limits` has the last number of
+  each limit header per login. `src/usage/read.rs` answers from a connection of its own
+  that cannot write. Verify with
   `cargo test --locked -p ocean-store --lib usage`.
 - `src/database_version.rs` owns `user_version` of `rooms.db`. Raise
   `SCHEMA_VERSION` only when an older Ocean cannot read the data, because that

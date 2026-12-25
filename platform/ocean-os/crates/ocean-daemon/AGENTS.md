@@ -521,6 +521,12 @@ target.
   `ocean_core::usage::Purpose`. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon usage` and
   `--test usage_rows`.
+- `usage/routes.rs` serves `GET /v1/usage` and `GET /v1/limits`; raise `usage::LEVEL`
+  (`usage_rows` in `/health`) when a client has to know that they answer more. The
+  door keeps both closed to connected devices. `usage/programs.rs` asks `agy` and
+  `grok` what is left of their plans: only when a client asks for the limits, at most
+  every five minutes, for 15 seconds at most, and without passing on what they print.
+  A test uses a stand-in, never the real program.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

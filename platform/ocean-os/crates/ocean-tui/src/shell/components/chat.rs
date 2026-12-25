@@ -3574,6 +3574,7 @@ impl ChatComponent {
             "/rewind" => Some(Action::Rewind(RewindAction::Open)),
             "/context" => Some(Action::Inspect(Topic::Context)),
             "/diff" => Some(Action::Inspect(Topic::Changes)),
+            "/spend" => Some(Action::Inspect(Topic::Spend)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/mcp" => Some(Action::Mcp(args.to_string())),

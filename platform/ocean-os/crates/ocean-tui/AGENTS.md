@@ -357,13 +357,17 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   that is no longer open is dropped. A typed goal goes into the prompt history,
   so ↑ brings back one the daemon refused. Verify
   `cargo test --locked -p ocean-tui goal`.
-- `/context`, `/diff`, `/rules` and `/lsp` open one read-only panel
+- `/context`, `/diff`, `/spend`, `/rules` and `/lsp` open one read-only panel
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
   panel is dropped. A number that the provider did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/spend` (`src/shell/inspect/spend.rs`) answers twice: the sums at once, and the
+  limits when the daemon has asked the programs that know them. "Today" begins at
+  midnight here, so this client says when. What is not known is shown as `no price`
+  or `unknown`, never as zero. Verify `cargo test --locked -p ocean-tui spend`.
 - `/mcp [command]` runs `ocean_cli::typed_mcp`, so it does what `ocean mcp` does,
   and shows its text in the same panel. A command goes on when the panel is
   closed, and its last line is also a notice. Add a command there, not here.

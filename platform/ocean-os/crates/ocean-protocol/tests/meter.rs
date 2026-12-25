@@ -7,8 +7,8 @@ use futures::StreamExt;
 use ocean_core::usage::{Asker, Login, ModelRequest, Purpose, Tokens};
 use ocean_protocol::retry::RetryConfig;
 use ocean_protocol::{
-    now_ms, stream_simple, AssistantMessageEvent, Context, Message, Meter, MeterSink, Model,
-    StreamOptions,
+    limit_windows, now_ms, stream_simple, AssistantMessageEvent, Context, Message, Meter,
+    MeterSink, Model, StreamOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -218,6 +218,7 @@ async fn a_reply_leaves_one_row_with_what_it_used() {
         let row = only(&rows, &route.model.api);
         assert_eq!(row.tokens, Some(route.used), "{}", route.model.api);
         assert_eq!((row.tries, &row.failure), (1, &None));
+        assert_eq!(row.limits, None);
         let named = route.model.api != "ocean-hub";
         assert_eq!(row.request_id.as_deref(), named.then_some("req_2"));
         assert_eq!((&row.api, &row.model), (&route.model.api, &route.model.id));
@@ -246,6 +247,36 @@ async fn a_refusal_that_passes_is_a_try_of_the_same_row() {
         let row = only(&rows, &route.model.api);
         assert_eq!((row.tries, &row.failure), (2, &None));
         assert_eq!(row.request_id.as_deref(), Some("req_2"));
+    }
+}
+
+/// A refusal says how full the windows are, and the reply after it says less.
+#[tokio::test]
+async fn the_limits_that_an_answer_names_are_in_its_row() {
+    const LIMITS: &str = "x-codex-primary-used-percent: 40\r\nx-codex-plan-type: pro\r\n\
+        x-codex-primary-reset-at: 1798203600\r\nx-codex-primary-window-minutes: 300";
+    for route in routes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (options, rows) = options(&address);
+        let body = format!("{}{}", route.begin, route.end);
+        let before = now_ms();
+        let server = async {
+            answer(&listener, &format!("503 Busy\r\n{LIMITS}"), "{}").await;
+            answer(&listener, STREAM, &body).await;
+        };
+        let both = async { tokio::join!(server, read(&route.model, &options)).1 };
+        assert!(tokio::time::timeout(LIMIT, both).await.unwrap());
+
+        let limits = only(&rows, &route.model.api).limits.expect("limits");
+        assert_eq!(limits.numbers.len(), 3, "{limits:?}");
+        assert!((before..=now_ms()).contains(&limits.at_ms));
+        let windows = limit_windows(&limits);
+        let [window] = &windows[..] else {
+            panic!("{windows:?}");
+        };
+        assert_eq!((window.name.as_str(), window.used_percent), ("5h", 40.0));
+        assert_eq!(window.resets_at_ms, Some(1_798_203_600_000));
     }
 }
 

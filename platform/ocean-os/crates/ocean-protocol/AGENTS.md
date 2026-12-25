@@ -98,6 +98,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   a request and no key: a code or request id of the provider is kept only when it
   is one short word without the key. A sink must not wait. Verify with
   `cargo test --locked -p ocean-protocol --test meter`.
+- `limits.rs` puts the limit headers of an answer into its row, as names and numbers
+  only, and says what they mean when somebody asks. A window needs its share and its
+  reset from the same answer; anything missing or odd is no reading. The names of the
+  headers have their source at the top of the file. Verify with
+  `cargo test --locked -p ocean-protocol --lib limits`.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and

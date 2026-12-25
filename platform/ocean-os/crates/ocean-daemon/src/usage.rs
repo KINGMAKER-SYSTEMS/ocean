@@ -1,4 +1,5 @@
-//! Saves a row for each request to a model in `usage.db`.
+//! Saves a row for each request to a model in `usage.db`, and answers what they add up
+//! to and what is left of each login's limits.
 //!
 //! One thread writes, several times a second. Whoever sends a request puts its row in
 //! a queue and goes on: a full queue or a disk that takes no row costs that row, never
@@ -15,6 +16,9 @@ use ocean_protocol::MeterSink;
 use ocean_store::UsageDatabase;
 use tokio::sync::oneshot;
 
+/// The level of this in `/health` (`usage_rows`): `1` when `GET /v1/usage` and
+/// `GET /v1/limits` answer.
+pub(crate) const LEVEL: u32 = 1;
 const FILE_NAME: &str = "usage.db";
 /// How many rows wait at most.
 const QUEUE: usize = 4_096;
@@ -168,6 +172,10 @@ impl Writer {
         database.save(rows, ocean_protocol::now_ms())
     }
 }
+
+mod programs;
+mod routes;
+pub(crate) use routes::{limits, usage};
 
 #[cfg(test)]
 mod tests;

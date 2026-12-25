@@ -991,6 +991,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
         .merge(room_routes())
+        .route("/v1/usage", get(usage::usage))
+        .route("/v1/limits", get(usage::limits))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
@@ -2277,6 +2279,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/rooms/persistent/{key}/read-cursor",
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
+        "GET /v1/usage",
+        "GET /v1/limits",
         "GET /v1/sessions",
         "GET /v1/sessions/{id}",
         "POST /v1/sessions/{id}/compact",
@@ -2492,6 +2496,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/rooms/persistent/{key}/read-cursor",
             "PATCH /v1/rooms/persistent/{key}/read-cursor",
             "POST /v1/rooms/persistent/{key}/outbox/retry",
+            "GET /v1/usage",
+            "GET /v1/limits",
             "GET /v1/sessions",
             "GET /v1/sessions/{id}",
             "POST /v1/sessions/{id}/compact",
@@ -2654,6 +2660,9 @@ struct HealthEnvelope {
     /// `delete_guard`.
     #[serde(default)]
     problems: Vec<String>,
+    /// See [`usage::LEVEL`].
+    #[serde(default)]
+    usage_rows: u32,
     /// Requests to a model whose row is not in `usage.db`; `0` when healthy.
     #[serde(default)]
     usage_rows_lost: u64,
@@ -2771,6 +2780,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
             .into_iter()
             .chain(usage::problem())
             .collect(),
+        usage_rows: usage::LEVEL,
         usage_rows_lost: usage::rows_lost(),
         settings_problems: state.runtime.settings_problems(),
         web_app: state.door.has_app(),
@@ -35484,7 +35494,7 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 199 = 158 (through local background Ollama preloading, #1026) plus
+        // 201 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, the six changes of one, the owner's device action, the
@@ -35492,10 +35502,11 @@ esac
         // session_inspect, the tool server list with the six routes that
         // reload, test and sign in to tool servers, GET /v1/host-sessions, the
         // list of running turns with the route that takes an entry off it, the
-        // two message reads, the two message cancels and the two undo routes.
+        // two message reads, the two message cancels, the two undo routes, and
+        // the usage of the models with what is left of the limits.
         assert_eq!(
             banner.len(),
-            199,
+            201,
             "route baseline changed; review the manifest"
         );
 

@@ -59,6 +59,20 @@ async fn a_turn_leaves_a_row_and_goes_on_without_a_place_for_it() {
     let health = harness.get("/health").await;
     assert_eq!(health["problems"], json!([]));
     assert_eq!(health["usage_rows_lost"], 0);
+    assert_eq!(health["usage_rows"], 1);
+    let chat = turn["session_id"].as_str().unwrap();
+    let usage = harness
+        .get(&format!("/v1/usage?by=session&session={chat}"))
+        .await;
+    let usage = &usage["usage"];
+    assert_eq!(usage["groups"].as_array().unwrap().len(), 1, "{usage}");
+    assert_eq!(usage["groups"][0]["session"], chat);
+    let requests = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("SELECT count(*) FROM requests", [], |row| row.get(0))
+        .unwrap();
+    let requests: i64 = requests;
+    assert_eq!(usage["total"]["requests"], requests);
 
     env.daemon.kill();
     for name in ["usage.db", "usage.db-wal", "usage.db-shm"] {

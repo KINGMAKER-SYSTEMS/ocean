@@ -403,9 +403,50 @@ No turn waits for this file. When it cannot be written, turns go on, `problems` 
 `/health` has `usage-not-saved`, and `usage_rows_lost` counts the rows that are
 missing. The daemon log has the reason. It is not in the [copies](#copies) yet.
 
+`/spend` in the terminal shows what this chat, today and the last seven days used,
+the cost for each login, and what is left of the limits. Two routes answer the same
+for other programs. They need `usage_rows` of `1` or more in `/health`.
+
 ```bash
-sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT model, pays, sum(requests),
-  sum(nano_usd) / 1e9 AS dollars FROM days GROUP BY 1, 2 ORDER BY 4 DESC"
+# by=model (the default), login, client or session; since in Unix milliseconds;
+# session=<id> for one chat
+curl -fsS "http://127.0.0.1:4780/v1/usage?by=login&since=1798156800000"
+curl -fsS http://127.0.0.1:4780/v1/limits
+```
+
+`/v1/usage` has a `total` and up to 1,000 `groups`, the most expensive ones first;
+`left_out` counts the others. `tokens` and `nano_usd` are null when no request of the
+group said it, and `unknown_tokens` and `unknown_cost` count the requests that are
+missing in them. `since_ms` says where the sums begin. For a time from which rows are
+gone, that is the start of its day in UTC. Chats are only in the rows, so their sums
+go back 90 days at most.
+
+A [connected device](OCEAN_RUNTIME_OPERATOR_GUIDE.md#connected-devices) gets neither route.
+
+### What is left of a limit
+
+`/v1/limits` lists each login whose last answers name a window that is still open, with
+all such windows: the share used, the reset, its length, and when the provider said
+so (`read_at_ms`). Ocean sends no request of its own for this. It reads:
+
+| Login | Where the numbers come from |
+|---|---|
+| Claude and Anthropic | The headers `anthropic-ratelimit-*` of each answer. A plan has windows such as `5h` and `7d` |
+| ChatGPT plan | The headers `x-codex-primary-*` and `x-codex-secondary-*` of each answer |
+| OpenAI and others with an API key | The headers `x-ratelimit-*` of each answer |
+| Antigravity and Grok | `agy usage --json` and `grok usage --json`, when a client asks for the limits, at most every five minutes and for 15 seconds at most |
+
+So a login that has not answered lately has an old reading or none, and use outside
+Ocean shows with its next answer. A window is gone after its reset, because nobody has
+said yet how the next one is used. A header that is missing or that Ocean does not
+understand is no reading. `problem` says why a program gave none.
+
+The table `limits` in `usage.db` has the name and the number of every limit header
+that arrived last, also of those that Ocean does not use:
+
+```bash
+sqlite3 -readonly ~/.config/ocean-rs/usage.db "SELECT provider, login, name, value,
+  datetime(at_ms / 1000, 'unixepoch') FROM limits"
 ```
 
 ## Permissions
