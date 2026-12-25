@@ -41,7 +41,7 @@ use super::{
     list::{write_private, LIFE},
     routes::fields,
     tailnet::{Computer, Problem, Tailnet},
-    web::Web,
+    web::{self, Web},
     DeviceCaller, Devices, Standing,
 };
 use crate::{
@@ -136,7 +136,7 @@ pub(crate) struct Door {
     /// The folder of this one Ocean. All that the user runs share the state
     /// folder, but only the one that was told to may open the door.
     config_dir: PathBuf,
-    /// Where the web app is. Without it a device finds only the Connect page.
+    /// The folder of a web app that takes the place of the one in this program.
     web_dir: Option<PathBuf>,
     tailnet: Arc<dyn Tailnet>,
     /// Held while the door is opened or closed, so one change follows another.
@@ -181,6 +181,12 @@ impl Door {
             change: tokio::sync::Mutex::default(),
             now: Mutex::default(),
         }
+    }
+
+    /// Whether this Ocean has the web app. Without it a device finds only the
+    /// Connect page.
+    pub(crate) fn has_app(&self) -> bool {
+        web::has_app(self.web_dir.as_deref())
     }
 
     /// Whether devices can come in, and where.

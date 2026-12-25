@@ -2580,6 +2580,9 @@ struct HealthEnvelope {
     /// it names a section and a line, never what the file says.
     #[serde(default)]
     settings_problems: Vec<ocean_agent::SettingsProblem>,
+    /// Whether this Ocean has the web app for connected devices. Additive.
+    #[serde(default)]
+    web_app: bool,
 }
 
 /// The additive `tts` object of `GET /health`. `provider` is the first usable
@@ -2685,6 +2688,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
         problems: copies::problems(),
         settings_problems: state.runtime.settings_problems(),
+        web_app: state.door.has_app(),
     })
 }
 

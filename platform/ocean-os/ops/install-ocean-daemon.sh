@@ -197,9 +197,11 @@ trap 'exit 143' TERM
 STAGE="$(mktemp -d "$LIBEXEC/.install.XXXXXX")"
 
 echo "==> building ocean-daemon $EXPECTED_REV (release, legacy-chromium, locked)"
-# Keep the existing interim production browser configuration. Explicit target-dir
-# prevents inherited CARGO_TARGET_DIR from selecting a stale binary.
-( cd "$REPO" && OCEAN_BUILD_REVISION="$SOURCE_SHA" cargo build --locked -p ocean-daemon --release --features legacy-chromium --target-dir "$REPO/target" )
+(
+  source "$UPDATE_HELPER_SRC"
+  log() { echo "==> $*" >&2; }
+  build_daemon "$REPO" "$SOURCE_SHA" "$STAGE/web-app"
+)
 BUILT_SHA="$(git -C "$REPO" rev-parse HEAD)"
 BUILT_STATUS="$(git -C "$REPO" status --porcelain)"
 if [[ "$SOURCE_SHA" != "$BUILT_SHA" ]] || [[ -n "$BUILT_STATUS" ]]; then

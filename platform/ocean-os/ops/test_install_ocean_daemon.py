@@ -18,6 +18,7 @@ SOURCE = Path(__file__).with_name("install-ocean-daemon.sh")
 NEW_SHA = "1" * 40
 NEW_REV = NEW_SHA[:12]
 OLD_REV = "2" * 12
+HELPER = SOURCE.parent.parent / "packaging/npm/ocean-daemon-update-common.sh"
 LABEL = "dev.risingtides.ocean-daemon"
 UPDATE_LABEL = "dev.risingtides.ocean-daemon-update"
 
@@ -68,7 +69,8 @@ elif name == "cargo":
     state["built"] = True
     target = pathlib.Path(args[args.index("--target-dir") + 1]) / "release/ocean-daemon"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b"#!/bin/sh\nexit 0\n")
+    app = b"# app\n" if "OCEAN_WEB_BUNDLE" in os.environ else b""
+    target.write_bytes(b"#!/bin/sh\nexit 0\n" + app)
     target.chmod(0o755)
     end()
 elif name == "launchctl":
@@ -192,7 +194,7 @@ class InstallerFixture(unittest.TestCase):
             "#!/bin/sh\n# candidate updater script\n")
         self.helper = self.repo / "packaging/npm/ocean-daemon-update-common.sh"
         self.helper.parent.mkdir(parents=True)
-        self.helper.write_text("# candidate updater helper\n")
+        self.helper.write_bytes(HELPER.read_bytes())
         self.libexec = self.fixture_home / ".local/libexec/ocean-daemon"
         self.libexec.mkdir(parents=True)
         self.old_binary = self.libexec / f"ocean-daemon-{OLD_REV}"
@@ -275,6 +277,21 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(cargo[1:], ["build", "--locked", "-p", "ocean-daemon", "--release",
                                   "--features", "legacy-chromium", "--target-dir", str(self.repo / "target")])
         self.assertEqual(self.plist.read_text(), f"<plist>{self.fixture_home}</plist>\n")
+
+    def test_the_web_app_goes_into_the_daemon_if_it_can_be_built(self):
+        script = self.repo / "packaging/build-web-bundle.sh"
+        installed = self.libexec / f"ocean-daemon-{NEW_SHA}"
+        for commands, app in (("exit 3", False), ('mkdir "$1"; exit 1', False), ('mkdir "$1"', True)):
+            with self.subTest(commands=commands):
+                script.write_text(f"#!/bin/bash\n{commands}\n")
+                script.chmod(0o755)
+                installed.unlink(missing_ok=True)
+                self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
+                result = self.run_install()
+                self.assertEqual(result.returncode, 0, self.last_output)
+                self.assertEqual(b"# app" in installed.read_bytes(), app)
+                self.assertEqual("building the daemon without the web app" in self.last_output, not app)
+                self.assertEqual(list(self.libexec.glob(".install.*")), [])
 
     def test_prepublication_failures_leave_prior_installation_untouched(self):
         for scenario, code in (("fetch_failure", 12), ("old_main", 64), ("dirty", 64),

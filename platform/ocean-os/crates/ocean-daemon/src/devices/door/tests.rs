@@ -740,7 +740,11 @@ async fn no_other_page_asks_in_the_name_of_a_device() {
 #[tokio::test]
 async fn whoever_passes_the_first_check_gets_the_web_app_and_no_data() {
     let mut ocean = Ocean::new();
+    let health = async |ocean: &Ocean| ocean.owner("GET /health", json!({})).await.1;
+    assert_eq!(health(&ocean).await["web_app"], false);
     write_app(ocean.folder.path());
+    // Before the door is open, so that nobody gets a code for nothing.
+    assert_eq!(health(&ocean).await["web_app"], true);
     let (_, answer) = ocean.access(true).await;
     assert_eq!(answer["web_app"], true);
     ocean.restart().await;

@@ -20,6 +20,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
   digest changes, missing packages, link refusal and file limits without
   provider requests or real credentials. The probe
   has read-only permissions and never publishes. This probe is separate from routine CI and Mac package validation.
+  Both packaging jobs first build the web app and put it inside the daemon.
+  `test-release-workflow.py` fails for a release without it.
   The publish job has no source checkout: its first shell starts at the existing
   workspace root, verifies the artifact digest, then creates the component
   staging directory used by subsequent steps.

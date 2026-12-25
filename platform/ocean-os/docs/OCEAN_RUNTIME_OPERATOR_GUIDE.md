@@ -640,6 +640,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   [Copies](OPERATIONS.md#when-a-copy-fails). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml).
 - `clients` is the level of client names the daemon knows (`1`: `agentsworld-chat`, `agentsworld-thread` and `agentsworld-wake`).
+- `web_app` is true if this Ocean has the web app for connected devices.
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 
@@ -1303,11 +1304,16 @@ If the computer is signed in by tag, everyone in the network may try a code, and
 you see who asks. The door keeps other computers out. It does not keep out the
 programs on this one, which can use port 4780 anyway.
 
-The door serves the Ocean web app itself, at `https://<address>:4783/`. So far Ocean
-does not come with the app's files. `OCEAN_WEB_DIR` names the folder that
-`trunk build --release` makes in `apps/ocean-surface` (`dist`). Ocean reads it when the
-door opens, so after a new build turn access off and on again. Without the files
-`web_app` is false: devices can connect, but there is no app to open.
+The door serves the Ocean web app itself, at `https://<address>:4783/`. The app is
+inside the program `ocean-daemon`, so both always have the same version. `web_app` in
+`GET /health` says whether it is there. A released Ocean has it, and one that was built
+from source if the computer had Trunk ([how](../ops/README.md#the-web-app-inside-the-daemon)).
+Without it devices can connect, but there is no app to open.
+
+To work on the app, let `OCEAN_WEB_DIR` name the folder that `trunk build --release`
+makes in `apps/ocean-surface` (`dist`). Ocean then takes that one. It reads the folder
+when the door opens, so after a new build turn access off and on again. If anything in
+the folder does not belong to an app, Ocean serves none of it and its log says why.
 
 These files are public code, and everyone who gets to the door gets them, connected
 or not. The browser runs only Ocean's own scripts in them, and tells no other site the

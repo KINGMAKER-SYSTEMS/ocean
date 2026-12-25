@@ -128,6 +128,31 @@ sys.exit(1)
 PY_IDLE
 }
 
+# Only for the source installers: build the daemon of revision $2 in the component
+# folder $1. The web app goes inside, by way of the folder $3, if it can be built,
+# and only then is that folder there afterwards. Nothing that is wrong with the web
+# app may keep a new daemon away.
+build_daemon() (
+  local web="$3" status=0
+  cd "$1" || exit
+  daemon() {
+    OCEAN_BUILD_REVISION="$1" cargo build --locked -p ocean-daemon --release \
+      --features legacy-chromium --target-dir "$PWD/target"
+  }
+  rm -rf "$web"
+  timeout 3600 packaging/build-web-bundle.sh "$web" || status=$?
+  case "$status" in
+    0)
+      if OCEAN_WEB_BUNDLE="$web" daemon "$2"; then exit 0; fi
+      log "building the daemon again without the web app: the build with it failed" ;;
+    3) log "building the daemon without the web app: trunk or its Rust target is missing" ;;
+    *) log "building the daemon without the web app: the build of the app failed ($status)" ;;
+  esac
+  rm -rf "$web"
+  unset OCEAN_WEB_BUNDLE
+  daemon "$2"
+)
+
 publish_artifact() {
   local source="$1" dest="$2" temporary
   if [[ ! -e "$dest" ]]; then
