@@ -26,6 +26,7 @@ PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE_DIR="$LIBEXEC/update"
 STATUS="$STATE_DIR/state.json"
 PENDING="$STATE_DIR/pending"
+WEB="$STATE_DIR/web-app"
 LOG="$STATE_DIR/log"
 # The SAME lock ops/install-ocean-daemon.sh holds. Both entry points promote,
 # restart, roll back and retire the same `current` selection, so they must be
@@ -79,11 +80,13 @@ log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" | tee -a "$LOG" >
 
 # Every terminal outcome is recorded so operators can read what happened
 # without the log: `installed_sha`, `target_sha`, `result` and `reason`.
+# `web_app` says whether the last build has the web app inside.
+WEB_APP=""
 record() {
   local result="$1" reason="$2" installed="${3:-}" target="${4:-}"
-  python3 - "$STATUS" "$result" "$reason" "$installed" "$target" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" <<'PY'
+  python3 - "$STATUS" "$result" "$reason" "$installed" "$target" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$WEB_APP" <<'PY'
 import json, pathlib, sys, tempfile
-status, result, reason, installed, target, now = sys.argv[1:]
+status, result, reason, installed, target, now, web_app = sys.argv[1:]
 path = pathlib.Path(status)
 previous = {}
 try:
@@ -101,6 +104,7 @@ state = {
     "installed_rev": installed[:12],
     "target_rev": target[:12],
     "updated_at": now if result in {"installed", "recovered"} else previous.get("updated_at"),
+    "web_app": web_app == "true" if web_app else previous.get("web_app", False),
 }
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
     tmp = pathlib.Path(handle.name)
@@ -139,7 +143,9 @@ endpoint_matches() {
   remaining=$((deadline - SECONDS))
   (( remaining > 0 )) || return 1
   (( remaining <= 3 )) || remaining=3
-  # Readiness can return HTTP 200 with ok=false. Keep response bodies out of logs.
+  # Readiness can return HTTP 200 with ok=false. Only a limit that a provider set for
+  # the login says when it is over (ready_again_at): that is no fault of the build, and
+  # no build can end it. Keep response bodies out of logs.
   curl -fsS -m "$remaining" "http://$BIND/$endpoint" 2>/dev/null |
     python3 -c '
 import json, sys
@@ -147,7 +153,8 @@ try:
     body = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
-valid = isinstance(body, dict) and body.get("ok") is True and body.get("rev") == sys.argv[1]
+valid = isinstance(body, dict) and body.get("rev") == sys.argv[1] and (
+    body.get("ok") is True or isinstance(body.get("ready_again_at"), int))
 sys.exit(0 if valid else 1)
 ' "$rev"
 }
@@ -354,6 +361,10 @@ if [[ -n "$HOLD" ]]; then
   # Only a dead daemon is restarted now, on the installed version.
   UNREACHABLE="$DEAD"
   dead || skip_target "$HOLD"
+elif [[ -x "$DEST_BIN" ]]; then
+  # A new build may differ, for example in the web app, but cannot replace this one.
+  log "==> $TARGET_REV is built already"
+  echo "$TARGET" > "$PENDING"
 else
 # --- 2. Build a release binary from main --------------------------------------
 BUILD_LOG="$STATE_DIR/build-$TARGET_REV.log"
@@ -387,13 +398,11 @@ if [[ -s "$PREP_CODE_FILE" ]]; then
 fi
 
 # Compile the prepared tree. Failures here are properties of the sha itself.
-build_prepared() (
-  set +e
-  cd "$REPO/platform/ocean-os" || exit 21
-  OCEAN_BUILD_REVISION="$TARGET" cargo build --locked -p ocean-daemon --release --features legacy-chromium --target-dir "$REPO/platform/ocean-os/target"
-)
 BUILD_STATUS=0
-build_prepared > "$BUILD_LOG" 2>&1 || BUILD_STATUS=$?
+build_daemon "$REPO/platform/ocean-os" "$TARGET" "$WEB" > "$BUILD_LOG" 2>&1 || BUILD_STATUS=$?
+WEB_APP=false
+[[ ! -d "$WEB" ]] || WEB_APP=true
+rm -rf "$WEB"
 if (( BUILD_STATUS != 0 )); then
   tail -n 30 "$BUILD_LOG" | sed 's/^/    /' | log
   mkdir -p "$STATE_DIR/rejected"; touch "$STATE_DIR/rejected/$TARGET"

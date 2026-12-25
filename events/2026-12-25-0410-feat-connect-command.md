@@ -1,0 +1,8 @@
+time:      [04:10] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/connect-command
+type:      [bug-report]
+area:      [infra]
+
+What two readers and one failed check found in `/connect` and the web app inside the daemon. The installer refused to install a commit a second time once Trunk was there, because the same commit gives another program with the app; it now replaces that program after the daemon stopped, puts it back if anything fails, and never replaces one by a build without the app. Ctrl+C and the time limit both end the web build with everything it started; before, each way to set a limit did only one of the two. `/connect` tells an Ocean that is too old from one without the app, and believes the door when it could not load the app. Esc ends only the code of its own window: `DELETE /v1/devices/codes` now needs the `ends_at` of the code. A new card takes no key before the keyboard rested for a second, because a held key repeats only after about half a second, and one held key could remove the last device and turn phone access off. A test of the undo record failed once on a Mac because a file vanished while the test read the project. Git starts a maintenance process in the background after each commit; the tests now turn that off and no longer read `.git` where they do not compare it. The missing file was not named in the log, so this cause is likely, not proven. Checked with the tests of the terminal, of connected devices, of the undo record and of both source installers.
+_________________________________________________________________________________

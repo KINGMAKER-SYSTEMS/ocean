@@ -630,22 +630,6 @@
           } catch (_) {}
         });
       } else if ('serviceWorker' in navigator) {
-        let reloading = false;
-        const hadController = !!navigator.serviceWorker.controller;
-
-        const reloadOnce = () => {
-          if (reloading) return;
-          reloading = true;
-          window.location.reload();
-        };
-
-        // A brand-new worker has taken control of this page → load the fresh
-        // shell. Guard against the first-ever install (no prior controller) so
-        // we don't reload on initial registration.
-        navigator.serviceWorker.addEventListener('controllerchange', () => {
-          if (hadController) reloadOnce();
-        });
-
         // Minimal in-app recovery affordance (OCEAN-122). If the SW already had
         // to serve the page once before we get here, a banner is harmless; this
         // only fires when the worker busts a corrupt cached wasm, which is rare.
@@ -674,13 +658,8 @@
           (document.body || document.documentElement).appendChild(bar);
         };
 
-        // Explicit signal from the activated worker (covers cases where
-        // controllerchange is suppressed, e.g. some PWA launch contexts).
         navigator.serviceWorker.addEventListener('message', (event) => {
-          if (!event.data) return;
-          if (event.data.type === 'SW_ACTIVATED' && hadController) {
-            reloadOnce();
-          } else if (event.data.type === 'SW_INTEGRITY_FAILURE') {
+          if (event.data?.type === 'SW_INTEGRITY_FAILURE') {
             // The SW busted a corrupt cached wasm and refetched a good copy. The
             // current page may still be running on the bad module, so prompt a
             // hard refresh rather than reloading out from under the user.
@@ -693,7 +672,8 @@
             .register('/sw.js')
             .then((reg) => {
               // Check for a new worker on load, and again whenever the tab
-              // regains focus, so a fresh deploy heals quickly.
+              // regains focus. It does not reload the page: the app does that
+              // for a new version, and only if nothing would be lost (update.rs).
               reg.update().catch(() => {});
               document.addEventListener('visibilitychange', () => {
                 if (document.visibilityState === 'visible') {

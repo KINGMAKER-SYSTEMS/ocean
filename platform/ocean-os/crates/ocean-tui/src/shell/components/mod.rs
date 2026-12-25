@@ -1,6 +1,7 @@
 mod approval;
 pub mod board;
 pub mod chat;
+mod denial;
 pub mod editor;
 pub mod file_tree;
 pub mod flow;

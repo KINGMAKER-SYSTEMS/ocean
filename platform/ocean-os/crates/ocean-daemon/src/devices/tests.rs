@@ -130,6 +130,33 @@ fn a_code_works_once_and_for_ten_minutes() {
     assert_eq!(refusal(ended), "code_ended");
 }
 
+/// Two windows can each make a code. This is how one learns that its own is over.
+#[test]
+fn the_end_of_a_code_tells_whether_it_is_still_the_open_one() {
+    let (_folder, devices) = fixture();
+    let open = || devices.overview().unwrap().code_ends_at;
+    assert_eq!(open(), None);
+    let (_, first) = devices.make_code(None).unwrap();
+    assert_eq!(open(), Some(first));
+    let (code, second) = devices.make_code(None).unwrap();
+    assert_ne!(first, second);
+    let knock = devices.knock(&code, ANA, HERE, "iPhone").unwrap();
+    assert_eq!(open(), Some(second), "a device waits");
+    devices
+        .connect(&knock.id, knock.number, "iPhone", false)
+        .unwrap();
+    assert_eq!(open(), None, "answered");
+    let (_, third) = devices.make_code(None).unwrap();
+    devices.cancel_code(second);
+    assert_eq!(open(), Some(third), "the code of another window");
+    devices.cancel_code(third);
+    assert_eq!(open(), None, "cancelled");
+
+    let (mut joining, now) = (Joining::default(), Instant::now());
+    joining.start(None, now);
+    assert_eq!(joining.ends_at(now + LIFETIME), None, "too late");
+}
+
 #[test]
 fn a_new_code_and_a_cancelled_one_end_the_code_before() {
     let mut joining = Joining::default();
@@ -138,7 +165,8 @@ fn a_new_code_and_a_cancelled_one_end_the_code_before() {
     let second = joining.start(None, now);
     let old = joining.knock(&first, ANA, HERE, "iPhone", now);
     assert_eq!(refusal(old), "wrong_code");
-    joining.cancel();
+    let ends_at = joining.ends_at(now).unwrap();
+    joining.cancel(ends_at, now);
     let cancelled = joining.knock(&second, ANA, HERE, "iPhone", now);
     assert_eq!(refusal(cancelled), "code_ended");
 }
@@ -270,17 +298,21 @@ fn the_first_answer_counts() {
 #[test]
 fn closing_the_code_window_ends_a_waiting_device_but_not_an_answer() {
     let (_folder, devices) = fixture();
+    let end_the_code = || {
+        let open = devices.overview().unwrap().code_ends_at;
+        devices.cancel_code(open.unwrap());
+    };
     let waiting = knock(&devices);
-    devices.cancel_code();
+    end_the_code();
     assert_eq!(devices.standing(&waiting.secret, ANA), Standing::Unknown);
 
     let chat = Uuid::new_v4();
-    let (code, _) = devices.make_code(Some(chat)).unwrap();
+    let (code, ends_at) = devices.make_code(Some(chat)).unwrap();
     let knock = devices.knock(&code, ANA, HERE, "iPhone").unwrap();
     devices
         .connect(&knock.id, knock.number, "iPhone", false)
         .unwrap();
-    devices.cancel_code();
+    devices.cancel_code(ends_at);
     assert!(matches!(
         devices.standing(&knock.secret, ANA),
         Standing::Connected { open: Some(open), .. } if open == chat
@@ -362,7 +394,7 @@ fn names_are_safe_short_and_told_apart() {
     ] {
         let (code, _) = devices.make_code(None).unwrap();
         devices.knock(&code, ANA, HERE, label).unwrap();
-        assert_eq!(devices.overview().unwrap().1.unwrap().label, shown);
+        assert_eq!(devices.overview().unwrap().waiting.unwrap().label, shown);
     }
 }
 
@@ -495,7 +527,7 @@ fn a_yes_that_cannot_be_saved_can_be_given_again() {
 fn what_this_ocean_does_not_know_is_saved_again_as_it_was() {
     let (folder, devices) = fixture();
     let (device, _) = join(&devices, "iPhone", true);
-    let machine = json!({"id": "m1", "kind": "machine", "host": "machine.example", "port": 22});
+    let machine = json!({"id": "m1", "kind": "speaker", "host": "speaker.example", "port": 22});
     let mut list = saved(&folder);
     list["note"] = json!("kept");
     list["devices"][0]["colour"] = json!({"name": "blue"});
@@ -506,7 +538,7 @@ fn what_this_ocean_does_not_know_is_saved_again_as_it_was() {
     list["devices"][0]["send"] = json!(false);
     assert_eq!(saved(&folder), list);
     // It is not a phone, so it is neither shown nor removed as one.
-    assert_eq!(devices.overview().unwrap().0.len(), 1);
+    assert_eq!(devices.overview().unwrap().devices.len(), 1);
     assert_eq!(refusal(devices.remove("m1")), "unknown_device");
 }
 
@@ -548,7 +580,7 @@ fn two_oceans_with_one_list_do_not_undo_each_other() {
     let names: std::collections::BTreeSet<_> = devices
         .overview()
         .unwrap()
-        .0
+        .devices
         .into_iter()
         .map(|device| device.name)
         .collect();
@@ -577,13 +609,17 @@ const COOKIE: (&str, &str) = ("cookie", "session=fixture");
 
 pub(super) fn daemon(folder: &TempDir) -> (AppState, Router) {
     let state = crate::tests::fake_convene_state(folder);
-    let app = crate::app_router(
+    let app = app_of(&state);
+    (state, app)
+}
+
+pub(super) fn app_of(state: &AppState) -> Router {
+    crate::app_router(
         crate::BrowserOrigins::default(),
         crate::AllowedHosts::default(),
         true,
     )
-    .with_state(state.clone());
-    (state, app)
+    .with_state(state.clone())
 }
 
 pub(super) async fn send(
@@ -616,6 +652,7 @@ async fn every_route_needs_the_owner_key_and_refuses_a_cookie() {
     let decision = json!({"number": waiting.number, "send": true, "name": "iPhone"});
     for (route, body) in [
         ("GET /v1/devices".to_string(), json!({})),
+        ("GET /v1/devices/access".to_string(), json!({})),
         ("POST /v1/devices/access".to_string(), json!({"on": true})),
         ("POST /v1/devices/codes".to_string(), json!({})),
         ("DELETE /v1/devices/codes".to_string(), json!({})),
@@ -647,9 +684,40 @@ async fn every_route_needs_the_owner_key_and_refuses_a_cookie() {
     assert_eq!(standing, Standing::Waiting);
 }
 
+#[tokio::test]
+async fn a_window_ends_only_its_own_code() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_state, app) = daemon(&folder);
+    let make = async || {
+        send(&app, &[OWNER], "POST /v1/devices/codes", json!({}))
+            .await
+            .1
+    };
+    let end = async |body| {
+        let (status, _) = send(&app, &[OWNER], "DELETE /v1/devices/codes", body).await;
+        let (_, now) = send(&app, &[OWNER], "GET /v1/devices", json!({})).await;
+        (status, now["code_ends_at"].clone())
+    };
+    let first = make().await["ends_at"].clone();
+    let second = make().await["ends_at"].clone();
+    for (body, status, open) in [
+        (json!({}), StatusCode::BAD_REQUEST, &second),
+        (json!({ "ends_at": first }), StatusCode::OK, &second),
+        (json!({ "ends_at": second }), StatusCode::OK, &Value::Null),
+    ] {
+        assert_eq!(end(body).await, (status, open.clone()));
+    }
+}
+
 /// Everything the daemon logs on this thread.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    pub(super) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -697,7 +765,10 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
             "ok": true,
             "access": access,
             "devices": [],
-            "waiting": {"id": knock.id, "sign_in": ANA, "label": "iPhone"},
+            "machines": [],
+            "joining": null,
+            "waiting": {"id": knock.id, "sign_in": ANA, "label": "iPhone", "machine": null},
+            "code_ends_at": made["ends_at"],
         })
     );
     let mut told = vec![waiting.to_string()];
@@ -710,7 +781,7 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     told.push(answer.to_string());
     let (status, late) = send(&app, &[OWNER], &decision, yes).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(late, json!({"ok": false, "error": "already_answered"}));
+    assert_eq!(late["error"], "already_answered");
     assert!(!state.devices.check(&knock.secret, ANA).unwrap().send);
 
     let route = format!("PATCH /v1/devices/{}", knock.id);
@@ -725,7 +796,15 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     device["name"] = json!("Phone");
     assert_eq!(
         listed,
-        json!({"ok": true, "access": access, "devices": [device], "waiting": null})
+        json!({
+            "ok": true,
+            "access": access,
+            "devices": [device],
+            "machines": [],
+            "joining": null,
+            "waiting": null,
+            "code_ends_at": null,
+        })
     );
     let shown: Vec<_> = device.as_object().unwrap().keys().collect();
     assert_eq!(
@@ -752,7 +831,7 @@ async fn the_owner_lets_a_device_in_and_nothing_tells_its_secrets() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(answer["error"], "device_list_unreadable");
 
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let log = log.text();
     assert!(log.contains("/v1/devices") && log.contains("device_list_unreadable"));
     let number = knock.number.to_string();
     let told_number = log

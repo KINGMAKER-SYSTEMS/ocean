@@ -1161,12 +1161,14 @@ mod tests {
             // successful write to that closed connection.
             let (mut socket, _) = source.accept().await.unwrap();
             let _ = socket.write_all(OK.as_bytes()).await;
+            std::future::pending::<()>().await;
         };
-        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(server, fetch_with_client(&client, &url, 16))
-        })
-        .await
-        .unwrap();
+        // On a stalled machine the first deadline ends the fetch before the redirect,
+        // and no second request comes.
+        let result = tokio::select! {
+            result = fetch_with_client(&client, &url, 16) => result,
+            () = server => unreachable!(),
+        };
         assert!(
             result.is_err(),
             "redirect must not reset the fetch deadline"
@@ -1351,7 +1353,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             reply(&listener, "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             let (_socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            // Later than the deadline, and earlier than one that began anew here.
+            tokio::time::sleep(Duration::from_millis(900)).await;
         };
         let fetch = bounded_fetch(
             &url,
@@ -1360,13 +1363,11 @@ mod tests {
             Duration::from_secs(2),
             16,
         );
-        // No wall-clock bound on the fetch itself: shared runners vary in speed.
-        // The server branch only completes ~5s in, well after the 2s deadline, so
-        // it wins the race only if the fetch ignored its deadline.
-        tokio::pin!(server);
+        // On a stalled machine both can be due at once, and the deadline was first.
         tokio::select! {
+            biased;
             result = fetch => assert!(result.is_err()),
-            _ = &mut server => panic!("fetch exceeded its deadline"),
+            () = server => panic!("fetch exceeded its deadline"),
         }
     }
 

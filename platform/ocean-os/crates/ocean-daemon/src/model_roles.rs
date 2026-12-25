@@ -73,7 +73,7 @@ pub(super) fn voice_default_model<'a>(
 /// pin (or, for a spoken turn without one, [`voice_default_model`]) > global. A role that was actually named but did not resolve is a
 /// deliberate global fallback: lower-priority agent/session values must not
 /// silently replace it. `model_id` is the hard per-turn override passed to the
-/// runtime; `agent_model` retains the runtime's fail-soft folder-agent path.
+/// runtime; `agent_model` is what a named agent runs on.
 /// `announced_model` is the exact value for `TurnStarted` before any later
 /// provider-readiness reroute (which has its own `ModelRerouted` event).
 #[derive(Debug, Clone, PartialEq, Eq)]

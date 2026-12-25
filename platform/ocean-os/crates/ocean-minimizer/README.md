@@ -23,7 +23,12 @@ M1 recognizes conservative human output for:
 - the `npx` first-install preamble;
 - pytest summaries and failure/error blocks.
 
-Unknown commands, unrecognized human shapes, NUL output, and explicit
+`general(capture)` has the rules for any other program: it drops terminal colours,
+keeps the last state of a line that was written over, and folds neighbouring lines
+that differ only in digits, but never those about an error, warning, failure or
+panic. `minimize` does not apply it.
+
+In `minimize`, unknown commands, unrecognized human shapes, NUL output, and explicit
 porcelain/JSON/custom-format/diff/watch/log modes pass through byte-for-byte.
 Captures over 4 MiB fail open. Changed output has one final fixed 200-line cap.
 There is no shell parser, regular expression engine, TOML or user

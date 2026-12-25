@@ -236,7 +236,7 @@ async fn a_changed_ocean_toml_counts_from_the_next_turn() {
     std::fs::write(&settings, wrong).unwrap();
     assert_eq!(chat.turn(allow()).await, both);
     let report = chat.runtime.tool_servers();
-    let states: Vec<_> = report.servers.iter().map(|server| server.state).collect();
+    let states: Vec<_> = report.servers.iter().map(|server| &*server.state).collect();
     assert_eq!(states, ["down", "ready"]);
     assert_eq!(report.settings_problems, chat.runtime.settings_problems());
     assert_eq!(report.settings_problems[0].line, Some(3));

@@ -33,9 +33,6 @@ use super::{
     AppState,
 };
 
-/// The turn slots that queued messages leave to people.
-pub(crate) const DISPATCH_RESERVED_SLOTS: usize = 4;
-
 /// What the messages that could not start wait for.
 #[derive(Default)]
 struct Blocked {
@@ -143,8 +140,8 @@ fn start_ready(
         if state.session_messages.is_interrupted(session_id) {
             continue;
         }
-        let slots = &state.turn_limiter;
-        let Some(permit) = slots.try_acquire_leaving(DISPATCH_RESERVED_SLOTS) else {
+        // Nobody waits in front of a queued message, whoever sent it.
+        let Ok(permit) = state.turn_limiter.try_acquire_for(false) else {
             blocked.slot = true;
             break;
         };
@@ -191,8 +188,11 @@ async fn start(
     }
 }
 
-/// Tell the turn of a message that it stops.
+/// Tell the turn of a message that it stops, or kill the command that a job is.
 async fn stop(state: AppState, id: AgentTurnId) {
+    if state.session_messages.jobs.stop(id.0) {
+        return;
+    }
     if let Some(turn_id) = state.session_messages.turn_to_stop(id).await {
         let _ = tell_turn_to_stop(&state, turn_id, turn_id).await;
     }

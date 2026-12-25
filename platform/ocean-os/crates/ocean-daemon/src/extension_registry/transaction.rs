@@ -3310,7 +3310,7 @@ mod tests {
                 &state,
                 ID,
                 None,
-                &HashSet::new(),
+                &HashMap::new(),
                 &Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             )
             .unwrap()

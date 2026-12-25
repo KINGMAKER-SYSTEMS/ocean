@@ -198,6 +198,14 @@ privileged transport and does not show the panel. Finishing a login needs a
 browser on the machine that runs the daemon, because Claude and Codex
 redirect to that machine's `localhost`.
 
+## Extensions
+
+*Extensions* in the header menu, or `/extensions`, lists what is installed on the
+daemon: where each is on, how it is doing, and the command for the next step. It only
+reads. Install, trust, enable, disable, update and remove an extension in a terminal
+on the daemon's machine
+([Changing extensions](../../platform/ocean-os/docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md#changing-extensions)).
+
 ## Roadmap
 
 - Done: web/PWA chat, SSE transcript, model picker, session picker, proxy,

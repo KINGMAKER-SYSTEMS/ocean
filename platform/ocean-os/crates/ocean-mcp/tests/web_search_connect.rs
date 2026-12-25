@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     Router,
 };
-use ocean_mcp::{McpServerConfig, McpServers};
+use ocean_mcp::{Logins, McpServerConfig, McpServers};
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use tokio::net::TcpListener;
 
@@ -50,7 +50,7 @@ async fn disabled_server_returns_no_tools_without_sending_a_request() {
     let (url, requests) = serve(|| StatusCode::BAD_REQUEST.into_response()).await;
     let cfg = http_config(url, false);
 
-    let servers = McpServers::new(|_| None);
+    let servers = McpServers::new(|_| None, Logins::in_dir("no-such-folder".as_ref()));
     servers.apply(vec![cfg], Default::default());
 
     assert!(offered(&servers).await.is_empty());
@@ -69,7 +69,7 @@ async fn cross_origin_redirect_returns_no_tools_without_contacting_target() {
         serve(move || Redirect::temporary(&target_url).into_response()).await;
     let cfg = http_config(url, true);
 
-    let servers = McpServers::new(|_| None);
+    let servers = McpServers::new(|_| None, Logins::in_dir("no-such-folder".as_ref()));
     servers.apply(vec![cfg], Default::default());
 
     assert!(offered(&servers).await.is_empty());

@@ -1,12 +1,16 @@
-//! Device action registry, dedicated SSH transport, Room and owner integration.
+//! Device action registry, dedicated SSH transport, Room, chat and owner integration.
 
+mod chat;
 #[path = "../device_actions.rs"]
 mod execution;
+mod joined;
 mod registry;
 mod ssh;
+mod uses;
 
-pub(super) use execution::{admitted_device_tool, owner_action};
-pub(super) use registry::{split_grant, DeviceRegistry};
+pub(super) use chat::chat_device_tool;
+pub(super) use execution::{admitted_device_tool, owner_action, SSH};
+pub(super) use registry::{split_grant, valid_name, DeviceRegistry, Joined};
 
 /// A host key that no machine has, in the form `devices.toml` needs.
 #[cfg(test)]
