@@ -40,7 +40,9 @@ use ocean_observatory::{
 use reqwest::Method;
 use tokio::sync::{mpsc, Notify};
 
-pub use self::owner::{Access, Asking, Code, Device, Devices, OwnerError};
+pub use self::owner::{
+    Access, Asking, Code, Device, Devices, Joining, JoiningState, Machine, OwnerError,
+};
 use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource, Settle};
 use super::sessions::{resume_order, HiddenCounts, ResumeDiscovery, Session};
 

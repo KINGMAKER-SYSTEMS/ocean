@@ -59,7 +59,7 @@ pub(crate) const LEDGER_FILE: &str = "device-actions.jsonl";
 /// The requester of an action that the owner runs, or a chat of theirs.
 const OWNER: &str = "owner";
 /// Found in the fixed `PATH` that `Ssh` sets.
-pub(super) const SSH: &str = "ssh";
+pub(crate) const SSH: &str = "ssh";
 /// Summary ceiling, including JSON quotes, commas and field names: at most
 /// 16 * (64 slug bytes + 2 quotes + 1 comma) + 64 fixed bytes. Slugs need
 /// no JSON escaping. Argument values are never inspected or copied.
@@ -395,7 +395,8 @@ impl Outcome {
             }
             Self::CouldNotConnect("key_refused") => {
                 "the machine did not accept this device's key. Nothing ran. Tell the person; \
-                 do not retry."
+                 do not retry. If it joined through /connect and this computer has a new \
+                 Tailscale address, they have to connect the machine again."
             }
             Self::CouldNotConnect("connection_lost") => {
                 "the connection broke, or 30 seconds passed, while Ocean checked that this \
@@ -566,7 +567,7 @@ impl DeviceToolBinding {
         let admission = match &self.caller {
             Caller::Owner => return Ok(()),
             Caller::Chat { cancel, .. } => {
-                let stands = DeviceRegistry::load(self.state.runtime.config_dir())
+                let stands = DeviceRegistry::of(&self.state)
                     .is_ok_and(|now| now.agrees_with(&self.registry, grant));
                 return if stands && !cancel.is_cancelled() {
                     Ok(())
@@ -989,7 +990,7 @@ async fn owner_action_with(
         let answer = json!({"ok": false, "error": error, "reason": reason, "message": message});
         (status, Json(answer))
     };
-    let registry = match DeviceRegistry::load(state.runtime.config_dir()) {
+    let registry = match DeviceRegistry::of(&state) {
         Ok(registry) => Arc::new(registry),
         Err(error) => {
             let message = error.to_string();
@@ -1083,6 +1084,9 @@ async fn do_run(
         Some(_) => Outcome::DeviceFailed,
         None => unseen,
     };
+    if exit_code.is_some() {
+        binding.state.devices.machine_used(&device.id);
+    }
     let mut answer = json!({
         "status": outcome.status(),
         "result": outcome.as_str(),

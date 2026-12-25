@@ -1,5 +1,6 @@
-//! `/connect`: let a phone or laptop use Ocean. The daemon decides who comes in.
-//! This card asks the person and tells them what the daemon says.
+//! `/connect`: let a phone or laptop use Ocean, or let Ocean ask a machine for
+//! something. The daemon decides who comes in. This card asks the person and tells
+//! them what the daemon says.
 
 use std::{future::Future, time::Duration, time::Instant};
 
@@ -20,7 +21,9 @@ use super::{
     card::{bold, hint, said, text, Attention, Card},
     daemon_boot, sanitize_line, theme, Action, App,
 };
-use crate::shell::client::{Access, Asking, Code, DaemonClient, Devices, OwnerError};
+use crate::shell::client::{
+    Access, Asking, Code, DaemonClient, Devices, Joining, JoiningState, OwnerError,
+};
 
 /// How often the card looks whether a device asks and whether its code is still
 /// good. An event about a device makes it look at once.
@@ -40,7 +43,7 @@ const GETTING_READY: &str = "Getting ready… The first time this can take a min
 pub enum ConnectAction {
     Open,
     Answered(Uuid, Result<Answer, OwnerError>),
-    Looked(Uuid, Result<Devices, OwnerError>),
+    Looked(Uuid, Result<Box<Devices>, OwnerError>),
 }
 
 #[derive(Debug, Clone)]
@@ -52,19 +55,28 @@ pub enum Answer {
     On,
     /// A device waits for its answer already.
     Asks(Asking, DateTime<Utc>),
+    /// A machine got its yes, and the person there has to agree.
+    Joins(Joining, DateTime<Utc>),
     Ready {
         access: Access,
         visited: bool,
         code: Code,
     },
     Connected(String),
+    Accepted(Joining),
     Refused,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    /// A phone or laptop, and the chat that it opens first.
+    Device(Option<AgentSessionId>),
+    Machine,
 }
 
 /// The open card.
 pub(super) struct Connect {
-    /// The chat that the device opens first.
-    chat: Option<AgentSessionId>,
+    what: For,
     step: Step,
     /// What the daemon does right now, and what the person reads meanwhile.
     busy: Option<(Request, &'static str)>,
@@ -85,6 +97,8 @@ pub(super) struct Connect {
 enum Step {
     /// Nothing is known yet.
     Start,
+    /// No phone or laptop could open anything here.
+    NoApp,
     /// It cannot go on from here.
     Stop(String),
     /// It can go on once the person did something about this.
@@ -109,6 +123,8 @@ enum Step {
         send: bool,
         name: String,
     },
+    /// The person at the machine reads what is added there.
+    Joins(Joining),
     Connected(String),
     /// The code or the request is over.
     Over(String),
@@ -134,7 +150,7 @@ impl App {
         match action {
             ConnectAction::Open => {
                 self.connect = Some(Connect {
-                    chat: self.session_id,
+                    what: For::Device(self.session_id),
                     step: Step::Start,
                     busy: None,
                     error: None,
@@ -153,8 +169,8 @@ impl App {
                 };
                 let mine = |(busy, _): &mut (Request, _)| busy.id == *request;
                 if view.busy.take_if(mine).is_some() && view.answered(result) {
-                    self.connect_ask(GETTING_READY, |client, chat| {
-                        get_ready(client, chat, LATER_VISIT)
+                    self.connect_ask(GETTING_READY, |client, what| {
+                        get_ready(client, what, LATER_VISIT)
                     });
                 }
             }
@@ -180,7 +196,7 @@ impl App {
         }
         view.next_look = now + LOOK_EVERY;
         let client = self.client.clone();
-        let look = async move { client.devices().await };
+        let look = async move { client.devices().await.map(Box::new) };
         view.look = Some(request(&self.actions_tx, ConnectAction::Looked, look));
     }
 
@@ -192,15 +208,12 @@ impl App {
         }
     }
 
-    fn connect_ask<F>(
-        &mut self,
-        meanwhile: &'static str,
-        work: impl FnOnce(DaemonClient, Option<AgentSessionId>) -> F,
-    ) where
+    fn connect_ask<F>(&mut self, meanwhile: &'static str, work: impl FnOnce(DaemonClient, For) -> F)
+    where
         F: Future<Output = Result<Answer, OwnerError>> + Send + 'static,
     {
         if let Some(view) = &mut self.connect {
-            let work = work(self.client.clone(), view.chat);
+            let work = work(self.client.clone(), view.what);
             let request = request(&self.actions_tx, ConnectAction::Answered, work);
             view.busy = Some((request, meanwhile));
         }
@@ -252,8 +265,18 @@ impl App {
             Next::Stay => {}
             Next::Close => self.connect = None,
             Next::LookAround => self.connect_ask(LOOKING, look_around),
-            Next::GetReady => self.connect_ask(GETTING_READY, |client, chat| {
-                get_ready(client, chat, FIRST_VISIT)
+            Next::Machine => {
+                // The code on the screen is no use to a machine. It ends with the next
+                // one, or with Esc.
+                let open = view.code_ends_at;
+                view.go(Step::Start);
+                view.code_ends_at = open;
+                view.what = For::Machine;
+                self.connect_ask(LOOKING, look_around);
+            }
+            Next::Copy(text) => self.dispatch(Action::CopyToClipboard(text)),
+            Next::GetReady => self.connect_ask(GETTING_READY, |client, what| {
+                get_ready(client, what, FIRST_VISIT)
             }),
             Next::Refuse(id) => self.connect_ask("Telling the device…", |client, _| async move {
                 client.refuse_device(&id).await?;
@@ -264,7 +287,17 @@ impl App {
                 number,
                 send,
                 name,
-            } => self.connect_ask("Connecting…", move |client, _| async move {
+            } => self.connect_ask("Connecting…", move |client, what| async move {
+                if what == For::Machine {
+                    client.connect_machine(&id, number, &name).await?;
+                    let (state, message) = (JoiningState::Adding, None);
+                    return Ok(Answer::Accepted(Joining {
+                        id,
+                        name,
+                        state,
+                        message,
+                    }));
+                }
                 let name = client.connect_device(&id, number, send, &name).await?;
                 Ok(Answer::Connected(name))
             }),
@@ -278,6 +311,9 @@ enum Next {
     Close,
     LookAround,
     GetReady,
+    /// Connect a machine and no phone or laptop.
+    Machine,
+    Copy(String),
     Refuse(String),
     LetIn {
         id: String,
@@ -300,17 +336,20 @@ fn request<T: Send + 'static>(
 }
 
 /// Find out what there is to ask, without changing anything.
-async fn look_around(
-    client: DaemonClient,
-    _: Option<AgentSessionId>,
-) -> Result<Answer, OwnerError> {
+async fn look_around(client: DaemonClient, what: For) -> Result<Answer, OwnerError> {
     let now = client.devices().await?;
-    let health = client.health().await.map_err(|_| OwnerError::NoAnswer)?;
-    if !health.web_app.ok_or(OwnerError::TooOld)? {
-        return Ok(Answer::NoApp);
+    if let Some(ends_at) = now.code_ends_at {
+        let joins = |joining: Joining| Answer::Joins(joining, ends_at);
+        let asks = |device: Asking| Answer::Asks(device, ends_at);
+        if let Some(answer) = now.waiting.map(asks).or(now.joining.map(joins)) {
+            return Ok(answer);
+        }
     }
-    if let (Some(device), Some(ends_at)) = (now.waiting, now.code_ends_at) {
-        return Ok(Answer::Asks(device, ends_at));
+    if what != For::Machine {
+        let health = client.health().await.map_err(|_| OwnerError::NoAnswer)?;
+        if !health.web_app.ok_or(OwnerError::TooOld)? {
+            return Ok(Answer::NoApp);
+        }
     }
     let access = client.look_at_access().await?;
     Ok(if access.on {
@@ -321,18 +360,17 @@ async fn look_around(
 }
 
 /// Turn phone access on, or repair it, and make a code.
-async fn get_ready(
-    client: DaemonClient,
-    chat: Option<AgentSessionId>,
-    visit: Duration,
-) -> Result<Answer, OwnerError> {
+async fn get_ready(client: DaemonClient, what: For, visit: Duration) -> Result<Answer, OwnerError> {
     let access = client.set_access(true).await?;
     // The door knows better than `/health` whether it could load the app.
-    if access.web_app == Some(false) {
+    if access.web_app == Some(false) && what != For::Machine {
         return Ok(Answer::NoApp);
     }
     let visited = client.visit(&page(&access), visit).await;
-    let code = client.make_device_code(chat).await?;
+    let code = match what {
+        For::Device(chat) => client.make_device_code(chat).await?,
+        For::Machine => client.make_machine_code().await?,
+    };
     Ok(Answer::Ready {
         access,
         visited,
@@ -345,11 +383,21 @@ fn page(access: &Access) -> String {
     format!("https://{}:4783/connect", sanitize_line(address))
 }
 
+/// What the person pastes on the machine.
+fn line_to_paste(access: &Access, code: &Code) -> String {
+    let code = sanitize_line(&code.code);
+    format!("curl -fsSL {}/machine | sh -s {code}", page(access))
+}
+
 impl Connect {
     fn go(&mut self, step: Step) {
         let open = matches!(
             step,
-            Step::Code { .. } | Step::Number { .. } | Step::Rights { .. } | Step::Name { .. }
+            Step::Code { .. }
+                | Step::Number { .. }
+                | Step::Rights { .. }
+                | Step::Name { .. }
+                | Step::Joins(_)
         );
         if !open {
             self.code_ends_at = None;
@@ -380,12 +428,7 @@ impl Connect {
         };
         match answer {
             Answer::On => return true,
-            Answer::NoApp => self.go(Step::Stop(
-                "This Ocean has no web app that a phone could open. The npm package of Ocean \
-                 has it. If you build Ocean yourself, make sure that Trunk is installed, \
-                 then run ops/install-ocean-daemon.sh again. ops/README.md says how."
-                    .into(),
-            )),
+            Answer::NoApp => self.go(Step::NoApp),
             Answer::Off(access) => self.go(Step::TurnOn(access)),
             Answer::Asks(device, ends_at) => {
                 self.code_ends_at = Some(ends_at);
@@ -404,13 +447,31 @@ impl Connect {
                     code,
                 });
             }
+            Answer::Joins(joining, ends_at) => {
+                self.code_ends_at = Some(ends_at);
+                self.what = For::Machine;
+                self.joins(joining);
+            }
+            Answer::Accepted(joining) => self.joins(joining),
             Answer::Connected(name) => self.go(Step::Connected(name)),
             Answer::Refused => self.go(Step::Over("The device was not let in.".into())),
         }
         false
     }
 
+    fn joins(&mut self, joining: Joining) {
+        self.next_look = Instant::now();
+        self.go(match joining.state {
+            JoiningState::Adding | JoiningState::Checking => Step::Joins(joining),
+            JoiningState::Connected => Step::Connected(joining.name),
+            JoiningState::Failed => Step::Over(joining.message.unwrap_or_default()),
+        });
+    }
+
     fn ask_for_number(&mut self, device: Asking) {
+        if device.machine.is_some() {
+            self.what = For::Machine;
+        }
         self.go(Step::Number {
             device,
             typed: String::new(),
@@ -418,7 +479,7 @@ impl Connect {
     }
 
     /// Takes what a look found: a device that asks, or that the code is over.
-    fn looked(&mut self, result: &Result<Devices, OwnerError>) {
+    fn looked(&mut self, result: &Result<Box<Devices>, OwnerError>) {
         // The answer to the person's yes says more than a look beside it.
         if self.busy.is_some() || self.code_ends_at.is_none() {
             return;
@@ -431,6 +492,14 @@ impl Connect {
             }
         };
         self.lost = None;
+        if let (Step::Joins(shown), Some(joining)) = (&self.step, &now.joining) {
+            if shown.id == joining.id {
+                if shown.state != joining.state {
+                    self.joins(joining.clone());
+                }
+                return;
+            }
+        }
         let device = match &self.step {
             Step::Number { device, .. }
             | Step::Rights { device, .. }
@@ -467,8 +536,13 @@ impl Connect {
         match (&mut self.step, letter) {
             (Step::TurnOn(_), 'y') => Next::GetReady,
             (Step::TurnOn(_), 'n') => Next::Close,
+            (Step::Code { .. }, 'm') if self.what != For::Machine => Next::Machine,
+            (Step::NoApp, 'm') => Next::Machine,
+            (Step::Code { access, code, .. }, 'c') if self.what == For::Machine => {
+                Next::Copy(line_to_paste(access, code))
+            }
             (Step::Retry(_), 'r') | (Step::Over(_), '\n') => Next::LookAround,
-            (Step::Stop(_) | Step::Connected(_), '\n') => Next::Close,
+            (Step::Stop(_) | Step::NoApp | Step::Connected(_), '\n') => Next::Close,
             (Step::Number { typed, .. }, '0'..='9') if typed.len() < 2 => {
                 typed.push(letter);
                 Next::Stay
@@ -480,7 +554,18 @@ impl Connect {
             (Step::Number { device, typed }, '\n') if typed.len() == 2 => {
                 if let Ok(number) = typed.parse() {
                     let device = device.clone();
-                    self.go(Step::Rights { device, number });
+                    let Some(machine) = &device.machine else {
+                        self.go(Step::Rights { device, number });
+                        return Next::Stay;
+                    };
+                    let name = sanitize_line(&machine.name);
+                    self.go(Step::Name {
+                        device,
+                        number,
+                        send: false,
+                        name,
+                    });
+                    self.attention.resting_since = None;
                 }
                 Next::Stay
             }
@@ -545,16 +630,35 @@ impl Connect {
                 lines.push(Line::default());
                 lines.push(text(problem, theme::RED));
             }
+            let (title, widest) = match self.what {
+                For::Device(_) => ("CONNECT A PHONE OR LAPTOP", 68),
+                // The line to paste is long.
+                For::Machine => ("CONNECT A MACHINE", 100),
+            };
             Card {
-                title: "CONNECT A PHONE OR LAPTOP",
-                widest: 68,
+                title,
+                widest,
                 lines,
                 keys: self.busy.as_ref().map_or(keys, |(_, meanwhile)| meanwhile),
             }
         };
         let blank = Line::default;
         vec![match &self.step {
-            Step::Start => card(vec![said("Use Ocean from another of your devices.")], ""),
+            Step::Start => {
+                let why = match self.what {
+                    For::Device(_) => "Use Ocean from another of your devices.",
+                    For::Machine => "Let Ocean ask one of your machines for its status.",
+                };
+                card(vec![said(why)], "")
+            }
+            Step::NoApp => card(
+                vec![said(
+                    "This Ocean has no web app that a phone could open. The npm package of Ocean \
+                     has it. If you build Ocean yourself, make sure that Trunk is installed, \
+                     then run ops/install-ocean-daemon.sh again. ops/README.md says how.",
+                )],
+                "m connect a machine · esc close",
+            ),
             Step::Stop(why) => card(vec![said(why)], "esc close"),
             Step::Retry(why) => card(vec![said(why)], "r try again · esc close"),
             Step::TurnOn(access) => {
@@ -593,14 +697,30 @@ impl Connect {
                 let page = page(access);
                 let left = (code.ends_at - Utc::now()).num_seconds().max(0) / 60 + 1;
                 let minutes = if left == 1 { "minute" } else { "minutes" };
+                let left = format!("{} {minutes} left", left.min(10));
+                if self.what == For::Machine {
+                    let account = match &access.sign_in {
+                        Some(sign_in) => format!(", signed in as {sign_in} or by a tag,"),
+                        None => String::new(),
+                    };
+                    let lines = vec![
+                        said(&format!(
+                            "1. The machine needs Tailscale{account} and ssh. Paste this into a \
+                             terminal there:"
+                        )),
+                        blank(),
+                        text(&line_to_paste(access, code), bold(theme::CYAN)),
+                        hint(&left),
+                        blank(),
+                        said("2. The machine shows a number then. Type it here."),
+                    ];
+                    return vec![card(lines, "c copy the line · esc cancel")];
+                }
                 let type_it = vec![
                     text(&page, bold(theme::CYAN)),
                     Line::from(vec![
                         Span::styled(sanitize_line(&code.code), bold(theme::FG)),
-                        Span::styled(
-                            format!("   {} {minutes} left", left.min(10)),
-                            theme::COMMENT,
-                        ),
+                        Span::styled(format!("   {left}"), theme::COMMENT),
                     ]),
                 ];
                 let account = match &access.sign_in {
@@ -618,7 +738,7 @@ impl Connect {
                 if !visited {
                     last.push(hint("The first visit can take a minute."));
                 }
-                let keys = "esc cancel";
+                let keys = "m connect a machine instead · esc cancel";
                 let mut cards = Vec::new();
                 let picture = qr(&format!("{page}#{}", code.code));
                 let columns = card(Vec::new(), keys).columns(screen);
@@ -640,15 +760,21 @@ impl Connect {
                 cards.push(card(type_it, keys));
                 return cards;
             }
-            Step::Number { device, typed } => card(
-                vec![
-                    text(
-                        &format!(
-                            "{}, signed in as {}, wants to connect.",
-                            device.label, device.sign_in
-                        ),
-                        bold(theme::FG),
+            Step::Number { device, typed } => {
+                let mut lines = vec![text(
+                    &format!(
+                        "{}, signed in as {}, wants to connect.",
+                        device.label, device.sign_in
                     ),
+                    bold(theme::FG),
+                )];
+                if let Some(machine) = &device.machine {
+                    lines.push(said(&format!(
+                        "Ocean will use the account {} there.",
+                        machine.user
+                    )));
+                }
+                lines.extend([
                     blank(),
                     Line::from(vec![
                         Span::raw("Type the number on its screen:  "),
@@ -656,9 +782,9 @@ impl Connect {
                     ]),
                     blank(),
                     hint("If this is not your device, press esc."),
-                ],
-                "enter next · esc cancel",
-            ),
+                ]);
+                card(lines, "enter next · esc cancel")
+            }
             Step::Rights { device, .. } => card(
                 vec![
                     text(&format!("What may {} do?", device.label), bold(theme::FG)),
@@ -673,12 +799,14 @@ impl Connect {
                 ],
                 "1, 2 or n · esc cancel",
             ),
-            Step::Name { send, name, .. } => card(
+            Step::Name {
+                device, send, name, ..
+            } => card(
                 vec![
-                    said(if *send {
-                        "It may read, approve and send."
-                    } else {
-                        "It may read and approve."
+                    said(match (&device.machine, send) {
+                        (Some(_), _) => "Ocean may ask it for: status.",
+                        (None, true) => "It may read, approve and send.",
+                        (None, false) => "It may read and approve.",
                     }),
                     blank(),
                     Line::from(vec![
@@ -687,6 +815,27 @@ impl Connect {
                     ]),
                 ],
                 "enter connect · esc cancel",
+            ),
+            Step::Joins(joining) => card(
+                vec![said(&match joining.state {
+                    JoiningState::Checking => format!("Ocean tries {}…", joining.name),
+                    _ => format!(
+                        "Now go back to {}. It shows what is added there and asks y or n.",
+                        joining.name
+                    ),
+                })],
+                "esc cancel",
+            ),
+            Step::Connected(name) if self.what == For::Machine => card(
+                vec![
+                    text(
+                        &format!("{name} is connected. Ocean may ask for: status."),
+                        bold(theme::GREEN),
+                    ),
+                    said(&format!("Ask in a chat: \"Is {name} free?\"")),
+                    said("See or remove it with /devices."),
+                ],
+                "enter close",
             ),
             Step::Connected(name) => {
                 let mut lines = vec![

@@ -45,7 +45,7 @@ pub(super) fn tool(
     state_dir: Option<PathBuf>,
     ssh_program: PathBuf,
 ) -> Option<SharedTool> {
-    let registry = match DeviceRegistry::load(state.runtime.config_dir()) {
+    let registry = match DeviceRegistry::of(state) {
         Ok(registry) => registry,
         Err(error) => {
             tracing::warn!(%error, "devices.toml is refused, so this chat has no machines");

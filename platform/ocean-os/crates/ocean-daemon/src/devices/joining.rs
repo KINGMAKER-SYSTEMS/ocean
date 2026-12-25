@@ -32,8 +32,11 @@ pub(super) struct Joining {
     wrong: Vec<IpAddr>,
 }
 
-struct Attempt {
+pub(super) struct Attempt {
     code: String,
+    /// Whether the code is for a machine. It is then no use to a phone, and a
+    /// phone's is none to a machine.
+    machine: bool,
     /// The chat the device opens once it is in.
     open: Option<Uuid>,
     ends: Instant,
@@ -58,8 +61,21 @@ pub(super) struct Request {
     pub(super) secret_sha256: String,
     pub(super) sign_in: String,
     pub(super) label: String,
+    /// Only a machine has this.
+    pub(super) machine: Option<Asking>,
     number: u8,
     pub(super) answer: Option<Answer>,
+}
+
+/// How Ocean would reach the machine that asks. The address is where the request
+/// came from; the machine says the rest.
+#[derive(Clone)]
+pub(super) struct Asking {
+    pub(super) address: IpAddr,
+    pub(super) user: String,
+    pub(super) port: u16,
+    pub(super) host_key: String,
+    pub(super) own_gate: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +103,7 @@ impl Joining {
         *self = Self {
             attempt: Some(Attempt {
                 code,
+                machine: false,
                 open,
                 ends: now + LIFETIME,
                 ends_at: Utc::now() + LIFETIME,
@@ -97,12 +114,41 @@ impl Joining {
         shown
     }
 
+    /// Make a code for a machine.
+    pub(super) fn start_machine(&mut self, now: Instant) -> String {
+        let code = self.start(None, now);
+        if let Some(attempt) = &mut self.attempt {
+            attempt.machine = true;
+        }
+        code
+    }
+
     /// End the code that ends at `ends_at`, or its waiting request. An answered
     /// request stays, so the device can still ask what the answer was.
     pub(super) fn cancel(&mut self, ends_at: DateTime<Utc>, now: Instant) {
         if self.ends_at(now) == Some(ends_at) {
             self.attempt = None;
         }
+    }
+
+    /// The code that this address may try.
+    pub(super) fn open_to(
+        &mut self,
+        address: IpAddr,
+        now: Instant,
+    ) -> Result<&mut Attempt, ApiError> {
+        let from_here = self.wrong.iter().filter(|wrong| **wrong == address);
+        if from_here.count() >= WRONG_PER_ADDRESS || self.wrong.len() >= WRONG_IN_ALL {
+            return Err(ApiError::forbidden("too_many_tries"));
+        }
+        self.current(now)
+            .filter(|attempt| attempt.request.is_none())
+            .ok_or(ApiError::not_found("code_ended"))
+    }
+
+    /// Someone at this address may not try at all.
+    pub(super) fn count_wrong(&mut self, address: IpAddr) {
+        self.wrong.push(address);
     }
 
     /// The right code is used up and becomes the waiting request.
@@ -114,16 +160,22 @@ impl Joining {
         label: &str,
         now: Instant,
     ) -> Result<Knock, ApiError> {
-        let from_here = self.wrong.iter().filter(|wrong| **wrong == address);
-        if from_here.count() >= WRONG_PER_ADDRESS || self.wrong.len() >= WRONG_IN_ALL {
-            return Err(ApiError::forbidden("too_many_tries"));
-        }
-        let unused = |attempt: &&mut Attempt| attempt.request.is_none();
-        let Some(attempt) = self.current(now).filter(unused) else {
-            return Err(ApiError::not_found("code_ended"));
-        };
-        if !attempt.has_code(code) {
-            self.wrong.push(address);
+        self.knock_as(code, sign_in, address, label, None, now)
+    }
+
+    /// The same for a phone or, with `machine`, for a machine.
+    pub(super) fn knock_as(
+        &mut self,
+        code: &str,
+        sign_in: &str,
+        address: IpAddr,
+        label: &str,
+        machine: Option<Asking>,
+        now: Instant,
+    ) -> Result<Knock, ApiError> {
+        let attempt = self.open_to(address, now)?;
+        if !attempt.has_code(code) || attempt.machine != machine.is_some() {
+            self.count_wrong(address);
             return Err(ApiError::forbidden("wrong_code"));
         }
         let knock = Knock {
@@ -136,6 +188,7 @@ impl Joining {
             secret_sha256: sha256(&knock.secret),
             sign_in: sign_in.to_string(),
             label: label.to_string(),
+            machine,
             number: knock.number,
             answer: None,
         });
@@ -167,13 +220,12 @@ impl Joining {
     pub(super) fn request_of(
         &mut self,
         secret: &str,
-        sign_in: &str,
         now: Instant,
     ) -> Option<(&Request, Option<Uuid>)> {
         let attempt = self.current(now)?;
         let request = attempt.request.as_ref()?;
         let same = constant_time_eq(sha256(secret).as_bytes(), request.secret_sha256.as_bytes());
-        (same && request.sign_in == sign_in).then_some((request, attempt.open))
+        same.then_some((request, attempt.open))
     }
 
     pub(super) fn refuse(&mut self, id: &str, now: Instant) -> Result<(), ApiError> {
@@ -201,7 +253,7 @@ impl Joining {
         Ok(saved)
     }
 
-    fn unanswered(&mut self, id: &str, now: Instant) -> Result<&mut Request, ApiError> {
+    pub(super) fn unanswered(&mut self, id: &str, now: Instant) -> Result<&mut Request, ApiError> {
         let attempt = self.current(now);
         let request = attempt.and_then(|attempt| attempt.request.as_mut());
         match request.filter(|request| request.id == id) {

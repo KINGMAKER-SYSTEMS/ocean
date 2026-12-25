@@ -309,8 +309,8 @@ async fn a_phone_is_connected_step_by_step() {
     let ends_at = fixture.makes_codes();
     fixture.type_in("y");
     fixture.until("K7QF-2MXD").await;
-    // No key does anything here, so none is asked for again.
-    fixture.at_once(KeyCode::Char('y'));
+    // A key that is not one of this card's changes nothing.
+    fixture.type_in("y");
     let card = fixture.card();
     assert!(card.contains("esc cancel"), "{card}");
     for text in [
@@ -368,6 +368,142 @@ async fn a_phone_is_connected_step_by_step() {
     assert!(fixture.app.connect.is_none());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(fixture.daemon.asked().is_empty(), "nothing is left to end");
+}
+
+const PASTE: &str =
+    "curl -fsSL https://studio.example.ts.net:4783/connect/machine | sh -s K7QF-2MXD";
+
+impl Fixture {
+    /// How the daemon sees the machine that got its yes.
+    fn machine_is(&mut self, state: &str, message: Value, code_ends_at: &Value) {
+        let mut now = devices(Value::Null, code_ends_at.clone());
+        now["joining"] = json!({
+            "id": DEVICE, "name": "render", "state": state, "message": message,
+        });
+        self.daemon.answers("GET /v1/devices", now);
+        self.announce();
+    }
+
+    /// A machine that waits for its number, after `m`.
+    async fn with_machine() -> (Self, Value) {
+        let mut fixture = Self::with_code().await;
+        let ends_at = fixture.makes_codes();
+        fixture.type_in("m");
+        fixture.until(PASTE).await;
+        assert_eq!(
+            fixture.daemon.asked(),
+            [
+                (TURN_ON.to_string(), json!({ "on": true })),
+                (CODE.to_string(), json!({ "machine": true })),
+            ]
+        );
+        let mut asks = waiting();
+        asks["label"] = "box.example.ts.net".into();
+        asks["sign_in"] = "tag:server".into();
+        asks["machine"] = json!({ "name": "box", "user": "gardener", "port": 22 });
+        let now = devices(asks, ends_at.clone());
+        fixture.daemon.answers("GET /v1/devices", now);
+        fixture.announce();
+        fixture.until("Type the number on its screen: __").await;
+        (fixture, ends_at)
+    }
+}
+
+#[tokio::test]
+async fn a_machine_is_connected_in_the_same_places() {
+    let (mut fixture, ends_at) = Fixture::with_machine().await;
+    let card = fixture.card();
+    for text in [
+        "CONNECT A MACHINE",
+        "box.example.ts.net, signed in as tag:server, wants to connect.",
+        "Ocean will use the account gardener there.",
+    ] {
+        assert!(card.contains(text), "{text}: {card}");
+    }
+    // It gets a name and nobody asks what it may do.
+    fixture.type_in("42\n");
+    let card = fixture.card();
+    assert!(card.contains("Ocean may ask it for: status."), "{card}");
+    assert!(card.contains("Its name in your list: box_"), "{card}");
+    let taken = "Ocean cannot use this name.";
+    fixture.daemon.refuses(DECISION, "name_not_usable", taken);
+    fixture.type_in("\n");
+    fixture.until(taken).await;
+    fixture.daemon.asked();
+    fixture.daemon.answers(DECISION, json!({ "ok": true }));
+    fixture.machine_is("adding", Value::Null, &ends_at);
+    for key in "\x08\x08\x08render\n".chars() {
+        fixture.type_in(&key.to_string());
+    }
+    let card = fixture.until("Now go back to render.").await;
+    assert!(card.contains("asks y or n. esc cancel"), "{card}");
+    let yes = json!({ "number": 42, "name": "render" });
+    assert_eq!(fixture.daemon.asked(), [(DECISION.to_string(), yes)]);
+    fixture.machine_is("checking", Value::Null, &ends_at);
+    fixture.until("Ocean tries render…").await;
+    fixture.machine_is("connected", Value::Null, &Value::Null);
+    let card = fixture
+        .until("render is connected. Ocean may ask for: status.")
+        .await;
+    assert!(card.contains("See or remove it with /devices."), "{card}");
+    fixture.type_in("\n");
+    assert!(fixture.app.connect.is_none());
+}
+
+#[tokio::test]
+async fn a_machine_that_was_not_connected_says_why_and_esc_stops_one() {
+    let why = "Turn it off for this machine, or use another port.";
+    let (mut fixture, ends_at) = Fixture::with_machine().await;
+    fixture.daemon.answers(DECISION, json!({ "ok": true }));
+    fixture.machine_is("adding", Value::Null, &ends_at);
+    fixture.until("Type the number").await;
+    fixture.type_in("42\n\n");
+    fixture.until("Now go back to box.").await;
+    fixture.machine_is("failed", json!(why), &Value::Null);
+    fixture.until(why).await;
+    // Enter goes on with a machine.
+    fixture.makes_codes();
+    fixture.type_in("\n");
+    fixture.until(PASTE).await;
+
+    // A window that opens now takes over, and Esc ends the machine's request.
+    let mut fixture = Fixture::new().await;
+    fixture.machine_is("adding", Value::Null, &ends_at);
+    fixture.open();
+    fixture.until("Now go back to render.").await;
+    assert!(fixture.daemon.asked().is_empty());
+    fixture.press(KeyCode::Esc);
+    let mut asked = Vec::new();
+    while asked.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        asked = fixture.daemon.asked();
+    }
+    assert_eq!(asked, [(CANCEL.to_string(), json!({ "ends_at": ends_at }))]);
+}
+
+#[tokio::test]
+async fn a_machine_needs_no_web_app_and_an_old_ocean_says_so() {
+    let mut fixture = Fixture::new().await;
+    let health = json!({
+        "ok": true, "service": "ocean", "version": "1", "backend": "native", "web_app": false,
+    });
+    fixture.daemon.answers("GET /health", health);
+    let mut without = access(true);
+    without["web_app"] = false.into();
+    fixture.daemon.answers(TURN_ON, without);
+    fixture.open();
+    fixture.until("m connect a machine").await;
+    fixture.makes_codes();
+    fixture.type_in("m");
+    fixture.until("Turn phone access on?").await;
+    fixture.type_in("y");
+    fixture.until(PASTE).await;
+
+    let mut fixture = Fixture::with_code().await;
+    let unknown = json!({ "ok": false, "error": "invalid_request" });
+    fixture.daemon.says(CODE, 400, unknown);
+    fixture.type_in("m");
+    fixture.until("This Ocean is too old for that.").await;
 }
 
 #[tokio::test]
