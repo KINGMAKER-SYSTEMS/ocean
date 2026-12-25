@@ -92,7 +92,7 @@ start it):
   "agent_servers": {
     "Ocean": {
       "type": "custom",
-      "command": "/Users/risingtidesdev/dev/ocean-os/target/release/ocean-acp",
+      "command": "/path/to/ocean/platform/ocean-os/target/release/ocean-acp",
       "args": [],
       "env": {}
     }
@@ -122,7 +122,7 @@ To point Zed at a daemon on another host/port:
   "agent_servers": {
     "Ocean": {
       "type": "custom",
-      "command": "/Users/risingtidesdev/dev/ocean-os/target/release/ocean-acp",
+      "command": "/path/to/ocean/platform/ocean-os/target/release/ocean-acp",
       "args": ["--daemon-url", "http://127.0.0.1:4780"],
       "env": { "OCEAN_ACP_LOG": "info" }
     }
