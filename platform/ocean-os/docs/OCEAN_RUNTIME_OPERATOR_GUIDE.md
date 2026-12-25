@@ -574,12 +574,15 @@ ocean prompt [--yolo] [--max-turns N] <prompt...>
 ocean sessions
 ocean extension list [--project-id UUID]
 ocean extension status ID
+ocean extension install|trust|enable|disable|update|remove ...
+ocean extension init|validate|inspect|doctor ...
 ocean hooks add tell-me
 ocean hooks remove <name>
 ```
 
 See [When something is wrong](OPERATIONS.md#when-something-is-wrong) for `doctor` and
-[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`, and
+[Put a copy back](OPERATIONS.md#put-a-copy-back) for `restore`,
+[Changing extensions](#changing-extensions) for the commands that change one, and
 [Hooks](HOOKS.md) for `hooks`.
 
 When running from Cargo, include the Cargo separator before CLI args:
@@ -831,14 +834,16 @@ A service that you acknowledge runs with every right of the daemon's user; what
 its package declares does not confine it. Where the package is already enabled, a
 confirmed trust takes effect at once: services start, restart or stop.
 
-Disable a package in every scope before you update or remove it. Until its
-processes are gone both are refused with `extension_active`, and while the daemon
-is still starting or stopping services with `reconciliation_in_progress`, which
-only needs another try. An update that fails before it is saved
-(`mutation.committed` is `false`) leaves the old version installed and trusted, with
-its data; enable it to go on with it. An update that was saved is never undone by
-itself. If the new version does not run, disable it, update to the old folder, then
-trust and enable that.
+Disable a package in every scope before you update or remove it. Until its processes
+are gone both are refused with `extension_active`, and while the daemon is still
+starting or stopping services with `reconciliation_in_progress`, which only needs
+another try. After the daemon was killed, or its watchdog restarted it, a service
+that does not end with its input can still run. Ocean does not know it any more and
+starts a second one, so end the old one by hand. An update that fails before it is
+saved (`mutation.committed` is `false`) leaves the old version installed and
+trusted, with its data; enable it to go on with it. An update that was saved is
+never undone by itself. If the new version does not run, disable it, update to the
+old folder, then trust and enable that.
 
 Each command reads the present `state_revision` with `GET /v1/extensions`, names it
 in the change and sends that once; it never tries again by itself. After any other
