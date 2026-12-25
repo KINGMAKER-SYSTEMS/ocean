@@ -136,8 +136,9 @@ pub fn find_workspace_line(message: &str) -> Option<&str> {
     text.strip_suffix(rest)
 }
 
-/// What follows the surface flag and all notes before the workspace line.
-fn from_workspace_line(message: &str) -> Option<&str> {
+/// What follows the surface flag and all notes before the workspace line. `None` for a
+/// message without a flag.
+pub fn from_workspace_line(message: &str) -> Option<&str> {
     let text = strip_hooks(strip_undone(strip_goal(after_flag(message)?)));
     Some(strip_code(text))
 }
