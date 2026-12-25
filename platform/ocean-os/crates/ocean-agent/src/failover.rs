@@ -113,11 +113,11 @@ impl AgentRuntime {
             let moves_on = failover_eligible(&error);
             let reason = reroute_reason_for(&error);
             let error = take_turn_failure(error, failure);
+            let from = state.provider_config.selection.clone();
             if !moves_on {
-                return Err(error);
+                return Err(stand_in_failed(&refusals, first_error, &from.model, error));
             }
 
-            let from = state.provider_config.selection.clone();
             tried.push(state.provider_config);
             refusals.push((from.model.clone(), reason.to_string()));
             let chat_route = self.chat_route(lease.id);
@@ -248,6 +248,25 @@ fn all_refused(
             .collect();
         told = format!("{told}\nAlso refused: {}", others.join(", "));
     }
+    error.context(told)
+}
+
+/// `error`, which ended the turn on `stand_in`, with the reason why the model that was
+/// asked for did not run. Just `error` when that model itself failed or somebody
+/// stopped the turn.
+fn stand_in_failed(
+    refusals: &[(String, String)],
+    first: Option<anyhow::Error>,
+    stand_in: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let stopped = matches!(error.downcast_ref(), Some(AgentError::Cancelled));
+    let Some((asked, reason)) = refusals.first().filter(|_| !stopped) else {
+        return error;
+    };
+    let said = first.map(|first| format!(" {first}")).unwrap_or_default();
+    let told =
+        format!("{asked} could not run ({reason}).{said}\n{stand_in} went on and failed: {error}");
     error.context(told)
 }
 

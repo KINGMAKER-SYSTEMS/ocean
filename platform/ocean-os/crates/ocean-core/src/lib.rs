@@ -781,8 +781,8 @@ pub struct SessionDetail {
     pub updated_ms: i64,
     pub model: String,
     pub provider: String,
-    /// Model the operator originally requested before a selection-time or
-    /// pre-stream failover rerouted the turn. `None` when no reroute occurred.
+    /// The model that the operator asked for, when another one started or finished the
+    /// last turn. `None` when no reroute occurred.
     /// Its PRESENCE (with `reroute_reason`) signals the reroute — it may EQUAL
     /// `model`, because a rerouted turn that creates the session pins the
     /// requested route; see `effective_model` for what actually ran.

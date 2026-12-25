@@ -325,6 +325,27 @@ async fn when_every_route_refuses_the_first_refusal_is_told_and_the_others_named
     assert_eq!(turn.session().messages.len(), 3);
 }
 
+/// A stand-in fails in its own way. The person asked for another model and has to know
+/// why that one did not run.
+#[tokio::test]
+async fn a_failed_stand_in_does_not_hide_why_the_chosen_model_did_not_run() {
+    let turn = Turn::new(vec![
+        refused("deepseek", 429, SPENT),
+        refused("glm", 400, "bad request"),
+    ]);
+    let (response, moves) = turn.run(PromptControl::yolo(true)).await;
+    assert_eq!((response.ok, response.code), (false, Some(400)));
+    assert_eq!(moves.len(), 1);
+    let told = response.terminal_error.unwrap();
+    let (first, then) = told.split_once('\n').unwrap();
+    let asked = "deepseek-v4-pro could not run (usage limit reached). provider error: ";
+    assert!(first.starts_with(asked), "{told}");
+    assert!(
+        then.starts_with("glm-5.4 went on and failed: provider error: "),
+        "{told}"
+    );
+}
+
 /// The next route may have a smaller window. The oldest messages are hidden from
 /// it, and the task and the last round are not.
 #[tokio::test]

@@ -498,6 +498,8 @@ transcripts by session id.
   `ocean_providers::turn_fallback_candidates`: where this chat last finished a turn
   (`Session::finished_route`), the last good route of all chats, then the list.
   When every route refuses, the first refusal is reported and the others are named.
+  When a stand-in fails in another way, its error also says why the model that was
+  asked for did not run.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
 - A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.

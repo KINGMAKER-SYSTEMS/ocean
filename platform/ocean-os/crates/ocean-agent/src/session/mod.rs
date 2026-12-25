@@ -95,9 +95,9 @@ pub struct Session {
     /// How many of its two title calls this chat has had.
     #[serde(default)]
     pub(crate) title_calls: u8,
-    /// The model the operator originally requested when selection-time or
-    /// pre-stream failover rerouted the turn to an alternate. `None` when the
-    /// turn ran on the requested model. `model`/`provider` remain the session's
+    /// The model that the operator asked for, when the turn went on with another
+    /// one, before its first round or later. `None` when all of the turn ran on the
+    /// requested model. `model`/`provider` remain the session's
     /// authoritative pin; `effective_model`/`effective_provider` hold what
     /// actually ran. Persisted so `GET /v1/sessions/{id}` can report the reroute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
