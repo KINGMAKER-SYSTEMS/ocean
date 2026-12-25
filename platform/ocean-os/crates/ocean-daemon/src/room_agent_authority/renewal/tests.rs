@@ -2,7 +2,7 @@ use axum::{body::Body, http::Request, Router};
 use chrono::Utc;
 use http_body_util::BodyExt as _;
 use ocean_core::{RoomKey, RoomParticipant, RoomParticipantKind};
-use ocean_store::{AgentBindingStatus, RoomCloser, RoomStore as _};
+use ocean_store::{RoomCloser, RoomStore as _};
 use tower::ServiceExt as _;
 
 use super::*;
@@ -344,4 +344,70 @@ async fn an_edited_agent_is_renewed_in_all_its_rooms_at_once() {
     }
     let (_, again) = fixture.call("POST", path, body, true).await;
     assert_eq!(again["rooms"], json!([]));
+}
+
+/// The right to read one repository is not a right to the one that the room names
+/// today.
+#[tokio::test]
+async fn a_renewal_does_not_move_a_grant_to_another_repository() {
+    let _guard = process_env_guard_async().await;
+    let _env = TestEnvRestore::capture(ENV);
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(&tmp);
+    fixture.folder("\"room_post\", \"github_read\"", "Be brief.");
+    let room = fixture.room("one").await;
+    let repository = |id: u64| {
+        let profile = ocean_store::PutRoomProfileInput {
+            repos: vec![ocean_store::RepoRef {
+                alias: "src".into(),
+                remote: "https://github.com/o/n.git".into(),
+                default_branch: None,
+                resource_id: None,
+                github_repository_id: Some(id),
+                credential_slot: Some("GH".into()),
+            }],
+            tools: vec![],
+            credential_slots: vec![ocean_store::CredentialSlot {
+                name: "GH".into(),
+                purpose: String::new(),
+                required: false,
+                resolvers: vec!["env:OCEAN_TEST_GH_TOKEN".into()],
+            }],
+            default_resource_id: None,
+            agent_defaults: Default::default(),
+            agent_mention_convening: false,
+            updated_by: "operator".into(),
+            decision_id: Uuid::new_v4().to_string(),
+            request_digest: Uuid::new_v4().to_string(),
+        };
+        with_rooms(&fixture.state, |store| {
+            store.put_room_profile(&room, profile, Utc::now())
+        })
+        .unwrap();
+    };
+    repository(1);
+    let reauthorize = "/v1/rooms/persistent/one/agents/helper/reauthorize";
+    let grant = json!({
+        "decision_id": Uuid::new_v4().to_string(),
+        "room_capability_grants": ["github_read", "room_post"],
+    });
+    let (status, body) = fixture.call("POST", reauthorize, grant, true).await;
+    assert_eq!(status, 200, "{body}");
+
+    fixture.folder("\"room_post\", \"github_read\"", "Be long.");
+    let path = "/v1/rooms/agents/helper/renewal";
+    let (_, same) = fixture.call("GET", path, Value::Null, false).await;
+    let kept = json!(["github_read", "room_post"]);
+    assert_eq!(same["rooms"][0]["kept_grants"], kept);
+
+    repository(2);
+    let (_, other) = fixture.call("GET", path, Value::Null, false).await;
+    assert_eq!(other["rooms"][0]["dropped_grants"], json!(["github_read"]));
+    let body = json!({
+        "expected_definition_digest": other["definition_digest"],
+        "room_ids": ["one"],
+    });
+    let (_, renewed) = fixture.call("POST", path, body, true).await;
+    assert_eq!(renewed["rooms"][0]["renewed"], true, "{renewed}");
+    assert_eq!(fixture.binding(&room).room_capability_grants, ["room_post"]);
 }

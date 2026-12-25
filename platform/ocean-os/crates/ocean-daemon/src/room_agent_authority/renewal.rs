@@ -15,7 +15,8 @@ use axum::{
 use chrono::Utc;
 use ocean_core::RoomKey;
 use ocean_store::{
-    ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomAgentBinding,
+    ActivationPolicy, AgentBindingStatus, AuthorizeAgentInput, ContextPolicy, MemoryScope,
+    RoomAgentBinding, RoomProfile,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,12 +24,12 @@ use uuid::Uuid;
 
 use super::states::{AgentState, BindingFacts, Packages};
 use super::{
-    bind_github_pin, cancel_superseded_locked, canonicalize, capability_is_grantable,
-    capture_permit, cleanup_cancelled, decision_digest, grant_pin, into_response,
-    live_device_registry, operator, parse_activation, parse_context, parse_memory,
+    authorized_github_pin, bind_github_pin, cancel_superseded_locked, canonicalize,
+    capability_is_grantable, capture_permit, cleanup_cancelled, decision_digest, grant_pin,
+    into_response, live_device_registry, operator, parse_activation, parse_context, parse_memory,
     prove_owner_and_target, resolve_package, validate_capability_grants,
     validate_expected_definition_digest, ApiError, AuthorityDecisionDigestInput, MapOnly,
-    ReauthorizeAgentBody, ResolvedPackage,
+    ReauthorizeAgentBody, ResolvedPackage, GITHUB_READ_CAPABILITY,
 };
 use crate::device_actions::DeviceRegistry;
 use crate::persistent_rooms::{publish_room_wake, with_rooms};
@@ -45,12 +46,19 @@ pub(super) struct Rights {
 
 impl Rights {
     /// The rights that the binding has, as far as the folder as it is now may still
-    /// hold them.
+    /// hold them. A right to read a repository that the room has changed since is not
+    /// one to another repository.
     fn kept(
         binding: &RoomAgentBinding,
+        profile: Option<&RoomProfile>,
         package: &ResolvedPackage,
         registry: &DeviceRegistry,
     ) -> Self {
+        let approved = RoomAgentBinding {
+            status: AgentBindingStatus::Active,
+            ..binding.clone()
+        };
+        let same_repository = authorized_github_pin(&approved, profile).is_some();
         Self {
             activation: binding.activation_policy,
             context: binding.context_policy,
@@ -61,6 +69,7 @@ impl Rights {
                 .filter(|grant| {
                     package.requested_capabilities.contains(grant)
                         && capability_is_grantable(grant, registry)
+                        && (*grant != GITHUB_READ_CAPABILITY || same_repository)
                 })
                 .cloned()
                 .collect(),
@@ -70,11 +79,12 @@ impl Rights {
     /// The same, changed where the request says so.
     pub(super) fn changed_by(
         binding: &RoomAgentBinding,
+        profile: Option<&RoomProfile>,
         package: &ResolvedPackage,
         registry: &DeviceRegistry,
         body: ReauthorizeAgentBody,
     ) -> Result<Self, ApiError> {
-        let mut rights = Self::kept(binding, package, registry);
+        let mut rights = Self::kept(binding, profile, package, registry);
         if let Some(mut grants) = body.room_capability_grants {
             canonicalize(&mut grants)?;
             validate_capability_grants(registry, package, &grants)?;
@@ -206,6 +216,7 @@ fn without<'a>(these: &'a [String], those: &[String]) -> Vec<&'a String> {
 struct RoomOfAgent {
     name: String,
     facts: BindingFacts,
+    profile: Option<RoomProfile>,
     state: AgentState,
     /// None when the approval is from before the files were kept.
     approved_files: Option<BTreeMap<String, String>>,
@@ -220,7 +231,7 @@ impl RoomOfAgent {
 
     fn projection(&self, package: &ResolvedPackage, registry: &DeviceRegistry) -> Value {
         let binding = &self.facts.binding;
-        let kept = Rights::kept(binding, package, registry);
+        let kept = Rights::kept(binding, self.profile.as_ref(), package, registry);
         let (was, now) = (
             &binding.requested_capabilities,
             &package.requested_capabilities,
@@ -251,11 +262,13 @@ fn rooms_of(state: &AppState, package: &ResolvedPackage) -> Result<Vec<RoomOfAge
             .into_iter()
             .map(|room| {
                 let digest = room.binding.agent_definition_digest.clone();
+                let profile = store.room_profile(&room.binding.room_id)?;
                 let facts = BindingFacts::read(store, room.binding, room.open)?;
                 Ok(RoomOfAgent {
                     name: room.name,
                     state: facts.state(&state.runtime, &packages),
                     facts,
+                    profile,
                     approved_files: store.agent_definition_files(&digest)?,
                 })
             })
@@ -324,7 +337,7 @@ pub(crate) async fn room_agent_renew(
                 let binding = room.facts.binding;
                 let key: RoomKey = binding.room_id.clone();
                 let member = binding.agent_member_id.clone();
-                let rights = Rights::kept(&binding, &package, &registry);
+                let rights = Rights::kept(&binding, room.profile.as_ref(), &package, &registry);
                 let decision = Uuid::new_v4().to_string();
                 let renewed = renew(&state, principal.id(), binding, &package, rights, decision);
                 if let Ok((binding, _)) = &renewed {

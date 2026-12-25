@@ -1912,16 +1912,20 @@ pub(super) async fn room_agent_reauthorize(
         let principal = operator(&state, &headers)?;
         let Json(MapOnly(body)) = body.map_err(|_| ApiError::bad_request("invalid_request"))?;
         let room = RoomKey::new(key.trim());
-        let current = with_rooms(&state, |store| {
-            store.room_agent_binding(&room, agent_member_id.trim())
-        })
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::not_found("agent_binding_not_found"))?;
+        let (current, profile) = with_rooms(&state, |store| {
+            let current = store
+                .room_agent_binding(&room, agent_member_id.trim())
+                .map_err(ApiError::from)?
+                .ok_or_else(|| ApiError::not_found("agent_binding_not_found"))?;
+            let profile = store.room_profile(&room).map_err(ApiError::from)?;
+            Ok::<_, ApiError>((current, profile))
+        })?;
         let decision_id = validate_decision_id(&body.decision_id)?;
         let registry = live_device_registry(&state);
         let package = resolve_package(&current.agent_package_id)?;
         validate_expected_definition_digest(&package, body.expected_definition_digest.as_deref())?;
-        let rights = renewal::Rights::changed_by(&current, &package, &registry, body)?;
+        let rights =
+            renewal::Rights::changed_by(&current, profile.as_ref(), &package, &registry, body)?;
         let previous_definition_digest = current.agent_definition_digest.clone();
         let (binding, applied) = renewal::renew(
             &state,
