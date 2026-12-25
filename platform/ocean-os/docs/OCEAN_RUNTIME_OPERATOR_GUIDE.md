@@ -961,7 +961,7 @@ POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled 
 GET    /v1/agent/canvas/fulfill           query a stored canvas fulfillment ?session_id=&canvas_id=
 GET    /v1/agent/project-commands         trusted project command metadata (?cwd=..., no template bodies)
 POST   /v1/agent/sessions                 create a session before the first turn
-GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it)
+GET    /v1/agent/sessions                 list agent sessions, a page at a time (?limit=N&cursor=<next_cursor>; ?under=<folder> for one folder and what is beneath it; ?interactive=true for chats only; ?newest_first=true for the latest change first instead of workspace by workspace)
 GET    /v1/agent/sessions/{id}            agent session detail
 GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source, title, goal (null when none)
 PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed),
@@ -1101,7 +1101,7 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
 
 # Sessions (legacy view)
-GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions; ?interactive=true for chats only)
+GET    /v1/sessions                       list sessions (query as for /v1/agent/sessions)
 GET    /v1/sessions/{id}                  session detail / transcript: the whole record, or with ?limit=N its newest messages; ?before=<transcript_start> reads the ones before those
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence

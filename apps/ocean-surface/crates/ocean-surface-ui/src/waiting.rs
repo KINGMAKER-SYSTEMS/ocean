@@ -1,7 +1,10 @@
 //! "Waiting for you": the questions of every chat and room, on top of the chat
 //! list of a connected device.
 
+use std::collections::HashMap;
+
 use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::daemon::{Daemon, PermissionSnapshot, SessionSummary};
 use crate::rooms::{Room, Rooms};
@@ -25,10 +28,22 @@ struct WaitingRow {
     since: String,
 }
 
-/// The questions that wait, the oldest first.
+/// The chats of these questions that the list does not have, as it has only the
+/// newest ones.
+fn unlisted(waiting: &[PermissionSnapshot], sessions: &[SessionSummary]) -> Vec<String> {
+    let chats = waiting.iter().filter(|one| one.room.is_none());
+    chats
+        .filter_map(|one| one.session_id.clone())
+        .filter(|id| !sessions.iter().any(|session| session.id == *id))
+        .collect()
+}
+
+/// The questions that wait, the oldest first. `titles` are those of chats that are
+/// not among the `sessions`.
 fn waiting_rows(
     waiting: &[PermissionSnapshot],
     sessions: &[SessionSummary],
+    titles: &HashMap<String, String>,
     rooms: &[Room],
 ) -> Vec<WaitingRow> {
     let mut rows: Vec<_> = waiting
@@ -36,7 +51,8 @@ fn waiting_rows(
         .map(|one| {
             let chat = one.session_id.as_ref().map(|id| {
                 let summary = sessions.iter().find(|session| session.id == *id);
-                let title = summary.map(|session| session.title.trim().to_string());
+                let title = summary.map(|session| &session.title).or(titles.get(id));
+                let title = title.map(|title| title.trim().to_string());
                 AskedIn::Chat {
                     id: id.clone(),
                     title: title
@@ -74,17 +90,41 @@ fn waiting_rows(
 pub fn WaitingForYou(daemon: Daemon, rooms: Rooms, on_open: Callback<AskedIn>) -> impl IntoView {
     let device = daemon.device;
     let (waiting, sessions) = (daemon.permission_list, daemon.session_list);
+    let titles = RwSignal::new(HashMap::new());
     let rows = Memo::new(move |_| {
         if !device.is_on() {
             return Vec::new();
         }
+        let titles = titles.get();
         waiting.with(|waiting| {
             sessions.with(|sessions| {
                 rooms
                     .list
-                    .with(|rooms| waiting_rows(waiting, sessions, rooms))
+                    .with(|rooms| waiting_rows(waiting, sessions, &titles, rooms))
             })
         })
+    });
+    Effect::new(move |_| {
+        if !device.is_on() {
+            return;
+        }
+        for id in waiting.with(|waiting| sessions.with(|sessions| unlisted(waiting, sessions))) {
+            if titles.with_untracked(|titles| titles.contains_key(&id)) {
+                continue;
+            }
+            // Asked once, whatever comes of it.
+            titles.update(|titles| {
+                titles.insert(id.clone(), String::new());
+            });
+            let daemon = daemon.clone();
+            spawn_local(async move {
+                if let Some(title) = daemon.chat_title(&id).await {
+                    titles.update(|titles| {
+                        titles.insert(id, title);
+                    });
+                }
+            });
+        }
     });
     // The names of rooms are loaded with the Rooms page, which may be closed.
     Effect::new(move |_| {
@@ -157,18 +197,24 @@ mod tests {
             question("p2", "a1", Some("k1"), "2026-12-24T10:02:00Z"),
             question("p1", "s1", None, "2026-12-24T10:01:00Z"),
         ];
-        let rows = waiting_rows(&waiting, &sessions, &rooms);
-        let titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
-        assert_eq!(titles, ["Fix the build", "#studio", "Untitled chat"]);
+        assert_eq!(unlisted(&waiting, &sessions), ["s9"]);
+        let mut titles = HashMap::new();
+        let rows = waiting_rows(&waiting, &sessions, &titles, &rooms);
+        let shown: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(shown, ["Fix the build", "#studio", "Untitled chat"]);
         assert_eq!(rows[0].detail, "command: cargo test");
         assert_eq!(rows[1].asked_in, Some(AskedIn::Room { key: "k1".into() }));
+
+        titles.insert("s9".to_string(), "Nightly report".to_string());
+        let rows = waiting_rows(&waiting, &sessions, &titles, &rooms);
+        assert_eq!(rows[2].title, "Nightly report");
 
         // The next snapshot has one answered and one new.
         let waiting = [
             question("p4", "s1", None, "2026-12-24T10:04:00Z"),
             question("p2", "a1", Some("k1"), "2026-12-24T10:02:00Z"),
         ];
-        let rows = waiting_rows(&waiting, &sessions, &rooms);
+        let rows = waiting_rows(&waiting, &sessions, &titles, &rooms);
         let ids: Vec<_> = rows.iter().map(|row| row.permission_id.as_str()).collect();
         assert_eq!(ids, ["p2", "p4"]);
     }

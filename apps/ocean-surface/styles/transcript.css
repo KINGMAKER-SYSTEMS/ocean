@@ -581,6 +581,49 @@
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
+/* Below the last message until Ocean answers it. A quick answer comes before
+   "Sending…" shows. */
+.unsent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  margin-top: -10px;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.4;
+  animation: unsent-shows 0s 600ms backwards;
+}
+
+.unsent--rests {
+  color: var(--fg);
+  animation: none;
+}
+
+.unsent button {
+  appearance: none;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.unsent button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@keyframes unsent-shows {
+  from {
+    visibility: hidden;
+  }
+}
+
 .turn--assistant .turn__body {
   /* TASK-52 open document flow: the assistant turn is DE-BUBBLED. No card
      background, border, radius, or shadow — content sits directly on the

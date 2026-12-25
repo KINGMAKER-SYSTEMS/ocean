@@ -477,10 +477,26 @@ outlines without a browser or canvas.
   Staged images leave `pending_images` with the prompt they were staged for.
   A daemon `409 session has an active operation` answer to a send re-queues
   that prompt at the head (taking back its echoed user row) and retries every
-  1.5 s, up to 40 times, before the old error block appears. Stop, New Session
+  1.5 s, up to 40 times, before the old error block appears. The same happens
+  when no answer comes to the request for a new session. Stop, New Session
   and a session switch clear the queue; a queued follow-up never starts the
   moment a turn is cancelled. The live-activity label for "turn accepted, no
   block yet" reads "Thinking…".
+
+- `daemon/unsent.rs` holds every typed or spoken message until Ocean answers it, at
+  most one for each chat. The message has a `message_id` and goes out again with the
+  same bytes: after 1, 2, 4 and 8 s, when the stream, the network or the person comes
+  back, and then on "Try again". Only Ocean ends that, with an answer to the request,
+  a `turn_started` or a session snapshot that names the turn. HTML, a 5xx of a proxy
+  and silence are no answer. Never put new words under an old id.
+- Ocean must start one id once for this, which `/health` says with
+  `session_messages` (the proxy passes it on). It is asked once for each connection
+  and before every repeat, because an older daemon may have taken over. That one gets
+  a message once and without an id, and a lost answer is an error for the person.
+- An unanswered message is part of the chat: a loaded snapshot keeps its row, what is
+  sent next waits behind it, and Stop ends the repeats and cancels the turn if it had
+  started. `sessionStorage` keeps it over a reload, for this tab only, and nothing goes
+  out by itself then. Over 1 MB it is saved without its pictures.
 
 ## Session Contract
 
@@ -561,7 +577,8 @@ Web surface session UI:
   A list can hold thousands of sessions and is drawn again whenever its newest
   one changes, so `session_rows` draws the newest hundred and as many again each
   time the reader asks; do not draw a whole list.
-- The panel polls the whole list every two seconds. The proxy tags each page of
+- Off a connected device the panel polls the whole list every two seconds
+  (`daemon/session_list.rs`). The proxy tags each page of
   `GET /v1/agent/sessions` with a hash of its content and answers `304` to a
   browser that holds it, so an unchanged list costs no transfer. The client does
   nothing for it: the page rides on the browser's own cache.
@@ -601,13 +618,13 @@ Web surface session UI:
   opened or actively connected.
 - Sessions-panel live state (OCEAN A1 / v7): abortable poll rail — every
   async fetch is wrapped in `abortable()` with the `AbortHandle` stored in
-  `RwSignal<Option<AbortHandle>>`. Only `fetch_all_sessions().await` lives
+  `RwSignal<Option<AbortHandle>>`. Only `load_sessions().await` lives
   inside abortable. `poll_guard_write(current_gen, my_gen, panel_open)` is
   called before every `session_list.set()` — gen match + panel open required,
   so a settled stale fetch after close/reopen can never write. After matching
   all three outcomes, ONE unified `poll_release_in_flight` gen-gated guard
   releases `in_flight` (reads the actual `poll_in_flight.get_untracked()`, not
-  a literal). Interval uses `leptos::prelude::set_interval_with_handle(_, Duration::from_secs(2))`
+  a literal). Interval uses `leptos::prelude::set_interval_with_handle`
   → `RwSignal<Option<IntervalHandle>>` (thin i32 Copy+Send+Sync wrapper, no raw
   Closure/i32/forget leak). `handle.clear()` in `stop_polling`. The three
   production deciders (`poll_guard_write`, `poll_should_skip`,
@@ -1911,6 +1928,12 @@ the proxy (`platform/ocean-os/crates/ocean-daemon/src/devices/web.rs`).
 - `approvals::send_answer` never takes a missing reply for a yes. It looks whether the
   question still waits. A 404 is "already answered".
 - `waiting.rs` is the list on top of the chats. Its rows have no Allow.
+- A device loads the 30 newest chats, with one request, and 30 more on "More". An open
+  list (the Island's, or the sessions panel) refreshes every 10 s, and
+  `fetch_attention` runs every 30 s and after each question or answer on the control
+  stream. `Device::may_ask` stops both while the page is hidden. A new timer for news
+  goes through it and `Device::news_every`. Search there is Recall, because only the
+  daemon knows all chats.
 - A stream that ended, a request without an answer and a return to the page all lead to
   `Device::find_computer`. It asks `GET /v1/devices/self`, takes in the right to send,
   and waits with growing pauses while nobody answers. Only Ocean's own word that the

@@ -3999,6 +3999,10 @@ struct SessionListQuery {
     /// Return only human-facing sessions.
     #[serde(default)]
     interactive: Option<bool>,
+    /// The session with the latest change first, whichever workspace it belongs
+    /// to. Otherwise the sessions of one workspace stand together.
+    #[serde(default)]
+    newest_first: Option<bool>,
 }
 
 impl SessionListQuery {
@@ -4035,6 +4039,29 @@ impl SessionListQuery {
             });
         }
         Ok((scope, sessions))
+    }
+
+    /// Those of `sessions` that the caller asks for, in the order it asks for.
+    fn choose(
+        &self,
+        mut sessions: Vec<ocean_core::SessionSummary>,
+    ) -> Vec<ocean_core::SessionSummary> {
+        if self.interactive == Some(true) {
+            // The summary carries every field the rule needs. Never load the
+            // session again here: that rereads the file and searches every
+            // workspace folder, once per session.
+            sessions.retain(|summary| {
+                is_interactive_session(
+                    summary.client_type.as_deref(),
+                    summary.user_messages.unwrap_or(0),
+                    summary.cwd.as_deref().unwrap_or_default(),
+                )
+            });
+        }
+        if self.newest_first == Some(true) {
+            sessions.sort_by_key(|summary| std::cmp::Reverse((summary.updated_ms, summary.id)));
+        }
+        sessions
     }
 
     fn page(
@@ -4170,21 +4197,8 @@ async fn sessions(
         // store is still walked exactly once per request.
         q.sessions(&runtime).map(|(scope, all)| {
             let hidden = hidden_session_counts(&all);
-            let page = if q.interactive == Some(true) {
-                // The summary carries every field the rule needs. Never load the
-                // session again here: that rereads the file and searches every
-                // workspace folder, once per session.
-                let mut sessions = all;
-                sessions.retain(|summary| {
-                    is_interactive_session(
-                        summary.client_type.as_deref(),
-                        summary.user_messages.unwrap_or(0),
-                        summary.cwd.as_deref().unwrap_or_default(),
-                    )
-                });
-                q.page(sessions)
-            } else {
-                let mut page = q.page(all);
+            let mut page = q.page(q.choose(all));
+            if q.interactive != Some(true) {
                 // The summary list is computed from the same persisted records
                 // the detail path reads, so `client_type` is already present;
                 // keep the field explicit even when a legacy record omits it
@@ -4194,8 +4208,7 @@ async fn sessions(
                         summary.user_messages.get_or_insert(0);
                     }
                 });
-                page
-            };
+            }
             (scope, hidden, page)
         })
     });
@@ -9022,7 +9035,8 @@ async fn agent_sessions(
 ) -> Json<AgentSessionsResponse> {
     let runtime = state.runtime.clone();
     let page = tokio::task::spawn_blocking(move || {
-        q.sessions(&runtime).map(|(_, sessions)| q.page(sessions))
+        q.sessions(&runtime)
+            .map(|(_, sessions)| q.page(q.choose(sessions)))
     })
     .await
     .ok()
@@ -30054,6 +30068,36 @@ esac
         assert_eq!(listed, ids[..2]);
         let Json(page) = agent_sessions(State(state), Query(query())).await;
         assert_eq!(page.sessions[0].id.to_string(), ids[0]);
+        assert!(page.has_more);
+    }
+
+    /// A phone reads one short page, so that page has to hold what a person used
+    /// last. The ordinary order would fill it with the first workspace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_page_can_hold_the_newest_chats_of_every_workspace() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let mut ids = Vec::new();
+        for (cwd, client) in [
+            ("/w/a", Some("surface-web")),
+            ("/w/z", Some("tui")),
+            ("/w/a", Some("heartbeat")),
+            ("/w/m", Some("surface-web")),
+        ] {
+            let (id, _, _) = state
+                .runtime
+                .create_session(cwd, client.map(str::to_owned))
+                .unwrap();
+            ids.push(id.to_string());
+            // Times are kept in whole milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let query = "newest_first=true&interactive=true&limit=2";
+        let query = Query::<SessionListQuery>::try_from_uri(&format!("/?{query}").parse().unwrap());
+        let Json(page) = agent_sessions(State(state), query.unwrap()).await;
+        let listed: Vec<_> = page.sessions.iter().map(|one| one.id.to_string()).collect();
+        assert_eq!(listed, [ids[3].clone(), ids[1].clone()]);
         assert!(page.has_more);
     }
 

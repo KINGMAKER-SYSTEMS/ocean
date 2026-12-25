@@ -45,6 +45,13 @@ test('a visit to the Connect page stores nothing', async () => {
   assert.deepEqual(await storedAfter('/connect.js', 'no-cors'), []);
 });
 
+test('what Ocean says about itself is never stored', async () => {
+  for (const path of ['/health', '/v1/me', '/api/config']) {
+    assert.deepEqual(await storedAfter(path, 'cors'), []);
+  }
+  assert.equal((await storedAfter('/icon-192.png', 'no-cors')).length, 1);
+});
+
 test('a visit to the app stores the page to fall back to', async () => {
   assert.deepEqual(await storedAfter('/', 'navigate'), ['/__offline_shell__']);
   assert.deepEqual(await storedAfter('/connected', 'navigate'), ['/__offline_shell__']);

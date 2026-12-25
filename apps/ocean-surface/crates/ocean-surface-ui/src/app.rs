@@ -1537,15 +1537,29 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             document.set_title(&format!("Ocean {}", mode.computer));
         }
     });
-    let back = window_event_listener_untyped("visibilitychange", move |_| {
-        if window()
+    let is_hidden = || {
+        window()
             .document()
-            .is_some_and(|document| !document.hidden())
-        {
+            .is_some_and(|document| document.hidden())
+    };
+    device.set_hidden(is_hidden());
+    let returned = daemon.clone();
+    let seen = window_event_listener_untyped("visibilitychange", move |_| {
+        device.set_hidden(is_hidden());
+        if !is_hidden() {
             device.person_is_back();
+            returned.connection_is_back();
         }
     });
-    on_cleanup(move || back.remove());
+    let reached = daemon.clone();
+    let online = window_event_listener_untyped("online", move |_| {
+        device.person_is_back();
+        reached.connection_is_back();
+    });
+    on_cleanup(move || {
+        seen.remove();
+        online.remove();
+    });
     let planner_state = RwSignal::new(PlannerState::Idle);
     let planner_project = RwSignal::new(String::new());
     let planner_workspace = RwSignal::new(String::new());

@@ -1512,6 +1512,44 @@ mod tests {
         assert_eq!(fixture.state.runtime.list_sessions(None).unwrap().len(), 1);
     }
 
+    /// What the web app sends for a typed message, and sends again byte for byte
+    /// after a lost answer.
+    #[tokio::test]
+    async fn a_message_of_the_web_app_that_comes_twice_starts_one_turn() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let (session, _, _) = fixture.state.runtime.create_session("/", None).unwrap();
+        let message = with(
+            fixture.body(id),
+            json!({
+                "session_id": session,
+                "client_type": "surface-web",
+                "decision_token": "a secret of the page",
+                "client_context": {
+                    "client_type": "surface-web",
+                    "structural_edit_previews": true,
+                },
+            }),
+        );
+        let post = || {
+            let request = Request::post("/v1/agent/turns")
+                .header("content-type", "application/json")
+                .body(Body::from(message.to_string()));
+            send(fixture.state.clone(), request.unwrap())
+        };
+        let (status, first) = post().await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let (status, again) = post().await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["repeated"], true);
+        for answer in [&first, &again] {
+            assert_eq!(answer["turn_id"], json!(id));
+            assert_eq!(answer["session_id"], json!(session));
+        }
+        fixture.settled_row(id).await;
+        assert_eq!(fixture.turns_started(), 1);
+    }
+
     #[tokio::test]
     async fn a_repeat_is_answered_while_every_turn_slot_is_taken() {
         let mut fixture = Fixture::new().await;

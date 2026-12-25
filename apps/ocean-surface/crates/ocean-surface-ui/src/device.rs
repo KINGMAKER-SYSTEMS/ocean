@@ -5,6 +5,9 @@
 //! (`devices/door.rs` in the daemon). Everywhere else [`Device::mode`] is None and
 //! nothing in this file applies.
 
+use std::future::Future;
+use std::time::Duration;
+
 use futures_util::future::{select, Either};
 use gloo_net::http::{Request, Response};
 use gloo_timers::future::TimeoutFuture;
@@ -13,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
-use crate::daemon::{local_storage, percent_encode_query_component};
+use crate::daemon::{local_storage, percent_encode_query_component, tab_storage};
 
 /// This device, as the owner put it on the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +74,10 @@ pub struct Device {
     /// Why Ocean cannot be reached, while it cannot.
     lost: RwSignal<Option<String>>,
     looking: RwSignal<bool>,
-    /// Counts how often the person came back to this page.
+    /// Counts how often the person or the network came back.
     returns: RwSignal<u32>,
+    /// Nobody sees this page now.
+    hidden: RwSignal<bool>,
 }
 
 impl Device {
@@ -82,6 +87,7 @@ impl Device {
             lost: RwSignal::new(None),
             looking: RwSignal::new(false),
             returns: RwSignal::new(0),
+            hidden: RwSignal::new(false),
         }
     }
 
@@ -161,9 +167,33 @@ impl Device {
         spawn_local(self.find_computer());
     }
 
-    pub(crate) fn person_is_back(self) {
+    /// Nothing waits for its next try any longer.
+    pub(crate) fn wake(self) {
         self.returns.update(|returns| *returns += 1);
+    }
+
+    pub(crate) fn person_is_back(self) {
+        self.wake();
         self.look_for_computer();
+    }
+
+    pub(crate) fn set_hidden(self, hidden: bool) {
+        self.hidden.set(hidden);
+    }
+
+    /// Whether to ask for news now. A phone's battery and network are too good for
+    /// a page that nobody sees.
+    pub(crate) fn may_ask(self) -> bool {
+        self.now().is_none() || !self.hidden.get_untracked()
+    }
+
+    /// `pause` on a connected device, for a timer that starts anew when somebody
+    /// comes back to it.
+    pub(crate) fn news_every(self, pause: Duration) -> Option<Duration> {
+        self.is_on().then(|| {
+            self.returns.track();
+            pause
+        })
     }
 
     /// Take in how this device stands. False if Ocean did not say.
@@ -190,8 +220,8 @@ impl Device {
         lost.is_none()
     }
 
-    /// Until the time is over or the person comes back.
-    async fn wait(self, ms: u32) {
+    /// Until the time is over or somebody comes back.
+    pub(crate) async fn wait(self, ms: u32) {
         let returns = self.returns.get_untracked();
         for _ in 0..ms / 250 {
             TimeoutFuture::new(250).await;
@@ -249,9 +279,16 @@ async fn ask_standing() -> Standing {
 
 /// A phone without its network can wait for minutes before a request fails.
 pub(crate) async fn in_time(
-    request: impl std::future::Future<Output = Result<Response, gloo_net::Error>>,
+    request: impl Future<Output = Result<Response, gloo_net::Error>>,
 ) -> Option<Response> {
-    let timeout = TimeoutFuture::new(ANSWER_TIMEOUT_MS);
+    within(ANSWER_TIMEOUT_MS, request).await
+}
+
+pub(crate) async fn within(
+    limit_ms: u32,
+    request: impl Future<Output = Result<Response, gloo_net::Error>>,
+) -> Option<Response> {
+    let timeout = TimeoutFuture::new(limit_ms);
     match select(std::pin::pin!(request), timeout).await {
         Either::Left((response, _)) => response.ok(),
         Either::Right(_) => None,
@@ -303,7 +340,7 @@ async fn disconnect() -> Result<(), String> {
                 .into(),
         );
     }
-    if let Some(storage) = local_storage() {
+    for storage in [local_storage(), tab_storage()].into_iter().flatten() {
         let _ = storage.clear();
     }
     if let Ok(caches) = window().caches() {
@@ -529,6 +566,19 @@ mod tests {
         assert!(!device.is_lost());
         assert!(device.offers(Feature::Sending));
         assert_eq!(device.mode().unwrap().computer, "studio");
+    }
+
+    #[test]
+    fn a_device_asks_for_news_only_while_its_page_shows() {
+        let pause = Duration::from_secs(10);
+        for (device, asks_hidden) in [(device(true), false), (Device::new(), true)] {
+            assert!(device.may_ask());
+            device.set_hidden(true);
+            assert_eq!(device.may_ask(), asks_hidden);
+            device.set_hidden(false);
+            assert!(device.may_ask());
+            assert_eq!(device.news_every(pause), device.is_on().then_some(pause));
+        }
     }
 
     #[test]

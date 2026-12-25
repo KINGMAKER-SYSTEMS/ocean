@@ -1410,12 +1410,24 @@ fn is_hashed_asset(path: &str) -> bool {
 
 /// Health check. STT/TTS routes are always available — per-request errors
 /// carry the daemon's credential state (the proxy no longer holds the xAI key).
-async fn health() -> Json<Value> {
+///
+/// `session_messages` is the daemon's own: the web app sends a message again only
+/// to an Ocean that starts it once. Without a word from the daemon it is null.
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let daemon = async {
+        let url = format!("{}/health", state.daemon_url.trim_end_matches('/'));
+        let answer = state.http_json.get(url).send().await.ok()?;
+        answer.json::<Value>().await.ok()
+    };
+    // Whoever looks after this proxy waits only two seconds.
+    let daemon = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
+    let daemon = daemon.ok().flatten().unwrap_or_default();
     Json(json!({
         "ok": true,
         "service": "ocean-surface-proxy",
         "stt": true,
         "tts": true,
+        "session_messages": daemon["session_messages"],
         "release_revision": std::env::var("OCEAN_SURFACE_RELEASE_REVISION").ok(),
         "proxy_sha256": std::env::var("OCEAN_SURFACE_RELEASE_PROXY_SHA256").ok(),
     }))
@@ -2835,6 +2847,9 @@ mod tests {
     // flag (`cookie_value`, `first_forwarded_value`, `request_is_https`):
     // direct unit tests over built HeaderMaps, no router.
     mod session_cookie_headers;
+
+    // What `/health` passes on from the daemon.
+    mod health;
 
     // The tag that spares an open sessions panel an unchanged list.
     mod session_list;
