@@ -28,8 +28,8 @@ use toml_edit::{
 use crate::{
     config::{
         BrowserSection, CopiesSection, DaemonConfig, DeleteGuardSection, McpSection,
-        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, VoiceSection, VoiceSttConfig,
-        VoiceTtsConfig, WebSearchConfig,
+        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, TitlesSection, VoiceSection,
+        VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -37,7 +37,7 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 13] = [
+const SECTIONS: [&str; 14] = [
     "browser",
     "copies",
     "delete_guard",
@@ -49,6 +49,7 @@ const SECTIONS: [&str; 13] = [
     "provider_retry",
     "provider_round_timeout_secs",
     "roles",
+    "titles",
     "voice",
     "web_search",
 ];
@@ -341,6 +342,7 @@ impl<'d> Reader<'d> {
                 keep_children: self.list("delete_guard.keep_children", guarded),
             },
             copies: self.table("copies", |_: &CopiesSection| Ok(())),
+            titles: self.table_or_default("titles", |_: &TitlesSection| Ok(())),
             mcp,
             project_compatibility: grants,
             project_mcp,
@@ -753,6 +755,7 @@ match = ["silent"]
         assert_eq!(settings.problems, []);
         assert!(settings.config.browser.is_some());
         assert!(settings.config.voice.tts.is_some());
+        assert!(settings.config.titles.unwrap().automatic);
         assert!(settings.config.hooks.stop.is_empty());
         assert!(settings.config.mcp.server.is_empty());
         assert!(settings.config.web_search.is_none());
@@ -795,6 +798,7 @@ match = ["silent"]
                 "project_compatibility",
             ),
             ("[copies]\nsecond_disc = '/backup'", "copies"),
+            ("[titles]\nautomatic = 'no'", "titles"),
             ("[brwser]\nheadful = true", "top level"),
         ] {
             let settings = parsed(&format!("{good}\n{mistake}\n"));
@@ -809,6 +813,12 @@ match = ["silent"]
 
     #[test]
     fn a_broken_table_is_not_replaced_by_its_default() {
+        let off = parsed("[titles]\nautomatic = false\n");
+        assert!(!off.config.titles.unwrap().automatic);
+        assert!(parsed("[titles]\nautomatc = false\n")
+            .config
+            .titles
+            .is_none());
         let settings = parsed("[browser]\nbackend = 'remote'\n[voice.tts]\nlocal_url = 'x'\n");
         assert!(settings.config.browser.is_none());
         assert!(settings.config.voice.tts.is_none());

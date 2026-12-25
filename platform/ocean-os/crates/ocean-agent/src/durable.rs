@@ -32,7 +32,7 @@ pub(crate) fn lock(path: &Path) -> std::io::Result<std::fs::File> {
 /// Replace `target` with `contents`: a reader, or a crash, finds the old file
 /// or the new one. An existing file keeps its permissions; a new one is
 /// readable by its owner only.
-pub(crate) fn replace(target: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+pub fn replace(target: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }

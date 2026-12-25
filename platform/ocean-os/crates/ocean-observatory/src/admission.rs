@@ -245,6 +245,9 @@ mod tests {
             execution_id: id.into(),
             root_execution_id: root.into(),
             parent_execution_id: parent.map(str::to_owned),
+            session_id: String::new(),
+            turn_id: id.into(),
+            request_id: String::new(),
             phase: "running".into(),
             created_at: String::new(),
         }
@@ -274,13 +277,7 @@ mod tests {
             .map(|index| {
                 let id = format!("n{index}");
                 let parent = (index > 0).then(|| format!("n{}", index - 1));
-                ExecutionNode {
-                    execution_id: id,
-                    root_execution_id: "n0".into(),
-                    parent_execution_id: parent,
-                    phase: "running".into(),
-                    created_at: String::new(),
-                }
+                node(&id, "n0", parent.as_deref())
             })
             .collect();
         assert!(matches!(

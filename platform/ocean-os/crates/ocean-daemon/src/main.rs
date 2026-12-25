@@ -110,6 +110,8 @@ mod browser_stream;
 mod bus;
 /// Call HTTP adapters, LiveKit room tokens, session leases and isolated voice turns.
 mod calls;
+/// Titles that chats get from a turn or a model, and the event about them.
+mod chat_titles;
 /// HTTP fulfillment adapter for runtime-owned interactive component waits.
 mod component_interaction;
 /// Copies of chats, databases and agents, every 15 minutes and before an update.
@@ -233,6 +235,8 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+/// `GET /v1/running`: the turns that run now, and what needs a person.
+mod running;
 mod session_diff;
 mod session_inspect;
 /// Turns sent with an id of the caller's own, so a repeat never runs twice.
@@ -868,6 +872,8 @@ fn daemon_routes(longhouse_enabled: bool) -> Router<AppState> {
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
         .route("/v1/host-sessions", get(host_sessions::list))
+        .route("/v1/running", get(running::running))
+        .route("/v1/running/seen", post(running::seen))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/messages", get(session_messages::list))
         .route("/v1/messages/{id}", get(session_messages::get))
@@ -1523,6 +1529,8 @@ async fn main() -> anyhow::Result<()> {
         advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
     };
 
+    chat_titles::announce_written(&state);
+
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
     room_maintenance::spawn_maintenance_loop(&state);
@@ -2121,6 +2129,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/identity",
         "GET /v1/host",
         "GET /v1/host-sessions",
+        "GET /v1/running",
+        "POST /v1/running/seen",
         "POST /v1/agent/turns",
         "GET /v1/messages",
         "GET /v1/messages/{id}",
@@ -2323,6 +2333,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/identity",
             "GET /v1/host",
             "GET /v1/host-sessions",
+            "GET /v1/running",
+            "POST /v1/running/seen",
             "POST /v1/agent/turns",
             "GET /v1/messages",
             "GET /v1/messages/{id}",
@@ -3682,7 +3694,7 @@ fn build_prompt_control_inner(
     lifecycle: Option<LifecyclePermissionContext>,
     wait_hook: Option<PermissionWaitHook>,
 ) -> PromptControl {
-    let notices = session_id.map(|id| state.runtime.turn_notices(id));
+    let notices = session_id.map(|id| state.runtime.turn_notices(request_id, id));
     let control: Arc<dyn PermissionPolicy> = Arc::new(DaemonPermissionPolicy {
         mode,
         request_id,
@@ -7227,6 +7239,7 @@ pub(crate) async fn agent_turn_admission(
         client_context,
         max_turns,
         advisor: advisor_ctl,
+        title,
         create_if_missing,
         // `message` stands for these.
         message_id: _,
@@ -7435,10 +7448,14 @@ pub(crate) async fn agent_turn_admission(
     // Admission owns the session mutation lane before any TurnStarted or
     // request-registry claim. This makes lifecycle truth match execution and
     // lets compact reject an already-admitted turn without a check/lock race.
-    let session_lease = match continuation_lease
-        .map(Ok)
-        .unwrap_or_else(|| state.runtime.try_session_operation(core_sid(session_id)))
-    {
+    let session_lease = match continuation_lease {
+        Some(lease) => Ok(lease),
+        None => {
+            let session_id = core_sid(session_id);
+            state.runtime.session_operation_soon(session_id).await
+        }
+    };
+    let session_lease = match session_lease {
         Ok(lease) => lease,
         Err(_) => {
             return refused(
@@ -7706,6 +7723,9 @@ pub(crate) async fn agent_turn_admission(
                 cwd: prompt_req.cwd.clone(),
             },
         );
+    }
+    if let Some(title) = &title {
+        chat_titles::give(&state, &session_lease, title);
     }
     emit_agent(
         &state.events,
@@ -9540,20 +9560,8 @@ fn persist_session_title_with_lease(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))?;
     // Publish a session-scoped title notification while the lease is held,
     // without advancing `config_revision` or triggering transcript `/sync`.
-    emit_agent(
-        &state.events,
-        &state.agent_events,
-        session_id,
-        AgentTurnEvent::Extension {
-            extension: "ocean.session_title_changed".into(),
-            payload: json!({
-                "session_id": session_id,
-                "title": &reloaded.title,
-                "title_source": reloaded.title_source,
-            }),
-            scope: Some(session_id),
-        },
-    );
+    let source = reloaded.title_source;
+    chat_titles::announce(state, session_id, reloaded.title.as_deref(), source);
     Ok(reloaded)
 }
 
@@ -35306,16 +35314,17 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 186 = 158 (through local background Ollama preloading, #1026) plus
+        // 188 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
         // POST /v1/voice/realtime/session (#1760), the extension list and
         // status reads, installing, trusting, enabling and disabling one, the
         // owner's device action, the seven owner routes for connected
         // devices, the four routes of session_inspect, the tool server list,
-        // GET /v1/host-sessions, the two message reads and the two undo routes.
+        // GET /v1/host-sessions, the list of running turns with the route that
+        // takes an entry off it, the two message reads and the two undo routes.
         assert_eq!(
             banner.len(),
-            186,
+            188,
             "route baseline changed; review the manifest"
         );
 
