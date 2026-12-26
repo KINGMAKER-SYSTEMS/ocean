@@ -1530,9 +1530,9 @@ They can also work in rooms. A room approves an agent's folder as it is, and an 
 Ocean can change these two. The agent then stops in the room until you approve it again.
 The web app shows the change under **What changed**. **Approve again** is there only in the
 desktop app on the computer that runs this Ocean, for up to 20 rooms at once.
-`POST /v1/rooms/agents/{package_id}/renewal` does the same for the rooms that you name; `GET`
-on that path lists them. To avoid that, copy the folder under a name of your own, which no
-update changes, and add that agent.
+`POST /v1/rooms/agents/{package_id}/renewal` does the same for the rooms that you name, with
+the header `X-Ocean-Operator` and the digest that `GET` on that path shows. To avoid that,
+copy the folder under a name of your own, which no update changes, and add that agent.
 
 An agent of your own can be a helper too:
 
