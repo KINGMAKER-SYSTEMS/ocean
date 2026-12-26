@@ -7,6 +7,8 @@ adoption, or a claim that any implementation is complete. Record explicit design
 acceptance in this canonical public proposal or a linked public decision record
 before source work; private records do not establish public acceptance.
 
+**Note of 2026-12-25:** the plugin `ocean-subagents`, named below as evidence, is gone with its installer.
+
 ## Problem and current evidence
 
 The proposed contract requires generic ownership, launch fencing, and observed

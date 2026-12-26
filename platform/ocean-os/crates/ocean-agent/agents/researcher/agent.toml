@@ -1,0 +1,3 @@
+# One of Ocean's own agents. Ocean keeps it up to date until somebody changes it.
+description = "Finds out how something works or where it is, in code or documents, and reports it with file and line."
+tools = ["read", "ls", "glob", "grep", "ast_grep", "recall", "session_ask"]
