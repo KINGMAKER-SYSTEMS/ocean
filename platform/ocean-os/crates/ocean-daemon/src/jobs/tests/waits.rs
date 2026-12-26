@@ -1,6 +1,12 @@
 //! What a chat waits for without a command.
 
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+use axum::{routing::get, Router};
+use tokio::net::TcpListener;
+
 use super::*;
+use crate::github::checks::tests::Gh;
 
 impl Fixture {
     /// Ask to wait in a turn of the chat, as the model does.
@@ -289,7 +295,7 @@ async fn an_older_ocean_tells_the_chat_that_its_wait_is_lost() {
 async fn a_chat_that_nobody_wakes_is_held_and_nothing_is_saved() {
     let fixture = Fixture::new().await;
     let turn = fixture.held_turn();
-    assert!(turn.waits() && !turn.goes_on_by_itself());
+    assert!(!turn.waits().is_empty() && !turn.goes_on_by_itself());
     let file = json!({"what": "file", "target": "done"});
     let (result, ()) = tokio::join!(fixture.wait(&turn, file), async {
         sleep(Duration::from_millis(300)).await;
@@ -340,7 +346,7 @@ async fn a_chat_that_nobody_wakes_is_held_and_nothing_is_saved() {
         runs_commands: false,
         ..fixture.new_turn(fixture.chat, None)
     });
-    assert!(!phone_call.waits());
+    assert!(phone_call.waits().is_empty());
 }
 
 /// It cannot be told to call the tool, and its long sleeps stay commands.
@@ -352,18 +358,152 @@ async fn an_agent_without_the_tool_does_not_wait() {
             .map(|tool| tool.to_string())
             .collect::<Vec<_>>()
     };
-    assert!(lists_waits(None));
-    assert!(lists_waits(Some(&list(&["jobs", "wait_for"]))));
-    assert!(!lists_waits(Some(&list(&["bash", "jobs"]))));
+    let of = |tools: &[&str]| lists_waits(Some(&list(tools)));
+    assert_eq!(lists_waits(None), What::ALL);
+    assert_eq!(of(&["bash", "jobs", "web_fetch"]), []);
+    // Nor does it get further by waiting than its own tools do.
+    let here = [What::Job, What::Line, What::File, What::Time];
+    assert_eq!(of(&["jobs", "wait_for"]), here);
+    let web = of(&["jobs", "wait_for", "web_fetch"]);
+    assert!(web.contains(&What::Url) && !web.contains(&What::Checks));
+    let shell = of(&["bash", "jobs", "wait_for"]);
+    assert!(shell.contains(&What::Checks) && !shell.contains(&What::Url));
 
     let fixture = Fixture::new().await;
     let turn = fixture.jobs().of_turn(NewTurn {
-        waits: false,
+        waits: Vec::new(),
         ..fixture.new_turn(fixture.chat, None)
     });
-    assert!(turn.are_there() && !turn.waits());
+    assert!(turn.are_there() && turn.waits().is_empty());
     let time = json!({"what": "time", "limit_secs": 1});
     fixture.wait(&turn, time).await.unwrap_err();
+
+    let turn = fixture.jobs().of_turn(NewTurn {
+        waits: here.to_vec(),
+        ..fixture.new_turn(fixture.chat, None)
+    });
+    for args in [
+        json!({"what": "url", "target": "http://127.0.0.1:1/"}),
+        json!({"what": "checks"}),
+    ] {
+        let refused = fixture.wait(&turn, args).await.unwrap_err();
+        assert_eq!(refused, "this chat cannot wait for that");
+    }
+}
+
+/// Answers with 503 until it is told to be up.
+async fn server() -> (String, Arc<Notify>) {
+    let (is_up, go) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let page = {
+        let is_up = is_up.clone();
+        move || async move {
+            match is_up.load(SeqCst) {
+                true => (StatusCode::OK, "app\nversion 2\n"),
+                false => (StatusCode::SERVICE_UNAVAILABLE, "version 2 comes soon"),
+            }
+        }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/health", listener.local_addr().unwrap());
+    let app = Router::new().route("/health", get(page));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let up = go.clone();
+    tokio::spawn(async move {
+        up.notified().await;
+        is_up.store(true, SeqCst);
+    });
+    (address, go)
+}
+
+#[tokio::test]
+async fn an_address_that_answers_wakes_the_chat_and_a_held_one_goes_on() {
+    let fixture = Fixture::new().await;
+    let turn = fixture.own_turn();
+    let (address, go) = server().await;
+    let page = json!({"what": "url", "target": address, "pattern": "^version"});
+    let number = fixture.waits(&turn, page.clone()).await;
+    let never = json!({"what": "url", "target": address, "pattern": "3", "limit_secs": 1});
+    let never = fixture.waits(&turn, never).await;
+    fixture.ended(never).await;
+    let note = fixture.told().await.unwrap();
+    assert!(
+        note.contains("it has not happened within 1 s (after "),
+        "{note}"
+    );
+    assert!(
+        note.contains("The last answer was 503 Service Unavailable."),
+        "{note}"
+    );
+    assert_eq!(fixture.job(number).await.unwrap().state, JobState::Running);
+
+    let held = fixture.held_turn();
+    let (result, ()) = tokio::join!(fixture.wait(&held, page), async {
+        sleep(Duration::from_millis(300)).await;
+        go.notify_one();
+    });
+    let result = result.unwrap();
+    assert!(text(&result).ends_with("\nversion 2"), "{result:?}");
+    fixture.ended(number).await;
+    let note = fixture.told().await.unwrap();
+    assert!(note.contains("the page has such a line (after "), "{note}");
+    assert!(note.contains("\nversion 2\n"), "{note}");
+}
+
+#[tokio::test]
+async fn the_checks_of_a_commit_wake_the_chat_when_all_are_done() {
+    let mut fixture = Fixture::new().await;
+    let gh = Gh::in_folder(fixture.dir.path());
+    gh.has(&[("Build", None)]);
+    let turn = fixture.own_turn();
+    let sha = "a".repeat(40);
+    let checks = |limit: u64| {
+        let target = format!("ada/app@{sha}");
+        json!({"what": "checks", "target": target, "limit_secs": limit})
+    };
+    let number = fixture.waits(&turn, checks(600)).await;
+    let job = fixture.job(number).await.unwrap();
+    assert_eq!(job.command, format!("wait_for checks of ada/app@{sha}"));
+    let short = fixture.waits(&turn, checks(1)).await;
+    fixture.ended(short).await;
+    let note = fixture.told().await.unwrap();
+    assert!(
+        note.contains("0 of 1 checks are done; not done: Build"),
+        "{note}"
+    );
+
+    // They end while no daemon runs.
+    fixture.state.shutdown.cancel();
+    gh.has(&[("Build", Some("failure"))]);
+    fixture.restart().await;
+    assert_eq!(fixture.ended(number).await.state, JobState::Ended);
+    let note = fixture.told().await.unwrap();
+    assert!(
+        note.contains("ended: 0 of 1 checks have passed (after "),
+        "{note}"
+    );
+    assert!(note.contains("\nfailure: Build (https://"), "{note}");
+
+    // The folder is no clone from GitHub.
+    let turn = fixture.own_turn();
+    let error = fixture.wait(&turn, json!({"what": "checks"})).await;
+    assert!(error.unwrap_err().contains("no repository on GitHub"));
+}
+
+/// A later Ocean can wait for more.
+#[tokio::test]
+async fn a_wait_that_this_ocean_does_not_know_is_told_as_lost() {
+    let mut fixture = Fixture::new().await;
+    let turn = fixture.own_turn();
+    let number = fixture
+        .waits(&turn, json!({"what": "file", "target": "done"}))
+        .await;
+    fixture.state.shutdown.cancel();
+    let jobs = rusqlite::Connection::open(fixture.dir.path().join("messages.db")).unwrap();
+    let later = r#"UPDATE jobs SET wait = '{"what":"moon","limit_secs":9,"until_ms":9}'"#;
+    assert_eq!(jobs.execute(later, []), Ok(1));
+    fixture.restart().await;
+    assert_eq!(fixture.ended(number).await.state, JobState::Lost);
+    assert!(fixture.told().await.unwrap().contains("is lost"));
 }
 
 #[tokio::test]

@@ -185,7 +185,7 @@ async fn a_long_sleep_is_a_wait_and_holds_up_nothing_that_comes_after_it() {
     assert!(begun.elapsed() < Duration::from_secs(60));
 }
 
-/// Every request carries the definition: 690 bytes, or about 170 tokens.
+/// Every request carries the definition: 850 bytes, or about 210 tokens.
 #[test]
 fn the_definition_of_the_wait_is_short() {
     for woken in [true, false] {
@@ -196,7 +196,32 @@ fn the_definition_of_the_wait_is_short() {
         assert_eq!(ends, woken);
         let bytes =
             tool.name().len() + tool.description().len() + tool.parameters().to_string().len();
-        assert!(bytes < 660, "{bytes}");
+        assert!(bytes < 860, "{bytes}");
+    }
+}
+
+/// Only what asks somebody else with the owner's login needs a yes.
+#[test]
+fn a_wait_says_what_there_is_and_asks_before_it_uses_a_login() {
+    let host = new_host();
+    host.woken.set(true).unwrap();
+    let tool = WaitForTool::new(host, "/".into());
+    let what = &tool.parameters()["properties"]["what"];
+    let all = json!(["job", "line", "file", "url", "checks", "time"]);
+    assert_eq!(what["enum"], all);
+    let said = what["description"].as_str().unwrap();
+    assert!(said.starts_with("job: it ends. line: a file "), "{said}");
+    for (what, asks) in [
+        ("job", None),
+        ("line", None),
+        ("file", None),
+        ("url", None),
+        ("checks", Some("wait_for checks")),
+        ("time", None),
+        ("moon", None),
+    ] {
+        let asked = tool.permission_for(&json!({ "what": what }));
+        assert_eq!(asked.as_deref(), asks, "{what}");
     }
 }
 

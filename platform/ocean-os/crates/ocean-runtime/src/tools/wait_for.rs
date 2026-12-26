@@ -1,14 +1,15 @@
-//! `wait_for` waits for a job, a line, a file or a time, so that no agent has to ask again
-//! and again.
+//! `wait_for` waits for whatever a chat can wait for ([`What`]), so that no agent has to
+//! ask again and again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::jobs::{wait::HOLDS, JobHost, Wait};
+use crate::jobs::{wait::HOLDS, JobHost, Wait, What};
 use crate::types::{AgentTool, AgentToolResult};
 
 /// How long a call may take that holds its turn.
@@ -25,7 +26,7 @@ impl WaitForTool {
     }
 }
 
-/// It reads what `read` reads, and asks for as little.
+/// It reads what `read` and `web_fetch` read, and asks for as little.
 #[async_trait]
 impl AgentTool for WaitForTool {
     fn name(&self) -> &str {
@@ -42,16 +43,25 @@ impl AgentTool for WaitForTool {
         }
     }
     fn parameters(&self) -> Value {
+        let waits = self.host.waits().iter().map(|what| what.words());
+        let (names, meanings): (Vec<_>, Vec<_>) = waits
+            .map(|(name, meaning)| (name, format!("{name}: {meaning}.")))
+            .unzip();
         json!({
             "type": "object",
             "properties": {
-                "what": {"type": "string", "enum": ["job", "line", "file", "time"], "description": "job: it ends. line: a file or the output of a job has a line that matches. file: it exists. time: limit_secs are over."},
-                "target": {"type": "string", "description": "Path or job number."},
-                "pattern": {"type": "string", "description": "Regular expression for line."},
+                "what": {"type": "string", "enum": names, "description": meanings.join(" ")},
+                "target": {"type": "string", "description": "Path, job number, address, or commit: one of this folder (default HEAD) or owner/repo@hash."},
+                "pattern": {"type": "string", "description": "Regular expression for line or url."},
                 "limit_secs": {"type": "integer", "description": "Default 3600, at most 604800."}
             },
             "required": ["what"]
         })
+    }
+    /// GitHub is asked with the login that the owner gave to `gh`.
+    fn permission_for(&self, args: &Value) -> Option<String> {
+        let what = What::deserialize(&args["what"]).ok()?;
+        (what == What::Checks).then(|| "wait_for checks".into())
     }
     fn writes_files(&self) -> bool {
         false

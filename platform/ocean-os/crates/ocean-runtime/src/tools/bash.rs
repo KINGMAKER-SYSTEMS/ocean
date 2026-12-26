@@ -15,7 +15,7 @@ use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
-use crate::jobs::{folder::STAGES, Job, JobHost, Wait, LONGEST};
+use crate::jobs::{folder::STAGES, Job, JobHost, Wait, What, LONGEST};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
@@ -583,8 +583,8 @@ impl BashTool {
 
     /// Wait without a process, if the command does nothing but sleep.
     async fn only_wait(&self, id: &str, sleep: &Sleep) -> Option<AgentToolResult> {
-        let host = self.jobs.as_ref().filter(|host| host.waits())?;
-        if !sleep.is_all {
+        let host = self.jobs.as_ref()?;
+        if !sleep.is_all || !host.waits().contains(&What::Time) {
             return None;
         }
         let cwd = self.cwd.clone().unwrap_or_default();

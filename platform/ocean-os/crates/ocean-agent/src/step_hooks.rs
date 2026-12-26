@@ -118,7 +118,7 @@ impl StepHooks {
     /// Whether a hook of this chat is asked before the agent reads a file.
     pub(crate) fn check_reads(&self) -> bool {
         let call = ToolUse {
-            tool_name: claude_code_name("read").to_owned(),
+            tool_name: claude_code_name("read", &Value::Null).to_owned(),
             tool_input: Value::Null,
             tool_use_id: String::new(),
             own_name: "read".to_owned(),
@@ -296,9 +296,10 @@ impl StepHooks {
     /// The call as each file that it changes shows it.
     fn uses(&self, call: HookedCall<'_>) -> impl Iterator<Item = ToolUse> {
         let inputs = claude_code_inputs(call.name, call.args, Path::new(&self.about.cwd));
+        let tool_name = claude_code_name(call.name, call.args).to_owned();
         let (id, name) = (call.id.to_owned(), call.name.to_owned());
         inputs.into_iter().map(move |tool_input| ToolUse {
-            tool_name: claude_code_name(&name).to_owned(),
+            tool_name: tool_name.clone(),
             tool_input,
             tool_use_id: id.clone(),
             own_name: name.clone(),

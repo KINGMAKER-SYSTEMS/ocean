@@ -153,7 +153,7 @@ Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain.
 | `session_list` | Shows who gave the session its task, its helpers with their states and questions, and results that have not reached it yet | `built` |
 | `session_ask` | Asks whoever gave the task. The turn ends with it | `built` |
 | `session_cancel` | Stops a task that the session sent, with everything beneath it | `built` |
-| `wait_for` | Waits for a job, a line, a file or a time. See [Waits](#waits) | `built` |
+| `wait_for` | Waits for a job, a line, a file, an address, the checks of a commit or a time. See [Waits](#waits) | `built` |
 
 Ocean ties each tool to the session, the turn and the message that uses it. A
 model never says who it is. `session_ask` is for a session that works on somebody's
@@ -503,12 +503,42 @@ Everything here is `built`. An agent that wants to know when something has happe
 | `job` | A job of this chat has ended. The chat gets the result of the job and nothing else | Its number | |
 | `line` | A file, or what a job of this chat prints, has a line that matches. A line without an end counts | A path or a number | A regular expression |
 | `file` | The file exists | A path | With the version that an earlier answer named: the file is another one by its time, size or number |
+| `url` | An address answers a GET with 2xx | An `http` or `https` address without a login | A regular expression that a line of the page has to match as well |
+| `checks` | All checks of a commit on GitHub are done, whether they passed or not | A commit of the repository in the chat's folder, by default `HEAD`, or `owner/repo@` and the full hash | |
 | `time` | `limit_secs` are over | | |
+
+Which one to use:
+
+- For your own command, start it in the background and end the turn. Its result comes by
+  itself, and nobody has to wait for it.
+- For a word that a command or a server prints, wait for the `line`. It comes long before
+  the command ends, or although it never does.
+- For something that another program makes on this computer, wait for the `file`.
+- For a server or a deployment to be up, wait for the `url`, with a pattern if the old
+  version answers too. Where a line in a log says the same, prefer that: it is seen sooner.
+- After a push, wait for the `checks`.
+- When nothing says that it is time, wait for a `time`. That is also right for a service
+  that may only be asked now and then.
 
 What happened before the call counts, and is the result of the call. Of a file, its last
 1 MiB from before the call is searched. After `limit_secs`, an hour if the call names none
 and seven days at the most, the chat hears that it did not happen. It hears at once when it
-can no longer happen, because the job has ended or the file was gone for ten seconds.
+can no longer happen, because the job has ended, the file was gone for ten seconds or a
+commit had no checks for five minutes.
+
+Ocean asks an address as `web_fetch` does, with the same limits for redirects, time and
+size, and sends no cookie and no login. It asks every 15 seconds. An address that does not
+answer yet is no mistake; when the time is over, the chat hears what it answered last.
+
+For checks, Ocean asks the installed `gh`, with the login that its owner gave to it, and
+holds no token itself. It asks once in 30 seconds for one commit, however many chats wait,
+and pauses when GitHub says so. A check is done when it passed, failed, was skipped or was
+cancelled. A cancelled one does not count when a later one of the same name took its place.
+While a workflow still goes on, or somebody has started it again, the wait goes on too, even
+if every job that GitHub shows is done. The chat reads how many passed, which did not, and
+how long ago the last one was done. Without a name the commit is taken from the folder when
+the wait begins, and `origin` says the repository. For a pull request from a fork, name the
+repository that runs the checks.
 
 What follows depends on whether Ocean may [wake](#wakes) the chat:
 
@@ -520,13 +550,17 @@ What follows depends on whether Ocean may [wake](#wakes) the chat:
 
 A wait has a number among the jobs and shares their limits, their one note, their wakes and
 all ways to stop them. One that somebody stopped wakes nobody, like a job. No program runs
-for it: the daemon looks once a second at a line or a file, and at the clock every 30
-seconds. So it goes on after a restart, also one of the computer, and looks first whether
+for it: the daemon looks once a second at a line or a file, less often at what other
+computers know, and at the clock every 30 seconds. So it goes on after a restart, also one of the computer, and looks first whether
 it happened meanwhile. After the computer slept it is half a minute late at the most.
 
-`wait_for` reads what the tool `read` reads and asks for as little. It knows only the jobs
-of its own chat. A named agent has it if it lists `wait_for` and `jobs`; without it, its long
-sleeps stay commands.
+`wait_for` reaches nothing that the agent could not ask for itself. It reads what the tools
+`read` and `web_fetch` read and asks for as little, and [hooks](HOOKS.md#tools) for those
+tools are asked about it too. For `checks` it needs permission, because it uses a login. It
+knows only the jobs of its own chat. A named agent has it if it lists `wait_for` and `jobs`,
+and can wait for a `url` only with `web_fetch` and for `checks` only with `bash`. The same
+holds for a chat that stays on its owner's own computers. Without `wait_for`, long sleeps
+stay commands.
 
 In a chat with jobs, a command that does nothing but `sleep` for more than two minutes
 becomes a wait for that time. If more comes after the sleep and Ocean may wake the chat, it
@@ -594,7 +628,7 @@ guesses.
 | The end of a turn cannot be saved | It stays in memory and is tried again. `/health` counts it in `message_writes_pending` | `built` |
 | The daemon is too old for a field | It ignores the field and does not echo it. `session_messages` in `/health` says what it knows | `built` |
 | Ocean stops while it wakes a session | The results are owed again and come with another wake, at the next start | `built` |
-| Ocean stops while a chat waits for a line, a file or a time | The next daemon goes on with it. What happened meanwhile counts, and then the time | `built` |
+| Ocean stops while a chat [waits](#waits) without a command | The next daemon goes on with it. What happened meanwhile counts, and then the time | `built` |
 | The model cannot be reached for any wake | The results stay `owed` and come with the next turn | `built` |
 | The same, and the session works on a task of its own | That ends as `failed` with `wake_failed` | `built` |
 | The provider of a wake is at its limit | The chat waits for it like after a turn of the person. The results stay `owed` meanwhile | `built` |
@@ -698,7 +732,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Table, states, clean-up | [`ocean-store/src/session_messages.rs`](../crates/ocean-store/src/session_messages.rs) | `cargo test --locked -p ocean-store --lib session_messages` |
 | Ids, waiting, results, cancel, restarts | [`ocean-daemon/src/session_messages.rs`](../crates/ocean-daemon/src/session_messages.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` |
 | Jobs of a chat | [`ocean-daemon/src/jobs.rs`](../crates/ocean-daemon/src/jobs.rs), [`ocean-store/src/jobs.rs`](../crates/ocean-store/src/jobs.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon jobs::` and `--test jobs` |
-| Waits | [`ocean-runtime/src/jobs/wait.rs`](../crates/ocean-runtime/src/jobs/wait.rs), [`ocean-daemon/src/jobs/waits.rs`](../crates/ocean-daemon/src/jobs/waits.rs) | `cargo test --locked -p ocean-runtime --lib jobs::wait` and `-p ocean-daemon --bin ocean-daemon jobs::tests::waits` |
+| Waits | [`ocean-runtime/src/jobs/wait.rs`](../crates/ocean-runtime/src/jobs/wait.rs), [`ocean-daemon/src/jobs/waits.rs`](../crates/ocean-daemon/src/jobs/waits.rs), [`ocean-daemon/src/github/checks.rs`](../crates/ocean-daemon/src/github/checks.rs) | `cargo test --locked -p ocean-runtime --lib jobs::wait` and `-p ocean-daemon --bin ocean-daemon -- jobs::tests::waits github::checks` |
 | The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
 | Wakes | [`ocean-daemon/src/wakes.rs`](../crates/ocean-daemon/src/wakes.rs), [`ocean-store/src/wakes.rs`](../crates/ocean-store/src/wakes.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon wakes::` and `-p ocean-store --lib wakes` |
 | Helpers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs), [`ocean-store/src/helpers.rs`](../crates/ocean-store/src/helpers.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon helpers::`, `--test helpers` and `-p ocean-store --lib helpers` |

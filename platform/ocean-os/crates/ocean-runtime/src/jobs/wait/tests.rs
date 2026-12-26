@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::*;
 
-fn parsed(args: Value) -> Result<Wait, String> {
+pub(super) fn parsed(args: Value) -> Result<Wait, String> {
     let cwd = if cfg!(windows) { "C:/work" } else { "/work" };
     Wait::parse(&args, Path::new(cwd))
 }
@@ -46,6 +46,19 @@ fn a_call_is_read_and_says_what_it_waits_for() {
             json!({"what": "time", "target": "x", "limit_secs": 90}),
             "wait_for 1 min 30 s",
         ),
+        (
+            json!({"what": "url", "target": "http://a.test/", "pattern": "^v2"}),
+            "wait_for \"^v2\" at http://a.test/",
+        ),
+        (
+            json!({"what": "url", "target": "http://a.test/"}),
+            "wait_for http://a.test/",
+        ),
+        // A commit can have a number for a name too, and is no job and no file.
+        (
+            json!({"what": "checks", "target": 1234567, "pattern": ".*"}),
+            "wait_for checks of 1234567",
+        ),
     ] {
         assert_eq!(parsed(args).unwrap().words(), words);
     }
@@ -55,9 +68,13 @@ fn a_call_is_read_and_says_what_it_waits_for() {
     // A file can have a number for a name.
     let file = parsed(json!({"what": "line", "target": "./12", "pattern": "x"})).unwrap();
     assert_eq!(file.job(), None);
+    let commit = parsed(json!({"what": "checks", "target": "1234567"})).unwrap();
+    assert_eq!((commit.job(), commit.path()), (None, None));
+    assert_eq!(parsed(json!({"what": "checks"})).unwrap().target, None);
 
     for (args, problem) in [
-        (json!({"what": "url"}), "'what'"),
+        (json!({"what": "moon"}), "'what'"),
+        (json!({"what": "url"}), "'target'"),
         (json!({"what": "time"}), "'limit_secs'"),
         (
             json!({"what": "time", "limit_secs": 604_801}),

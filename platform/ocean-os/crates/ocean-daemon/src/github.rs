@@ -32,6 +32,7 @@ use tokio::{
 
 use crate::AppState;
 
+pub(crate) mod checks;
 mod gh;
 
 const GITHUB_ORIGIN: &str = "https://api.github.com";
@@ -267,10 +268,15 @@ async fn resolve_workspace_remote(
     root: PathBuf,
     remote_timeout: Duration,
 ) -> Result<RepoIdentity, ApiError> {
+    let raw = git_prints(&root, &["remote", "get-url", "origin"], remote_timeout).await?;
+    parse_github_remote(raw.trim())
+}
+
+async fn git_prints(root: &FsPath, args: &[&str], limit: Duration) -> Result<String, ApiError> {
     let child = Command::new("git")
         .arg("-C")
-        .arg(&root)
-        .args(["remote", "get-url", "origin"])
+        .arg(root)
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -278,9 +284,8 @@ async fn resolve_workspace_remote(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| ApiError::no_origin())?;
-    let bytes = collect_child_stdout(child, remote_timeout).await?;
-    let raw = std::str::from_utf8(&bytes).map_err(|_| ApiError::not_github())?;
-    parse_github_remote(raw.trim())
+    let bytes = collect_child_stdout(child, limit).await?;
+    String::from_utf8(bytes).map_err(|_| ApiError::not_github())
 }
 
 async fn collect_child_stdout(

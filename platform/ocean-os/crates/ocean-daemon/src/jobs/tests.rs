@@ -40,6 +40,15 @@ pub(crate) fn this_program() -> Runner {
     }
 }
 
+/// Where a test keeps jobs, below `root`.
+pub(crate) fn place(root: PathBuf) -> Place {
+    Place {
+        root,
+        runner: this_program(),
+        checks: Arc::new(Checks::of("gh")),
+    }
+}
+
 /// A daemon with one chat, whose folder is `dir`.
 struct Fixture {
     state: AppState,
@@ -75,6 +84,7 @@ impl Fixture {
         let place = Place {
             root: self.dir.path().join("jobs"),
             runner: self.runner.clone(),
+            checks: Arc::new(Checks::of(self.dir.path().join("gh"))),
         };
         let path = self.dir.path().join("messages.db");
         let shutdown = self.state.shutdown.clone();
@@ -101,7 +111,7 @@ impl Fixture {
             inbox: Arc::default(),
             hears_jobs: true,
             runs_commands: true,
-            waits: true,
+            waits: What::ALL.to_vec(),
             woken: true,
             runtime: Arc::clone(&self.state.runtime),
         }

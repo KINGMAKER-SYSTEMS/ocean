@@ -308,6 +308,19 @@ async fn fetch_bounded(
     fetch_with_client(&client, url, max_body_bytes).await
 }
 
+/// What the tool `web_fetch` would get from this address, for somebody who waits for it:
+/// with the same limits and, like there, without a cookie or a login.
+pub(crate) async fn fetch_as_tool(url: &str) -> Result<BoundedFetch, String> {
+    fetch_bounded(
+        url,
+        DestinationPolicy::Legacy,
+        DEFAULT_TIMEOUT,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_MAX_BODY_BYTES,
+    )
+    .await
+}
+
 /// Capture with a client and initial destination already approved by the caller.
 async fn fetch_with_client(
     client: &reqwest::Client,

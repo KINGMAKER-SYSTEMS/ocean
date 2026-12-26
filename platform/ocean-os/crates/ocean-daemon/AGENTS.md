@@ -597,7 +597,14 @@ target.
     second one. `Job::wait` holds what the next daemon needs, `Running::wait` ends one.
     A chat that no wake would follow must never end its turn for a wait (`is_woken_later`),
     so its call holds. Look first and ask for the time then, or what happened while no
-    daemon ran is lost. Every look runs on a thread that a dead disk may keep.
+    daemon ran is lost. `jobs/waits/looks.rs` has what looks and how often: at a disk on a
+    thread that a dead one may keep, at an address like `web_fetch`, and at GitHub.
+    `lists_waits` keeps an agent from waiting for what its own tools could not ask for.
+  - `github/checks.rs` has the checks of a commit. `Checks` is one for all chats, because
+    nothing may ask about one commit twice in 30 seconds; it never gives an answer from
+    before the call, because somebody may just have started the checks again. Only `gh` is
+    asked, without `[github] use_gh`, so the tool needs permission. Test with the stand-in
+    `Gh`, never with GitHub: `--bin ocean-daemon github::checks`.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
 - `helpers.rs` has the tools `session_send`, `session_list` and `session_cancel` and what

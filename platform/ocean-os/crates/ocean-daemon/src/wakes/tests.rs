@@ -17,7 +17,7 @@ use tokio::{task::JoinHandle, time::timeout};
 use super::*;
 use crate::{
     agent_turn,
-    jobs::{tests::this_program, Place},
+    jobs::tests::place,
     message_dispatcher,
     tests::{
         canonical_test_workspace, isolated_room_fixture_state, process_env_guard_async,
@@ -297,10 +297,7 @@ async fn daemon(dir: &tempfile::TempDir, model: &Arc<Model>) -> (AppState, JoinH
     runtime.set_test_turn_provider(model.clone());
     runtime.set_model(ocean_runtime::FAKE_TOOL_MODEL).unwrap();
     runtime.interrupt_unfinished_turns();
-    let place = Place {
-        root: dir.path().join("jobs"),
-        runner: this_program(),
-    };
+    let place = place(dir.path().join("jobs"));
     let path = dir.path().join("messages.db");
     let shutdown = state.shutdown.clone();
     let opened = SessionMessages::open(&path, &state.runtime, Some(place), shutdown).await;

@@ -86,7 +86,8 @@ provider leaves its helpers at work. Verify with
 ## Commands in the background
 
 `jobs.rs` shows the running jobs (`GET /v1/jobs?running=true`): those of the open chat in
-one line each below its helpers, with what it waits for and until when, those of all chats among the running work of the Island.
+one line each below its helpers, with what it waits for and until when, those of all chats
+among the running work of the Island.
 `Daemon::fetch_attention` keeps the list; a call that its turn still waits for is not in
 it. Stop sends the number to `POST /v1/jobs/{n}/stop`. The door for connected devices
 refuses both routes, so a device does not ask and shows none. Verify with

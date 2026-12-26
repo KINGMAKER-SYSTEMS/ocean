@@ -1492,9 +1492,12 @@ chat is idle; in Zed, which would not show that turn, with your next message. St
 write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a job, and
 [Wakes](SESSION_MESSAGES.md#wakes) says when a chat goes on by itself.
 
-An agent that only waits, for a job, a line in a file, a file or a time, ends its turn, and
-Ocean goes on with the chat when it has happened. Such a [wait](SESSION_MESSAGES.md#waits)
-is a job without a command, with a number and all the ways to stop one.
+An agent that only waits, for a job, a line in a file, a file, an address, the checks of a
+commit on GitHub or a time, ends its turn, and Ocean goes on with the chat when it has
+happened. Such a [wait](SESSION_MESSAGES.md#waits)
+is a job without a command, with a number and all the ways to stop one. For checks the
+daemon needs the [GitHub CLI](https://cli.github.com) `gh` on its PATH and its login for
+github.com (`gh auth login`), and the agent needs your permission.
 
 In the terminal, `/jobs` lists the commands and waits of the chat, `/jobs stop 12` ends one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,

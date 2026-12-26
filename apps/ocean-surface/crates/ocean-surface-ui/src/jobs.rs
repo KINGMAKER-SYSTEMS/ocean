@@ -1,5 +1,6 @@
-//! The commands that go on in the background, and what chats wait for: those of the open chat in one line each
-//! below it, and those of all chats among the running work of the Island.
+//! The commands that go on in the background, and what chats wait for: those of the open
+//! chat in one line each below it, and those of all chats among the running work of the
+//! Island.
 //! `Daemon::fetch_attention` keeps the list. The door for connected devices lets none of
 //! this through, so there the list stays empty.
 
@@ -57,6 +58,14 @@ impl Job {
             time.push_str(&format!(", until {}", until.format(format)));
         }
         time
+    }
+
+    /// What its button does, for those who only hear it.
+    fn stop(&self) -> &'static str {
+        match self.wait {
+            Some(_) => "Stop waiting for this",
+            None => "Stop this command",
+        }
     }
 }
 
@@ -156,7 +165,7 @@ pub fn BackgroundCommands(daemon: Daemon) -> impl IntoView {
     let daemon = StoredValue::new(daemon);
     view! {
         <Show when=move || !its.with(Vec::is_empty)>
-            <ul class="helpers" aria-label="Commands in the background">
+            <ul class="helpers" aria-label="Commands and waits in the background">
                 <For each=move || its.get() key=|job| job.job let:job>
                     <li class="helpers__one">
                         <span class="helpers__title" title=job.command.clone()>
@@ -165,7 +174,7 @@ pub fn BackgroundCommands(daemon: Daemon) -> impl IntoView {
                         <span class="helpers__doing">"· " {job.time()}</span>
                         <button
                             type="button"
-                            aria-label="Stop this command"
+                            aria-label=job.stop()
                             disabled=move || stopping.with(|numbers| numbers.contains(&job.job))
                             on:click=move |_| daemon.with_value(|daemon| daemon.stop_job(job.job))
                         >
@@ -207,14 +216,18 @@ pub(crate) mod tests {
         assert!(of_chat(&jobs, None).is_empty());
         assert!(jobs[0].since().starts_with("2026-12-24T"));
         assert_eq!(jobs[0].time(), "since 10:02");
+        assert_eq!(jobs[0].stop(), "Stop this command");
         let waits = |hours: i64| {
             let mut wait = job(5, "c1", "running", true);
             let until = wait["started_ms"].as_i64().unwrap() + hours * 3_600_000;
-            wait["wait"] = json!({ "what": "time", "until_ms": until });
-            listed(&json!({ "jobs": [wait] }).to_string()).unwrap()[0].time()
+            wait["wait"] = json!({ "what": "url", "until_ms": until });
+            listed(&json!({ "jobs": [wait] }).to_string())
+                .unwrap()
+                .remove(0)
         };
-        assert_eq!(waits(1), "since 10:02, until 11:02");
-        assert_eq!(waits(24), "since 10:02, until Dec 25, 10:02");
+        assert_eq!(waits(1).time(), "since 10:02, until 11:02");
+        assert_eq!(waits(24).time(), "since 10:02, until Dec 25, 10:02");
+        assert_eq!(waits(1).stop(), "Stop waiting for this");
         assert!(listed(r#"{"error":"not_for_devices"}"#).is_none());
     }
 

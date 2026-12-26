@@ -6,13 +6,21 @@ mod fixture_daemon;
 
 use std::{
     collections::HashSet,
+    ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 use axum::{
-    extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::post, Json, Router,
+    extract::State,
+    http::{header::CONTENT_TYPE, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
 };
 use fixture_daemon::{fixture_root, start, Daemon};
 use ocean_runtime::jobs::Folder;
@@ -128,6 +136,13 @@ impl Fixture {
         }
     }
 
+    /// The programs of a test come before those of this computer.
+    fn path(&self) -> OsString {
+        let own = [self.root.join("programs")];
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(own.into_iter().chain(std::env::split_paths(&rest))).unwrap()
+    }
+
     async fn daemon(&self) -> Daemon {
         start(&self.root, |command| {
             command
@@ -136,6 +151,7 @@ impl Fixture {
                 .env("OCEAN_GLM_API_KEY", "fixture-key")
                 .env("OCEAN_GLM_BASE_URL", &self.upstream)
                 .env("OCEAN_YOLO", "1")
+                .env("PATH", self.path())
                 .env("OCEAN_LONGHOUSE_PREPARE", "0")
                 .env("OCEAN_SHUTDOWN_GRACE_SECS", "1");
         })
@@ -416,6 +432,86 @@ async fn a_wait_survives_every_kill_and_ends_once() {
     let asked = fixture.hears(&daemon, &chat, &again).await;
     assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
     assert_eq!(jobs_in(&daemon, &chat, "ended").await, 1);
+}
+
+/// Stands in for `gh`: it prints the file for the list that it is asked for.
+const GH: &str = r#"#!/bin/sh
+for asked; do :; done
+list=${asked##*/}
+cat "${0%/*}/gh-${list%%\?*}"
+"#;
+
+/// The same for what other computers know. It happens while no daemon runs, and `gh` is the
+/// one on the PATH.
+#[tokio::test]
+async fn an_address_and_the_checks_of_a_commit_are_asked_again_after_a_kill() {
+    let fixture = Fixture::new().await;
+    let is_up = Arc::new(AtomicBool::new(false));
+    let page = {
+        let is_up = is_up.clone();
+        move || async move {
+            match is_up.load(SeqCst) {
+                true => (StatusCode::OK, "41-printed\n42-printed\n"),
+                false => (StatusCode::NOT_FOUND, "no 42-printed"),
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let app = Router::new().route("/", get(page));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let programs = fixture.root.join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    let says = |list: &str, body: Value| {
+        let path = programs.join(format!("gh-{list}"));
+        std::fs::write(path, format!("HTTP/2.0 200 OK\n\n{body}")).unwrap();
+    };
+    let build = |status: &str, result: Option<&str>| {
+        let app = json!({"slug": "github-actions"});
+        let suite = json!({"status": status, "latest_check_runs_count": 1, "app": app});
+        let run = json!({"id": 1, "name": "Build", "status": status, "conclusion": result});
+        says("check-suites", json!({ "check_suites": [suite] }));
+        says("check-runs", json!({ "check_runs": [run] }));
+        says("status", json!({ "statuses": [] }));
+    };
+    build("in_progress", None);
+    std::fs::write(programs.join("text"), GH).unwrap();
+    // Copied by another program: one that a parallel test starts at this moment would
+    // inherit the open file, and an open file cannot be run.
+    let mut copy = std::process::Command::new("/bin/sh");
+    copy.args(["-c", "cp text gh && chmod 700 gh"]);
+    assert!(copy.current_dir(&programs).status().unwrap().success());
+
+    let daemon = fixture.daemon().await;
+    let commit = format!("ada/app@{}", "a".repeat(40));
+    let mut chats = Vec::new();
+    for wait in [
+        json!({"what": "url", "target": address, "pattern": "^42"}),
+        json!({"what": "checks", "target": commit}),
+    ] {
+        let (chat, _) = start_turn(&daemon, &fixture.root, None, json!([wait])).await;
+        wait_until_completed(&daemon, &chat).await;
+        assert_eq!(jobs_in(&daemon, &chat, "running").await, 1, "{wait}");
+        chats.push(chat);
+    }
+    drop(daemon);
+    is_up.store(true, SeqCst);
+    build("completed", Some("success"));
+    let daemon = fixture.daemon().await;
+    for (chat, end) in chats
+        .iter()
+        .zip(["the page has such a line", "1 of 1 checks have passed"])
+    {
+        let session = format!("/v1/sessions/{chat}");
+        wait_for("a chat that goes on", async || {
+            let is_over = status(&daemon, chat).await == "completed";
+            let said = daemon.get(&session).await?.to_string();
+            (is_over && said.contains(end)).then_some(())
+        })
+        .await;
+        assert_eq!(jobs_in(&daemon, chat, "ended").await, 1);
+    }
 }
 
 /// Its own commands end with their calls, but it goes on with the chat.

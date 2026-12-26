@@ -5,7 +5,7 @@ use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 
 use super::{BashTool, Capture, BACKGROUND, DEFAULT_TIMEOUT_MS, MAX_CAPTURE_BYTES};
 use crate::artifacts::MAX_DURABLE_ENTRY_BYTES;
-use crate::jobs::{folder::ShellExit, text, Folder, How, Job, JobHost, Stream};
+use crate::jobs::{folder::ShellExit, text, Folder, How, Job, JobHost, Stream, What};
 use crate::progress::ToolProgress;
 use crate::types::{AgentToolResult, GoesOn};
 
@@ -195,7 +195,7 @@ async fn go_on(host: &dyn JobHost, job: Box<dyn Job>, why: Why) -> Result<AgentT
         printed if printed.ends_with('\n') => "\n",
         _ => "\n\n",
     };
-    let hears = match host.waits() && !host.goes_on_by_itself() {
+    let hears = match host.waits().contains(&What::Job) && !host.goes_on_by_itself() {
         true => format!(
             "you get its result when it ends, between two steps or with the next message of this \
              chat. No turn starts here by itself, so if you need it now, call `wait_for` with job \

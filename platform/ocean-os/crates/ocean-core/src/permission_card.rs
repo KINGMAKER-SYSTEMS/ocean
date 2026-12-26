@@ -123,6 +123,13 @@ fn title(
                 None => format!("Open {host}"),
             })
         }
+        "wait_for checks" => Some(match text("target") {
+            Some(commit) => format!(
+                "Ask GitHub about the checks of {}, with the login of `gh`",
+                visible(commit)
+            ),
+            None => "Ask GitHub about the checks of this commit, with the login of `gh`".into(),
+        }),
         _ => lsp_title(tool.strip_prefix("lsp ")?, args),
     }
 }
@@ -299,6 +306,16 @@ mod tests {
         );
         assert_eq!(title("hashline_edit", json!({ "patch": "DEL 4" })), None);
         assert_eq!(lines("hashline_edit", json!({ "patch": patch })).len(), 6);
+    }
+
+    #[test]
+    fn a_wait_that_needs_a_login_says_whose() {
+        let args = json!({ "what": "checks", "target": "main\u{202e}" });
+        let shown = title("wait_for checks", args);
+        let expected = r"Ask GitHub about the checks of main\u{202e}, with the login of `gh`";
+        assert_eq!(shown.as_deref(), Some(expected));
+        let shown = title("wait_for checks", json!({ "what": "checks" }));
+        assert!(shown.unwrap().contains("the checks of this commit"));
     }
 
     /// The host is the one that is opened, whatever stands around it.

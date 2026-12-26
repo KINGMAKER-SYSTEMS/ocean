@@ -23,7 +23,7 @@ pub mod text;
 pub mod wait;
 
 pub use folder::{End, Folder, How, Runner, Stream};
-pub use wait::Wait;
+pub use wait::{Wait, What};
 
 /// How long a job may run that has no time limit of its own.
 pub const LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
@@ -62,9 +62,9 @@ pub trait JobHost: Send + Sync {
     /// Stop a job of this chat for the tool call `call`, and tell how it ended.
     async fn stop(&self, call: &str, number: i64) -> Result<String, String>;
 
-    /// Whether this chat can wait for something with [`wait_for`](Self::wait_for).
-    fn waits(&self) -> bool {
-        false
+    /// What this chat can wait for with [`wait_for`](Self::wait_for).
+    fn waits(&self) -> &[What] {
+        &[]
     }
 
     /// Whether a turn begins here by itself when something has ended that the chat waited

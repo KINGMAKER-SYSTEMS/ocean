@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ocean_protocol::Message;
-use ocean_runtime::jobs::{Folder, Job, JobHost, Runner, Wait};
+use ocean_runtime::jobs::{Folder, Job, JobHost, Runner, Wait, What};
 use ocean_runtime::{AgentToolResult, SteeringInbox};
 use tokio_util::sync::CancellationToken;
 
@@ -95,8 +95,8 @@ impl JobHost for Host {
     async fn stop(&self, _: &str, _: i64) -> Result<String, String> {
         Err("none".into())
     }
-    fn waits(&self) -> bool {
-        self.woken.get().is_some()
+    fn waits(&self) -> &[What] {
+        self.woken.get().map_or(&[], |_| &What::ALL)
     }
     fn goes_on_by_itself(&self) -> bool {
         self.woken.get() == Some(&true)

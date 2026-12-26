@@ -8,7 +8,7 @@ use ocean_store::{Job, JobEnd, JobState, SessionMessageState, SessionMessageStor
 use tempfile::TempDir;
 
 use super::*;
-use crate::jobs::{tests::this_program, Place};
+use crate::jobs::tests::place;
 
 const FILE: u64 = 1_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -88,10 +88,7 @@ impl Ocean {
 
         let messages = SessionMessageStore::open(home.join("messages.db")).unwrap();
         let jobs = ocean_store::places::jobs(&state, &config).unwrap();
-        let place = Place {
-            root: jobs.clone(),
-            runner: this_program(),
-        };
+        let place = place(jobs.clone());
         for name in ["job-read", "job-unread", "job-running"] {
             let number = add_job(&messages, name);
             let id = number.1.simple().to_string();

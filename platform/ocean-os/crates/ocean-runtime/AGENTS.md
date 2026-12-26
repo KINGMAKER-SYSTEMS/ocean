@@ -425,6 +425,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     woken too often in a row, get the result with the next message.
   - `wait.rs` reads the arguments of `wait_for` and looks once whether it has happened. It
     reads as `read` does and opens nothing but plain files, because a pipe would hold it.
+    `wait/page.rs` asks an address with `fetch_as_tool`, so it has every limit of `web_fetch`;
+    a login in the address is refused. `tool_hooks.rs` tells hooks that such a wait reads.
     `JobHost::wait_for` has the rest. `tools/bash/sleeps.rs` knows a command that begins
     with a sleep; it becomes something else only when that sleep alone is longer than the
     call would wait, or sleeping gets slower and uses up wakes. The definition of the tool

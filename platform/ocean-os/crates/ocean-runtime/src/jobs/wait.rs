@@ -1,7 +1,8 @@
 //! What a chat can wait for, and how to see whether it has happened.
 //!
-//! [`Watch::look`] looks once. How often it looks, for how long, and who hears of it is
-//! the business of the [`JobHost`](super::JobHost).
+//! [`Watch::look`] looks once at a disk, and [`Page::look`] at an address. How often, for
+//! how long, and who hears of it is the business of the [`JobHost`](super::JobHost), which
+//! also knows the checks of a commit.
 
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -14,6 +15,10 @@ use serde_json::Value;
 
 use super::{text, Folder, Stream};
 use crate::tools::path::resolve_against_cwd;
+
+mod page;
+
+pub use page::Page;
 
 /// How long a wait lasts that names no limit, and the longest one.
 pub const DEFAULT_LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -42,15 +47,45 @@ pub enum What {
     Line,
     /// A file is there or, if its version is known, is another one.
     File,
+    /// An address answers and, with a pattern, its page has a line that matches.
+    Url,
+    /// All checks of a commit on GitHub are done.
+    Checks,
     /// The limit is over.
     Time,
+}
+
+impl What {
+    pub const ALL: [Self; 6] = [
+        Self::Job,
+        Self::Line,
+        Self::File,
+        Self::Url,
+        Self::Checks,
+        Self::Time,
+    ];
+
+    /// What a model writes, and when it is over.
+    pub(crate) fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Job => ("job", "it ends"),
+            Self::Line => ("line", "a file or job output has a line that matches"),
+            Self::File => ("file", "it exists"),
+            Self::Url => (
+                "url",
+                "it answers 2xx, with a matching line if you give a pattern",
+            ),
+            Self::Checks => ("checks", "all checks of a GitHub commit are done"),
+            Self::Time => ("time", "limit_secs are over"),
+        }
+    }
 }
 
 /// What somebody waits for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait {
     pub what: What,
-    /// The number of a job or an absolute path.
+    /// The number of a job, an absolute path, an address or a commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +106,7 @@ impl Wait {
     /// Read the arguments of a call that was made in `cwd`.
     pub fn parse(args: &Value, cwd: &Path) -> Result<Self, String> {
         let what = What::deserialize(&args["what"])
-            .map_err(|_| "'what' must be 'job', 'line', 'file' or 'time'")?;
+            .map_err(|_| "'what' must be 'job', 'line', 'file', 'url', 'checks' or 'time'")?;
         let text = |name: &str| match &args[name] {
             Value::String(text) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
             Value::Number(number) => Some(number.to_string()),
@@ -92,6 +127,7 @@ impl Wait {
             let number = target.strip_prefix("job ").unwrap_or(&target);
             match (what, number.parse::<u32>()) {
                 (What::Job | What::Line, Ok(number)) => number.to_string(),
+                (What::Url | What::Checks, _) => target,
                 _ => {
                     let path = resolve_against_cwd(Some(cwd), &target);
                     path.to_string_lossy().into_owned()
@@ -102,10 +138,10 @@ impl Wait {
             what,
             target: target.filter(|_| what != What::Time),
             pattern: text("pattern").filter(|pattern| match what {
-                What::Line => true,
+                What::Line | What::Url => true,
                 // Some models fill in every argument.
                 What::File => is_version(pattern),
-                What::Job | What::Time => false,
+                What::Job | What::Checks | What::Time => false,
             }),
             limit_secs,
         };
@@ -115,6 +151,9 @@ impl Wait {
                 Err("'line' needs 'target' and 'pattern'".into())
             }
             What::File if wait.target.is_none() => Err("'file' needs 'target'".into()),
+            What::Url if !wait.target.as_deref().is_some_and(page::is_address) => {
+                Err("'url' needs an http or https address without a login as 'target'".into())
+            }
             _ => Ok(wait),
         }
     }
@@ -125,15 +164,16 @@ impl Wait {
 
     /// The job that it is about.
     pub fn job(&self) -> Option<i64> {
-        self.target.as_ref()?.parse().ok()
+        let target = self.target.as_ref()?;
+        let can_be_job = matches!(self.what, What::Job | What::Line);
+        target.parse().ok().filter(|_| can_be_job)
     }
 
     /// The file that it is about.
     pub fn path(&self) -> Option<&Path> {
-        match self.job() {
-            None => self.target.as_deref().map(Path::new),
-            Some(_) => None,
-        }
+        let is_file = matches!(self.what, What::Line | What::File) && self.job().is_none();
+        let target = self.target.as_deref().filter(|_| is_file);
+        target.map(Path::new)
     }
 
     /// The same in words, where a list of jobs has the command.
@@ -146,6 +186,8 @@ impl Wait {
         match (self.what, &self.pattern) {
             (What::Line, Some(pattern)) => format!("wait_for line \"{pattern}\" in {target}"),
             (What::File, Some(_)) => format!("wait_for change of {target}"),
+            (What::Url, Some(pattern)) => format!("wait_for \"{pattern}\" at {target}"),
+            (What::Checks, _) => format!("wait_for checks of {target}"),
             (What::Time, _) => format!("wait_for {}", text::duration(self.limit())),
             _ => format!("wait_for {target}"),
         }
@@ -164,11 +206,10 @@ pub struct Seen {
 }
 
 impl Seen {
-    fn happened(how: &str, more: String) -> Self {
-        let how = how.into();
+    pub fn happened(how: impl Into<String>, more: String) -> Self {
         Self {
             is_gone: false,
-            how,
+            how: how.into(),
             more,
         }
     }
@@ -213,11 +254,9 @@ impl Watch {
         searched: Vec<Searched>,
     ) -> Result<Self, String> {
         let pattern = wait.pattern.as_deref().filter(|_| wait.what == What::Line);
-        let pattern = pattern.map(Regex::new).transpose();
-        let pattern = pattern.map_err(|error| format!("'pattern': {error}"))?;
         Ok(Self {
+            pattern: pattern.map(regex).transpose()?,
             wait,
-            pattern,
             searched,
             folder,
             missing: 0,
@@ -400,10 +439,8 @@ impl Searched {
         self.length = None;
         for _ in 0..LOOK_CHUNKS {
             let (from, bytes) = text.read(at)?;
-            let mut lines = lines(&bytes);
-            if let Some(line) = lines.find(|line| pattern.is_match(line)) {
-                let line = String::from_utf8_lossy(line);
-                return Ok(Some(text::start(&line, SHOWN_LINE_BYTES).to_owned()));
+            if let Some(line) = matching_line(&bytes, pattern) {
+                return Ok(Some(line));
             }
             let end = from + bytes.len() as u64;
             let is_last = end >= length || bytes.is_empty();
@@ -426,11 +463,19 @@ impl Searched {
     }
 }
 
-fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let lines = bytes.split(|byte| *byte == b'\n');
-    lines
+fn regex(pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|error| format!("'pattern': {error}"))
+}
+
+/// The first line that matches, or as much of it as anybody wants to read.
+fn matching_line(bytes: &[u8], pattern: &Regex) -> Option<String> {
+    let mut lines = bytes
+        .split(|byte| *byte == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty());
+    let line = lines.find(|line| pattern.is_match(line))?;
+    let line = String::from_utf8_lossy(line);
+    Some(text::start(&line, SHOWN_LINE_BYTES).to_owned())
 }
 
 #[cfg(test)]

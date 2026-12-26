@@ -644,7 +644,7 @@ impl CapabilityProvider for BuiltinProvider {
             }
             if let Some(jobs) = ctx.jobs.as_ref().filter(|jobs| jobs.are_there()) {
                 tools.push(Arc::new(crate::tools::jobs::JobsTool::new(jobs.clone())));
-                if jobs.waits() {
+                if !jobs.waits().is_empty() {
                     let cwd = ctx.cwd.clone();
                     let wait_for = crate::tools::wait_for::WaitForTool::new(jobs.clone(), cwd);
                     tools.push(Arc::new(wait_for));
