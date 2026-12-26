@@ -158,9 +158,10 @@ pub const CLIENTS: &[Client] = &[
     // The bridge writes for a teammate, who answers with the next text.
     Client { name: "ocean-imessage", answers: true, text: include_str!("clients/ocean-imessage.md"), ..PROGRAM },
     Client { name: HELPER, text: include_str!("clients/ocean-helper.md"), ..PROGRAM },
+    // The plugin that started helpers before. Its chats are still there, and copies of it that
+    // somebody has changed still run.
     Client { name: "ocean-subagent", text: include_str!("clients/ocean-subagent.md"), ..PROGRAM },
     Client { name: "grokbot", answers: true, text: include_str!("clients/grokbot.md"), ..PROGRAM },
-    Client { name: "crew-demo", text: include_str!("clients/crew-demo.md"), ..PROGRAM },
     // Ocean's own name for a new chat whose sender gave none.
     Client { name: "headless", text: "", ..UNKNOWN },
     // Older daemons gave this name to every chat they continued after a restart.
@@ -276,7 +277,7 @@ mod tests {
         assert!(is_interactive_session(Some(call.name), 0, "/tmp/project"));
     }
 
-    /// The plugin and the integrations of this repository. Their chats stay
+    /// The integrations of this repository, and its old plugin. Their chats stay
     /// background work, and only two of them can bring an answer back.
     #[test]
     fn programs_that_ship_with_ocean_are_known() {
@@ -284,7 +285,6 @@ mod tests {
             ("ocean-imessage", true),
             ("grokbot", true),
             ("ocean-subagent", false),
-            ("crew-demo", false),
         ] {
             let program = client(Some(name));
             assert_eq!((program.name, program.answers), (name, answers));

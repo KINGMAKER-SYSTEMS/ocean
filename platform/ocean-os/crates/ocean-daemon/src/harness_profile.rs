@@ -206,7 +206,6 @@ mod tests {
             "heartbeat",
             "heartbeat-cron",
             "ocean-subagent",
-            "crew-demo",
             "headless",
             "ocean-daemon-restart",
             "somebody-else",

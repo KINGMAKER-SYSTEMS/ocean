@@ -168,7 +168,7 @@ class ScoreTest(unittest.TestCase):
         unfinished = {"status": "unfinished", "error": "the score ended"}
         code, out = self.compare(two=unfinished)
         self.assertEqual((code, out.splitlines()[-1]), (2, "No verdict."))
-        self.assertIn("- two was not measured: passed before, now unfinished\n", out)
+        self.assertIn("- two was not measured: passed before, now unfinished (the score ended)\n", out)
         # A fault that did not stay away before cannot come back.
         self.assertEqual(self.compare(three=unfinished)[0], 0)
         # Whatever else is unknown, a lost case is worse.
@@ -176,12 +176,14 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual((code, out.splitlines()[-1]), (1, "Worse."))
         self.assertIn("- two was not measured", out)
 
-        measured = {"rounds": 1, "bytes": 1}
-        for status in ("failed", "passed"):
-            old, new = ({"revision": "old", "cases": {"two": {**measured, "status": one, "error": "no"}}}
-                        for one in ("unfinished", status))
+        # The reason is that of the case without a result, and of the new one when both have none.
+        for now, why in (({"status": "passed"}, "the score ended"),
+                         ({"status": "failed", "error": "no"}, "the score ended"),
+                         ({"status": "unfinished", "error": "it took too long"}, "it took too long")):
+            old, new = ({"revision": "old", "cases": {"two": {"rounds": 1, "bytes": 1, **two}}}
+                        for two in (unfinished, now))
             self.assertEqual(score.compare(old, new, []),
-                             ([], [f"two was not measured: unfinished before, now {status}"]))
+                             ([], [f"two was not measured: unfinished before, now {now['status']} ({why})"]))
 
     def test_a_wanted_change_is_accepted_against_the_score_it_was_written_for(self):
         grown = {"one": {"bytes": 1200}, "two": {"status": "failed", "error": "no"}}

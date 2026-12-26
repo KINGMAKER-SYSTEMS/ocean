@@ -134,4 +134,3 @@ requirements.
 - `deploy/` — launchd and systemd templates (daemon, updater, local Whisper STT), plus the daemon launcher → `ops/README.md`
 - `ops/` — cross-platform daemon updater/timer installation, daemon and TUI operations, local Whisper STT installation, local model configuration, teammate onboarding, offline coding-agent evaluation, automatic patch releases, and the browser pool runtime, lease model and HTTP lease API → `ops/README.md`
 - `packaging/` — team distribution: npm wrapper package publishing prebuilt `ocean` + `ocean-daemon` binaries via the active monorepo stable-tag workflow at `../../.github/workflows/release.yml` → `packaging/AGENTS.md`
-- `plugins/` — distributable permission-gated Ocean subprocess tool plugins → `plugins/AGENTS.md`

@@ -373,7 +373,8 @@ Source: `packages/agent/` (loop, compaction primitives) + `packages/coding-agent
   wake turn, parked get revived. Concurrency: **per-provider semaphores around HTTP** (not
   per-spawn caps) so deep trees can't deadlock; spawn-policy gates depth. Port: IRC → bus
   topics per agent id + delivery policy; isolation → ocean-iso. Profile: tui/acp.
-  **WK01 implementation:** The [ocean-subagents plugin](../../plugins/ocean-subagents/README.md#worker-result-contract)
+  **WK01 implementation:** (Note of 2026-12-25: this plugin is gone; the
+  [helpers](../SESSION_MESSAGES.md#helpers) of session messages took its place.) The ocean-subagents plugin
   validates opt-in v1 results against a fixed schema after daemon completion and
   retains a bounded raw reply. Text remains the default. This slice uses the
   final assistant transcript row and leaves incremental yield, isolation and

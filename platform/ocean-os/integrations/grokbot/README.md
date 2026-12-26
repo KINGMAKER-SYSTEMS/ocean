@@ -9,7 +9,7 @@ create a second worker runtime.
 
 - List ready native Ocean model routes and granted workspace names.
 - Start an ordinary Ocean turn with an explicit model and workspace. That turn
-  has normal Ocean connections and can use the existing subagent tools.
+  has normal Ocean connections, but gives no work to helpers.
 - Poll status and bounded output, request cancellation, queue session steering,
   or continue a terminal session with a different model.
 - List session metadata within granted workspaces and attach an existing session
