@@ -71,10 +71,8 @@ impl Rooms {
                         // This device may have lost the right to send.
                         me.device.look_for_computer();
                     }
-                    if status == 422 {
-                        // Perhaps an older Ocean, which does not know the id.
-                        me.takes_once.set(false);
-                    }
+                    me.takes_once
+                        .update(|knows| *knows = still_takes_once(*knows, status));
                     read(status, &answer.text().await.unwrap_or_default())
                 }
                 Err(_) => (Some(Posted::Unknown), None),
@@ -95,8 +93,7 @@ impl Rooms {
         });
     }
 
-    /// Whether a post may have an id. Asked once, and again when a post could not be
-    /// read: an older Ocean may have taken the place of the one that was asked.
+    /// Whether a post may have an id. Asked before each post until Ocean says yes.
     async fn takes_once(&self, base: &str) -> bool {
         if !self.takes_once.get_untracked() {
             let health = in_time(Request::get(&format!("{base}/health"))).await;
@@ -109,6 +106,12 @@ impl Rooms {
         }
         self.takes_once.get_untracked()
     }
+}
+
+/// Whether to go on sending ids after an answer. An Ocean that could not read the post
+/// may be an older one, which has taken the place of the one that knew them.
+fn still_takes_once(before: bool, status: u16) -> bool {
+    before && status != 422
 }
 
 /// What an answer means, and the words for it if the message is not there.
@@ -183,6 +186,15 @@ mod tests {
             "author_kind": "human", "body": "hello", "thread_parent_seq": 7, "message_id": "a1",
         });
         assert_eq!(body(Some(7), Some("a1")), full);
+    }
+
+    #[test]
+    fn an_older_ocean_is_asked_again_whether_it_takes_ids() {
+        assert!(!still_takes_once(true, 422));
+        for status in [200, 409, 500] {
+            assert!(still_takes_once(true, status), "{status}");
+            assert!(!still_takes_once(false, status), "{status}");
+        }
     }
 
     #[test]
