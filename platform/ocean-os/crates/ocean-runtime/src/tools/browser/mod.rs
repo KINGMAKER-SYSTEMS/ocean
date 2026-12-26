@@ -29,6 +29,8 @@
 //! from `browser_list_tabs`, and otherwise acts on the active tab. The table in
 //! `contract_cases` holds for the shared, the private and the leased browser.
 
+#[cfg(feature = "legacy-chromium")]
+mod captures;
 #[cfg(all(test, feature = "legacy-chromium"))]
 mod contract_cases;
 #[cfg(any(test, feature = "legacy-chromium"))]
@@ -63,7 +65,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 #[cfg(feature = "legacy-chromium")]
-use ocean_browser::{BrowserHandle, LaunchConfig, TabId};
+use ocean_browser::{BrowserHandle, LaunchConfig, StartedCapture, TabId};
 use serde_json::{json, Value};
 #[cfg(feature = "legacy-chromium")]
 use tokio::sync::Mutex;
@@ -115,15 +117,15 @@ pub struct BrowserProviderConfig {
     /// Lease each session's browser from a browser pool instead of launching
     /// one on this machine (`None` = local).
     pub remote: Option<RemoteBrowserConfig>,
-    /// Per-session browsers only: close a session's browser (and give back
-    /// its lease) this many seconds after the session's last turn finished,
-    /// unless a new turn starts first. Ocean has no "session ended" event, so
+    /// Close a session's browser (and give back its lease) this many seconds
+    /// after the session's last turn finished, unless a new turn starts first.
+    /// In the shared browser only the session's network capture ends then. Ocean has no "session ended" event, so
     /// this is how a finished session stops holding a browser.
     pub release_after_turn_secs: u64,
     /// Local backend only. `Some(dir)` = shared mode: every session drives ONE
     /// visible Chrome on this persistent profile (attached to if it is already
-    /// running), it is never idle-closed, and the other per-session settings
-    /// above are unused. `None` = one private browser per session. Ignored
+    /// running), it is never idle-closed, and most per-session settings above
+    /// are unused. `None` = one private browser per session. Ignored
     /// when `remote` is set: leased browsers are always per session.
     pub shared_profile: Option<PathBuf>,
 }
@@ -728,6 +730,7 @@ impl<H: PoolHandle> BrowserPool<H> {
 struct ProviderInner {
     cfg: BrowserProviderConfig,
     pool: BrowserPool<BrowserHandle>,
+    captures: captures::Captures<StartedCapture>,
     maintenance: std::sync::Once,
 }
 
@@ -745,9 +748,17 @@ impl ProviderInner {
                         return;
                     };
                     inner.pool.maintain().await;
+                    inner.stop_left_captures().await;
                 }
             });
         });
+    }
+
+    async fn stop_left_captures(&self) {
+        let rest = Duration::from_secs(self.cfg.release_after_turn_secs);
+        for capture in self.captures.take_left(rest) {
+            capture.stop().await;
+        }
     }
 }
 
@@ -837,6 +848,8 @@ async fn launch_local(
 #[derive(Clone)]
 pub struct BrowserToolCtx {
     pub lazy: LazyBrowser,
+    /// The chat that these tools work for. All chats share one `lazy` in shared mode.
+    chat: Option<String>,
     /// The model's context window in tokens; sizes page reads.
     pub context_window: Option<u32>,
 }
@@ -1020,6 +1033,7 @@ impl BrowserProvider {
             inner: Arc::new(ProviderInner {
                 cfg,
                 pool,
+                captures: captures::Captures::default(),
                 maintenance: std::sync::Once::new(),
             }),
         }
@@ -1048,6 +1062,7 @@ impl BrowserProvider {
     /// A turn of `session_id` started (see [`Self::turn_finished`]).
     pub fn turn_started(&self, session_id: &str) {
         self.inner.pool.turn_started(session_id);
+        self.inner.captures.turn_started(session_id);
         if let Some(remote) = &self.inner.pool.remote {
             remote.device_turn_started(session_id);
         }
@@ -1060,10 +1075,12 @@ impl BrowserProvider {
 
     /// A turn of `session_id` finished, failed or was cancelled. Ocean has no
     /// "session ended" event, so this is the release signal: unless another
-    /// turn starts within `release_after_turn_secs`, the session's browser is
-    /// closed and its lease given back by the next upkeep pass.
+    /// turn starts within `release_after_turn_secs`, the next upkeep pass closes the
+    /// session's browser and gives its lease back. The shared browser stays, and only a
+    /// network capture that the session began ends.
     pub fn turn_finished(&self, session_id: &str) {
         self.inner.pool.turn_finished(session_id);
+        self.inner.captures.turn_finished(session_id);
         if let Some(remote) = &self.inner.pool.remote {
             remote.device_turn_finished(session_id);
         }
@@ -1203,6 +1220,7 @@ impl CapabilityProvider for BrowserProvider {
                 inner: self.inner.clone(),
                 session_id,
             },
+            chat: ctx.session_id.clone(),
             context_window: ctx.context_window,
         })
     }
@@ -1988,8 +2006,13 @@ mod pool_tests {
             Duration::MAX,
             "a finished turn never closes the shared browser"
         );
-        provider.turn_started("a");
+        let captures = &provider.inner.captures;
+        captures.begun(Some("a"), StartedCapture::default());
         provider.turn_finished("a");
+        provider.turn_started("a");
+        assert!(captures.take_left(Duration::ZERO).is_empty(), "it works");
+        provider.turn_finished("a");
+        assert_eq!(captures.take_left(Duration::ZERO).len(), 1);
         assert!(provider.is_shared());
         assert!(!provider.close_session(SHARED_SESSION_KEY).await);
         provider.shutdown_all().await;

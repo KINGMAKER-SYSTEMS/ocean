@@ -27,6 +27,14 @@ async fn the_status_says_whether_all_is_right_and_what_takes_up_the_space() {
     let status = status.await.expect("nobody looked at the disk");
     assert_eq!(status["all_right"], false);
     assert_eq!(status["settings_problems"][0]["section"], "titles");
+    let messages = status["messages"].as_array().unwrap();
+    let problems = status["problems"].as_array().unwrap();
+    assert_eq!(messages.len(), problems.len() + 1);
+    let settings = messages.last().unwrap().as_str().unwrap();
+    assert!(
+        settings.contains("ocean.toml") && settings.contains("titles"),
+        "{settings}"
+    );
     let health = daemon.get("/health").await.unwrap();
     assert_eq!(status["problems"], health["problems"]);
     assert_eq!(status["rev"], health["rev"]);

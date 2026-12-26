@@ -1309,6 +1309,7 @@ impl App {
                     .map(Arc::new);
                 let mut update_schedule = CheckSchedule::default();
                 let mut last_notice = None;
+                let mut needs_owner = None;
                 // Short initial delay so the splash can render before the
                 // first probe runs.
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1330,7 +1331,16 @@ impl App {
                         }
                     }
                     match probe {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(health)) => {
+                            let source = HealthSource::Upkeep;
+                            let needs = health.needs_owner();
+                            if needs != needs_owner {
+                                needs_owner.clone_from(&needs);
+                                let _ = tx.send(match needs {
+                                    Some(condition) => Action::HealthDegraded { source, condition },
+                                    None => Action::HealthRecovered(source),
+                                });
+                            }
                             if !healthy {
                                 // Typed recovery: clears ONLY the daemon source;
                                 // no connected success text is rendered.
@@ -2814,6 +2824,7 @@ impl App {
                 match source {
                     HealthSource::Daemon => self.request_project_commands(),
                     HealthSource::Sse => self.ask_again(),
+                    HealthSource::Upkeep => {}
                 }
             }
             Action::ObservatorySnapshot(snapshot) => {
@@ -6793,6 +6804,7 @@ impl App {
                 (Topic::Extensions, _) => client.extensions().await.map(Answer::Extensions),
                 (Topic::Spend, _) => return spend::ask(&client, session_id, show).await,
                 (Topic::Rules, _) => client.rules(&cwd).await.map(Answer::Rules),
+                (Topic::Status, _) => client.status().await.map(Answer::Status),
                 (Topic::LanguageServers, _) => client.lsp(&cwd).await.map(Answer::LanguageServers),
                 (Topic::Context, Some(id)) => client.session_context(id).await.map(Answer::Context),
                 (Topic::Changes, Some(id)) => client

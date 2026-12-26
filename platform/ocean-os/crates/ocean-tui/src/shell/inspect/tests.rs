@@ -386,6 +386,61 @@ fn jobs_show_what_they_run_and_how_they_ended() {
 }
 
 #[test]
+fn the_status_names_each_problem_and_what_takes_up_the_disk() {
+    let status = |status: Value| {
+        let status = serde_json::from_value(status).unwrap();
+        let mut open = panel(Topic::Status, Answer::Status(status));
+        screen(&mut open, 100, 40)
+    };
+    let rows = status(json!({
+        "ok": true, "all_right": false, "rev": "ab12", "problems": ["disk-low"],
+        "settings_problems": [], "messages": ["Less than 5 GB are free."],
+        "storage": {
+            "measured_at": "2026-12-25T10:00:00Z", "limit_bytes": 20_000_000_000_u64,
+            "limited_bytes": 2_000_000_000_u64, "free_bytes": 4_000_000_000_u64,
+            "parts": [
+                {"part": "copies", "what": "copies", "deleted_by": "Ocean, after 14 days",
+                 "limited": true, "bytes": 2_000_000_000_u64},
+                {"part": "chats", "what": "chats", "deleted_by": "you", "limited": false,
+                 "bytes": 500_000_000},
+                {"part": "logs", "what": "logs", "deleted_by": "you", "limited": true, "bytes": 0},
+            ],
+        },
+    }));
+    assert_eq!(
+        rows[1..rows.len() - 1],
+        [
+            " Less than 5 GB are free.",
+            " Ocean ab12",
+            "",
+            " 2.5 GB on the disk  4.0 GB free",
+            "    2.0 GB  copies  deleted by Ocean, after 14 days",
+            "    0.5 GB  chats  deleted by you",
+            "",
+            " What Ocean deletes by itself takes 2.0 GB of at most 20.0 GB.",
+        ]
+    );
+    let rows = status(json!({
+        "all_right": true, "rev": "ab12", "messages": [], "storage": null,
+    }));
+    assert_eq!(rows[1], " Everything is all right.");
+    assert_eq!(rows[4], " Ocean has not looked at the disk yet.");
+
+    let older = |problems: Value| {
+        let rows = status(json!({
+            "all_right": false, "rev": "ab12", "problems": problems, "storage": null,
+        }));
+        rows[1..3].concat()
+    };
+    assert_eq!(
+        older(json!(["disk-low", "copy-failed"])),
+        " Something is wrong (disk-low, copy-failed). This daemon is too old to \
+         say more; update and restart it."
+    );
+    assert!(older(json!([])).starts_with(" Something is wrong. This daemon is too old"));
+}
+
+#[test]
 fn language_servers_show_whether_they_are_ready() {
     let server = |name: &str, ready| LspServer {
         name: name.into(),

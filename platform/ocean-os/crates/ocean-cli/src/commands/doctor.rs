@@ -375,7 +375,7 @@ fn part(space: &Space) -> Finding {
     )
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let bytes = bytes as f64;
     if bytes < 1e5 {
         format!("{:.0} kB", bytes / 1e3)

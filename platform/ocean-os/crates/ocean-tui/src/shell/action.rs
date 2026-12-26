@@ -95,6 +95,8 @@ pub enum HealthSource {
     Daemon,
     /// The scoped `/v1/agent/events` SSE stream.
     Sse,
+    /// What a daemon that answers says is wrong and needs its owner.
+    Upkeep,
 }
 
 /// A compact request failure. `transcript_may_have_changed` is true when the

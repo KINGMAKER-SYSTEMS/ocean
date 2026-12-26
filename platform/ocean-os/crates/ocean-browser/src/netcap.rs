@@ -8,7 +8,7 @@
 //! what is missing. Request headers, request bodies and cookies are never kept.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use base64::Engine;
@@ -570,15 +570,39 @@ impl Capture {
     }
 }
 
+/// A capture that was started, for whoever stops it later.
+#[derive(Debug, Default)]
+pub struct StartedCapture {
+    netcap: Weak<tokio::sync::Mutex<Option<Capture>>>,
+    log: Weak<Mutex<Log>>,
+}
+
+impl StartedCapture {
+    /// Does nothing when another capture has begun since, or the browser is gone.
+    pub async fn stop(&self) {
+        let Some(netcap) = self.netcap.upgrade() else {
+            return;
+        };
+        let mut current = netcap.lock().await;
+        let is_own = |capture: &mut Capture| self.log.as_ptr() == Arc::as_ptr(&capture.log);
+        current.take_if(is_own);
+    }
+}
+
 impl BrowserHandle {
     /// Start capturing the requests of all tabs, also of those opened later, and
     /// keep the last `limit`. Ends an earlier capture.
-    pub async fn start_netcap(&self, limit: usize) -> Result<()> {
+    pub async fn start_netcap(&self, limit: usize) -> Result<StartedCapture> {
         // Held to the end, so that a capture never starts on a closed browser.
         let mut current = self.netcap.lock().await;
         self.chrome.browser()?;
-        *current = Some(Capture::start(self.websocket_address(), limit).await?);
-        Ok(())
+        let capture = Capture::start(self.websocket_address(), limit).await?;
+        let started = StartedCapture {
+            netcap: Arc::downgrade(&self.netcap),
+            log: Arc::downgrade(&capture.log),
+        };
+        *current = Some(capture);
+        Ok(started)
     }
 
     /// What was captured so far, without the bodies.

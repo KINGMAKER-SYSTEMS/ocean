@@ -283,6 +283,25 @@ async fn only_the_browser_of_this_profile_is_attached_to() {
     assert!(external.is_running() && profile.is_dir());
 }
 
+#[tokio::test]
+async fn a_capture_can_be_stopped_until_another_begins() {
+    let scratch = Scratch::new("");
+    let browser = scratch.launch().await.unwrap();
+    let first = browser.start_netcap(10).await.unwrap();
+    let second = browser.start_netcap(10).await.unwrap();
+    first.stop().await;
+    assert!(browser.captured_requests().await.is_ok());
+    second.stop().await;
+    assert!(matches!(
+        browser.captured_requests().await,
+        Err(BrowserError::NoCapture)
+    ));
+
+    let third = browser.start_netcap(10).await.unwrap();
+    browser.close().await;
+    third.stop().await;
+}
+
 #[test]
 fn only_what_a_dead_ocean_left_is_removed() {
     let scratch = Scratch::new("");

@@ -70,12 +70,12 @@ DEAD="7 52 56"
 UNREACHABLE="$DEAD 28"
 
 mkdir -p "$STATE_DIR"
-if ! mkdir "$RUN_LOCK" 2>/dev/null; then
+if ! take_lock "$RUN_LOCK"; then
   # launchd will not overlap a run with itself, but a hand-run must not race it.
   echo "SKIP: another update run owns $RUN_LOCK" >&2
   exit 75
 fi
-trap 'rmdir "$RUN_LOCK" 2>/dev/null || true' EXIT
+trap 'release_lock "$RUN_LOCK" 2>/dev/null || true' EXIT
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" | tee -a "$LOG" >&2; }
 
 # Every terminal outcome is recorded so operators can read what happened
@@ -459,7 +459,7 @@ echo "$TARGET" > "$PENDING"
 record built "built $TARGET_REV; waiting for idle" "$INSTALLED" "$TARGET"
 fi
 fi
-rmdir "$RUN_LOCK"
+release_lock "$RUN_LOCK"
 trap - EXIT
 
 # --- 4. Wait for the daemon to go idle (bounded) ------------------------------
@@ -483,12 +483,12 @@ PREVIOUS_BIN="$LIBEXEC/ocean-daemon-$PREVIOUS"
 # idle wait can last half an hour and must not block a hand-run install.
 # Under this lock the selection is re-read: a completed installer may already
 # have promoted a different revision, which must never be rolled back.
-if ! mkdir "$LOCK" 2>/dev/null; then
+if ! take_lock "$LOCK"; then
   log "SKIP: another install owns $LOCK; will retry next run"
   record skip "install-lock-busy" "$INSTALLED" "$TARGET"
   exit 75
 fi
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+trap 'release_lock "$LOCK" 2>/dev/null || true' EXIT
 INSTALLED="$(installed_sha || true)"
 if [[ -z "$INSTALLED" ]]; then
   log "FATAL: no installed daemon under $LIBEXEC"

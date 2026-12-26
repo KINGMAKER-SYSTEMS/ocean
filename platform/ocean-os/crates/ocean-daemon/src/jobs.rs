@@ -1091,15 +1091,26 @@ async fn find(jobs: &Jobs, number: i64) -> Result<Job, ApiError> {
 #[derive(Deserialize)]
 pub(crate) struct ListQuery {
     session_id: Option<SessionId>,
+    /// Only those that still run, however many are newer.
+    #[serde(default)]
+    running: bool,
 }
 
-/// `GET /v1/jobs`: the newest jobs, of one chat if asked.
+/// `GET /v1/jobs`: the newest jobs, of one chat or only the running ones if asked.
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Query(ListQuery { session_id }): Query<ListQuery>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let jobs = &state.session_messages.jobs;
-    let jobs = jobs.with_store(move |store| store.jobs(session_id, LISTED));
+    let jobs = jobs.with_store(move |store| {
+        if !query.running {
+            return store.jobs(query.session_id, LISTED);
+        }
+        let mut jobs = store.running_jobs()?;
+        jobs.retain(|job| query.session_id.is_none_or(|chat| job.session == chat));
+        jobs.reverse();
+        Ok(jobs)
+    });
     let jobs: Vec<_> = jobs.await.map_err(unavailable)?.iter().map(shown).collect();
     Ok(Json(json!({ "ok": true, "jobs": jobs })))
 }

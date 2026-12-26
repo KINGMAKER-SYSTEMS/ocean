@@ -707,6 +707,9 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
             get(proxy_sessions).post(proxy_sessions_post),
         )
         .route("/v1/sessions/{id}", get(proxy_session_detail))
+        // What the turns of a chat changed in its project, and taking that back.
+        .route("/v1/sessions/{id}/changes", get(proxy_session_changes))
+        .route("/v1/sessions/{id}/undo", post(proxy_session_undo))
         .route("/v1/agent/sessions/{id}", get(proxy_agent_session_detail))
         // Model picker + halt button reach the daemon through this origin too.
         .route("/v1/models", get(proxy_models))
@@ -811,6 +814,11 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         .route("/v1/requests/{id}/cancel", post(proxy_cancel))
         .route("/v1/requests/{id}/start", post(proxy_start))
         .route("/v1/running", get(proxy_running))
+        .route("/v1/status", get(proxy_status))
+        // Commands in the background. What they printed is not passed on, because
+        // the app does not show it.
+        .route("/v1/jobs", get(proxy_jobs))
+        .route("/v1/jobs/{n}/stop", post(proxy_job_stop))
         // The browser pane is same-origin on the PWA: relay its long-lived
         // daemon screencast and bounded input through the existing session
         // auth boundary. Keep these as exact routes; this is not a wildcard
@@ -1440,25 +1448,28 @@ fn is_hashed_asset(path: &str) -> bool {
 /// Health check. STT/TTS routes are always available — per-request errors
 /// carry the daemon's credential state (the proxy no longer holds the xAI key).
 ///
-/// `session_messages` is the daemon's own: the web app sends a message again only
-/// to an Ocean that starts it once. It is 0 for a daemon that does not know the
-/// field, and null as long as no daemon answers.
+/// `session_messages` and `room_messages` are the daemon's own: the web app sends a
+/// message again only to an Ocean that takes it once. They are 0 for a daemon that does
+/// not know the field, and null as long as no daemon answers.
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let daemon = async {
         let url = format!("{}/health", state.daemon_url.trim_end_matches('/'));
         let answer = state.http_json.get(url).send().await.ok()?;
         let health = answer.error_for_status().ok()?.json::<Value>().await.ok()?;
-        let known = health.as_object()?.get("session_messages");
-        Some(known.cloned().unwrap_or(json!(0)))
+        let health = health.as_object()?;
+        let level = |of: &str| health.get(of).cloned().unwrap_or(json!(0));
+        Some((level("session_messages"), level("room_messages")))
     };
     // Whoever looks after this proxy waits only two seconds.
-    let session_messages = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
+    let levels = tokio::time::timeout(std::time::Duration::from_secs(1), daemon).await;
+    let (session_messages, room_messages) = levels.ok().flatten().unzip();
     Json(json!({
         "ok": true,
         "service": "ocean-surface-proxy",
         "stt": true,
         "tts": true,
-        "session_messages": session_messages.ok().flatten(),
+        "session_messages": session_messages,
+        "room_messages": room_messages,
         "release_revision": std::env::var("OCEAN_SURFACE_RELEASE_REVISION").ok(),
         "proxy_sha256": std::env::var("OCEAN_SURFACE_RELEASE_PROXY_SHA256").ok(),
     }))
@@ -2014,6 +2025,48 @@ async fn proxy_requests(State(state): State<Arc<AppState>>, req: Request) -> imp
 /// Reverse-proxy GET /v1/running: what runs or waits, with the helpers of each chat.
 async fn proxy_running(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_get_json(&state, "/v1/running", None).await
+}
+
+/// Reverse-proxy GET /v1/sessions/{id}/changes.
+async fn proxy_session_changes(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(path) = daemon_path_with_segment("/v1/sessions/", &id, "/changes") else {
+        return invalid_path();
+    };
+    proxy_get_json(&state, &path, None).await
+}
+
+/// Reverse-proxy POST /v1/sessions/{id}/undo: a plan, or carrying out the plan whose
+/// digest the body has.
+async fn proxy_session_undo(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(path) = daemon_path_with_segment("/v1/sessions/", &id, "/undo") else {
+        return invalid_path();
+    };
+    proxy_post_json(&state, &path, body).await
+}
+
+/// Reverse-proxy GET /v1/status: what is wrong with Ocean itself.
+async fn proxy_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get_json(&state, "/v1/status", None).await
+}
+
+/// Reverse-proxy GET /v1/jobs: the commands that go on in the background.
+async fn proxy_jobs(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    proxy_get_json(&state, "/v1/jobs", req.uri().query()).await
+}
+
+/// Reverse-proxy POST /v1/jobs/{n}/stop.
+async fn proxy_job_stop(
+    State(state): State<Arc<AppState>>,
+    Path(number): Path<i64>,
+) -> impl IntoResponse {
+    proxy_post_json(&state, &format!("/v1/jobs/{number}/stop"), Bytes::new()).await
 }
 
 /// Stream the daemon browser screencast through the authenticated PWA origin.
@@ -2886,6 +2939,7 @@ mod tests {
     // not collide with it.
     mod daemon_body;
     mod extensions;
+    mod handed_on;
     mod path_csrf;
 
     use super::{
@@ -3593,7 +3647,7 @@ mod tests {
             let headers = req.headers();
             axum::Json(serde_json::json!({
                 "method": req.method().as_str(),
-                "path": req.uri().path(),
+                "path": req.uri().to_string(),
                 "operator": headers.get("x-ocean-operator").and_then(|v| v.to_str().ok()),
                 "cookie": headers.contains_key(header::COOKIE),
                 "origin": headers.contains_key(header::ORIGIN),
@@ -3636,6 +3690,7 @@ mod tests {
                 ("GET", "/v1/auth/providers/claude/login/abc123"),
                 ("DELETE", "/v1/auth/providers/claude/login/abc123"),
                 ("POST", "/v1/auth/providers/codex/logout"),
+                ("POST", "/v1/auth/providers/codex/login?account=work"),
             ] {
                 let mutating = method != "GET";
                 let forged = || {

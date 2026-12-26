@@ -1750,6 +1750,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // Coding plans (web identity M3): this daemon's Claude/Codex plan
     // logins. Opened from the header overflow and ⌘K.
     let coding_plans = crate::coding_plans::CodingPlansState::new(daemon.url);
+    let rewind = crate::rewind::RewindState::new(daemon.url);
+    let rewind_chat = daemon.session_id;
     let extensions = crate::extensions_panel::ExtensionsState::new(daemon.url);
 
     let open_council = Callback::new(move |()| {
@@ -2055,6 +2057,15 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             slash: Some("/extensions"),
             enabled: Signal::derive(move || device.offers(Feature::Extensions)),
             run: Callback::new(move |_| extensions.show()),
+        });
+        registry.register(Command {
+            id: "rewind",
+            title: "Take back a turn".into(),
+            hint: Some("What a turn changed in the project".into()),
+            scope: CommandScope::Session,
+            slash: Some("/rewind"),
+            enabled: Signal::derive(move || device.offers(Feature::Rewind)),
+            run: Callback::new(move |_| rewind.show(rewind_chat.get_untracked())),
         });
         registry.register(Command {
             id: "open-council",
@@ -3085,6 +3096,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             <LostNotice device=device />
             <DeviceNotice notice=device_notice />
             <UpdateNotice daemon=daemon_for_perms.get_value() />
+            <crate::upkeep::UpkeepNotice daemon=daemon_for_perms.get_value() />
             <AlertsOffer alerts=alerts />
 
             <Show when=native_offline>
@@ -3141,6 +3153,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
 
                         <Transcript daemon=daemon.clone() />
                         <crate::helpers::Helpers daemon=daemon.clone() />
+                        <crate::jobs::BackgroundCommands daemon=daemon.clone() />
 
                         // Agent canvas (OCEAN-178 → OCEAN-248). Folds the
                         // daemon's `surface_patch` stream into a client-side
@@ -3547,6 +3560,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 <crate::coding_plans::CodingPlansPanel state=coding_plans />
             </Show>
             <crate::extensions_panel::ExtensionsPanel state=extensions />
+            <crate::rewind::RewindDialog state=rewind />
 
             // Workspace pane: THE right-side surface on every host, tabbed
             // (Files · previews · Browser · Repo). position:fixed (see

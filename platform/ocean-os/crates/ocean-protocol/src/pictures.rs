@@ -37,9 +37,13 @@ pub(crate) fn within_limits<'a>(model: &Model, context: &'a Context) -> Cow<'a, 
     } else {
         MAX_PICTURE_BYTES
     };
-    let old = too_heavy(pictures.iter().map(|data| data.len()), limit);
+    // Both limits leave room for one that is a little heavier.
+    let alone = limit / 4 * 5;
+    let sizes = pictures.iter().map(|data| data.len());
+    let sizes: Vec<usize> = sizes.filter(|size| *size <= alone).collect();
+    let mut old = too_heavy(&sizes, limit);
     let side = model.id.contains("claude").then(|| {
-        if pictures.len() - old > MANY_PICTURES {
+        if sizes.len() - old > MANY_PICTURES {
             MAX_PICTURE_SIDE
         } else {
             MAX_SIDE_OF_FEW
@@ -47,9 +51,18 @@ pub(crate) fn within_limits<'a>(model: &Model, context: &'a Context) -> Cow<'a, 
     });
     let mut notes: VecDeque<Option<String>> = pictures
         .iter()
-        .enumerate()
-        .map(|(index, data)| {
-            if index < old {
+        .map(|data| {
+            if data.len() > alone {
+                let megabytes = |base64: usize| base64 as f64 * 0.75 / 1e6;
+                return Some(format!(
+                    "[A picture of {:.1} MB was here. It is saved but not sent: one picture may \
+                     have {:.1} MB. A smaller copy can be sent.]",
+                    megabytes(data.len()),
+                    megabytes(alone)
+                ));
+            }
+            if old > 0 {
+                old -= 1;
                 return Some(
                     "[A picture was here. It is saved but no longer sent, to make room for newer \
                      ones. If it matters now, look at it again or ask for it.]"
@@ -112,10 +125,10 @@ fn data(part: &Content) -> Option<&str> {
 /// How many of the oldest pictures to leave out of a request. Once they are over
 /// the `limit`, they go down to half of it in one step. The start of the request
 /// then stays as it is for a while, and with it the provider's cache.
-fn too_heavy(sizes: impl Iterator<Item = usize>, limit: usize) -> usize {
+fn too_heavy(sizes: &[usize], limit: usize) -> usize {
     let mut sent = VecDeque::new();
     let (mut total, mut left_out) = (0, 0);
-    for size in sizes {
+    for &size in sizes {
         sent.push_back(size);
         total += size;
         if total > limit {
@@ -306,6 +319,19 @@ mod tests {
             [6_000_000],
             "nothing newer needs its room"
         );
+
+        // One that no request has room for costs the others nothing.
+        let mut heavy = chat(photo(2), 0);
+        heavy.messages.extend(chat(photo(8), 0).messages);
+        assert_eq!(weights(&hub, &heavy), [2_000_000, 0]);
+        assert_eq!(weights(&direct, &heavy), [2_000_000, 8_000_000]);
+        heavy.messages.extend(chat(photo(2), 0).messages);
+        assert_eq!(weights(&hub, &heavy), [2_000_000, 0, 2_000_000]);
+        let words = serde_json::to_string(&within_limits(&hub, &heavy).messages).unwrap();
+        assert!(words.contains("A picture of 6.0 MB was here"), "{words}");
+        let mut alone = alone;
+        alone.messages.extend(chat(photo(8), 0).messages);
+        assert_eq!(weights(&hub, &alone), [6_000_000, 0]);
     }
 
     #[test]

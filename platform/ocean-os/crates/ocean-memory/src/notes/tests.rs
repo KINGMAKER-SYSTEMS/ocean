@@ -440,6 +440,31 @@ fn only_files_that_matter_are_looked_for() {
         assert_eq!(asked[0], "src/lib.rs");
         assert_eq!(lost, gone.map(|at| asked[at].clone()).into_iter().collect());
     }
+
+    // The three best notes have not been used for half a year, and the next two have lost
+    // a file. That gives the same notes as asking for every file.
+    let mut found = found;
+    for old in &mut found.notes[..3] {
+        old.note.doubt = Some(Doubt::Unused);
+    }
+    let lost_files: Vec<_> = found.notes[3..5]
+        .iter()
+        .map(|n| n.files[1].clone())
+        .collect();
+    let is_gone = |file: &str| lost_files.iter().any(|lost| lost == file);
+    let asked = std::cell::RefCell::new(HashSet::new());
+    let lost = found.gone(|file| {
+        assert!(asked.borrow_mut().insert(file.to_owned()), "{file} twice");
+        is_gone(file)
+    });
+    // Those of two notes that lost one, and of five that did not.
+    assert_eq!(asked.into_inner().len(), 1 + 2 + 5);
+    let every_file = found.notes.iter().flat_map(|found| &found.files);
+    let every_lost = every_file.filter(|file| is_gone(file)).cloned().collect();
+    assert_eq!(lost, every_lost);
+    let taken = store.take_notes(&found, &lost, NOW).unwrap();
+    assert!(taken.iter().all(|note| note.doubt.is_none()));
+    assert_eq!(taken, store.take_notes(&found, &every_lost, NOW).unwrap());
 }
 
 /// The agents of a Room work in different folders.

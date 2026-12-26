@@ -45,7 +45,7 @@ pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome,
 ))]
 pub use leftovers::remove_leftovers;
 #[cfg(feature = "legacy-chromium")]
-pub use netcap::{Body, CapturedRequest, CapturedRequests, RequestState};
+pub use netcap::{Body, CapturedRequest, CapturedRequests, RequestState, StartedCapture};
 pub use perception::{read_budget, ElementRef, PageRead, ReadBudget, Screenshot};
 pub use reading::ReadRequest;
 #[cfg(feature = "legacy-chromium")]
