@@ -92,6 +92,8 @@ mod helpers;
 // What a helper asks whoever gave it the task, and the answer.
 mod questions;
 
+#[cfg(test)]
+mod abandoned_turns;
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
 /// "Always allow" answers of one run.
@@ -3179,7 +3181,7 @@ async fn prompt(
     req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some(lease),
+            Ok(lease) => Some(Arc::new(lease)),
             Err(_) => {
                 return (
                     StatusCode::CONFLICT,
@@ -3293,7 +3295,7 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
-    terminal_guard.durable.as_mut().unwrap().finish(lease, &res);
+    terminal_guard.durable.as_mut().unwrap().finish(&res);
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -3355,7 +3357,7 @@ async fn create_request(
     req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some(lease),
+            Ok(lease) => Some(Arc::new(lease)),
             Err(_) => {
                 return Json(RequestCreateResponse {
                     ok: false,
@@ -3430,11 +3432,7 @@ async fn create_request(
             }
             None => task_state.runtime.prompt(req, control).await,
         };
-        terminal_guard
-            .durable
-            .as_mut()
-            .unwrap()
-            .finish(session_lease.as_ref().unwrap(), &res);
+        terminal_guard.durable.as_mut().unwrap().finish(&res);
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result_for_registration(
             &task_state,
@@ -6412,12 +6410,11 @@ fn turn_failure(
 
 async fn persist_abandoned_session_turn(
     runtime: Arc<AgentRuntime>,
-    session_id: SessionId,
+    lease: Arc<SessionOperationLease>,
     request_id: RequestId,
     message: helpers::TurnMessage,
 ) {
-    let lease = runtime.session_operation(session_id).await;
-    let result = turn_failure(request_id, session_id, "interrupted");
+    let result = turn_failure(request_id, lease.session_id(), "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
     if let Some(mut message) = message.take().await {
         message.finish(&result).await;
@@ -6442,17 +6439,18 @@ fn persist_session_turn_result(
 /// Owns the durable marker from admission through the terminal callback.
 struct DurableTurnGuard {
     runtime: Arc<AgentRuntime>,
-    session_id: SessionId,
+    /// Kept until the end of the turn is saved: it has what the turn has said and done,
+    /// and no other turn of the session may come before that.
+    lease: Option<Arc<SessionOperationLease>>,
     request_id: RequestId,
     /// The turn's row, if its caller sent a `message_id` or once it has sent a task.
     message: helpers::TurnMessage,
-    armed: bool,
 }
 
 impl DurableTurnGuard {
     fn admit(
         runtime: &Arc<AgentRuntime>,
-        lease: &SessionOperationLease,
+        lease: &Arc<SessionOperationLease>,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
         Self::admit_with_provenance(runtime, lease, req, TurnProvenance::default())
@@ -6460,7 +6458,7 @@ impl DurableTurnGuard {
 
     fn admit_with_provenance(
         runtime: &Arc<AgentRuntime>,
-        lease: &SessionOperationLease,
+        lease: &Arc<SessionOperationLease>,
         req: &PromptRequest,
         provenance: TurnProvenance,
     ) -> Result<Self, &'static str> {
@@ -6504,32 +6502,38 @@ impl DurableTurnGuard {
         })?;
         Ok(Self {
             runtime: runtime.clone(),
-            session_id: lease.session_id(),
+            lease: Some(lease.clone()),
             request_id,
             message: helpers::TurnMessage::default(),
-            armed: true,
         })
     }
 
     async fn abandon(mut self) {
-        if self.armed {
-            self.armed = false;
-            persist_abandoned_session_turn(
-                self.runtime.clone(),
-                self.session_id,
-                self.request_id,
-                self.message.clone(),
-            )
-            .await;
+        if let Some(end) = self.abandoned() {
+            end.await;
         }
     }
 
-    fn finish(&mut self, lease: &SessionOperationLease, result: &ocean_core::PromptResponse) {
-        self.armed = !persist_session_turn_result(&self.runtime, lease, result);
+    /// Saves how a turn ended that [`Self::finish`] did not.
+    fn abandoned(&mut self) -> Option<impl std::future::Future<Output = ()>> {
+        let lease = self.lease.take()?;
+        let (runtime, message) = (self.runtime.clone(), self.message.clone());
+        Some(persist_abandoned_session_turn(
+            runtime,
+            lease,
+            self.request_id,
+            message,
+        ))
     }
 
-    /// Settle the caller's message row after [`Self::finish`], while the same
-    /// lease is still held. Drop the message after the lease.
+    fn finish(&mut self, result: &ocean_core::PromptResponse) {
+        let runtime = &self.runtime;
+        self.lease
+            .take_if(|lease| persist_session_turn_result(runtime, lease, result));
+    }
+
+    /// Settle the caller's message row after [`Self::finish`], while the caller
+    /// still holds the lease. Drop the message after the lease.
     async fn finish_message(
         &mut self,
         result: &ocean_core::PromptResponse,
@@ -6542,14 +6546,9 @@ impl DurableTurnGuard {
 
 impl Drop for DurableTurnGuard {
     fn drop(&mut self) {
-        if self.armed {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(persist_abandoned_session_turn(
-                    self.runtime.clone(),
-                    self.session_id,
-                    self.request_id,
-                    self.message.clone(),
-                ));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Some(end) = self.abandoned() {
+                handle.spawn(end);
             }
         }
     }
@@ -7236,7 +7235,7 @@ pub(crate) async fn agent_turn_admission(
         }
     };
     let session_lease = match session_lease {
-        Ok(lease) => lease,
+        Ok(lease) => Arc::new(lease),
         Err(_) => {
             return refused(
                 StatusCode::CONFLICT,
@@ -8235,7 +8234,7 @@ pub(crate) async fn agent_turn_admission(
             .instrument(turn_span)
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
-        durable.finish(&session_lease, &res);
+        durable.finish(&res);
         {
             // It can have one only since it has sent a task.
             let mut slot = durable.message.lock().await;
@@ -20184,10 +20183,9 @@ esac
             .record_turn_started_with_lease(&lease, successor, "successor")
             .unwrap();
         let expected = state.runtime.session_detail(session).unwrap();
-        drop(lease);
         persist_abandoned_session_turn(
             state.runtime.clone(),
-            session,
+            Arc::new(lease),
             legacy.request_id,
             helpers::TurnMessage::default(),
         )

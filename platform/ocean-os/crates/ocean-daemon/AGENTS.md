@@ -440,7 +440,9 @@ target.
   holds a per-id lock through admission, so a repeat gets the first answer. The
   id is also the id of its first turn. The row is written under the session lease
   before `DurableTurnGuard` records the turn, and settled under the same lease
-  through `DurableTurnGuard::finish_message` or its abandoned path. Admission
+  through `DurableTurnGuard::finish_message` or its abandoned path. The guard shares
+  that lease until the end of the turn is saved: a turn that was dropped or panicked
+  still has there what it said and did, and no other turn comes in between. Admission
   refuses only before the session file records the turn, and a refusal deletes the
   row, or ends it when the turn was to be resumed. While that is not saved, the
   next daemon could still run the turn, so the answer is `message_lookup_failed`.

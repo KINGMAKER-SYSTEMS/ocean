@@ -308,6 +308,7 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .session_operation_soon(session_id)
             .await
             .map_err(|_| anyhow::anyhow!("call session already has an active operation"))?;
+        let session_lease = Arc::new(session_lease);
         let mut durable = DurableTurnGuard::admit_with_provenance(
             &self.state.runtime,
             &session_lease,
@@ -329,7 +330,7 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .runtime
             .prompt_with_lease(prompt_req, control, &session_lease)
             .await;
-        durable.finish(&session_lease, &res);
+        durable.finish(&res);
         turn_log::finished(request_id, &res, None);
         emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
         if res.ok {
