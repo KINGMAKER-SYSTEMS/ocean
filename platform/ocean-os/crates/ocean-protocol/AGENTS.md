@@ -125,7 +125,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `... malformed_args_fail_closed`, `... malformed_tool_arguments_fail_closed` and
   `cargo test -p ocean-runtime --test agent_loop_e2e arguments`.
 
-- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group. No error quotes what the program said; its words are only in the record of the run. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group. No error quotes what the program said; its words are only in the record of the run. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Ocean sends the whole chat again unless `StreamOptions::native_conversation` is set. Verify with `cargo test -p ocean-protocol native_cli`.
 
 - A Grok turn passes the level as `--effort`, only for a model that has levels in
   the table: the CLI refuses one that a model does not list. Its closing event
@@ -174,6 +174,23 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   came after the last text, that text was no answer and the run failed. An answer at the
   model's output limit is `cut_off`. Verify with
   `cargo test --locked -p ocean-protocol --lib step_limit`.
+- `providers/native_conversation.rs` lets Grok (`--resume`) and Antigravity
+  (`--conversation`) go on with one conversation, when the caller gives a
+  `NativeConversationSlot` and the installed help names the option. The slot holds the
+  program's name for the conversation, and a hash of the route, the folder, the
+  instructions and every message as `lean` sent it, the last answer included. Only a chat
+  that begins with exactly that sends its new messages alone, so nothing that is gone from
+  the chat can be in a conversation that goes on. A run takes the slot before it starts,
+  and only one that ends `finished` fills it again: never keep a conversation beside an
+  older answer, because it may know more than the chat had there. A program that fails
+  for no known reason before `Parser::has_worked`, or names another conversation, is
+  stopped and started once more with the whole chat; any other failed run is never started
+  again. An event that Ocean does not know counts as work. The name becomes an argument,
+  so only letters, digits, `-` and `_` are taken. Verify with
+  `cargo test --locked -p ocean-protocol --lib native_cli::tests::conversation`.
+- `native_cli/tests/probes.rs` asks the real programs on paid accounts. The owner starts
+  it, never an agent; the [operator guide](../../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md) has
+  the command and the table for the results.
 - `AssistantMessageEvent::NativeRun` says that a CLI is about to start. It is no step
   and no client sees it; the runtime never asks for such a round again.
 

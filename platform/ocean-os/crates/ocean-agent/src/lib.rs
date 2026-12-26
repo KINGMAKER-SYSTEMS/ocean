@@ -3717,6 +3717,8 @@ impl AgentRuntime {
             session.add_notice(notice);
         }
         keep_hook_lines(&mut session, control.hooks.as_deref());
+        // A turn that ends early leaves a conversation that is ahead of the chat.
+        let native_conversation = session.native_conversation.take();
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -4176,6 +4178,10 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
             cfg.stream_options.native_cli_authorized = true;
             cfg.stream_options.native_run = Some(unsaved.native_run());
+            if client.person && self.settings.config.native_cli.resume {
+                let slot = ocean_protocol::NativeConversationSlot::new(native_conversation);
+                cfg.stream_options.native_conversation = Some(slot);
+            }
         }
         // Nobody counts the steps in a person's own chat.
         cfg.stream_options.native_cli_steps =
@@ -4463,6 +4469,13 @@ impl AgentRuntime {
         };
         // The terminal round has already been persisted through TurnCheckpoint.
         debug_assert_eq!(session.messages.len(), run.messages.len());
+        let slot = cfg.stream_options.native_conversation.as_ref();
+        session.native_conversation = slot.and_then(|slot| slot.take());
+        if session.native_conversation.is_some() {
+            if let Err(error) = session::save(&self.config_dir, &session) {
+                tracing::warn!(%session_id, %error, "the next turn sends the whole chat again");
+            }
+        }
 
         if stdout.trim().is_empty() {
             stdout = last_assistant_text(&run.messages).unwrap_or_default();

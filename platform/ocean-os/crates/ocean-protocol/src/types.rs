@@ -6,7 +6,7 @@ pub use ocean_providers::{PromptCache, ThinkingLevel, ThinkingLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{NativeRun, NativeRunLog};
+use crate::{NativeConversationSlot, NativeRun, NativeRunLog};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -278,6 +278,9 @@ pub struct StreamOptions {
     pub native_cli_steps: Option<u32>,
     /// Gets the record of a native run while the program works.
     pub native_run: Option<NativeRunLog>,
+    /// Lets a native CLI go on with the conversation in it, and gets the one that its
+    /// run leaves. `None`: every run starts with the whole chat.
+    pub native_conversation: Option<NativeConversationSlot>,
     /// The request belongs to a chat, an agent or a room that stays on its owner's own
     /// computers. [`crate::stream_simple`] refuses one that would leave them.
     pub local_only: bool,

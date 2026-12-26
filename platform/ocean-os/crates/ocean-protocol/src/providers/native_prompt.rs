@@ -181,7 +181,7 @@ fn size_with_comma(message: &Value) -> usize {
 
 /// The parts of a message a native CLI can use. Thinking, signatures, usage,
 /// route metadata, stop reasons and timestamps only take up prompt space.
-fn lean(message: &Message) -> Value {
+pub(super) fn lean(message: &Message) -> Value {
     let (role, content) = match message {
         Message::User { content, .. } => ("user", content),
         Message::Assistant(assistant) => ("assistant", &assistant.content),

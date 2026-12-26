@@ -36,6 +36,7 @@ pub use local_context::{out_of_room, WindowLookup};
 pub use meter::{Meter, MeterSink};
 pub use model_list::listed_model;
 pub use native_run::{NativeRun, NativeRunLog};
+pub use providers::native_conversation::{NativeConversation, NativeConversationSlot};
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
     openai::OpenAiProvider, Provider,

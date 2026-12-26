@@ -409,6 +409,46 @@ how many older ones were left out, and once which `AGENTS.md` files the program 
 itself. If it often leaves out what you need, move such rules nearer to where they apply or
 use another route for that chat.
 
+### One conversation with Grok or Antigravity
+
+Every turn starts a new conversation of the program and sends the chat again. With this in
+`ocean.toml`, a chat that a person leads goes on with one conversation instead, and the
+program gets only what is new:
+
+```toml
+[native_cli]
+resume = true
+```
+
+It is off, because nobody has measured yet what a resumed conversation costs and remembers.
+It counts from the next start of the daemon.
+
+- The help of the installed program has to name `--resume` (Grok) or `--conversation`
+  (Antigravity). Cursor always gets the whole chat.
+- Provider, model, folder, instructions and all messages so far have to be the same as when
+  the program last answered. After an edit, a removed message or a turn on another model,
+  a new conversation begins with the chat as it is then.
+- After a turn that failed, was stopped or did not say that it was done, too.
+- If the program refuses before it did anything, for example because it has the conversation
+  open elsewhere, it is started once more with the whole chat.
+- A job always starts afresh.
+
+Ten probes measure what only the real programs can tell. They take small paid turns on the
+accounts that Grok and Antigravity are signed in to, and print what they found:
+
+```bash
+cargo test --locked -p ocean-protocol --lib probes -- --ignored --nocapture --test-threads=1
+```
+
+| Question | Probe, after `probes::` | Grok | Antigravity | Cursor |
+| --- | --- | --- | --- | --- |
+| Does a resumed conversation remember, and what does it cost? | `grok_goes_on`, `antigravity_goes_on` | not measured | not measured | not measured |
+| How does a run end at a step limit? | `grok_ends_at`, `antigravity_ends_at` | not measured | not measured | not measured |
+| How does it end after a stop signal? | `grok_ends_after`, `antigravity_ends_after` | not measured | not measured | not measured |
+| Do project rules reach the model twice? | `grok_reads`, `antigravity_reads_project` | not measured | not measured | not measured |
+| Does `--effort` do the same as the effort in a model's name? | `antigravity_takes` | no such names | not measured | no such names |
+| Does one process answer two messages? | `antigravity_reads_two` | not measured | not measured | not measured |
+
 ### Mistakes in `ocean.toml`
 
 One mistake switches off one thing. The daemon reads every section on its own,

@@ -173,6 +173,9 @@ pub struct Session {
     /// a turn decides it, also after an Ocean without this field has saved the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) local_only: Option<bool>,
+    /// The one that the native CLI of the last turn can go on with. Every turn takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_conversation: Option<ocean_protocol::NativeConversation>,
     /// What people were told between the messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notices: Vec<notices::Notice>,
@@ -252,6 +255,8 @@ struct SessionWire {
     edits: Option<EditRecord>,
     #[serde(default)]
     local_only: Option<bool>,
+    #[serde(default, deserialize_with = "read_stored")]
+    native_conversation: Option<ocean_protocol::NativeConversation>,
 }
 
 impl SessionWire {
@@ -351,6 +356,7 @@ impl From<SessionWire> for Session {
             edits,
             undone: raw.undone,
             local_only: raw.local_only,
+            native_conversation: raw.native_conversation,
             notices: raw.notices.unwrap_or_default(),
         };
         session.settle_room_use();
@@ -424,6 +430,7 @@ impl Session {
             edits: EditRecord::default(),
             undone: Vec::new(),
             local_only: None,
+            native_conversation: None,
             notices: Vec::new(),
         }
     }
@@ -1908,6 +1915,7 @@ mod history_search_tests {
             edits: EditRecord::default(),
             undone: Vec::new(),
             local_only: None,
+            native_conversation: None,
             notices: Vec::new(),
         }
     }

@@ -1,17 +1,20 @@
 //! Native coding hosts. Execution is a delegation, not a substitute for
-//! Ocean's per-tool approval path. Never retry a launch.
+//! Ocean's per-tool approval path. Never retry a launch, except one that only asked for
+//! an earlier conversation and was refused before the program did anything.
 //!
 //! Grok runs inside its own kernel sandbox (`--sandbox enabled`: writes only
 //! the working directory, temp dirs and `~/.grok`) with commands approved
 //! unasked inside it, because headless grok cancels the whole run on any
 //! command its approval check would ask about. Cursor and Antigravity remain
 //! unrestricted delegations.
+use super::native_conversation::Conversation;
 pub use super::native_prompt::native_cli_prompt_limit;
 use crate::{
     native_run::{error_text, some_of, NativeRun, NativeRunEnd, NativeRunLog},
     types::*,
-    AssistantMessageEventStream, Error, Result,
+    AssistantMessageEventStream, Error, FailureClass, Result,
 };
+use futures::StreamExt;
 use ocean_providers::{
     native_cli_abilities, native_cli_version, split_antigravity_effort, NativeAbilities,
 };
@@ -20,6 +23,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -281,6 +288,10 @@ struct Parser {
     unknown_events: BTreeSet<String>,
     /// Why the run failed, in the words of the CLI. No error quotes them.
     said: String,
+    /// What the CLI calls its conversation.
+    conversation: Option<String>,
+    /// An event came that is more than a greeting, an error or an end.
+    has_begun: bool,
 }
 impl Parser {
     fn text(&mut self, text: &str, out: &mut Vec<AssistantMessageEvent>) -> Result<()> {
@@ -336,6 +347,11 @@ impl Parser {
     /// what comes next.
     fn has_answered(&self) -> bool {
         !self.after_tool && !self.text.trim().is_empty()
+    }
+
+    /// Whether the model may have been asked, or a tool started.
+    fn has_worked(&self) -> bool {
+        self.has_begun || !self.text.is_empty() || self.usage.input + self.usage.output > 0
     }
 
     fn end(&self) -> NativeRunEnd {
@@ -464,7 +480,15 @@ impl Parser {
         event: &Value,
         out: &mut Vec<AssistantMessageEvent>,
     ) -> Result<()> {
-        match event["event"].as_str() {
+        let kind = event["event"].as_str();
+        self.has_begun |= !matches!(kind, Some("init" | "result"));
+        let id = [event, &event[kind.unwrap_or_default()]]
+            .into_iter()
+            .find_map(|named| named["conversation_id"].as_str());
+        if let Some(id) = id {
+            self.conversation = Some(id.to_owned());
+        }
+        match kind {
             Some("step_update") => self.antigravity_step(&event["step_update"], out)?,
             Some("result") if event["result"].is_object() => {
                 let result = &event["result"];
@@ -512,7 +536,12 @@ impl Parser {
             self.antigravity_line(&v, &mut out)?;
             return Ok(out);
         }
-        match v["type"].as_str().unwrap_or("") {
+        let kind = v["type"].as_str().unwrap_or("");
+        self.has_begun |= !matches!(
+            kind,
+            "system" | "user" | "heartbeat" | "available_commands" | "error" | "end" | "result"
+        );
+        match kind {
             // Cursor's stream-json, as the guide that Grok Build 2.0 writes to
             // ~/.grok/docs/user-guide/14-headless-mode.md describes it. With
             // --stream-partial-output each chunk of text is one of these
@@ -583,6 +612,7 @@ impl Parser {
             }
             "end" => {
                 self.read_usage(&v["usage"]);
+                self.conversation = v["sessionId"].as_str().map(str::to_owned);
                 match v["stopReason"].as_str().unwrap_or("end_turn") {
                     "end_turn" => {}
                     "max_tokens" => self.cut_off = true,
@@ -888,15 +918,81 @@ fn stream_with_executable(
         .as_ref()
         .filter(|p| p.is_absolute() && p.is_dir())
         .ok_or_else(|| Error::Other("native CLI requires an absolute turn cwd".into()))?;
-    // Ocean history is authoritative. Fresh native conversations avoid borrowing
-    // another chat, stale native instructions or double-replaying resumed history.
+    let program = installed(&model.provider)?;
+    let conversation = options
+        .native_conversation
+        .as_ref()
+        .and_then(|slot| Conversation::open(slot, model, cwd, context, program.1.as_ref()));
+    let log = options.native_run.clone().unwrap_or_default();
+    let has_worked = Arc::new(AtomicBool::new(false));
+    let launch = Launch {
+        program: program.clone(),
+        conversation: conversation.clone(),
+        log: log.clone(),
+        has_worked: has_worked.clone(),
+    };
+    let mut events = start(launch, model, context, options, cwd)?;
+    let Some(conversation) = conversation.filter(Conversation::goes_on) else {
+        return Ok(log.watch(events));
+    };
+    let (model, context, options) = (model.clone(), context.clone(), options.clone());
+    let (cwd, record) = (cwd.clone(), log.clone());
+    let events: AssistantMessageEventStream = Box::pin(async_stream::try_stream! {
+        let refusal = loop {
+            match events.next().await {
+                Some(Err(error)) if !has_worked.load(Ordering::Relaxed)
+                    && error.failure().class == FailureClass::Other => break error,
+                Some(event) => yield event?,
+                None => return,
+            }
+        };
+        drop(events);
+        tracing::info!(provider = %model.provider, %refusal, "a native CLI did not go on with its conversation, so it gets the whole chat");
+        let conversation = Some(conversation.begins_anew());
+        let launch = Launch { program, conversation, log, has_worked };
+        // Its `Start` would be the second one of this answer.
+        let mut events = start(launch, &model, &context, &options, &cwd)?.skip(1);
+        while let Some(event) = events.next().await {
+            yield event?;
+        }
+    });
+    Ok(record.watch(events))
+}
+
+/// One start of a program.
+struct Launch {
+    program: (PathBuf, Option<NativeAbilities>),
+    conversation: Option<Conversation>,
+    log: NativeRunLog,
+    /// Set as soon as the program does more than greet or refuse.
+    has_worked: Arc<AtomicBool>,
+}
+
+fn start(
+    launch: Launch,
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+    cwd: &Path,
+) -> Result<AssistantMessageEventStream> {
+    let Launch {
+        program: (cli, abilities),
+        conversation,
+        log,
+        has_worked,
+    } = launch;
     let antigravity = model.provider == "antigravity";
+    let news = conversation
+        .as_ref()
+        .and_then(|conversation| conversation.news(context));
     let super::native_prompt::Prompt {
         text: prompt,
         shortened: shortened_messages,
         removed: removed_messages,
         too_long,
-    } = super::native_prompt::build(&model.provider, context)?;
+    } = super::native_prompt::build(&model.provider, news.as_ref().unwrap_or(context))?;
+    let (shortened_before, removed_before) =
+        conversation.as_ref().map_or((0, 0), Conversation::missing);
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
         use std::io::Write;
@@ -926,7 +1022,6 @@ fn stream_with_executable(
     } else {
         prompt
     };
-    let (cli, abilities) = installed(&model.provider)?;
     let mut cmd = Command::new(&cli);
     if antigravity {
         for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "OCEAN_GOOGLE_API_KEY"] {
@@ -955,12 +1050,19 @@ fn stream_with_executable(
     let run = NativeRun {
         version: abilities.and_then(|abilities| abilities.version),
         effort: effort.map(str::to_owned),
-        shortened_messages,
-        removed_messages,
+        shortened_messages: shortened_before + shortened_messages,
+        removed_messages: removed_before + removed_messages,
         too_long,
         ..NativeRun::default()
     };
     cmd.args(args)
+        .args(
+            conversation
+                .as_ref()
+                .and_then(Conversation::arguments)
+                .into_iter()
+                .flatten(),
+        )
         .current_dir(cwd)
         .stdin(if antigravity || model.provider == "cursor" {
             Stdio::piped()
@@ -975,10 +1077,8 @@ fn stream_with_executable(
     let model = model.clone();
     let cancel = options.cancel.clone().unwrap_or_default();
     let limit = options.native_cli_steps;
-    let log = options.native_run.clone().unwrap_or_default();
     log.begin(run);
-    let record = log.clone();
-    let events: AssistantMessageEventStream = Box::pin(async_stream::try_stream! {
+    Ok(Box::pin(async_stream::try_stream! {
         yield AssistantMessageEvent::Start;
         yield AssistantMessageEvent::NativeRun;
         if cancel.is_cancelled() { Err(Error::Cancelled)?; }
@@ -1025,6 +1125,12 @@ fn stream_with_executable(
             let line = std::str::from_utf8(&line).map_err(|_| Error::InvalidResponse("invalid native CLI UTF-8".into()))?.trim();
             if line.is_empty() { continue; }
             let parsed = parser.line(line);
+            has_worked.store(parser.has_worked(), Ordering::Relaxed);
+            let named = conversation.as_ref().zip(parser.conversation.as_deref());
+            if !parser.has_worked() && named.is_some_and(|(asked, id)| asked.is_another(id)) {
+                // It would work without knowing the chat.
+                Err(Error::InvalidResponse("native CLI began another conversation".into()))?;
+            }
             log.update(|run| run.unknown_events = some_of(&parser.unknown_events));
             yield AssistantMessageEvent::NativeProgress { usage: parser.usage.clone() };
             let events = match parsed {
@@ -1116,15 +1222,19 @@ fn stream_with_executable(
         let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
             provider: model.provider, model: model.id, usage: parser.usage, stop_reason: reason,
             error_message: None, native_run: log.read(), timestamp: now_ms() };
+        if let Some(conversation) = conversation {
+            conversation.ends(parser.conversation.as_deref(), &message);
+        }
         yield AssistantMessageEvent::Done { reason, message };
-    });
-    Ok(record.watch(events))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    mod conversation;
+    mod probes;
     mod step_limit;
     mod what_is_sent;
 
