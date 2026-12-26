@@ -709,7 +709,7 @@ async fn removing_a_device_stops_its_turns_and_nobody_elses() {
 async fn the_commands_of_a_device_are_jobs_like_the_owners_and_end_with_it() {
     use crate::jobs::{
         end_with_devices,
-        tests::{stop_all, this_program},
+        tests::{place, stop_all},
     };
     struct StopAll(TempDir);
     impl Drop for StopAll {
@@ -718,10 +718,7 @@ async fn the_commands_of_a_device_are_jobs_like_the_owners_and_end_with_it() {
         }
     }
     let commands = StopAll(tempfile::tempdir().unwrap());
-    let place = Place {
-        root: commands.0.path().into(),
-        runner: this_program(),
-    };
+    let place = place(commands.0.path().into());
     let command = json!({ "command": "sleep 60", "background": true });
     let fixture = Fixture::with_jobs(&[("bash", command)], Some(place)).await;
     fixture.let_agent("");

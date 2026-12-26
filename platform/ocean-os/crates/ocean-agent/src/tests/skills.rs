@@ -1,5 +1,6 @@
 use super::session_goal::{bytes, goal_runtime, Requests};
 use super::*;
+use crate::dead_disk::DeadDisk;
 use ocean_protocol::{AssistantMessageEvent, AssistantMessageEventStream, Context, StreamOptions};
 use serde_json::json;
 use std::sync::Mutex;
@@ -34,6 +35,34 @@ impl ocean_protocol::Provider for Opener {
         };
         Ok(Box::pin(futures::stream::iter([Ok(done)])))
     }
+}
+
+/// The project's own workflows are read as well, but not on such a disk.
+#[tokio::test]
+async fn whoever_looks_for_skills_hears_of_a_dead_disk() {
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().join("dead-skills");
+    std::fs::create_dir(&project).unwrap();
+    let disk = DeadDisk::with("/dead-skills");
+    let look = || {
+        let brief = ocean_skills::TurnBrief {
+            cwd: Some(project.display().to_string()),
+            ..Default::default()
+        };
+        crate::skills::choose(config.path(), brief, |index, brief| {
+            let problems = index.diagnostics().iter();
+            let problems: Vec<_> = problems.map(|it| it.diagnostic.clone()).collect();
+            (problems, brief.cwd.clone())
+        })
+    };
+    let silent = "the disk with this folder does not answer".to_owned();
+    let (problems, cwd) = look().await;
+    assert!(problems.contains(&silent) && cwd.is_none(), "{problems:?}");
+    drop(disk);
+    ocean_spawn::folder::look_at(&project).await.unwrap();
+    let (problems, cwd) = look().await;
+    assert!(!problems.contains(&silent) && cwd.is_some(), "{problems:?}");
 }
 
 /// A chat hears of a skill once and opens it by its address. When the skill

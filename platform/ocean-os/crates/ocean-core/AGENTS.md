@@ -39,10 +39,17 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   answered. Whether to ask, and which tool to use, is said by the base prompt and
   the tools. Change a text together with the client it describes. The terminal's
   list of components has a test in `ocean-tui`; the other lists are kept by hand.
+  Sentences about components or the browser tools stand on a line of their own, because
+  `Client::text_without_tools` leaves such lines out for a native CLI.
 - `src/private_files.rs` says which files and folders hold credentials by their names, for every
   crate that serves, copies or indexes files and for the walls of ocean-spawn.
   Whether a path leads into such a folder is the business of
   `ocean_runtime::private_files`.
+- `src/redact.rs` hides keys and tokens in a text that is shown, logged or saved. The
+  caller passes the secrets that it holds; a pattern that cannot finish hides the rest of
+  the text. Use `redact_provider_text` for the words of another program. `tests/redact.rs`
+  replays answers recorded from Freefall, where it comes from. Verify with
+  `cargo test --locked -p ocean-core --test redact`.
 - Session synchronization uses a bounded `SessionSyncSnapshot` plus opaque
   boot-local `SessionEventFence`; it carries the persisted monotonic
   legacy-default-zero model `config_revision`, excludes raw messages, tool

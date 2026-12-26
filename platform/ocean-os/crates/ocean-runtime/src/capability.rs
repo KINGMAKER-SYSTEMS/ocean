@@ -262,8 +262,8 @@ pub struct SessionContext {
     pub local_only: bool,
     /// What `read` can open by an address besides artifacts, such as `skill://`.
     pub resources: crate::tools::resource_uri::ResourceRegistry,
-    /// Set when this chat can have jobs. `jobs` is offered then, and `bash` runs its
-    /// commands as jobs if this turn may have some.
+    /// Set when this chat can have jobs. `jobs` is offered then, `wait_for` too if the
+    /// chat can wait, and `bash` runs its commands as jobs if this turn may have some.
     pub jobs: Option<Arc<dyn crate::jobs::JobHost>>,
 }
 
@@ -645,6 +645,11 @@ impl CapabilityProvider for BuiltinProvider {
             }
             if let Some(jobs) = ctx.jobs.as_ref().filter(|jobs| jobs.are_there()) {
                 tools.push(Arc::new(crate::tools::jobs::JobsTool::new(jobs.clone())));
+                if !jobs.waits().is_empty() {
+                    let cwd = ctx.cwd.clone();
+                    let wait_for = crate::tools::wait_for::WaitForTool::new(jobs.clone(), cwd);
+                    tools.push(Arc::new(wait_for));
+                }
             }
             // Hashline profile: offer the content-anchored edit tool, sharing the
             // same session snapshot store `read` records into.
@@ -966,6 +971,9 @@ impl SpillingTool {
 
 #[async_trait]
 impl AgentTool for SpillingTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        self.inner.places(args)
+    }
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
         self.inner.execute_timeout(args)
     }

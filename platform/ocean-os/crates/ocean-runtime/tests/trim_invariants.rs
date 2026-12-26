@@ -46,6 +46,7 @@ fn assistant_text(len: usize) -> Message {
         usage: Default::default(),
         stop_reason: StopReason::Stop,
         error_message: None,
+        native_run: None,
         timestamp: 0,
     })
 }
@@ -64,6 +65,7 @@ fn assistant_tool_call(id: &str, len: usize) -> Message {
         usage: Default::default(),
         stop_reason: StopReason::ToolUse,
         error_message: None,
+        native_run: None,
         timestamp: 0,
     })
 }

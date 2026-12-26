@@ -38,3 +38,9 @@ before = [
     "search_tools", "session_ask", "session_cancel", "session_list", "session_send", "slack_canvas",
     "surface_patch", "swarm", "todo", "web_extract", "web_fetch", "web_search", "write"
 ]
+
+[[tool]]
+name = "wait_for"
+since = "2026-12-27"
+clients = ["tui", "acp-zed", "agentsworld-chat", "surface-web", "surface-tauri", "surface-extension"]
+uses_per_week = 5

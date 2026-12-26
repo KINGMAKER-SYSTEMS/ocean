@@ -15,6 +15,8 @@ use ocean_protocol::ToolResultMessage;
 use ocean_runtime::{tools::bash::BashTool, AgentTool, AgentToolResult};
 use tower::ServiceExt;
 
+mod waits;
+
 const ENV: &[&str] = &[
     "OCEAN_AUTH_FILE",
     "OCEAN_CODEX_AUTH_FILE",
@@ -35,6 +37,15 @@ pub(crate) fn this_program() -> Runner {
     Runner {
         program: std::env::current_exe().unwrap(),
         arguments: arguments.map(Into::into).to_vec(),
+    }
+}
+
+/// Where a test keeps jobs, below `root`.
+pub(crate) fn place(root: PathBuf) -> Place {
+    Place {
+        root,
+        runner: this_program(),
+        checks: Arc::new(Checks::of("gh")),
     }
 }
 
@@ -73,6 +84,7 @@ impl Fixture {
         let place = Place {
             root: self.dir.path().join("jobs"),
             runner: self.runner.clone(),
+            checks: Arc::new(Checks::of(self.dir.path().join("gh"))),
         };
         let path = self.dir.path().join("messages.db");
         let shutdown = self.state.shutdown.clone();
@@ -99,6 +111,8 @@ impl Fixture {
             inbox: Arc::default(),
             hears_jobs: true,
             runs_commands: true,
+            waits: What::ALL.to_vec(),
+            woken: true,
             runtime: Arc::clone(&self.state.runtime),
         }
     }

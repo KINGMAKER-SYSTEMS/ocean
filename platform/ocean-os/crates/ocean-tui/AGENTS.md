@@ -316,7 +316,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   activity · processed tokens/rate. Layout order and survival are SEPARATE: on
   overflow, segments drop by rank (processed tokens/rate, then activity, then
   branch; health/error/recording outlive extras; the model never drops). Do not
-  resurrect key legends, counters, or branding.
+  resurrect key legends, counters, or branding. While a native CLI works the activity is
+  its number of steps (`components/chat/native_steps.rs`), because no limit stops it in a
+  person's chat; a chat that was opened in the middle of a run names the tool instead.
 - Mouse text selection is pane-scoped (2026-07-11, owner-directed): Down arms
   only inside a content pane (sessions/tree/center/terminal — never title,
   status, breadcrumb, or splitters); the drag head clamps into that pane; the
@@ -417,7 +419,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   In a chat without a session it puts a first message into the composer that
   continues from the workspace's newest handover, and does not send it. Verify
   `cargo test --locked -p ocean-tui hand`.
-- `/jobs` is a topic of the read-only panel (`inspect.rs`). `/jobs stop <n>` and `/stop`
+- `/jobs` is a topic of the read-only panel (`inspect.rs`). It also shows what the chat
+  waits for, and until when. `/jobs stop <n>` and `/stop`
   where no turn runs and none waits for a provider send `Action::StopJobs`. Esc never stops a job: it can come a
   moment after the turn has ended.
   `cargo test --locked -p ocean-tui --bin ocean-tui jobs`.

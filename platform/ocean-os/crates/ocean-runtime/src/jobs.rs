@@ -14,12 +14,16 @@ use async_trait::async_trait;
 use ocean_protocol::Message;
 use tokio_util::sync::CancellationToken;
 
+use crate::types::AgentToolResult;
+
 pub mod folder;
 #[cfg(unix)]
 pub mod runner;
 pub mod text;
+pub mod wait;
 
 pub use folder::{End, Folder, How, Runner, Stream};
+pub use wait::{Wait, What};
 
 /// How long a job may run that has no time limit of its own.
 pub const LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
@@ -57,6 +61,30 @@ pub trait JobHost: Send + Sync {
 
     /// Stop a job of this chat for the tool call `call`, and tell how it ended.
     async fn stop(&self, call: &str, number: i64) -> Result<String, String>;
+
+    /// What this chat can wait for with [`wait_for`](Self::wait_for).
+    fn waits(&self) -> &[What] {
+        &[]
+    }
+
+    /// Whether a turn begins here by itself when something has ended that the chat waited
+    /// for.
+    fn goes_on_by_itself(&self) -> bool {
+        false
+    }
+
+    /// Wait for something in the call `call`, which was made in `cwd`. What has happened
+    /// already is the result. Otherwise the turn ends with this call, if the chat goes on
+    /// by itself, and else the call returns when it has happened, after [`wait::HOLDS`] at
+    /// the latest.
+    async fn wait_for(
+        &self,
+        _call: &str,
+        _wait: Wait,
+        _cwd: &Path,
+    ) -> Result<AgentToolResult, String> {
+        Err("this chat cannot wait".into())
+    }
 
     /// What this chat has not been told yet about its jobs, and about whatever else goes
     /// on without it. What was handed out

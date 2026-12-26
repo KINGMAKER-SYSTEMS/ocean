@@ -13,11 +13,12 @@ use ocean_core::{
     HandoffFile, ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage,
     PromptRequest, PromptResponse, RequestId, RulesFile, SessionDetail, SessionDiff, SessionGoal,
     SessionGoalUpdate, SessionId, SessionRunState, SessionSummary, SessionToolContext,
-    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
-    TURN_ORIGIN_WAKE,
+    SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CALL, TURN_ORIGIN_CONTINUATION,
+    TURN_ORIGIN_ROOM, TURN_ORIGIN_WAKE,
 };
 use ocean_protocol::{
-    AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
+    AssistantMessage, AuthMethod, Content, Message, Model, NativeConversation, StopReason, Usage,
+    WindowLookup,
 };
 use ocean_providers::{
     resolve_provider_config, HealthStore, LoginKey, ProviderConfig, ProviderId, ProviderReadiness,
@@ -35,6 +36,7 @@ use ocean_runtime::{
     BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
     SessionContext, SharedTool,
 };
+use ocean_spawn::folder::look_in_time;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 /// The stored session record, re-exported so callers of
@@ -71,6 +73,7 @@ mod durable;
 pub use device_tool::DeviceToolHandle;
 pub use durable::replace as replace_file;
 mod folder_rules;
+mod folder_wait;
 mod git_project;
 pub use git_project::ProjectIndex;
 mod failover;
@@ -87,6 +90,7 @@ pub use hook_log::{Hooks, NotedRun};
 pub use lessons::{Settled, WorkOutcome, WorkResult};
 mod memory_tools;
 mod meter;
+mod native_instructions;
 mod notes;
 pub mod old_helpers;
 pub mod own_agents;
@@ -112,9 +116,9 @@ mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
-#[cfg(any(test, feature = "test-observe"))]
-pub use git_project::dead_disk;
 pub use git_project::{Folder, FolderError};
+#[cfg(any(test, feature = "test-observe"))]
+pub use ocean_spawn::folder::dead_disk;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -153,16 +157,22 @@ fn readiness_observer(
 ) -> ocean_protocol::ReadinessObserver {
     let store = HealthStore::in_config_dir(config_dir);
     ocean_protocol::ReadinessObserver::new(move |credential, model, observation| {
-        let credential = SecretString::new(credential).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "empty provider credential",
-            )
-        })?;
-        let login = LoginKey::new(&provider, &credential);
+        let native = provider.is_native_cli();
+        let login = if native {
+            LoginKey::of_native_cli(&provider)
+        } else {
+            let credential = SecretString::new(credential).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "empty provider credential",
+                )
+            })?;
+            LoginKey::new(&provider, &credential)
+        };
         let now = ocean_protocol::now_ms() / 1_000;
         let Some(observation) = observation else {
-            let learned = if turn {
+            // No turn moves to a native CLI, so its success is no proof for one.
+            let learned = if turn && !native {
                 store.succeeded(&login, model, now)
             } else {
                 store.helper_succeeded(&login, model, now)
@@ -477,6 +487,13 @@ fn compose_surface_switch_notice(flag: &str, from: &str) -> String {
 }
 
 fn build_user_message(text: String, images: Option<&[PromptImage]>) -> Message {
+    Message::User {
+        content: user_content(text, images),
+        timestamp: ocean_protocol::now_ms(),
+    }
+}
+
+fn user_content(text: String, images: Option<&[PromptImage]>) -> Vec<Content> {
     let mut content = vec![Content::text(text)];
     if let Some(images) = images {
         for img in images {
@@ -487,10 +504,7 @@ fn build_user_message(text: String, images: Option<&[PromptImage]>) -> Message {
             });
         }
     }
-    Message::User {
-        content,
-        timestamp: ocean_protocol::now_ms(),
-    }
+    content
 }
 
 /// If `s` is a `data:<mime>;base64,<body>` URL, return just `<body>`; otherwise
@@ -565,6 +579,8 @@ pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
     admitted_request: std::sync::Mutex<Option<RequestId>>,
+    /// What the turn under this lease has not saved yet.
+    unsaved: session::UnsavedTurn,
     /// Fields are dropped in this order, so these two follow once the lane is
     /// free: whoever waits for that is told, and the hooks run of a turn that
     /// ended under this lease.
@@ -634,6 +650,7 @@ impl SessionOperationLease {
             id,
             _guard: guard,
             admitted_request: Default::default(),
+            unsaved: Default::default(),
             _freed: freed,
             ended: Default::default(),
         }
@@ -747,6 +764,9 @@ pub struct AgentRuntime {
     session_locks: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     /// See [`AgentRuntime::session_freed`].
     session_freed: Arc<tokio::sync::Notify>,
+    /// By chat: what the native CLI of its last turn can go on with. Every turn takes it.
+    /// It is in no file, because a chat that is put back from a copy is older than it.
+    native_conversations: Arc<std::sync::Mutex<HashMap<SessionId, NativeConversation>>>,
     /// Open mid-turn steering inboxes, one per session whose operator turn is
     /// running (see [`AgentRuntime::open_steering`]). Entries live exactly as
     /// long as the turn's [`SteeringRegistration`].
@@ -855,6 +875,7 @@ impl AgentRuntime {
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
+            native_conversations: Default::default(),
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
@@ -1107,6 +1128,13 @@ impl AgentRuntime {
     pub fn is_in_use(&self, id: SessionId) -> bool {
         let locks = self.session_locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.get(&id).is_some_and(|it| Arc::strong_count(it) > 1)
+    }
+
+    fn native_conversations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SessionId, NativeConversation>> {
+        let conversations = self.native_conversations.lock();
+        conversations.unwrap_or_else(|p| p.into_inner())
     }
 
     /// Wait until some session was given up since the last call. For one caller
@@ -1658,6 +1686,9 @@ impl AgentRuntime {
         let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
         let mut req = req;
         req.request_id = Some(request_id);
+        control.limits_rounds = req.max_turns.is_some_and(|rounds| rounds > 0);
+        control.unsaved = lease.unsaved.clone();
+        control.unsaved.begin(&req, &control);
 
         let hooks = self.step_hooks(&req, request_id, lease.id, &control).await;
         let (hooks, source) = match hooks {
@@ -1682,6 +1713,8 @@ impl AgentRuntime {
                 };
             }
         };
+        control.hooks = hooks.clone();
+        control.unsaved.has_hooks(hooks.clone());
 
         let start = Instant::now();
         // Report the turn/session cwd the daemon resolved from the client request,
@@ -1764,8 +1797,8 @@ impl AgentRuntime {
         ) {
             Ok(state) => state,
             Err(error) => {
-                self.wait_until_ready(&env, &requested, &control, lease)
-                    .await;
+                Self::wait_until_ready(&env, &requested, &control).await;
+                self.keep_for_models(lease, &control, &requested.selection);
                 return provider_unavailable(error);
             }
         };
@@ -1789,6 +1822,7 @@ impl AgentRuntime {
         // Control refusals belong to the resolved route and must precede
         // admission, including a repeated unfinished request identity.
         if let Err(error) = validate_dispatch_control(&effective, &control, &req.cwd) {
+            self.keep_for_models(lease, &control, &requested.selection);
             let (code, stop_reason) = prompt_error_status(&error);
             return PromptResponse {
                 ok: false,
@@ -1823,7 +1857,12 @@ impl AgentRuntime {
                     .filter(|turn| admitted && turn.request_id == request_id)
                     .map_or(req.prompt.as_str(), |turn| turn.prompt.as_str())
                     .to_owned();
-                self.admit_turn(session, request_id, &prompt)?;
+                self.admit_turn(
+                    session,
+                    request_id,
+                    &prompt,
+                    control.goes_on_after.is_some(),
+                )?;
             }
             if let Some(request) = control.goes_on_after {
                 failure.earlier_rows = Some(self.take_over_request(lease, request)?);
@@ -1875,22 +1914,32 @@ impl AgentRuntime {
         }
 
         let is_new = control.goes_on_after.is_none();
-        let opened = match &hooks {
-            Some(hooks) => {
-                let model = &effective.model;
+        let model = &effective.model;
+        let outside = (model.api == "native-cli").then_some(model.provider.as_str());
+        let may_refuse = |hooks: &Arc<step_hooks::StepHooks>| {
+            hooks.look_at_messages() || outside.is_some() && hooks.check_every_tool()
+        };
+        if !hooks.as_ref().is_some_and(may_refuse) {
+            // Also when the turn ends while it waits for its disk.
+            control.unsaved.may_go_to_models(control.local_only);
+        }
+        // The hooks run in the folder as well.
+        let there = folder_wait::wait_for_folder(&req.cwd, &control).await;
+        let opened = match (&hooks, there) {
+            (_, Err(stopped)) => Err(stopped.into()),
+            (Some(hooks), Ok(())) => {
                 hooks.runs_on(&model.id);
                 let source = source.filter(|_| is_new);
                 let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
                 let prompt = (is_new && !control.is_wake).then_some(prompt);
-                let outside = (model.api == "native-cli").then_some(model.provider.as_str());
                 hooks.open_turn(source, prompt, outside).await
             }
-            None => Ok(()),
+            (None, Ok(())) => Ok(()),
         };
         if opened.is_ok() {
             self.turn_hooks.started(lease.id);
+            control.unsaved.may_go_to_models(control.local_only);
         }
-        control.hooks = hooks.clone();
         let result = match opened {
             Ok(()) => {
                 let req = req.clone();
@@ -2083,7 +2132,6 @@ impl AgentRuntime {
                 }
             }
         }
-        self.keep_last_lines(session_id, hooks);
         (
             session_id,
             stdout,
@@ -2119,6 +2167,8 @@ impl AgentRuntime {
             hooks.runs_on(&snapshot.model.id);
         }
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
+        // The answer to that question can take as long as a person does.
+        folder_wait::wait_for_folder(&req.cwd, &control).await?;
         #[cfg(test)]
         self.test_dispatch_attempts
             .lock()
@@ -2163,6 +2213,8 @@ impl AgentRuntime {
                 () = snapshot.refresh_model_facts(&env, WindowLookup::Load) => {}
                 never = loading => match never {},
             }
+            // To load a model can take minutes.
+            folder_wait::wait_for_folder(&req.cwd, &control).await?;
             self.run_prompt(req, control, &snapshot, carried).await
         }
     }
@@ -2341,9 +2393,17 @@ impl AgentRuntime {
     }
 
     /// What a session did to its folder, as far as its record tells.
-    pub fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
-        session::load_resumable(&self.config_dir, id)
-            .map(|session| session.map(|session| SessionWork::of(&session)))
+    pub async fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
+        let config_dir = self.config_dir.clone();
+        let load = move || session::load_resumable(&config_dir, id);
+        let Some(session) = tokio::task::spawn_blocking(load).await?? else {
+            return Ok(None);
+        };
+        if let Some(folder) = SessionWork::folder_of(&session) {
+            look_in_time(folder).await?;
+        }
+        let work = tokio::task::spawn_blocking(move || SessionWork::of(&session));
+        Ok(Some(work.await??))
     }
 
     /// Read the persisted model/provider and explicit-pin provenance in one
@@ -2544,8 +2604,13 @@ impl AgentRuntime {
         session: session::Session,
         request_id: RequestId,
         prompt: &str,
+        goes_on: bool,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(session, request_id, prompt, None, TurnProvenance::default())
+        let provenance = TurnProvenance {
+            goes_on,
+            ..Default::default()
+        };
+        self.admit_provenanced_turn(session, request_id, prompt, None, provenance)
     }
 
     fn admit_provenanced_turn(
@@ -2562,10 +2627,11 @@ impl AgentRuntime {
                 // over and is never re-admitted as itself. That is what lets
                 // a restart continuation succeed it. An OPEN marker may be
                 // re-admitted only as the very same turn (same request id,
-                // not yet accepted, same prompt).
+                // same prompt, and not yet accepted unless it goes on with an
+                // accepted request).
                 turn.request_id != request_id
                     || (turn.finished_ms.is_none()
-                        && turn.accepted_user_boundary.is_none()
+                        && (turn.accepted_user_boundary.is_none() || provenance.goes_on)
                         && turn.prompt == prompt)
             }),
             "turn identity conflicts with admission"
@@ -2599,7 +2665,10 @@ impl AgentRuntime {
         {
             return;
         }
-        let before = session.durable_turn.as_ref().map_or(0, |turn| turn.wakes);
+        let before = session.durable_turn.as_ref();
+        let continued = before.filter(|_| provenance.goes_on);
+        let accepted_user_boundary = continued.and_then(|turn| turn.accepted_user_boundary);
+        let before = before.map_or(0, |turn| turn.wakes);
         let wakes = match provenance.origin.as_deref() {
             _ if provenance.goes_on => before,
             Some(TURN_ORIGIN_WAKE) => before + 1,
@@ -2612,7 +2681,7 @@ impl AgentRuntime {
             started_ms: now,
             finished_ms: None,
             prompt: prompt.to_owned(),
-            accepted_user_boundary: None,
+            accepted_user_boundary,
             origin: provenance.origin,
             cwd,
             agent: provenance.agent,
@@ -2658,6 +2727,7 @@ impl AgentRuntime {
             let last_saved_ms = std::mem::replace(&mut session.updated_ms, now);
             session.last_turn_status = Some("interrupted".into());
             session.last_turn_error = Some("daemon_restarted".into());
+            session.keep_unsaved(session::Unsaved::default());
             // #635: an interrupted ordinary turn is owed one continuation,
             // decided and persisted here so a daemon that exits before
             // admitting it still finds the decision on the next boot. Room
@@ -2674,14 +2744,14 @@ impl AgentRuntime {
     }
 
     /// The continuation the sweep owes a just-settled session, if any. A Room
-    /// work card needs live Room authority this path cannot revalidate, and an
-    /// interrupted continuation has already had its one retry, so neither is
-    /// owed another.
+    /// work card needs live Room authority this path cannot revalidate, nobody waits
+    /// for the turn of a call any more, and an interrupted continuation has already
+    /// had its one retry, so none of them is owed another.
     fn pending_continuation_for(session: &session::Session) -> Option<PendingContinuation> {
         let turn = session.durable_turn.as_ref()?;
         if matches!(
             turn.origin.as_deref(),
-            Some(TURN_ORIGIN_ROOM | TURN_ORIGIN_CONTINUATION)
+            Some(TURN_ORIGIN_ROOM | TURN_ORIGIN_CALL | TURN_ORIGIN_CONTINUATION)
         ) {
             return None;
         }
@@ -2801,6 +2871,7 @@ impl AgentRuntime {
             .into(),
         );
         session.last_turn_error = result.saved_failure();
+        session.keep_unsaved(lease.unsaved.take());
         if let (true, Some(provider), Some(model)) = (
             result.ok,
             &session.effective_provider,
@@ -2937,7 +3008,7 @@ impl AgentRuntime {
             history.project_with(&session.messages, |index| session.messages[index].clone());
         let provider = &snapshot.provider_config.selection.provider;
         strip_unsent_thinking(provider, None, &mut view.messages);
-        sent_history::shorten_cut_off_answers(&mut view.messages);
+        sent_history::shape(&mut view.messages);
         // How many messages to hide, the request to repeat, and the size of the
         // rest, in tokens.
         let plan_for = |window: u32| {
@@ -3131,7 +3202,7 @@ impl AgentRuntime {
         if let Some(mut record) = session.context.take() {
             let mut history = session.active_messages();
             strip_unsent_thinking(&selection.provider, None, &mut history);
-            sent_history::shorten_cut_off_answers(&mut history);
+            sent_history::shape(&mut history);
             if should_strip_assistant_thinking(&selection.provider, &selection.model) {
                 strip_assistant_thinking_content(&mut history);
             }
@@ -3390,6 +3461,7 @@ impl AgentRuntime {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: ocean_protocol::now_ms(),
         }));
         // First user turn names the session (see `run_prompt`): adopt the
@@ -3559,13 +3631,13 @@ impl AgentRuntime {
             .map(|old| clients::client(Some(&old)).flag)
             .filter(|old| *old != flag_now);
         let client = clients::client(req.client_type.as_deref());
+        let native_cli = snapshot.model.api == "native-cli";
         let (client_text, client_profile) =
-            client_text::load(req.client_type.as_deref(), &self.config_dir).unzip();
+            client_text::load(req.client_type.as_deref(), !native_cli, &self.config_dir).unzip();
         let client_file = client_profile
             .as_ref()
             .is_some_and(|told| told.source == ProfileSource::File);
         session.client_profile = client_profile;
-        let native_cli = snapshot.model.api == "native-cli";
         if native_cli {
             // Its requests are not measured, so the record would go stale.
             session.context = None;
@@ -3621,11 +3693,10 @@ impl AgentRuntime {
             session_id,
             client: req.client_type.clone(),
             root: session.workspace_root.clone(),
-            disk: self.git_projects.clone(),
         };
         let note_hint = match (&saved_notes, &self.memory_factory) {
             (Some(reach), Some(store))
-                if is_asked && session.messages.is_empty() && control.may_recall() =>
+                if is_asked && session.is_unasked() && control.may_recall() =>
             {
                 notes::tell(store, reach, &note_chat, asked).await
             }
@@ -3672,6 +3743,11 @@ impl AgentRuntime {
             }
         }
 
+        // The rows from here on are this turn's.
+        let turn_start = match carried {
+            Some(_) => session.turn_start()?,
+            None => session.messages.len(),
+        };
         // `history` is this request's copy, row for row; the saved rows are only
         // ever added to. A session with a context history is append-only in
         // earlier versions too.
@@ -3679,7 +3755,7 @@ impl AgentRuntime {
         let mut history = session.messages.clone();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
-        sent_history::shorten_cut_off_answers(&mut history);
+        sent_history::shape_for_turn(&mut history, turn_start);
         // Rows that a summary stands for are not sent. They must not count here,
         // or a compacted chat would lose its newer tool output.
         if !native_cli
@@ -3703,6 +3779,8 @@ impl AgentRuntime {
             session.add_notice(notice);
         }
         keep_hook_lines(&mut session, control.hooks.as_deref());
+        // A turn that ends early leaves a conversation that is ahead of the chat.
+        let native_conversation = self.native_conversations().remove(&session_id);
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -3713,11 +3791,6 @@ impl AgentRuntime {
         if let (None, Some(jobs), [.., news, _]) = (carried, &control.jobs, &session.messages[..]) {
             jobs.saved(std::slice::from_ref(news)).await;
         }
-        // The rows from here on are this turn's.
-        let turn_start = match carried {
-            Some(_) => session.turn_start()?,
-            None => session.messages.len(),
-        };
         let FailedTurnOutput {
             mut stdout,
             mut stderr,
@@ -3810,6 +3883,7 @@ impl AgentRuntime {
             command_output_minimization,
             structural_edits,
             for_person,
+            limits_rounds,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
@@ -3830,6 +3904,7 @@ impl AgentRuntime {
             permission_mode: _,
             hooks,
             jobs,
+            unsaved,
         } = control;
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
@@ -4023,6 +4098,12 @@ impl AgentRuntime {
             }
         };
 
+        // The tool servers have had their time to start since the last look.
+        if let Err(silent) = look_in_time(Path::new(&req.cwd)).await {
+            project_mcp::close(project_mcp_leases).await;
+            return Err(silent.into());
+        }
+
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
             // A helper hears of the notes only if it can look for them, and saves none.
@@ -4034,34 +4115,61 @@ impl AgentRuntime {
             PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
             _ => PromptMemoryContext::None,
         };
-        let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
-            &req.cwd,
-            client_text.as_deref(),
-            &self.config_dir,
-            prompt_memory,
-            snapshot,
-        );
         let selection = &snapshot.provider_config.selection;
-        system_prompt::append_turn_model_context(&mut system_prompt, &snapshot.model, selection);
-        // A retained handle is not an advertised capability when the caller
-        // selected the stronger fail-closed `without_tools()` boundary.
-        if room_history.is_some() && !tools_disabled {
-            system_prompt::append_room_history_context(&mut system_prompt);
-        }
-        if room_resources.is_some() && !tools_disabled {
-            system_prompt::append_room_resources_context(&mut system_prompt);
-        }
-        if room_mail.is_some() && !tools_disabled {
-            system_prompt::append_room_mail_context(&mut system_prompt);
-        }
-        system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
-        if let Some(instructions) = agent_instructions.as_deref() {
-            system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
-            rules += instructions.len();
-        }
-        if client_file {
-            rules += client_text.as_ref().map_or(0, String::len);
-        }
+        let (system_prompt, rules) = if native_cli {
+            let told = native_instructions::build(
+                &req.cwd,
+                client_text.as_deref(),
+                agent_instructions.as_deref(),
+                &self.config_dir,
+                snapshot,
+            );
+            let program = &snapshot.model.provider;
+            let events = event_sink.as_ref();
+            let config_dir = &self.config_dir;
+            native_instructions::tell_person(
+                &mut session,
+                program,
+                &told.to_read,
+                events,
+                config_dir,
+            );
+            // Nobody measures the request of such a turn.
+            (told.text, 0)
+        } else {
+            let (mut system_prompt, mut rules) = system_prompt::build_turn_system_prompt(
+                &req.cwd,
+                client_text.as_deref(),
+                &self.config_dir,
+                prompt_memory,
+                snapshot,
+            );
+            system_prompt::append_turn_model_context(
+                &mut system_prompt,
+                &snapshot.model,
+                selection,
+            );
+            // A retained handle is not an advertised capability when the caller
+            // selected the stronger fail-closed `without_tools()` boundary.
+            if room_history.is_some() && !tools_disabled {
+                system_prompt::append_room_history_context(&mut system_prompt);
+            }
+            if room_resources.is_some() && !tools_disabled {
+                system_prompt::append_room_resources_context(&mut system_prompt);
+            }
+            if room_mail.is_some() && !tools_disabled {
+                system_prompt::append_room_mail_context(&mut system_prompt);
+            }
+            system_prompt::append_missing_tools(&mut system_prompt, &missing_tools);
+            if let Some(instructions) = agent_instructions.as_deref() {
+                system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
+                rules += instructions.len();
+            }
+            if client_file {
+                rules += client_text.as_ref().map_or(0, String::len);
+            }
+            (system_prompt, rules)
+        };
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
             &self.settings.config.provider_round_timeout_secs,
@@ -4132,7 +4240,15 @@ impl AgentRuntime {
         if native_cli {
             cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
             cfg.stream_options.native_cli_authorized = true;
+            cfg.stream_options.native_run = Some(unsaved.native_run());
+            if client.person && self.settings.config.native_cli.resume {
+                let slot = ocean_protocol::NativeConversationSlot::new(native_conversation);
+                cfg.stream_options.native_conversation = Some(slot);
+            }
         }
+        // Nobody counts the steps in a person's own chat.
+        cfg.stream_options.native_cli_steps =
+            (limits_rounds && !client.person).then_some(cfg.max_turns);
         cfg.stream_options.local_only = local_only;
         cfg.stream_options.api_key = snapshot.api_key.clone();
         cfg.stream_options.retry_config = Some(provider_retry_config(
@@ -4235,7 +4351,7 @@ impl AgentRuntime {
         // asked again on another route ([`failover_eligible`]). The rounds before it
         // are checkpointed by then, so nothing of them runs again.
         let mut streamed_output = false;
-        let mut round_output_start = (0, 0);
+        let mut round_output_start = (stdout.len(), stderr.len());
         let mut native_usage = None;
         let mut completed_model_rounds = earlier_rounds;
         let base_model_rounds = session.model_rounds.saturating_sub(earlier_rounds);
@@ -4265,12 +4381,14 @@ impl AgentRuntime {
                 AgentEvent::NativeUsage { usage, .. } => {
                     // A program that used tokens has worked, seen or not.
                     streamed_output |= usage.input + usage.output > 0;
+                    unsaved.used(&usage);
                     native_usage = Some(usage);
                 }
                 AgentEvent::TurnStart { .. } => {
                     streamed_output = false;
                     native_usage = None;
                     round_output_start = (stdout.len(), stderr.len());
+                    unsaved.round_starts(&snapshot.model);
                 }
                 AgentEvent::ProviderRetrying {
                     scope: ocean_runtime::types::RetryScope::Round,
@@ -4278,10 +4396,12 @@ impl AgentRuntime {
                 } => {
                     stdout.truncate(round_output_start.0);
                     stderr.truncate(round_output_start.1);
+                    unsaved.round_is_repeated();
                 }
                 AgentEvent::TextDelta { delta, .. } => {
                     streamed_output = true;
-                    stdout.push_str(&delta)
+                    stdout.push_str(&delta);
+                    unsaved.shows(&delta);
                 }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     streamed_output = true;
@@ -4289,31 +4409,29 @@ impl AgentRuntime {
                     stderr.push_str(&delta);
                     stderr.push('\n');
                 }
-                AgentEvent::AssistantMessage { .. } if !stdout.ends_with('\n') => {
+                AgentEvent::AssistantMessage { message, .. } => {
                     streamed_output = true;
-                    completed_model_rounds = completed_model_rounds.saturating_add(1);
-                    stdout.push('\n');
-                }
-                AgentEvent::AssistantMessage { .. } => {
-                    streamed_output = true;
-                    completed_model_rounds = completed_model_rounds.saturating_add(1);
+                    let rounds = match &message {
+                        Message::Assistant(answer) => cfg.rounds_of(answer),
+                        _ => 1,
+                    };
+                    completed_model_rounds = completed_model_rounds.saturating_add(rounds);
+                    if !stdout.ends_with('\n') {
+                        stdout.push('\n');
+                    }
                 }
                 AgentEvent::ToolExecutionStart {
-                    tool_call_id,
-                    tool_name,
-                    args,
-                    ..
+                    tool_name, args, ..
                 } => {
-                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
+                    streamed_output = true;
                     stderr.push_str(&format!("→ {tool_name}({args})\n"));
                 }
                 AgentEvent::ToolExecutionEnd {
-                    tool_call_id,
                     tool_name,
                     is_error,
                     ..
                 } => {
-                    streamed_output |= tool_call_id != NATIVE_CLI_LAUNCH;
+                    streamed_output = true;
                     stderr.push_str(&format!(
                         "← {tool_name} {}\n",
                         if is_error { "error" } else { "ok" }
@@ -4357,6 +4475,7 @@ impl AgentRuntime {
                         project_mcp::close(project_mcp_leases).await;
                         return Err(error);
                     }
+                    unsaved.is_saved(&session.messages[session.messages.len() - rows..]);
                     if let Some(jobs) = &jobs {
                         jobs.saved(&session.messages[session.messages.len() - rows..])
                             .await;
@@ -4377,6 +4496,10 @@ impl AgentRuntime {
         let run = match joined.context("agent task join failed")? {
             Ok(run) => run,
             Err(e) => {
+                if is_declined(&e) {
+                    // The provider takes back what it has shown.
+                    unsaved.forget_reply();
+                }
                 // A native program that went silent may have done anything. Only its
                 // own refusal says that it did not start.
                 streamed_output |= native_cli && !matches!(e, AgentError::Provider(_));
@@ -4391,6 +4514,7 @@ impl AgentRuntime {
                         model: snapshot.model.id.clone(),
                         stop_reason: ocean_protocol::StopReason::Error,
                         error_message: None,
+                        native_run: None,
                         timestamp: ocean_protocol::now_ms(),
                     }));
                 }
@@ -4412,6 +4536,10 @@ impl AgentRuntime {
         };
         // The terminal round has already been persisted through TurnCheckpoint.
         debug_assert_eq!(session.messages.len(), run.messages.len());
+        let slot = cfg.stream_options.native_conversation.as_ref();
+        if let Some(conversation) = slot.and_then(|slot| slot.take()) {
+            self.native_conversations().insert(session_id, conversation);
+        }
 
         if stdout.trim().is_empty() {
             stdout = last_assistant_text(&run.messages).unwrap_or_default();
@@ -4478,10 +4606,6 @@ type TurnOutcome = (
     u32,
     advisor_activity::AdvisorActivityView,
 );
-
-/// The tool call that stands for the launch of a native CLI. The runtime reports it
-/// before the program has done anything.
-const NATIVE_CLI_LAUNCH: &str = "native-cli";
 
 /// Tokio detaches a spawned task when its `JoinHandle` is dropped. Agent turns
 /// cannot use that default: the parent owns the session lock and persistence,
@@ -4599,6 +4723,13 @@ impl std::error::Error for TurnFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.error.source()
     }
+}
+
+fn is_declined(error: &AgentError) -> bool {
+    let AgentError::Provider(error) = error else {
+        return false;
+    };
+    error.failure().class == ocean_protocol::FailureClass::Declined
 }
 
 /// Strip the internal [`TurnFailure`] wrapper, returning the underlying
@@ -4858,6 +4989,9 @@ pub struct PromptControl {
     structural_edits: bool,
     /// See [`PromptControl::with_person`].
     for_person: bool,
+    /// The sender has set the turn's limit of rounds. What is left of it for a part of the
+    /// turn can also come from Ocean's default.
+    limits_rounds: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -4927,6 +5061,8 @@ pub struct PromptControl {
     hooks: Option<Arc<step_hooks::StepHooks>>,
     /// Set when the chat of this turn can have jobs.
     jobs: Option<Arc<dyn JobHost>>,
+    /// That of the lease of the turn.
+    unsaved: session::UnsavedTurn,
 }
 
 /// A message needs words: those of whoever sent it, or of a hook that makes the turn go
@@ -4994,12 +5130,13 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
 /// Built-in tools a turn offers only under its client, harness profile or workspace, only
 /// when the owner has machines, only outside of a job, or only when it is known whose
 /// notes its chat uses.
-const TURN_GATED_TOOL_NAMES: [&str; 14] = [
+const TURN_GATED_TOOL_NAMES: [&str; 15] = [
     DEVICE_ACTION_TOOL,
     "recall",
     "retain",
     "memory_edit",
     "jobs",
+    "wait_for",
     "lsp",
     "hashline_edit",
     "ast_grep",
@@ -5270,6 +5407,7 @@ impl PromptControl {
             command_output_minimization: false,
             structural_edits: false,
             for_person: false,
+            limits_rounds: false,
             display_title: None,
             skill_hints: false,
             agent_instructions: None,
@@ -5288,6 +5426,7 @@ impl PromptControl {
             permission_mode: None,
             hooks: None,
             jobs: None,
+            unsaved: Default::default(),
         }
     }
 
@@ -5568,12 +5707,17 @@ impl PromptControl {
 
     /// Whether this turn's agent may see the files of the project without a call. What
     /// a Room may see is for its own tools to say, and a hook decides call by call.
-    fn may_read_the_project(&self) -> bool {
-        let hooks = self.hooks.as_ref();
-        self.has_read()
-            && !hooks.is_some_and(|hooks| hooks.check_reads())
-            && self.authorized_capabilities.is_none()
-            && !matches!(self.memory, PromptMemory::Room(_))
+    async fn may_read_the_project(&self) -> bool {
+        if !self.has_read()
+            || self.authorized_capabilities.is_some()
+            || matches!(self.memory, PromptMemory::Room(_))
+        {
+            return false;
+        }
+        match &self.hooks {
+            Some(hooks) => !hooks.check_reads().await,
+            None => true,
+        }
     }
 
     /// Whether this turn is about the operator's work and not a Room's.
@@ -6745,6 +6889,8 @@ mod tests {
     mod device_tool;
     mod failover;
     mod folder_rules;
+    #[cfg(unix)]
+    mod folder_wait;
     mod git_projects;
     mod helper_tools;
     #[cfg(unix)]
@@ -6769,6 +6915,7 @@ mod tests {
     #[cfg(unix)]
     mod turn_hooks;
     mod undo;
+    mod unsaved;
     #[cfg(unix)]
     mod wakes;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -8642,6 +8789,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         });
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
@@ -8663,6 +8811,7 @@ mod tests {
             usage,
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -9808,11 +9957,7 @@ mod tests {
         runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             rounds: vec![vec![
-                ocean_protocol::AssistantMessageEvent::NativeToolStart {
-                    id: "native-cli".into(),
-                    name: "delegation".into(),
-                    arguments: serde_json::json!({}),
-                },
+                ocean_protocol::AssistantMessageEvent::NativeRun,
                 progress(6),
                 progress(12),
                 ocean_protocol::AssistantMessageEvent::Error {
@@ -9890,6 +10035,7 @@ mod tests {
             },
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         let mut failure = scripted_assistant("");
@@ -10010,6 +10156,7 @@ mod tests {
                 },
                 stop_reason,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }
         };
@@ -10291,6 +10438,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         });
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
@@ -10343,6 +10491,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: ocean_protocol::StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         }
     }
@@ -12308,6 +12457,7 @@ done
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
+            native_conversations: Default::default(),
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             settings,
@@ -12876,6 +13026,7 @@ done
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 1,
         })];
 
@@ -14690,6 +14841,7 @@ done
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             }),
             Message::ToolResult(ocean_protocol::ToolResultMessage {
@@ -14762,6 +14914,7 @@ done
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             })
         }));

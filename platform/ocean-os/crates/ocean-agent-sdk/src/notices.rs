@@ -17,6 +17,15 @@ pub fn compacted(messages: usize) -> String {
     format!("context compacted, {messages} messages summarized for the model")
 }
 
+/// The instruction files `files` were too long for `program`, which was told to read
+/// them itself.
+pub fn rules_to_read(program: &str, files: &[String]) -> String {
+    format!(
+        "{program} has to read {} itself: there was no room for that in its instructions",
+        files.join(", ")
+    )
+}
+
 /// The user took changes of the project back, or put them back again.
 pub fn undone(files: &str) -> String {
     format!("changes taken back or put back in {files}")

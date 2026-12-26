@@ -20,7 +20,7 @@ use axum::{
 };
 use chrono::{DateTime, TimeZone, Utc};
 use ocean_agent::{
-    harness_profile, AgentRuntime, PromptControl, SessionOperationLease, SessionWindow,
+    harness_profile, skills, AgentRuntime, PromptControl, SessionOperationLease, SessionWindow,
     TurnProvenance,
 };
 use ocean_agent_sdk::{
@@ -40,6 +40,7 @@ use ocean_core::{
     NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
+use ocean_spawn::folder::{ask, look_in_time, read_in};
 use ocean_store::{RoomStore, StopMessages};
 use serde_json::{json, Value};
 use tokio::{
@@ -89,6 +90,8 @@ mod helpers;
 // What a helper asks whoever gave it the task, and the answer.
 mod questions;
 
+#[cfg(test)]
+mod abandoned_turns;
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
 /// "Always allow" answers of one run.
@@ -1189,8 +1192,19 @@ fn main() -> anyhow::Result<()> {
     serve()
 }
 
-#[tokio::main]
-async fn serve() -> anyhow::Result<()> {
+fn serve() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ended = runtime.block_on(run());
+    // Dropping it would wait for every thread, also for one that asks a disk that never
+    // answers.
+    runtime.shutdown_timeout(LAST_THREADS);
+    ended
+}
+
+/// How long threads that still work get when all else has ended.
+const LAST_THREADS: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn run() -> anyhow::Result<()> {
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1214,7 +1228,9 @@ async fn serve() -> anyhow::Result<()> {
             // counters and validity-filter rejections trace from
             // ocean_longhouse and must be visible in production logs.
             .add_directive("ocean_longhouse=info".parse()?)
-            .add_directive("ocean_skills=info".parse()?),
+            .add_directive("ocean_skills=info".parse()?)
+            // It says which disk does not answer.
+            .add_directive("ocean_spawn=info".parse()?),
     );
     #[cfg(unix)]
     let subscriber = subscriber
@@ -3182,7 +3198,7 @@ async fn prompt(
     req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some(lease),
+            Ok(lease) => Some(Arc::new(lease)),
             Err(_) => {
                 return (
                     StatusCode::CONFLICT,
@@ -3296,7 +3312,7 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
-    terminal_guard.durable.as_mut().unwrap().finish(lease, &res);
+    terminal_guard.durable.as_mut().unwrap().finish(&res);
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -3358,7 +3374,7 @@ async fn create_request(
     req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some(lease),
+            Ok(lease) => Some(Arc::new(lease)),
             Err(_) => {
                 return Json(RequestCreateResponse {
                     ok: false,
@@ -3433,11 +3449,7 @@ async fn create_request(
             }
             None => task_state.runtime.prompt(req, control).await,
         };
-        terminal_guard
-            .durable
-            .as_mut()
-            .unwrap()
-            .finish(session_lease.as_ref().unwrap(), &res);
+        terminal_guard.durable.as_mut().unwrap().finish(&res);
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result_for_registration(
             &task_state,
@@ -4236,20 +4248,13 @@ async fn project_compat_command_catalog(
     State(state): State<AppState>,
     Query(query): Query<ProjectCommandQuery>,
 ) -> Result<Json<ocean_agent_sdk::ProjectCommandCatalog>, (StatusCode, String)> {
-    let runtime = state.runtime.clone();
-    tokio::task::spawn_blocking(move || {
-        ocean_agent::project_command::catalog(
-            std::path::Path::new(&query.cwd),
-            runtime.config_dir(),
-        )
+    let folder = std::path::PathBuf::from(query.cwd);
+    let cwd = folder.clone();
+    read_in(&folder, move || {
+        ocean_agent::project_command::catalog(&cwd, state.runtime.config_dir())
     })
     .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "command catalog task failed".into(),
-        )
-    })?
+    .map_err(|silent| (StatusCode::SERVICE_UNAVAILABLE, silent.to_string()))?
     .map(Json)
     .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))
 }
@@ -4405,15 +4410,19 @@ struct LspQuery {
 /// (root marker present) plus install/ready state, for the TUI `/lsp` panel.
 /// Cheap: pure filesystem + `$PATH` checks, NO server spawn. Live diagnostics
 /// stay the agent's stateful `lsp` tool.
-async fn lsp_list(Query(q): Query<LspQuery>) -> Json<serde_json::Value> {
+async fn lsp_list(Query(q): Query<LspQuery>) -> (StatusCode, Json<serde_json::Value>) {
     let cwd = q
         .cwd
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let servers = tokio::task::spawn_blocking(move || ocean_agent::lsp_servers(&cwd))
-        .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "servers": servers }))
+    let folder = cwd.clone();
+    match read_in(&folder, move || ocean_agent::lsp_servers(&cwd)).await {
+        Ok(servers) => {
+            let found = json!({ "ok": true, "servers": servers });
+            (StatusCode::OK, Json(found))
+        }
+        Err(silent) => filesystem::no_answer(silent),
+    }
 }
 
 /// Where folder-as-agent definitions live: `$OCEAN_AGENTS_DIR`, else `agents/`
@@ -4814,7 +4823,7 @@ struct SkillQueryRequest {
 /// **Advisory + read-only + fail-open** (matches `longhouse_prepare`): no
 /// execution, no permission gate; an empty/garbled library, an empty index, or
 /// an irrelevant query yields `ok: true` with an empty `skills` list — never an
-/// error. The disk walk runs on `spawn_blocking`.
+/// error. A project whose disk does not answer is named in `diagnostics`.
 async fn skills_query(
     State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
     Json(req): Json<SkillQueryRequest>,
@@ -4828,14 +4837,10 @@ async fn skills_query(
         ..Default::default()
     };
 
-    // On a blocking thread, because it looks at the disk. Fail-open: a JoinError
-    // collapses to an empty result.
-    let result = tokio::task::spawn_blocking(move || {
-        let index = skill_index(&config_dir, brief.cwd.as_deref());
-        let skills_indexed = index.len();
+    let found = skills::choose(&config_dir, brief, move |index, brief| {
         let prep = match top_n {
-            Some(n) => index.prepare_top_n(&brief, n),
-            None => index.prepare(&brief),
+            Some(n) => index.prepare_top_n(brief, n),
+            None => index.prepare(brief),
         };
         // Keep the v1 query diagnostics as strings. Fetch uses the structured
         // entries to look up and report a rejected origin.
@@ -4849,14 +4854,9 @@ async fn skills_query(
                 )
             })
             .collect::<Vec<_>>();
-        (prep.skills, skills_indexed, diagnostics)
-    })
-    .await;
-
-    let (skills, skills_indexed, diagnostics) = result.unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "skills query task failed; returning empty result");
-        (Vec::new(), 0, Vec::new())
+        (prep.skills, index.len(), diagnostics)
     });
+    let (skills, skills_indexed, diagnostics) = found.await;
 
     // Shape each brief as a librarian record: a fetchable `id` (the source path)
     // plus the compact fields. We render explicitly rather than serializing
@@ -4928,17 +4928,12 @@ async fn skills_fetch(
     }
 
     let id_for_task = id.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        resolve_skill_fetch(&id_for_task, &skill_index(&config_dir, cwd.as_deref()))
-    })
-    .await;
-
-    let outcome = outcome.unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "skills fetch task panicked");
-        SkillFetchOutcome::Unreadable {
-            error: "skill fetch task failed".to_string(),
-        }
-    });
+    let brief = ocean_longhouse::TurnBrief {
+        cwd,
+        ..Default::default()
+    };
+    let find = move |index: &_, _: &_| resolve_skill_fetch(&id_for_task, index);
+    let outcome = skills::choose(&config_dir, brief, find).await;
 
     match outcome {
         SkillFetchOutcome::Found { brief, body } => (
@@ -4977,12 +4972,6 @@ async fn skills_fetch(
     }
 }
 
-/// The skills for work in `cwd`, as they are on the disk now.
-fn skill_index(config_dir: &std::path::Path, cwd: Option<&str>) -> ocean_longhouse::SkillIndex {
-    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(std::path::Path::new);
-    ocean_agent::skills::library().refresh(&ocean_agent::skills::roots(config_dir, cwd))
-}
-
 fn resolve_skill_fetch(id: &str, index: &ocean_longhouse::SkillIndex) -> SkillFetchOutcome {
     let mut skills = index.skills().iter();
     if let Some(brief) = skills.find(|skill| skill.source_path.to_string_lossy() == id) {
@@ -4997,7 +4986,8 @@ fn resolve_skill_fetch(id: &str, index: &ocean_longhouse::SkillIndex) -> SkillFe
         };
     }
     let mut problems = index.diagnostics().iter();
-    match problems.find(|problem| problem.source_path.to_string_lossy() == id) {
+    // A whole folder can be left out.
+    match problems.find(|problem| std::path::Path::new(id).starts_with(&problem.source_path)) {
         Some(diagnostic) => SkillFetchOutcome::Rejected {
             diagnostic: diagnostic.clone(),
         },
@@ -6415,12 +6405,11 @@ fn turn_failure(
 
 async fn persist_abandoned_session_turn(
     runtime: Arc<AgentRuntime>,
-    session_id: SessionId,
+    lease: Arc<SessionOperationLease>,
     request_id: RequestId,
     message: helpers::TurnMessage,
 ) {
-    let lease = runtime.session_operation(session_id).await;
-    let result = turn_failure(request_id, session_id, "interrupted");
+    let result = turn_failure(request_id, lease.session_id(), "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
     if let Some(mut message) = message.take().await {
         message.finish(&result).await;
@@ -6445,17 +6434,18 @@ fn persist_session_turn_result(
 /// Owns the durable marker from admission through the terminal callback.
 struct DurableTurnGuard {
     runtime: Arc<AgentRuntime>,
-    session_id: SessionId,
+    /// Kept until the end of the turn is saved: it has what the turn has said and done,
+    /// and no other turn of the session may come before that.
+    lease: Option<Arc<SessionOperationLease>>,
     request_id: RequestId,
     /// The turn's row, if its caller sent a `message_id` or once it has sent a task.
     message: helpers::TurnMessage,
-    armed: bool,
 }
 
 impl DurableTurnGuard {
     fn admit(
         runtime: &Arc<AgentRuntime>,
-        lease: &SessionOperationLease,
+        lease: &Arc<SessionOperationLease>,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
         Self::admit_with_provenance(runtime, lease, req, TurnProvenance::default())
@@ -6463,7 +6453,7 @@ impl DurableTurnGuard {
 
     fn admit_with_provenance(
         runtime: &Arc<AgentRuntime>,
-        lease: &SessionOperationLease,
+        lease: &Arc<SessionOperationLease>,
         req: &PromptRequest,
         provenance: TurnProvenance,
     ) -> Result<Self, &'static str> {
@@ -6507,32 +6497,38 @@ impl DurableTurnGuard {
         })?;
         Ok(Self {
             runtime: runtime.clone(),
-            session_id: lease.session_id(),
+            lease: Some(lease.clone()),
             request_id,
             message: helpers::TurnMessage::default(),
-            armed: true,
         })
     }
 
     async fn abandon(mut self) {
-        if self.armed {
-            self.armed = false;
-            persist_abandoned_session_turn(
-                self.runtime.clone(),
-                self.session_id,
-                self.request_id,
-                self.message.clone(),
-            )
-            .await;
+        if let Some(end) = self.abandoned() {
+            end.await;
         }
     }
 
-    fn finish(&mut self, lease: &SessionOperationLease, result: &ocean_core::PromptResponse) {
-        self.armed = !persist_session_turn_result(&self.runtime, lease, result);
+    /// Saves how a turn ended that [`Self::finish`] did not.
+    fn abandoned(&mut self) -> Option<impl std::future::Future<Output = ()>> {
+        let lease = self.lease.take()?;
+        let (runtime, message) = (self.runtime.clone(), self.message.clone());
+        Some(persist_abandoned_session_turn(
+            runtime,
+            lease,
+            self.request_id,
+            message,
+        ))
     }
 
-    /// Settle the caller's message row after [`Self::finish`], while the same
-    /// lease is still held. Drop the message after the lease.
+    fn finish(&mut self, result: &ocean_core::PromptResponse) {
+        let runtime = &self.runtime;
+        self.lease
+            .take_if(|lease| persist_session_turn_result(runtime, lease, result));
+    }
+
+    /// Settle the caller's message row after [`Self::finish`], while the caller
+    /// still holds the lease. Drop the message after the lease.
     async fn finish_message(
         &mut self,
         result: &ocean_core::PromptResponse,
@@ -6545,14 +6541,9 @@ impl DurableTurnGuard {
 
 impl Drop for DurableTurnGuard {
     fn drop(&mut self) {
-        if self.armed {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(persist_abandoned_session_turn(
-                    self.runtime.clone(),
-                    self.session_id,
-                    self.request_id,
-                    self.message.clone(),
-                ));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Some(end) = self.abandoned() {
+                handle.spawn(end);
             }
         }
     }
@@ -7043,30 +7034,24 @@ pub(crate) async fn agent_turn_admission(
     // Resolve the working directory: a non-empty cwd wins; else the project's
     // workspace_root; else an explicit error — never the daemon's own launch
     // dir. This is the fix for "every session reverts to ocean-os".
-    let runtime = state.runtime.clone();
-    let cwd = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut cwd = runtime.resolve_cwd_for_turn(project_id, &cwd)?;
-        let prompt = match project_command {
-            Some(intent) => {
-                // Keep the invocation on the same canonical cwd used for the
-                // identity check, even if a client-supplied alias is retargeted.
-                cwd = std::path::Path::new(&cwd)
-                    .canonicalize()?
-                    .to_string_lossy()
-                    .into_owned();
-                ocean_agent::project_command::expand(
-                    std::path::Path::new(&cwd),
-                    runtime.config_dir(),
-                    &intent,
-                )?
-            }
-            None => prompt,
+    let named = async {
+        let cwd = cwd_for_turn(&state.runtime, project_id, &cwd).await?;
+        let Some(intent) = project_command else {
+            return Ok((cwd, prompt));
         };
-        Ok((cwd, prompt))
-    })
-    .await
-    .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace resolution failed")));
-    let (cwd, prompt) = match cwd {
+        let (runtime, folder) = (state.runtime.clone(), std::path::PathBuf::from(cwd));
+        let named = folder.clone();
+        let expand = move || -> anyhow::Result<_> {
+            // Keep the invocation on the same canonical cwd used for the
+            // identity check, even if a client-supplied alias is retargeted.
+            let cwd = named.canonicalize()?;
+            let config_dir = runtime.config_dir();
+            let prompt = ocean_agent::project_command::expand(&cwd, config_dir, &intent)?;
+            Ok((cwd.to_string_lossy().into_owned(), prompt))
+        };
+        read_in(&folder, expand).await?
+    };
+    let (cwd, prompt) = match named.await {
         Ok(resolved) => resolved,
         Err(error) => return refused(StatusCode::BAD_REQUEST, &error.to_string()),
     };
@@ -7239,7 +7224,7 @@ pub(crate) async fn agent_turn_admission(
         }
     };
     let session_lease = match session_lease {
-        Ok(lease) => lease,
+        Ok(lease) => Arc::new(lease),
         Err(_) => {
             return refused(
                 StatusCode::CONFLICT,
@@ -7283,6 +7268,8 @@ pub(crate) async fn agent_turn_admission(
             "model_unavailable"
         },
     );
+    // Whose turn this is says nobody while the disk wakes up.
+    let _ = look_in_time(std::path::Path::new(&cwd)).await;
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
         if let Some(reason) = exact_refusal {
             return Err(reason.into());
@@ -7679,6 +7666,13 @@ pub(crate) async fn agent_turn_admission(
                         hook,
                         event,
                         result,
+                        message,
+                    });
+                }
+                AgentEvent::Notice { message, .. } => {
+                    bridge_bus.emit(AgentTurnEvent::Notice {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
                         message,
                     });
                 }
@@ -8142,6 +8136,8 @@ pub(crate) async fn agent_turn_admission(
             inbox: steering.inbox(),
             hears_jobs: with_jobs,
             runs_commands: client.jobs,
+            waits: jobs::lists_waits(own_tools.as_deref(), own_capabilities.as_deref()),
+            woken: client.woken,
             runtime: Arc::clone(&state.runtime),
         })
     });
@@ -8231,7 +8227,7 @@ pub(crate) async fn agent_turn_admission(
             .instrument(turn_span)
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
-        durable.finish(&session_lease, &res);
+        durable.finish(&res);
         {
             // It can have one only since it has sent a task.
             let mut slot = durable.message.lock().await;
@@ -9138,6 +9134,7 @@ async fn agent_sessions_create(
         }
     };
 
+    let _ = look_in_time(std::path::Path::new(&cwd)).await;
     let (admission, folder) = (state.clone(), cwd.clone());
     let owner = tokio::task::spawn_blocking(move || {
         resolved_lifecycle_project_id(&admission, project_id, &folder)
@@ -10892,7 +10889,8 @@ async fn cwd_for_turn(
     resolved.unwrap_or_else(|error| Err(error.into()))
 }
 
-/// Waits for the disk, so not for an async thread.
+/// Waits for the disk, so not for an async thread, and not for long: call [`look_in_time`]
+/// first.
 fn resolved_lifecycle_project_id(
     state: &AppState,
     explicit: Option<Uuid>,
@@ -10933,11 +10931,20 @@ fn resolved_lifecycle_project_id(
         return Err("project_id does not own the resolved workspace/session scope".into());
     }
     if authoritative.is_none() {
-        let workspace = std::fs::canonicalize(workspace)
-            .map_err(|_| "resolved workspace is inaccessible".to_string())?;
-        let declared_root = std::fs::canonicalize(&declared.workspace_root)
-            .map_err(|_| "project workspace is inaccessible".to_string())?;
-        if !workspace.starts_with(&declared_root) {
+        let both = [workspace, &declared.workspace_root].map(std::path::PathBuf::from);
+        let places = ask(both.to_vec(), |folder| folder.canonicalize().ok());
+        let [Some(workspace), Some(declared_root)] = both.map(|folder| places.get(&folder)) else {
+            // Its disk does not answer. The turn waits for that, and is in no project's scope
+            // for as long as nobody can tell.
+            return Ok(None);
+        };
+        let workspace = workspace
+            .as_ref()
+            .ok_or("resolved workspace is inaccessible")?;
+        let declared_root = declared_root
+            .as_ref()
+            .ok_or("project workspace is inaccessible")?;
+        if !workspace.starts_with(declared_root) {
             return Err("project_id does not own the resolved workspace/session scope".into());
         }
     }
@@ -11800,6 +11807,7 @@ mod tests {
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::HookRan { .. }
+            | AgentEvent::Notice { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }
@@ -18333,6 +18341,12 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_list_preserves_picker_shape_and_readiness_fields() {
+        // The programs of this computer are not started.
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_list_preserves_picker_shape_and_readiness_fields",
+        ) {
+            return;
+        }
         let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let state = permission_test_state();
         let (provider, model) = state.runtime.current_model();
@@ -18355,13 +18369,14 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            11,
-            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, agent fallback and exact model"
+            12,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, native abilities, agent fallback and exact model"
         );
         assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
         assert_eq!(top["exact_model"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
+        assert_eq!(top["native_cli_abilities"], json!({}));
         let native = top["native_cli_status"]
             .as_object()
             .expect("native status metadata");
@@ -18480,6 +18495,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_lists_provider_logins_without_credentials() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_provider_logins_without_credentials",
+        ) {
+            return;
+        }
         let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let auth_file = dir.path().join("auth.json");
@@ -18870,6 +18890,77 @@ exit 1
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["native_cli_status"]["grok"], "out of credit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_catalog_says_what_an_installed_program_can_do_without_waiting_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_says_what_an_installed_program_can_do_without_waiting_for_it",
+        ) {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let grok = bin.path().join("grok");
+        // Its help waits for the first list, at most two seconds.
+        std::fs::write(
+            &grok,
+            r#"#!/bin/sh
+case "$*" in
+    models) echo grok-4.7 ;;
+    --version) echo 'grok 9.1' ;;
+    --help)
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [ -e "${0%/*}/listed" ] && break
+            /bin/sleep 0.1
+        done
+        echo '  -r, --resume <ID>  Go on' ;;
+    *) exit 9 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", bin.path());
+
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .with_state(permission_test_state());
+        let abilities = async || {
+            let request = persistent_room_http_request(
+                app.clone(),
+                axum::http::Method::GET,
+                "/v1/models",
+                None,
+                false,
+            );
+            let (status, _, body) = request.await;
+            assert_eq!(status, StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["native_cli_status"]["grok"], "signed in");
+            body["native_cli_abilities"].clone()
+        };
+        assert_eq!(abilities().await, json!({}));
+        std::fs::write(bin.path().join("listed"), "").unwrap();
+        let known = async {
+            loop {
+                let abilities = abilities().await;
+                if abilities != json!({}) {
+                    return abilities;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let known = tokio::time::timeout(limit, known).await;
+        assert_eq!(
+            known.expect("the help is read"),
+            json!({"grok": {
+                "version": "grok 9.1", "resume": true, "step_limit": false, "effort": false,
+                "tool_server": false, "many_messages": false, "asks_first": false,
+            }})
+        );
     }
 
     #[cfg(unix)]
@@ -19329,6 +19420,7 @@ esac
                 "current",
                 "exact_model",
                 "models",
+                "native_cli_abilities",
                 "native_cli_sandbox",
                 "native_cli_status",
                 "ok",
@@ -20097,10 +20189,9 @@ esac
             .record_turn_started_with_lease(&lease, successor, "successor")
             .unwrap();
         let expected = state.runtime.session_detail(session).unwrap();
-        drop(lease);
         persist_abandoned_session_turn(
             state.runtime.clone(),
-            session,
+            Arc::new(lease),
             legacy.request_id,
             helpers::TurnMessage::default(),
         )
@@ -20381,6 +20472,7 @@ esac
                 usage: Default::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             };
             Ok(Box::pin(futures::stream::iter(vec![Ok(
@@ -20915,6 +21007,7 @@ esac
                 usage: Default::default(),
                 stop_reason: reason,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             };
             Ok(Box::pin(futures::stream::iter(vec![Ok(
@@ -22520,6 +22613,7 @@ esac
                     usage: Usage::default(),
                     stop_reason: stop,
                     error_message: None,
+                    native_run: None,
                     timestamp: 0,
                 };
                 let evs: Vec<AssistantMessageEvent> = if round == 0 {
@@ -33927,7 +34021,7 @@ esac
 
     fn source_registered_routes() -> std::collections::BTreeSet<String> {
         let source = include_str!("main.rs");
-        let app_router_source = source_section(source, "fn app_router(", "#[tokio::main]");
+        let app_router_source = source_section(source, "fn app_router(", "async fn run()");
         let merge_targets: std::collections::BTreeSet<&str> = app_router_source
             .lines()
             .filter_map(|line| {
@@ -34313,7 +34407,7 @@ esac
     #[test]
     fn router_contract_middleware_and_default_fallback_snapshot_is_explicit() {
         let source = include_str!("main.rs");
-        let builder = source_section(source, "fn app_router(", "#[tokio::main]");
+        let builder = source_section(source, "fn app_router(", "async fn run()");
         let guard = builder
             .find("cross_site_write::refuse_cross_site_writes")
             .expect("browser write guard is mounted");

@@ -27,7 +27,7 @@ impl SavedJob {
         }
         let root = session.workspace_root.as_ref().or(session.cwd.as_ref());
         let root = root.map(|root| settled(Path::new(root)));
-        let work = SessionWork::of(&session);
+        let work = SessionWork::of(&session)?;
         let inside = |path: &PathBuf| {
             let path = path.strip_prefix(root.as_ref()?).ok()?;
             Some(path.to_str()?.to_string())
@@ -100,6 +100,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }),
         ];

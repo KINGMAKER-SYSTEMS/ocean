@@ -1,18 +1,33 @@
 //! Native coding hosts. Execution is a delegation, not a substitute for
-//! Ocean's per-tool approval path. Never retry a launch.
+//! Ocean's per-tool approval path. Never retry a launch, except one that only asked for
+//! an earlier conversation and was refused before the program did anything.
 //!
 //! Grok runs inside its own kernel sandbox (`--sandbox enabled`: writes only
 //! the working directory, temp dirs and `~/.grok`) with commands approved
 //! unasked inside it, because headless grok cancels the whole run on any
 //! command its approval check would ask about. Cursor and Antigravity remain
 //! unrestricted delegations.
-use crate::{types::*, AssistantMessageEventStream, Error, Result};
-use ocean_providers::split_antigravity_effort;
+use super::native_conversation::Conversation;
+pub use super::native_prompt::native_cli_prompt_limit;
+use crate::{
+    native_run::{error_text, some_of, NativeRun, NativeRunEnd, NativeRunLog},
+    types::*,
+    AssistantMessageEventStream, Error, FailureClass, Result,
+};
+use futures::StreamExt;
+use ocean_providers::{
+    native_cli_abilities, native_cli_version, split_antigravity_effort, NativeAbilities,
+};
+use ocean_spawn::folder::{look_in_time, start_in};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -86,6 +101,13 @@ fn turn_failure(text: &str, generic: &str) -> Error {
     )
 }
 
+/// The program of `provider`, and what Ocean knows about its version so far.
+fn installed(provider: &str) -> Result<(PathBuf, Option<NativeAbilities>)> {
+    let path = executable(provider)?;
+    let abilities = native_cli_abilities(&path);
+    Ok((path, abilities))
+}
+
 fn executable(provider: &str) -> Result<PathBuf> {
     let name = match provider {
         "grok" => "grok",
@@ -122,70 +144,88 @@ fn executable_file(path: &Path) -> bool {
     }
 }
 
+/// Options a run can do without: `--effort` then leaves the program its default.
+const DISPENSABLE: [&str; 2] = ["--effort", "--stream-partial-output"];
+
+/// The arguments of a run. An option that the help of the installed version does not
+/// name is never sent: a dispensable one is left out, and without another the program
+/// does not start, because the sandbox can depend on it. While Ocean does not know the
+/// version, it sends them all but the limit of `steps`, which it holds the run to anyway.
 fn args(
     provider: &str,
     model: &str,
     effort: Option<&str>,
+    steps: Option<u32>,
     cwd: &Path,
     prompt: &str,
+    abilities: Option<&NativeAbilities>,
 ) -> Result<Vec<String>> {
     let cwd = cwd
         .to_str()
         .ok_or_else(|| Error::Other("native CLI requires UTF-8 cwd".into()))?;
-    let mut args: Vec<String> = match provider {
-        "grok" => [
-            "--output-format",
-            "streaming-json",
-            "--cwd",
-            cwd,
-            "--permission-mode",
-            GROK_PERMISSION_MODE,
-            "--sandbox",
-            GROK_SANDBOX,
-            "--no-memory",
-            "--no-subagents",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        "cursor" => [
-            "--output-format",
-            "stream-json",
-            "--stream-partial-output",
-            "--workspace",
-            cwd,
-            "--force",
-            "--trust",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        "antigravity" => [
-            "--add-dir",
-            cwd,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--disable-slash-commands",
-            "--dangerously-skip-permissions",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
+    let mut options: Vec<(&str, Option<&str>)> = match provider {
+        "grok" => vec![
+            ("--output-format", Some("streaming-json")),
+            ("--cwd", Some(cwd)),
+            ("--permission-mode", Some(GROK_PERMISSION_MODE)),
+            ("--sandbox", Some(GROK_SANDBOX)),
+            ("--no-memory", None),
+            ("--no-subagents", None),
+        ],
+        "cursor" => vec![
+            ("--output-format", Some("stream-json")),
+            ("--stream-partial-output", None),
+            ("--workspace", Some(cwd)),
+            ("--force", None),
+            ("--trust", None),
+        ],
+        "antigravity" => vec![
+            ("--add-dir", Some(cwd)),
+            ("--input-format", Some("stream-json")),
+            ("--output-format", Some("stream-json")),
+            ("--disable-slash-commands", None),
+            ("--dangerously-skip-permissions", None),
+        ],
         _ => return Err(Error::UnsupportedProvider(provider.into())),
     };
     if model != "auto" {
-        args.extend(["--model".into(), model.into()]);
+        options.push(("--model", Some(model)));
     }
-    if let Some(effort) = effort {
-        args.extend(["--effort".into(), effort.into()]);
+    if effort.is_some() {
+        options.push(("--effort", effort));
+    }
+    let steps = steps
+        .filter(|_| abilities.is_some_and(|installed| installed.step_limit))
+        .map(|steps| steps.to_string());
+    if steps.is_some() {
+        options.push(("--max-turns", steps.as_deref()));
     }
     if provider == "grok" {
-        args.extend(["--prompt-file".into(), prompt.into()]);
+        options.push(("--prompt-file", Some(prompt)));
     } else if provider == "cursor" {
         // Cursor consumes piped stdin in print mode. Never expose history in argv.
-        args.push("-p".into());
+        options.push(("-p", None));
+    }
+    let mut args = vec![];
+    for (option, value) in options {
+        if let Some(installed) = abilities.filter(|abilities| !abilities.names(option)) {
+            let version = installed.version.as_deref().unwrap_or("unknown");
+            if !DISPENSABLE.contains(&option) {
+                return Err(Error::Other(format!(
+                    "the installed {provider} CLI has no {option}, which Ocean needs; \
+                     its version is {version}"
+                )));
+            }
+            tracing::warn!(
+                provider,
+                version,
+                option,
+                "native CLI runs without an option"
+            );
+            continue;
+        }
+        args.push(option.to_owned());
+        args.extend(value.map(str::to_owned));
     }
     Ok(args)
 }
@@ -197,24 +237,23 @@ async fn cli_version(cli: &Path) -> Option<String> {
     ask.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
     let answer = tokio::time::timeout(Duration::from_secs(2), ask.output());
     let answer = answer.await.ok()?.ok()?;
-    let version: String = String::from_utf8_lossy(&answer.stdout)
-        .lines()
-        .next()?
-        .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(80)
-        .collect();
-    (!version.trim().is_empty()).then_some(version)
+    native_cli_version(&answer.stdout)
 }
 
 /// The error text for a run that gave neither an answer nor a reason Ocean can
 /// read. A CLI that changed is a likely cause, so it names the version and the
 /// events Ocean does not know.
-async fn unexplained(what: &str, cli: &Path, unknown_events: &BTreeSet<String>) -> String {
+async fn unexplained(
+    what: &str,
+    cli: &Path,
+    unknown_events: &BTreeSet<String>,
+    log: &NativeRunLog,
+) -> String {
     let mut text = what.to_owned();
     if let Some(version) = cli_version(cli).await {
         text.push_str("; its version is ");
         text.push_str(&version);
+        log.update(|run| run.version = Some(version));
     }
     if !unknown_events.is_empty() {
         let names: Vec<_> = unknown_events.iter().map(String::as_str).collect();
@@ -243,9 +282,17 @@ struct Parser {
     done: bool,
     /// The model reached its output limit in the middle of the answer.
     cut_off: bool,
+    /// The program stopped at a limit of steps, its own or that of the turn.
+    out_of_steps: bool,
     usage: Usage,
     /// Types of events this parser has never heard of.
     unknown_events: BTreeSet<String>,
+    /// Why the run failed, in the words of the CLI. No error quotes them.
+    said: String,
+    /// What the CLI calls its conversation.
+    conversation: Option<String>,
+    /// An event came that is more than a greeting, an error or an end.
+    has_begun: bool,
 }
 impl Parser {
     fn text(&mut self, text: &str, out: &mut Vec<AssistantMessageEvent>) -> Result<()> {
@@ -295,6 +342,29 @@ impl Parser {
             self.text("\n\n", out)?;
         }
         self.text(text, out)
+    }
+
+    /// Whether the last thing that the program gave is text. Text before a tool only says
+    /// what comes next.
+    fn has_answered(&self) -> bool {
+        !self.after_tool && !self.text.trim().is_empty()
+    }
+
+    /// Whether the model may have been asked, or a tool started.
+    fn has_worked(&self) -> bool {
+        self.has_begun || !self.text.is_empty() || self.usage.input + self.usage.output > 0
+    }
+
+    fn end(&self) -> NativeRunEnd {
+        if self.out_of_steps {
+            NativeRunEnd::MaxTurns
+        } else if self.cut_off {
+            NativeRunEnd::CutOff
+        } else if self.done {
+            NativeRunEnd::Finished
+        } else {
+            NativeRunEnd::NoClosingEvent
+        }
     }
 
     fn stop_reason(&self) -> StopReason {
@@ -378,6 +448,11 @@ impl Parser {
                     let name = match entry {
                         Entry::Vacant(entry) => {
                             entry.insert(None);
+                            out.push(AssistantMessageEvent::NativeToolStart {
+                                id: id.clone(),
+                                name: name.into(),
+                                arguments: info["parameters"].clone(),
+                            });
                             name.into()
                         }
                         Entry::Occupied(mut entry) => match entry.get_mut().take() {
@@ -406,7 +481,15 @@ impl Parser {
         event: &Value,
         out: &mut Vec<AssistantMessageEvent>,
     ) -> Result<()> {
-        match event["event"].as_str() {
+        let kind = event["event"].as_str();
+        self.has_begun |= !matches!(kind, Some("init" | "result"));
+        let id = [event, &event[kind.unwrap_or_default()]]
+            .into_iter()
+            .find_map(|named| named["conversation_id"].as_str());
+        if let Some(id) = id {
+            self.conversation = Some(id.to_owned());
+        }
+        match kind {
             Some("step_update") => self.antigravity_step(&event["step_update"], out)?,
             Some("result") if event["result"].is_object() => {
                 let result = &event["result"];
@@ -424,10 +507,12 @@ impl Parser {
                 if let Some(notice) =
                     antigravity_notice(response).filter(|_| self.antigravity_tools.is_empty())
                 {
+                    self.said = response.to_owned();
                     return Err(Error::Other(notice));
                 }
                 if !matches!(result["status"].as_str(), Some("SUCCESS" | "OK")) {
                     let reason = result["error"].as_str().unwrap_or_default();
+                    self.said = reason.to_owned();
                     return Err(antigravity_failure(reason, TURN_FAILED));
                 }
                 self.finish_text(response, out)?;
@@ -440,6 +525,7 @@ impl Parser {
 
     fn line(&mut self, line: &str) -> Result<Vec<AssistantMessageEvent>> {
         let v: Value = serde_json::from_str(line).map_err(|_| {
+            self.said = line.to_owned();
             if is_out_of_credit(line) {
                 Error::Other(OUT_OF_CREDIT.into())
             } else {
@@ -451,7 +537,12 @@ impl Parser {
             self.antigravity_line(&v, &mut out)?;
             return Ok(out);
         }
-        match v["type"].as_str().unwrap_or("") {
+        let kind = v["type"].as_str().unwrap_or("");
+        self.has_begun |= !matches!(
+            kind,
+            "system" | "user" | "heartbeat" | "available_commands" | "error" | "end" | "result"
+        );
+        match kind {
             // Cursor's stream-json, as the guide that Grok Build 2.0 writes to
             // ~/.grok/docs/user-guide/14-headless-mode.md describes it. With
             // --stream-partial-output each chunk of text is one of these
@@ -522,9 +613,11 @@ impl Parser {
             }
             "end" => {
                 self.read_usage(&v["usage"]);
+                self.conversation = v["sessionId"].as_str().map(str::to_owned);
                 match v["stopReason"].as_str().unwrap_or("end_turn") {
                     "end_turn" => {}
                     "max_tokens" => self.cut_off = true,
+                    "max_turn_requests" | "max_turns" => self.out_of_steps = true,
                     "error" => return Err(Error::Other(TURN_FAILED.into())),
                     // `refusal`, `cancelled`, `hook_blocked` and others. Grok
                     // asks callers to take one they do not know for a failure.
@@ -569,26 +662,30 @@ impl Parser {
             }
             "result" => {
                 self.read_usage(&v["usage"]);
+                self.out_of_steps = v["subtype"] == "error_max_turns";
+                if self.out_of_steps {
+                    self.done = true;
+                    return Ok(out);
+                }
                 if v["is_error"] == true
                     || matches!(
                         v["subtype"].as_str(),
-                        Some("error" | "error_during_execution" | "error_max_turns")
+                        Some("error" | "error_during_execution")
                     )
                 {
-                    return Err(turn_failure(
-                        v["result"].as_str().unwrap_or(""),
-                        TURN_FAILED,
-                    ));
+                    self.said = v["result"].as_str().unwrap_or_default().to_owned();
+                    return Err(turn_failure(&self.said, TURN_FAILED));
                 }
                 let result = v["result"].as_str().unwrap_or("");
                 self.finish_text(result, &mut out)?;
                 self.done = true;
             }
             "error" => {
+                self.said = v["message"].as_str().unwrap_or_default().to_owned();
                 return Err(turn_failure(
-                    v["message"].as_str().unwrap_or(""),
+                    &self.said,
                     "native CLI error (check CLI login/status)",
-                ))
+                ));
             }
             // These do not contain assistant text.
             "system" | "user" | "heartbeat" | "thought" | "thinking" | "plan"
@@ -686,10 +783,29 @@ fn antigravity_quota_spent(text: &str) -> String {
     error
 }
 
+/// The time to the reset in an error of [`antigravity_quota_spent`].
+pub(crate) fn antigravity_reset(error: &str) -> Option<Duration> {
+    let (_, mut rest) = error.split_once("; resets in ")?;
+    let mut seconds = 0_u64;
+    while let Some(unit) = rest.find(|c: char| !c.is_ascii_digit()) {
+        let length = match rest.as_bytes()[unit] {
+            b'd' => 24 * 60 * 60,
+            b'h' => 60 * 60,
+            b'm' => 60,
+            _ => 1,
+        };
+        let count: u64 = rest[..unit].parse().ok()?;
+        seconds = seconds.checked_add(count.checked_mul(length)?)?;
+        rest = &rest[unit + 1..];
+    }
+    Some(Duration::from_secs(seconds))
+}
+
 /// `agy` names one model per effort (`gemini-4-neon-high`). Ocean lists each
 /// model once and carries the effort as the turn's thinking level, so swap the
 /// listed suffix for the picked one. Levels `agy` has no suffix for (`off`,
-/// `minimal`, `max`) and ids without an effort suffix run as listed.
+/// `minimal`, `max`) and ids without an effort suffix run as listed. Nobody has
+/// measured that `--effort` alone does the same, so a run gets both.
 fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> String {
     use ThinkingLevel::{High, Low, Medium, Xhigh};
     match (split_antigravity_effort(id), level) {
@@ -701,9 +817,13 @@ fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> Strin
 }
 
 /// The effort that a CLI's own option takes, `None` for its default. It refuses
-/// a level that the model does not list.
-fn effort_option(model: &Model, options: &StreamOptions) -> Option<&'static str> {
-    super::thinking_level(model, options).map(ThinkingLevel::as_str)
+/// a level that the model does not list. `model_id` is the name that the CLI gets.
+fn effort_option(model: &Model, model_id: &str, options: &StreamOptions) -> Option<&'static str> {
+    // The option and a name that holds an effort have to say the same.
+    let named = split_antigravity_effort(model_id).filter(|_| model.provider == "antigravity");
+    let level = named.map(|(_, effort)| effort);
+    let level = level.or_else(|| super::thinking_level(model, options));
+    level.map(super::effort_name)
 }
 
 /// Bounded stderr head. The drain task fills it as bytes arrive, so a diagnostic
@@ -748,6 +868,15 @@ impl Drop for Stderr {
     }
 }
 
+/// How the program ended, when it did so by itself.
+fn exited(run: &mut NativeRun, status: ExitStatus) {
+    run.exit_code = status.code();
+    #[cfg(unix)]
+    {
+        run.signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    }
+}
+
 // A dropped provider stream must not leave shell/tool descendants running.
 struct ProcessGroup(Option<u32>);
 impl Drop for ProcessGroup {
@@ -766,14 +895,23 @@ pub async fn stream(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<AssistantMessageEventStream> {
-    stream_with_executable(model, context, options, executable)
+    if let Some(cwd) = options.native_cli_cwd.as_ref().filter(|p| p.is_absolute()) {
+        let there = look_in_time(cwd).await;
+        if there
+            .map_err(|silent| Error::Other(silent.to_string()))?
+            .is_none()
+        {
+            return Err(Error::Other("the folder of the turn is gone".into()));
+        }
+    }
+    stream_with_executable(model, context, options, installed)
 }
 
 fn stream_with_executable(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
-    executable: impl FnOnce(&str) -> Result<PathBuf>,
+    installed: impl FnOnce(&str) -> Result<(PathBuf, Option<NativeAbilities>)>,
 ) -> Result<AssistantMessageEventStream> {
     if !cfg!(unix) {
         return Err(Error::UnsupportedProvider(
@@ -788,12 +926,83 @@ fn stream_with_executable(
     let cwd = options
         .native_cli_cwd
         .as_ref()
-        .filter(|p| p.is_absolute() && p.is_dir())
+        .filter(|p| p.is_absolute())
         .ok_or_else(|| Error::Other("native CLI requires an absolute turn cwd".into()))?;
-    // Ocean history is authoritative. Fresh native conversations avoid borrowing
-    // another chat, stale native instructions or double-replaying resumed history.
+    let program = installed(&model.provider)?;
+    let conversation = options
+        .native_conversation
+        .as_ref()
+        .and_then(|slot| Conversation::open(slot, model, cwd, context, program.1.as_ref()));
+    let log = options.native_run.clone().unwrap_or_default();
+    let has_worked = Arc::new(AtomicBool::new(false));
+    let launch = Launch {
+        program: program.clone(),
+        conversation: conversation.clone(),
+        log: log.clone(),
+        has_worked: has_worked.clone(),
+    };
+    let mut events = start(launch, model, context, options, cwd)?;
+    let Some(conversation) = conversation.filter(Conversation::goes_on) else {
+        return Ok(log.watch(events));
+    };
+    let (model, context, options) = (model.clone(), context.clone(), options.clone());
+    let (cwd, record) = (cwd.clone(), log.clone());
+    let events: AssistantMessageEventStream = Box::pin(async_stream::try_stream! {
+        let refusal = loop {
+            match events.next().await {
+                Some(Err(error)) if !has_worked.load(Ordering::Relaxed)
+                    && error.failure().class == FailureClass::Other => break error,
+                Some(event) => yield event?,
+                None => return,
+            }
+        };
+        drop(events);
+        tracing::info!(provider = %model.provider, %refusal, "a native CLI did not go on with its conversation, so it gets the whole chat");
+        let conversation = Some(conversation.begins_anew());
+        let launch = Launch { program, conversation, log, has_worked };
+        // Its `Start` would be the second one of this answer.
+        let mut events = start(launch, &model, &context, &options, &cwd)?.skip(1);
+        while let Some(event) = events.next().await {
+            yield event?;
+        }
+    });
+    Ok(record.watch(events))
+}
+
+/// One start of a program.
+struct Launch {
+    program: (PathBuf, Option<NativeAbilities>),
+    conversation: Option<Conversation>,
+    log: NativeRunLog,
+    /// Set as soon as the program does more than greet or refuse.
+    has_worked: Arc<AtomicBool>,
+}
+
+fn start(
+    launch: Launch,
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+    cwd: &Path,
+) -> Result<AssistantMessageEventStream> {
+    let Launch {
+        program: (cli, abilities),
+        conversation,
+        log,
+        has_worked,
+    } = launch;
     let antigravity = model.provider == "antigravity";
-    let prompt = super::native_prompt::build(&model.provider, context)?;
+    let news = conversation
+        .as_ref()
+        .and_then(|conversation| conversation.news(context));
+    let super::native_prompt::Prompt {
+        text: prompt,
+        shortened: shortened_messages,
+        removed: removed_messages,
+        too_long,
+    } = super::native_prompt::build(&model.provider, news.as_ref().unwrap_or(context))?;
+    let (shortened_before, removed_before) =
+        conversation.as_ref().map_or((0, 0), Conversation::missing);
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
         use std::io::Write;
@@ -823,7 +1032,6 @@ fn stream_with_executable(
     } else {
         prompt
     };
-    let cli = executable(&model.provider)?;
     let mut cmd = Command::new(&cli);
     if antigravity {
         for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "OCEAN_GOOGLE_API_KEY"] {
@@ -835,10 +1043,43 @@ fn stream_with_executable(
     } else {
         model.id.clone()
     };
-    let effort = effort_option(model, options);
-    let args = args(&model.provider, &model_id, effort, cwd, prompt_path)?;
+    let effort = effort_option(model, &model_id, options);
+    // Not every version of `agy` has the option.
+    let may_refuse = antigravity && abilities.is_none();
+    let is_in_name = antigravity && split_antigravity_effort(&model_id).is_some();
+    if may_refuse && effort.is_some() && !is_in_name {
+        tracing::warn!(
+            provider = "antigravity",
+            effort,
+            "native CLI runs without --effort: its help is not read yet"
+        );
+    }
+    let args = args(
+        &model.provider,
+        &model_id,
+        effort.filter(|_| !may_refuse),
+        options.native_cli_steps,
+        cwd,
+        prompt_path,
+        abilities.as_ref(),
+    )?;
+    let effort = effort.filter(|_| is_in_name || args.iter().any(|arg| arg == "--effort"));
+    let run = NativeRun {
+        version: abilities.and_then(|abilities| abilities.version),
+        effort: effort.map(str::to_owned),
+        shortened_messages: shortened_before + shortened_messages,
+        removed_messages: removed_before + removed_messages,
+        too_long,
+        ..NativeRun::default()
+    };
     cmd.args(args)
-        .current_dir(cwd)
+        .args(
+            conversation
+                .as_ref()
+                .and_then(Conversation::arguments)
+                .into_iter()
+                .flatten(),
+        )
         .stdin(if antigravity || model.provider == "cursor" {
             Stdio::piped()
         } else {
@@ -849,16 +1090,25 @@ fn stream_with_executable(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let model = model.clone();
+    let (model, cwd) = (model.clone(), cwd.to_owned());
     let cancel = options.cancel.clone().unwrap_or_default();
+    let limit = options.native_cli_steps;
+    log.begin(run);
     Ok(Box::pin(async_stream::try_stream! {
         yield AssistantMessageEvent::Start;
-        // Observable launch boundary prevents Ocean failover/retry from replaying
-        // a CLI whose native side effects may already have happened.
-        yield AssistantMessageEvent::NativeToolStart { id: "native-cli".into(), name: "delegation".into(), arguments: serde_json::json!({"provider": model.provider}) };
+        yield AssistantMessageEvent::NativeRun;
         if cancel.is_cancelled() { Err(Error::Cancelled)?; }
-        let mut child = cmd.spawn().map_err(|_| Error::Other("native CLI launch failed".into()))?;
-        let _group = ProcessGroup(child.id());
+        let launch = start_in(&cwd, cmd, |cmd| {
+            let child = cmd.spawn()?;
+            let group = ProcessGroup(child.id());
+            Ok((child, group))
+        });
+        let (mut child, _group) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            launched = launch => launched
+                .map_err(|error| Error::Other(format!("native CLI launch failed: {error}"))),
+        }?;
         // Bounded diagnostic head; the rest is drained so the child never blocks on a full pipe.
         let mut stderr = Stderr::spawn(child.stderr.take().expect("piped stderr"));
         let _prompt_file = prompt_file; // keep private input alive through execution
@@ -879,7 +1129,8 @@ fn stream_with_executable(
         let mut parser = Parser { antigravity, ..Default::default() };
         let mut line = Vec::new();
         let mut terminal_error = None;
-        loop {
+        let mut stopped = false;
+        'output: loop {
             line.clear();
             // fill_buf/consume bounds allocation even without a newline.
             loop {
@@ -899,6 +1150,13 @@ fn stream_with_executable(
             let line = std::str::from_utf8(&line).map_err(|_| Error::InvalidResponse("invalid native CLI UTF-8".into()))?.trim();
             if line.is_empty() { continue; }
             let parsed = parser.line(line);
+            has_worked.store(parser.has_worked(), Ordering::Relaxed);
+            let named = conversation.as_ref().zip(parser.conversation.as_deref());
+            if !parser.has_worked() && named.is_some_and(|(asked, id)| asked.is_another(id)) {
+                // It would work without knowing the chat.
+                Err(Error::InvalidResponse("native CLI began another conversation".into()))?;
+            }
+            log.update(|run| run.unknown_events = some_of(&parser.unknown_events));
             yield AssistantMessageEvent::NativeProgress { usage: parser.usage.clone() };
             let events = match parsed {
                 Ok(events) => events,
@@ -909,26 +1167,47 @@ fn stream_with_executable(
                     break;
                 }
             };
-            for event in events { yield event; }
-            if antigravity && parser.done { break; }
+            for event in events {
+                yield event;
+                // The log has the event by the time this goes on.
+                stopped = limit.is_some_and(|limit| log.has_used(limit));
+                if stopped { break 'output; }
+            }
+            if (antigravity || parser.out_of_steps) && parser.done { break; }
         }
-        if antigravity && parser.done {
+        if stopped {
+            parser.out_of_steps = true;
+            tracing::info!(provider = %model.provider, limit, "a native CLI was stopped at its step limit");
+            drop(_group);
+            // Only so that no zombie is left: how it ended was not up to the program.
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        } else if (antigravity || parser.out_of_steps) && parser.done {
             drop(reader);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                _ = tokio::time::timeout(Duration::from_secs(5), child.wait()) => Ok(()),
+                ended = tokio::time::timeout(Duration::from_secs(5), child.wait()) => {
+                    if let Ok(Ok(status)) = ended { log.update(|run| exited(run, status)); }
+                    Ok(())
+                }
             }?;
             drop(_group);
-            if let Some(error) = terminal_error { Err(error)?; }
+            if let Some(error) = terminal_error {
+                let diagnostics = stderr.finish().await;
+                log.update(|run| run.error_text = error_text(&[&parser.said, &diagnostics]));
+                Err(error)?;
+            }
         } else if let Some(error) = terminal_error {
             // Bounded wait: a child that keeps running must not stall the failure.
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                log.update(|run| exited(run, status));
+            }
             let diagnostics = stderr.finish().await;
+            log.update(|run| run.error_text = error_text(&[&parser.said, &diagnostics]));
             let error = match error {
                 _ if is_out_of_credit(&diagnostics) => Error::Other(OUT_OF_CREDIT.into()),
                 Error::InvalidResponse(what) => Error::InvalidResponse(
-                    unexplained(&what, &cli, &parser.unknown_events).await,
+                    unexplained(&what, &cli, &parser.unknown_events, &log).await,
                 ),
                 error => error,
             };
@@ -939,26 +1218,38 @@ fn stream_with_executable(
                 _ = cancel.cancelled() => Err(Error::Cancelled),
                 status = child.wait() => status.map_err(Error::Io),
             }?;
-            if !status.success() {
+            log.update(|run| exited(run, status));
+            if !status.success() || !parser.done && !parser.has_answered() {
                 let diagnostics = stderr.finish().await;
-                let exited = unexplained(EXITED, &cli, &parser.unknown_events).await;
+                log.update(|run| run.error_text = error_text(&[&diagnostics]));
+                if status.success() {
+                    let ended = unexplained(NO_RESULT, &cli, &parser.unknown_events, &log).await;
+                    Err(Error::InvalidResponse(ended))?;
+                }
+                let generic = unexplained(EXITED, &cli, &parser.unknown_events, &log).await;
                 let error = if antigravity {
-                    antigravity_failure(&diagnostics, &exited)
+                    antigravity_failure(&diagnostics, &generic)
                 } else {
-                    turn_failure(&diagnostics, &exited)
+                    turn_failure(&diagnostics, &generic)
                 };
                 Err(error)?;
             }
+            if !parser.done {
+                if let Some(refusal) = antigravity_notice(&parser.text).filter(|_| antigravity) {
+                    log.update(|run| run.error_text = error_text(&[&parser.text]));
+                    Err(Error::Other(refusal))?;
+                }
+                tracing::warn!(provider = %model.provider, "a native CLI answered without saying that it was done");
+            }
         }
-        if !parser.done {
-            let ended = unexplained(NO_RESULT, &cli, &parser.unknown_events).await;
-            Err(Error::InvalidResponse(ended))?;
-        }
-        yield AssistantMessageEvent::NativeToolEnd { id: "native-cli".into(), name: "delegation".into(), is_error: false };
+        log.update(|run| run.end = parser.end());
         let reason = parser.stop_reason();
         let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
             provider: model.provider, model: model.id, usage: parser.usage, stop_reason: reason,
-            error_message: None, timestamp: now_ms() };
+            error_message: None, native_run: log.read(), timestamp: now_ms() };
+        if let Some(conversation) = conversation {
+            conversation.ends(parser.conversation.as_deref(), &message);
+        }
         yield AssistantMessageEvent::Done { reason, message };
     }))
 }
@@ -966,6 +1257,12 @@ fn stream_with_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod conversation;
+    mod folder;
+    mod probes;
+    mod step_limit;
+    mod what_is_sent;
 
     /// Serializes the tests that write a stub CLI and run it. A fork that runs
     /// while another test still holds its stub open for writing makes that
@@ -1044,7 +1341,8 @@ mod tests {
             ..Default::default()
         };
         let mut stream =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(cli)).unwrap();
+            stream_with_executable(&model, &Context::default(), &options, |_| Ok((cli, None)))
+                .unwrap();
         let mut snapshots = vec![];
         let mut failed = false;
         while let Some(event) = stream.next().await {
@@ -1073,8 +1371,10 @@ mod tests {
                 provider,
                 "auto",
                 None,
+                None,
                 Path::new("/tmp/project with spaces"),
                 "--help",
+                None,
             )
             .unwrap();
             if provider == "grok" {
@@ -1089,8 +1389,10 @@ mod tests {
                 provider,
                 "test-model",
                 Some("low"),
+                None,
                 Path::new("/tmp"),
                 "hello",
+                None,
             )
             .unwrap();
             assert!(a.windows(2).any(|a| a == ["--model", "test-model"]));
@@ -1116,14 +1418,16 @@ mod tests {
                 reasoning: level,
                 ..Default::default()
             };
-            assert_eq!(effort_option(&model, &options), expected, "{id} {level:?}");
+            let effort = effort_option(&model, id, &options);
+            assert_eq!(effort, expected, "{id} {level:?}");
         }
     }
 
     #[test]
     fn every_offered_effort_changes_the_command() {
-        super::super::assert_offered_efforts_differ(&["grok"], |model, _, options| {
-            serde_json::json!(effort_option(model, options))
+        let providers = ["grok", "antigravity"];
+        super::super::assert_offered_efforts_differ(&providers, |model, _, options| {
+            serde_json::json!(effort_option(model, &model.id, options))
         });
     }
 
@@ -1168,7 +1472,7 @@ exit 17
         let run = || {
             stream_with_executable(&model, &context, &options, |provider| {
                 assert_eq!(provider, "antigravity");
-                Ok(agy.clone())
+                Ok((agy.clone(), None))
             })
             .unwrap()
         };
@@ -1348,12 +1652,157 @@ exit 17
                 format!("#!/bin/sh\nif [ \"$1\" = --version ]; then {version}; exit; fi\n{run}\n");
             fs::write(&grok, script).unwrap();
             fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
-            let events =
-                stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                    .unwrap();
+            let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+                Ok((grok.clone(), None))
+            })
+            .unwrap();
             let error = events.try_collect::<Vec<_>>().await.unwrap_err();
             assert_eq!(error.to_string(), expected);
         }
+    }
+
+    /// Runs `script` as Grok and returns its events with the record of the run.
+    #[cfg(unix)]
+    async fn recorded(
+        script: &str,
+        context: &Context,
+        stop_at_step: bool,
+    ) -> (Vec<Result<AssistantMessageEvent>>, NativeRun) {
+        use futures::StreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let _spawn = SPAWN_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let grok = cwd.join("grok");
+        let version = "[ \"$1\" = --version ] && echo 'grok 9.1' && exit";
+        fs::write(&grok, format!("#!/bin/sh\n{version}\n{script}\n")).unwrap();
+        fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
+        let help = "--output-format --cwd --permission-mode --sandbox --no-memory --no-subagents \
+                    --model --effort --prompt-file";
+        let abilities = NativeAbilities::from_help(Some("grok 9.1".into()), help);
+        let log = NativeRunLog::default();
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd),
+            native_run: Some(log.clone()),
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let model = Model::openai_compat("grok", "grok-4.7", "", 100, 100);
+        let installed = |_: &str| Ok((grok, abilities));
+        let mut stream = stream_with_executable(&model, context, &options, installed).unwrap();
+        let mut events = vec![];
+        let reads = async {
+            while let Some(event) = stream.next().await {
+                let is_step = matches!(event, Ok(AssistantMessageEvent::NativeToolStart { .. }));
+                events.push(event);
+                if stop_at_step && is_step {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), reads)
+            .await
+            .expect("the run ends");
+        drop(stream);
+        (events, *log.read().unwrap())
+    }
+
+    #[cfg(unix)]
+    const GROK_STEPS: &str = r#"
+step() { echo "{\"type\":\"tool_call\",\"toolCallId\":\"$1\",\"toolName\":\"$2\",\"rawInput\":{\"$3\":\"$4\"}}"; }
+ends() { echo "{\"type\":\"tool_call_update\",\"toolCallId\":\"$1\",\"status\":\"$2\"}"; }
+key="sk-$(printf fixture)0123456789abcdef"
+step 1 run_terminal_command command "curl -H 'Authorization: Bearer $key' localhost"
+ends 1 failed
+step 2 search_replace file_path src/lib.rs
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_run_is_on_record_without_its_keys() {
+        use crate::native_run::NativeStepState::{Error as Failed, Unfinished};
+        let script = format!(
+            "{GROK_STEPS}\necho '{{\"type\":\"new_event\"}}'\necho \"refused key $key\" >&2\nexit 3"
+        );
+        let (events, run) = recorded(&script, &Context::default(), false).await;
+        let error = events.last().unwrap().as_ref().unwrap_err().to_string();
+        assert!(error.contains("exited unsuccessfully"), "{error}");
+        assert_eq!(run.version.as_deref(), Some("grok 9.1"));
+        assert_eq!(run.effort.as_deref(), Some("high"));
+        assert_eq!(run.end, NativeRunEnd::Failed);
+        assert_eq!((run.exit_code, run.signal), (Some(3), None));
+        assert_eq!(run.unknown_events, BTreeSet::from(["new_event".into()]));
+        assert_eq!(run.error_text.as_deref(), Some("refused key [redacted]"));
+        let states: Vec<_> = run.steps.iter().map(|step| step.state).collect();
+        assert_eq!(states, [Failed, Unfinished]);
+        let saved = serde_json::to_string(&run).unwrap();
+        assert!(
+            saved.contains("curl -H") && !saved.contains("fixture01"),
+            "{saved}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_record_says_how_a_run_ended() {
+        let end = r#"echo '{"type":"text","data":"done"}'; echo '{"type":"end","stopReason":"end_turn"}'"#;
+        let (events, run) =
+            recorded(&format!("{GROK_STEPS}\n{end}"), &Context::default(), false).await;
+        let Some(Ok(AssistantMessageEvent::Done { message, .. })) = events.last() else {
+            panic!("expected an answer: {events:?}");
+        };
+        assert_eq!(message.native_run.as_deref(), Some(&run));
+        assert_eq!((run.end, run.exit_code), (NativeRunEnd::Finished, Some(0)));
+        assert_eq!((run.steps.len(), &run.error_text), (2, &None));
+        let launches = events
+            .iter()
+            .filter(|event| matches!(event, Ok(AssistantMessageEvent::NativeToolStart { .. })));
+        assert_eq!(launches.count(), 2, "the launch is not a step");
+
+        let (_, run) = recorded(
+            r#"echo '{"type":"error","message":"no such model"}'; sleep 30"#,
+            &Context::default(),
+            false,
+        )
+        .await;
+        assert_eq!((run.end, run.exit_code), (NativeRunEnd::Failed, None));
+        assert_eq!(run.error_text.as_deref(), Some("no such model"));
+
+        let (_, run) = recorded("kill -9 $$", &Context::default(), false).await;
+        assert_eq!((run.exit_code, run.signal), (None, Some(9)));
+
+        let (_, run) = recorded(
+            &format!("{GROK_STEPS}\nsleep 30"),
+            &Context::default(),
+            true,
+        )
+        .await;
+        assert_eq!((run.end, run.steps.len()), (NativeRunEnd::Stopped, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_record_counts_what_the_program_did_not_get() {
+        let result = |id: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "bash".into(),
+                content: vec![Content::text("r".repeat(20_000))],
+                is_error: false,
+                timestamp: 0,
+            })
+        };
+        let old = (0..60).map(|i| Message::user_text(format!("{i:<2000}")));
+        let context = Context {
+            messages: old
+                .chain([result("a"), Message::user_text("now")])
+                .collect(),
+            ..Default::default()
+        };
+        let (_, run) = recorded("exit 0", &context, false).await;
+        assert_eq!(run.shortened_messages, 1);
+        assert!((10..30).contains(&run.removed_messages), "{run:?}");
     }
 
     #[test]
@@ -1705,12 +2154,13 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             reasoning: Some(ThinkingLevel::High),
             ..Default::default()
         };
-        let events =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
+        let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok((grok.clone(), None))
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
         let Some(AssistantMessageEvent::Done { reason, message }) = events.last() else {
             panic!("{events:?}");
         };
@@ -1744,7 +2194,7 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
         };
         let events = stream_with_executable(&model, &Context::default(), &options, |provider| {
             assert_eq!(provider, "grok");
-            Ok(grok.clone())
+            Ok((grok.clone(), None))
         })
         .unwrap();
         let text = events
@@ -1780,9 +2230,10 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             native_cli_cwd: Some(cwd.clone()),
             ..Default::default()
         };
-        let events =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                .unwrap();
+        let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok((grok.clone(), None))
+        })
+        .unwrap();
         let text = events
             .try_collect::<Vec<_>>()
             .await
@@ -1816,9 +2267,10 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             native_cli_cwd: Some(cwd.clone()),
             ..Default::default()
         };
-        let events =
-            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
-                .unwrap();
+        let events = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok((grok.clone(), None))
+        })
+        .unwrap();
         let text = tokio::time::timeout(Duration::from_secs(10), events.try_collect::<Vec<_>>())
             .await
             .expect("failure must not wait for descendant EOF")
@@ -1836,8 +2288,10 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
             "grok",
             "grok-4.7",
             None,
+            None,
             Path::new("/tmp"),
             "/tmp/ocean-native-x.txt",
+            None,
         )
         .unwrap();
         assert!(!a.contains(&"--include-partial-messages".into()));
@@ -1850,8 +2304,61 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
     }
 
     #[test]
+    fn an_option_that_the_installed_help_does_not_name_is_never_sent() {
+        let help = |text: &str| NativeAbilities::from_help(Some("7.1".into()), text).unwrap();
+        let grok = include_str!("../../../ocean-providers/tests/fixtures/grok_1.0.116_help.txt");
+        let agy = include_str!("../../../ocean-providers/tests/fixtures/agy_1.6.1_help.txt");
+        let run = |provider, abilities: Option<&NativeAbilities>| {
+            let cwd = Path::new("/tmp");
+            args(
+                provider,
+                "a-model",
+                Some("low"),
+                None,
+                cwd,
+                "/tmp/p.txt",
+                abilities,
+            )
+        };
+        for (provider, text) in [("grok", grok), ("antigravity", agy)] {
+            let all = run(provider, None).unwrap();
+            assert_eq!(run(provider, Some(&help(text))).unwrap(), all, "{provider}");
+        }
+
+        let mut without_effort = run("grok", None).unwrap();
+        let effort = without_effort.iter().position(|a| a == "--effort").unwrap();
+        without_effort.drain(effort..effort + 2);
+        let old = help(&grok.replace("[aliases: --effort]", ""));
+        assert_eq!(run("grok", Some(&old)).unwrap(), without_effort);
+
+        let old = help(&grok.replace("      --sandbox <PROFILE>", ""));
+        let error = "the installed grok CLI has no --sandbox, which Ocean needs; \
+                     its version is 7.1";
+        assert_eq!(run("grok", Some(&old)).unwrap_err().to_string(), error);
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        let model = Model::openai_compat("grok", "auto", "", 100, 100);
+        let started = stream_with_executable(&model, &Context::default(), &options, |_| {
+            Ok(("/never/started".into(), Some(old)))
+        });
+        assert_eq!(started.err().unwrap().to_string(), error);
+    }
+
+    #[test]
     fn grok_always_runs_in_its_kernel_sandbox() {
-        let a = args("grok", "auto", None, Path::new("/tmp"), "/tmp/p.txt").unwrap();
+        let a = args(
+            "grok",
+            "auto",
+            None,
+            None,
+            Path::new("/tmp"),
+            "/tmp/p.txt",
+            None,
+        )
+        .unwrap();
         assert!(!a.contains(&"--always-approve".into()));
         assert!(a.windows(2).any(|w| w == ["--sandbox", "enabled"]));
         assert!(a
@@ -2051,13 +2558,16 @@ printf '{"type":"end","stopReason":"max_tokens"}\n'
         for provider in ["grok", "cursor"] {
             let model = Model::openai_compat(provider, "auto", "", 100, 100);
             let events =
-                stream_with_executable(&model, &context, &options, |_| Ok(cli.clone())).unwrap();
+                stream_with_executable(&model, &context, &options, |_| Ok((cli.clone(), None)))
+                    .unwrap();
             let _ = events.collect::<Vec<_>>().await;
             let received = fs::read_to_string(cwd.join("prompt")).unwrap();
             assert!(received.len() <= 98_000, "{} bytes", received.len());
             assert_eq!(
                 received,
-                super::super::native_prompt::build(provider, &context).unwrap()
+                super::super::native_prompt::build(provider, &context)
+                    .unwrap()
+                    .text
             );
             fs::remove_file(cwd.join("prompt")).unwrap();
         }

@@ -379,7 +379,77 @@ glm = 1800
 "glm/glm-5.4" = 2400
 ```
 
-Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+
+### How many steps a turn may take
+
+A turn ends after 200 model rounds, or after the number in `OCEAN_AGENT_MAX_TURNS`. A
+request can set its own limit with `max_turns` (`ocean prompt --max-turns 80`). A turn
+that reaches it ends with the stop reason `max_turns`, and its work so far stays in the
+chat.
+
+Grok, Cursor and Antigravity run their own rounds inside of one, so 200 rounds of Ocean
+do not limit them. There only the `max_turns` of a request does:
+
+- Every tool that the program starts is a step, and its answer is one. `model_rounds`
+  counts them the same way.
+- When the last step of the limit has ended, or one more begins beside those that still
+  run, Ocean stops the program and its process group. Text and steps are kept. A file
+  that it was writing stays as it is, and its step says that it did not finish.
+- A person's own chat is never stopped at a count, also if its client sends `max_turns`.
+  The status line of the terminal says `82 steps so far`.
+
+### What Grok, Cursor and Antigravity get of a chat
+
+These programs cut a text that is too long for them, so Ocean sends at most 98,000 bytes
+(150,000 to Antigravity) and chooses what goes. Instructions take at most half of that. The
+`AGENTS.md` files nearest to the turn's folder come first, and one without room is named by
+its path for the program to read. Then come the newest messages. A line in the chat says
+how many older ones were left out, and once which `AGENTS.md` files the program has to read
+itself. If it often leaves out what you need, move such rules nearer to where they apply or
+use another route for that chat.
+
+### One conversation with Grok or Antigravity
+
+Every turn starts a new conversation of the program and sends the chat again. With this in
+`ocean.toml`, a chat that a person leads goes on with one conversation instead, and the
+program gets only what is new:
+
+```toml
+[native_cli]
+resume = true
+```
+
+It is off, because nobody has measured yet what a resumed conversation costs and remembers.
+It counts from the next start of the daemon. Ocean knows a conversation only while the
+daemon runs, so after a restart, and after `ocean restore`, a new one begins with the chat
+as it is then.
+
+- The help of the installed program has to name `--resume` (Grok) or `--conversation`
+  (Antigravity). Cursor always gets the whole chat.
+- Provider, model, folder, instructions and all messages so far have to be the same as when
+  the program last answered. After an edit, a removed message or a turn on another model,
+  a new conversation begins with the chat as it is then.
+- After a turn that failed, was stopped or did not say that it was done, too.
+- If the program refuses before it did anything, for example because it has the conversation
+  open elsewhere, it is started once more with the whole chat.
+- A job always starts afresh.
+
+Ten probes measure what only the real programs can tell. They take small paid turns on the
+accounts that Grok and Antigravity are signed in to, and print what they found:
+
+```bash
+cargo test --locked -p ocean-protocol --lib probes -- --ignored --nocapture --test-threads=1
+```
+
+| Question | Probe, after `probes::` | Grok | Antigravity | Cursor |
+| --- | --- | --- | --- | --- |
+| Does a resumed conversation remember, and what does it cost? | `grok_goes_on`, `antigravity_goes_on` | not measured | not measured | not measured |
+| How does a run end at a step limit? | `grok_ends_at`, `antigravity_ends_at` | not measured | not measured | not measured |
+| How does it end after a stop signal? | `grok_ends_after`, `antigravity_ends_after` | not measured | not measured | not measured |
+| Do project rules reach the model twice? | `grok_reads`, `antigravity_reads_project` | not measured | not measured | not measured |
+| Does `--effort` do the same as the effort in a model's name? | `antigravity_takes` | no such names | not measured | no such names |
+| Does one process answer two messages? | `antigravity_reads_two` | not measured | not measured | not measured |
 
 ### Mistakes in `ocean.toml`
 
@@ -610,7 +680,9 @@ invalid authority or ambient cookies return 403. Inspection remains read-only.
 Keep the key local: it never belongs in Room projections, logs or Bedrock.
 
 A supplied workspace root must resolve to a canonical directory at creation.
-Unbound Rooms refuse execution with `workspace_unavailable`. Scoped history,
+Unbound Rooms refuse execution with `workspace_unavailable`. While the disk with a
+folder does not answer, execution, the root and a grant of the folder are refused with
+`folder_does_not_answer`. Scoped history,
 contributed-folder list/read and Room memory retain their existing isolation;
 current authority is checked when operations start, including after lock waits.
 An already-running synchronous memory operation cannot be atomically revoked.
@@ -1072,7 +1144,7 @@ GET    /v1/identity                      who this daemon says its human is (memb
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
 GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, messages, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); messages has a sentence for each problem; storage null until the first look
-GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, and the helpers at work (see Running turns below)
+GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, the helpers at work, and what chats wait for (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
@@ -1084,7 +1156,7 @@ GET    /v1/messages/{id}                  state, pending permissions and result 
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
 POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
-GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
+GET    /v1/jobs                           commands that run or went on in the background and what chats wait for, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
 POST   /v1/jobs/{n}/stop                  kill a job; answers with it, unchanged once it has ended
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -1251,7 +1323,7 @@ GET    /v1/sessions/{id}                  session detail / transcript: the whole
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence (409 busy); ?limit=N adds the newest messages with their tool calls as `window`, with &running=true also to the 409
 GET    /v1/sessions/{id}/changes          what each turn changed in the project, newest first
-POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed)
+POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed, 503 the disk does not answer)
 GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
 POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
                                           (403 once a room has used the session, 409 with nothing to hand over)
@@ -1434,6 +1506,11 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
     "id": "c3d1...", "chat": "5f0c...", "session": "0b7a...",
     "title": "reader: Find who calls it", "doing": "uses grep",
     "since_ms": 1798152100000
+  }],
+  "waits": [{
+    "job": 14, "chat": "77a2...", "title": "Deploy the site",
+    "text": "wait_for line \"^ready\" in /home/ada/app/server.log",
+    "since_ms": 1798152000000, "until_ms": 1798155600000
   }]
 }
 ```
@@ -1455,6 +1532,10 @@ ended, the oldest first. `chat` is the one that sent it, `session` the helper's 
 `doing` says in a few words what it does now. `POST /v1/requests/{id}/cancel` with its
 `id` stops it. A helper is never among what needs a person: its time runs out, and its
 sender is told.
+
+`waits` has what chats [wait for](SESSION_MESSAGES.md#waits) without a turn, the oldest
+first. After `until_ms` the chat hears that it did not happen. `POST /v1/jobs/{n}/stop` with
+the number in `job` ends the wait.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
@@ -1483,7 +1564,14 @@ chat is idle; in Zed, which would not show that turn, with your next message. St
 write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a job, and
 [Wakes](SESSION_MESSAGES.md#wakes) says when a chat goes on by itself.
 
-In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
+An agent that only waits, for a job, a line in a file, a file, an address, the checks of a
+commit on GitHub or a time, ends its turn, and Ocean goes on with the chat when it has
+happened. Such a [wait](SESSION_MESSAGES.md#waits)
+is a job without a command, with a number and all the ways to stop one. For checks the
+daemon needs the [GitHub CLI](https://cli.github.com) `gh` on its PATH and its login for
+github.com (`gh auth login`). For checks and for an address the agent needs your permission.
+
+In the terminal, `/jobs` lists the commands and waits of the chat, `/jobs stop 12` ends one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,
 `/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
 In Zed, `/jobs` and `/jobs stop 12` do the same. The web app shows the commands below the
@@ -1498,8 +1586,9 @@ curl -sS -X POST http://127.0.0.1:4780/v1/jobs/12/stop
 ```
 
 A job has `job` (its number), `command`, `folder`, `state` (`running`, `ended`,
-`stopped` or `lost`), `exit`, `background`, `started_ms` and `finished_ms`. `background`
-is `false` while a call still waits for the command. A command that ends in its call
+`stopped` or `lost`), `exit`, `background`, `started_ms`, `finished_ms` and `wait`. `background`
+is `false` while a call still waits for the command. `wait` is `null` for a command. Otherwise
+it has `what`, `target`, `pattern` and `until_ms`, and the job has no output. A command that ends in its call
 leaves no job. Ask for output again from `next_offset`. When `offset` in the answer is
 higher than what you asked for, the part between is no longer kept.
 

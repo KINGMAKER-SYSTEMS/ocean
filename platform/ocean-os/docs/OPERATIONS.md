@@ -551,8 +551,8 @@ starting_pack = "trial"  # or "on" for every chat, or "off"
   turn of a room, a chat on the Grok, Cursor or Antigravity CLI, a model with a
   window under 64,000 tokens, or a chat in which a [`PreToolUse` hook](HOOKS.md#events)
   runs for `Read`: such a hook decides about each file, and it cannot see this code.
-- A message waits 0.3 seconds at most. The first chat in a repository has no code,
-  because Ocean then learns behind it what the repository defines. In a large one
+- A message waits 0.3 seconds at most. The first chat in a repository usually has no
+  code, because Ocean then learns behind it what the repository defines. In a large one
   the tests and the related files can be missing. The functions come after about 0.15
   seconds in a repository with 50,000 source files, so a chat on a busy computer or in
   a much larger repository can get no code at all. Git reads every file of a checkout
@@ -652,6 +652,9 @@ use_gh = true
 `gh` then answers for public repositories too. It is only asked to read, gets 30
 seconds, and uses the login of `gh auth login` for github.com; Ocean never sees a
 token, and `GH_TOKEN` in the daemon's environment does not count.
+
+An agent that [waits for the checks of a commit](SESSION_MESSAGES.md#waits) asks `gh` in the
+same way. That needs no setting, because it asks for your permission instead.
 
 ## Permissions
 
@@ -1103,12 +1106,12 @@ sentences, and the web app shows them above the chat, but not on a connected dev
 
 | Code | Meaning |
 |---|---|
-| `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
+| `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. Together with `second-disk-failed`: that disk stopped answering while today's file was written, and the copies wait for it. The older copies stay. |
 | `disk-low` | Less than 5 GB are free, so only one copy a day is made; see [Disk space](#disk-space). |
 | `storage-limit` | What Ocean deletes by itself needs more than its limit, and the rest of it cannot go yet. |
 | `usage-not-saved` | What requests to models have used is not written down; see [What requests use](#what-requests-use). |
 | `delete-guard-broken` | Bash refuses every command; see [When it is `broken`](#when-it-is-broken). |
-| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the folder is on the disk of the system. |
+| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it does not answer, it is full, or the folder is on the disk of the system. |
 
 ### Databases from a newer Ocean
 
@@ -1426,11 +1429,28 @@ had when a newer Ocean first opened the file, as long as the projects are regist
 To know whose notes a chat uses, Ocean looks at its folder and at those of all registered
 projects. One that says nothing for 3 seconds, because its disk does not answer, is left
 out until it does. Only the first to ask wait for it, projects on other disks lose
-nothing, and you can remove the one there. Do not start a turn in such a folder: it goes
-on, or ends when you stop it, only once the disk answers, and several of them hold up
-everything else. When the disk stops answering during a turn, its agent still finds notes,
-but none says that a file is gone, and a note or a lesson that is saved then does not
-remember its files. If you register or remove a project meanwhile, its chats may not keep the notes
+nothing, and you can remove the one there. A turn that you start in such a folder waits,
+with its hooks, until the disk answers, and you can stop it meanwhile. A disk may need a few
+seconds to wake up. After ten, the terminal and the web app say that it does not answer, and
+after ten minutes the turn counts as silent, for the
+[`Notification` hooks](HOOKS.md#events) and in `GET /v1/running`. An editor says so once, and
+`ocean prompt` says nothing.
+An agent of a room does not wait for more than these ten seconds: the room is told that its
+agent cannot work because the disk with its folder does not answer. Ask it again once the
+disk does; a schedule tries again at its next time. Nor can such a folder be given to a room.
+A tool of a running turn that would work there, or names a file there, ends with
+`the disk with this folder does not answer`, and the model reads that. So does everything
+else that asks about such a folder, such as the changes of a chat, taking a turn back, its
+rules, the folder picker and a new project: the first one after ten seconds, the others at
+once. A file there that is only linked from a folder elsewhere, or that a chat elsewhere
+wrote, takes nothing else away from that folder: the changes of that chat leave the file out
+and say so, and so does its handover. When the disk stops answering in the middle of taking a turn back, that waits for
+the disk, because it must not end half done. Ocean itself
+starts, works in other folders and stops as always. Its log names the folder. Only a shell
+command that names a file there runs until its time limit.
+When the disk stops answering during a turn, its agent still finds notes, but none says
+that a file is gone, and a note or a lesson that is saved then does not remember its
+files. If you register or remove a project meanwhile, its chats may not keep the notes
 that they could use.
 
 An older Ocean opens the file, and what it saves or changes is found later, unless it is

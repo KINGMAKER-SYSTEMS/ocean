@@ -77,6 +77,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   the next request, so they count for a rate limit or overload and never for a
   spent quota. `is_local_unavailable` stays a separate check ahead of the table.
   Log lines carry `FailureClass::as_str()`; error display text does not change.
+  A reply that a provider declines in the middle is an `InvalidResponse` or an `error`
+  event whose text `declined` or `stream_failure` wrote. Those words give it its class,
+  and the session keeps nothing of such a reply.
   Verify with `cargo test --locked -p ocean-protocol --lib failure`.
 
 - `readiness.rs` classifies only observed real-turn failures and completed
@@ -89,7 +92,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   plan refusal. It passes on the reset that the provider stated, or none; the
   observer decides how long to rest (`ocean-providers/src/health.rs`). Refused
   content is never recorded: it says nothing about the account, and its body can
-  quote the prompt. `observe` is public for a reply that does not come from
+  quote the prompt. A native CLI has no credential here, so the observer gets an empty
+  one with what the CLI said about its login, its balance or the quota of one model.
+  `observe` is public for a reply that does not come from
   `stream_simple`.
 
 - `meter.rs` hands one `ocean_core::usage::ModelRequest` to the sink of
@@ -120,13 +125,25 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `... malformed_args_fail_closed`, `... malformed_tool_arguments_fail_closed` and
   `cargo test -p ocean-runtime --test agent_loop_e2e arguments`.
 
-- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group. No error quotes what the program said; its words are only in the record of the run. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Ocean sends the whole chat again unless `StreamOptions::native_conversation` is set. Verify with `cargo test -p ocean-protocol native_cli`.
 
 - A Grok turn passes the level as `--effort`, only for a model that has levels in
   the table: the CLI refuses one that a model does not list. Its closing event
-  counts as finished for `end_turn` and as cut off for `max_tokens`. Any other
-  reason fails the turn, also one Ocean does not know, which is what Grok's guide
-  asks of callers.
+  counts as finished for `end_turn`, as cut off for `max_tokens` and as out of steps for
+  `max_turn_requests`. Any other reason fails the turn, also one Ocean does not know,
+  which is what Grok's guide asks of callers.
+- A native CLI starts through `ocean_spawn::folder::start_in`: the disk with the folder
+  of the turn can stop answering before any start.
+- A native CLI never gets an option that its installed help does not name
+  (`ocean_providers::native_cli_abilities`). `--effort` and `--stream-partial-output`
+  are left out; without any other the program does not start, since a missing
+  `--sandbox` must never mean a run without one. While the help is not read yet, the
+  options go out as they always did. A new option that Ocean can do without belongs
+  in the arguments only when the help is known and names it, like the `--effort` of
+  Antigravity. `agy` also lists a model once for each effort (`gemini-4-neon-high`), so
+  Ocean swaps that name and sends the same level as the option. A listed name without
+  an effort gets no option. Verify with
+  `cargo test --locked -p ocean-protocol --lib what_is_sent`.
 - A native parser skips an event it does not know and logs its cleaned name once.
   A run that prints something else than events, ends without a result, or exits
   with an error Ocean cannot explain lists those names and what the CLI's
@@ -135,6 +152,53 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - A native CLI reports the usage of its whole run, many rounds at once, which
   says nothing about how full the context is. The runtime and the agent read the
   context from `AssistantMessage::context_tokens`, which is zero for such a turn.
+- `native_run.rs` is the record of one run, saved as `AssistantMessage::native_run`:
+  version, effort, how it ended, the last 200 steps with the one argument that says what
+  each is about, and up to 2,000 characters of what a failed program said. `native_cli.rs`
+  writes it into `StreamOptions::native_run` while the program works, because a run that
+  is stopped has no answer to hold it. Arguments and error text go through
+  `ocean_core::redact` whole, before they are cut, since half a key is not found. The path
+  of a file loses only known shapes of keys: a folder can be named by a hash, and without
+  the path nobody knows which file was changed.
+  No provider ever gets the record: `tell_model` puts the files that were changed and
+  the commands that ran into the text of the answer, at most 40 lines and 8,000 bytes,
+  and takes the record out. Every place that builds a request from saved rows has to
+  call it. Exit code and error text are for people. A record that this version cannot
+  read is dropped, never the chat. Verify with
+  `cargo test --locked -p ocean-protocol --lib native_run`.
+- A native run has a limit only where `StreamOptions::native_cli_steps` sets one. A step
+  is a tool that starts, and the answer is one more (`NativeRun::steps_taken`). The record
+  counts, no parser does. A run that has used its steps is stopped with its whole process
+  group: once that many tools have ended, or when one more starts beside those that still
+  run, which stay `unfinished`. Its text and steps are kept, the answer is a `Done`, and
+  the record ends with `max_turns`. Grok also gets the limit as `--max-turns`, if its help
+  names that, and its own `max_turn_requests` ends the same way.
+- `NativeRunEnd` never calls a run `finished` unless the program said so. One that exits
+  with 0 after an answer, but without its closing event, is `no_closing_event`; if a tool
+  came after the last text, that text was no answer and the run failed. An answer at the
+  model's output limit is `cut_off`. Verify with
+  `cargo test --locked -p ocean-protocol --lib step_limit`.
+- `providers/native_conversation.rs` lets Grok (`--resume`) and Antigravity
+  (`--conversation`) go on with one conversation, when the caller gives a
+  `NativeConversationSlot` and the installed help names the option. The slot holds the
+  program's name for the conversation, and a hash of the route, the folder, the
+  instructions and every message as `lean` sent it, the last answer included. Only a chat
+  that begins with exactly that sends its new messages alone, so nothing that is gone from
+  the chat can be in a conversation that goes on. That holds only while the slot is in no
+  file: a chat that `ocean restore` puts back would bring its old name and hash along, and
+  the program has gone on since. A run takes the slot before it starts,
+  and only one that ends `finished` fills it again: never keep a conversation beside an
+  older answer, because it may know more than the chat had there. A program that fails
+  for no known reason before `Parser::has_worked`, or names another conversation, is
+  stopped and started once more with the whole chat; any other failed run is never started
+  again. An event that Ocean does not know counts as work. The name becomes an argument,
+  so only letters, digits, `-` and `_` are taken. Verify with
+  `cargo test --locked -p ocean-protocol --lib native_cli::tests::conversation`.
+- `native_cli/tests/probes.rs` asks the real programs on paid accounts. The owner starts
+  it, never an agent; the [operator guide](../../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md) has
+  the command and the table for the results.
+- `AssistantMessageEvent::NativeRun` says that a CLI is about to start. It is no step
+  and no client sees it; the runtime never asks for such a round again.
 
 - Antigravity delegation uses only the unmodified `agy` executable, found on
   `PATH` or in `$HOME/.local/bin`. Credential stores, token-based Google requests,
@@ -149,12 +213,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   (with `; resets in <interval>` when reported) and
   `antigravity CLI is not signed in`. A failed result or exit yields the same two
   errors when the CLI's reason (`error` in the result, or stderr) says so, and a
-  generic one otherwise. The reason itself is never shown. The protocol fixture
+  generic one otherwise. The error never quotes the reason. The protocol fixture
   is derived from documented shapes.
 
 - `providers/native_prompt.rs` is the only prompt builder for Antigravity, Grok
   and Cursor: `build(provider, context)` returns the whole conversation as one JSON
-  document. Limits count the UTF-8 bytes of that document. Antigravity: 150,000
+  document, and how many messages it shortened or left out. Limits count the UTF-8 bytes of that document. Antigravity: 150,000
   (`agy` replaces the tail of a user message with `<truncated N bytes>` near 200,000
   characters). Grok: 98,000 (measured: 98,310 bytes arrived whole, 100,442 were cut in
   the middle). Cursor: 98,000, borrowed from Grok and not measured. Messages are
@@ -167,9 +231,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   text, the instruction and everything from the newest user message on are never cut,
   and a call whose result follows that message stays. If those alone are over the
   limit, Antigravity returns an error, and Grok and Cursor send them whole, where the
-  CLI itself may cut them. Native CLI providers have no user notice path, so a trimmed
-  prompt and one sent over the limit are logged (`tracing::warn`) with sizes and counts
-  only, never message text. Verify with
+  CLI itself may cut them. The record of the run holds both counts and whether it was
+  too long, and `NativeRun::left_out` says so in one line for people. The runtime sends
+  that line as `AgentEvent::Notice` when the program starts, and does not trim such a
+  request itself, or the counts would be wrong. The log has sizes and counts only, never
+  message text. The system text is the caller's: `native_cli_prompt_limit` tells it how
+  much there is room for. Verify with
   `cargo test --locked -p ocean-protocol --lib native_`.
 
 - Native stdout lines (including heartbeat/init metadata) emit `NativeProgress`
@@ -243,8 +310,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   must not show or count a note as something a person sent. On a server that the
   operator chose (`ollama`, `llama-cpp`, `mesh` and `openai-compatible` at any
   address) `convert_messages` adds it to the tool result before it, because the
-  chat templates of some open models refuse a user message there.
-  Verify with `cargo test --locked -p ocean-protocol --lib runtime_note`.
+  chat templates of some open models refuse a user message there. They also refuse
+  two in a row, which a turn without a reply leaves in the chat, so there those go as one.
+  Verify with `cargo test --locked -p ocean-protocol --lib -- runtime_note in_a_row`.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - All provider streams share one client per process (`http::streaming_client`,
   `local_client` in `openai.rs`, and the hub's own), so a round finds the

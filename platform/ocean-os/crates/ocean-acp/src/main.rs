@@ -51,7 +51,7 @@ use ocean_core::{
 };
 use serde_json::Value;
 
-use convert::{event_to_update, stop_reason_for, text_block, verbatim_block, RunningCalls};
+use convert::{event_to_update, stop_reason_for, text_block, verbatim_block, ShownTurn};
 use daemon::{DaemonClient, DEFAULT_BASE_URL};
 
 #[derive(Parser, Debug)]
@@ -868,7 +868,7 @@ async fn run_turn(
     let mut turn_id: Option<String> = None;
     let mut daemon_session_id: Option<String> = known_daemon_id.clone();
     let mut request_id_tx = Some(request_id_tx);
-    let mut running = RunningCalls::new();
+    let mut shown = ShownTurn::default();
 
     loop {
         // Race the SSE read against the submit task. A synchronously-rejected
@@ -993,7 +993,7 @@ async fn run_turn(
             continue;
         }
 
-        if let Some(update) = event_to_update(&event, &mut running) {
+        if let Some(update) = event_to_update(&event, &mut shown) {
             conn.send_notification(SessionNotification::new(acp_session.clone(), update))
                 .map_err(|e| anyhow::anyhow!("send session/update: {e}"))?;
         }
@@ -1414,6 +1414,7 @@ fn event_session_id(event: &ocean_agent_sdk::AgentTurnEvent) -> Option<String> {
         | E::ModelRerouted { session_id, .. }
         | E::AccountSwitched { session_id, .. }
         | E::HookRan { session_id, .. }
+        | E::Notice { session_id, .. }
         | E::ProviderRetrying { session_id, .. }
         | E::ProviderWaiting { session_id, .. }
         | E::AssistantTextDelta { session_id, .. }

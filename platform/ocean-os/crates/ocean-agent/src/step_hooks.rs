@@ -17,7 +17,7 @@ use ocean_core::{classify_session, PermissionMode, RequestId, SessionId};
 use ocean_hooks::{
     cut,
     payload::{About, News, Payload, Source, ToolUse, Trigger},
-    HookEvent, HookRun, HooksConfig, OnFailure, RunResult, Verdict,
+    HookCommand, HookEvent, HookRun, HooksConfig, OnFailure, RunResult, Verdict,
 };
 use ocean_protocol::{Content, Message};
 use ocean_runtime::{
@@ -72,6 +72,11 @@ pub(crate) struct StepHooks {
     went_on: AtomicBool,
 }
 
+/// Whether no tool may run without this hook, also none that Ocean does not see.
+fn has_to_check(hook: &HookCommand) -> bool {
+    hook.on_failure == OnFailure::Block && hook.native.is_none()
+}
+
 fn take<T: Default>(mutex: &Mutex<T>) -> T {
     std::mem::take(&mut *mutex.lock().unwrap_or_else(PoisonError::into_inner))
 }
@@ -116,16 +121,31 @@ impl StepHooks {
     }
 
     /// Whether a hook of this chat is asked before the agent reads a file.
-    pub(crate) fn check_reads(&self) -> bool {
+    pub(crate) async fn check_reads(&self) -> bool {
         let call = ToolUse {
-            tool_name: claude_code_name("read").to_owned(),
+            tool_name: claude_code_name("read", &Value::Null).to_owned(),
             tool_input: Value::Null,
             tool_use_id: String::new(),
             own_name: "read".to_owned(),
         };
         let read = Payload::new(News::PreToolUse { call }, self.about.clone());
-        let hooks = self.config.commands_for(HookEvent::PreToolUse);
-        hooks.iter().any(|hook| hook.wants(&read))
+        for hook in self.config.commands_for(HookEvent::PreToolUse) {
+            if hook.wants(&read).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a model may get no message before these hooks have been told of it.
+    pub(crate) fn look_at_messages(&self) -> bool {
+        self.listen(HookEvent::UserPromptSubmit) || self.listen(HookEvent::SessionStart)
+    }
+
+    /// Whether a program with tools of its own may be refused the turn for one of these.
+    pub(crate) fn check_every_tool(&self) -> bool {
+        let mut hooks = self.config.labelled(HookEvent::PreToolUse);
+        hooks.any(|(_, hook)| has_to_check(hook))
     }
 
     pub(crate) fn listen_to_stop(&self) -> bool {
@@ -232,16 +252,17 @@ impl StepHooks {
         prompt: Option<&str>,
         outside: Option<&str>,
     ) -> anyhow::Result<()> {
-        let mut blind = self.config.labelled(HookEvent::PreToolUse);
-        let blind = blind.find(|(_, hook)| {
-            hook.on_failure == OnFailure::Block && hook.native.is_none() && hook.covers(&self.about)
-        });
-        if let (Some(program), Some((hook, _))) = (outside, blind) {
-            return Err(Refused(format!(
-                "The hook `{hook}` has to check every tool, but {program} runs tools that Ocean \
-                 does not see. Choose another model, or set native = \"allow\" for the hook."
-            ))
-            .into());
+        if let Some(program) = outside {
+            for (label, hook) in self.config.labelled(HookEvent::PreToolUse) {
+                if has_to_check(hook) && hook.covers(&self.about).await {
+                    return Err(Refused(format!(
+                        "The hook `{label}` has to check every tool, but {program} runs tools \
+                         that Ocean does not see. Choose another model, or set native = \
+                         \"allow\" for the hook."
+                    ))
+                    .into());
+                }
+            }
         }
 
         let mut context = Vec::new();
@@ -296,9 +317,10 @@ impl StepHooks {
     /// The call as each file that it changes shows it.
     fn uses(&self, call: HookedCall<'_>) -> impl Iterator<Item = ToolUse> {
         let inputs = claude_code_inputs(call.name, call.args, Path::new(&self.about.cwd));
+        let tool_name = claude_code_name(call.name, call.args).to_owned();
         let (id, name) = (call.id.to_owned(), call.name.to_owned());
         inputs.into_iter().map(move |tool_input| ToolUse {
-            tool_name: claude_code_name(&name).to_owned(),
+            tool_name: tool_name.clone(),
             tool_input,
             tool_use_id: id.clone(),
             own_name: name.clone(),
@@ -481,23 +503,6 @@ impl AgentRuntime {
         }
         let notices: Vec<_> = verdict.runs.iter().filter_map(HookRun::notice).collect();
         Ok((verdict.context.join("\n\n"), notices.join("\n")))
-    }
-
-    /// Keep what the last hooks of a turn showed, which has no later message to stand
-    /// before.
-    pub(crate) fn keep_last_lines(&self, id: SessionId, hooks: &StepHooks) {
-        let lines = hooks.take_lines();
-        if lines.is_empty() {
-            return;
-        }
-        let kept = session::load_resumable(&self.config_dir, id).and_then(|session| {
-            let mut session = session.context("the session is gone")?;
-            lines.into_iter().for_each(|line| session.add_notice(line));
-            session::save(&self.config_dir, &session)
-        });
-        if let Err(error) = kept {
-            tracing::warn!(session_id = %id, %error, "a line about a hook was not saved");
-        }
     }
 
     /// The last thing the model said in a chat.

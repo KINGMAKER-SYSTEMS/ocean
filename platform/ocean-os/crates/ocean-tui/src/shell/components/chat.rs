@@ -6,6 +6,7 @@
 //! inline `code`/**bold**/*italic*), tool cards with ⌃O collapse/expand,
 //! multi-line input (⌃J newline), and wheel/PageUp scrollback.
 
+mod native_steps;
 mod provider_wait;
 
 use std::{
@@ -596,6 +597,7 @@ pub struct ChatComponent {
     /// local-route turn sits at the model gate or for its first token. Cleared
     /// the same way as `retry_status`: by the next delta or the turn's edges.
     waiting_status: Option<String>,
+    native_steps: native_steps::NativeSteps,
     /// What this chat waits for, as last heard. See `chat/provider_wait.rs`.
     provider_wait: Option<ProviderWait>,
     /// Monotonic local identity for optimistic user echoes. Daemon admission
@@ -2366,6 +2368,7 @@ impl ChatComponent {
         // Another session's reconnect says nothing about this one.
         self.retry_status = None;
         self.waiting_status = None;
+        self.native_steps = Default::default();
     }
 
     /// Replace same-session history from a fenced authoritative snapshot while
@@ -3285,7 +3288,7 @@ impl ChatComponent {
     /// Live activity for the bottom status row, derived from transcript state
     /// (never an action-driven copy, so it cannot go stale): the newest
     /// running tool's name while one runs, `working` for a busy turn between
-    /// tools, `None` when idle. Gated on `busy` — `TurnFinished` clears the
+    /// tools, the number of steps while a native CLI works, `None` when idle. Gated on `busy` — `TurnFinished` clears the
     /// flag without rewriting every `ToolStatus::Running`, so an unguarded
     /// transcript scan could leak a dead tool as live activity.
     pub fn activity(&self) -> Option<&str> {
@@ -3303,6 +3306,9 @@ impl ChatComponent {
         // quiet turn; it has no tool to name yet.
         if let Some(waiting) = self.waiting_status.as_deref() {
             return Some(waiting);
+        }
+        if let Some(steps) = self.native_steps.line() {
+            return Some(steps);
         }
         self.turns
             .iter()
@@ -5514,6 +5520,10 @@ impl Component for ChatComponent {
                     // …and any reconnect or queue notice from the turn before it.
                     self.retry_status = None;
                     self.waiting_status = None;
+                    // The event can come twice, and the calls after it count once.
+                    if self.observed_turn_id != Some(*turn_id) {
+                        self.native_steps = native_steps::NativeSteps::of_new_turn();
+                    }
                     self.provider_wait = None;
                     if let Some(m) = model {
                         self.model = Some(m.clone());
@@ -5553,6 +5563,9 @@ impl Component for ChatComponent {
                 AgentTurnEvent::HookRan { message, .. } => {
                     self.push_line(message);
                 }
+                AgentTurnEvent::Notice { message, .. } => {
+                    self.turns.push(Turn::Aside(sanitize_line(message)));
+                }
                 // Network honesty: the turn is alive but reconnecting. Show it in
                 // the status row instead of the bare "working" that made a
                 // degraded link look like a hung agent.
@@ -5576,9 +5589,15 @@ impl Component for ChatComponent {
                         .as_deref()
                         .map(|bucket| format!(", ahead: {bucket}"))
                         .unwrap_or_default();
-                    self.waiting_status = Some(format!(
-                        "waiting for local model ({phase}, {elapsed_s}s{ahead})"
-                    ));
+                    self.waiting_status = match phase.as_str() {
+                        "over" => None,
+                        "folder" => Some(format!(
+                            "the disk with this folder does not answer ({elapsed_s}s)"
+                        )),
+                        _ => Some(format!(
+                            "waiting for local model ({phase}, {elapsed_s}s{ahead})"
+                        )),
+                    };
                 }
                 AgentTurnEvent::AssistantTextDelta { delta, .. } => {
                     // Progress: whatever we were retrying or queued for went through.
@@ -5612,6 +5631,7 @@ impl Component for ChatComponent {
                         output: LiveOutput::default(),
                     };
                     let (name, args) = (call.name.to_string(), call.args_json.clone());
+                    self.native_steps.add(&name);
                     let card = Turn::tool(call.id.clone(), name, args, Some(live));
                     self.turns.push(card);
                 }
@@ -9809,6 +9829,15 @@ mod tests {
             Some("waiting for local model (first_token, 4s)"),
             "an unknown queue omits the bucket rather than inventing one"
         );
+
+        chat.update(&provider_waiting("folder", 19, None));
+        assert_eq!(
+            chat.activity(),
+            Some("the disk with this folder does not answer (19s)")
+        );
+        // The model can think for a long time before it says anything.
+        chat.update(&provider_waiting("over", 21, None));
+        assert_eq!(chat.activity(), Some("working"));
     }
 
     #[test]
@@ -9898,6 +9927,53 @@ mod tests {
         chat.update(&provider_waiting("first_token", 9, None));
         chat.update(&turn_finished(AgentTurnStatus::Completed, None));
         assert_eq!(chat.activity(), None, "turn over, queue wait gone");
+    }
+
+    #[test]
+    fn a_native_run_says_how_many_steps_it_took_so_far() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let begins = |turn| {
+            Action::AgentEvent(Box::new(AgentTurnEvent::TurnStarted {
+                session_id: AgentSessionId(Uuid::nil()),
+                turn_id: AgentTurnId(Uuid::from_u128(turn)),
+                model: None,
+            }))
+        };
+        let calls = |chat: &mut ChatComponent, name: &str| {
+            chat.update(&Action::AgentEvent(Box::new(
+                AgentTurnEvent::ToolCallStarted {
+                    session_id: AgentSessionId(Uuid::nil()),
+                    turn_id: AgentTurnId(Uuid::nil()),
+                    call: ocean_agent_sdk::ToolCall {
+                        id: ocean_agent_sdk::ToolCallId::new_v4(),
+                        name: name.to_string(),
+                        args_json: serde_json::Value::Null,
+                    },
+                    started_at_ms: None,
+                },
+            )));
+        };
+        // This chat was opened in the middle of a run: nobody knows the count.
+        calls(&mut chat, "native_grok::read_file");
+        assert_eq!(chat.activity(), Some("native_grok::read_file"));
+
+        chat.update(&begins(1));
+        calls(&mut chat, "native_grok::read_file");
+        assert_eq!(chat.activity(), Some("1 step so far"));
+        chat.update(&begins(1));
+        for _ in 0..81 {
+            calls(&mut chat, "native_grok::read_file");
+        }
+        assert_eq!(chat.activity(), Some("82 steps so far"));
+        chat.update(&provider_retrying(1, 8, "rate limited"));
+        assert!(chat.activity().unwrap().starts_with("reconnecting"));
+
+        chat.update(&begins(2));
+        calls(&mut chat, "bash");
+        assert_eq!(chat.activity(), Some("bash"));
     }
 
     #[test]

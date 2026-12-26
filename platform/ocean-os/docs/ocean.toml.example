@@ -152,6 +152,12 @@ timeout_secs = 15
 # [walls]
 # factory = "record"
 
+# Let Grok and Antigravity go on with one conversation in a chat that you lead, instead
+# of getting the whole chat again; see "One conversation with Grok or Antigravity" in
+# docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md.
+# [native_cli]
+# resume = true
+
 # Once a day, the newest copy of Ocean's data also goes to a folder on another
 # disk, a separate one for each Ocean; see "Copies" in docs/OPERATIONS.md.
 # [copies]

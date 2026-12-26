@@ -131,7 +131,7 @@ newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other
 models retain the static tool request shape and fail closed if given K3-only
 dynamic declarations. With nine or more tools they get the essential
-ones (`read`, `bash`, `edit`, `write`, `glob`, `grep`, `jobs`, `session_send` and `session_ask`), `search_tools` and
+ones (`read`, `bash`, `edit`, `write`, `glob`, `grep`, `jobs`, `wait_for`, `session_send` and `session_ask`), `search_tools` and
 `call_tool`: a search result in the conversation holds the definitions, and `call_tool` runs them, so the cached start of a request stays the
 same. The two OpenAI routes, and models with a context window under 64K tokens,
 list what a search found in the next round instead.
@@ -194,7 +194,8 @@ who reads the chat, on what screen, and what that screen draws. It is the
 "Current client" section of the system prompt and ends with "Nobody can answer
 here." where the row says so. When to ask and which tool to use is not its
 subject; the base prompt and the tools say that. A name without a row is told
-only that the client is new, and the name itself never reaches the prompt.
+only that the client is new, and the name itself never reaches the prompt. A native CLI
+(Grok, Cursor, Antigravity) does not get the lines about components and browser tools.
 
 An operator can replace the text of a client that has a flag, without a rebuild:
 a non-empty `assistants/<FLAG>/system.md` in the daemon's configuration folder

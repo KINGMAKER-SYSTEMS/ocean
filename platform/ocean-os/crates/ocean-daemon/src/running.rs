@@ -1,5 +1,5 @@
-//! `GET /v1/running`: every turn that runs now or waits for a provider, and what
-//! needs a person.
+//! `GET /v1/running`: every turn that runs now or waits for a provider, what needs a
+//! person, the helpers at work and what chats wait for.
 //!
 //! It joins what the daemon already knows: the request registry and the open
 //! permissions, what was heard of each turn (`AgentRuntime::turn_signs`, which
@@ -29,7 +29,7 @@ use ocean_core::{
     SessionSummary,
 };
 use ocean_observatory::{AttentionItem, AttentionPriority};
-use ocean_store::{SessionMessage, SessionMessageState};
+use ocean_store::{Job, SessionMessage, SessionMessageState};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
@@ -37,7 +37,7 @@ use tokio::task::spawn_blocking;
 use crate::provider_auth::{spent_logins, SpentLogin};
 use crate::provider_wait::{self, Shown, WaitingChat};
 use crate::{
-    helpers, pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError,
+    helpers, jobs, pending_permissions_snapshot, requests_snapshot, room_agent_authority::ApiError,
     AppState,
 };
 
@@ -138,10 +138,23 @@ struct Helper {
     since_ms: i64,
 }
 
+/// What a chat waits for without a turn.
+#[derive(Serialize)]
+struct Waits {
+    /// Its number among the jobs of all chats. `POST /v1/jobs/{n}/stop` ends it.
+    job: i64,
+    chat: SessionId,
+    title: String,
+    text: String,
+    since_ms: i64,
+    until_ms: Value,
+}
+
 struct Overview {
     running: Vec<Running>,
     needs_you: Vec<NeedsYou>,
     helpers: Vec<Helper>,
+    waits: Vec<Waits>,
 }
 
 pub(super) async fn running(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -149,9 +162,10 @@ pub(super) async fn running(State(state): State<AppState>) -> Result<Json<Value>
         running,
         needs_you,
         helpers,
+        waits,
     } = unseen(&state).await?;
     Ok(Json(json!({
-        "ok": true, "running": running, "needs_you": needs_you, "helpers": helpers,
+        "ok": true, "running": running, "needs_you": needs_you, "helpers": helpers, "waits": waits,
     })))
 }
 
@@ -252,24 +266,26 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
     let permissions = pending_permissions_snapshot(&state.permissions).await;
     let tasks = state
         .session_messages
-        .with_store(|store| store.open_tasks());
-    let tasks = tasks.await.map_err(|error| {
-        tracing::warn!(%error, "the helpers could not be read for the list of running turns");
+        .with_store(|store| Ok((store.open_tasks()?, store.running_jobs()?)));
+    let (tasks, mut waits) = tasks.await.map_err(|error| {
+        tracing::warn!(%error, "helpers and jobs could not be read for the list of running turns");
         unavailable()
     })?;
+    waits.retain(|job| job.wait.is_some());
     let ids: HashSet<SessionId> = requests
         .iter()
         .filter_map(|request| request.session_id)
         .chain(permissions.iter().filter_map(|asked| asked.session_id))
         .chain(tasks.iter().filter_map(|task| task.to_session))
+        .chain(waits.iter().map(|job| job.session))
         .collect();
     let runtime = state.runtime.clone();
     let waiting = provider_wait::waiting(state).await.map_err(|error| {
         tracing::warn!(%error, "the waiting turns could not be read");
         unavailable()
     })?;
-    let waits = waiting.iter().map(|waits| waits.id);
-    let ids: Vec<_> = ids.into_iter().chain(waits).collect();
+    let resting = waiting.iter().map(|waits| waits.id);
+    let ids: Vec<_> = ids.into_iter().chain(resting).collect();
     let provider_logins = state.provider_logins.clone();
     let read = spawn_blocking(move || {
         let logins = spent_logins(&provider_logins.provider_env());
@@ -287,6 +303,7 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         requests,
         permissions,
         tasks,
+        waits,
         sessions,
         logins,
         waiting,
@@ -302,6 +319,8 @@ struct Facts {
     permissions: Vec<PermissionStatus>,
     /// What chats have given to helpers.
     tasks: Vec<SessionMessage>,
+    /// The jobs that are no commands.
+    waits: Vec<Job>,
     sessions: SessionOverview,
     logins: Vec<SpentLogin>,
     waiting: Vec<WaitingChat>,
@@ -373,8 +392,8 @@ impl Facts {
                 entry.text.insert_str(0, WOKEN);
             }
         }
-        let waits = self.waiting.into_iter();
-        running.extend(waits.map(|waits| {
+        let resting = self.waiting.into_iter();
+        running.extend(resting.map(|waits| {
             let chat = chats.get(&waits.id);
             at_rest(waits, chat)
         }));
@@ -388,10 +407,23 @@ impl Facts {
             helper(task, chat, tool)
         });
         let helpers = helpers.collect();
+        let waits = self.waits.into_iter().map(|job| {
+            let title = chats.get(&job.session).map(|chat| chat.title.clone());
+            Waits {
+                job: job.number,
+                chat: job.session,
+                title: title.unwrap_or_default(),
+                until_ms: jobs::shown_wait(&job)["until_ms"].take(),
+                since_ms: job.started_ms,
+                text: job.command,
+            }
+        });
+        let waits = waits.collect();
         Overview {
             running,
             needs_you,
             helpers,
+            waits,
         }
     }
 }
@@ -434,6 +466,9 @@ fn open_question(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
 fn silence(turn: Turn, signs: &TurnSigns, is_helper: bool) -> Option<NeedsYou> {
     let since_ms = (signs.silent && !is_helper).then_some(signs.last_heard_ms)?;
     let text = match &signs.tool {
+        _ if signs.waits_for_disk => {
+            "The disk with its folder does not answer. It goes on when the disk does.".into()
+        }
         Some(tool) => format!("`{tool}` is still at work, and nothing came from it since."),
         None => "Nothing came from it since, and no tool is at work.".into(),
     };

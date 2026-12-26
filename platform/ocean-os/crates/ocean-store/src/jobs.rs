@@ -1,6 +1,6 @@
 //! One row per command that a turn runs as a job. A job that goes on after its call
 //! has a row in `session_messages` too, with the same id: there it is something that
-//! its chat waits for.
+//! its chat waits for. What a chat waits for without a command is a job from the start.
 
 use ocean_core::{RequestId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
@@ -10,7 +10,7 @@ use super::{
     wakes, Result, RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore,
 };
 
-pub(super) const DDL: &str = "
+const DDL: &str = "
     CREATE TABLE IF NOT EXISTS jobs (
         number      INTEGER PRIMARY KEY AUTOINCREMENT,
         id          TEXT NOT NULL UNIQUE,
@@ -25,11 +25,26 @@ pub(super) const DDL: &str = "
         exit        INTEGER,
         started_ms  INTEGER NOT NULL,
         finished_ms INTEGER,
-        told        INTEGER NOT NULL DEFAULT 0  -- the chat knows that it goes on
+        told        INTEGER NOT NULL DEFAULT 0, -- the chat knows that it goes on
+        wait        TEXT
     );
     CREATE INDEX IF NOT EXISTS jobs_session ON jobs (session);
     CREATE INDEX IF NOT EXISTS jobs_running ON jobs (session) WHERE state = 'running';
 ";
+
+/// Create the table, or add what an earlier version of it did not have.
+pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(DDL)?;
+    let has_waits: bool = tx.query_row(
+        "SELECT count(*) FROM pragma_table_info('jobs') WHERE name = 'wait'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_waits {
+        tx.execute("ALTER TABLE jobs ADD COLUMN wait TEXT", [])?;
+    }
+    Ok(())
+}
 
 /// Every job with whether it has gone to the background.
 const JOBS: &str = "
@@ -87,6 +102,10 @@ pub struct Job {
     pub finished_ms: Option<i64>,
     /// Whether its call is over and it goes on, or went on, without it.
     pub background: bool,
+    /// Set when it is no command. Then the chat waits for something, and this is JSON of
+    /// the daemon that says for what. An older Ocean, which finds nothing that runs, tells
+    /// the chat that the job is lost.
+    pub wait: Option<String>,
 }
 
 /// How a job ended.
@@ -128,6 +147,7 @@ fn read(row: &Row<'_>) -> Result<Job> {
         started_ms: row.get("started_ms")?,
         finished_ms: row.get("finished_ms")?,
         background: row.get("background")?,
+        wait: row.get("wait")?,
     })
 }
 
@@ -181,8 +201,8 @@ impl SessionMessageStore {
         }
         tx.execute(
             "INSERT INTO jobs
-             (id, session, turn, call, message, device, command, folder, state, started_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, session, turn, call, message, device, command, folder, state, started_ms, wait)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 job.id.to_string(),
                 session,
@@ -194,6 +214,7 @@ impl SessionMessageStore {
                 job.folder,
                 job.state.as_str(),
                 job.started_ms,
+                job.wait,
             ],
         )?;
         let number = tx.last_insert_rowid();
@@ -306,6 +327,17 @@ impl SessionMessageStore {
         Ok(())
     }
 
+    /// Forget a job of which its chat has nothing to hear.
+    pub fn forget_job(&self, id: RequestId) -> Result<()> {
+        let tx = self.write()?;
+        for table in ["jobs", "session_messages"] {
+            let sql = format!("DELETE FROM {table} WHERE id = ?1");
+            tx.execute(&sql, [id.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn job_news(&self, session: SessionId) -> Result<JobNews> {
         let mut owed = self.conn.prepare(
             "SELECT id FROM session_messages
@@ -389,6 +421,7 @@ mod tests {
             started_ms: 1_000,
             finished_ms: None,
             background: false,
+            wait: None,
         }
     }
 
@@ -472,6 +505,26 @@ mod tests {
             create(&store, 2, None).number > job.number,
             "a number is given out once"
         );
+    }
+
+    #[test]
+    fn a_table_from_before_waits_keeps_its_jobs_and_takes_waits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        let job = create(&store, 1, None);
+        let older = "ALTER TABLE jobs DROP COLUMN wait";
+        store.conn.execute(older, []).unwrap();
+        drop(store);
+
+        let store = SessionMessageStore::open(&path).unwrap();
+        assert_eq!(store.job(job.number).unwrap(), Some(job));
+        let mut wait = Job {
+            wait: Some("{}".into()),
+            ..new(2, None)
+        };
+        wait.number = store.create_job(&wait, 64).unwrap().unwrap();
+        assert_eq!(store.job(wait.number).unwrap(), Some(wait));
     }
 
     /// An update was taken back while a job ran, and came again. The chat is woken for the

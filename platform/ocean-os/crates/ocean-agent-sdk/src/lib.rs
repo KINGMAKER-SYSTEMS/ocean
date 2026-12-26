@@ -440,6 +440,9 @@ pub struct AgentTurnRequest {
     /// summary) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
     /// because the same step kept repeating). `None` leaves
     /// `OCEAN_AGENT_MAX_TURNS` or the built-in 200-round default in force.
+    /// A native CLI (Grok, Cursor, Antigravity) runs rounds of its own, so there every
+    /// tool it starts and its answer count, and it is stopped at the cap. Only a value
+    /// that the request sets does that, and never in a person's own chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
     /// Per-turn override for the post-turn advisor observer. When present it
@@ -790,11 +793,12 @@ pub enum AgentTurnEvent {
         /// minutes when finished rounds are at stake).
         scope: String,
     },
-    /// A local-route turn is waiting while its idle model is loaded (`phase:
-    /// "load"`), at the model gate (`"gate"`) or for its first token
-    /// (`"first_token"`). Sent when the wait starts and again on an interval.
-    /// Transient status, never persisted; clear it on the next delta or
-    /// `TurnFinished`.
+    /// A turn is waiting because the disk with its folder does not answer (`phase:
+    /// "folder"`), or on a local route while its idle model is loaded (`"load"`), at
+    /// the model gate (`"gate"`) or for its first token (`"first_token"`). Sent when
+    /// the wait starts and again on an interval.
+    /// Transient status, never persisted; clear it on the phase `"over"`, which ends a
+    /// wait for the folder, and on the next delta or `TurnFinished`.
     ProviderWaiting {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
@@ -1028,6 +1032,14 @@ pub enum AgentTurnEvent {
         result: String,
         message: String,
     },
+    /// One line for the person about this turn, such as how many older messages did
+    /// not fit in what the model got. Show `message` as it is, where it comes. A chat
+    /// that is read again has the same line, with the role `notice`.
+    Notice {
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        message: String,
+    },
     /// Catch-all for unexpected or extension events (e.g. Longhouse council
     /// events). Includes the raw payload and an optional session scope.
     ///
@@ -1081,6 +1093,7 @@ impl AgentTurnEvent {
             | AgentTurnEvent::SurfacePatch { session_id, .. }
             | AgentTurnEvent::SlackCanvas { session_id, .. }
             | AgentTurnEvent::HookRan { session_id, .. }
+            | AgentTurnEvent::Notice { session_id, .. }
             | AgentTurnEvent::SteeringDelivered { session_id, .. } => Some(*session_id),
             AgentTurnEvent::Extension { scope, .. } => *scope,
         }
@@ -1777,6 +1790,11 @@ mod tests {
                 result: "blocked".into(),
                 message: "Hook `block-rm` stopped Bash".into(),
             },
+            AgentTurnEvent::Notice {
+                session_id: sid,
+                turn_id: tid,
+                message: "3 older messages left out".into(),
+            },
             // Session-config RPC v1: a config pin announced on the session's
             // stream — scoped like every other session-bearing event.
             AgentTurnEvent::SessionConfigChanged {
@@ -1818,6 +1836,7 @@ mod tests {
                 | AgentTurnEvent::SlackCanvas { .. }
                 | AgentTurnEvent::SteeringDelivered { .. }
                 | AgentTurnEvent::HookRan { .. }
+                | AgentTurnEvent::Notice { .. }
                 | AgentTurnEvent::Extension { .. } => {}
             }
         }

@@ -15,6 +15,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::filesystem::no_answer;
+
 type Answer = (StatusCode, Json<Value>);
 
 /// How large the store may get. What the last day changed stays even beyond it.
@@ -130,6 +132,7 @@ fn answer(session: SessionId, result: Result<Option<impl Serialize>, Refusal>) -
                 "that did not work and nothing was written; the daemon's log says why",
             )
         }
+        Err(Refusal::Store(UndoError::NoAnswer(silent))) => no_answer(silent),
         Err(why @ Refusal::NotRecorded) => refuse(StatusCode::NOT_FOUND, &why.to_string()),
         Err(why) => refuse(StatusCode::CONFLICT, &why.to_string()),
     }

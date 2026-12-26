@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use ocean_core::redact::redact;
 use ocean_protocol::Content;
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
@@ -17,7 +18,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::core::{Hands, Interrupt, Look, Outcome};
-use crate::redact::redact;
 
 const MAX_LINES: usize = 50;
 const MAX_LINES_BYTES: usize = 32 * 1024;

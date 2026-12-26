@@ -76,8 +76,23 @@ pub struct Client {
     pub waits: bool,
     /// What the agent is told about it: who reads the chat, on what screen, and
     /// what that screen draws. Facts only, at most 150 words; what to do is up
-    /// to the base prompt and the tools. Empty: the agent is told nothing.
+    /// to the base prompt and the tools. Empty: the agent is told nothing. What it says
+    /// about components or the browser tools stands on lines of its own.
     pub text: &'static str,
+}
+
+impl Client {
+    /// [`Self::text`] for an agent that has none of Ocean's tools.
+    pub fn text_without_tools(&self) -> String {
+        let is_about_tools =
+            |line: &&str| line.contains("omponent") || line.contains("browser tool");
+        let paragraphs = self.text.trim_end().split("\n\n").map(|paragraph| {
+            let lines = paragraph.lines().filter(|line| !is_about_tools(line));
+            lines.collect::<Vec<_>>().join("\n")
+        });
+        let paragraphs: Vec<_> = paragraphs.filter(|text| !text.is_empty()).collect();
+        paragraphs.join("\n\n")
+    }
 }
 
 const PERSON: Client = Client {
@@ -388,6 +403,24 @@ mod tests {
         assert_eq!(client(None).text, "");
         let new = "This client is new to Ocean. Use plain text.";
         assert_eq!(client(Some("somebody-else")).text, new);
+    }
+
+    #[test]
+    fn a_text_for_a_model_without_oceans_tools_names_none_of_them() {
+        for row in CLIENTS.iter().filter(|row| !row.text.is_empty()) {
+            let text = row.text_without_tools();
+            for word in ["omponent", "_wait", "browser_", "browser tool", "\n\n\n"] {
+                assert!(!text.contains(word), "{}: {word}", row.name);
+            }
+            // Only whole sentences are left, and who reads the chat is among them.
+            assert!(text.ends_with(['.', '`']), "{}: {text}", row.name);
+            let first = row.text.split(['.', ':']).next().unwrap();
+            assert!(text.starts_with(first), "{}", row.name);
+        }
+        let web = client(Some("surface-web")).text_without_tools();
+        assert!(web.ends_with("raw HTML shows as text."), "{web}");
+        let chat = client(Some("agentsworld-chat")).text_without_tools();
+        assert!(chat.ends_with("show only the text."), "{chat}");
     }
 
     /// One program draws the chats of all Surface hosts, and one page those of

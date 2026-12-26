@@ -15,7 +15,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Native CLI activity events forward to tool lifecycle events without dispatching native calls again. A launch counts as a start for the round retry, which never runs a CLI again; `ocean-agent` lets the turn move on only when the CLI refused before a real step; cancellation/error/timeout closes outstanding native activities. Native execution authority remains Agent-owned explicit skip-all delegation, not a per-tool permission bridge.
 
 - `AgentRun.model_rounds` counts completed provider rounds, including reserved
-  synthesis, rather than transcript rows.
+  synthesis, rather than transcript rows. An answer counts for
+  `AgentConfig::rounds_of`: one, or each step of a native CLI's run in a turn that limits
+  them (`StreamOptions::native_cli_steps`). Such a run gets what the turn has left, and
+  one that ends with `NativeRunEnd::MaxTurns` ends the turn like any other step limit.
+  Whoever counts the rounds of saved rows has to ask `rounds_of`. Verify with
+  `cargo test --locked -p ocean-runtime --lib rounds_of_a_turn_count`.
 - A turn whose provider stopped goes on in a new run on another route.
   `AgentConfig::rounds_done` tells that run how many rounds the saved history already
   has: they count toward the limit and the total, notes they caused are not given
@@ -50,8 +55,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
   for injected and native providers) and a 1,800-second total ceiling per
   attempt by default. Native CLI rounds instead default to 7,200 seconds;
-  stdout progress resets idle and open native commands suspend idle, excluding
-  the synthetic delegation launch marker. The native idle limit is
+  stdout progress resets idle and open native commands suspend idle. The native idle limit is
   `NATIVE_QUIET_SECS` (600 seconds) because a CLI can be silent for a whole
   model request; a longer `OCEAN_PROVIDER_STALL_SECS` raises it and a shorter one
   does not lower it. Other providers use the stall setting as it is (120
@@ -423,6 +427,17 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     starts by itself as one way in which the result comes, and tells the model not to
     wait. It must not promise that turn: chats in Zed, and those that were stopped or
     woken too often in a row, get the result with the next message.
+  - `wait.rs` reads the arguments of `wait_for` and looks once whether it has happened. It
+    reads as `read` does and opens nothing but plain files, because a pipe would hold it.
+    A file can be written anew in its place, with any length, so a look compares a hash of
+    what came before its offset. A wait ends the turn only as the one call of its step;
+    otherwise the model first reads what became of the others.
+    `wait/page.rs` asks an address with `fetch_as_tool`, so it has every limit of `web_fetch`;
+    a login in the address is refused. `tool_hooks.rs` tells hooks that such a wait reads.
+    `JobHost::wait_for` has the rest. `tools/bash/sleeps.rs` knows a command that begins
+    with a sleep; it becomes something else only when that sleep alone is longer than the
+    call would wait, or sleeping gets slower and uses up wakes. The definition of the tool
+    is in every request, so keep it short.
   - Tests start their own program as the runner (`the_runner`), and stop every job in a
     `Drop`, so that nothing is left when they fail.
 - `src/progress.rs` shows what a tool prints while it runs. The loop calls
@@ -526,6 +541,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `ocean_core::private_files` names these folders and files. The daemon passes its own folders to
   both (`filesystem::own_folders`: config and state). Its tests are the daemon's
   `filesystem` tests.
+- A tool that works in a folder of this computer names it in `AgentTool::places`, and after
+  it every file or folder that a call names, whatever its argument is called; a wrapper
+  forwards that. `run_one` asks their disks before the call (`ocean_spawn::folder::reach`),
+  so a call on one that does not answer ends with a word on it instead of keeping a thread.
+  A command of `bash` can name anything and is only stopped at its time limit.
 - On Unix, `BashTool` starts every command with `ocean_spawn::Group::start` in a fresh Unix session (`setsid`), without a controlling terminal, and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Find the tree by its session: a process keeps that when it makes a process group, as `timeout` and `set -m` do, and when its parent has ended. Look again until nothing is left: a process can start another one until it has ended, and macOS does not kill a group in one step. On macOS ask for the short process record only: the system refuses the long one for a set-user-id program such as `top`, which would then go on. Disarm the cleanup only after the leader is reaped, because its id is the session's; what it left in the background may then go on. Reap it once the pipes have closed or, for a background process that keeps them open, when the call returns, without an await in between: a halt stops either everything or nothing. Start commands only with `Group::start`, which also puts them on the list for `ocean_spawn::kill_running_commands`. A daemon that ends without dropping its turns calls that first. A runner is not on that list, on purpose: a job outlives a daemon that is forced to end. From then on no command starts and no call of the tool returns (`stay_if_the_process_ends` in `execute_reporting`, which the loop calls), because the turn would go on with its next step, so the process has to end. No lock that other commands need may be held while one starts: a start hangs in a folder on a disk that does not answer. Deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `BrowserProvider` has two local modes (legacy-chromium feature only). Shared mode (`BrowserProviderConfig.shared_profile = Some(dir)`, what `BrowserProvider::new` builds and what the daemon uses by default): every session's tools are bound to one fixed pool key, so all sessions drive ONE visible Chrome on that persistent profile (attach-first `BrowserHandle::launch`, extension forwarded); it is never idle-closed and `close_session`/`shutdown_all` leave it running. A person uses it too: tools without a permission go through `BrowserToolCtx::page_to_read`, which refuses a tab that Ocean never used, and `browser_capture_network` and `browser_downloads`, which names the person's own files too, ask for permission there. Shared mode is ignored when `remote` is set. Per-session mode (`shared_profile = None`, opt-in; daemon screencast follows that session's profile): tools are bound to `SessionContext.session_id` (a fresh key when absent) and a `BrowserPool` holds one slot per session, launched lazily on that session's first browser tool call through `BrowserHandle::launch_isolated` on a private temp profile. Browsers are headless unless `BrowserProviderConfig.headful` is set (the extension is forwarded only then). At most `max_sessions` (default 4) sessions hold a browser; one more gets an error starting `browser_busy:`. A browser unused for `idle_secs` (default 900) is closed on the next acquire or `reap_idle`; `close_session` and `shutdown_all` end Chrome and delete the profile; `BrowserHandle::close` returns to every caller only when both are gone, and a closed handle stays closed. Per-session startup (`LazyBrowser::get`) remains mutex-single-flight: one caller probes/launches while peers in that session wait and other sessions launch independently. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while a failed, timed-out or cancelled first launch must cache nothing partial and free the slot. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`, and the lifecycle methods are no-ops; never let a default build launch or probe a browser.
 - Remote browser backend (`tools/browser/remote.rs`, plain HTTP, compiled in every build): with `BrowserProviderConfig.remote` set, a session's first browser tool call leases a browser computer from the pool (`POST /sessions`, always `headful: true` so the VNC view shows it), connects to its `cdp_ws_url` with `BrowserHandle::connect`, and closing the session, idle reap or `shutdown_all` gives the lease back (`DELETE /sessions/{id}`). A background pass every 20s reaps idle browsers, renews leases ending within 90s, releases a lease with no browser behind it, and closes a browser whose lease the pool took back (renew `404`) so the next call leases again. A held lease is renewed and reused; a pool `409` is adopted through renew. Every pool failure reaches the tool as `browser_host_unavailable: <reason>` (no token, unreachable, timed out, or the pool's status, code and message); the pool address and token never appear in it. There is no local fallback unless `fallback_local` is true. The bearer token comes from a `PoolTokenSource` closure on every call and is never stored. Default builds have no CDP client, so their tools never lease.
@@ -612,7 +632,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `search_tools` or `call_tool`, and the turn has a budget of at least three
   rounds. `tool_discovery` decides for the turn (`Discovery`).
   The request lists `search_tools`, `call_tool` and the permitted `read`, `bash`,
-  `edit`, `write`, `glob`, `grep`, `jobs`, `session_send` and `session_ask` (`essential_tool`), and nothing is ever added: the list and the
+  `edit`, `write`, `glob`, `grep`, `jobs`, `wait_for`, `session_send` and `session_ask` (`essential_tool`), and nothing is ever added: the list and the
   system prompt come before the conversation in what a provider caches.
   - A search ranks deferred tools by name, description, and top-level argument
     keys, from the run's schema snapshot, and returns up to eight matches with

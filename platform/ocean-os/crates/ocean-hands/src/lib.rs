@@ -18,6 +18,5 @@ pub mod gate;
 pub mod instant;
 pub mod lines;
 pub mod pycompat;
-pub mod redact;
 pub mod routines;
 pub mod tools;

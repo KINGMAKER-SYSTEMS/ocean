@@ -5,17 +5,21 @@
 //! answer says about files is also kept as claims of the handoff engine, which
 //! checks them again when the handover is opened.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ocean_context::{
-    extract_claims, reverify, store, ClaimStatus, ExtractCtx, Handoff, ScopeRing,
+    extract_claims, is_repo_relative, reverify, store, ClaimStatus, ExtractCtx, Handoff, ScopeRing,
     TreeSitterResolver, Velocity, WORKTREE,
 };
-use ocean_core::{DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus};
+use ocean_core::{
+    DiffFile, DurableSessionTurn, FileChange, HandoffFile, SessionDiff, SessionGoalStatus,
+};
 use ocean_protocol::call_tool::with_targets;
 use ocean_protocol::{Content, Message};
 use ocean_runtime::context_checkpoint::summary_of_deleted_rows;
+use ocean_spawn::folder::ask_about_files;
 
 use crate::session::{self, Session};
 
@@ -192,16 +196,7 @@ pub(crate) fn write(
 /// Drop what the folder does not bear out now, so that a claim which fails
 /// later says that the code has moved on.
 fn keep_true_claims(handoff: &mut Handoff, root: &Path, now: i64) {
-    handoff.claims.retain_mut(|claim| {
-        let anchors = &mut claim.provenance.anchors;
-        anchors.retain(|anchor| {
-            anchor
-                .file
-                .as_ref()
-                .is_some_and(|file| root.join(file).is_file())
-        });
-        !anchors.is_empty()
-    });
+    keep_files(handoff, root, |is_there| is_there == Some(&true));
     handoff.claims.truncate(MAX_CLAIMS);
     let by_session = handoff.session_id.clone();
     reverify(handoff, &resolver(root), WORKTREE, now, &by_session);
@@ -217,6 +212,24 @@ fn keep_true_claims(handoff: &mut Handoff, root: &Path, now: i64) {
     }
 }
 
+/// Keep what `keep` wants of the files that the claims name, and the claims that still name
+/// one. It hears whether the file is there, or `None` when nobody can check it: its disk
+/// does not answer, or it is outside the folder, where nobody looks.
+fn keep_files(handoff: &mut Handoff, root: &Path, keep: impl Fn(Option<&bool>) -> bool) {
+    let claims = handoff.claims.iter();
+    let anchors = claims.flat_map(|claim| &claim.provenance.anchors);
+    let files = anchors.filter_map(|anchor| anchor.file.as_ref());
+    let inside = files.filter(|file| is_repo_relative(file));
+    let inside: HashSet<_> = inside.map(|file| root.join(file)).collect();
+    let is_there = ask_about_files(inside.into_iter().collect(), Path::is_file);
+    let wants = |file: &String| keep(is_there.get(&root.join(file)));
+    handoff.claims.retain_mut(|claim| {
+        let anchors = &mut claim.provenance.anchors;
+        anchors.retain(|anchor| anchor.file.as_ref().is_some_and(wants));
+        !anchors.is_empty()
+    });
+}
+
 /// The newest handover in the workspace at `root`, checked against its files as
 /// they are now.
 pub(crate) fn latest(root: &Path) -> anyhow::Result<Option<HandoffFile>> {
@@ -225,6 +238,7 @@ pub(crate) fn latest(root: &Path) -> anyhow::Result<Option<HandoffFile>> {
     };
     let by_session = handoff.session_id.clone();
     let now = ocean_protocol::now_ms() / 1000;
+    keep_files(&mut handoff, root, |is_there| is_there.is_some());
     reverify(&mut handoff, &resolver(root), WORKTREE, now, &by_session);
     let title = handoff.narrative.lines().next().unwrap_or_default();
     let title = title.trim_start_matches(TITLE).trim_start_matches('#');
@@ -274,7 +288,11 @@ fn requests(session: &Session) -> String {
         .map(session::transcript_entry)
         .collect();
     let turn = session.durable_turn.as_ref();
-    if let Some(turn) = turn.filter(|turn| turn.accepted_user_boundary.is_none()) {
+    // Once the turn is over, no model may read a request that is not a row.
+    let is_waiting = |turn: &&DurableSessionTurn| {
+        turn.accepted_user_boundary.is_none() && turn.finished_ms.is_none()
+    };
+    if let Some(turn) = turn.filter(is_waiting) {
         // Its request is not among the rows yet.
         let request = Message::User {
             content: vec![Content::text(&turn.prompt)],

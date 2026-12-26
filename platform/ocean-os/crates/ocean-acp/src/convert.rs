@@ -1,6 +1,6 @@
 //! Translation from Ocean daemon [`AgentTurnEvent`]s to ACP [`SessionUpdate`]s.
 //!
-//! The only state is [`RunningCalls`]. The caller is responsible for
+//! The only state is [`ShownTurn`]. The caller is responsible for
 //! filtering events to the active session and for turn lifecycle (turn_started
 //! / turn_finished drive the prompt response, not a SessionUpdate).
 //!
@@ -23,9 +23,15 @@ use std::collections::HashMap;
 /// How much live output of a call the editor gets with each piece.
 const LIVE_OUTPUT_KEPT: usize = 8 * 1024;
 
-/// What the running calls of a turn have printed. An update replaces the content of
-/// a call in the editor, so each one has to repeat what came before.
-pub type RunningCalls = HashMap<uuid::Uuid, LiveOutput>;
+/// What the editor knows of a turn.
+#[derive(Default)]
+pub struct ShownTurn {
+    /// What the running calls have printed. An update replaces the content of a call in
+    /// the editor, so each one has to repeat what came before.
+    running: HashMap<uuid::Uuid, LiveOutput>,
+    /// It was told that the disk with the folder does not answer.
+    waits_for_disk: bool,
+}
 
 /// Wrap a plain string into an ACP text `ContentBlock`.
 pub fn text_block(text: impl Into<String>) -> ContentBlock {
@@ -87,10 +93,7 @@ fn tool_kind(name: &str) -> ToolKind {
 /// Returns `None` for events that don't correspond to a streamed update
 /// (turn lifecycle, session bookkeeping, component unmount, extensions) and for
 /// output of a call that is not running.
-pub fn event_to_update(
-    event: &AgentTurnEvent,
-    running: &mut RunningCalls,
-) -> Option<SessionUpdate> {
+pub fn event_to_update(event: &AgentTurnEvent, turn: &mut ShownTurn) -> Option<SessionUpdate> {
     match event {
         AgentTurnEvent::AssistantTextDelta { delta, .. } => {
             Some(SessionUpdate::AgentMessageChunk(text_chunk(delta.clone())))
@@ -121,9 +124,9 @@ pub fn event_to_update(
             "{provider} account {from} hit its limit; continuing on account {to}\n"
         )))),
 
-        AgentTurnEvent::HookRan { message, .. } => Some(SessionUpdate::AgentMessageChunk(
-            text_chunk(format!("{message}\n")),
-        )),
+        AgentTurnEvent::HookRan { message, .. } | AgentTurnEvent::Notice { message, .. } => Some(
+            SessionUpdate::AgentMessageChunk(text_chunk(format!("{message}\n"))),
+        ),
 
         // Network honesty: a silent reconnect is indistinguishable from a hung
         // agent in an editor, so say it out loud the same way a reroute does.
@@ -136,15 +139,23 @@ pub fn event_to_update(
             "⚠ {reason} — reconnecting ({attempt}/{max_attempts})\n"
         )))),
 
-        // Transient wait status; an editor chat has no place for a ticking line.
-        AgentTurnEvent::ProviderWaiting { .. } => None,
+        // A chat has no place for a ticking line, so it says once that the turn waits for
+        // a disk, and nothing of a wait for a local model.
+        AgentTurnEvent::ProviderWaiting { phase, .. } => {
+            let waited = std::mem::replace(&mut turn.waits_for_disk, phase == "folder");
+            (turn.waits_for_disk && !waited).then(|| {
+                let line = "The disk with this folder does not answer. The turn goes on when \
+                            it does.\n";
+                SessionUpdate::AgentMessageChunk(text_chunk(line))
+            })
+        }
 
         AgentTurnEvent::ThinkingDelta { delta, .. } => {
             Some(SessionUpdate::AgentThoughtChunk(text_chunk(delta.clone())))
         }
 
         AgentTurnEvent::ToolCallStarted { call, .. } => {
-            running.insert(call.id.0, LiveOutput::default());
+            turn.running.insert(call.id.0, LiveOutput::default());
             Some(SessionUpdate::ToolCall(ocean_tool_to_acp(call)))
         }
 
@@ -154,7 +165,7 @@ pub fn event_to_update(
             chunk,
             ..
         } => {
-            let output = running.get_mut(&call_id.0)?;
+            let output = turn.running.get_mut(&call_id.0)?;
             output.add(*offset, chunk, LIVE_OUTPUT_KEPT);
             let shown: Vec<&str> = output.lines().collect();
             let mut fields = ToolCallUpdateFields::default();
@@ -169,7 +180,7 @@ pub fn event_to_update(
         AgentTurnEvent::ToolCallFinished {
             call_id, result, ..
         } => {
-            running.remove(&call_id.0);
+            turn.running.remove(&call_id.0);
             Some(SessionUpdate::ToolCallUpdate(tool_result_update(
                 call_id, result,
             )))
@@ -382,7 +393,7 @@ mod tests {
                 payload: json!({"local_only": true, "text": "This chat stays."}),
                 scope: Some(AgentSessionId(Uuid::from_u128(1))),
             };
-            event_to_update(&event, &mut RunningCalls::new())
+            event_to_update(&event, &mut ShownTurn::default())
         };
         let Some(SessionUpdate::AgentMessageChunk(chunk)) = told("ocean.local_only") else {
             panic!("the editor is not told");
@@ -653,7 +664,7 @@ mod tests {
     }
 
     fn one_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
-        event_to_update(event, &mut RunningCalls::new())
+        event_to_update(event, &mut ShownTurn::default())
     }
 
     #[test]
@@ -674,6 +685,23 @@ mod tests {
             panic!("expected an assistant message chunk");
         };
         assert_eq!(chunk.content, text_block("hello"));
+    }
+
+    #[test]
+    fn a_wait_for_a_disk_is_told_once_and_one_for_a_model_never() {
+        let mut turn = ShownTurn::default();
+        let phases = ["folder", "folder", "over", "gate", "first_token", "folder"];
+        let told = phases.map(|phase| {
+            let event = AgentTurnEvent::ProviderWaiting {
+                session_id: AgentSessionId(Uuid::nil()),
+                turn_id: AgentTurnId(Uuid::nil()),
+                phase: phase.into(),
+                elapsed_s: 10,
+                ahead: None,
+            };
+            event_to_update(&event, &mut turn).is_some()
+        });
+        assert_eq!(told, [true, false, false, false, false, true]);
     }
 
     #[test]
@@ -758,7 +786,7 @@ mod tests {
             offset: Some(offset),
             chunk: chunk.into(),
         };
-        let mut running = RunningCalls::new();
+        let mut running = ShownTurn::default();
         let mut shown = |event| {
             let Some(SessionUpdate::ToolCallUpdate(update)) = event_to_update(&event, &mut running)
             else {

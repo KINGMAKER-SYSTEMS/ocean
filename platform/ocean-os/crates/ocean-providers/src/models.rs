@@ -539,7 +539,7 @@ pub(crate) static NAMED_MODELS: &[(ProviderId, &[NamedModel])] = &[
             "auto",
             "Antigravity",
             &["antigravity", "antigravity-auto"],
-            ANTIGRAVITY,
+            ANTIGRAVITY.thinks(LOW_TO_MAX).can_stop_thinking(),
         )],
     ),
     // https://api-docs.deepseek.com/quick_start/pricing. The prices are the ones off
@@ -1343,6 +1343,11 @@ mod tests {
                     &["low", "high", "max"],
                 ),
                 (&["glm/glm-5.2"], &["off", "high", "max"]),
+                // The levels of `agy --effort`.
+                (
+                    &["antigravity/auto"],
+                    &["off", "low", "medium", "high", "xhigh", "max"],
+                ),
                 (
                     &[
                         "glm/glm-5.1",
@@ -1368,7 +1373,7 @@ mod tests {
                 (
                     &[
                         "cursor/auto",
-                        "antigravity/auto",
+                        "antigravity/claude-opus-5-5",
                         "grok/grok-4.7-build-fast",
                         "openai/gpt-4o",
                         "openai/gpt-next",

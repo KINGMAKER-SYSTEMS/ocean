@@ -10,6 +10,7 @@ use axum::{
 use chrono::Utc;
 use ocean_agent::Folder;
 use ocean_core::{Project, ProjectConfig, ProjectId, ProjectResponse};
+use ocean_spawn::folder::{read_in, start_in};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -200,6 +201,19 @@ async fn enrich_projects(
     projects_json
 }
 
+/// Expand ~ → $HOME, create_dir_all, canonicalize. An empty workspace_root passes through
+/// unchanged (existing behavior — the project is created with an empty string and the
+/// daemon treats it as project-less).
+fn made_workspace(named: String) -> Result<String, String> {
+    if named.is_empty() {
+        return Ok(named);
+    }
+    let expanded = expand_tilde(&named);
+    std::fs::create_dir_all(&expanded)
+        .map_err(|error| format!("cannot create workspace directory: {error}"))?;
+    try_canonicalize(&expanded)
+}
+
 /// `POST /v1/projects` — create a project bound to a directory.
 pub(super) async fn project_create(
     State(state): State<AppState>,
@@ -207,35 +221,25 @@ pub(super) async fn project_create(
 ) -> (StatusCode, Json<ProjectResponse>) {
     let now = Utc::now().timestamp_millis();
 
-    // Expand ~ → $HOME, create_dir_all, canonicalize. An empty workspace_root
-    // passes through unchanged (existing behavior — the project is created with
-    // an empty string and the daemon treats it as project-less).
-    let workspace_root = if req.workspace_root.is_empty() {
-        req.workspace_root
-    } else {
-        let expanded = expand_tilde(&req.workspace_root);
-        if let Err(e) = std::fs::create_dir_all(&expanded) {
+    let named = expand_tilde(&req.workspace_root);
+    let made = read_in(std::path::Path::new(&named), move || {
+        made_workspace(req.workspace_root)
+    });
+    let made = made
+        .await
+        .map_err(|silent| (StatusCode::SERVICE_UNAVAILABLE, silent.to_string()));
+    let made = made.and_then(|made| made.map_err(|error| (StatusCode::BAD_REQUEST, error)));
+    let workspace_root = match made {
+        Ok(root) => root,
+        Err((status, error)) => {
             return (
-                StatusCode::BAD_REQUEST,
+                status,
                 Json(ProjectResponse {
                     ok: false,
                     project: None,
-                    error: Some(format!("cannot create workspace directory: {e}")),
+                    error: Some(error),
                 }),
             );
-        }
-        match try_canonicalize(&expanded) {
-            Ok(canon) => canon,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ProjectResponse {
-                        ok: false,
-                        project: None,
-                        error: Some(e),
-                    }),
-                );
-            }
         }
     };
 
@@ -363,15 +367,16 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut child = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    command
         .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = start_in(cwd, command, tokio::process::Command::spawn)
+        .await
         .map_err(|e| format!("git command failed to start: {e}"))?;
 
     let mut stdout = child.stdout.take().expect("git stdout is piped above");

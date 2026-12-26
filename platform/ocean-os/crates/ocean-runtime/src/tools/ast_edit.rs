@@ -14,6 +14,7 @@ use super::save::{is_generated, save_all, Found};
 use super::walk_control::WalkControl;
 use crate::capability::SharedTool;
 use crate::progress::ToolProgress;
+use crate::tools::path::places;
 use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
 
 const SOURCE_LIMIT: usize = 64 * 1024;
@@ -56,6 +57,10 @@ struct Inspect {
 
 #[async_trait]
 impl AgentTool for Inspect {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(Some(&self.root), args["path"].as_str())
+    }
+
     fn name(&self) -> &str {
         if self.pending.is_some() {
             "ast_edit"
@@ -204,6 +209,10 @@ struct Apply {
 
 #[async_trait]
 impl AgentTool for Apply {
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        vec![self.root.clone()]
+    }
+
     fn name(&self) -> &str {
         "ast_edit_apply"
     }

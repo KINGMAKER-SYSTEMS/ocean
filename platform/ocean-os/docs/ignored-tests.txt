@@ -33,6 +33,16 @@ crates/ocean-hands/tests/gate_backtracking.rs::every_deny_pattern_stays_linear_o
 crates/ocean-hands/tests/macos_e2e.rs::how_long_a_step_takes Prints times and checks nothing; takes over the mouse of a Mac.
 crates/ocean-lsp/tests/lsp_e2e.rs::real_rust_analyzer_changes Needs rust-analyzer, which the pinned toolchain does not install.
 crates/ocean-lsp/tests/lsp_e2e.rs::real_rust_analyzer_smoke Needs rust-analyzer, which the pinned toolchain does not install.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::antigravity_ends_after_a_stop_signal Takes two paid turns: how a run ends after a stop signal.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::antigravity_ends_at_a_step_limit Takes paid turns: how a run ends at a step limit.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::antigravity_goes_on_with_a_conversation Takes three paid turns: what a resumed conversation remembers and costs.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::antigravity_reads_project_rules_itself Takes a paid turn: whether project rules reach the model twice.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::antigravity_reads_two_messages_in_one_process Takes paid turns: whether one process answers two messages.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::antigravity_takes_an_effort Takes three paid turns: whether the effort option does the same as the name of the model.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::grok_ends_after_a_stop_signal Takes two paid turns: how a run ends after a stop signal.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::grok_ends_at_a_step_limit Takes paid turns: how a run ends at a step limit.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::grok_goes_on_with_a_conversation Takes three paid turns: what a resumed conversation remembers and costs.
+crates/ocean-protocol/src/providers/native_cli/tests/probes.rs::grok_reads_project_rules_itself Takes a paid turn: whether project rules reach the model twice.
 crates/ocean-protocol/tests/local_timing_probe.rs::probe_real_local_model Times a real local model server, on a computer that does nothing else.
 crates/ocean-runtime/src/tools/browser/contract_cases.rs::every_browser_answers_alike Starts real, visible Chromes.
 crates/ocean-runtime/src/tools/browser/delta.rs::actions_report_what_they_changed_in_a_real_browser Starts a real Chrome.

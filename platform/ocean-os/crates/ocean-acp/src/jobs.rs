@@ -1,5 +1,5 @@
-//! `/jobs` in the editor: the commands of the chat that go on in the background, and
-//! `/jobs stop <number>`. The daemon answers it, and no turn runs for it.
+//! `/jobs` in the editor: the commands of the chat that go on in the background and what it
+//! waits for, and `/jobs stop <number>`. The daemon answers it, and no turn runs for it.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::daemon::DaemonClient;
 
-const NONE: &str = "No command of this chat runs in the background.";
+const NONE: &str = "No command of this chat runs in the background, and it waits for nothing.";
 const USAGE: &str = "Write `/jobs`, or `/jobs stop <number>`.";
 /// The daemon waits for the end of what it stops.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -21,7 +21,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// Tells the editor to offer the command.
 pub fn offered() -> SessionUpdate {
     let input = UnstructuredCommandInput::new("stop <number>");
-    let command = AvailableCommand::new("jobs", "commands that go on in the background")
+    let command = AvailableCommand::new("jobs", "commands and waits in the background")
         .input(AvailableCommandInput::Unstructured(input));
     SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![command]))
 }
@@ -53,6 +53,13 @@ struct Job {
     state: String,
     background: bool,
     started_ms: u64,
+    /// Set when it is no command: the chat waits for something.
+    wait: Option<Wait>,
+}
+
+#[derive(Deserialize)]
+struct Wait {
+    until_ms: u64,
 }
 
 /// What the chat shows. A chat without a `session` has not had a turn yet.
@@ -109,9 +116,13 @@ fn list(jobs: &[Job], now_ms: u64) -> String {
         .filter(running)
         .map(|job| {
             let minutes = now_ms.saturating_sub(job.started_ms) / 60_000;
+            let left = job.wait.as_ref().map_or(String::new(), |wait| {
+                let left = wait.until_ms.saturating_sub(now_ms).div_ceil(60_000);
+                format!(", for another {left} min at most")
+            });
             // Backticks would end the code, and a line break the list.
             let command = job.command.replace('`', "'").replace('\n', " ");
-            format!("- job {}, {minutes} min: `{command}`", job.job)
+            format!("- job {}, {minutes} min{left}: `{command}`", job.job)
         })
         .collect();
     if lines.is_empty() {
@@ -159,5 +170,11 @@ mod tests {
             "- job 4, 5 min: `make 'all' make b`\n\nStop one with `/jobs stop <number>`."
         );
         assert_eq!(list(&jobs[1..], 0), NONE);
+        let mut wait = job(5, "running", true);
+        wait["command"] = "wait_for /work/done".into();
+        wait["wait"] = json!({ "what": "file", "until_ms": 3_660_000 });
+        let wait: Job = serde_json::from_value(wait).unwrap();
+        assert!(list(&[wait], 360_000)
+            .starts_with("- job 5, 5 min, for another 55 min at most: `wait_for /work/done`\n"));
     }
 }

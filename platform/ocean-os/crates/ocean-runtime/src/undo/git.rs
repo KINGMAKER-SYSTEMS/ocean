@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
+use ocean_spawn::{command, folder::look_in_time, stay_if_the_process_ends, Group, Purpose};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -24,6 +24,7 @@ pub(super) struct Program {
 }
 
 pub(super) struct Git {
+    folder: PathBuf,
     command: Command,
     input: Vec<u8>,
     time_limit: Duration,
@@ -46,6 +47,7 @@ impl Git {
         command.env("HOME", &program.home).env("LC_ALL", "C");
         command.arg("-C").arg(folder);
         let git = Self {
+            folder: folder.to_owned(),
             command,
             input: Vec::new(),
             time_limit: TIME_LIMIT,
@@ -124,6 +126,7 @@ impl Git {
     }
 
     async fn run_to_the_end(mut self) -> Result<Output, UndoError> {
+        look_in_time(&self.folder).await?;
         self.command.stdin(Stdio::piped());
         self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, mut group) =

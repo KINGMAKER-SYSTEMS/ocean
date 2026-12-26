@@ -961,8 +961,11 @@ async fn bash_recovers_separate_exact_streams_after_restart() {
         let result = bash.execute("capture", json!({
             "command": "head -c 2200000 /dev/zero; printf '\\377'; printf '\\342\\202\\254\\000\\377' >&2; exit 7"
         })).await.unwrap();
-        assert!(body(&result).contains("[exit 7]"));
-        assert!(body(&result).len() < 24000);
+        // On macOS a program that a parallel test starts at this moment can inherit the
+        // pipes and keep them open. The note then goes on after the code.
+        let shown = body(&result);
+        assert!(shown.contains("\n[exit 7"), "{shown}");
+        assert!(shown.len() < 24000);
         let streams = &result.details["streams"];
         assert_eq!(streams["stdout"]["total_bytes"], 2200001);
         assert_eq!(streams["stderr"]["total_bytes"], 5);

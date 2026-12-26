@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::call_tool::CALL_TOOL;
 use crate::error::{Error, Result};
-use crate::failure::{in_stream_error, refuses_request, states_nothing};
+use crate::failure::{in_stream_error, refuses_request, states_nothing, stream_failure};
 use crate::providers::{effort_name, stable_session_id, thinking_level, Provider};
 use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
@@ -520,7 +520,8 @@ fn failed_response(error: &Value) -> Error {
         let code = error["code"].as_str().or(error["type"].as_str());
         let code = code.unwrap_or_default();
         let message = error["message"].as_str().unwrap_or_default();
-        return Error::InvalidResponse(format!("codex response response.failed: {code} {message}"));
+        let text = format!("codex response response.failed: {code} {message}");
+        return Error::InvalidResponse(stream_failure(error, text));
     }
     Error::ProviderError {
         status: 500,
@@ -1201,9 +1202,8 @@ impl Provider for CodexProvider {
                             .or(error["message"].as_str())
                             .or(error.as_str())
                             .unwrap_or("unknown stream error");
-                        yield Err(Error::InvalidResponse(format!(
-                            "codex stream error: {message}"
-                        )));
+                        let text = format!("codex stream error: {message}");
+                        yield Err(Error::InvalidResponse(stream_failure(error, text)));
                         return;
                     }
                     _ => {}
@@ -1333,6 +1333,7 @@ impl Provider for CodexProvider {
                 usage,
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             };
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
@@ -1735,6 +1736,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
         let out = convert_input(&messages, None);
@@ -1770,6 +1772,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -1860,6 +1863,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })
         };
@@ -2563,6 +2567,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -2612,6 +2617,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 

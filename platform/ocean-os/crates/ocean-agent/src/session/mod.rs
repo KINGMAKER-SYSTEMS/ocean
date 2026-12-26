@@ -4,18 +4,21 @@ use ocean_core::{clients::ClientProfile, wake, ContextBreakdown, SessionGoal, Se
 use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
 use ocean_protocol::call_tool::with_targets;
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
+use ocean_spawn::folder::ask_one;
 use std::io::{Read, Write};
 
 mod autotitle;
 mod edits;
 mod goal;
 mod index;
+mod native_steps;
 mod notices;
 #[cfg(any(test, feature = "test-observe"))]
 pub(crate) mod recorded;
 mod saved_job;
 mod search;
 mod undone;
+mod unsaved;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
 pub(crate) use edits::{successful_calls, written_by, EditRecord};
@@ -25,6 +28,7 @@ pub(crate) use index::SessionIndex;
 pub use index::{BadEnding, SessionOverview};
 pub use saved_job::{session_files, SavedJob};
 pub(crate) use undone::undone_files_in;
+pub(crate) use unsaved::{Unsaved, UnsavedTurn};
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
 
@@ -614,10 +618,13 @@ const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// Git metadata is best-effort. In particular, git can hang in getcwd when a
 /// session's worktree has been deleted. Bound every probe and reap timed-out
 /// children rather than retaining a daemon slot (and a git process) forever.
-fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(cwd).arg("rev-parse").args(args);
-    git_output_with_timeout(&mut command, GIT_PROBE_TIMEOUT)
+fn git_output(cwd: &Path, args: &'static [&'static str]) -> Option<String> {
+    let ask = move |cwd: &Path| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(cwd).arg("rev-parse").args(args);
+        git_output_with_timeout(&mut command, GIT_PROBE_TIMEOUT)
+    };
+    ask_one(cwd, ask).ok()?
 }
 
 fn git_output_with_timeout(
@@ -1523,7 +1530,14 @@ pub(crate) fn session_display_title(session: &Session) -> String {
 pub(crate) fn session_detail(session: Session) -> SessionDetail {
     let shown = with_targets(&session.messages);
     let transcript = shown.iter().map(transcript_entry).collect();
-    let tool_context = shown.iter().flat_map(tool_context_entries).collect();
+    let tool_context = (0..)
+        .zip(shown.iter())
+        .flat_map(|(row, message)| {
+            let native = native_steps::steps(row, message).into_iter();
+            let native = native.flat_map(|(call, result)| [call, result]);
+            native.chain(tool_context_entries(message))
+        })
+        .collect();
     let messages = session
         .messages
         .iter()
@@ -1913,6 +1927,7 @@ mod history_search_tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp,
         })
     }
@@ -2155,6 +2170,7 @@ mod title_tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }),
         ];
@@ -2578,6 +2594,7 @@ mod body_strip_tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }));
         }
