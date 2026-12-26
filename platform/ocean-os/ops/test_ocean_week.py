@@ -180,6 +180,14 @@ class OceanTest(Fixture):
         day = self.day()
         self.assertEqual((day['typed']['ocean'], day['unclear']), (3, 0))
 
+    def test_a_programs_message_that_no_model_got_is_not_typed(self):
+        noon = at(MONDAY)
+        chat = self.chat('agentsworld-chat', said(f'[?] {WORDS}', noon), said(WORDS, noon + 5_000),
+                         said(WORDS, noon + 9_000))
+        self.sent(*({'from_label': 'agentsworld-wake', 'to_session': chat, 'started_ms': noon + start,
+                     'finished_ms': noon + start + 2_000} for start in (4_000, 8_000)))
+        self.assertEqual(self.day()['typed']['ocean'], 1)
+
     def test_a_chat_that_a_restart_renamed_is_the_owners(self):
         noon = at(MONDAY)
         messages = [said(f'[TUI] {WORDS}', noon), said(f'[?] {WORDS}', noon)]

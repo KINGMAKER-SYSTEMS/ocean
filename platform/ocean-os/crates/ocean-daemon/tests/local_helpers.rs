@@ -215,8 +215,17 @@ impl Fixture {
     /// The person chooses a model for the chat itself.
     async fn choose(&self, chat: &str, model: &str) {
         let url = format!("{}/v1/agent/sessions/{chat}/config", self.daemon.base);
-        let request = self.daemon.client.patch(url);
-        let answer = self.send(request, json!({ "model": model })).await;
+        let mut answer = Value::Null;
+        // The last turn has saved its end, and may hold the chat for a moment longer.
+        for _ in 0..100 {
+            let request = self.daemon.client.patch(&url);
+            answer = self.send(request, json!({ "model": model })).await;
+            let error = answer["error"].as_str().unwrap_or_default();
+            if !error.contains("active operation") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(answer["local_only"], model == HERE, "{answer}");
     }
 

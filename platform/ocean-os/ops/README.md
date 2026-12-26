@@ -358,7 +358,8 @@ Requests and tokens are from `usage.db`, turns and tools from `observatory.db`. 
 that is not in one of them from its first minute on is counted from the saved chats
 instead, never from both. `requests_from` and `turns_from` in the file say which it was.
 The saved chats do not know how a turn ended, so that day has `null` there, which is not
-zero.
+zero. A turn that waited for its provider and then went on by itself is two turns in
+`observatory.db` and one in a saved chat.
 
 A saved day never changes, because its rows disappear: `observatory.db` keeps seven days,
 and Claude Code deletes its files after 30 unless it is told otherwise. So run it every

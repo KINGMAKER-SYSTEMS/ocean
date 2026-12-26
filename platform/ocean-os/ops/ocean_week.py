@@ -375,8 +375,9 @@ class Row:
                      and not self.resumes)
 
     def is_from(self, windows, at_ms):
-        """Whether a program sent it. The first message with a flag in the time of a program's turn began it."""
-        for window in windows if self.flag else ():
+        """Whether a program sent it. The first message in the time of a program's turn began it, also when it
+        has no flag because the turn ended before a model was asked."""
+        for window in windows:
             if window[0] <= at_ms <= window[1]:
                 windows.remove(window)
                 return True
