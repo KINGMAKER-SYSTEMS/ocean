@@ -20,7 +20,7 @@ use axum::{
 };
 use chrono::{DateTime, TimeZone, Utc};
 use ocean_agent::{
-    AgentRuntime, PromptControl, SessionOperationLease, SessionWindow, TurnProvenance,
+    skills, AgentRuntime, PromptControl, SessionOperationLease, SessionWindow, TurnProvenance,
 };
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
@@ -39,6 +39,7 @@ use ocean_core::{
     NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
+use ocean_spawn::folder::{ask, look_in_time, read_in};
 use ocean_store::{RoomStore, StopMessages};
 use serde_json::{json, Value};
 use tokio::{
@@ -1194,8 +1195,19 @@ fn main() -> anyhow::Result<()> {
     serve()
 }
 
-#[tokio::main]
-async fn serve() -> anyhow::Result<()> {
+fn serve() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ended = runtime.block_on(run());
+    // Dropping it would wait for every thread, also for one that asks a disk that never
+    // answers.
+    runtime.shutdown_timeout(LAST_THREADS);
+    ended
+}
+
+/// How long threads that still work get when all else has ended.
+const LAST_THREADS: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn run() -> anyhow::Result<()> {
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -1219,7 +1231,9 @@ async fn serve() -> anyhow::Result<()> {
             // counters and validity-filter rejections trace from
             // ocean_longhouse and must be visible in production logs.
             .add_directive("ocean_longhouse=info".parse()?)
-            .add_directive("ocean_skills=info".parse()?),
+            .add_directive("ocean_skills=info".parse()?)
+            // It says which disk does not answer.
+            .add_directive("ocean_spawn=info".parse()?),
     );
     #[cfg(unix)]
     let subscriber = subscriber
@@ -4231,20 +4245,13 @@ async fn project_compat_command_catalog(
     State(state): State<AppState>,
     Query(query): Query<ProjectCommandQuery>,
 ) -> Result<Json<ocean_agent_sdk::ProjectCommandCatalog>, (StatusCode, String)> {
-    let runtime = state.runtime.clone();
-    tokio::task::spawn_blocking(move || {
-        ocean_agent::project_command::catalog(
-            std::path::Path::new(&query.cwd),
-            runtime.config_dir(),
-        )
+    let folder = std::path::PathBuf::from(query.cwd);
+    let cwd = folder.clone();
+    read_in(&folder, move || {
+        ocean_agent::project_command::catalog(&cwd, state.runtime.config_dir())
     })
     .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "command catalog task failed".into(),
-        )
-    })?
+    .map_err(|silent| (StatusCode::SERVICE_UNAVAILABLE, silent.to_string()))?
     .map(Json)
     .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))
 }
@@ -4400,15 +4407,19 @@ struct LspQuery {
 /// (root marker present) plus install/ready state, for the TUI `/lsp` panel.
 /// Cheap: pure filesystem + `$PATH` checks, NO server spawn. Live diagnostics
 /// stay the agent's stateful `lsp` tool.
-async fn lsp_list(Query(q): Query<LspQuery>) -> Json<serde_json::Value> {
+async fn lsp_list(Query(q): Query<LspQuery>) -> (StatusCode, Json<serde_json::Value>) {
     let cwd = q
         .cwd
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let servers = tokio::task::spawn_blocking(move || ocean_agent::lsp_servers(&cwd))
-        .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "servers": servers }))
+    let folder = cwd.clone();
+    match read_in(&folder, move || ocean_agent::lsp_servers(&cwd)).await {
+        Ok(servers) => {
+            let found = json!({ "ok": true, "servers": servers });
+            (StatusCode::OK, Json(found))
+        }
+        Err(silent) => filesystem::no_answer(silent),
+    }
 }
 
 /// Where folder-as-agent definitions live: `$OCEAN_AGENTS_DIR`, else `agents/`
@@ -4809,7 +4820,7 @@ struct SkillQueryRequest {
 /// **Advisory + read-only + fail-open** (matches `longhouse_prepare`): no
 /// execution, no permission gate; an empty/garbled library, an empty index, or
 /// an irrelevant query yields `ok: true` with an empty `skills` list — never an
-/// error. The disk walk runs on `spawn_blocking`.
+/// error. A project whose disk does not answer is named in `diagnostics`.
 async fn skills_query(
     State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
     Json(req): Json<SkillQueryRequest>,
@@ -4823,14 +4834,10 @@ async fn skills_query(
         ..Default::default()
     };
 
-    // On a blocking thread, because it looks at the disk. Fail-open: a JoinError
-    // collapses to an empty result.
-    let result = tokio::task::spawn_blocking(move || {
-        let index = skill_index(&config_dir, brief.cwd.as_deref());
-        let skills_indexed = index.len();
+    let found = skills::choose(&config_dir, brief, move |index, brief| {
         let prep = match top_n {
-            Some(n) => index.prepare_top_n(&brief, n),
-            None => index.prepare(&brief),
+            Some(n) => index.prepare_top_n(brief, n),
+            None => index.prepare(brief),
         };
         // Keep the v1 query diagnostics as strings. Fetch uses the structured
         // entries to look up and report a rejected origin.
@@ -4844,14 +4851,9 @@ async fn skills_query(
                 )
             })
             .collect::<Vec<_>>();
-        (prep.skills, skills_indexed, diagnostics)
-    })
-    .await;
-
-    let (skills, skills_indexed, diagnostics) = result.unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "skills query task failed; returning empty result");
-        (Vec::new(), 0, Vec::new())
+        (prep.skills, index.len(), diagnostics)
     });
+    let (skills, skills_indexed, diagnostics) = found.await;
 
     // Shape each brief as a librarian record: a fetchable `id` (the source path)
     // plus the compact fields. We render explicitly rather than serializing
@@ -4923,17 +4925,12 @@ async fn skills_fetch(
     }
 
     let id_for_task = id.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        resolve_skill_fetch(&id_for_task, &skill_index(&config_dir, cwd.as_deref()))
-    })
-    .await;
-
-    let outcome = outcome.unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "skills fetch task panicked");
-        SkillFetchOutcome::Unreadable {
-            error: "skill fetch task failed".to_string(),
-        }
-    });
+    let brief = ocean_longhouse::TurnBrief {
+        cwd,
+        ..Default::default()
+    };
+    let find = move |index: &_, _: &_| resolve_skill_fetch(&id_for_task, index);
+    let outcome = skills::choose(&config_dir, brief, find).await;
 
     match outcome {
         SkillFetchOutcome::Found { brief, body } => (
@@ -4972,12 +4969,6 @@ async fn skills_fetch(
     }
 }
 
-/// The skills for work in `cwd`, as they are on the disk now.
-fn skill_index(config_dir: &std::path::Path, cwd: Option<&str>) -> ocean_longhouse::SkillIndex {
-    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(std::path::Path::new);
-    ocean_agent::skills::library().refresh(&ocean_agent::skills::roots(config_dir, cwd))
-}
-
 fn resolve_skill_fetch(id: &str, index: &ocean_longhouse::SkillIndex) -> SkillFetchOutcome {
     let mut skills = index.skills().iter();
     if let Some(brief) = skills.find(|skill| skill.source_path.to_string_lossy() == id) {
@@ -4992,7 +4983,8 @@ fn resolve_skill_fetch(id: &str, index: &ocean_longhouse::SkillIndex) -> SkillFe
         };
     }
     let mut problems = index.diagnostics().iter();
-    match problems.find(|problem| problem.source_path.to_string_lossy() == id) {
+    // A whole folder can be left out.
+    match problems.find(|problem| std::path::Path::new(id).starts_with(&problem.source_path)) {
         Some(diagnostic) => SkillFetchOutcome::Rejected {
             diagnostic: diagnostic.clone(),
         },
@@ -7039,30 +7031,24 @@ pub(crate) async fn agent_turn_admission(
     // Resolve the working directory: a non-empty cwd wins; else the project's
     // workspace_root; else an explicit error — never the daemon's own launch
     // dir. This is the fix for "every session reverts to ocean-os".
-    let runtime = state.runtime.clone();
-    let cwd = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut cwd = runtime.resolve_cwd_for_turn(project_id, &cwd)?;
-        let prompt = match project_command {
-            Some(intent) => {
-                // Keep the invocation on the same canonical cwd used for the
-                // identity check, even if a client-supplied alias is retargeted.
-                cwd = std::path::Path::new(&cwd)
-                    .canonicalize()?
-                    .to_string_lossy()
-                    .into_owned();
-                ocean_agent::project_command::expand(
-                    std::path::Path::new(&cwd),
-                    runtime.config_dir(),
-                    &intent,
-                )?
-            }
-            None => prompt,
+    let named = async {
+        let cwd = cwd_for_turn(&state.runtime, project_id, &cwd).await?;
+        let Some(intent) = project_command else {
+            return Ok((cwd, prompt));
         };
-        Ok((cwd, prompt))
-    })
-    .await
-    .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace resolution failed")));
-    let (cwd, prompt) = match cwd {
+        let (runtime, folder) = (state.runtime.clone(), std::path::PathBuf::from(cwd));
+        let named = folder.clone();
+        let expand = move || -> anyhow::Result<_> {
+            // Keep the invocation on the same canonical cwd used for the
+            // identity check, even if a client-supplied alias is retargeted.
+            let cwd = named.canonicalize()?;
+            let config_dir = runtime.config_dir();
+            let prompt = ocean_agent::project_command::expand(&cwd, config_dir, &intent)?;
+            Ok((cwd.to_string_lossy().into_owned(), prompt))
+        };
+        read_in(&folder, expand).await?
+    };
+    let (cwd, prompt) = match named.await {
         Ok(resolved) => resolved,
         Err(error) => return refused(StatusCode::BAD_REQUEST, &error.to_string()),
     };
@@ -7279,6 +7265,8 @@ pub(crate) async fn agent_turn_admission(
             "model_unavailable"
         },
     );
+    // Whose turn this is says nobody while the disk wakes up.
+    let _ = look_in_time(std::path::Path::new(&cwd)).await;
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
         if let Some(reason) = exact_refusal {
             return Err(reason.into());
@@ -9143,6 +9131,7 @@ async fn agent_sessions_create(
         }
     };
 
+    let _ = look_in_time(std::path::Path::new(&cwd)).await;
     let (admission, folder) = (state.clone(), cwd.clone());
     let owner = tokio::task::spawn_blocking(move || {
         resolved_lifecycle_project_id(&admission, project_id, &folder)
@@ -10897,7 +10886,8 @@ async fn cwd_for_turn(
     resolved.unwrap_or_else(|error| Err(error.into()))
 }
 
-/// Waits for the disk, so not for an async thread.
+/// Waits for the disk, so not for an async thread, and not for long: call [`look_in_time`]
+/// first.
 fn resolved_lifecycle_project_id(
     state: &AppState,
     explicit: Option<Uuid>,
@@ -10938,11 +10928,20 @@ fn resolved_lifecycle_project_id(
         return Err("project_id does not own the resolved workspace/session scope".into());
     }
     if authoritative.is_none() {
-        let workspace = std::fs::canonicalize(workspace)
-            .map_err(|_| "resolved workspace is inaccessible".to_string())?;
-        let declared_root = std::fs::canonicalize(&declared.workspace_root)
-            .map_err(|_| "project workspace is inaccessible".to_string())?;
-        if !workspace.starts_with(&declared_root) {
+        let both = [workspace, &declared.workspace_root].map(std::path::PathBuf::from);
+        let places = ask(both.to_vec(), |folder| folder.canonicalize().ok());
+        let [Some(workspace), Some(declared_root)] = both.map(|folder| places.get(&folder)) else {
+            // Its disk does not answer. The turn waits for that, and is in no project's scope
+            // for as long as nobody can tell.
+            return Ok(None);
+        };
+        let workspace = workspace
+            .as_ref()
+            .ok_or("resolved workspace is inaccessible")?;
+        let declared_root = declared_root
+            .as_ref()
+            .ok_or("project workspace is inaccessible")?;
+        if !workspace.starts_with(declared_root) {
             return Err("project_id does not own the resolved workspace/session scope".into());
         }
     }
@@ -34017,7 +34016,7 @@ esac
 
     fn source_registered_routes() -> std::collections::BTreeSet<String> {
         let source = include_str!("main.rs");
-        let app_router_source = source_section(source, "fn app_router(", "#[tokio::main]");
+        let app_router_source = source_section(source, "fn app_router(", "async fn run()");
         let merge_targets: std::collections::BTreeSet<&str> = app_router_source
             .lines()
             .filter_map(|line| {
@@ -34403,7 +34402,7 @@ esac
     #[test]
     fn router_contract_middleware_and_default_fallback_snapshot_is_explicit() {
         let source = include_str!("main.rs");
-        let builder = source_section(source, "fn app_router(", "#[tokio::main]");
+        let builder = source_section(source, "fn app_router(", "async fn run()");
         let guard = builder
             .find("cross_site_write::refuse_cross_site_writes")
             .expect("browser write guard is mounted");

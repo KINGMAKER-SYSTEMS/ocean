@@ -22,6 +22,7 @@ use std::{
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Utc};
 use ocean_runtime::jobs::{text, wait::Seen};
+use ocean_spawn::folder::look_in_time;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use tokio::{
@@ -90,6 +91,8 @@ impl Commit {
         if name.contains('@') || name.starts_with('-') {
             return name.parse();
         }
+        let there = look_in_time(folder).await;
+        there.map_err(|silent| silent.to_string())?;
         let repo = resolve_workspace_remote(folder.to_owned(), REMOTE_TIMEOUT).await;
         let repo = repo.map_err(|_| {
             "the `origin` of this folder is no repository on GitHub. Name the commit as \

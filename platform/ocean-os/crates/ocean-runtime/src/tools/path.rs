@@ -17,6 +17,17 @@ pub(crate) fn resolve_against_cwd(cwd: Option<&Path>, path: &str) -> PathBuf {
     }
 }
 
+/// [`AgentTool::places`] for a tool that works in `cwd` and gets these paths.
+///
+/// [`AgentTool::places`]: crate::types::AgentTool::places
+pub(crate) fn places<'a>(
+    cwd: Option<&Path>,
+    named: impl IntoIterator<Item = &'a str>,
+) -> Vec<PathBuf> {
+    let named = named.into_iter().map(|path| resolve_against_cwd(cwd, path));
+    cwd.map(Path::to_owned).into_iter().chain(named).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

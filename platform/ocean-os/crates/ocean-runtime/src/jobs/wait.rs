@@ -238,6 +238,7 @@ pub struct Searched {
 }
 
 /// Looks for what a [`Wait`] is about. Nothing here can wait, but the disk.
+#[derive(Clone)]
 pub struct Watch {
     wait: Wait,
     pattern: Option<Regex>,
@@ -263,6 +264,11 @@ impl Watch {
             folder,
             missing: 0,
         })
+    }
+
+    /// The file that a person or a model named, if it is about one. Its disk may not answer.
+    pub fn path(&self) -> Option<&Path> {
+        self.wait.path()
     }
 
     pub fn searched(&self) -> &[Searched] {

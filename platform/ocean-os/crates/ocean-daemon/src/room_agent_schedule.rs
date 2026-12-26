@@ -31,6 +31,7 @@ use ocean_store::ScheduledRoomAgent;
 
 use super::persistent_rooms;
 use super::room_agent_authority::{self, AdmissionTrigger};
+use super::room_resources::FOLDER_DOES_NOT_ANSWER;
 use super::AppState;
 
 /// How often the scheduler looks for a due wake. Shorter than the shortest
@@ -284,7 +285,7 @@ async fn wake(
             "scheduled room-agent turn refused before runtime dispatch");
         // Everything else means that the approval changed under the wake.
         return match code {
-            "workspace_unavailable" => {
+            "workspace_unavailable" | FOLDER_DOES_NOT_ANSWER => {
                 needs_a_person(state, agent, position, now, TickSkip::Refused)
             }
             _ => TickOutcome::Skipped(TickSkip::AgentBusy),

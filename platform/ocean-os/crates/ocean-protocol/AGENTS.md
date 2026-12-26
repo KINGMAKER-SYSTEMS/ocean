@@ -132,6 +132,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   counts as finished for `end_turn`, as cut off for `max_tokens` and as out of steps for
   `max_turn_requests`. Any other reason fails the turn, also one Ocean does not know,
   which is what Grok's guide asks of callers.
+- A native CLI starts through `ocean_spawn::folder::start_in`: the disk with the folder
+  of the turn can stop answering before any start.
 - A native CLI never gets an option that its installed help does not name
   (`ocean_providers::native_cli_abilities`). `--effort` and `--stream-partial-output`
   are left out; without any other the program does not start, since a missing

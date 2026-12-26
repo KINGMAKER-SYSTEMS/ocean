@@ -11,12 +11,14 @@
 //! quotes a value.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use ocean_hooks::HooksConfig;
 use ocean_mcp::McpServerConfig;
+use ocean_spawn::folder::{ask, NoAnswer};
 use serde::{Deserialize, Serialize};
 
 /// The sections of `ocean.toml` that can be used. The default allows nothing,
@@ -398,15 +400,29 @@ pub struct ProjectCompatibility {
     pub sources: Vec<ProjectSource>,
 }
 
+/// Where the folders are without links that trusted projects have as their `root`. `None` is
+/// no folder.
+#[derive(Debug)]
+pub(crate) struct ProjectRoots(HashMap<PathBuf, io::Result<Option<PathBuf>>>);
+
+impl ProjectRoots {
+    /// All at once: every turn reads the settings, also one in another folder, and may not
+    /// wait for one dead disk after the other.
+    pub(crate) fn look_at(roots: Vec<PathBuf>) -> Self {
+        Self(ask(roots, |root: &PathBuf| {
+            let real = root.canonicalize()?;
+            Ok(real.is_dir().then_some(real))
+        }))
+    }
+}
+
 impl ProjectCompatibility {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self, roots: &ProjectRoots) -> Result<()> {
         ensure!(self.root.is_absolute(), "`root` must be absolute");
-        let canonical = self
-            .root
-            .canonicalize()
-            .context("`root` cannot be resolved")?;
+        let real = roots.0.get(&self.root).ok_or(NoAnswer)?;
+        let real = real.as_ref().ok().context("`root` cannot be resolved")?;
         ensure!(
-            self.root.as_os_str() == canonical.as_os_str() && canonical.is_dir(),
+            real.as_ref().map(|real| real.as_os_str()) == Some(self.root.as_os_str()),
             "`root` must be a canonical directory"
         );
         ensure!(!self.sources.is_empty(), "`sources` must not be empty");

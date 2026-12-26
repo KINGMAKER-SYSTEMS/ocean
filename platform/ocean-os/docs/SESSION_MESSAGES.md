@@ -514,7 +514,8 @@ Which one to use:
   itself, and nobody has to wait for it.
 - For a word that a command or a server prints, wait for the `line`. It comes long before
   the command ends, or although it never does.
-- For something that another program makes on this computer, wait for the `file`.
+- For something that another program makes on this computer, wait for the `file`. While its
+  disk does not answer, the wait goes on, and says so if its time ends then.
 - For a server or a deployment to be up, wait for the `url`, with a pattern if the old
   version answers too. Where a line in a log says the same, prefer that: it is seen sooner.
 - After a push, wait for the `checks`.

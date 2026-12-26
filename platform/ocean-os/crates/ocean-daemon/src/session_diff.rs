@@ -15,6 +15,7 @@ use ocean_agent::{FileEdits, SessionWork};
 use ocean_core::private_files::is_private_path;
 use ocean_core::{DiffBase, DiffFile, FileChange, LineCounts, SessionDiff};
 use ocean_runtime::tools::save::is_unfinished;
+use ocean_spawn::folder::read_about;
 use tokio::time::{timeout_at, Instant};
 
 use crate::project_registry::bounded_git_output;
@@ -43,6 +44,7 @@ pub(super) struct Work {
     /// Each file its edit tools wrote.
     edits: BTreeMap<PathBuf, FileEdits>,
     edits_incomplete: bool,
+    silent: usize,
 }
 
 impl Work {
@@ -54,6 +56,7 @@ impl Work {
             created: UNIX_EPOCH + Duration::from_millis(session.created_ms.max(0) as u64),
             edits: session.edits,
             edits_incomplete: session.edits_incomplete,
+            silent: session.silent,
         })
     }
 
@@ -104,9 +107,17 @@ impl Work {
         files: Vec<DiffFile>,
         tracked: HashSet<String>,
     ) -> SessionDiff {
-        tokio::task::spawn_blocking(move || self.selection(&root, files, &tracked))
-            .await
-            .unwrap_or_default()
+        let folder = root.clone();
+        // They can be on other disks.
+        let edited: Vec<_> = self.edits.keys().cloned().collect();
+        let read = read_about(&folder, edited, move || {
+            self.selection(&root, files, &tracked)
+        });
+        read.await.unwrap_or_else(|silent| SessionDiff {
+            root: folder.display().to_string(),
+            notes: vec![format!("Nothing is compared: {silent}.")],
+            ..SessionDiff::default()
+        })
     }
 
     /// Picks what belongs to the session out of the `files` Git lists, and adds
@@ -139,6 +150,13 @@ impl Work {
         let mut notes = Vec::new();
         if self.edits_incomplete {
             notes.push(RECORD_GAP.into());
+        }
+        if self.silent > 0 {
+            notes.push(format!(
+                "Left out: {} edited {} on a disk that does not answer.",
+                self.silent,
+                if self.silent == 1 { "file" } else { "files" }
+            ));
         }
         if files.len() > MAX_FILES {
             notes.push(format!(

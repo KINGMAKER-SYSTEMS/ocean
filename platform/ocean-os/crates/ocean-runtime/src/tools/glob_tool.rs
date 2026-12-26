@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::save::is_unfinished;
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -42,6 +42,10 @@ impl GlobTool {
 
 #[async_trait]
 impl AgentTool for GlobTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        let prefix = args["pattern"].as_str().map(literal_prefix);
+        places(self.cwd.as_deref(), prefix)
+    }
     fn name(&self) -> &str {
         "glob"
     }
@@ -83,6 +87,15 @@ impl AgentTool for GlobTool {
     }
 }
 
+/// The start of a pattern, up to the first folder of which only a pattern is known.
+fn literal_prefix(pattern: &str) -> &str {
+    let Some(wildcard) = pattern.find(['*', '?', '[']) else {
+        return pattern;
+    };
+    let folder = pattern[..wildcard].rfind(std::path::is_separator);
+    &pattern[..folder.map_or(0, |separator| separator + 1)]
+}
+
 // glob::Paths::next can scan an entire non-matching tree without yielding.
 // Walk every entry instead, so cancellation also covers non-matching searches.
 fn expand_pattern(
@@ -114,13 +127,8 @@ fn expand_pattern(
     let normalized_pattern = normalize(std::path::Path::new(match_pattern));
     let matcher = glob::Pattern::new(&normalized_pattern.to_string_lossy())
         .map_err(|e| format!("glob {display_pattern}: {e}"))?;
-    let wildcard = pattern.find(['*', '?', '[']);
-    let prefix_end = wildcard.map(|at| {
-        pattern[..at]
-            .rfind(std::path::is_separator)
-            .map_or(0, |separator| separator + 1)
-    });
-    let prefix = &pattern[..prefix_end.unwrap_or(pattern.len())];
+    let prefix = literal_prefix(pattern);
+    let tail = &pattern[prefix.len()..];
     let mut root = PathBuf::new();
     for component in std::path::Path::new(prefix)
         .components()
@@ -146,12 +154,11 @@ fn expand_pattern(
         root.push(part);
     }
     // glob::glob omits a leading "./" in relative wildcard results.
-    if prefix_end.is_some() {
+    if !tail.is_empty() {
         while let Ok(relative) = root.strip_prefix(".") {
             root = relative.to_path_buf();
         }
     }
-    let tail = &pattern[prefix_end.unwrap_or(pattern.len())..];
     let remaining = std::path::Path::new(tail).components().count();
     let recursive = std::path::Path::new(tail)
         .components()

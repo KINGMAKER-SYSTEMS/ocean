@@ -1,11 +1,20 @@
 //! What looks whether it has happened: at a disk, at an address or at GitHub.
 
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    time::Duration,
+};
 
 use ocean_runtime::jobs::{
     wait::{Page, Searched, Seen, Watch, What},
     Folder, Wait,
 };
+use ocean_spawn::folder::{reach, read_about};
 use tokio::task::spawn_blocking;
 
 use crate::github::checks::{self, Checks, CommitChecks};
@@ -21,8 +30,11 @@ const ASK_EVERY: Duration = match cfg!(test) {
 const LAST_LOOK: Duration = Duration::from_secs(5);
 const LAST_QUESTION: Duration = Duration::from_secs(45);
 
+static WATCHES: AtomicU64 = AtomicU64::new(0);
+
 pub(super) enum Look {
-    Disk(Watch),
+    /// With a number of its own.
+    Disk(Watch, u64),
     Page(Page),
     Checks(CommitChecks),
 }
@@ -42,23 +54,36 @@ impl Look {
                 Self::Checks(CommitChecks::new(checks, commit)?)
             }
             What::Job | What::Line | What::File | What::Time => {
-                Self::Disk(Watch::new(wait.clone(), folder, searched)?)
+                let watch = Watch::new(wait.clone(), folder, searched)?;
+                Self::Disk(watch, WATCHES.fetch_add(1, Relaxed))
             }
         })
     }
 
-    /// Look once. A dead disk only keeps a thread. An error says why nobody can tell now.
+    /// Look once. An error says why nobody can tell now, such as a disk that does not answer.
     pub(super) async fn once(self) -> (Self, Result<Option<Seen>, String>) {
         match self {
-            Self::Disk(mut watch) => {
-                let looked = spawn_blocking(move || {
-                    let seen = watch.look();
-                    (Self::Disk(watch), seen)
-                });
+            Self::Disk(mut watch, number) => {
+                let Some(file) = watch.path().map(Path::to_owned) else {
+                    let looked = spawn_blocking(move || {
+                        let seen = watch.look();
+                        (Self::Disk(watch, number), seen)
+                    });
+                    return match looked.await {
+                        Ok(looked) => looked,
+                        // The daemon ends.
+                        Err(_) => pending().await,
+                    };
+                };
+                let mut looking = watch.clone();
+                let looked = async {
+                    reach(&file).await?;
+                    let look = move || (looking.look(), looking);
+                    read_about(file.parent().unwrap_or(&file), number, look).await
+                };
                 match looked.await {
-                    Ok(looked) => looked,
-                    // The daemon ends.
-                    Err(_) => pending().await,
+                    Ok((seen, watch)) => (Self::Disk(watch, number), seen),
+                    Err(silent) => (Self::Disk(watch, number), Err(silent.to_string())),
                 }
             }
             Self::Page(mut page) => {
@@ -75,7 +100,7 @@ impl Look {
     /// Why it had not happened when somebody last looked, if there is more to say.
     pub(super) fn last(&self) -> &str {
         match self {
-            Self::Disk(_) => "",
+            Self::Disk(..) => "",
             Self::Page(page) => page.last(),
             Self::Checks(checks) => checks.last(),
         }
@@ -83,7 +108,7 @@ impl Look {
 
     pub(super) fn searched(&self) -> &[Searched] {
         match self {
-            Self::Disk(watch) => watch.searched(),
+            Self::Disk(watch, _) => watch.searched(),
             Self::Page(_) | Self::Checks(_) => &[],
         }
     }

@@ -242,7 +242,8 @@ one is lost.
 - `question`: the agent opened a form or a choice and waits for the answer;
 - `silent`: nothing came from the turn for ten minutes, or for thirty while a
   tool is at work, because a long build often prints nothing. It is told once per
-  turn, and not while the turn waits for a permission or an answer.
+  turn, and not while the turn waits for a permission or an answer. A turn whose
+  folder is on a disk that does not answer is silent as well.
   `GET /v1/running` calls the same turn `stuck`. `OCEAN_STUCK_SECONDS` in the
   daemon's environment replaces the ten minutes; with a tool it is three times
   that.
@@ -278,7 +279,11 @@ While the whole file is not TOML, the hooks that were last read from it stay in 
 ## What the program gets
 
 JSON on stdin, and the folder of the turn as its working directory, which
-`CLAUDE_PROJECT_DIR` names as well:
+`CLAUDE_PROJECT_DIR` names as well. When the folder is gone, or its disk says nothing for
+ten seconds, the program runs without it, in the folder of the daemon. Its time limit only
+counts from its start. While the disk does not answer, nobody can tell whether the folder
+is a link into one of the `projects` of an entry; then an entry with
+`on_failure = "block"` runs, and any other only if the path itself says so:
 
 ```json
 {

@@ -23,7 +23,6 @@ impl Agent {
             session_id: SessionId::new_v4(),
             client: Some("tui".into()),
             root: Some(folder.into()),
-            disk: runtime.git_projects.clone(),
         };
         Self(store.local_tools(reach, chat))
     }
@@ -220,7 +219,6 @@ async fn nobody_holds_the_notes_while_a_disk_does_not_answer() {
         session_id: SessionId::new_v4(),
         client: Some("tui".into()),
         root: Some(folder.to_string()),
-        disk: runtime.git_projects.clone(),
     };
     let first = tell(store, reach, &chat, "Where is the parser?");
     let first = on_a_dead_disk(runtime, "/dying-tell", first).await.unwrap();

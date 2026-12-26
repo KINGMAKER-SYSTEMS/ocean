@@ -1,10 +1,11 @@
 //! What taking back some turns will write, decided without writing anything.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ocean_agent_sdk::undo::{LeftAlone, PlannedFile, UndoAction, UndoPlan};
+use ocean_spawn::folder::{look_in_time, read_about, NoAnswer};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -44,6 +45,12 @@ pub enum Refusal {
     Off,
     #[error(transparent)]
     Store(#[from] UndoError),
+}
+
+impl From<NoAnswer> for Refusal {
+    fn from(silent: NoAnswer) -> Self {
+        Self::Store(silent.into())
+    }
 }
 
 impl From<std::io::Error> for Refusal {
@@ -118,7 +125,7 @@ impl UndoStore {
         if history.iter().any(|(call, _)| call.record.folder != root) {
             return Err(Refusal::SeveralFolders);
         }
-        if !root.is_dir() {
+        if look_in_time(&root).await?.is_none() {
             return Err(Refusal::FolderGone);
         }
         let folder = Arc::new(self.folder(&root).await?);
@@ -152,13 +159,19 @@ impl UndoStore {
                 .into(),
         );
 
+        let missing = touched.keys().filter(|path| !files.contains_key(*path));
+        let missing: Vec<_> = missing.cloned().collect();
+        let at = root.clone();
+        let places = read_about(&root, session, move || {
+            let look = |path: String| (path.clone(), place(&at, &path));
+            missing.into_iter().map(look).collect()
+        });
+        let mut places: HashMap<String, Place> = places.await?;
+
         let mut steps = Vec::new();
         for (path, file) in touched {
             let now = files.get(&path).cloned();
-            let place = match now {
-                Some(_) => Place::Free,
-                None => place(&root, &path),
-            };
+            let place = places.remove(&path).unwrap_or(Place::Free);
             let hidden = matches!(place, Place::Hidden);
             if now == file.changes[0].before && !hidden {
                 continue;
@@ -188,7 +201,12 @@ impl UndoStore {
                 }),
             }
         }
-        let steps = make_room(&root, steps, &mut left_alone);
+        let at = root.clone();
+        let steps = read_about(&root, session, move || {
+            let steps = make_room(&at, steps, &mut left_alone);
+            (steps, left_alone)
+        });
+        let (steps, mut left_alone) = steps.await?;
         if steps.iter().any(|step| step.now.is_none()) {
             stays.push("Deleted files come back with the usual permissions.".into());
         }

@@ -36,6 +36,7 @@ use ocean_runtime::{
     BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
     SessionContext, SharedTool,
 };
+use ocean_spawn::folder::look_in_time;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 /// The stored session record, re-exported so callers of
@@ -72,6 +73,7 @@ mod durable;
 pub use device_tool::DeviceToolHandle;
 pub use durable::replace as replace_file;
 mod folder_rules;
+mod folder_wait;
 mod git_project;
 pub use git_project::ProjectIndex;
 mod failover;
@@ -111,9 +113,9 @@ mod oauth_refresh;
 pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 pub use oauth_refresh::{ensure_login_fresh, finish_login_renewals};
 mod project;
-#[cfg(any(test, feature = "test-observe"))]
-pub use git_project::dead_disk;
 pub use git_project::{Folder, FolderError};
+#[cfg(any(test, feature = "test-observe"))]
+pub use ocean_spawn::folder::dead_disk;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
 mod room_mail;
@@ -1904,8 +1906,16 @@ impl AgentRuntime {
         }
 
         let is_new = control.goes_on_after.is_none();
-        let opened = match &hooks {
-            Some(hooks) => {
+        let hooks_look = hooks.as_ref().is_some_and(|hooks| hooks.look_at_messages());
+        if !hooks_look {
+            // Also when the turn ends while it waits for its disk.
+            control.unsaved.may_go_to_models(control.local_only);
+        }
+        // The hooks run in the folder as well.
+        let there = folder_wait::wait_for_folder(&req.cwd, &control).await;
+        let opened = match (&hooks, there) {
+            (_, Err(stopped)) => Err(stopped.into()),
+            (Some(hooks), Ok(())) => {
                 let model = &effective.model;
                 hooks.runs_on(&model.id);
                 let source = source.filter(|_| is_new);
@@ -1914,7 +1924,7 @@ impl AgentRuntime {
                 let outside = (model.api == "native-cli").then_some(model.provider.as_str());
                 hooks.open_turn(source, prompt, outside).await
             }
-            None => Ok(()),
+            (None, Ok(())) => Ok(()),
         };
         if opened.is_ok() {
             self.turn_hooks.started(lease.id);
@@ -2143,11 +2153,12 @@ impl AgentRuntime {
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
-        self.wait_for_folder(&req.cwd, &control).await?;
         if let Some(hooks) = &control.hooks {
             hooks.runs_on(&snapshot.model.id);
         }
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
+        // The answer to that question can take as long as a person does.
+        folder_wait::wait_for_folder(&req.cwd, &control).await?;
         #[cfg(test)]
         self.test_dispatch_attempts
             .lock()
@@ -2370,9 +2381,17 @@ impl AgentRuntime {
     }
 
     /// What a session did to its folder, as far as its record tells.
-    pub fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
-        session::load_resumable(&self.config_dir, id)
-            .map(|session| session.map(|session| SessionWork::of(&session)))
+    pub async fn session_work(&self, id: SessionId) -> anyhow::Result<Option<SessionWork>> {
+        let config_dir = self.config_dir.clone();
+        let load = move || session::load_resumable(&config_dir, id);
+        let Some(session) = tokio::task::spawn_blocking(load).await?? else {
+            return Ok(None);
+        };
+        if let Some(folder) = SessionWork::folder_of(&session) {
+            look_in_time(folder).await?;
+        }
+        let work = tokio::task::spawn_blocking(move || SessionWork::of(&session));
+        Ok(Some(work.await??))
     }
 
     /// Read the persisted model/provider and explicit-pin provenance in one
@@ -3662,7 +3681,6 @@ impl AgentRuntime {
             session_id,
             client: req.client_type.clone(),
             root: session.workspace_root.clone(),
-            disk: self.git_projects.clone(),
         };
         let note_hint = match (&saved_notes, &self.memory_factory) {
             (Some(reach), Some(store))
@@ -5667,12 +5685,17 @@ impl PromptControl {
 
     /// Whether this turn's agent may see the files of the project without a call. What
     /// a Room may see is for its own tools to say, and a hook decides call by call.
-    fn may_read_the_project(&self) -> bool {
-        let hooks = self.hooks.as_ref();
-        self.has_read()
-            && !hooks.is_some_and(|hooks| hooks.check_reads())
-            && self.authorized_capabilities.is_none()
-            && !matches!(self.memory, PromptMemory::Room(_))
+    async fn may_read_the_project(&self) -> bool {
+        if !self.has_read()
+            || self.authorized_capabilities.is_some()
+            || matches!(self.memory, PromptMemory::Room(_))
+        {
+            return false;
+        }
+        match &self.hooks {
+            Some(hooks) => !hooks.check_reads().await,
+            None => true,
+        }
     }
 
     /// Whether this turn is about the operator's work and not a Room's.
@@ -6844,6 +6867,8 @@ mod tests {
     mod device_tool;
     mod failover;
     mod folder_rules;
+    #[cfg(unix)]
+    mod folder_wait;
     mod git_projects;
     mod helper_tools;
     #[cfg(unix)]

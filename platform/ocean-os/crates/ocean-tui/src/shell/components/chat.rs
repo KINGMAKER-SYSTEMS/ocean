@@ -5589,12 +5589,15 @@ impl Component for ChatComponent {
                         .as_deref()
                         .map(|bucket| format!(", ahead: {bucket}"))
                         .unwrap_or_default();
-                    self.waiting_status = Some(match phase.as_str() {
-                        "folder" => {
-                            format!("the disk with this folder does not answer ({elapsed_s}s)")
-                        }
-                        _ => format!("waiting for local model ({phase}, {elapsed_s}s{ahead})"),
-                    });
+                    self.waiting_status = match phase.as_str() {
+                        "over" => None,
+                        "folder" => Some(format!(
+                            "the disk with this folder does not answer ({elapsed_s}s)"
+                        )),
+                        _ => Some(format!(
+                            "waiting for local model ({phase}, {elapsed_s}s{ahead})"
+                        )),
+                    };
                 }
                 AgentTurnEvent::AssistantTextDelta { delta, .. } => {
                     // Progress: whatever we were retrying or queued for went through.
@@ -9832,6 +9835,9 @@ mod tests {
             chat.activity(),
             Some("the disk with this folder does not answer (19s)")
         );
+        // The model can think for a long time before it says anything.
+        chat.update(&provider_waiting("over", 21, None));
+        assert_eq!(chat.activity(), Some("working"));
     }
 
     #[test]

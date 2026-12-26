@@ -14,6 +14,8 @@ ocean-runtime = { path = "../ocean-runtime" }
 # Shared content model. A tool result's `content` is `Vec<Content>`, so the MCP
 # client builds `Content::Image` blocks for non-text MCP results directly.
 ocean-protocol = { path = "../ocean-protocol" }
+# Starts the servers of a project in its folder.
+ocean-spawn = { path = "../ocean-spawn" }
 # The local port a browser returns to after a sign-in, and PKCE.
 ocean-oauth.workspace = true
 # Keeps a file with logins private and whole.

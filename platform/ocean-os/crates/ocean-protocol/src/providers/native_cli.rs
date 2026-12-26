@@ -18,6 +18,7 @@ use futures::StreamExt;
 use ocean_providers::{
     native_cli_abilities, native_cli_version, split_antigravity_effort, NativeAbilities,
 };
+use ocean_spawn::folder::{look_in_time, start_in};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -894,6 +895,15 @@ pub async fn stream(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<AssistantMessageEventStream> {
+    if let Some(cwd) = options.native_cli_cwd.as_ref().filter(|p| p.is_absolute()) {
+        let there = look_in_time(cwd).await;
+        if there
+            .map_err(|silent| Error::Other(silent.to_string()))?
+            .is_none()
+        {
+            return Err(Error::Other("the folder of the turn is gone".into()));
+        }
+    }
     stream_with_executable(model, context, options, installed)
 }
 
@@ -916,7 +926,7 @@ fn stream_with_executable(
     let cwd = options
         .native_cli_cwd
         .as_ref()
-        .filter(|p| p.is_absolute() && p.is_dir())
+        .filter(|p| p.is_absolute())
         .ok_or_else(|| Error::Other("native CLI requires an absolute turn cwd".into()))?;
     let program = installed(&model.provider)?;
     let conversation = options
@@ -1070,7 +1080,6 @@ fn start(
                 .into_iter()
                 .flatten(),
         )
-        .current_dir(cwd)
         .stdin(if antigravity || model.provider == "cursor" {
             Stdio::piped()
         } else {
@@ -1081,7 +1090,7 @@ fn start(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let model = model.clone();
+    let (model, cwd) = (model.clone(), cwd.to_owned());
     let cancel = options.cancel.clone().unwrap_or_default();
     let limit = options.native_cli_steps;
     log.begin(run);
@@ -1089,8 +1098,17 @@ fn start(
         yield AssistantMessageEvent::Start;
         yield AssistantMessageEvent::NativeRun;
         if cancel.is_cancelled() { Err(Error::Cancelled)?; }
-        let mut child = cmd.spawn().map_err(|_| Error::Other("native CLI launch failed".into()))?;
-        let _group = ProcessGroup(child.id());
+        let launch = start_in(&cwd, cmd, |cmd| {
+            let child = cmd.spawn()?;
+            let group = ProcessGroup(child.id());
+            Ok((child, group))
+        });
+        let (mut child, _group) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            launched = launch => launched
+                .map_err(|error| Error::Other(format!("native CLI launch failed: {error}"))),
+        }?;
         // Bounded diagnostic head; the rest is drained so the child never blocks on a full pipe.
         let mut stderr = Stderr::spawn(child.stderr.take().expect("piped stderr"));
         let _prompt_file = prompt_file; // keep private input alive through execution
@@ -1241,6 +1259,7 @@ mod tests {
     use super::*;
 
     mod conversation;
+    mod folder;
     mod probes;
     mod step_limit;
     mod what_is_sent;

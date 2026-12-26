@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use ocean_spawn::{Group, Purpose};
+use ocean_spawn::{folder::start_in, Group, Purpose};
 
 use super::{guarded, read_capped, shell_command, MAX_CAPTURE_BYTES};
 use crate::tools::delete_guard::Launch;
@@ -124,14 +124,15 @@ async fn ask_login_shell(
     };
     let script = format!("{} && {}", answer(r"\builtin"), answer("command builtin"));
     let mut command = guarded(shell_command(script, Purpose::Probe), launch);
-    if let Some(folder) = folder {
-        command.current_dir(folder);
-    }
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());
 
-    let Ok((mut child, mut process_tree)) = Group::start(&mut command) else {
+    let started = match folder {
+        Some(folder) => start_in(folder, command, Group::start).await,
+        None => Group::start(&mut command),
+    };
+    let Ok((mut child, mut process_tree)) = started else {
         return Ok(None);
     };
     let Some(stdout) = child.stdout.take() else {

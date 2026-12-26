@@ -21,6 +21,7 @@ use axum::{
     Extension,
 };
 use moka::future::Cache;
+use ocean_spawn::folder::{look_in_time, NoAnswer};
 use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,7 +31,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::AppState;
+use crate::{room_resources::FOLDER_DOES_NOT_ANSWER, AppState};
 
 pub(crate) mod checks;
 mod gh;
@@ -273,6 +274,7 @@ async fn resolve_workspace_remote(
 }
 
 async fn git_prints(root: &FsPath, args: &[&str], limit: Duration) -> Result<String, ApiError> {
+    look_in_time(root).await.map_err(ApiError::no_answer)?;
     let child = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -589,6 +591,14 @@ impl ApiError {
 
     fn not_found() -> Self {
         Self::local(StatusCode::NOT_FOUND, "not_found", "Project not found")
+    }
+
+    fn no_answer(_: NoAnswer) -> Self {
+        Self::local(
+            StatusCode::SERVICE_UNAVAILABLE,
+            FOLDER_DOES_NOT_ANSWER,
+            "The disk with the project does not answer",
+        )
     }
 
     fn no_origin() -> Self {

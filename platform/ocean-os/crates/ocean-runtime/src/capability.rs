@@ -960,6 +960,9 @@ impl SpillingTool {
 
 #[async_trait]
 impl AgentTool for SpillingTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        self.inner.places(args)
+    }
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
         self.inner.execute_timeout(args)
     }

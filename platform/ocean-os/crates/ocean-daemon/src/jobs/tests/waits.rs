@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use axum::{routing::get, Router};
+use ocean_agent::dead_disk::DeadDisk;
 use tokio::net::TcpListener;
 
 use super::*;
@@ -101,6 +102,30 @@ async fn a_file_that_appears_wakes_the_chat_once() {
     assert_eq!(fixture.told().await, None);
     let (_, running) = fixture.request("GET", "/v1/running", Value::Null).await;
     assert_eq!(running["waits"], json!([]));
+}
+
+/// The disk of the file stops answering before the call, and again during the wait.
+#[tokio::test]
+async fn a_wait_goes_on_when_its_disk_answers_again() {
+    let fixture = Fixture::new().await;
+    let turn = fixture.own_turn();
+    let folder = fixture.dir.path().join("wait-silent");
+    std::fs::create_dir(&folder).unwrap();
+    let args = json!({"what": "file", "target": "wait-silent/done"});
+    let silence = DeadDisk::with("/wait-silent");
+    let refused = fixture.wait(&turn, args.clone()).await.unwrap_err();
+    assert!(refused.contains("does not answer"), "{refused}");
+    drop(silence);
+
+    let number = fixture.waits(&turn, args).await;
+    let silence = DeadDisk::with("/wait-silent");
+    fixture.write("wait-silent/done", "yes");
+    sleep(Duration::from_millis(2_500)).await;
+    assert!(silence.looks().0 > 0);
+    assert!(!fixture.is_due().await);
+    drop(silence);
+    assert_eq!(fixture.ended(number).await.state, JobState::Ended);
+    assert!(fixture.told().await.unwrap().contains("the file is there"));
 }
 
 #[tokio::test]

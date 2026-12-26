@@ -10,6 +10,7 @@ use axum::{
     Json,
 };
 use ocean_dap::{Client, Error, Output};
+use ocean_spawn::folder::{look_in_time, start_in};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::{
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     room_agent_authority::{operator, ApiError, MapOnly},
+    room_resources::FOLDER_DOES_NOT_ANSWER,
     AppState,
 };
 
@@ -194,10 +196,12 @@ async fn run(profile: &Profile, cancel: CancellationToken) -> SessionResult {
     if cancel.is_cancelled() {
         return ApiError::service_unavailable("debug_canceled").response();
     }
+    if look_in_time(&profile.cwd).await.is_err() {
+        return ApiError::service_unavailable(FOLDER_DOES_NOT_ANSWER).response();
+    }
     let mut command = Command::new(&profile.executable);
     command
         .args(&profile.args)
-        .current_dir(&profile.cwd)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -205,8 +209,9 @@ async fn run(profile: &Profile, cancel: CancellationToken) -> SessionResult {
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let Ok(mut child) = command.spawn() else {
-        return ApiError::service_unavailable("debug_adapter_unavailable").response();
+    let mut child = match start_in(&profile.cwd, command, Command::spawn).await {
+        Ok(child) => child,
+        Err(_) => return ApiError::service_unavailable("debug_adapter_unavailable").response(),
     };
     let mut stderr = child.stderr.take().expect("piped stderr");
     let mut client = Client::new(
