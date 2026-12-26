@@ -376,7 +376,11 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         ("dead/work", "grep", json!({"pattern": "main"})),
         ("dead/work", "bash", json!({"command": "echo hello"})),
         ("dead/work", "write", json!({"path": "new", "content": "x"})),
-        ("dead/work", "lsp", json!({"action": "status"})),
+        (
+            "dead/work",
+            "lsp",
+            json!({"action": "diagnostics", "file": "src/lib.rs"}),
+        ),
         ("healthy", "ls", json!({ "path": lab.at("dead") })),
         (
             "healthy",
