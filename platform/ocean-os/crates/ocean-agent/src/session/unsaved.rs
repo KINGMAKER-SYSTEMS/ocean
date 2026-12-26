@@ -129,6 +129,9 @@ impl Reply {
     /// has no thinking, because its signature is missing, and no tool call, because
     /// nothing answered it.
     fn into_row(self, native_run: Option<Box<NativeRun>>) -> Option<Message> {
+        let model = self.model?;
+        // The turn may have gone on with another model after a program refused it.
+        let native_run = native_run.filter(|_| model.api == "native-cli");
         let text = [&self.text, &self.before]
             .map(|text| text.trim())
             .into_iter()
@@ -142,7 +145,6 @@ impl Reply {
             None if native_run.as_ref()?.steps.is_empty() => return None,
             None => CUT_OFF.into(),
         };
-        let model = self.model?;
         Some(Message::Assistant(AssistantMessage {
             content: vec![Content::text(text)],
             api: model.api,

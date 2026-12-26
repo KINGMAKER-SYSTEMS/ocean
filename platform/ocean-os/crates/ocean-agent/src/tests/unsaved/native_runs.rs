@@ -184,6 +184,30 @@ async fn a_run_that_fails_after_a_word_and_no_step_says_why() {
     assert_eq!((run.end, run.exit_code), (NativeRunEnd::Failed, Some(3)));
 }
 
+/// The program refused the turn, and another model took it over.
+#[tokio::test]
+async fn a_cut_off_reply_has_only_the_record_of_its_own_program() {
+    let chat = native(vec![]);
+    assert!(chat.say("go").await.ok);
+    let mut model = chat.runtime.state.read().unwrap().model.clone();
+    for (api, has_record) in [("native-cli", true), ("openai-completions", false)] {
+        let unsaved = session::UnsavedTurn::default();
+        unsaved.native_run().begin(begun());
+        unsaved.round_starts(&model);
+        model.api = api.into();
+        unsaved.round_starts(&model);
+        unsaved.shows("half");
+        let mut session = chat.session();
+        session.keep_unsaved(unsaved.take());
+        let Some(Message::Assistant(answer)) = session.messages.last() else {
+            panic!("no reply");
+        };
+        let text = format!("half\n\n{CUT_OFF}");
+        assert_eq!(answer.content, [Content::text(text)]);
+        assert_eq!(answer.native_run.is_some(), has_record, "{api}");
+    }
+}
+
 #[tokio::test]
 async fn a_stopped_run_keeps_its_steps_and_is_not_finished() {
     let mut events = three_steps();

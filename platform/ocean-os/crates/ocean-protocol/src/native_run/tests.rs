@@ -143,6 +143,21 @@ fn files_below_a_folder_with_a_random_name_keep_their_names() {
     assert!(!told.contains("sk-"), "{told}");
 }
 
+/// They can look the same once a part of them is hidden.
+#[test]
+fn two_commands_with_a_hidden_part_are_both_told() {
+    let command = |name: &str| json!({"command": format!("rm /work/3f9a1c7e5b2d8046/{name}.rs")});
+    let run = run(&[
+        ("shell", command("one")),
+        ("shell", command("two")),
+        ("shell", json!({"command": "ls"})),
+        ("shell", json!({"command": "ls"})),
+    ]);
+    let told = run.told().unwrap();
+    assert_eq!(told.matches("- shell: rm [redacted]").count(), 2, "{told}");
+    assert_eq!(told.matches("- shell: ls").count(), 1, "{told}");
+}
+
 #[test]
 fn a_model_reads_which_files_were_changed_and_which_commands_ran() {
     let log = log();

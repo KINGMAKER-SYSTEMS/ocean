@@ -14,7 +14,7 @@ use std::{
 };
 
 use futures::StreamExt;
-use ocean_core::redact::{redact, redact_provider_text};
+use ocean_core::redact::{redact, redact_provider_text, MARK};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -138,8 +138,9 @@ impl NativeRun {
         let mut is_full = false;
         let mut earlier = self.earlier_steps;
         for (about, step) in self.steps.iter().rev().filter_map(NativeStep::effect) {
-            // The newest state of a file or a command is the one that counts.
-            if !told.insert(about) {
+            // The newest state of a file or a command is the one that counts. Two that hide
+            // something can be different ones that look the same.
+            if !told.insert(about) && !about.contains(MARK) {
                 continue;
             }
             let line = format!("- {}: {about}{}", step.tool, step.state.told());
