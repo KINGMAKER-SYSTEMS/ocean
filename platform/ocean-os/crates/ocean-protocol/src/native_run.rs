@@ -14,7 +14,7 @@ use std::{
 };
 
 use futures::StreamExt;
-use ocean_core::redact::redact_provider_text;
+use ocean_core::redact::{redact, redact_provider_text};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -392,8 +392,12 @@ fn main_argument(arguments: &Value) -> Option<(String, Value)> {
         .iter()
         .find_map(|known| given.iter().find(|(name, _)| plain(name) == *known))
         .or(given.first())?;
-    // A key that is cut in two would not be found any more.
-    let value = redact_provider_text(value, &[]);
+    // A key that is cut in two would not be found any more. In a path, a long part that
+    // looks random is the name of a folder, and without it nobody knows which file it is.
+    let value = match FILES.contains(&&*plain(name)) {
+        true => redact(value, &[]),
+        false => redact_provider_text(value, &[]),
+    };
     let line = value.split_whitespace().collect::<Vec<_>>().join(" ");
     let line: String = line.chars().take(ARGUMENT_CHARS).collect();
     Some((name.to_string(), line.into()))

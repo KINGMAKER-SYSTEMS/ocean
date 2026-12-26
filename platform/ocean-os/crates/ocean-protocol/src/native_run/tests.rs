@@ -126,6 +126,23 @@ fn no_key_reaches_the_record() {
     assert_eq!(long.chars().count(), 2_000);
 }
 
+/// A build or cache folder is often named by a hash.
+#[test]
+fn files_below_a_folder_with_a_random_name_keep_their_names() {
+    let path = |name: &str| format!("/work/3f9a1c7e5b2d8046/src/{name}");
+    let key = format!("sk-{}", "fixture0123456789abcdef");
+    let run = run(&[
+        ("write", json!({"path": path("one.rs")})),
+        ("write", json!({"path": path("two.rs")})),
+        ("write", json!({"path": path(&key)})),
+    ]);
+    let told = run.told().unwrap();
+    for name in ["one.rs", "two.rs", "[redacted]"] {
+        assert!(told.contains(&format!("- write: {}", path(name))), "{told}");
+    }
+    assert!(!told.contains("sk-"), "{told}");
+}
+
 #[test]
 fn a_model_reads_which_files_were_changed_and_which_commands_ran() {
     let log = log();
