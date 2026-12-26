@@ -1,4 +1,4 @@
-//! The commands that go on in the background: those of the open chat in one line each
+//! The commands that go on in the background, and what chats wait for: those of the open chat in one line each
 //! below it, and those of all chats among the running work of the Island.
 //! `Daemon::fetch_attention` keeps the list. The door for connected devices lets none of
 //! this through, so there the list stays empty.
@@ -24,21 +24,46 @@ pub struct Job {
     /// Otherwise a turn still waits for it and shows it.
     background: bool,
     started_ms: i64,
+    /// Set when it is no command: the chat waits for something.
+    wait: Option<Wait>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct Wait {
+    until_ms: i64,
 }
 
 impl Job {
     /// When it began, as the times of requests are written.
     pub(crate) fn since(&self) -> String {
-        DateTime::from_timestamp_millis(self.started_ms)
-            .unwrap_or_default()
-            .to_rfc3339()
+        wire_time(self.started_ms)
     }
 
-    /// The time of day when it began. Ocean ends a command after some hours.
+    /// When it began and, of a wait, when it ends at the latest, in the time of the
+    /// viewer. The day is only there if the wait ends on another one.
     fn time(&self) -> String {
-        let at = viewer_time(&self.since());
-        at.map_or_else(String::new, |at| at.format("%H:%M").to_string())
+        let Some(began) = viewer_time(&self.since()) else {
+            return String::new();
+        };
+        let mut time = format!("since {}", began.format("%H:%M"));
+        let until = self.wait.as_ref().map(|wait| wire_time(wait.until_ms));
+        if let Some(until) = until.and_then(|until| viewer_time(&until)) {
+            let is_same_day = until.date() == began.date();
+            let format = if is_same_day {
+                "%H:%M"
+            } else {
+                "%b %-d, %H:%M"
+            };
+            time.push_str(&format!(", until {}", until.format(format)));
+        }
+        time
     }
+}
+
+fn wire_time(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .to_rfc3339()
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +162,7 @@ pub fn BackgroundCommands(daemon: Daemon) -> impl IntoView {
                         <span class="helpers__title" title=job.command.clone()>
                             {job.command.clone()}
                         </span>
-                        <span class="helpers__doing">"· since " {job.time()}</span>
+                        <span class="helpers__doing">"· " {job.time()}</span>
                         <button
                             type="button"
                             aria-label="Stop this command"
@@ -181,7 +206,15 @@ pub(crate) mod tests {
         assert_eq!(numbers(&of_chat(&jobs, Some("c1"))), [4]);
         assert!(of_chat(&jobs, None).is_empty());
         assert!(jobs[0].since().starts_with("2026-12-24T"));
-        assert_eq!(jobs[0].time(), "10:02");
+        assert_eq!(jobs[0].time(), "since 10:02");
+        let waits = |hours: i64| {
+            let mut wait = job(5, "c1", "running", true);
+            let until = wait["started_ms"].as_i64().unwrap() + hours * 3_600_000;
+            wait["wait"] = json!({ "what": "time", "until_ms": until });
+            listed(&json!({ "jobs": [wait] }).to_string()).unwrap()[0].time()
+        };
+        assert_eq!(waits(1), "since 10:02, until 11:02");
+        assert_eq!(waits(24), "since 10:02, until Dec 25, 10:02");
         assert!(listed(r#"{"error":"not_for_devices"}"#).is_none());
     }
 
