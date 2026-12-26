@@ -7,3 +7,5 @@ events.md merge=union
 
 # Compiled into the prompt byte for byte, so every checkout needs the same bytes.
 crates/ocean-core/src/clients/*.md text eol=lf
+# The agents that Ocean brings along are compiled in too, and known by their hashes.
+crates/ocean-agent/agents/** text eol=lf

@@ -80,6 +80,15 @@ class ArchiveTest(unittest.TestCase):
         self.save()
         self.refuses('a decision_token would be left')
 
+    def test_a_text_that_only_names_the_field_is_kept(self):
+        run = self.saved['runs']['run-completed']
+        run.update(task='Review how decision_token is checked', output='{"decision_token": "..."}')
+        self.save()
+        self.assertEqual(self.archive().returncode, 0)
+        kept = json.loads(self.folder.joinpath('runs-archive.json').read_text())['runs']['run-completed']
+        self.assertEqual((kept['task'], kept['output']), (run['task'], run['output']))
+        self.assertNotIn('decision_token', kept)
+
     def test_what_is_not_the_file_of_the_plugin_is_refused(self):
         self.refuses('there is no runs.json')
         for text in ['[]', '{"runs": {"one": "token-1"}}', '{"runs": "token-1', '{}']:

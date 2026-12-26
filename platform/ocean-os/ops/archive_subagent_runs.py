@@ -57,10 +57,12 @@ def archived(saved):
 def check(path, saved, taken):
     """That the file `path` has every run of `saved` and none of the secrets `taken`."""
     text = path.read_text(encoding='utf-8')
-    runs = json.loads(text)['runs']
+    archive, left = json.loads(text), []
+    runs = archive['runs']
     if len(runs) != len(saved['runs']) or runs.keys() != saved['runs'].keys():
         raise Refused('the archive does not have as many runs as runs.json')
-    if SECRET in text or any(secret in text for secret in taken if isinstance(secret, str) and secret):
+    take_secrets(archive, left)
+    if left or any(secret in text for secret in taken if isinstance(secret, str) and secret):
         raise Refused('a decision_token would be left in the archive')
 
 

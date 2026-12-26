@@ -1520,8 +1520,15 @@ the chat by itself, except in Zed, where the result comes with your next message
 Every Ocean has two agents for this: `researcher` finds things out, and `reviewer` looks for
 mistakes in a change or a plan. The daemon puts them into the agents folder when it starts and
 keeps them up to date until you change them. What you change or delete stays so;
-`ocean agents install` brings back what you have deleted. An agent of your own can be a
-helper too:
+`ocean agents install` brings back what you have deleted.
+
+They can also work in rooms. A room approves an agent's folder as it is, and an update of
+Ocean can change these two. The agent then stops in the room until you approve it again:
+in the web app with **What changed** and **Approve again**, or with
+`POST /v1/rooms/agents/{package_id}/renewal`. Both can do all its rooms at once. To avoid
+that, copy the folder under a name of your own, which no update changes, and add that agent.
+
+An agent of your own can be a helper too:
 
 ```toml
 # <agents root>/reader/agent.toml

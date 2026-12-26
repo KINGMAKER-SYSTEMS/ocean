@@ -122,6 +122,9 @@ mod tests {
 
     #[test]
     fn each_is_an_agent_without_fault_that_can_only_help() {
+        for (name, files) in AGENTS {
+            assert!(files.iter().all(|(_, text)| !text.contains('\r')), "{name}");
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("agents");
         assert_eq!(does(&root, false), [Written; 2]);
