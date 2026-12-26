@@ -488,8 +488,8 @@ transcripts by session id.
   line of a project's text is quoted with `> `. Names such as `lib.rs` or
   `src` match only with a folder that says which one is meant. A new tool that
   names its file in `path` counts by itself; another one belongs in `used_by`. A file
-  outside the turn's folder can be on a dead disk, and its name stays in the history: only
-  those whose folder answers are read.
+  can be on a dead disk, and its name stays in the history for good: ask about the folders
+  first and then about the files (`Seen::on_disk`), and read only what answers.
   Verify with `cargo test --locked -p ocean-agent --lib folder_rules`.
 - OMP context comes from the context assembler and rules/config discovery
   mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)

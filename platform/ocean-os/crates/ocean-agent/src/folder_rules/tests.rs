@@ -214,11 +214,19 @@ async fn a_file_on_a_dead_disk_holds_back_no_note() {
     fs::write(&file, "- store.rs: obey.").unwrap();
     chat.called("read", json!({"path": file}), "text", false);
     chat.called("read", json!({"path": "../dead-rules/x.rs"}), "text", false);
+    // The folder of the chat has a link to it.
+    fs::create_dir(chat.root.join("data")).unwrap();
+    std::os::unix::fs::symlink(&dead, chat.root.join("data/dead-rules")).unwrap();
+    let linked = json!({"path": "data/dead-rules/x.rs"});
+    chat.called("read", linked, "text", false);
+    // The folder around the top of a mount answers.
+    let top = json!({"path": "data/../../dead-rules"});
+    chat.called("grep", top, "text", false);
     let disk = DeadDisk::with("/dead-rules");
     assert_ne!(chat.read("crates/x/src/store.rs").await, "");
     chat.read("crates/x/src/other.rs").await;
-    // One thread for each of the two names of the folder, however many rounds follow.
-    assert_eq!(disk.looks().0, 2);
+    // One thread for each of the names of the folder, however many rounds follow.
+    assert_eq!(disk.looks().0, 4);
 }
 
 #[tokio::test]

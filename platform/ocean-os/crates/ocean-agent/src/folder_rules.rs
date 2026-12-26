@@ -19,7 +19,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::future::join_all;
 use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
     Match,
@@ -27,7 +26,7 @@ use ignore::{
 use ocean_core::SessionToolContext;
 use ocean_protocol::{Content, Message, RUNTIME_NOTE_PREFIX};
 use ocean_runtime::round_listener::RoundListener;
-use ocean_spawn::folder::{look_in_time, read_in};
+use ocean_spawn::folder::{ask, read_in};
 
 use crate::{
     config::ProjectCompatibility,
@@ -86,9 +85,7 @@ impl FolderRules {
 #[async_trait]
 impl RoundListener for FolderRules {
     async fn note(&self, history: &[Message]) -> Option<String> {
-        let mut seen = Seen::in_history(history, &self.cwd);
-        seen.forget_silent_disks(&self.cwd).await;
-        let rules = self.clone();
+        let (rules, seen) = (self.clone(), Seen::in_history(history, &self.cwd));
         read_in(&self.cwd, move || rules.note_after(&seen))
             .await
             .ok()?
@@ -135,22 +132,26 @@ impl Seen {
         Self { files, lines }
     }
 
-    /// A file that was used can be on another disk, and stays in the history when that does
-    /// not answer any more.
-    async fn forget_silent_disks(&mut self, cwd: &Path) {
-        let is_elsewhere = |file: &&PathBuf| {
-            let inside = file.strip_prefix(cwd).ok();
-            inside.is_none_or(|rest| rest.components().any(|part| part == Component::ParentDir))
+    /// The files that are there, without links, the latest first. One that was used stays in
+    /// the history also when its disk does not answer any more. The folders come first, so
+    /// that all that was used in one costs a single thread.
+    fn on_disk(&self) -> Vec<PathBuf> {
+        let ask_all = |paths: HashSet<PathBuf>, is_right: fn(&Path) -> bool| {
+            let look = move |path: &PathBuf| path.canonicalize().ok().filter(|it| is_right(it));
+            ask(paths.into_iter().collect(), look)
         };
-        let elsewhere = self.files.iter().filter(is_elsewhere);
-        let folders: HashSet<_> = elsewhere.filter_map(|file| file.parent()).collect();
-        let looks = folders.into_iter().map(|folder| async move {
-            let look = look_in_time(folder).await;
-            look.is_err().then(|| folder.to_owned())
-        });
-        let silent: HashSet<_> = join_all(looks).await.into_iter().flatten().collect();
-        let is_heard = |file: &PathBuf| file.parent().is_none_or(|it| !silent.contains(it));
-        self.files.retain(is_heard);
+        let folders = self.files.iter().filter_map(|file| file.parent());
+        let folders = ask_all(folders.map(Path::to_owned).collect(), Path::is_dir);
+        let is_heard = |file: &&PathBuf| {
+            let folder = file.parent().and_then(|folder| folders.get(folder));
+            folder.is_some_and(Option::is_some)
+        };
+        let files = self.files.iter().filter(is_heard).cloned().collect();
+        let real = ask_all(files, Path::is_file);
+        let mut once = HashSet::new();
+        let files = self.files.iter().filter_map(|file| real.get(file)?.clone());
+        let is_new = |file: &PathBuf| once.insert(file.clone());
+        files.filter(is_new).collect()
     }
 
     /// Whether every line of `text` ends a line seen so far. A tool can put a line
@@ -225,15 +226,8 @@ impl FolderRules {
         // the same folder must not give the agent rules.
         fs::symlink_metadata(project.root.join(".git")).ok()?;
         let in_prompt: Vec<_> = project.directories().collect();
-        let mut once = HashSet::new();
-        let real = seen
-            .files
-            .iter()
-            .filter_map(|file| file.canonicalize().ok());
-        let files: Vec<PathBuf> = real
-            .filter(|file| once.insert(file.clone()) && file.is_file())
-            .take(USED_FILES)
-            .collect();
+        let used = seen.on_disk();
+        let files = &used[..used.len().min(USED_FILES)];
 
         let mut ignored = Ignored::default();
         let mut found: Vec<Rules> = Vec::new();
@@ -241,13 +235,13 @@ impl FolderRules {
         // Pieces by the place of their file in `found` and their own place in it.
         let (mut naming_file, mut naming_folder) = (Vec::new(), Vec::new());
         let mut without_match = BTreeMap::new();
-        for file in &files {
+        for file in files {
             for folder in own_folders(&project, file, &mut ignored) {
                 if in_prompt.contains(&folder) {
                     continue;
                 }
                 let at = *of_folder.entry(folder).or_insert_with(|| {
-                    found.push(self.read_rules(&project, folder, seen)?);
+                    found.push(self.read_rules(&project, folder, seen, &used)?);
                     Some(found.len() - 1)
                 });
                 let Some(at) = at.filter(|at| found[*at].path != *file) else {
@@ -319,19 +313,16 @@ impl FolderRules {
         project: &ProjectInstructions<'_>,
         folder: &Path,
         seen: &Seen,
+        used: &[PathBuf],
     ) -> Option<Rules> {
         let file = select_project_instruction(project, folder).ok()??;
         let path = file.path.clone();
         let label = path.strip_prefix(&project.root).ok()?;
         let label = plain(&label.to_string_lossy());
         let (text, _) = file.read(FILE_BYTES).ok()?;
-        let was_read = |file: &PathBuf| {
-            file.file_name() == path.file_name()
-                && file.canonicalize().is_ok_and(|file| file == path)
-        };
         let known = seen.has_line_with_start(&format!("Rules of this project, from {label}:\n"))
             || seen.has_line_with_start(&format!("{label}{HAS_RULES}"))
-            || seen.files.iter().any(was_read);
+            || used.contains(&path);
         Some(Rules {
             pieces: pieces(&text),
             path,
