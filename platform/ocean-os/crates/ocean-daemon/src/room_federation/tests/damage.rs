@@ -493,6 +493,25 @@ async fn a_message_that_cannot_be_sent_does_not_end_the_connection() {
     studio.end().await;
 }
 
+/// Closing a room ends its connection, and the next start does not bring it back.
+#[tokio::test]
+async fn a_closed_room_is_left_alone_at_the_start() {
+    let studio = Studio::offline(&Relay::new(vec![])).await;
+    studio
+        .rooms
+        .write(|store| store.close(&studio.key))
+        .unwrap();
+    let no_relay =
+        FederationSupervisor::test_disabled(studio.rooms.clone(), CancellationToken::new());
+
+    for supervisor in [&studio.supervisor, &no_relay] {
+        supervisor.startup().await;
+        assert!(supervisor.inner.slots.lock().await.is_empty());
+        assert!(supervisor.rooms_behind().is_empty());
+    }
+    studio.end().await;
+}
+
 /// The database is locked while Ocean starts. The room is behind until it answers
 /// again, and not until the next start.
 #[tokio::test]
