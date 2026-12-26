@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import ocean_week
 
@@ -329,6 +330,67 @@ class OtherAppsTest(Fixture):
         chat('.pi/agent/sessions/--job--/1.jsonl', row('f'), cwd=JOB)
         chat('.omp/agent/sessions/--planted--/1.jsonl', row('g'))
         self.assertEqual(self.typed()['pi'], 4)
+
+
+class NewToolsTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        row = {'name': 'wait', 'since': TUESDAY.isoformat(), 'clients': ['tui', 'factory'], 'uses_per_week': 3}
+        for name, value in (('NEW_TOOLS', [row]), ('TOOLS', {'bash', 'wait'})):
+            patch = mock.patch.object(ocean_week, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_saved_chats_say_in_how_many_turns_it_was_offered_and_used(self):
+        noon = at(TUESDAY)
+        self.chat('tui', said(f'[TUI] {WORDS}', at(MONDAY)), answer(at(MONDAY), ('wait', {})),
+                  said(f'[TUI] {WORDS}', noon), answer(noon, ('wait', {}), ('wait', {})), said(WORDS, noon + 1),
+                  answer(noon + 1, ('call_tool', {'name': 'wait', 'arguments': {}})),
+                  said(f'[TUI] {WORDS}', noon + 2), answer(noon + 2, ('bash', {})))
+        self.chat('surface-web', said(f'[WEB] {WORDS}', noon), answer(noon, ('wait', {})))
+        self.assertEqual(self.day(TUESDAY)['new_tools'], {'wait': {'offered': 2, 'used': 1}})
+        self.assertIn('wait: offered in 2 turns, used in 1. 4 uses, and 3 a week are expected.\n',
+                      self.run_script(today=WEDNESDAY))
+        self.assertEqual(self.day(MONDAY)['new_tools'], {}, 'before its first day')
+
+    def test_the_databases_say_it_too(self):
+        noon = at(TUESDAY)
+        chat = self.chat('tui', said(f'[TUI] {WORDS}', noon))
+        web = self.chat('surface-web', said(f'[WEB] {WORDS}', noon))
+        self.usage({'session': 'gone', 'turn': 'four', 'round': 1, 'client': 'factory', 'at_ms': noon})
+        admitted, wait = {'phase': 'running', 'labels': ['turn']}, {'tool_name': 'wait'}
+        self.events((at(MONDAY), 'daemon_started', 'boot', '', {'version': '0.1.0'}),
+                    *((noon, 'execution_admitted', turn, session, admitted) for turn, session in (
+                        ('one', chat), ('two', chat), ('three', web), ('four', 'gone'))),
+                    *((noon, 'tool_started', turn, session, wait) for turn, session in (
+                        ('one', chat), ('one', chat), ('three', web), ('four', 'gone'))))
+        day = self.day(TUESDAY)
+        self.assertEqual(day['turns_from'], 'observatory.db')
+        self.assertEqual(day['new_tools'], {'wait': {'offered': 3, 'used': 2}})
+
+    def test_a_tool_that_nobody_uses_has_to_change_and_then_to_go(self):
+        def ending(weeks, uses=1):
+            """What the report says after so many weeks with these uses in each."""
+            days = [TUESDAY + datetime.timedelta(days=number) for number in range(7 * weeks)]
+            self.ocean.joinpath('sessions/bucket/used.json').unlink(missing_ok=True)
+            self.chat('tui', *(part for day in days for part in (
+                said(f'[TUI] {WORDS}', at(day)), answer(at(day), *[('wait', {})] * (uses if day.weekday() == 1 else 0))
+            )), name='used')
+            folder = self.home / f'weeks-{weeks}-{uses}'
+            tomorrow = days[-1] + datetime.timedelta(days=1)
+            self.run_script('--weeks', str(folder), today=tomorrow, days=len(days))
+            lines = self.run_script('--weeks', str(folder), today=tomorrow, days=7).splitlines()
+            line, = [line for line in lines if line.startswith('wait:')]
+            return line.removeprefix(f'wait: offered in 7 turns, used in 1. {uses} uses, and 3 a week are expected.')
+
+        self.assertEqual(ending(1), '')
+        self.assertEqual(ending(2), ' 2 weeks below: change its description or its place, once.')
+        self.assertEqual(ending(3), ' 3 weeks below: change its description or its place, once.')
+        self.assertEqual(ending(5), ' 4 weeks below: remove it.')
+        self.assertEqual(ending(4, uses=3), '')
+
+    def test_a_week_in_which_nobody_was_offered_it_says_nothing_against_it(self):
+        self.assertIn('expected.\n', self.run_script(today=TUESDAY + datetime.timedelta(days=14), days=14))
 
 
 class FilesTest(Fixture):

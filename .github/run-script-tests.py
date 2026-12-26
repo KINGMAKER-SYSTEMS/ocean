@@ -47,6 +47,7 @@ GROUPS = {
         platform/ocean-os/ops                           python3 -B -m unittest test_archive_subagent_runs.py
         platform/ocean-os/ops                           python3 -B -m unittest test_auto_release.py
         platform/ocean-os/ops                           python3 -B -m unittest test_browser_pool_image.py
+        platform/ocean-os/ops                           python3 -B -m unittest test_new_tools.py
         platform/ocean-os/ops                           python3 -B -m unittest test_ocean_eval.py
         platform/ocean-os/ops                           python3 -B -m unittest test_ocean_week.py
         platform/ocean-os/ops                           python3 -B -m unittest test_rule_count.py

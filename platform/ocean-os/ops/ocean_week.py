@@ -40,21 +40,20 @@ SHARED = {'factory-console', 'cli'}
 RENAMED = 'ocean-daemon-restart'
 NAMELESS = {'', RENAMED}
 
+NEW_TOOLS_FILE = pathlib.Path(__file__).resolve().parent.parent / 'docs/new-tools.toml'
+
+
+def tools_of_ocean(text):
+    """The tools from before, and a row for each one that came later."""
+    # The Python of a Mac has no reader for TOML. What this file uses of it is also JSON.
+    line = re.compile(r'^(\w+) = (\[.*?\]|[^\n]+)$', re.M | re.S)
+    head, *rows = [{key: json.loads(value) for key, value in line.findall(part)} for part in text.split('\n[[tool]]\n')]
+    return head['before'], rows
+
+
+OLD_TOOLS, NEW_TOOLS = tools_of_ocean(NEW_TOOLS_FILE.read_text())
 # Any other name may be somebody's own tool, or a word that a model made up.
-TOOLS = set('''
-    agentsworld_answer_job agentsworld_job agentsworld_land_pr agentsworld_list_jobs agentsworld_pause_all
-    agentsworld_resume_all agentsworld_retry_job agentsworld_status agentsworld_stop_job ast_edit ast_edit_apply
-    ast_grep bash browser_capture_network browser_captured_requests browser_click browser_close_tab browser_console
-    browser_downloads browser_enable_downloads browser_eval_js browser_key browser_list_tabs browser_navigate
-    browser_network browser_open_tab browser_read_page browser_response_body browser_screenshot browser_scroll
-    browser_switch_tab browser_type checkpoint component_render component_unmount component_wait delegate
-    device_action edit file_issue github_read glob grep hashline_edit jobs longhouse__board_read
-    longhouse__convene ls lsp memory_edit offshore_cancel offshore_clean offshore_dispatch offshore_events
-    offshore_fetch offshore_health offshore_mode offshore_sessions offshore_ship offshore_workspace read recall
-    retain rewind room_ask room_history room_list room_mail_list room_mail_read room_mail_search room_post
-    room_post_update room_read search_tools session_ask session_cancel session_list session_send slack_canvas
-    surface_patch swarm todo web_extract web_fetch web_search write
-'''.split())
+TOOLS = {*OLD_TOOLS, *(row['name'] for row in NEW_TOOLS)}
 OTHER_TOOL = '(another tool)'
 STARTS_WORK = {'swarm', 'delegate', 'file_issue', 'session_send'}
 
@@ -120,12 +119,14 @@ def ms_of(text):
 class Day:
     """`requests` and `events`: whether usage.db and observatory.db have all of this day."""
 
-    def __init__(self, requests, events):
+    def __init__(self, date, requests, events):
         self.requests, self.events = requests, events
         self.versions = []
         self.typed = dict.fromkeys((OCEAN, *APPS), 0)
         self.unclear = self.started = self.unread = 0
         self.groups = {group: self.group() for group in GROUPS}
+        self.new_tools = {row['name']: {'offered': 0, 'used': 0} for row in NEW_TOOLS
+                          if row['since'] <= date.isoformat()}
 
     def group(self):
         endings = 0 if self.events else None
@@ -133,6 +134,11 @@ class Day:
                 'fresh': 0, 'cached': 0, 'written': 0, 'output': 0, 'rounds_without_tokens': 0,
                 'other_requests': 0 if self.requests else None, 'other_tokens': 0 if self.requests else None,
                 'tools': collections.Counter()}
+
+    def offered_to(self, client):
+        """The turns in which the agents of `client` were offered each new tool, and used it."""
+        return {row['name']: self.new_tools[row['name']] for row in NEW_TOOLS
+                if row['name'] in self.new_tools and client in row['clients']}
 
     def record(self):
         return {
@@ -142,6 +148,7 @@ class Day:
             'typed': self.typed, 'unclear': self.unclear, 'started': self.started, 'unread': self.unread,
             'groups': {name: {**group, 'tools': dict(sorted(group['tools'].items()))}
                        for name, group in self.groups.items()},
+            'new_tools': self.new_tools,
         }
 
 
@@ -169,7 +176,7 @@ class Ocean:
 
     def __init__(self, folder, span):
         self.folder, self.span = folder, span
-        self.group_of = {}
+        self.group_of, self.client_of = {}, {}
         with contextlib.ExitStack() as open_files:
             def opened(name, newest):
                 rows = database(folder / name, newest)
@@ -183,7 +190,7 @@ class Ocean:
                 'SELECT created_at FROM observatory_events ORDER BY cursor LIMIT 1').fetchone()
             # A day in which the rows begin has only a part of its work in them.
             requests, turns = span.since(requests_from), span.since(first_event and ms_of(first_event[0]))
-            self.days = {day: Day(day in requests, day in turns) for day in span.days}
+            self.days = {day: Day(day, day in requests, day in turns) for day in span.days}
             self.by_programs = by_programs(rooms) if rooms else {}
             self.count_chats()
             if usage:
@@ -218,9 +225,9 @@ class Ocean:
         asked = sum(row.asks for _, row in rows if row)
         is_job = FACTORY.search(chat.get('cwd') or chat.get('workspace_root') or '')
         group = 'jobs' if is_job else group_of_client(client, asked)
-        self.group_of[name] = group
+        self.group_of[name], self.client_of[name] = group, client
         windows = list(self.by_programs.get(name, ()))
-        typed_before, seen, calls = 0, set(), {}
+        typed_before, seen, calls, used = 0, set(), {}, set()
         for message, row in rows:
             date = self.span.day(message.get('timestamp'))
             day = self.days.get(date)
@@ -228,8 +235,11 @@ class Ocean:
             if day and not (row and row.is_note):
                 seen.add(date)
             if row:
-                if day and not day.events:
-                    here['turns'] += row.flag is not None
+                if day and not day.events and row.flag is not None:
+                    here['turns'] += 1
+                    used = set()
+                    for numbers in day.offered_to(client).values():
+                        numbers['offered'] += 1
                 if is_job or not row.asks or row.is_from(windows, message.get('timestamp', 0)):
                     continue
                 writer = row.writer(client)
@@ -247,6 +257,9 @@ class Ocean:
                     tool, given = target(part)
                     if day and not day.events:
                         here['tools'][tool_name(tool)] += 1
+                        if tool not in used and (numbers := day.offered_to(client).get(tool)):
+                            used.add(tool)
+                            numbers['used'] += 1
                     # With `reply_to`, session_send answers a helper that is already at work.
                     if tool.split('__')[-1] in STARTS_WORK and not given.get('reply_to') and typed_before:
                         calls[part['id']] = day
@@ -265,9 +278,10 @@ class Ocean:
             group = self.group_of.get(row['session'])
             if not group:
                 # The chat is gone, but its requests name the client.
-                group = group_of_client(row['client'] or '', 0)
+                client = (row['client'] or '').split('/')[0]
+                group = group_of_client(client, 0)
                 if row['session']:
-                    self.group_of[row['session']] = group
+                    self.group_of[row['session']], self.client_of[row['session']] = group, client
             day = self.days[self.span.day(row['at_ms'])]
             if not day.requests:
                 continue
@@ -294,6 +308,7 @@ class Ocean:
                 yield row['kind'], ms_of(row['created_at']), event['topology'], event['payload'].get('data') or {}
 
         begins, turns = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(self.span.starts[0] / 1000)), set()
+        used = set()
         for kind, at_ms, topology, data in rows(
                 "created_at >= ? AND kind IN ('execution_admitted', 'execution_finished', 'execution_phase_changed',"
                 " 'tool_started')", begins):
@@ -309,8 +324,13 @@ class Ocean:
                     continue
                 session = node['session_id']
             here = day.groups[self.group_of.get(session, 'others')]
+            offered = day.offered_to(self.client_of.get(session))
             if kind == 'tool_started':
-                here['tools'][tool_name(data['tool_name'])] += 1
+                tool = data['tool_name']
+                here['tools'][tool_name(tool)] += 1
+                if tool in offered and (turn, tool) not in used:
+                    used.add((turn, tool))
+                    offered[tool]['used'] += 1
             elif kind == 'execution_phase_changed' or data.get('error_classification') == 'turn_abandoned':
                 here['cut_off'] += 1
             elif kind == 'execution_finished':
@@ -319,6 +339,8 @@ class Ocean:
             elif topology['turn_id'] and turn not in turns:
                 turns.add(turn)
                 here['turns'] += 1
+                for numbers in offered.values():
+                    numbers['offered'] += 1
         for _, at_ms, _, data in rows("kind = 'daemon_started'"):
             version = data['version'] if VERSION.fullmatch(data['version']) else 'unknown'
             for day, start in zip(self.span.days, self.span.starts):
@@ -603,7 +625,42 @@ ROWS = [
 ]
 
 
-def report(days):
+def about_new_tools(days, folder):
+    """A line for each new tool: how often it was offered and used, and what to do when that was too little."""
+    def uses(day, name):
+        return sum(group['tools'].get(name, 0) for group in day['groups'].values())
+
+    last = datetime.date.fromisoformat(max(days))
+    month = [last - datetime.timedelta(days=number) for number in range(28)]
+    known = saved(folder, month)
+
+    def weeks_below(name, expected):
+        """How many of the last weeks, the newest first, had fewer uses than expected."""
+        for weeks in range(4):
+            week = [known.get(day.isoformat(), {}) for day in month[7 * weeks:][:7]]
+            if not all(name in day.get('new_tools', {}) for day in week):
+                return weeks
+            if not any(day['new_tools'][name]['offered'] for day in week) or sum(
+                    uses(day, name) for day in week) >= expected:
+                return weeks
+        return 4
+
+    for row in NEW_TOOLS:
+        name, expected = row['name'], row['uses_per_week']
+        counted = [day for day in days.values() if name in day.get('new_tools', {})]
+        if not counted:
+            continue
+        offered, used = (sum(day['new_tools'][name][what] for day in counted) for what in ('offered', 'used'))
+        line = (f'{name}: offered in {offered:,} turns, used in {used:,}. '
+                f'{sum(uses(day, name) for day in counted):,} uses, and {expected:,} a week are expected.')
+        weeks = weeks_below(name, expected)
+        if weeks >= 2:
+            line += f' {weeks} weeks below: ' + (
+                'remove it.' if weeks == 4 else 'change its description or its place, once.')
+        yield line
+
+
+def report(days, folder):
     if not days:
         return 'no finished day'
 
@@ -632,6 +689,8 @@ def report(days):
     out += ['', line('uses of each tool', GROUPS.values())]
     out += [line(tool, [total(group, lambda it, tool=tool: it['tools'].get(tool, 0)) for group in GROUPS])
             for tool, _ in sorted(tools.items(), key=lambda item: (-item[1], item[0]))]
+    if new := list(about_new_tools(days, folder)):
+        out += ['', 'new tools', *new]
     out += ['', 'unclear: AgentsWorld under its older name, and `ocean` with one command. A person or a program.',
             'Chats in the cloud are not on this computer, so they are not here.']
     for number, text in (
@@ -670,7 +729,7 @@ def main(arguments, today=None):
         home = given.home or pathlib.Path.home()
         weeks = given.weeks or home / '.local/state/ocean/weeks'
         known = add_missing(home, given.ocean or config_folder(given.home), weeks, wanted)
-        print(report({day.isoformat(): known[day.isoformat()] for day in wanted}))
+        print(report({day.isoformat(): known[day.isoformat()] for day in wanted}, weeks))
     except Stop as reason:
         sys.exit(f'stopped: {reason}')
     except Exception as error:  # Its text could name a path or a chat.

@@ -318,12 +318,14 @@ in Claude Code, Codex and Pi, and what Ocean did. It adds the day to
 `~/.local/state/ocean/weeks/<year>-<week>.json`, which only its owner can read, and
 prints the last seven days. It only reads, opens no login and uses no network. What
 it prints and saves are numbers, dates, the version of Ocean and the names of Ocean's
-own tools. Every other tool is `(another tool)`, because its name can say something.
+own tools, which it has from [`docs/new-tools.toml`](../docs/new-tools.toml). Every other
+tool is `(another tool)`, because its name can say something.
 
 ```sh
 python3 ops/ocean_week.py                              # the last seven days that are over
 python3 ops/ocean_week.py --from 2026-12-27 --days 7   # seven days from this one on
 python3 -B -m unittest discover -s ops -p test_ocean_week.py
+python3 -B -m unittest discover -s ops -p test_new_tools.py
 ```
 
 The first table has a line for each day:
@@ -341,6 +343,13 @@ The other two tables have the owner's chats, factory jobs and all others, such a
 helpers, rooms and background chats: turns and how they ended, rounds, tokens, and the
 uses of each tool. Messages in rooms are not in the first table: people at other
 computers write there too.
+
+A tool that has a row in that file also gets a line of
+its own: in how many turns it was offered and used, where the turns are those of the clients
+in its row from its first day on, and its uses by all clients beside the number a week that
+is expected. When the last two whole weeks were both below that number, the line says to
+change the description of the tool or its place, once; after four, to remove it. A week
+counts only when each of its days is saved and somebody was offered the tool in it.
 
 Requests and tokens are from `usage.db`, turns and tools from `observatory.db`. A day
 that is not in one of them from its first minute on is counted from the saved chats

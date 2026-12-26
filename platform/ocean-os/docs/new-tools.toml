@@ -1,0 +1,40 @@
+# Every tool that came to Ocean after 26 December 2026 has a row here, so that it has to show
+# that it is used. A script test fails for a tool of the source code that is in neither list.
+#
+#     [[tool]]
+#     name = "wait_for"
+#     since = "2027-01-04"
+#     clients = ["tui", "surface-web"]
+#     uses_per_week = 5
+#
+# since: the day from which it is counted. clients: whose agents are offered it from the first
+# request on, by their names in ocean-core/src/clients.rs. uses_per_week: the fewest uses, by all
+# clients together, that make it worth its place in every request.
+#
+# ops/ocean_week.py prints in how many turns a tool was offered and used, and says when its uses
+# stay below that number: after two weeks change its description or its place, once; after four
+# remove the tool, and its row with it. A row is that part of TOML that is also JSON, one value a
+# line, because the Python of a Mac cannot read TOML yet.
+
+# The tools from before. Nothing is added here.
+before = [
+    "agentsworld_answer_job", "agentsworld_job", "agentsworld_land_pr", "agentsworld_list_jobs",
+    "agentsworld_pause_all", "agentsworld_resume_all", "agentsworld_retry_job", "agentsworld_status",
+    "agentsworld_stop_job", "ast_edit", "ast_edit_apply", "ast_grep", "bash", "browser_capture_network",
+    "browser_captured_requests", "browser_click", "browser_close_tab", "browser_console",
+    "browser_downloads", "browser_enable_downloads", "browser_eval_js", "browser_key", "browser_list_tabs",
+    "browser_navigate", "browser_network", "browser_open_tab", "browser_read_page", "browser_response_body",
+    "browser_screenshot", "browser_scroll", "browser_switch_tab", "browser_type", "call_tool", "checkpoint",
+    "component_render", "component_unmount", "component_wait", "delegate", "desktop_click", "desktop_drag",
+    "desktop_key", "desktop_move", "desktop_screenshot", "desktop_scroll", "desktop_type", "device_action",
+    "edit", "file_issue", "github_read", "glob", "grep", "hands_act", "hands_decide", "hands_observe",
+    "hands_stop", "hashline_edit", "jobs", "longhouse__board_read", "longhouse__convene", "ls", "lsp",
+    "memory_edit", "offshore_cancel", "offshore_clean", "offshore_dispatch", "offshore_events",
+    "offshore_fetch", "offshore_health", "offshore_mode", "offshore_sessions", "offshore_ship",
+    "offshore_workspace", "phone_install_apk", "phone_key", "phone_launch", "phone_list_packages",
+    "phone_open_url", "phone_screen_size", "phone_screenshot", "phone_swipe", "phone_tap", "phone_type",
+    "phone_ui_dump", "read", "recall", "retain", "rewind", "room_ask", "room_history", "room_list",
+    "room_mail_list", "room_mail_read", "room_mail_search", "room_post", "room_post_update", "room_read",
+    "search_tools", "session_ask", "session_cancel", "session_list", "session_send", "slack_canvas",
+    "surface_patch", "swarm", "todo", "web_extract", "web_fetch", "web_search", "write"
+]

@@ -115,6 +115,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
   That was one in five of the last 138 merges into Ocean. A pull request with another reason to
   need a Mac can be run by hand with `gh workflow run ci.yml --ref <branch>`, which
   leaves nothing out.
+- `rules` checks out two commits, so that docs-check can compare the limits of file
+  sizes with main (`--main HEAD^1`): the first parent of a pull request's merge is main.
 - The two required checks do nothing but judge the other jobs. They are green
   only when `rules` and every job they need succeeded; a job may be left out only
   when `scope` succeeded and said the change cannot affect it. They always run,

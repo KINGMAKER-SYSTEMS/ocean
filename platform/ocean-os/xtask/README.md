@@ -25,7 +25,7 @@ Validate repository documentation and workspace routing without loading opt-in h
 cargo xtask docs-check
 ```
 
-The check fails on missing active repo-local Markdown file targets (inline and reference-style), active links into `docs/.agentarchive/`, mismatch between Cargo workspace packages and the canonical `crates/AGENTS.md` index, missing root routing to that index, or undocumented non-default workspace members. It also fails when `docs/ignored-tests.txt` and the tests with an `ignore` attribute differ, when an entry has no reason, or when more than ten entries wait for a repair (their reason is an issue number). Heading-fragment validity is not checked. Transient worktrees, the append-only event ledger, and historical archive folders are intentionally excluded.
+The check fails on missing active repo-local Markdown file targets (inline and reference-style), active links into `docs/.agentarchive/`, mismatch between Cargo workspace packages and the canonical `crates/AGENTS.md` index, missing root routing to that index, or undocumented non-default workspace members. It also fails when `docs/ignored-tests.txt` and the tests with an `ignore` attribute differ, when an entry has no reason, or when more than ten entries wait for a repair (their reason is an issue number). A file of `docs/file-size-limits.txt` may not have more lines than its number there, and no number may be higher than on the main branch: `origin/main`, or the commit after `--main`, without which the check then fails. For a file that got shorter it prints the new number. Heading-fragment validity is not checked. Transient worktrees, the append-only event ledger, and historical archive folders are intentionally excluded.
 
 ## `ci`
 
