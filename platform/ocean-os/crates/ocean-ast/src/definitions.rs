@@ -2,10 +2,9 @@
 
 use std::ops::RangeInclusive;
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::lang::Lang;
-use crate::summary::parse;
 
 /// The most characters of [`Definition::signature`].
 const SIGNATURE_LIMIT: usize = 160;
@@ -189,6 +188,12 @@ pub fn shapes(
     collect(source, lang, |found| {
         wanted(found.names, found.scope).then(|| shape(source, lang, found.node))
     })
+}
+
+fn parse(source: &str, lang: Lang) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&lang.ts_language()).ok()?;
+    parser.parse(source, None)
 }
 
 /// One definition during the walk through the syntax tree. It borrows its names,

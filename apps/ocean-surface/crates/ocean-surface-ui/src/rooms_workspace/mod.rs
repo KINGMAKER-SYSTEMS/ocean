@@ -31,6 +31,7 @@ mod notes;
 mod read_cursor;
 mod renewal;
 mod room_list;
+mod sent;
 #[cfg(test)]
 mod test_support;
 mod threads;
@@ -45,7 +46,7 @@ use crate::daemon::kept;
 use crate::device::Feature;
 use crate::older::ReadBack;
 use crate::room_messages;
-use crate::rooms::{author_display_name, local_speaker_id, RoomMessage, Rooms};
+use crate::rooms::{author_display_name, local_speaker_id, Posted, RoomMessage, Rooms};
 
 pub(crate) use access::access_allows_sharing;
 use access::{access_allows_thread_writes, access_allows_writes, local_store_write_gate};
@@ -54,9 +55,8 @@ use attachments::{AttachmentInput, FilesPanel, RoomAttachmentsState};
 use banners::{AccessStateBanner, InviteResult, OutboxPanel, PendingInviteBanner};
 use composer::{
     clear_confirmed_room_draft, message_send_admitted, normalized_message_body,
-    outbox_matches_failed_message, reply_is_confirmed, retire_pending_room_send,
-    room_draft_identity, should_clear_composer, transition_room_draft, ChannelComposer,
-    PendingReplies, PendingRoomSend, PendingRoomSends, RoomDraftIdentity, RoomDrafts,
+    retire_pending_room_send, room_draft_identity, should_clear_composer, transition_room_draft,
+    ChannelComposer, PendingReplies, PendingRoomSends, RoomDraftIdentity, RoomDrafts,
 };
 use format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time, today_day_key};
 use members::MembersPanel;
@@ -68,6 +68,7 @@ use read_cursor::{
     ReadAdvanceRequest, TranscriptPassAction,
 };
 use room_list::RoomListRail;
+use sent::{fate, forget_sent, last_sent, send_from, Fate, PendingRoomSend};
 use threads::{
     is_thread_open, reply_counts, should_show_thread_button, show_transcript_empty, timeline_roots,
     ThreadPanel,
@@ -617,6 +618,11 @@ pub fn RoomsWorkspace(
         current
     });
 
+    let newest_seq = move || {
+        rooms
+            .transcript
+            .with_untracked(|rows| rows.iter().map(|row| row.seq).max().unwrap_or(0))
+    };
     let do_send = move || {
         let draft = composer.get_untracked();
         let Some(sent_room) =
@@ -635,31 +641,16 @@ pub fn RoomsWorkspace(
         if pending_room_sends.with_untracked(|pending| pending.contains_key(&sent_room)) {
             return;
         }
-        let wire = normalized_message_body(&draft);
-        let max_seq = rooms
-            .transcript
-            .get_untracked()
-            .iter()
-            .map(|m| m.seq)
-            .max()
-            .unwrap_or(0);
         rooms.status.set(String::new());
-        let current_draft = draft.clone();
+        let sent = send_from(&sent_room.place(), draft.clone(), newest_seq());
         pending_room_sends.update(|pending| {
-            pending.insert(
-                sent_room.clone(),
-                PendingRoomSend {
-                    original_draft: current_draft.clone(),
-                    wire: wire.clone(),
-                    sent_at_seq: max_seq,
-                },
-            );
+            pending.insert(sent_room.clone(), sent.clone());
         });
         room_drafts.update(|drafts| {
-            drafts.insert(sent_room, current_draft);
+            drafts.insert(sent_room, draft);
         });
         send_in_flight.set(true);
-        rooms.post_message(wire, None);
+        rooms.post_message(sent.id, sent.wire, None);
     };
 
     let do_send_thread_reply = move || {
@@ -675,46 +666,44 @@ pub fn RoomsWorkspace(
         ) {
             return;
         }
-        let wire = normalized_message_body(&draft);
-        let max_seq = rooms
-            .transcript
-            .get_untracked()
-            .iter()
-            .map(|m| m.seq)
-            .max()
-            .unwrap_or(0);
-        rooms.status.set(String::new());
-        let reply = PendingRoomSend {
-            original_draft: draft,
-            wire: wire.clone(),
-            sent_at_seq: max_seq,
+        let Some(place) = open_thread_place.get_untracked() else {
+            return;
         };
+        rooms.status.set(String::new());
+        let reply = send_from(&place, draft, newest_seq());
         pending_replies.update(|pending| {
-            pending.insert(root_seq, reply);
+            pending.insert(root_seq, reply.clone());
         });
-        rooms.post_message(wire, Some(root_seq));
+        rooms.post_message(reply.id, reply.wire, Some(root_seq));
     };
 
-    Effect::new(move |_: Option<()>| {
+    let posted = move |sent: &PendingRoomSend| {
+        rooms.posted.with(|posted| {
+            let (id, posted) = posted.as_ref()?;
+            (*id == sent.id).then_some(*posted)
+        })
+    };
+
+    // What was under way when the person left the room or the page counts too: its text
+    // stands in the box again, and must go once the room shows it.
+    Effect::new(move |_| {
         let Some(sent_room) = active_draft_room.get() else {
             return;
         };
-        let Some(pending) = pending_room_sends.with(|pending| pending.get(&sent_room).cloned())
-        else {
+        let place = sent_room.place();
+        let pending = pending_room_sends.with(|pending| pending.get(&sent_room).cloned());
+        let is_pending = pending.is_some();
+        let Some(sent) = pending.or_else(|| last_sent(&place)) else {
             return;
         };
-        if !send_in_flight.get() {
-            return;
-        }
+        rooms.identity_id.track();
         let me = speaker_id(rooms);
-        let me = me.as_str();
-        let confirmed = rooms.transcript.get().iter().any(|m| {
-            m.seq > pending.sent_at_seq
-                && m.body == pending.wire
-                && m.author_id == me
-                && m.thread_parent_seq.is_none()
-        });
-        if confirmed {
+        let access = rooms.access.get();
+        let posted = posted(&sent);
+        let fate = rooms
+            .transcript
+            .with(|rows| fate(&sent, None, posted, rows, access.as_ref(), &me));
+        if fate == Some(Fate::Arrived) {
             let mut drafts = room_drafts.get_untracked();
             let mut visible = composer.get_untracked();
             if clear_confirmed_room_draft(
@@ -722,26 +711,16 @@ pub fn RoomsWorkspace(
                 Some(&sent_room),
                 &mut visible,
                 &sent_room,
-                &pending.original_draft,
+                &sent.original_draft,
             ) {
                 room_drafts.set(drafts);
                 composer.set(visible);
             }
-            pending_room_sends.update(|pending| {
-                pending.remove(&sent_room);
-            });
-            send_in_flight.set(false);
-            return;
         }
-
-        let failed_outbox = rooms.access.get().is_some_and(|access| {
-            access
-                .outbox
-                .iter()
-                .any(|item| outbox_matches_failed_message(item, me, &pending.wire, None))
-        });
-        let request_failed = rooms.status.get().starts_with("message ");
-        if failed_outbox || request_failed {
+        if fate.is_some() {
+            forget_sent(&place);
+        }
+        if is_pending && (fate.is_some() || posted == Some(Posted::Unknown)) {
             pending_room_sends.update(|pending| {
                 pending.remove(&sent_room);
             });
@@ -751,6 +730,16 @@ pub fn RoomsWorkspace(
 
     // The thread may be closed by the time its reply arrives. The kept draft goes all
     // the same, or the reply would stand there again, ready to be sent twice.
+    let reply_arrived = move |place: &str, root_seq: u64, reply: &PendingRoomSend| {
+        let original = &reply.original_draft;
+        kept::drop_sent_draft(place, original);
+        if selected_thread_root_seq.get_untracked() == Some(root_seq)
+            && should_clear_composer(&thread_composer.get_untracked(), original)
+        {
+            thread_composer.set(String::new());
+        }
+        forget_sent(place);
+    };
     Effect::new(move |_| {
         let mut pending = pending_replies.get();
         let Some(room) = active_draft_room.get().filter(|_| !pending.is_empty()) else {
@@ -759,28 +748,40 @@ pub fn RoomsWorkspace(
         let me = speaker_id(rooms);
         let transcript = rooms.transcript.get();
         let access = rooms.access.get();
-        let request_failed = rooms.status.get().starts_with("message ");
         let before = pending.len();
         pending.retain(|root_seq, reply| {
-            if reply_is_confirmed(*root_seq, reply, &transcript, &me) {
-                let original = &reply.original_draft;
-                kept::drop_sent_draft(&room.thread(*root_seq), original);
-                if selected_thread_root_seq.get_untracked() == Some(*root_seq)
-                    && should_clear_composer(&thread_composer.get_untracked(), original)
-                {
-                    thread_composer.set(String::new());
-                }
-                return false;
+            let place = room.thread(*root_seq);
+            let posted = posted(reply);
+            let root = Some(*root_seq);
+            match fate(reply, root, posted, &transcript, access.as_ref(), &me) {
+                Some(Fate::Arrived) => reply_arrived(&place, *root_seq, reply),
+                Some(Fate::Refused) => forget_sent(&place),
+                None => return posted != Some(Posted::Unknown),
             }
-            let failed_outbox = access.as_ref().is_some_and(|access| {
-                access.outbox.iter().any(|item| {
-                    outbox_matches_failed_message(item, &me, &reply.wire, Some(*root_seq))
-                })
-            });
-            !failed_outbox && !request_failed
+            false
         });
         if pending.len() < before {
             pending_replies.set(pending);
+        }
+    });
+    // As above, for a reply that was under way when the page or the room was left.
+    Effect::new(move |_| {
+        let (Some(root_seq), Some(place)) =
+            (selected_thread_root_seq.get(), open_thread_place.get())
+        else {
+            return;
+        };
+        if pending_replies.with(|pending| pending.contains_key(&root_seq)) {
+            return;
+        }
+        let Some(reply) = last_sent(&place) else {
+            return;
+        };
+        rooms.identity_id.track();
+        let me = speaker_id(rooms);
+        let arrived = open_thread.with(|rows| fate(&reply, Some(root_seq), None, rows, None, &me));
+        if arrived.is_some() {
+            reply_arrived(&place, root_seq, &reply);
         }
     });
 

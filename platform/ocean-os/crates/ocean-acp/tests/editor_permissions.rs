@@ -13,7 +13,8 @@ use std::{
 };
 
 use axum::{
-    http::{HeaderMap, StatusCode},
+    extract::Path as UrlPath,
+    http::{HeaderMap, StatusCode, Uri},
     response::sse::{Event, Sse},
     routing::{get, post},
     Json, Router,
@@ -100,6 +101,34 @@ impl Daemon {
                         std::future::pending::<()>().await
                     },
                 ),
+            )
+            .route(
+                "/v1/jobs",
+                get(|uri: Uri| async move {
+                    assert_eq!(
+                        uri.query().unwrap(),
+                        format!("session_id={SESSION}&running=true")
+                    );
+                    Json(json!({ "ok": true, "jobs": [{
+                        "job": 12, "command": "make all", "state": "running",
+                        "background": true, "started_ms": 1,
+                    }] }))
+                }),
+            )
+            .route(
+                "/v1/jobs/{n}/stop",
+                post(|UrlPath(number): UrlPath<i64>| async move {
+                    match number {
+                        12 => (
+                            StatusCode::OK,
+                            Json(json!({ "job": { "state": "stopped" } })),
+                        ),
+                        _ => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "ok": false, "error": "job_not_found" })),
+                        ),
+                    }
+                }),
             )
             .route(
                 "/v1/permissions/{id}/decision",
@@ -198,11 +227,21 @@ impl Editor {
         let client = json!({ "protocolVersion": 1, "clientCapabilities": {} });
         self.call(1, "initialize", client).await;
         let chat = json!({ "cwd": "/proj", "mcpServers": [] });
-        self.call(2, "session/new", chat).await["sessionId"].clone()
+        let session = self.call(2, "session/new", chat).await["sessionId"].clone();
+        let offered = self.receive().await;
+        let update = &offered["params"]["update"];
+        assert_eq!(offered["params"]["sessionId"], session, "{offered}");
+        assert_eq!(update["sessionUpdate"], "available_commands_update");
+        assert_eq!(update["availableCommands"][0]["name"], "jobs", "{offered}");
+        session
     }
 
     async fn prompt(&mut self, session: &Value) {
-        let prompt = [json!({ "type": "text", "text": "land it" })];
+        self.write(session, "land it").await;
+    }
+
+    async fn write(&mut self, session: &Value, text: &str) {
+        let prompt = [json!({ "type": "text", "text": text })];
         let params = json!({ "sessionId": session, "prompt": prompt });
         self.send(json!({ "id": 3, "method": "session/prompt", "params": params }))
             .await;
@@ -239,6 +278,31 @@ async fn a_chosen_model_reaches_the_daemon_before_the_next_turn() {
     assert_eq!(turn["model_id"], "xai/grok-4.7", "{turn}");
     let chosen = daemon.chosen.try_recv().expect("the turn came first");
     assert_eq!(chosen, json!({ "model": "xai/grok-4.7" }));
+}
+
+/// The daemon answers `/jobs`, and no turn runs for it.
+#[tokio::test]
+async fn the_editor_lists_and_stops_commands_in_the_background() {
+    let mut daemon = Daemon::start().await;
+    let config = tempfile::tempdir().unwrap();
+    let mut editor = Editor::start(&daemon.url, config.path());
+    let session = editor.open().await;
+    for (text, says) in [
+        ("/jobs", "`make all`"),
+        ("/jobs stop 12", "Job 12: stopped."),
+        ("/jobs stop 13", "there is no job with this number"),
+        ("/jobs please", "/jobs stop <number>"),
+    ] {
+        editor.write(&session, text).await;
+        let said = editor.receive().await;
+        let update = &said["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "agent_message_chunk", "{said}");
+        let words = update["content"]["text"].as_str().unwrap();
+        assert!(words.contains(says), "{text}: {words}");
+        let answer = editor.receive().await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    }
+    assert!(daemon.turns.try_recv().is_err());
 }
 
 #[tokio::test]

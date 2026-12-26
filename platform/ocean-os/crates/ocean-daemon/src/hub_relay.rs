@@ -76,15 +76,51 @@ fn unserved(status: StatusCode, provider: &str, class: FailureClass, message: St
     (status, Json(refusal)).into_response()
 }
 
+/// A request over the limit is read to its end as well, in vain: a client that still sends
+/// when the connection closes never sees the answer.
+async fn read_request(request: Request) -> Result<HubStreamRequest, Response> {
+    let invalid = || {
+        let body = json!({ "error": "invalid_request" });
+        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    };
+    let (head, body) = request.into_parts();
+    let mut chunks = body.into_data_stream();
+    let (mut bytes, mut size) = (Vec::new(), 0);
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| invalid())?;
+        size += chunk.len();
+        if size <= MAX_BODY_BYTES {
+            bytes.extend_from_slice(&chunk);
+        } else if size > 10 * MAX_BODY_BYTES {
+            break;
+        }
+    }
+    if size > MAX_BODY_BYTES {
+        return Err(unserved(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ocean-hub",
+            FailureClass::BadRequest,
+            format!(
+                "this chat is too large for the login hub, which takes {} MB at once. Compact it \
+                 or start a new one.",
+                MAX_BODY_BYTES / 1_000_000
+            ),
+        ));
+    }
+    let request = Request::from_parts(head, Body::from(bytes));
+    let read = Json::<HubStreamRequest>::from_request(request, &()).await;
+    read.map(|Json(request)| request).map_err(|_| invalid())
+}
+
 /// `POST /v1/hub/model-stream`.
 pub(crate) async fn model_stream(State(state): State<AppState>, request: Request) -> Response {
     if !admitted(&state, &request) {
         let body = json!({ "error": "hub_key_required", "message": KEY_REQUIRED });
         return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
     }
-    let Ok(Json(request)) = Json::<HubStreamRequest>::from_request(request, &state).await else {
-        let body = json!({ "error": "invalid_request" });
-        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    let request = match read_request(request).await {
+        Ok(request) => request,
+        Err(refused) => return refused,
     };
     let env = state.provider_logins.models_provider_env();
     let Some(selection) = lent_selection(&env, &request.provider, &request.model_id) else {
@@ -677,6 +713,42 @@ mod tests {
         let (status, _, text) = send(&hub, request(Some(&hub.key), &body)).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(text.contains(r#""type":"done""#), "{text}");
+    }
+
+    /// Over a real connection: the client still sends when the hub knows that it is too much.
+    #[tokio::test]
+    async fn hub_stream_says_when_a_chat_is_too_large() {
+        use ocean_protocol::providers::{hub::HubProvider, Provider as _};
+
+        let hub = hub("http://127.0.0.1:9", GLM_AUTH);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub.app.into_make_service_with_connect_info::<SocketAddr>();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut model = Model::openai_compat("glm", "glm-5.4", &address, 8_192, 1_024);
+        model.api = "ocean-hub".into();
+        let context = Context {
+            messages: vec![Message::user_text("x".repeat(3 * MAX_BODY_BYTES))],
+            ..Context::default()
+        };
+        let options = StreamOptions {
+            api_key: Some(hub.key),
+            ..StreamOptions::default()
+        };
+        let hub = HubProvider::new();
+        let reply = hub.stream(&model, &context, &options);
+        let reply = tokio::time::timeout(Duration::from_secs(60), reply).await;
+        let error = reply.expect("the hub answers").err().expect("too large");
+        serving.abort();
+
+        let failure = error.failure();
+        assert_eq!(failure.class, FailureClass::BadRequest, "{error}");
+        assert!(!failure.wait_helps);
+        assert!(
+            error.to_string().contains("too large for the login hub"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

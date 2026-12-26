@@ -235,6 +235,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "intel",
     },
     SlashCommand {
+        name: "/status",
+        desc: "whether everything is all right, and what takes up the disk",
+        group: "intel",
+    },
+    SlashCommand {
         name: "/mcp",
         desc: "tool servers: list, add, login, logout, test, remove, import",
         group: "intel",

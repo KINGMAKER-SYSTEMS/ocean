@@ -26,6 +26,7 @@
 
 mod convert;
 mod daemon;
+mod jobs;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -294,7 +295,7 @@ async fn main() -> AcpResult<()> {
             {
                 let sessions = sessions.clone();
                 let client = client.clone();
-                async move |req: NewSessionRequest, responder, _conn| {
+                async move |req: NewSessionRequest, responder, conn: ConnectionTo<Client>| {
                     // ACP needs a session id NOW. OCEAN-213: mint the DAEMON
                     // session up front (`POST /v1/agent/sessions`) and return the
                     // daemon's id AS the ACP session id, so the two id spaces are
@@ -345,9 +346,12 @@ async fn main() -> AcpResult<()> {
                     };
 
                     tracing::info!(%session_id, %cwd, has_modes = modes.is_some(), "session/new");
-                    let mut resp = NewSessionResponse::new(SessionId::new(session_id));
+                    let session_id = SessionId::new(session_id);
+                    let mut resp = NewSessionResponse::new(session_id.clone());
                     resp.modes = modes;
-                    responder.respond(resp)
+                    responder.respond(resp)?;
+                    // The editor knows the session only now.
+                    conn.send_notification(SessionNotification::new(session_id, jobs::offered()))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -357,7 +361,7 @@ async fn main() -> AcpResult<()> {
             {
                 let sessions = sessions.clone();
                 let client = client.clone();
-                async move |req: LoadSessionRequest, responder, _conn| {
+                async move |req: LoadSessionRequest, responder, conn: ConnectionTo<Client>| {
                     // OCEAN-213: a real resume, not just a cwd restore. Because
                     // `session/new` now mints the daemon session up front and
                     // returns the daemon id AS the ACP id, the id the editor
@@ -441,7 +445,8 @@ async fn main() -> AcpResult<()> {
                     );
                     let mut resp = LoadSessionResponse::new();
                     resp.modes = modes;
-                    responder.respond(resp)
+                    responder.respond(resp)?;
+                    conn.send_notification(SessionNotification::new(req.session_id, jobs::offered()))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -577,6 +582,18 @@ async fn main() -> AcpResult<()> {
                         }
                     };
 
+                    if let Some(asked) = jobs::asked(&prompt) {
+                        let chat = sessions.daemon_id(&session_id);
+                        let (client, to) = (client.clone(), conn.clone());
+                        return conn.spawn(async move {
+                            match jobs::answer(&client, chat.as_deref(), asked).await {
+                                Ok(text) => say_in_chat(&to, &session_id, text),
+                                Err(error) => warn_in_chat(&to, &session_id, &error),
+                            }
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))
+                        });
+                    }
+
                     // Run the turn OFF the event loop. A turn streams for the
                     // whole prompt; awaiting it inline would block the dispatch
                     // loop, so `session/cancel` and Zed's permission responses
@@ -693,8 +710,11 @@ async fn main() -> AcpResult<()> {
 
 /// Show the person what went wrong as a message in the chat.
 fn warn_in_chat(conn: &ConnectionTo<Client>, acp_session_id: &str, error: &anyhow::Error) {
-    let text = text_block(format!("⚠️ ocean-acp: {error:#}"));
-    let chunk = agent_client_protocol::schema::ContentChunk::new(text);
+    say_in_chat(conn, acp_session_id, format!("⚠️ ocean-acp: {error:#}"));
+}
+
+fn say_in_chat(conn: &ConnectionTo<Client>, acp_session_id: &str, text: String) {
+    let chunk = agent_client_protocol::schema::ContentChunk::new(text_block(text));
     let _ = conn.send_notification(SessionNotification::new(
         SessionId::new(acp_session_id.to_string()),
         SessionUpdate::AgentMessageChunk(chunk),

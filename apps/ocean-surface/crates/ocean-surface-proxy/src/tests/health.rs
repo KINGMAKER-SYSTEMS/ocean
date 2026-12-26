@@ -1,11 +1,14 @@
-//! The browser asks this proxy whether the daemon starts a repeated message once.
+//! The browser asks this proxy whether the daemon takes a repeated message once.
 use super::session_list::{daemon, Page};
 use super::*;
 use serde_json::{json, Value};
 
 #[tokio::test]
 async fn health_passes_on_what_the_daemon_says_about_messages() {
-    let page: Page = Arc::new(Mutex::new((StatusCode::OK, r#"{"session_messages":3}"#)));
+    let page: Page = Arc::new(Mutex::new((
+        StatusCode::OK,
+        r#"{"session_messages":3,"room_messages":1}"#,
+    )));
     let mut state = auth_test_state();
     Arc::get_mut(&mut state).unwrap().daemon_url = daemon(page.clone()).await;
     let dist = tempfile::tempdir().unwrap();
@@ -20,7 +23,11 @@ async fn health_passes_on_what_the_daemon_says_about_messages() {
             serde_json::from_slice::<Value>(&body).unwrap()
         }
     };
-    assert_eq!(health().await["session_messages"], 3);
+    let known = health().await;
+    assert_eq!(
+        (&known["session_messages"], &known["room_messages"]),
+        (&json!(3), &json!(1))
+    );
 
     // An older daemon, and one that does not answer. The proxy itself is well.
     for (status, answer, known) in [
@@ -30,7 +37,9 @@ async fn health_passes_on_what_the_daemon_says_about_messages() {
     ] {
         *page.lock().unwrap() = (status, answer);
         let health = health().await;
-        assert_eq!(health["session_messages"], known, "{status} {answer}");
+        for of in ["session_messages", "room_messages"] {
+            assert_eq!(health[of], known, "{of}: {status} {answer}");
+        }
         assert_eq!(health["ok"], true);
     }
 }

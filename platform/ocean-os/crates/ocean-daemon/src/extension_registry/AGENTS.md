@@ -110,7 +110,7 @@ digest and descriptor authority.
   and the exact native authority notice. References only, never secret values.
 - Writer support is Unix-only: reviewed no-replace rename primitives on macOS
   and Linux, fail-closed elsewhere, where every change route answers
-  `unsupported_platform`. Preserve the actual-source Windows reader and
+  `unsupported_platform`. Preserve the Windows reader and
   unsupported supervisor behavior. This module alone does not accept A3a or A3b,
   authorize later stages, or release the live migration hold.
 - Startup recovery runs once, awaited, before the supervisor exists. It returns
@@ -151,7 +151,7 @@ digest and descriptor authority.
   `docs/examples/extensions/turn-counter/` from its install to its removal with the
   commands of `ocean-cli`, and looks for a bound secret in every file and log.
 - Daemon all-target Clippy, test linking, workspace test compilation and the
-  existing actual-source Windows reader check remain parent-owned checks.
+  check of the daemon for Windows remain parent-owned checks.
 
 ## Child devlog Index
 

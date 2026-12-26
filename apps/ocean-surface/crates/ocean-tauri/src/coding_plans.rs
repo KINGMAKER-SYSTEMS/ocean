@@ -26,10 +26,22 @@ use crate::owner_mutation::OwnerMutationReply;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanRoute {
     List,
-    LoginStart { provider: String },
-    LoginPoll { provider: String, attempt: String },
-    LoginCancel { provider: String, attempt: String },
-    Logout { provider: String },
+    LoginStart {
+        provider: String,
+        account: Option<String>,
+    },
+    LoginPoll {
+        provider: String,
+        attempt: String,
+    },
+    LoginCancel {
+        provider: String,
+        attempt: String,
+    },
+    Logout {
+        provider: String,
+        account: Option<String>,
+    },
 }
 
 /// The daemon's provider and attempt ids: alphanumeric, `-` and `_`, at most
@@ -55,12 +67,22 @@ impl PlanRoute {
         kind: &str,
         provider: Option<&str>,
         attempt: Option<&str>,
+        account: Option<&str>,
     ) -> Result<Self, String> {
+        // Only a login and a logout can be about a backup.
+        let backup = account.map(|name| segment(Some(name), "account"));
+        let backup = backup.transpose()?;
         match kind {
-            "list" if provider.is_none() && attempt.is_none() => Ok(Self::List),
             "login_start" if attempt.is_none() => Ok(Self::LoginStart {
                 provider: segment(provider, "provider")?,
+                account: backup,
             }),
+            "logout" if attempt.is_none() => Ok(Self::Logout {
+                provider: segment(provider, "provider")?,
+                account: backup,
+            }),
+            _ if account.is_some() => Err("not a coding plan route".to_string()),
+            "list" if provider.is_none() && attempt.is_none() => Ok(Self::List),
             "login_poll" => Ok(Self::LoginPoll {
                 provider: segment(provider, "provider")?,
                 attempt: segment(attempt, "attempt id")?,
@@ -68,9 +90,6 @@ impl PlanRoute {
             "login_cancel" => Ok(Self::LoginCancel {
                 provider: segment(provider, "provider")?,
                 attempt: segment(attempt, "attempt id")?,
-            }),
-            "logout" if attempt.is_none() => Ok(Self::Logout {
-                provider: segment(provider, "provider")?,
             }),
             _ => Err("not a coding plan route".to_string()),
         }
@@ -87,18 +106,22 @@ impl PlanRoute {
     pub(crate) fn path(&self) -> String {
         match self {
             Self::List => "/v1/auth/providers".to_string(),
-            Self::LoginStart { provider } => format!("/v1/auth/providers/{provider}/login"),
+            Self::LoginStart { provider, .. } => format!("/v1/auth/providers/{provider}/login"),
             Self::LoginPoll { provider, attempt } | Self::LoginCancel { provider, attempt } => {
                 format!("/v1/auth/providers/{provider}/login/{attempt}")
             }
-            Self::Logout { provider } => format!("/v1/auth/providers/{provider}/logout"),
+            Self::Logout { provider, .. } => format!("/v1/auth/providers/{provider}/logout"),
         }
     }
 
     /// The privileged request: method, path and headers are fixed here and
     /// in the transport, and every route is bodiless.
     fn request(&self) -> DaemonRequest {
-        DaemonRequest::operator(self.method(), self.path(), None)
+        let account = match self {
+            Self::LoginStart { account, .. } | Self::Logout { account, .. } => account.clone(),
+            _ => None,
+        };
+        DaemonRequest::operator(self.method(), self.path(), None).about(account)
     }
 }
 
@@ -133,9 +156,15 @@ pub(crate) async fn coding_plan_request(
     kind: String,
     provider: Option<String>,
     attempt: Option<String>,
+    account: Option<String>,
 ) -> Result<OwnerMutationReply, String> {
     require_main_window(window.label(), "coding_plans_window_refused")?;
-    let route = PlanRoute::parse(&kind, provider.as_deref(), attempt.as_deref())?;
+    let route = PlanRoute::parse(
+        &kind,
+        provider.as_deref(),
+        attempt.as_deref(),
+        account.as_deref(),
+    )?;
     let transport = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || send(&transport, &route))
         .await
@@ -186,7 +215,7 @@ mod tests {
             ),
         ];
         for (kind, provider, attempt, method, path) in cases {
-            let route = PlanRoute::parse(kind, provider, attempt).unwrap();
+            let route = PlanRoute::parse(kind, provider, attempt, None).unwrap();
             assert_eq!(route.method(), method, "{kind}");
             assert_eq!(route.path(), path, "{kind}");
             assert!(route.request().is_operator());
@@ -207,7 +236,7 @@ mod tests {
             ("/v1/auth/providers", None, None),
         ] {
             assert!(
-                PlanRoute::parse(kind, provider, attempt).is_err(),
+                PlanRoute::parse(kind, provider, attempt, None).is_err(),
                 "{kind} {provider:?} {attempt:?}"
             );
         }
@@ -218,7 +247,7 @@ mod tests {
         // 64 bytes spanning every allowed character: the widest legal id.
         const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         assert_eq!(ALPHABET.len(), 64);
-        let route = PlanRoute::parse("login_poll", Some(ALPHABET), Some(ALPHABET)).unwrap();
+        let route = PlanRoute::parse("login_poll", Some(ALPHABET), Some(ALPHABET), None).unwrap();
         assert_eq!(
             route,
             PlanRoute::LoginPoll {
@@ -235,13 +264,47 @@ mod tests {
         let overlong = format!("{ALPHABET}x");
         for bad in ["", "a/b", ".", "..", "a%2Fb", "a b", "é", overlong.as_str()] {
             assert!(
-                PlanRoute::parse("login_start", Some(bad), None).is_err(),
+                PlanRoute::parse("login_start", Some(bad), None, None).is_err(),
                 "accepted provider {bad:?}"
             );
             assert!(
-                PlanRoute::parse("login_poll", Some("claude"), Some(bad)).is_err(),
+                PlanRoute::parse("login_poll", Some("claude"), Some(bad), None).is_err(),
                 "accepted attempt {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_login_and_a_logout_can_name_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        for (kind, line) in [
+            (
+                "login_start",
+                "POST /v1/auth/providers/claude/login?account=work HTTP/1.1\r\n",
+            ),
+            (
+                "logout",
+                "POST /v1/auth/providers/claude/logout?account=work HTTP/1.1\r\n",
+            ),
+        ] {
+            let (port, daemon) = fake_daemon(vec![Some(http("200 OK", r#"{"ok":true}"#))]);
+            let route = PlanRoute::parse(kind, Some("claude"), None, Some("work")).unwrap();
+            send(&transport(port, &key), &route).unwrap();
+            let seen = daemon.join().unwrap();
+            assert!(seen[0].starts_with(line), "{}", seen[0]);
+            for bad in ["", "a&b", "a=b", "a b"] {
+                let route = PlanRoute::parse(kind, Some("claude"), None, Some(bad));
+                assert!(route.is_err(), "{kind} {bad:?}");
+            }
+        }
+        for (kind, provider, attempt) in [
+            ("list", None, None),
+            ("login_poll", Some("claude"), Some("a1")),
+            ("login_cancel", Some("claude"), Some("a1")),
+        ] {
+            let route = PlanRoute::parse(kind, provider, attempt, Some("work"));
+            assert!(route.is_err(), "{kind}");
         }
     }
 
@@ -253,7 +316,7 @@ mod tests {
             "202 Accepted",
             r#"{"ok":true,"attempt_id":"a1","authorize_url":"https://claude.ai/x"}"#,
         ))]);
-        let route = PlanRoute::parse("login_start", Some("claude"), None).unwrap();
+        let route = PlanRoute::parse("login_start", Some("claude"), None, None).unwrap();
         let reply = send(&transport(port, &key), &route).unwrap();
         let seen = daemon.join().unwrap();
         assert_eq!(reply.status, 202);
@@ -284,7 +347,7 @@ mod tests {
             "200 OK",
             r#"{"ok":true,"state":"cancelled"}"#,
         ))]);
-        let route = PlanRoute::parse("login_cancel", Some("claude"), Some("a1")).unwrap();
+        let route = PlanRoute::parse("login_cancel", Some("claude"), Some("a1"), None).unwrap();
         let reply = send(&transport(port, &key), &route).unwrap();
         assert_eq!(reply.status, 200);
         let seen = daemon.join().unwrap();

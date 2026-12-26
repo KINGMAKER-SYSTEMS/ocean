@@ -388,7 +388,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and commands come from `ocean_core::extensions`; the web client shows the same.
   ↑ and ↓ select one, and Enter copies its command. The panel sends one GET and
   never a change. Tool servers are another thing and do not belong in it.
-- `/context`, `/diff`, `/spend`, `/rules` and `/lsp` open one read-only panel
+- `/context`, `/diff`, `/spend`, `/rules`, `/status` and `/lsp` open one read-only panel
   (`src/shell/inspect.rs`) on what the daemon answers; none of it is computed or
   kept here. A new command of this kind is a `Topic` and an `Answer`, not another
   overlay. A failed request is shown in the panel, and the answer to a closed
@@ -397,6 +397,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   did not count carries `~`. Long
   lines wrap, because a cut patch would be misread. Verify
   `cargo test --locked -p ocean-tui inspect`.
+- `/status` (`inspect/status.rs`) shows the daemon's sentence for each problem and what
+  takes up the disk. The bottom row only counts the problems, from the `/health` that is
+  asked every 15 seconds anyway (`DaemonHealth::needs_owner`, `HealthSource::Upkeep`), and
+  says nothing when there is none.
 - `/memory [words]` is a page of the same panel (`inspect/memory.rs`). Each letter goes
   into the search, and the daemon answers it; the last list stays until then, and Enter
   waits for it. Only after ↑ or ↓ does `x` mean the chosen note. `shell/app/memory.rs`

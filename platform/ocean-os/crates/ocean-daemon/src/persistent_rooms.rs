@@ -1278,10 +1278,9 @@ pub(super) async fn room_close(
             // task is scheduled. This call is the operational half of that
             // refusal rather than a second copy of it: without it the
             // supervisor would keep an SSE epoch open against a room whose
-            // every ingest now fails, and a store error there breaks the epoch
-            // into `Recover`, so the room would reconnect-loop forever getting
-            // the same refusal. Stopping it is also just true — a frozen room
-            // has nothing left to receive.
+            // every ingest now fails, until one of them ends the epoch and
+            // `run_room` finds the room closed. A frozen room has nothing left
+            // to receive.
             //
             // After the commit and after both wakes, so a tail flushes the
             // close marker first; and this handler holds no store guard here,
