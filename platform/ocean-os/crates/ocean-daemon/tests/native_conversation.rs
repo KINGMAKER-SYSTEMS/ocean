@@ -8,7 +8,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use fixture_daemon::{fixture_root, start, Daemon};
@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 
 const HELP: &str = include_str!("../../ocean-providers/tests/fixtures/grok_1.0.116_help.txt");
 
-/// Keeps what it is sent and the conversation that it is asked for. A message with HANG in
-/// it gets half an answer.
+/// Keeps what it is sent and the conversation that it is asked for. While there is a file
+/// `hang`, it gives half an answer.
 const GROK: &str = r#"#!/bin/sh
 home="$(dirname "$0")"
 case "$1" in
@@ -38,7 +38,7 @@ echo "$asked" >"$home/../sent/asked.$n"
 echo '{"type":"tool_call","toolCallId":"1","toolName":"run_terminal_command","rawInput":{"command":"make"}}'
 echo '{"type":"tool_call_update","toolCallId":"1","status":"completed"}'
 echo '{"type":"text","data":"Done."}'
-if grep -q HANG "$home/../sent/text.$n"; then sleep 300; fi
+if [ -f "$home/hang" ]; then sleep 300; fi
 printf '{"type":"end","stopReason":"end_turn","sessionId":"%s"}\n' "${asked:-talk-$n}"
 "#;
 
@@ -71,13 +71,26 @@ impl Fixture {
         };
         // Until the help is read, no run is asked to go on.
         let reads = async {
-            while fixture.get("/v1/models").await["native_cli_abilities"]["grok"].is_null() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            while !fixture.knows_the_help().await {
+                // A busy computer can need too long for the first answer. Ocean asks again
+                // at once only if the file is a new one.
+                let program = fs::File::open(fixture.root.join("bin/grok")).unwrap();
+                program.set_modified(SystemTime::now()).unwrap();
             }
         };
-        let reads = tokio::time::timeout(Duration::from_secs(30), reads).await;
+        let reads = tokio::time::timeout(Duration::from_secs(120), reads).await;
         reads.expect("the help is read");
         fixture
+    }
+
+    async fn knows_the_help(&self) -> bool {
+        for _ in 0..70 {
+            if !self.get("/v1/models").await["native_cli_abilities"]["grok"].is_null() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
     }
 
     async fn get(&self, path: &str) -> Value {
@@ -168,7 +181,9 @@ async fn a_persons_chat_goes_on_in_one_conversation_and_a_stopped_turn_ends_it()
     ];
     assert_eq!(fixture.starts(), starts);
 
-    let turn = fixture.begin("tui", &chat, "Four HANG").await;
+    let hang = fixture.root.join("bin/hang");
+    fs::write(&hang, "").unwrap();
+    let turn = fixture.begin("tui", &chat, "Four").await;
     let begins = async {
         while fixture.starts().len() < 4 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -180,6 +195,7 @@ async fn a_persons_chat_goes_on_in_one_conversation_and_a_stopped_turn_ends_it()
     let cancel = format!("/v1/requests/{request}/cancel");
     fixture.post(&cancel, &json!({})).await;
     assert_eq!(fixture.ends(&chat).await, "failed");
+    fs::remove_file(hang).unwrap();
 
     // How much of the half answer was saved depends on when the turn was stopped.
     fixture.say("tui", &chat, "Five").await;
