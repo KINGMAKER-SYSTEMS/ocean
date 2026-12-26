@@ -6,6 +6,7 @@ use super::*;
 fn reply(content: Vec<Content>, results: Vec<ToolResultMessage>) -> RecordedReply {
     RecordedReply {
         message: AssistantMessage {
+            native_run: None,
             stop_reason: match results.is_empty() {
                 true => StopReason::Stop,
                 false => StopReason::ToolUse,
