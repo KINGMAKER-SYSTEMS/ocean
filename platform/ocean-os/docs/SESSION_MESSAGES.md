@@ -548,7 +548,7 @@ What follows depends on whether Ocean may [wake](#wakes) the chat:
 
 | Who | What the call does |
 | --- | --- |
-| A chat that is woken: `tui`, `agentsworld-chat`, the Surface clients, `surface-mobile`, connected devices | The turn ends with the call. The wait goes on as a job of the chat, and its end wakes the chat |
+| A chat that is woken: `tui`, `agentsworld-chat`, the Surface clients, `surface-mobile`, connected devices | The turn ends with the call, if the agent asked for nothing else in the same step. The wait goes on as a job of the chat, and its end wakes the chat |
 | A chat in Zed, and any chat in its 20th wake in a row | The call holds the turn until it has happened, for ten minutes at the most, or until the person sends a message. Then the agent can call again. Nothing would begin another turn there |
 | Programs such as the workers of AgentsWorld, helpers, rooms, and clients for speech, Slack and canvas | There is no such tool. A program takes the end of a turn for the end of the work, a helper has a time limit, and in a phone call nobody would know what the silence means. A command can still sleep |
 
@@ -568,9 +568,11 @@ for a `url` only if they also name `web_fetch`, and for `checks` only with `bash
 that stays on its owner's own computers follows the same rules. Without `wait_for`, long
 sleeps stay commands.
 
-If an agent asks for more in the same step after a call that waits, the rest is not started,
-because it may need what the agent waits for. The turn then goes on for one more round, so
-that the agent hears of it and can ask again, for example for a second wait.
+What an agent asks for in the same step after a call that waits is not started, because it
+may need what the agent waits for. A turn ends with a wait only if that was the only call of
+its step. Otherwise the agent is asked once more before the turn ends. So it reads at once
+that a command before the wait failed or that a person denied a call, and can ask again for
+what was not started, for example a second wait.
 
 In a chat with jobs, a command that does nothing but `sleep` for more than two minutes
 becomes a wait for that time. If more comes after the sleep and Ocean may wake the chat, it

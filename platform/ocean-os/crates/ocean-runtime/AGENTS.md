@@ -430,7 +430,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   - `wait.rs` reads the arguments of `wait_for` and looks once whether it has happened. It
     reads as `read` does and opens nothing but plain files, because a pipe would hold it.
     A file can be written anew in its place, with any length, so a look compares a hash of
-    what came before its offset. A call that a wait holds back gives the turn another round.
+    what came before its offset. A wait ends the turn only as the one call of its step;
+    otherwise the model first reads what became of the others.
     `wait/page.rs` asks an address with `fetch_as_tool`, so it has every limit of `web_fetch`;
     a login in the address is refused. `tool_hooks.rs` tells hooks that such a wait reads.
     `JobHost::wait_for` has the rest. `tools/bash/sleeps.rs` knows a command that begins

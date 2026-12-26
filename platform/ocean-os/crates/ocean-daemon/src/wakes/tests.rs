@@ -9,7 +9,7 @@ use std::{
 
 use axum::{extract::State, routing::get, Router};
 use ocean_agent_sdk::AgentTurnStatus;
-use ocean_core::{PermissionDecision, RequestState};
+use ocean_core::{PermissionDecision, PermissionStatus, RequestState};
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, StopReason,
 };
@@ -168,6 +168,22 @@ impl Fixture {
         assert_eq!(answer.0.status, AgentTurnStatus::Running, "{answer:?}");
         self.asked_again(asked).await;
         self.is_free().await;
+    }
+
+    /// The question that the person has to answer.
+    async fn question(&self) -> PermissionStatus {
+        wait_for("the question", async || {
+            let waiting = self.state.permissions.read().await;
+            let waiting = waiting.values().next();
+            waiting.map(|waiter| waiter.status.clone())
+        })
+        .await
+    }
+
+    async fn answer(&self, question: &PermissionStatus, answer: PermissionDecision) {
+        let proof = crate::DecisionProof::Token(None);
+        let id = question.permission_id;
+        crate::resolve_permission_waiter(&self.state, id, answer, proof, true).await;
     }
 
     fn asked(&self) -> usize {
@@ -425,10 +441,7 @@ async fn a_wake_waits_for_the_person_and_ends_with_his_stop() {
     fixture.next(call("write", write));
     let job = fixture.job().await;
     fixture.end(job).await;
-    wait_for("the question", async || {
-        (!fixture.state.permissions.read().await.is_empty()).then_some(())
-    })
-    .await;
+    fixture.question().await;
     let listed = crate::running::running(State(fixture.state.clone())).await;
     let listed = listed.unwrap().0;
     let text = &listed["needs_you"][0]["text"];
@@ -764,6 +777,42 @@ async fn a_chat_can_wait_for_two_things_at_once() {
     );
 }
 
+/// The wait can take days, so the model reads first what became of its other calls.
+#[tokio::test]
+async fn a_turn_does_not_end_for_a_wait_before_the_model_read_its_other_calls() {
+    let fixture = Fixture::new().await;
+    let never = fixture.dir.path().join("never");
+    let wait = || ("wait_for", json!({ "what": "file", "target": never }));
+    let fails = || ("read", json!({ "path": "/nowhere" }));
+    let file = fixture.dir.path().join("file");
+    let denied = || ("write", json!({ "path": file, "content": "x" }));
+    let refused = || ("wait_for", json!({ "target": never }));
+    let steps = [
+        ("fails", vec![fails(), wait()]),
+        ("denied before", vec![denied(), wait()]),
+        ("denied after", vec![wait(), denied()]),
+        ("refused", vec![wait(), refused()]),
+    ];
+    for (waits, (case, calls)) in (1..).zip(steps) {
+        let asks = calls.iter().any(|(name, _)| *name == "write");
+        let asked = fixture.asked();
+        fixture.next(Answer::Calls(calls));
+        let answer = async {
+            if asks {
+                let question = fixture.question().await;
+                assert_eq!(question.tool, "write");
+                let no = PermissionDecision::Deny { reason: None };
+                fixture.answer(&question, no).await;
+            }
+        };
+        tokio::join!(fixture.say(json!({})), answer);
+        assert_eq!(fixture.asked(), asked + 2, "{case}");
+        let running = fixture.store(|store| store.running_jobs()).await;
+        assert_eq!(running.len(), waits, "{case}");
+    }
+    assert!(!file.exists());
+}
+
 /// No chat has `web_fetch`, so a wait must not read an address without a question either.
 #[tokio::test]
 async fn a_chat_asks_before_it_waits_for_an_address() {
@@ -787,22 +836,14 @@ async fn a_chat_asks_before_it_waits_for_an_address() {
             hits.store(0, SeqCst);
             fixture.next(call("wait_for", url()));
             let answer = async {
-                let asked = wait_for("the question", async || {
-                    let waiting = fixture.state.permissions.read().await;
-                    let waiting = waiting.values().next();
-                    waiting.map(|waiter| waiter.status.clone())
-                })
-                .await;
-                assert_eq!(asked.tool, "wait_for url");
+                let question = fixture.question().await;
+                assert_eq!(question.tool, "wait_for url");
                 assert_eq!(hits.load(SeqCst), 0, "{client}");
                 let answer = match is_allowed {
                     true => PermissionDecision::Allow,
                     false => PermissionDecision::Deny { reason: None },
                 };
-                let id = asked.permission_id;
-                let proof = crate::DecisionProof::Token(None);
-                let state = &fixture.state;
-                crate::resolve_permission_waiter(state, id, answer, proof, true).await;
+                fixture.answer(&question, answer).await;
             };
             tokio::join!(fixture.say(json!({ "client_type": client })), answer);
             let offered = fixture.offered();
