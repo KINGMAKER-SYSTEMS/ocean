@@ -35,7 +35,7 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 /// So long somebody waits for all that [`read_about`] reads. After that it hangs.
 const LONGEST: Duration = Duration::from_secs(30);
 /// The same as [`PATIENCE`] for [`ask`]: its folders are only a part of what somebody
-/// waits for. Whoever refuses something for want of an answer asks [`look_in_time`] first.
+/// waits for. Whoever decides something for want of an answer asks [`look_in_time`] first.
 const SHORT_PATIENCE: Duration = Duration::from_secs(3);
 /// After so long, the folders that still wait for their turn get as many threads again.
 const PAUSE: Duration = Duration::from_millis(200);
@@ -261,6 +261,18 @@ async fn on_a_thread<T: Send + 'static>(
 /// it while you hold what others wait for, such as a store. On an async thread the runtime
 /// goes on with another one meanwhile.
 pub fn ask<F, T>(
+    folders: Vec<F>,
+    question: impl Fn(&F) -> T + Send + Sync + 'static,
+) -> HashMap<F, T>
+where
+    F: AsRef<Path> + Clone + Eq + Hash + Send + 'static,
+    T: Send + 'static,
+{
+    ask_for(SHORT_PATIENCE, folders, question)
+}
+
+fn ask_for<F, T>(
+    patience: Duration,
     mut folders: Vec<F>,
     question: impl Fn(&F) -> T + Send + Sync + 'static,
 ) -> HashMap<F, T>
@@ -273,7 +285,7 @@ where
         let mut open = open();
         folders.retain(|folder| !open.about(folder.as_ref()).any(hangs));
     }
-    let hear = || hear_all(folders, Arc::new(question));
+    let hear = || hear_all(patience, folders, Arc::new(question));
     let runtime = Handle::try_current().map(|runtime| runtime.runtime_flavor());
     match runtime {
         Ok(RuntimeFlavor::MultiThread) => block_in_place(hear),
@@ -282,6 +294,7 @@ where
 }
 
 fn hear_all<F, T>(
+    patience: Duration,
     folders: Vec<F>,
     question: Arc<impl Fn(&F) -> T + Send + Sync + 'static>,
 ) -> HashMap<F, T>
@@ -297,7 +310,7 @@ where
     // Not Tokio's clock: a test can stop that.
     let mut heard = time::Instant::now();
     let mut help_at = heard;
-    while !unheard.is_empty() && heard.elapsed() < SHORT_PATIENCE {
+    while !unheard.is_empty() && heard.elapsed() < patience {
         let now = time::Instant::now();
         if now >= help_at {
             help_at = now + PAUSE;
@@ -327,18 +340,19 @@ where
     found
 }
 
-/// [`ask`] about files. The folders around them come first, so that all files in one that
-/// does not answer cost a single thread.
+/// [`ask`] about files, with all of [`PATIENCE`]: what is said of a chat without them can
+/// stay for good. The folders around them come first, so that all files in one that does
+/// not answer cost a single thread.
 pub fn ask_about_files<T: Send + 'static>(
     mut files: Vec<PathBuf>,
     question: impl Fn(&Path) -> T + Send + Sync + 'static,
 ) -> HashMap<PathBuf, T> {
     let folders: HashSet<&Path> = files.iter().filter_map(|file| file.parent()).collect();
     let folders = folders.into_iter().map(Path::to_owned).collect();
-    let heard = ask(folders, |folder: &PathBuf| reach_the_disk(folder));
+    let heard = ask_for(PATIENCE, folders, |folder: &PathBuf| reach_the_disk(folder));
     let is_heard = |file: &PathBuf| file.parent().is_none_or(|at| heard.contains_key(at));
     files.retain(is_heard);
-    ask(files, move |file: &PathBuf| question(file))
+    ask_for(PATIENCE, files, move |file: &PathBuf| question(file))
 }
 
 /// [`ask`] about one folder.

@@ -27,11 +27,14 @@ use tokio::{
 };
 
 const SILENT: &str = "the disk with this folder does not answer";
+const LEFT_OUT: &str = "1 edited file on a disk that does not answer";
 const SILENT_CODE: &str = "folder_does_not_answer";
 /// The first question about a folder waits for ten seconds, and a list of folders for
 /// three.
 const IN_TIME: Duration = Duration::from_secs(20);
 const AT_ONCE: Duration = Duration::from_secs(5);
+/// How each turn ends. In one folder a link leads there, to the other disk.
+const CLAIM: &str = "The first rule is in data/AGENTS.md:1.";
 
 /// A folder that shows another one through a program, which is stopped to make the disk
 /// silent.
@@ -122,9 +125,11 @@ async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> 
         let (_, task) = text.split_once("CALL ")?;
         Some(task.trim().to_owned())
     });
-    let mut choice = json!({"delta": {"content": "done"}, "finish_reason": "stop"});
     // Ocean asks for a title too, without tools.
-    if let (Some(task), true) = (task, request["tools"].is_array()) {
+    let is_turn = request["tools"].is_array();
+    let says = if is_turn { CLAIM } else { "A title" };
+    let mut choice = json!({"delta": {"content": says}, "finish_reason": "stop"});
+    if let (Some(task), true) = (task, is_turn) {
         let (name, arguments) = task.split_once(' ').unwrap();
         let offered = request["tools"].as_array().unwrap();
         let is_offered = offered.iter().any(|tool| tool["function"]["name"] == name);
@@ -399,6 +404,12 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let undo = format!("/v1/sessions/{wrote}/undo");
     let turns_back = recorded().await.unwrap();
     lab.made(&undo, turns_back.clone()).await;
+    // The handover of a chat whose last answer names a file there.
+    let hand_over = |chat: &str| format!("/v1/sessions/{chat}/handoff");
+    let handover = lab.made(&hand_over(&wrote_there), json!({})).await;
+    let handover = handover["handoff"]["path"].as_str().unwrap();
+    let claims = |path: &str| fs::read_to_string(path).unwrap().matches(CLAIM).count();
+    assert_eq!(claims(handover), 2, "the answer, and what is checked");
     tell.send_replace(false);
     *model.asked.lock().unwrap() = 0;
 
@@ -465,6 +476,13 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         ("GET", cwd("/v1/agent/project-commands"), &none, 503, SILENT),
         ("GET", cwd("/v1/agent/rules"), &none, 503, SILENT),
         ("GET", cwd("/v1/agent/handoff"), &none, 503, SILENT),
+        (
+            "GET",
+            format!("/v1/agent/handoff?cwd={}", lab.at("linked")),
+            &none,
+            200,
+            handover,
+        ),
         ("GET", cwd("/v1/lsp"), &none, 503, SILENT),
         ("GET", of_chat("diff"), &none, 503, SILENT),
         ("GET", of_chat("changes"), &none, 200, SILENT),
@@ -497,7 +515,7 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
             format!("/v1/sessions/{wrote_there}/diff"),
             &none,
             200,
-            "1 edited file on a disk that does not answer",
+            LEFT_OUT,
         ),
         (
             "POST",
@@ -592,6 +610,16 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         let answer = answer.to_string();
         let is_right = status == 200 && answer.contains(word) && !answer.contains("not answer");
         assert!(is_right, "{method} {path}: {status} {answer}");
+    }
+
+    // Nor does a chat that names the link in its last answer. Its handover claims nothing
+    // of the file, and what the chat wrote on the other disk is only counted.
+    for (chat, is_left_out) in [(&wrote_there, true), (&wrote_here, false)] {
+        let written = lab.made(&hand_over(chat), json!({})).await;
+        let path = written["handoff"]["path"].as_str().unwrap();
+        assert_eq!(claims(path), 1);
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(text.contains(LEFT_OUT), is_left_out, "{text}");
     }
 
     for turn in &turns {

@@ -417,7 +417,8 @@ transcripts by session id.
   Room. The other way round, `confine` in `room_resources.rs` refuses a
   handover below a contributed folder, by its name. Only claims that the files bear out when it
   is written are kept, so one that fails when it is opened says that the code
-  has moved on. Verify `cargo test --locked -p ocean-agent --lib
+  has moved on. A claim can name a link to another disk: `keep_files` leaves out what does
+  not answer, when it is written and when it is opened. Verify `cargo test --locked -p ocean-agent --lib
   session_inspect` and `cargo test --locked -p ocean-agent --lib
   session::edits`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
@@ -554,7 +555,8 @@ transcripts by session id.
   that depends on more than the folder, such as a file or a chat, belongs in `read_about`,
   which says on what: otherwise one file on another disk takes the folder away from
   everybody. Await `reach` before you read a file that somebody names, and ask about many
-  files with `ask_about_files`, which loses one thread for a folder and not one for each. Never
+  files with `ask_about_files`, which loses one thread for a folder and not one for each, and
+  gives a disk its ten seconds to wake up, because a handover without a file stays so. Never
   call one while you hold what others wait for, such as the store of
   notes. The settings ask too, about all trusted projects at once (`ProjectRoots`), because
   every turn reads them: one that says nothing counts again once it answers. What was not heard

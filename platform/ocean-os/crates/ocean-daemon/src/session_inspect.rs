@@ -10,7 +10,7 @@ use axum::{
 };
 use ocean_agent::{skills, HandoffError, ProjectSource};
 use ocean_core::{FolderRules, HandoffRequest, SessionDiff, SessionId};
-use ocean_spawn::folder::{read_in, NoAnswer};
+use ocean_spawn::folder::{read_about, read_in, NoAnswer};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -142,7 +142,7 @@ pub(super) async fn write_handoff(
         Err(refused) => return refused,
     };
     let folder = PathBuf::from(&changes.root);
-    let written = read_in(&folder, move || {
+    let written = read_about(&folder, session_id, move || {
         let note = request.note.as_deref();
         state.runtime.write_handoff(session_id, note, &changes)
     });

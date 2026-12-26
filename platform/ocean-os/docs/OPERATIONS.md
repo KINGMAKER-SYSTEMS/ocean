@@ -1439,7 +1439,7 @@ else that asks about such a folder, such as the changes of a chat, taking a turn
 rules, the folder picker and a new project: the first one after ten seconds, the others at
 once. A file there that is only linked from a folder elsewhere, or that a chat elsewhere
 wrote, takes nothing else away from that folder: the changes of that chat leave the file out
-and say so. When the disk stops answering in the middle of taking a turn back, that waits for
+and say so, and so does its handover. When the disk stops answering in the middle of taking a turn back, that waits for
 the disk, because it must not end half done. Ocean itself
 starts, works in other folders and stops as always. Its log names the folder. Only a shell
 command that names a file there runs until its time limit.

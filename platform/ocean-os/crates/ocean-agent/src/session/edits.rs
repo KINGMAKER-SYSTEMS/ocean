@@ -397,6 +397,21 @@ mod tests {
         assert_eq!(Vec::from_iter(work.edits.keys()), [&root.join("here.rs")]);
     }
 
+    /// What is left out of a handover stays left out.
+    #[test]
+    fn a_file_whose_disk_has_to_wake_up_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut session = session(&root);
+        let there = root.join("waking-edits/there.rs");
+        session.edits.add(&write(there.to_str().unwrap()), &root);
+        let five_seconds = std::time::Duration::from_secs(5);
+        let _disk = ocean_spawn::folder::dead_disk::DeadDisk::waking("/waking-edits", five_seconds);
+        let work = SessionWork::of(&session).unwrap();
+        assert_eq!(Vec::from_iter(work.edits.keys()), [&there]);
+        assert_eq!(work.silent, 0);
+    }
+
     #[test]
     fn a_session_stored_before_the_record_gets_one_from_its_rows() {
         let folder = Path::new("/work");
