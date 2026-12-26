@@ -425,6 +425,19 @@ fn the_status_names_each_problem_and_what_takes_up_the_disk() {
     }));
     assert_eq!(rows[1], " Everything is all right.");
     assert_eq!(rows[4], " Ocean has not looked at the disk yet.");
+
+    let older = |problems: Value| {
+        let rows = status(json!({
+            "all_right": false, "rev": "ab12", "problems": problems, "storage": null,
+        }));
+        rows[1..3].concat()
+    };
+    assert_eq!(
+        older(json!(["disk-low", "copy-failed"])),
+        " Something is wrong (disk-low, copy-failed). This daemon is too old to \
+         say more; update and restart it."
+    );
+    assert!(older(json!([])).starts_with(" Something is wrong. This daemon is too old"));
 }
 
 #[test]
