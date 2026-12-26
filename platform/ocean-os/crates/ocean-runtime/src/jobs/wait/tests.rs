@@ -160,7 +160,7 @@ fn a_log_that_begins_anew_is_searched_from_its_start() {
     let mut watch = line(&log, "ready$|third");
     watch.searched = vec![Searched {
         to: Some(6),
-        ..Searched::default()
+        known: Some(hash(b"ready\n")),
     }];
     assert_eq!(found(&mut watch), None);
     let saved = serde_json::to_string(watch.searched()).unwrap();
@@ -168,6 +168,46 @@ fn a_log_that_begins_anew_is_searched_from_its_start() {
     let mut watch = line(&log, "ready$|third");
     watch.searched = serde_json::from_str(&saved).unwrap();
     assert_eq!(found(&mut watch).as_deref(), Some("a third line"));
+}
+
+/// It stays the same file for the system, whatever its new length is.
+#[test]
+fn a_file_that_is_written_anew_in_its_place_is_searched_from_its_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    for (before, after, pattern) in [
+        ("pending\n", "success\n", "success"),
+        ("pending", "success", "success"),
+        (
+            "starting\nerror: port in use\n",
+            "starting\nready on 3000\nlistening for requests\n",
+            "^ready",
+        ),
+        // The last lines are the same.
+        ("state: runs\nend\n", "state: done\nend\n", "done"),
+    ] {
+        std::fs::write(&file, before).unwrap();
+        let mut watch = line(&file, pattern);
+        assert_eq!(found(&mut watch), None);
+        assert_eq!(found(&mut watch), None);
+        let saved = serde_json::to_string(watch.searched()).unwrap();
+        std::fs::write(&file, after).unwrap();
+        assert!(found(&mut watch).is_some(), "{before:?}");
+        // Also when that happened while no daemon ran.
+        let mut watch = line(&file, pattern);
+        watch.searched = serde_json::from_str(&saved).unwrap();
+        assert!(found(&mut watch).is_some(), "{before:?}");
+    }
+
+    // A long one, of which only the end is compared.
+    let filler = "filler\n".repeat(3 * KNOWN_BYTES as usize / 7);
+    std::fs::write(&file, format!("{filler}end\n")).unwrap();
+    let mut watch = line(&file, "ready");
+    assert_eq!(found(&mut watch), None);
+    append(&file, "more\n");
+    assert_eq!(found(&mut watch), None);
+    std::fs::write(&file, format!("ready\n{filler}{filler}")).unwrap();
+    assert_eq!(found(&mut watch).as_deref(), Some("ready"));
 }
 
 #[test]

@@ -12,6 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{text, Folder, Stream};
 use crate::tools::path::resolve_against_cwd;
@@ -33,6 +34,8 @@ const CHUNK_BYTES: usize = 1024 * 1024;
 const LOOK_CHUNKS: usize = 64;
 /// How much of a longer line is searched together.
 const LINE_BYTES: usize = 64 * 1024;
+/// How much of what has been searched a look reads again, to see that it is still there.
+const KNOWN_BYTES: u64 = 64 * 1024;
 const SHOWN_LINE_BYTES: usize = 1_000;
 /// A program that starts anew replaces its log. So a file is gone when it was missing in
 /// this many looks in a row.
@@ -228,11 +231,10 @@ impl Seen {
 pub struct Searched {
     /// `None` before the first look.
     to: Option<u64>,
-    /// Which file that was. Another one is searched from its start.
-    inode: u64,
-    /// How long it was when all of it was searched.
-    #[serde(skip)]
-    length: Option<u64>,
+    /// A hash of the last [`KNOWN_BYTES`] before that, or `None` when the file has not been
+    /// there. A program can write a file anew in its place and make it as long as before,
+    /// so only this says whether the rest is new.
+    known: Option<String>,
 }
 
 /// Looks for what a [`Wait`] is about. Nothing here can wait, but the disk.
@@ -283,7 +285,7 @@ impl Watch {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.missing += 1;
                 let was_there = match self.wait.what {
-                    What::Line => self.searched.iter().any(|file| file.inode != 0),
+                    What::Line => self.searched.iter().any(|file| file.known.is_some()),
                     _ => is_known,
                 };
                 let is_gone = was_there && self.missing >= GONE_AFTER;
@@ -366,15 +368,15 @@ fn inode(file: &Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::ino(file)
 }
 
-/// Any number will do that is not zero: the length tells whether a file began anew.
 #[cfg(not(unix))]
 fn inode(_: &Metadata) -> u64 {
-    1
+    0
 }
 
 /// Something with lines, to which more is added at its end.
 enum Text<'a> {
-    File(File, Metadata),
+    /// With its length when it was opened.
+    File(File, u64),
     Printed(&'a Folder, Stream),
 }
 
@@ -385,21 +387,31 @@ impl Text<'_> {
             return Err(io::Error::other("this is no file"));
         }
         let file = File::open(path)?;
-        let metadata = file.metadata()?;
-        Ok(Self::File(file, metadata))
+        let length = file.metadata()?.len();
+        Ok(Self::File(file, length))
     }
 
     fn length(&self) -> u64 {
         match self {
-            Self::File(_, metadata) => metadata.len(),
+            Self::File(_, length) => *length,
             Self::Printed(folder, stream) => folder.printed(*stream),
         }
     }
 
-    fn inode(&self) -> u64 {
+    /// Whether nothing came after these `bytes` when they were read. What a job printed can
+    /// have a gap there.
+    fn ends_with(&self, from: u64, bytes: &[u8]) -> bool {
         match self {
-            Self::File(_, metadata) => inode(metadata),
-            Self::Printed(..) => 1,
+            Self::File(..) => bytes.len() < CHUNK_BYTES,
+            Self::Printed(..) => from + bytes.len() as u64 >= self.length(),
+        }
+    }
+
+    /// How much before `at` a look reads again. What a job has printed never changes.
+    fn known_before(&self, at: u64) -> usize {
+        match self {
+            Self::File(..) => at.min(KNOWN_BYTES) as usize,
+            Self::Printed(..) => 0,
         }
     }
 
@@ -423,44 +435,55 @@ impl Text<'_> {
 impl Searched {
     /// The first line that matches, from where the last look ended. A line without an
     /// end counts, because a program can wait for an answer there. It is searched again
-    /// when there is more of it.
+    /// by the next look, which can find more of it.
     fn find(&mut self, text: &mut Text<'_>, pattern: &Regex) -> io::Result<Option<String>> {
-        let (length, inode) = (text.length(), text.inode());
-        let is_same = self.inode == inode || self.inode == 0;
-        if is_same && self.length == Some(length) {
-            return Ok(None);
-        }
-        let mut at = match self.to {
-            None => length.saturating_sub(BEFORE_BYTES),
-            Some(to) if is_same && to <= length => to,
-            Some(_) => 0,
-        };
-        self.inode = inode;
-        self.length = None;
+        let mut at = self
+            .to
+            .unwrap_or(text.length().saturating_sub(BEFORE_BYTES));
         for _ in 0..LOOK_CHUNKS {
-            let (from, bytes) = text.read(at)?;
-            if let Some(line) = matching_line(&bytes, pattern) {
+            let before = text.known_before(at);
+            // In one piece, so that nobody can write the file anew in between.
+            let (from, bytes) = text.read(at - before as u64)?;
+            let known = bytes.get(..before);
+            let is_same = |bytes: &&[u8]| self.known.as_ref().is_none_or(|it| *it == hash(bytes));
+            if known.filter(is_same).is_none() {
+                *self = Self {
+                    to: Some(0),
+                    known: None,
+                };
+                at = 0;
+                continue;
+            }
+            let new = &bytes[before..];
+            if let Some(line) = matching_line(new, pattern) {
                 return Ok(Some(line));
             }
-            let end = from + bytes.len() as u64;
-            let is_last = end >= length || bytes.is_empty();
-            at = if is_last || bytes.len() == CHUNK_BYTES {
-                let line = bytes.iter().rposition(|byte| *byte == b'\n');
+            let is_last = text.ends_with(from, &bytes) || new.is_empty();
+            let searched = if is_last || bytes.len() == CHUNK_BYTES {
+                let line = new.iter().rposition(|byte| *byte == b'\n');
                 let line = line.map_or(0, |end| end + 1);
                 // Of a very long line only the end is searched once more.
-                from + line.max(bytes.len().saturating_sub(LINE_BYTES)) as u64
+                before + line.max(new.len().saturating_sub(LINE_BYTES))
             } else {
                 // What comes next is no longer kept.
-                end
+                bytes.len()
             };
-            self.to = Some(at);
+            at = from + searched as u64;
+            let known = &bytes[searched - text.known_before(at)..searched];
+            *self = Self {
+                to: Some(at),
+                known: Some(hash(known)),
+            };
             if is_last {
-                self.length = (end >= length).then_some(length);
                 break;
             }
         }
         Ok(None)
     }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn regex(pattern: &str) -> Result<Regex, String> {
