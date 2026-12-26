@@ -410,8 +410,9 @@ def by_programs(rooms):
             if row.get('kind', 'task') != 'task':
                 continue
             client = row['from_label'].split('/')[0] or 'unknown'
-            # The words of a wake never count as typed, so its time could only take what the owner typed.
-            if client == 'ocean-wake':
+            # What Ocean itself goes on with. Its words never count as typed, or are the owner's own, so its time
+            # could only take what the owner typed.
+            if client in ('ocean-wake', RENAMED):
                 continue
             if row.get('from_session') or client not in {*PEOPLE, *SHARED, 'unknown', 'headless'}:
                 # A resumed turn began again without a new message.
