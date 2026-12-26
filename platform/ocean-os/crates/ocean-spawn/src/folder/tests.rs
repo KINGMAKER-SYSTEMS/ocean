@@ -69,6 +69,7 @@ async fn nothing_begins_in_a_folder_that_does_not_answer() {
     assert_eq!(started.unwrap_err().to_string(), NoAnswer.to_string());
 
     drop(disk);
+    tokio::time::resume();
     assert!(look_at(&folder).await.is_some());
     assert_eq!(read_in(&folder, || 7).await, Ok(7));
     let mut pwd = Command::new("pwd");
@@ -83,21 +84,17 @@ async fn nothing_begins_in_a_folder_that_does_not_answer() {
 #[tokio::test(start_paused = true)]
 async fn work_that_never_ends_is_given_up() {
     let (_root, folder) = folder("endless");
+    let (begin, begun) = oneshot::channel();
     let (end, never) = mpsc::channel::<()>();
-    let begun = Instant::now();
-    let work = read_in(&folder, move || never.recv().is_ok());
+    let work = read_in(&folder, move || {
+        begin.send(()).unwrap();
+        never.recv().is_ok()
+    });
     let clock = async {
-        // Tokio's own clock stands still while a blocking thread works.
-        while begun.elapsed() < LONGEST {
-            tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_secs(1)).await;
-        }
-        pending::<()>().await;
+        begun.await.unwrap();
+        tokio::time::advance(LONGEST).await;
     };
-    tokio::select! {
-        done = work => assert_eq!(done, Err(NoAnswer)),
-        () = clock => {}
-    }
+    assert_eq!(tokio::join!(work, clock).0, Err(NoAnswer));
     drop(end);
 }
 

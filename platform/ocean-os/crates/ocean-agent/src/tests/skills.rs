@@ -60,6 +60,7 @@ async fn whoever_looks_for_skills_hears_of_a_dead_disk() {
     let (problems, cwd) = look().await;
     assert!(problems.contains(&silent) && cwd.is_none(), "{problems:?}");
     drop(disk);
+    ocean_spawn::folder::look_at(&project).await.unwrap();
     let (problems, cwd) = look().await;
     assert!(!problems.contains(&silent) && cwd.is_some(), "{problems:?}");
 }
