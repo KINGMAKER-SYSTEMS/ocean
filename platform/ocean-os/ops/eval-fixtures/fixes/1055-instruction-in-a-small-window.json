@@ -1,0 +1,15 @@
+{
+  "fix": "#1055",
+  "fault": "In a small window the tool results pushed the task itself out, and the model answered something else. Only one provider was spared.",
+  "prompt": "Find the codeword PELICAN-7.",
+  "model": "openai-compatible/small",
+  "env": {"OCEAN_YOLO": "1", "OCEAN_LOCAL_CONTEXT_WINDOWS": "{\"openai-compatible/small\": 30000}"},
+  "steps": [
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "echo OLDEST; seq 10000 14000"}}]}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "seq 20000 24000"}}]}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "seq 30000 34000"}}]}},
+    {"reply": {"calls": [{"name": "bash", "arguments": {"command": "seq 40000 44000"}}]}},
+    {"expect": {"text": {"has": ["PELICAN-7", "44000"], "lacks": "OLDEST"}}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

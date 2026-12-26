@@ -1,20 +1,25 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::fs;
 
+use super::walk_control::WalkControl;
+use crate::progress::ToolProgress;
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::read::SharedSnapshots;
 use crate::tools::resource_uri::refuse_mutation;
-use crate::types::{mutation_effect, AgentTool, AgentToolResult, SharedMutationSink};
+use crate::tools::save::{save_all, with_notes, Found, SaveError};
+use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 pub struct EditTool {
     cwd: Option<PathBuf>,
-    /// Deferred consumer of committed writes (IDE01). `None` (the default and
-    /// every direct construction) emits no mutation effect.
-    mutation_sink: Option<SharedMutationSink>,
+    /// What the chat has seen of each file.
+    snapshots: Option<SharedSnapshots>,
 }
 
 impl Default for EditTool {
@@ -27,31 +32,31 @@ impl EditTool {
     pub fn new() -> Self {
         Self {
             cwd: None,
-            mutation_sink: None,
+            snapshots: None,
         }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
         Self {
             cwd: Some(cwd),
-            mutation_sink: None,
+            snapshots: None,
         }
     }
 
-    /// Report each committed edit to `sink` (IDE01). A refused edit (no match,
-    /// ambiguous match, identical strings) or a failed write never produces an
-    /// effect.
-    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
-        self.mutation_sink = Some(sink);
+    /// Lets `write` know what the file holds after an edit.
+    pub fn with_snapshots(mut self, snapshots: SharedSnapshots) -> Self {
+        self.snapshots = Some(snapshots);
         self
     }
 
-    /// [`Self::with_mutation_sink`] for an optional sink: `None` leaves the
-    /// tool unbound, so a session without a deferred consumer keeps its
-    /// byte-identical legacy results.
-    pub fn with_opt_mutation_sink(mut self, sink: Option<SharedMutationSink>) -> Self {
-        self.mutation_sink = sink;
-        self
+    /// The chat knows the whole new text only if it knew the old one: somebody else may
+    /// have changed another place in the file.
+    fn remember(&self, path: &str, before: &str, after: &str) {
+        let store = self.snapshots.as_ref().and_then(|store| store.lock().ok());
+        let Some(mut store) = store else { return };
+        if store.head(path).is_some_and(|seen| seen.text == before) {
+            store.record(path, after, None);
+        }
     }
 }
 
@@ -85,7 +90,17 @@ impl AgentTool for EditTool {
             "required": ["path", "old_string", "new_string"]
         })
     }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.execute_reporting(id, args, ToolProgress::default())
+            .await
+            .map(ToolExecutionResult::into_result)
+    }
+    async fn execute_reporting(
+        &self,
+        _id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -102,58 +117,202 @@ impl AgentTool for EditTool {
             .get("replace_all")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // Degenerate no-op: identical strings can never change the file. Reject
-        // up front so a model looping on a changeless edit gets an actionable
-        // error instead of an "edited" success that alters nothing.
-        if old_s == new_s {
-            return Err(format!(
-                "old_string and new_string are identical — this edit changes nothing in {path}. \
-                 Re-read the file if you expected different content."
-            ));
-        }
-
         // A resource URI is never an edit target (RS01).
         refuse_mutation(path, "edit")?;
-        let display_path = path.to_string();
+        if old_s == new_s {
+            return Ok(nothing_to_change(path));
+        }
+        let display_path = path;
         let path = resolve_against_cwd(self.cwd.as_deref(), path);
 
-        let text = fs::read_to_string(&path)
-            .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => {
-                    format!("read {display_path}: {e} {}", looked_for(&path))
+        let mut may_try_again = true;
+        loop {
+            let found = match Found::at(&path, display_path).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let others = same_name(self.cwd.clone(), path.clone()).await;
+                    let looked_for = looked_for(&path);
+                    return Err(format!("read {display_path}: {e} {looked_for}{others}"));
                 }
-                _ => format!("read {display_path}: {e}"),
-            })?;
-        let count = text.matches(old_s).count();
-        if count == 0 {
-            return Err(format!(
-                "old_string not found in {display_path}\n{}",
-                explain_missing(&text, old_s, new_s)
-            ));
+                found => found.map_err(|e| format!("read {display_path}: {e}"))?,
+            };
+            let text = found
+                .text()
+                .map_err(|e| format!("read {display_path}: {e}"))?
+                .to_owned();
+            let (updated, n) = replaced(&text, old_s, new_s, replace_all, display_path)?;
+            if updated == text {
+                return Ok(nothing_to_change(display_path));
+            }
+            let notes = match save_all(vec![(found, updated.clone())], &progress).await {
+                // Nothing was written, so the edit is made once at most. It fits the new
+                // text too, or it fails.
+                Err(SaveError::Changed(_)) if may_try_again => {
+                    may_try_again = false;
+                    continue;
+                }
+                saved => saved?,
+            };
+            self.remember(display_path, &text, &updated);
+            let answer = format!("edited {display_path}: {n} replacement(s)");
+            let result = AgentToolResult::text(with_notes(answer, &notes));
+            return Ok(ToolExecutionResult::plain(result));
         }
-        if count > 1 && !replace_all {
-            return Err(format!(
-                "old_string occurs {count} times in {display_path}; pass replace_all=true or expand the match\n{}",
-                match_lines(&text, old_s, count)
-            ));
-        }
-        let updated = if replace_all {
-            text.replace(old_s, new_s)
-        } else {
-            text.replacen(old_s, new_s, 1)
-        };
-        fs::write(&path, updated)
-            .await
-            .map_err(|e| format!("write {display_path}: {e}"))?;
-        let n = if replace_all { count } else { 1 };
-        let mut result =
-            AgentToolResult::text(format!("edited {display_path}: {n} replacement(s)"));
-        result
-            .side_effects
-            .extend(mutation_effect(self.mutation_sink.as_ref(), &path));
-        Ok(result)
     }
+}
+
+fn nothing_to_change(path: &str) -> ToolExecutionResult {
+    let answer = format!("nothing to change in {path}: the new text is the same as the old one");
+    ToolExecutionResult::plain(AgentToolResult::text(answer))
+}
+
+/// `text` with `new` in the place of `old`, and how often. `read` shows neither how
+/// lines end nor the spaces before that, so `old` need not have them right if only one
+/// place fits. The file keeps its line ends.
+fn replaced(
+    text: &str,
+    old: &str,
+    new: &str,
+    all: bool,
+    path: &str,
+) -> Result<(String, usize), String> {
+    let (old, new) = match only_line_end(text) {
+        Some(end) => (with_line_end(old, end), with_line_end(new, end)),
+        None => (old.into(), new.into()),
+    };
+    let count = match all {
+        true => text.matches(&*old).count(),
+        false => starts_of(text, &old).count(),
+    };
+    if count > 1 && !all {
+        return Err(format!(
+            "old_string occurs {count} times in {path}; pass replace_all=true or expand the match\n{}",
+            match_lines(text, starts_of(text, &old), count)
+        ));
+    }
+    if count > 0 {
+        return Ok((text.replace(&*old, &new), count));
+    }
+    let places = loose_places(text, &old);
+    let [place] = &places[..] else {
+        return Err(match places.len() {
+            0 => format!(
+                "old_string not found in {path}\n{}",
+                explain_missing(text, &old, &new)
+            ),
+            count => format!(
+                "old_string occurs {count} times in {path} when line ends and the spaces \
+                 before them do not count; expand the match\n{}",
+                match_lines(text, places.iter().map(|place| place.start), count)
+            ),
+        });
+    };
+    let end = only_line_end(
+        text[place.clone()]
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or(""),
+    );
+    let mut new = end.map_or(new.clone(), |end| with_line_end(&new, end));
+    // The last line of a file can lack the newline that `old` ends with.
+    let ends_file = place.end == text.len() && !text.ends_with('\n');
+    if ends_file && old.ends_with('\n') && new.ends_with('\n') {
+        let bare = new.strip_suffix("\r\n").or(new.strip_suffix('\n'));
+        new = bare.unwrap_or(&new).to_owned().into();
+    }
+    let updated = [&text[..place.start], &new, &text[place.end..]].concat();
+    Ok((updated, 1))
+}
+
+/// Where `part` starts in `text`, also where two of these places overlap: then it is not
+/// clear either which one is meant.
+fn starts_of<'a>(text: &'a str, part: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut from = Some(0);
+    std::iter::from_fn(move || {
+        let at = from? + text[from?..].find(part)?;
+        from = text[at..].chars().next().map(|c| at + c.len_utf8());
+        Some(at)
+    })
+}
+
+/// How all lines of `text` end, if they agree.
+fn only_line_end(text: &str) -> Option<&'static str> {
+    match (text.matches('\n').count(), text.matches("\r\n").count()) {
+        (0, _) => None,
+        (_, 0) => Some("\n"),
+        (all, windows) => (all == windows).then_some("\r\n"),
+    }
+}
+
+fn with_line_end<'a>(text: &'a str, end: &str) -> Cow<'a, str> {
+    if !text.contains('\n') {
+        return text.into();
+    }
+    text.replace("\r\n", "\n").replace('\n', end).into()
+}
+
+/// Where `old` is in `text` when line ends, and the spaces before them, do not count.
+fn loose_places(text: &str, old: &str) -> Vec<Range<usize>> {
+    let bare = |line: &str| line.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let mut wanted = String::new();
+    for line in old.split_inclusive('\n') {
+        match line.ends_with('\n') {
+            true => wanted.extend([&line[..bare(line)], "\n"]),
+            false => wanted.push_str(line),
+        }
+    }
+    if wanted.trim().is_empty() {
+        return Vec::new();
+    }
+    // Each line without its end, and where it starts here and in `text`.
+    let (mut loose, mut starts, mut start) = (String::new(), Vec::new(), 0);
+    for line in text.split_inclusive('\n') {
+        starts.push((loose.len(), start));
+        loose.extend([&line[..bare(line)], "\n"]);
+        start += line.len();
+    }
+    starts.push((loose.len(), start));
+    let in_text = |at: usize| {
+        let line = starts.partition_point(|(loose, _)| *loose <= at) - 1;
+        starts[line].1 + at - starts[line].0
+    };
+    starts_of(&loose, &wanted)
+        .map(|at| in_text(at)..in_text(at + wanted.len()))
+        .collect()
+}
+
+/// How long the search for a file of the same name may take.
+const SAME_NAME_TIME: Duration = Duration::from_secs(1);
+
+/// Up to three files of the project that have the name of `path`, those in the most
+/// similar folders first.
+async fn same_name(cwd: Option<PathBuf>, path: PathBuf) -> String {
+    let (_guard, control) = WalkControl::new(SAME_NAME_TIME);
+    let search = move || {
+        let cwd = cwd?;
+        // Outside of a project this could be the whole home folder.
+        let in_project = |cwd: &Path| cwd.ancestors().any(|above| above.join(".git").exists());
+        if !in_project(&cwd) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for entry in ignore::WalkBuilder::new(&cwd).build() {
+            control.check().ok()?;
+            let Ok(entry) = entry else { continue };
+            let is_file = entry.file_type().is_some_and(|kind| kind.is_file());
+            if is_file && Some(entry.file_name()) == path.file_name() {
+                let (ours, theirs) = (path.components().rev(), entry.path().components().rev());
+                let alike = ours.zip(theirs).take_while(|(a, b)| a == b).count();
+                let shown = entry.path().strip_prefix(&cwd).unwrap_or(entry.path());
+                found.push((Reverse(alike), shown.to_path_buf()));
+            }
+        }
+        found.sort();
+        let names = found.iter().take(3).map(|(_, path)| path.to_string_lossy());
+        let names = names.collect::<Vec<_>>().join(", ");
+        (!names.is_empty()).then(|| format!("\nFiles with that name: {names}"))
+    };
+    let found = tokio::task::spawn_blocking(search).await;
+    found.ok().flatten().unwrap_or_default()
 }
 
 /// A line more frequent than this says nothing about where an edit belongs.
@@ -166,8 +325,6 @@ const CONTEXT_BYTES: usize = 200;
 const SHOWN_LINES: usize = 40;
 const SHOWN_BYTES: usize = 4_000;
 const LISTED_MATCHES: usize = 10;
-const SPARE_NEWLINE: &str =
-    " old_string ends with a newline that the file does not have there; leave it out.";
 
 fn looked_for(path: &Path) -> String {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -180,11 +337,10 @@ fn line_of(text: &str, at: usize) -> usize {
 }
 
 /// Where an ambiguous `old_string` starts.
-fn match_lines(text: &str, old: &str, count: usize) -> String {
-    let mut lines: Vec<usize> = text
-        .match_indices(old)
+fn match_lines(text: &str, starts: impl Iterator<Item = usize>, count: usize) -> String {
+    let mut lines: Vec<usize> = starts
         .take(LISTED_MATCHES)
-        .map(|(at, _)| line_of(text, at))
+        .map(|at| line_of(text, at))
         .collect();
     lines.dedup();
     let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
@@ -202,46 +358,20 @@ fn match_lines(text: &str, old: &str, count: usize) -> String {
 /// guard compares results.
 fn explain_missing(text: &str, old: &str, new: &str) -> String {
     let mut out = String::new();
-    let windows = new.replace("\r\n", "\n").replace('\n', "\r\n");
-    let applied = text.find(new).or_else(|| text.find(&windows));
-    if let Some(at) = applied.filter(|_| !new.trim().is_empty()) {
+    if let Some(at) = text.find(new).filter(|_| !new.trim().is_empty()) {
         out.push_str(&format!(
             "new_string is already in the file at line {}; this edit may already be applied.\n",
             line_of(text, at)
         ));
     }
-    out.push_str(&other_line_ends(text, old).unwrap_or_else(|| closest_place(text, old)));
+    out.push_str(&closest_place(text, old));
     out
-}
-
-/// What to say when only the line ends keep `old` from matching.
-fn other_line_ends(text: &str, old: &str) -> Option<String> {
-    let (plain, wanted) = (text.replace("\r\n", "\n"), old.replace("\r\n", "\n"));
-    let (at, spare) = match plain.find(&wanted) {
-        Some(at) => (at, ""),
-        // The last line of a file can lack the newline `old` ends with.
-        None => {
-            let wanted = wanted.strip_suffix('\n').filter(|w| !w.is_empty())?;
-            (plain.strip_suffix(wanted)?.len(), SPARE_NEWLINE)
-        }
-    };
-    let first = line_of(&plain, at);
-    let lines: Vec<&str> = text
-        .split_inclusive('\n')
-        .skip(first - 1)
-        .take(old.lines().count())
-        .collect();
-    Some(format!(
-        "old_string is at line {first}, but its line ends differ.{}{spare}",
-        line_end_advice(old, &lines)
-    ))
 }
 
 /// The lines of `text` that `old` resembles most, compared line by line without
 /// their indentation.
 fn closest_place(text: &str, old_string: &str) -> String {
     let file: Vec<&str> = text.lines().collect();
-    let with_ends: Vec<&str> = text.split_inclusive('\n').collect();
     let old: Vec<&str> = old_string.lines().map(str::trim).collect();
     let mut places: HashMap<&str, Vec<usize>> = old.iter().map(|line| (*line, vec![])).collect();
     for (at, line) in file.iter().enumerate() {
@@ -311,10 +441,6 @@ fn closest_place(text: &str, old_string: &str) -> String {
     );
     if can_copy {
         out.push_str("Copy old_string exactly from these lines.");
-        out.push_str(line_end_advice(old_string, &with_ends[first..=last]));
-        if old_string.ends_with('\n') && !with_ends[last].ends_with('\n') {
-            out.push_str(SPARE_NEWLINE);
-        }
     } else {
         out.truncate(out.trim_end().len());
     }
@@ -362,165 +488,160 @@ fn cut(text: &str, mut bytes: usize) -> &str {
     &text[..bytes]
 }
 
-/// What the shown lines cannot tell: how `old` must end its lines to match
-/// `lines`, which still hold their line ends.
-fn line_end_advice(old: &str, lines: &[&str]) -> &'static str {
-    if !old.contains('\n') {
-        return "";
-    }
-    // Whether some lines end with `\r\n`, and whether some end with `\n` alone.
-    let ends = |lines: &[&str]| {
-        let windows = lines.iter().any(|line| line.ends_with("\r\n"));
-        let unix = |line: &&str| line.ends_with('\n') && !line.ends_with("\r\n");
-        (windows, lines.iter().any(unix))
-    };
-    let compared = match lines.split_last() {
-        Some((_, before)) if !old.ends_with('\n') => before,
-        _ => lines,
-    };
-    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
-    match (ends(compared), ends(&old_lines)) {
-        ((true, true), _) => " The line ends here are a mix of \\r\\n and \\n: edit one line at a time, without its line end.",
-        ((true, false), (_, true)) => " The file has Windows line ends: write \\r\\n, not \\n, between the lines of old_string and new_string.",
-        ((false, true), (true, _)) => " The file has Unix line ends: write \\n, not \\r\\n, between the lines of old_string and new_string.",
-        _ => "",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{forward_mutations, MutationSink, ToolSideEffect};
-    use std::sync::{Arc, Mutex};
+    use crate::round_listener::Written;
+    use std::sync::Arc;
 
-    /// Every mutation a recording sink observed.
-    #[derive(Default)]
-    struct Recording {
-        seen: Mutex<Vec<(PathBuf, u64)>>,
-        drains: Mutex<usize>,
-    }
-
-    #[async_trait]
-    impl MutationSink for Recording {
-        fn record(&self, mutation: &ToolSideEffect) {
-            let ToolSideEffect::FileMutation { path, mutation_id } = mutation else {
-                panic!("only file mutations are recorded");
-            };
-            self.seen.lock().unwrap().push((path.clone(), *mutation_id));
-        }
-        async fn drain(&self) -> Option<String> {
-            *self.drains.lock().unwrap() += 1;
-            None
-        }
-    }
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ocean-edit-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    async fn execute(tool: &EditTool, args: Value) -> Result<AgentToolResult, String> {
-        tool.execute("call-1", args).await
-    }
-
-    /// A committed edit reports exactly one mutation for the resolved path;
-    /// each refusal reports none, so a refused edit never looks like a write.
     #[tokio::test]
-    async fn only_a_committed_edit_reports_a_mutation() {
-        let dir = scratch("committed");
-        let path = dir.join("lib.rs");
-        fs::write(
-            &path,
-            "fn a() {}
-fn b() {}
-",
-        )
-        .await
-        .unwrap();
-
-        let sink = Arc::new(Recording::default());
-        let tool = EditTool::for_cwd(dir.clone()).with_mutation_sink(sink.clone());
-
-        let ok = execute(
-            &tool,
-            json!({"path": "lib.rs", "old_string": "fn a", "new_string": "fn z"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            ok.side_effects.len(),
-            1,
-            "a committed edit carries one effect"
-        );
-        // Only the agent loop hands a result's effects to the sink (in
-        // `record_mutations`); a direct `execute` must not. Forward them the
-        // way the loop does before asserting what the sink observed.
-        assert!(
-            sink.seen.lock().unwrap().is_empty(),
-            "a direct execute never reports to the sink itself"
-        );
-        forward_mutations(
-            Some(&(sink.clone() as Arc<dyn MutationSink>)),
-            &ok.side_effects,
-        );
-        assert_eq!(
-            sink.seen.lock().unwrap().as_slice(),
-            [(path.clone(), next_mutation_id_of(&ok.side_effects[0]))]
-        );
-
-        for refused in [
-            json!({"path": "lib.rs", "old_string": "absent", "new_string": "x"}),
-            json!({"path": "lib.rs", "old_string": "fn ", "new_string": "x"}),
-            json!({"path": "lib.rs", "old_string": "fn a", "new_string": "fn a"}),
-            json!({"path": "missing.rs", "old_string": "a", "new_string": "b"}),
+    async fn only_an_edit_that_was_made_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, "fn a() {}\nfn b() {}\n").unwrap();
+        let written = Arc::new(Written::default());
+        let tool = EditTool::for_cwd(dir.path().to_path_buf());
+        for (file, old, new, is_ok, made) in [
+            ("lib.rs", "absent", "x", false, false),
+            ("lib.rs", "fn ", "x", false, false),
+            ("lib.rs", "fn a", "fn a", true, false),
+            ("lib.rs", "a() {}  \n", "a() {}\n", true, false),
+            ("missing.rs", "a", "b", false, false),
+            ("lib.rs", "fn a", "fn z", true, true),
         ] {
-            let error = execute(&tool, refused)
-                .await
-                .expect_err("the edit is refused");
-            assert!(!error.is_empty());
+            let args = json!({"path": file, "old_string": old, "new_string": new});
+            let progress = ToolProgress::heard_by(vec![written.clone()]);
+            let result = tool.execute_reporting("", args, progress).await;
+            assert_eq!(result.is_ok(), is_ok, "{file} {old}");
+            assert_eq!(!written.0.lock().unwrap().is_empty(), made, "{file} {old}");
         }
-        assert_eq!(
-            sink.seen.lock().unwrap().len(),
-            1,
-            "refused edits report no mutation"
-        );
-        let _ = fs::remove_dir_all(&dir).await;
+        assert_eq!(*written.0.lock().unwrap(), [path.canonicalize().unwrap()]);
     }
 
-    /// Without a bound sink the tool's result is byte-identical to the legacy
-    /// one: no effect, and no id minted.
+    #[test]
+    fn line_ends_and_the_spaces_before_them_do_not_keep_an_edit_from_its_place() {
+        for (text, old, new, updated) in [
+            // The model writes `\n` for any line end, and the file keeps its own.
+            (
+                "a\r\nb\r\nc\r\n",
+                "a\nb\n",
+                "x\ny\nz\n",
+                "x\r\ny\r\nz\r\nc\r\n",
+            ),
+            ("a\r\nb\r\n", "b", "b\nc", "a\r\nb\r\nc\r\n"),
+            ("a\r\n}\r\n", "\n}", "\nb\n}", "a\r\nb\r\n}\r\n"),
+            ("a\nb\n", "a\r\nb", "x\r\ny", "x\ny\n"),
+            // Only here the lines end in two ways. The place decides.
+            ("a\r\nb\nc\n", "a\nb\nc", "x\ny", "x\r\ny\n"),
+            // Spaces before a line end.
+            ("a  \nb\t\nc\n", "a\nb\nc", "x", "x\n"),
+            ("a\nb\n", "a \nb", "x\nb", "x\nb\n"),
+            ("if a {  \n  b\n}\n", "{\n  b", "{\n  c", "if a {\n  c\n}\n"),
+            // The last line has no newline and gets none.
+            ("a\nb", "a\nb\n", "a\nc\n", "a\nc"),
+            ("a\r\nb", "b\n", "c\n", "a\r\nc"),
+            // The mark at the start of a file stays.
+            ("\u{feff}a\r\nb\r\n", "a\nb", "x\nb", "\u{feff}x\r\nb\r\n"),
+            // What fits exactly is taken as it is.
+            ("a  \nb\n", "a  \n", "a\n", "a\nb\n"),
+        ] {
+            let result = replaced(text, old, new, false, "a.txt");
+            assert_eq!(result, Ok((updated.to_owned(), 1)), "{text:?} {old:?}");
+        }
+        // Two places fit then, or anything would.
+        let error = replaced("a \nb\na\t\nb\n", "a\nb", "x", false, "a.txt").unwrap_err();
+        assert!(
+            error.contains("occurs 2 times in a.txt when line ends"),
+            "{error}"
+        );
+        assert!(error.ends_with("Matches start at line(s) 1, 3."), "{error}");
+        assert!(replaced("a\n \nb\n", " \t\n", "x", false, "a.txt").is_err());
+        // Also when they overlap, whether or not line ends count.
+        for (text, all, updated) in [
+            ("a \na \na \n", false, None),
+            ("a\na\na\n", false, None),
+            ("a\na\na\n", true, Some("x\na\n")),
+            ("é\né\n", false, Some("x\n")),
+        ] {
+            let old = if text.starts_with('a') {
+                "a\na\n"
+            } else {
+                "é\né\n"
+            };
+            let result = replaced(text, old, "x\n", all, "a.txt");
+            match updated {
+                Some(updated) => assert_eq!(result, Ok((updated.to_owned(), 1))),
+                None => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains("occurs 2 times"), "{error}");
+                    assert!(error.ends_with("start at line(s) 1, 2."), "{error}");
+                }
+            }
+        }
+    }
+
+    /// Both agents wait for the other's save, or read again. None overwrites.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn edits_of_one_file_at_the_same_time_all_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "end\n").unwrap();
+        let tool = Arc::new(EditTool::for_cwd(dir.path().to_path_buf()));
+        let agents = (0..4).map(|agent| {
+            let tool = tool.clone();
+            tokio::spawn(async move {
+                let mut made = Vec::new();
+                for n in 0..15 {
+                    let line = format!("{agent}-{n}\n");
+                    let new = format!("{line}end\n");
+                    let args = json!({"path": "a.txt", "old_string": "end\n", "new_string": new});
+                    match tool.execute("", args).await {
+                        Ok(_) => made.push(line),
+                        Err(error) => assert!(error.contains("it changed"), "{error}"),
+                    }
+                }
+                made
+            })
+        });
+        let made = futures::future::join_all(agents).await;
+        let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+        let mut made: Vec<_> = made.into_iter().flat_map(Result::unwrap).collect();
+        made.push("end\n".into());
+        lines.sort_unstable();
+        made.sort_unstable();
+        assert_eq!(lines, made);
+        assert!(made.len() > 15, "{} edits were made", made.len());
+    }
+
     #[tokio::test]
-    async fn without_a_sink_no_effect_is_emitted() {
-        let dir = scratch("unbound");
-        fs::write(
-            dir.join("lib.rs"),
-            "abc
-",
-        )
-        .await
-        .unwrap();
-        let tool = EditTool::for_cwd(dir.clone());
-        let ok = execute(
-            &tool,
-            json!({"path": "lib.rs", "old_string": "abc", "new_string": "xyz"}),
-        )
-        .await
-        .unwrap();
-        assert!(ok.side_effects.is_empty());
-        assert_eq!(
-            fs::read_to_string(dir.join("lib.rs")).await.unwrap(),
-            "xyz
-"
+    async fn a_missing_file_names_those_of_the_project_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "a/mod.rs",
+            "b/tools/mod.rs",
+            "c/mod.rs",
+            "d/mod.rs",
+            "out/mod.rs",
+        ] {
+            let file = dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), "out\n").unwrap();
+        let tool = EditTool::for_cwd(dir.path().to_path_buf());
+        let args = json!({"path": "src/tools/mod.rs", "old_string": "a", "new_string": "b"});
+        let error = tool.execute("", args.clone()).await.unwrap_err();
+        assert!(
+            !error.contains("Files with"),
+            "outside of a project: {error}"
         );
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    fn next_mutation_id_of(effect: &ToolSideEffect) -> u64 {
-        let ToolSideEffect::FileMutation { mutation_id, .. } = effect else {
-            panic!("expected a file mutation");
-        };
-        *mutation_id
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let error = tool.execute("", args).await.unwrap_err();
+        let names = ["b/tools/mod.rs", "a/mod.rs", "c/mod.rs"].map(|name| {
+            let name = name.split('/').collect::<PathBuf>();
+            name.display().to_string()
+        });
+        let names = format!("\nFiles with that name: {}", names.join(", "));
+        assert!(error.ends_with(&names), "{error}");
     }
 }

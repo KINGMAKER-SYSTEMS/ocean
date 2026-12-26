@@ -53,6 +53,9 @@ pub enum Purpose {
     Watcher,
     /// Ocean's own program that takes one file apart, which can come from anybody.
     Reader,
+    /// A language server. All chats in a project share it, so nothing that holds for one
+    /// chat may hold for it.
+    LanguageServer,
 }
 
 tokio::task_local! {
@@ -611,7 +614,7 @@ mod tests {
             assert_eq!(lower, normal + STEPS_BACK);
             assert_eq!(giving_way(false, priority(purpose)).await, normal);
         }
-        for purpose in [Purpose::Probe, Purpose::Record] {
+        for purpose in [Purpose::Probe, Purpose::Record, Purpose::LanguageServer] {
             assert_eq!(giving_way(true, priority(purpose)).await, normal);
         }
 

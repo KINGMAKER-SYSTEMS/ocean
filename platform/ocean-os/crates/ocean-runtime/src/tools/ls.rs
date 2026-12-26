@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tokio::fs;
 
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::save::is_unfinished;
 use crate::types::{AgentTool, AgentToolResult};
 
 pub struct LsTool {
@@ -106,6 +107,9 @@ fn list(
     for entry in read {
         control.check()?;
         let entry = entry.map_err(|e| format!("listing incomplete: {e}"))?;
+        if is_unfinished(&entry.file_name()) {
+            continue;
+        }
         let ft = entry
             .file_type()
             .map_err(|e| format!("listing incomplete: {e}"))?;

@@ -70,7 +70,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   `PermissionDecisionRequest.by_person` is the client's word that one did; set it
   only from a key press or a click. Both are additive and absent when false.
 - `can_always_allow` (`PermissionStatus`, `OceanEvent::PermissionRequest`) says that
-  `allow_session` would cover later calls of the tool. Offer that answer only then:
+  `allow_session` would cover later calls of the tool, or of the same kind if `tool`
+  names one, such as `lsp rename`. Offer that answer only then:
   otherwise it counts for the one call. `PermissionStatus.room` is the key of the
   room whose agent asks. Both are additive and absent when they say nothing.
 - `DurableSessionTurn` keeps what a turn that goes on with it runs with, such as

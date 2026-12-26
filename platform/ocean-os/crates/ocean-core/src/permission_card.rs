@@ -123,7 +123,43 @@ fn title(
                 None => format!("Open {host}"),
             })
         }
-        _ => None,
+        _ => lsp_title(tool.strip_prefix("lsp ")?, args),
+    }
+}
+
+/// `asked` is what the tool `lsp` needs permission for in this call.
+fn lsp_title(asked: &str, args: &Value) -> Option<String> {
+    let text = |name| args.get(name).and_then(Value::as_str);
+    let change = ["rename", "rename_file", "apply"]
+        .into_iter()
+        .find_map(|change| Some((asked.strip_suffix(change)?, change)));
+    let servers = change.map_or(Some(asked), |(rest, _)| rest.strip_suffix(" and "));
+    let start = servers.and_then(|servers| servers.strip_prefix("start "));
+    let start = start.map(|servers| {
+        let servers = visible(servers);
+        format!("Start {servers}, which may run build scripts of the project")
+    });
+    let change = change.and_then(|(_, change)| match change {
+        "rename" => {
+            let (old, new) = (visible(text("symbol")?), visible(text("new_name")?));
+            Some(format!("Rename {old} to {new} in every file that names it"))
+        }
+        "rename_file" => {
+            let (old, new) = (visible(text("file")?), visible(text("new_file")?));
+            Some(format!(
+                "Move {old} to {new} and change the imports that name it"
+            ))
+        }
+        _ => {
+            let (number, file) = (args.get("number")?.as_u64()?, visible(text("file")?));
+            Some(format!(
+                "Write change {number} that the language server offered for {file}"
+            ))
+        }
+    });
+    match (start, change) {
+        (Some(start), Some(change)) => Some(format!("{change}. {start}")),
+        (start, change) => start.or(change),
     }
 }
 
@@ -280,6 +316,49 @@ mod tests {
             assert_eq!(title("web_fetch", args).as_deref(), shown, "{url}");
         }
         assert_eq!(title("land_pr", json!({ "url": "https://a.b" })), None);
+    }
+
+    #[test]
+    fn a_language_server_says_what_its_start_can_do() {
+        let args = json!({
+            "symbol": "foo", "new_name": "bar", "file": "a.rs", "new_file": "b.rs", "number": 2
+        });
+        for (asked, shown) in [
+            (
+                "lsp start gopls",
+                Some("Start gopls, which may run build scripts of the project"),
+            ),
+            (
+                "lsp rename",
+                Some("Rename foo to bar in every file that names it"),
+            ),
+            (
+                "lsp start gopls and rename",
+                Some(
+                    "Rename foo to bar in every file that names it. \
+                     Start gopls, which may run build scripts of the project",
+                ),
+            ),
+            (
+                "lsp rename_file",
+                Some("Move a.rs to b.rs and change the imports that name it"),
+            ),
+            (
+                "lsp start gopls and rust-analyzer and rename_file",
+                Some(
+                    "Move a.rs to b.rs and change the imports that name it. \
+                     Start gopls and rust-analyzer, which may run build scripts of the project",
+                ),
+            ),
+            (
+                "lsp apply",
+                Some("Write change 2 that the language server offered for a.rs"),
+            ),
+            ("lsp reload", None),
+            ("lsp", None),
+        ] {
+            assert_eq!(title(asked, args.clone()).as_deref(), shown, "{asked}");
+        }
     }
 
     #[test]

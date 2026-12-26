@@ -347,8 +347,8 @@ tools have only their own name. A tool that the model reaches through `call_tool
 as itself.
 
 A rule about every change of a file needs more names than `Edit` and `Write`: `Bash` can
-change any file, so can the tools of your tool servers, and `lsp` can rename a symbol in
-many files at once (`action` is `rename` and `apply` is `true`).
+change any file, so can the tools of your tool servers, and `lsp` can change many files at
+once (`action` is `rename` or `rename_file` and `apply` is `true`, or `action` is `apply`).
 
 The [code that Ocean looks up](OPERATIONS.md#starting-code) for the first message of a chat
 comes without a tool, so no tool hook sees it. A chat in which a `PreToolUse` hook runs for

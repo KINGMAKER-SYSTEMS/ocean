@@ -1,0 +1,20 @@
+{
+  "fix": "#2601",
+  "fault": "A provider that said inside its reply that it was busy ended the turn at once. Only Claude's was tried again.",
+  "prompt": "Do the task.",
+  "model": "xai/grok-4.7",
+  "logins": ["xai", "openai-codex", "google"],
+  "steps": [
+    {"expect": {"provider": "xai"}, "reply": {"end": {"code": "rate_limit_exceeded", "message": "busy"}}},
+    {"expect": {"provider": "xai"}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"model_id": "openai-codex/gpt-6.2-sol"}},
+    {"expect": {"provider": "openai-codex"}, "reply": {"end": {"code": "server_is_overloaded", "message": "busy"}}},
+    {"expect": {"provider": "openai-codex"}, "reply": "Done."},
+    {"event": {"type": "turn_finished", "status": "completed"}},
+    {"turn": {"model_id": "google/gemini-9"}},
+    {"expect": {"provider": "google"}, "reply": {"end": {"code": 503, "status": "UNAVAILABLE", "message": "busy"}}},
+    {"expect": {"provider": "google"}, "reply": "Done."}
+  ],
+  "test": ["true"]
+}

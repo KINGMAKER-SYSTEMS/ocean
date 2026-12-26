@@ -2,17 +2,18 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::fs;
 
+use crate::progress::ToolProgress;
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::read::SharedSnapshots;
 use crate::tools::resource_uri::refuse_mutation;
-use crate::types::{mutation_effect, AgentTool, AgentToolResult, SharedMutationSink};
+use crate::tools::save::{save_all, with_notes, Found};
+use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
 pub struct WriteTool {
     cwd: Option<PathBuf>,
-    /// Deferred consumer of committed writes (IDE01). `None` (the default and
-    /// every direct construction) emits no mutation effect.
-    mutation_sink: Option<SharedMutationSink>,
+    /// What the chat has seen of each file.
+    snapshots: Option<SharedSnapshots>,
 }
 
 impl Default for WriteTool {
@@ -25,30 +26,20 @@ impl WriteTool {
     pub fn new() -> Self {
         Self {
             cwd: None,
-            mutation_sink: None,
+            snapshots: None,
         }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
         Self {
             cwd: Some(cwd),
-            mutation_sink: None,
+            snapshots: None,
         }
     }
 
-    /// Report each committed write to `sink` (IDE01). Only a successful
-    /// `fs::write` produces an effect; the effect is never placed on the live
-    /// event bus.
-    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
-        self.mutation_sink = Some(sink);
-        self
-    }
-
-    /// [`Self::with_mutation_sink`] for an optional sink: `None` leaves the
-    /// tool unbound, so a session without a deferred consumer keeps its
-    /// byte-identical legacy results.
-    pub fn with_opt_mutation_sink(mut self, sink: Option<SharedMutationSink>) -> Self {
-        self.mutation_sink = sink;
+    /// Refuses to replace a file that changed after the chat last saw it.
+    pub fn with_snapshots(mut self, snapshots: SharedSnapshots) -> Self {
+        self.snapshots = Some(snapshots);
         self
     }
 }
@@ -81,7 +72,17 @@ impl AgentTool for WriteTool {
             "required": ["path", "content"]
         })
     }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.execute_reporting(id, args, ToolProgress::default())
+            .await
+            .map(ToolExecutionResult::into_result)
+    }
+    async fn execute_reporting(
+        &self,
+        _id: &str,
+        args: Value,
+        progress: ToolProgress,
+    ) -> Result<ToolExecutionResult, String> {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -95,38 +96,38 @@ impl AgentTool for WriteTool {
         refuse_mutation(path, "write")?;
         let display_path = path.to_string();
         let path = resolve_against_cwd(self.cwd.as_deref(), path);
-        if let Some(parent) = Path::new(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).await.map_err(|e| {
-                    format!(
-                        "could not create parent directory {}: {e}",
-                        parent.display()
-                    )
-                })?;
-            }
-        }
-        fs::write(&path, content)
+        let found = Found::at_or_missing(&path, &display_path)
             .await
             .map_err(|e| format!("write {display_path}: {e}"))?;
-        let mut result =
-            AgentToolResult::text(format!("wrote {} bytes to {}", content.len(), display_path));
-        result
-            .side_effects
-            .extend(mutation_effect(self.mutation_sink.as_ref(), &path));
-        Ok(result)
+        let snapshots = || self.snapshots.as_ref()?.lock().ok();
+        if let (Some(store), Some(now)) = (snapshots(), found.bytes()) {
+            let seen = store.head(&display_path);
+            if seen.is_some_and(|seen| seen.text.as_bytes() != now) {
+                return Err(format!(
+                    "write {display_path}: it changed since you last read it; nothing was \
+                     written. Read it again first."
+                ));
+            }
+        }
+        let notes = save_all(vec![(found, content.to_owned())], &progress).await?;
+        if let Some(mut store) = snapshots() {
+            store.record(&display_path, content, [(1, content.lines().count())]);
+        }
+        let answer = format!("wrote {} bytes to {display_path}", content.len());
+        let result = AgentToolResult::text(with_notes(answer, &notes));
+        Ok(ToolExecutionResult::plain(result))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::fs;
 
-    /// When the would-be parent directory is actually a regular file,
-    /// `create_dir_all` fails. The write tool must surface that dir-creation
-    /// failure (naming the directory + underlying cause) rather than letting
-    /// the later `fs::write` mask it as a confusing not-found.
+    /// When the would-be parent directory is actually a regular file, it cannot be
+    /// created. The error must name the directory and the cause.
     #[tokio::test]
-    async fn write_surfaces_create_dir_all_failure_when_parent_is_a_file() {
+    async fn write_names_the_parent_directory_that_is_a_file() {
         // Create a temp file that we'll then treat as a directory.
         let mut blocker = std::env::temp_dir();
         blocker.push(format!("ocean187-parent-{}", std::process::id()));
@@ -137,7 +138,7 @@ mod tests {
             .await
             .expect("create blocker file");
 
-        // Target lives "under" the file → create_dir_all(blocker) must fail.
+        // The target is "under" the file.
         let target = blocker.join("child.txt");
 
         let tool = WriteTool::new();
@@ -165,5 +166,57 @@ mod tests {
 
         // cleanup
         let _ = fs::remove_file(&blocker).await;
+    }
+
+    /// Also in the profile that shows no tags, and under another name for the file.
+    #[tokio::test]
+    async fn a_file_that_changed_since_the_chat_saw_it_is_not_replaced() {
+        use crate::capability::{BuiltinProvider, CapabilityProvider, SessionContext};
+        for hashline in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("a.txt");
+            std::fs::write(&file, "one\n").unwrap();
+            let ctx = SessionContext {
+                cwd: dir.path().to_path_buf(),
+                session_id: Some("chat".into()),
+                hashline,
+                ..SessionContext::default()
+            };
+            let tools = BuiltinProvider::new().tools(&ctx).await;
+            let run = |name: &str, args: Value| {
+                let tool = tools.iter().find(|tool| tool.name() == name).unwrap();
+                tool.execute("", args)
+            };
+            let write = |path: String, content: &str| {
+                run("write", json!({"path": path, "content": content}))
+            };
+            let absolute = || file.display().to_string();
+            let on_disk = || std::fs::read_to_string(&file).unwrap();
+
+            run("read", json!({"path": "a.txt"})).await.unwrap();
+            std::fs::write(&file, "theirs\n").unwrap();
+            let refused = write(absolute(), "mine\n").await.unwrap_err();
+            assert!(refused.contains("changed since you last read"), "{refused}");
+            // An edit elsewhere in the file does not show the chat what changed.
+            let edit = json!({"path": "a.txt", "old_string": "s", "new_string": "s!"});
+            run("edit", edit).await.unwrap();
+            assert!(write("a.txt".into(), "mine\n").await.is_err());
+            assert_eq!(on_disk(), "theirs!\n");
+
+            // What the chat wrote itself it knows.
+            run("read", json!({"path": absolute()})).await.unwrap();
+            let edit = json!({"path": "a.txt", "old_string": "!", "new_string": "?"});
+            run("edit", edit).await.unwrap();
+            write("a.txt".into(), "mine\n").await.unwrap();
+            write(absolute(), "again\n").await.unwrap();
+            assert_eq!(on_disk(), "again\n");
+
+            // No text can be shown of this, so reading it is enough.
+            std::fs::write(&file, b"\xff\0").unwrap();
+            assert!(write("a.txt".into(), "text\n").await.is_err());
+            run("read", json!({"path": "a.txt"})).await.unwrap();
+            write("a.txt".into(), "text\n").await.unwrap();
+            assert_eq!(on_disk(), "text\n");
+        }
     }
 }

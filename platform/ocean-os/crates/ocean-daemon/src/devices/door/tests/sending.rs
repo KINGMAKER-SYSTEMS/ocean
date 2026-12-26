@@ -409,6 +409,16 @@ async fn some_calls_are_allowed_one_at_a_time_also_by_a_device() {
     assert_eq!(allowed, PermissionDecision::Allow);
     assert!(question.person_required);
 
+    // For one kind of a tool's calls it does not reach another kind.
+    for asked in ["lsp start gopls", "lsp rename"] {
+        let (allowed, (_, question)) =
+            tokio::join!(policy.check(asked, &Value::Null), answer(always.clone()));
+        assert_eq!(allowed, PermissionDecision::Allow);
+        assert_eq!(question.tool, asked);
+        let again = policy.check(asked, &Value::Null).await;
+        assert_eq!(again, PermissionDecision::Allow);
+    }
+
     // Every launch of a native CLI, and everything in manual mode.
     let (manual, _) = self::policy(&ocean.state, PermissionMode::Manual).await;
     for (policy, tool) in [(&policy, "native_cli"), (&manual, "write")] {

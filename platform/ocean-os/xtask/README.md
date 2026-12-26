@@ -40,6 +40,31 @@ cargo +1.88.0 xtask ci --msrv          # default + supported features at the MSR
 
 Each lane fails fast and owns exact Cargo commands in one dependency-free static manifest. The jobs of the root `.github/workflows/ci.yml` run the same documentation, Clippy, format and dependency checks, and split build and tests to run side by side; a test keeps the shared commands equal. The compatibility and MSRV lanes run only here.
 
+## `unused`
+
+Show the code that no program reaches. It prints Markdown and deletes nothing.
+
+```bash
+cargo xtask unused
+cargo build --timings --workspace      # in a clean target folder, for the next line
+cargo xtask unused --timings target/cargo-timings/cargo-timing.html
+```
+
+For each package: the programs that contain it (`cargo tree`, with the features they are
+installed with, also for the web client and the desktop app), its lines of Rust, the seconds it
+took to build, and the day of its last commit, which needs the whole Git history. A package
+that waits for its first program says why in its `Cargo.toml`:
+
+```toml
+[package.metadata]
+unused = "computer use on a Mac will call it"
+```
+
+Then come the public functions whose names stand in no code outside tests. The compiler warns
+about none of them, because another package might call them. This is a search in the text, so
+each is only likely unused: look before you delete one. A new program belongs into `PROGRAMS`
+in `src/unused.rs`.
+
 ## `clear-webrtc-cache`
 
 Un-poisons the **libwebrtc download-cache** so the next build re-fetches

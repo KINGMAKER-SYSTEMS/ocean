@@ -162,7 +162,10 @@ impl Fixture {
     /// An entry that writes what it is told as one line of the file `told`.
     pub(super) fn listener(&self, event: &str) -> String {
         let told = self.folder.path().join("told");
-        hook(event, &format!("(cat; echo) >> {}", told.display()))
+        hook(
+            event,
+            &format!("printf \"%s\\n\" \"$(cat)\" >> {}", told.display()),
+        )
     }
 
     pub(super) fn told(&self) -> Vec<Value> {

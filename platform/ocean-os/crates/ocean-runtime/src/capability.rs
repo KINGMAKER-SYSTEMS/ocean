@@ -259,13 +259,6 @@ pub struct SessionContext {
     /// What this chat sends to a model stays on its owner's own computers. A tool that
     /// asks models itself has to pass it on.
     pub local_only: bool,
-    /// Deferred consumer of committed code-tool writes (IDE01). When set, the
-    /// built-in `write`, `edit` and `hashline_edit` report each committed file
-    /// to it; `None` (the default) leaves their results unchanged.
-    ///
-    /// Not `Debug`-printed: the sink is an opaque trait object, so the manual
-    /// `Debug` impl below reports only whether one is bound.
-    pub mutation_sink: Option<crate::types::SharedMutationSink>,
     /// What `read` can open by an address besides artifacts, such as `skill://`.
     pub resources: crate::tools::resource_uri::ResourceRegistry,
     /// Set when this chat can have jobs. `jobs` is offered then, and `bash` runs its
@@ -287,7 +280,6 @@ impl std::fmt::Debug for SessionContext {
             )
             .field("context_window", &self.context_window)
             .field("local_only", &self.local_only)
-            .field("mutation_sink", &self.mutation_sink.is_some())
             .field("resources", &self.resources)
             .field("jobs", &self.jobs.is_some())
             .finish()
@@ -321,7 +313,6 @@ impl Default for SessionContext {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         }
@@ -541,6 +532,10 @@ impl CapabilityProvider for BuiltinProvider {
         //   session the daemon stored the fetched content under, so a `read`
         //   surfaces real content instead of `pending_bridge`.
         if let Some(session_id) = &ctx.session_id {
+            let snapshots = self.snapshots_for(session_id);
+            if let Ok(mut store) = snapshots.lock() {
+                store.resolve_in(&ctx.cwd);
+            }
             for tool in tools.iter_mut() {
                 match tool.name() {
                     "component_wait" => {
@@ -572,16 +567,13 @@ impl CapabilityProvider for BuiltinProvider {
                         });
                     }
                     "read" => {
-                        // Hashline profile: `read` tags output + records snapshots
-                        // into the session store. Otherwise the classic read.
-                        let mut read = if ctx.hashline {
-                            ReadTool::for_cwd_with_snapshots(
-                                ctx.cwd.clone(),
-                                self.snapshots_for(session_id),
-                            )
-                        } else {
-                            ReadTool::for_cwd(ctx.cwd.clone())
-                        };
+                        // `read` records snapshots into the session store. Only the
+                        // hashline profile tags its output.
+                        let mut read =
+                            ReadTool::for_cwd_with_snapshots(ctx.cwd.clone(), snapshots.clone());
+                        if !ctx.hashline {
+                            read = read.without_tag();
+                        }
                         // Artifact-spill profile: bind the session store so
                         // `read artifact://<id>` resolves spilled outputs. Same
                         // store the spill decorator writes into. Independent of
@@ -605,13 +597,13 @@ impl CapabilityProvider for BuiltinProvider {
                     "write" => {
                         *tool = Arc::new(
                             crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone())
-                                .with_opt_mutation_sink(ctx.mutation_sink.clone()),
+                                .with_snapshots(snapshots.clone()),
                         );
                     }
                     "edit" => {
                         *tool = Arc::new(
                             crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone())
-                                .with_opt_mutation_sink(ctx.mutation_sink.clone()),
+                                .with_snapshots(snapshots.clone()),
                         );
                     }
                     "ls" => {
@@ -659,10 +651,9 @@ impl CapabilityProvider for BuiltinProvider {
                 tools.push(Arc::new(
                     crate::tools::hashline_edit::HashlineEditTool::new(
                         Some(ctx.cwd.clone()),
-                        self.snapshots_for(session_id),
+                        snapshots,
                         self.noop_guard_for(session_id),
-                    )
-                    .with_opt_mutation_sink(ctx.mutation_sink.clone()),
+                    ),
                 ));
             }
         }
@@ -986,6 +977,9 @@ impl AgentTool for SpillingTool {
     fn requires_permission(&self) -> bool {
         self.inner.requires_permission()
     }
+    fn permission_for(&self, args: &Value) -> Option<String> {
+        self.inner.permission_for(args)
+    }
     fn explicit_permission_preview(&self, args: &Value) -> Result<Option<Value>, String> {
         self.inner.explicit_permission_preview(args)
     }
@@ -1002,6 +996,9 @@ impl AgentTool for SpillingTool {
     }
     fn writes_files(&self) -> bool {
         self.inner.writes_files()
+    }
+    fn writes_files_for(&self, args: &Value) -> bool {
+        self.inner.writes_files_for(args)
     }
     async fn execute(&self, tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
         // Direct callers never see a projection; dropping it releases the pin.
@@ -1206,7 +1203,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         }
@@ -1706,7 +1702,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         };
@@ -1773,7 +1768,6 @@ mod tests {
             command_output_minimization: false,
             context_window: None,
             local_only: false,
-            mutation_sink: None,
             resources: Default::default(),
             jobs: None,
         };

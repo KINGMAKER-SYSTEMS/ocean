@@ -96,6 +96,17 @@ fn file<'a>(diff: &'a SessionDiff, name: &str) -> &'a DiffFile {
     found.unwrap_or_else(|| panic!("{name} is not in {diff:#?}"))
 }
 
+/// A save that a crash has ended leaves its file beside the target.
+#[tokio::test]
+async fn an_unfinished_save_is_no_change_of_the_session() {
+    let fixture = Fixture::repository(&[("src/a.rs", "a\n")]);
+    fixture.write("src/.ocean-save-1766700000-1", "part\n");
+    fixture.write("src/b.rs", "b\n");
+    let diff = fixture.diff().await;
+    let listed: Vec<_> = diff.files.iter().map(|file| &*file.path).collect();
+    assert_eq!(listed, ["src/b.rs"]);
+}
+
 fn counts(added: u64, removed: u64) -> Option<LineCounts> {
     Some(LineCounts { added, removed })
 }

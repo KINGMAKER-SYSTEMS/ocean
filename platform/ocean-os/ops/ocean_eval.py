@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import select
@@ -22,6 +23,11 @@ import tempfile
 import threading
 import time
 
+# `-I` leaves the script's own folder out.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import score
+import stand_in
+
 
 FIXTURES = Path(__file__).resolve().with_name("eval-fixtures")
 MODELS = {
@@ -32,7 +38,7 @@ PROFILES = ("cli", "tui", "acp-zed", "surface-web")
 SEARCH_ENGINES = ("classic", "native")
 # The daemon runs these without asking for permission.
 READ_ONLY_TOOLS = ("glob", "grep", "ls", "read")
-ARTIFACTS = ("patch.diff", "trace.jsonl", "tools.jsonl", "test.log", "daemon.log")
+ARTIFACTS = ("patch.diff", "trace.jsonl", "requests.jsonl", "test.log", "daemon.log")
 
 
 class EvalError(RuntimeError):
@@ -41,6 +47,10 @@ class EvalError(RuntimeError):
 
 class DeadlineExceeded(EvalError):
     pass
+
+
+class StepFailed(EvalError):
+    """Ocean did something else than the script of the case says."""
 
 
 def read_json(path):
@@ -116,13 +126,58 @@ def validate_suite(suite):
             if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
                 raise EvalError(f"{name}: write path must be relative to the fixture")
         call = case.get("call")
+        if sum(case.get(key) is not None for key in ("write", "call", "steps")) > 1:
+            raise EvalError(f"{name}: a case has a write, a call or steps")
+        if case.get("steps") is not None:
+            validate_steps(name, case)
         if call is not None:
-            if write is not None:
-                raise EvalError(f"{name}: a case has either a write or a call")
             if set(call) != {"name", "arguments"} or not isinstance(call["arguments"], dict):
                 raise EvalError(f"{name}: call requires name and arguments")
             if call["name"] not in READ_ONLY_TOOLS:
                 raise EvalError(f"{name}: call requires one of {', '.join(READ_ONLY_TOOLS)}")
+
+
+# What a step can do -> the fields that may stand beside it.
+STEPS = {
+    "reply": {"expect", "keep"},
+    "event": {"keep"},
+    "turn": {"expect", "keep"},
+    "http": {"body", "expect", "keep"},
+    "restart": set(),
+}
+
+
+def validate_steps(name, case):
+    """Refuse a script that would fail for what is written in it, not for what Ocean does."""
+    for route in (model_of(case), *logins_of(case)):
+        if re.split("[/#]", route)[0] not in stand_in.ADDRESSES:
+            raise EvalError(f"{name}: the stand-in cannot serve {route!r}")
+    if not all(key.startswith("OCEAN_") and isinstance(value, str) for key, value in case.get("env", {}).items()):
+        raise EvalError(f"{name}: env maps names that begin with OCEAN_ to text")
+    for path in case.get("files", {}):
+        relative_task_path(path, f"{name} file")
+    if not isinstance(case["steps"], list) or not case["steps"]:
+        raise EvalError(f"{name}: steps must be a nonempty list")
+    for number, step in enumerate(case["steps"], 1):
+        kinds = [kind for kind in STEPS if kind in step]
+        if len(kinds) != 1 or set(step) - STEPS[kinds[0]] - set(kinds):
+            raise EvalError(f"{name}: step {number} needs one of {', '.join(STEPS)} and only its fields")
+        [kind] = kinds
+        if kind == "restart" and step[kind] not in ("kill", "stop"):
+            raise EvalError(f"{name}: step {number} restarts with kill or stop")
+        if kind == "http" and not re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE) /\S*", step[kind]):
+            raise EvalError(f"{name}: step {number} needs a method and a path")
+        if kind == "reply" and not stand_in.can_say(step[kind]):
+            raise EvalError(f"{name}: step {number} has a reply that no provider gives")
+
+
+def model_of(case):
+    return case.get("model") or MODELS["scripted"][0]
+
+
+def logins_of(case):
+    """The logins that Ocean has: `<provider>`, or `<provider>#<label>` for one more of it."""
+    return case.get("logins") or [model_of(case).split("/")[0]]
 
 
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -435,9 +490,11 @@ def validate_candidate(suite, endpoint, model, profile, timeout, cost, search_en
     if model not in MODELS.get(endpoint, ()):
         raise EvalError(f"{model!r} is unavailable on the selected offline endpoint")
     if endpoint == "scripted" and not all(
-        case.get("write") or case.get("call") for case in suite["cases"]
+        case.get("write") or case.get("call") or case.get("steps") for case in suite["cases"]
     ):
-        raise EvalError("scripted endpoint requires a write or a call in every case")
+        raise EvalError("scripted endpoint requires a write, a call or steps in every case")
+    if endpoint == "fake" and any(case.get("steps") for case in suite["cases"]):
+        raise EvalError("steps need the scripted endpoint")
     if profile not in PROFILES or type(timeout) is not int or not 1 <= timeout <= 3600:
         raise EvalError("invalid candidate profile or timeout")
     if cost != 0:
@@ -467,8 +524,23 @@ def binary_digest(binary):
         return hashlib.file_digest(contents, "sha256").hexdigest()
 
 
+def read_suite(path):
+    """The suite in a file, or that of a folder, which has one case in each file and
+    runs in the bundled repository."""
+    if not path.is_dir():
+        return read_json(path)
+    return {
+        "revision": read_json(FIXTURES / "smoke.json")["revision"],
+        "cases": [{"id": file.stem, **read_json(file)} for file in sorted(path.glob("*.json"))],
+    }
+
+
 def initialize(args, run):
-    suite = read_json(args.suite or FIXTURES / "smoke.json")
+    suite = read_suite(args.suite or FIXTURES / "smoke.json")
+    if args.only:
+        if unknown := sorted(set(args.only) - {case["id"] for case in suite["cases"]}):
+            raise EvalError(f"unknown case ID: {', '.join(unknown)}")
+        suite["cases"] = [case for case in suite["cases"] if case["id"] in args.only]
     validate_suite(suite)
     model = args.model or MODELS[args.endpoint][0]
     validate_candidate(
@@ -486,8 +558,8 @@ def initialize(args, run):
     if probe.returncode == 0:
         raise EvalError("place the run directory outside Git repositories")
     source = args.repo.resolve(strict=True) if args.repo else None
-    if (args.suite is None) != (source is None):
-        raise EvalError("supply --suite and --repo together")
+    if (args.suite is None or args.suite.is_dir()) != (source is None):
+        raise EvalError("a suite in a file needs --repo, and no other suite takes it")
     run.mkdir(mode=0o700)
     snapshot_repo(run, source, suite["revision"])
     (run / ".lock").touch(mode=0o600, exist_ok=False)
@@ -499,66 +571,6 @@ def initialize(args, run):
     })
 
 
-def scripted_reply(model, messages, call):
-    if messages and messages[-1]["role"] == "tool":
-        delta = {"content": "Done."}
-        reason = "stop"
-    else:
-        delta = {"tool_calls": [{
-            "index": 0, "id": f"call_qa01_{call['name']}", "type": "function",
-            "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])},
-        }]}
-        reason = "tool_calls"
-    chunk = {"model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
-    return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
-
-
-@contextlib.contextmanager
-def provider_endpoint(config, case, folder):
-    if config["endpoint"] == "fake":
-        yield {}
-        return
-
-    model = config["model"].split("/", 1)[1]
-    call = case.get("call") or {"name": "write", "arguments": case["write"]}
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                if self.path != "/v1/chat/completions" or not 0 < length <= 1_048_576:
-                    raise ValueError("unsupported request")
-                request = json.loads(self.rfile.read(length))
-                if request["model"] != model or request["stream"] is not True:
-                    raise ValueError("unsupported model or response mode")
-                body = scripted_reply(model, request["messages"], call)
-                with (folder / "tools.jsonl").open("a", encoding="utf-8") as tools:
-                    tools.write(json.dumps(request.get("tools")) + "\n")
-            except (ValueError, KeyError, TypeError):
-                self.send_error(400)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            pass
-
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield {
-                "OCEAN_OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-                "OCEAN_OPENAI_API_KEY": "offline-fixture",
-            }
-        finally:
-            server.shutdown()
-            thread.join()
-
-
 def guard(argv):
     """Reap the owned process group when the runner closes its lifetime pipe."""
     try:
@@ -567,6 +579,7 @@ def guard(argv):
         print(error, file=sys.stderr)
         return 127 if isinstance(error, FileNotFoundError) else 126
     with child:
+        signal.signal(signal.SIGTERM, lambda *_: child.terminate())
         try:
             while child.poll() is None:
                 if select.select([sys.stdin], [], [], 0.1)[0]:
@@ -607,7 +620,7 @@ def deadline(seconds):
 
 
 @contextlib.contextmanager
-def daemon_connection(port, member, timeout=2):
+def daemon_connection(port, member, timeout=10):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         identity = request(connection, "GET", "/v1/identity")
@@ -620,19 +633,45 @@ def daemon_connection(port, member, timeout=2):
         connection.close()
 
 
-def request(connection, method, path, data=None):
+def exchange(connection, method, path, data=None):
     body = None if data is None else json.dumps(data)
     connection.request(method, path, body, {"Content-Type": "application/json"})
     with connection.getresponse() as response:
-        payload = json.load(response)
-        if not 200 <= response.status < 300 or payload.get("ok") is False:
-            raise EvalError(f"daemon rejected {method} {path}: {payload}")
-        return payload
+        answer = response.read()
+        try:
+            return response.status, json.loads(answer)
+        except ValueError:
+            return response.status, {"ok": False, "error": answer.decode(errors="replace")}
+
+
+def request(connection, method, path, data=None):
+    status, payload = exchange(connection, method, path, data)
+    if not 200 <= status < 300 or payload.get("ok") is False:
+        raise EvalError(f"daemon rejected {method} {path}: {payload}")
+    return payload
 
 
 def mutate(port, member, path, data):
     with daemon_connection(port, member) as connection:
         return request(connection, "POST", path, data)
+
+
+def free_port():
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        return reservation.getsockname()[1]
+
+
+def daemon_env(home, member, port):
+    """What keeps a disposable daemon in `home` and on its own port."""
+    profile = home / "ocean"
+    return {
+        "OCEAN_UNSUPERVISED": "1", "OCEAN_BIND": f"127.0.0.1:{port}", "OCEAN_MEMBER_ID": member,
+        "OCEAN_CONFIG_DIR": str(profile), "OCEAN_DB_PATH": str(profile / "rooms.db"),
+        "OCEAN_AUTH_FILE": str(profile / "auth.json"),
+        "OCEAN_CODEX_AUTH_FILE": str(profile / "codex-auth.json"),
+        "CLAUDE_CONFIG_DIR": str(home / "claude"),
+    }
 
 
 def wait_for_daemon(child, port, member):
@@ -647,28 +686,6 @@ def wait_for_daemon(child, port, member):
         except ConnectionRefusedError:
             time.sleep(0.05)
     raise EvalError("candidate daemon exited during startup; see daemon.log")
-
-
-def approve_fixture_write(port, member, session, turn, write, token):
-    while True:
-        with daemon_connection(port, member) as connection:
-            pending = request(connection, "GET", "/v1/permissions")["permissions"]
-            for permission in pending:
-                if permission.get("session_id") != session or permission["request_id"] != turn:
-                    continue
-                if permission["tool"] != "write" or permission["args"] != write:
-                    raise EvalError("candidate requested an unexpected permission")
-                pid = permission["permission_id"]
-                mutate(port, member, f"/v1/permissions/{pid}/decision", {
-                    "permission_id": pid, "decision": "allow", "decision_token": token,
-                })
-                return True
-        with daemon_connection(port, member) as connection:
-            requests = request(connection, "GET", "/v1/requests")["requests"]
-        if any(r["request_id"] == turn and r["state"] in {"completed", "errored", "cancelled"}
-               for r in requests):
-            return False
-        time.sleep(0.05)
 
 
 def read_trace(response, trace, session, turn):
@@ -704,54 +721,290 @@ def validate_write(worktree, write):
         raise EvalError("scripted write target must be a regular file within the fixture")
 
 
-def execute_turn(config, case, worktree, folder, lock):
-    member = "qa01-" + secrets.token_hex(16)
-    home = folder / "home"
-    home.mkdir(mode=0o700)
-    profile = home / "ocean"
-    profile.mkdir(mode=0o700)
-    env = clean_env(home)
-    env.update(
-        OCEAN_UNSUPERVISED="1", OCEAN_YOLO="0", OCEAN_MODEL=config["model"],
-        OCEAN_CONFIG_DIR=str(profile), OCEAN_DB_PATH=str(profile / "rooms.db"),
-        OCEAN_AUTH_FILE=str(profile / "auth.json"),
-        OCEAN_CODEX_AUTH_FILE=str(profile / "codex-auth.json"),
-        CLAUDE_CONFIG_DIR=str(home / "claude"), OCEAN_MEMBER_ID=member,
-    )
-    if config.get("search_engine"):
-        env["OCEAN_SEARCH_ENGINE"] = config["search_engine"]
-    write = case.get("write") if config["endpoint"] == "scripted" else None
-    with (
-        provider_endpoint(config, case, folder) as provider,
-        (folder / "daemon.log").open("wb") as log,
-    ):
-        env.update(provider)
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
-        env["OCEAN_BIND"] = f"127.0.0.1:{port}"
-        with guarded_process([config["daemon"]], home, env, log, lock) as child:
-            revision = wait_for_daemon(child, port, member)
-            created = mutate(port, member, "/v1/agent/sessions", {
-                "workspace_root": str(worktree), "client_type": config["profile"],
+PROMPT = {"turn": {}}
+
+
+def steps_of(case):
+    """The whole script of a case: from its prompt, which goes out first unless a `turn`
+    comes before the first `reply`, to the end of its last turn."""
+    steps = case.get("steps", [])
+    if write := case.get("write"):
+        steps = [
+            {"reply": {"calls": [{"name": "write", "arguments": write}]}},
+            {"http": "GET /v1/permissions",
+             "expect": {"permissions.0.tool": "write", "permissions.0.args": write},
+             "keep": {"permission": "permissions.0.permission_id"}},
+            {"http": "POST /v1/permissions/$permission/decision",
+             "body": {"permission_id": "$permission", "decision": "allow", "decision_token": "$token"}},
+            {"reply": "Done."},
+        ]
+    elif call := case.get("call"):
+        steps = [{"reply": {"calls": [call]}}, {"reply": "Done."}]
+    first = next((step for step in steps if "turn" in step or "reply" in step), {})
+    steps = list(steps) if "turn" in first else [PROMPT, *steps]
+    if {"reply", "turn"} & set(steps[-1]):
+        steps.append({"event": {"type": "turn_finished", "status": "completed"}})
+    return steps
+
+
+def login_block(login):
+    """What `auth.json` holds for a login. A Codex login is a ChatGPT plan, the others are keys."""
+    key = stand_in.secret(login)
+    if login.startswith("openai-codex"):
+        return {"type": "oauth", "access": key, "refresh": key, "expires": 4102444800000, "accountId": key}
+    return {"api_key": key}
+
+
+class Script:
+    """Plays the steps of one case, one after the other, against a daemon of its own."""
+
+    def __init__(self, config, case, worktree, folder, lock):
+        self.config, self.case, self.folder, self.lock = config, case, folder, lock
+        self.profile = case.get("profile") or config["profile"]
+        self.home = folder / "home"
+        self.home.mkdir(mode=0o700)
+        # What `$name` stands for in a step.
+        self.names = {"cwd": str(worktree), "token": secrets.token_hex(32), "fixtures": str(FIXTURES)}
+        # Requests and events of the daemon come in here, from threads.
+        self.inbox = queue.SimpleQueue()
+        self.requests, self.events, self.starts = [], [], {}
+        self.daemon, self.finished, self.seen = contextlib.ExitStack(), None, "nothing"
+
+    def furnish(self, model):
+        """Write the daemon's folder. `model` is the stand-in, or None for a fake model of the daemon."""
+        settings = self.fill(self.case.get("settings", ""))
+        if "[titles]" not in settings:
+            # A title is one more request, at no certain time.
+            settings += "\n[titles]\nautomatic = false\n"
+        files = {"ocean.toml": settings, **self.case.get("files", {})}
+        self.env = {
+            "OCEAN_MODEL": self.case.get("model") or self.config["model"], "OCEAN_YOLO": "0",
+            "OCEAN_PROVIDER_FALLBACK": "", **self.case.get("env", {}),
+            # Nothing outside this machine answers.
+            "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+        }
+        if self.config.get("search_engine"):
+            self.env["OCEAN_SEARCH_ENGINE"] = self.config["search_engine"]
+        if model:
+            for provider, name in stand_in.ADDRESSES.items():
+                self.env[name] = f"{model.address}/{provider}"
+            for issuer in ("ANTHROPIC", "CHATGPT", "OPENAI"):
+                self.env[f"OCEAN_OAUTH_{issuer}_TOKEN_URL"] = f"{model.address}/token"
+            files["auth.json"] = json.dumps({login: login_block(login) for login in logins_of(self.case)})
+        (self.home / "ocean").mkdir(mode=0o700)
+        for name, text in files.items():
+            path = self.home / "ocean" / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.touch(mode=0o600)
+            path.write_text(text)
+
+    def play(self):
+        with contextlib.ExitStack() as stack:
+            model = None
+            if self.config["endpoint"] == "scripted":
+                model = stack.enter_context(stand_in.StandIn(logins_of(self.case), self.inbox.put))
+            self.furnish(model)
+            stack.callback(lambda: self.daemon.close())
+            revision = self.start()
+            stack.callback(self.stop_jobs)
+            created = self.ask("POST", "/v1/agent/sessions", {
+                "workspace_root": self.names["cwd"], "client_type": self.profile,
             })
-            if created["cwd"] != str(worktree) or created["client_type"] != config["profile"]:
+            if created["cwd"] != self.names["cwd"] or created["client_type"] != self.profile:
                 raise EvalError("daemon session did not bind the fixture workspace and profile")
-            session = created["session_id"]
-            token = secrets.token_hex(32)
-            ack = mutate(port, member, "/v1/agent/turns", {
-                "session_id": session, "cwd": str(worktree), "prompt": case["prompt"],
-                "client_type": config["profile"], "model_id": config["model"],
-                "decision_token": token, "advisor": {"enabled": False},
-            })
-            if ack["session_id"] != session:
-                raise EvalError("daemon turn acknowledgement changed sessions")
-            turn = ack["turn_id"]
-            approved = write and approve_fixture_write(port, member, session, turn, write, token)
-            finished = collect_trace(port, member, folder, session, turn)
-            if finished["status"] == "completed" and write and not approved:
-                raise EvalError("scripted write completed without fixture approval")
-            return {"daemon_revision": revision, "terminal_event": finished}
+            self.names["session"] = created["session_id"]
+            self.listen()
+            steps = steps_of(self.case)
+            # Numbered as they are written.
+            for number, step in enumerate(steps, 0 if steps[0] is PROMPT else 1):
+                where = f"step {number} ({next(kind for kind in STEPS if kind in step)})"
+                self.seen = "nothing"
+                try:
+                    self.take(step)
+                except DeadlineExceeded as error:
+                    raise DeadlineExceeded(f"{error}, {where} saw {self.seen}") from None
+                except StepFailed as error:
+                    raise StepFailed(f"{where}: {error}") from None
+            if self.waiting():
+                raise StepFailed("the model was asked again after the last step")
+        return {"daemon_revision": revision, "terminal_event": self.finished}
+
+    def start(self):
+        self.member, self.port = "qa01-" + secrets.token_hex(16), free_port()
+        env = {**clean_env(self.home), **self.env, **daemon_env(self.home, self.member, self.port)}
+        self.daemon = contextlib.ExitStack()
+        log = self.daemon.enter_context((self.folder / "daemon.log").open("ab"))
+        self.process = self.daemon.enter_context(
+            guarded_process([self.config["daemon"]], self.home, env, log, self.lock))
+        return wait_for_daemon(self.process, self.port, self.member)
+
+    def restart(self, how):
+        if how == "stop":
+            self.process.terminate()
+            self.process.wait()
+        self.daemon.close()
+        self.events.clear()
+        self.start()
+        self.listen()
+
+    def stop_jobs(self):
+        """Commands in the background outlive their daemon."""
+        try:
+            for job in self.ask("GET", "/v1/jobs")["jobs"]:
+                if job["state"] == "running":
+                    self.ask("POST", f"/v1/jobs/{job['job']}/stop")
+        except DeadlineExceeded:
+            raise
+        except (EvalError, OSError, ValueError, http.client.HTTPException) as error:
+            print(f"ocean-eval: a command may still run: {error}", file=sys.stderr)
+
+    def listen(self):
+        """Read the events of the session until its daemon ends."""
+        process, port, member = self.process, self.port, self.member
+        path = f"/v1/agent/events?session_id={self.names['session']}&replay=1"
+
+        def read():
+            with contextlib.suppress(EvalError, OSError, ValueError, http.client.HTTPException):
+                with daemon_connection(port, member, timeout=None) as connection:
+                    connection.request("GET", path)
+                    with connection.getresponse() as response:
+                        for line in response:
+                            if line.startswith(b"data:"):
+                                self.inbox.put((process, json.loads(line[5:])))
+            self.inbox.put((process, None))
+
+        threading.Thread(target=read, daemon=True).start()
+
+    def hear(self, wait=True):
+        """Sort what came in, after waiting for something new."""
+        while wait or not self.inbox.empty():
+            wait = False
+            one = self.inbox.get()
+            if isinstance(one, stand_in.Request):
+                one.view = stand_in.view(one, self.starts)
+                self.requests.append(one)
+                self.note("requests.jsonl", {
+                    **{key: one.view[key] for key in ("provider", "login", "bytes", "start")}, "body": one.body,
+                })
+                continue
+            process, event = one
+            if process is not self.process:
+                continue
+            if event is None:
+                raise EvalError("the event stream of the daemon ended; see daemon.log")
+            self.events.append(event)
+            if event.get("type") == "turn_finished":
+                self.finished = event
+            self.note("trace.jsonl", event)
+
+    def note(self, name, line):
+        with (self.folder / name).open("a") as file:
+            file.write(json.dumps(line) + "\n")
+
+    def waiting(self):
+        self.hear(wait=False)
+        self.requests = [request for request in self.requests if not request.gone()]
+        return self.requests
+
+    def fill(self, value):
+        """`value` with each `$name` that the script knows replaced."""
+        if isinstance(value, dict):
+            return {key: self.fill(one) for key, one in value.items()}
+        if isinstance(value, list):
+            return [self.fill(one) for one in value]
+        if not isinstance(value, str):
+            return value
+        return re.sub(r"\$(\w+)", lambda name: str(self.names.get(name[1], name[0])), value)
+
+    def keep(self, data, wanted):
+        """Give names to values of `data`: `{name: path}`, or `{name: [path, pattern]}` for a part."""
+        for name, place in wanted.items():
+            path, pattern = place if isinstance(place, list) else (place, None)
+            value = stand_in.look_up(data, path)
+            found = re.search(pattern, str(value)) if pattern else value is not None
+            if not found:
+                raise StepFailed(f"nothing to keep as {name}: {path} is {stand_in.shown(value)}")
+            self.names[name] = found[1 if found.re.groups else 0] if pattern else value
+
+    def take(self, step):
+        written, step = step, self.fill(step)
+        if "restart" in step:
+            return self.restart(step["restart"])
+        if "turn" in step:
+            step = {
+                **step, "http": "POST /v1/agent/turns", "keep": {"turn": "turn_id", **step.get("keep", {})},
+                "body": {
+                    "session_id": self.names["session"], "cwd": self.names["cwd"],
+                    "client_type": self.profile, "decision_token": self.names["token"],
+                    "prompt": self.case["prompt"], "advisor": {"enabled": False}, **step["turn"],
+                },
+            }
+        if "http" in step:
+            data = self.call(step)
+        elif "event" in step:
+            data = self.event(step["event"])
+        else:
+            request = self.asked()
+            data = request.view
+            if wrong := stand_in.mismatch(data, step.get("expect", {})):
+                raise StepFailed(wrong)
+        self.keep(data, step.get("keep", {}))
+        if "reply" in step:
+            reply = self.fill(written["reply"])
+            request.reply.put({"text": reply} if isinstance(reply, str) else reply)
+
+    def ask(self, method, path, data=None):
+        with daemon_connection(self.port, self.member) as connection:
+            return request(connection, method, path, data)
+
+    def call(self, step):
+        """Send a request to the daemon. A GET is repeated until its answer is as expected."""
+        method, path = step["http"].split(" ")
+        if "expect" not in step:
+            return self.ask(method, path, step.get("body"))
+        while True:
+            with daemon_connection(self.port, self.member) as connection:
+                status, payload = exchange(connection, method, path, step.get("body"))
+            data = {**payload, "http": status}
+            wrong = stand_in.mismatch(data, step["expect"])
+            if not wrong:
+                return data
+            if method != "GET":
+                raise StepFailed(wrong)
+            self.seen = wrong
+            time.sleep(0.05)
+
+    def event(self, wanted):
+        """The next event of the session that is as `wanted`."""
+        while True:
+            while not self.events:
+                unanswered = self.waiting()
+                if self.events:
+                    break
+                # Only a cancelled turn ends while its model is silent.
+                if unanswered and wanted.get("status") in ("completed", "failed"):
+                    raise StepFailed("the model was asked once more, and no step answers it")
+                self.hear()
+            event = self.events.pop(0)
+            wrong = stand_in.mismatch(event, wanted)
+            if wrong and event.get("type") == "turn_finished":
+                raise StepFailed(f"{wrong}, and the turn ended: {json.dumps(event)}")
+            if not wrong:
+                return event
+            self.seen = f"no such event; the last was {json.dumps(event)[:300]}"
+
+    def asked(self):
+        """The next request of the daemon to its model."""
+        while not self.waiting():
+            for event in self.events:
+                if event.get("type") == "turn_finished":
+                    raise StepFailed(f"the model was not asked, and the turn ended: {json.dumps(event)}")
+            self.hear()
+        return self.requests.pop(0)
+
+
+def execute_turn(config, case, worktree, folder, lock):
+    return Script(config, case, worktree, folder, lock).play()
 
 
 def save_patch(folder, worktree, revision):
@@ -788,8 +1041,6 @@ def evaluate_case(run, config, case, lock):
             save_json(state_file, state)
         evidence = {k: v for k, v in state.items() if k != "stage"}
         save_patch(folder, worktree, revision)
-        if state["terminal_event"]["status"] != "completed":
-            return {**evidence, "status": "error", "score": None, "error": "daemon turn failed"}
         save_json(state_file, {**state, "stage": "test_started"})
         with (folder / "test.log").open("wb") as log:
             with guarded_process(case["test"], worktree, clean_env(folder), log, lock) as child:
@@ -821,8 +1072,10 @@ def run_cases(run, lock):
         else:
             try:
                 result = evaluate_case(run, config, case, lock)
-            except DeadlineExceeded as error:
+            except (DeadlineExceeded, TimeoutError) as error:
                 result = {"status": "timeout", "score": None, "error": str(error)}
+            except StepFailed as error:
+                result = {"status": "failed", "score": 0, "error": str(error)}
             except (
                 EvalError, OSError, ValueError, KeyError, TypeError,
                 http.client.HTTPException, subprocess.SubprocessError,
@@ -1001,21 +1254,13 @@ def run_daemon_task(config, task, folder, lock):
     member = "cu-" + secrets.token_hex(16)
     home = folder / "home"
     home.mkdir(mode=0o700, exist_ok=True)
-    profile = home / "ocean"
-    profile.mkdir(mode=0o700, exist_ok=True)
-    env = clean_env(home)
-    env.update(
-        OCEAN_UNSUPERVISED="1", OCEAN_YOLO="0", OCEAN_MODEL=config["model"],
-        OCEAN_CONFIG_DIR=str(profile), OCEAN_DB_PATH=str(profile / "rooms.db"),
-        OCEAN_AUTH_FILE=str(profile / "auth.json"),
-        OCEAN_CODEX_AUTH_FILE=str(profile / "codex-auth.json"),
-        CLAUDE_CONFIG_DIR=str(home / "claude"), OCEAN_MEMBER_ID=member,
-        OCEAN_OPENAI_BASE_URL=config["endpoint"], OCEAN_OPENAI_API_KEY="local-model",
-    )
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
-    env["OCEAN_BIND"] = f"127.0.0.1:{port}"
+    (home / "ocean").mkdir(mode=0o700, exist_ok=True)
+    port = free_port()
+    env = {
+        **clean_env(home), **daemon_env(home, member, port), "OCEAN_YOLO": "0",
+        "OCEAN_MODEL": config["model"], "OCEAN_OPENAI_BASE_URL": config["endpoint"],
+        "OCEAN_OPENAI_API_KEY": "local-model",
+    }
     page_state = None
     try:
         with deadline(config["timeout"]), (folder / "daemon.log").open("wb") as log:
@@ -1097,6 +1342,27 @@ def computer_use(args):
     return 0
 
 
+def take_score(args):
+    result = score.measure(__file__, args.daemon)
+    save_json(args.file.resolve(), result)
+    print(score.in_words(result))
+    for name, case in result["cases"].items():
+        if case["status"] != "passed":
+            print(f"- {name} {case['status']}: {case['error']}")
+    return 0
+
+
+def compare_scores(args):
+    old, new = score.read_score(args.old), score.read_score(args.new)
+    worse, unknown = score.compare(old, new, score.read_accepted())
+    print(f"Before {score.in_words(old)}\nNow {score.in_words(new)}")
+    for line in worse + unknown:
+        print(f"- {line}")
+    code, verdict = (1, "Worse.") if worse else (2, "No verdict.") if unknown else (0, "Not worse.")
+    print(verdict)
+    return code
+
+
 def timeout_value(value):
     seconds = int(value)
     if not 1 <= seconds <= 3600:
@@ -1121,6 +1387,7 @@ def main(argv):
     start.add_argument("--daemon", type=Path, required=True)
     start.add_argument("--suite", type=Path)
     start.add_argument("--repo", type=Path)
+    start.add_argument("--only", nargs="+", metavar="ID", help="leave the other cases out")
     start.add_argument("--endpoint", choices=MODELS, default="scripted")
     start.add_argument("--model")
     start.add_argument("--profile", choices=PROFILES, default="cli")
@@ -1139,10 +1406,20 @@ def main(argv):
     cu.add_argument("--timeout", type=timeout_value, default=120, metavar="SECONDS")
     cu.add_argument("--only", nargs="+", metavar="ID")
     cu.add_argument("--out", type=Path)
+    take = modes.add_parser("score", help="play the old faults against a daemon and write what came out")
+    take.add_argument("file", type=Path)
+    take.add_argument("--daemon", type=Path, required=True)
+    two = modes.add_parser("compare", help="fail when a score is worse than an older one")
+    two.add_argument("old", type=Path)
+    two.add_argument("new", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.mode == "computer-use":
             return computer_use(args)
+        if args.mode == "score":
+            return take_score(args)
+        if args.mode == "compare":
+            return compare_scores(args)
         run = args.directory.resolve()
         if args.mode == "run":
             initialize(args, run)

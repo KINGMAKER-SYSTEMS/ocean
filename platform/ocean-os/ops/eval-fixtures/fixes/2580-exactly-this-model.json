@@ -1,0 +1,14 @@
+{
+  "fix": "#2580",
+  "fault": "A sender that chose its model could not stop Ocean from using another one.",
+  "prompt": "Do the task.",
+  "model": "glm/glm-5.4",
+  "logins": ["glm", "anthropic"],
+  "env": {"OCEAN_PROVIDER_FALLBACK": "anthropic/claude-opus-5"},
+  "steps": [
+    {"turn": {"exact_model": true}},
+    {"expect": {"provider": "glm"}, "reply": {"status": 429, "body": {"error": {"code": "1308", "message": "spent"}}}},
+    {"event": {"type": "turn_finished", "status": "failed"}}
+  ],
+  "test": ["true"]
+}

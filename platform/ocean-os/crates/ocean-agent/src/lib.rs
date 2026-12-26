@@ -3847,7 +3847,6 @@ impl AgentRuntime {
             command_output_minimization,
             context_window: Some(snapshot.model.context_window),
             local_only,
-            mutation_sink: undo.clone().map(|undo| undo as _),
             resources: skills::addresses(&self.config_dir, &req.cwd),
             jobs: jobs.clone(),
         };
@@ -4097,6 +4096,9 @@ impl AgentRuntime {
         let rules_of_folders =
             folder_rules::FolderRules::listener(&req.cwd, &self.config_dir, window);
         cfg.listeners.push(rules_of_folders);
+        if cfg.tools.iter().any(|tool| tool.name() == "lsp") {
+            cfg.listeners.push(ocean_lsp::NewErrors::listener(&req.cwd));
+        }
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
         }
@@ -6750,6 +6752,8 @@ mod tests {
     mod folder_wait;
     mod git_projects;
     mod helper_tools;
+    #[cfg(unix)]
+    mod language_errors;
     mod lessons;
     mod local_only;
     mod logins;
