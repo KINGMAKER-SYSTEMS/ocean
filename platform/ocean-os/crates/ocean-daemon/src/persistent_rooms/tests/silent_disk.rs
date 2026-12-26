@@ -160,6 +160,34 @@ async fn an_agent_is_refused_and_its_room_told_while_the_disk_does_not_answer() 
     assert_eq!(disk.looks(), (1, 1));
 }
 
+/// Whoever wrote closes the page while the disk wakes up. A second try of the same message
+/// wakes nobody, so the first has to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mention_wakes_its_agent_also_when_nobody_waits_for_the_answer() {
+    let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+    let _restore = TestEnvRestore::capture(ENV);
+    let tmp = tempfile::tempdir().unwrap();
+    let state = crate::tests::isolated_room_fixture_state(&tmp);
+    let key = RoomKey::new("left");
+    drop(admitted_execution_fixture(&state, &tmp, &key).await);
+    let waking = folder(&tmp, "left-room");
+    let bound = state
+        .rooms
+        .write(|store| store.update(&key, None, None, Some(Some(waking.clone())), Utc::now()));
+    bound.unwrap();
+    let _disk = DeadDisk::waking(waking.leak(), Duration::from_secs(1));
+    let request = json!({ "author_id": "human", "author_kind": "human", "body": "@helper hello" });
+    let request = Json(serde_json::from_value(request).unwrap());
+    let post = room_post_message(State(state.clone()), Path("left".into()), request);
+    assert!(timeout(A_MOMENT, post).await.is_err(), "it waits");
+    let begun = Instant::now();
+    let woken = |text: &String| text.starts_with("auto-convene: helper");
+    while !texts(&state, &key).iter().any(woken) {
+        assert!(begun.elapsed() < SOON, "{:?}", texts(&state, &key));
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The room takes the folder back while its disk wakes up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_that_was_taken_back_while_its_disk_woke_up_gets_no_turn() {

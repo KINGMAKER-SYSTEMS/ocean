@@ -39,7 +39,7 @@ use ocean_core::{
     NOBODY_CAN_APPROVE,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
-use ocean_spawn::folder::{ask, read_in};
+use ocean_spawn::folder::{ask, look_in_time, read_in};
 use ocean_store::{RoomStore, StopMessages};
 use serde_json::{json, Value};
 use tokio::{
@@ -7388,6 +7388,8 @@ pub(crate) async fn agent_turn_admission(
             "model_unavailable"
         },
     );
+    // Whose turn this is says nobody while the disk wakes up.
+    let _ = look_in_time(std::path::Path::new(&cwd)).await;
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
         if let Some(reason) = exact_refusal {
             return Err(reason.into());
@@ -9243,6 +9245,7 @@ async fn agent_sessions_create(
         }
     };
 
+    let _ = look_in_time(std::path::Path::new(&cwd)).await;
     let (admission, folder) = (state.clone(), cwd.clone());
     let owner = tokio::task::spawn_blocking(move || {
         resolved_lifecycle_project_id(&admission, project_id, &folder)
@@ -10997,7 +11000,8 @@ async fn cwd_for_turn(
     resolved.unwrap_or_else(|error| Err(error.into()))
 }
 
-/// Waits for the disk, so not for an async thread.
+/// Waits for the disk, so not for an async thread, and not for long: call [`look_in_time`]
+/// first.
 fn resolved_lifecycle_project_id(
     state: &AppState,
     explicit: Option<Uuid>,

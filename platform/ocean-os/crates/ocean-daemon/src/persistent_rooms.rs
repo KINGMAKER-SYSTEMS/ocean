@@ -2885,7 +2885,27 @@ pub(super) async fn room_post_message(
         Err(LocalPostError::Store(e)) => return room_store_error_response(e),
     };
     state.rooms.wakes().message(&key, &msg);
+    // An agent waits for its disk, and the sender may be gone by then. A second try of the
+    // same message wakes nobody, so this goes on alone.
+    let fired = convene(state, key, req, msg.clone(), policy, roster, root_author);
+    let fired = tokio::spawn(fired).await.unwrap_or_default();
+    (
+        StatusCode::CREATED,
+        Json(json!({ "ok": true, "message": msg, "triggers_fired": fired })),
+    )
+}
 
+/// Start the turns of the agents that a new message wakes. Returns what the policy of the
+/// room says about it.
+async fn convene(
+    state: AppState,
+    key: RoomKey,
+    req: RoomMessageRequest,
+    msg: RoomMessage,
+    policy: Option<RoomTriggerPolicy>,
+    roster: Vec<RoomParticipant>,
+    root_author: Option<String>,
+) -> Vec<ocean_core::TriggerDecision> {
     // ---- Auto-convene wiring point (OCEAN-65 / OCEAN-111) -------------------
     //
     // Parse @-mentions from the message body, evaluate each against the room's
@@ -3048,10 +3068,7 @@ pub(super) async fn room_post_message(
         }
     }
 
-    (
-        StatusCode::CREATED,
-        Json(json!({ "ok": true, "message": msg, "triggers_fired": fired })),
-    )
+    fired
 }
 
 /// Convene `agent_id` on a thread answer at `answer_seq`, resuming its parked

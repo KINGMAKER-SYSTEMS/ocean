@@ -100,6 +100,7 @@ impl Drop for Disk {
 struct Model {
     may_answer: watch::Receiver<bool>,
     asked: Mutex<usize>,
+    /// By the call.
     heard: Mutex<BTreeMap<String, String>>,
 }
 
@@ -119,15 +120,15 @@ async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> 
     let asks = messages.iter().filter(|message| message["role"] == "user");
     let task = asks.map(text).find_map(|text| {
         let (_, task) = text.split_once("CALL ")?;
-        let (name, arguments) = task.trim().split_once(' ')?;
-        Some((name.to_owned(), arguments.to_owned()))
+        Some(task.trim().to_owned())
     });
     let mut choice = json!({"delta": {"content": "done"}, "finish_reason": "stop"});
     // Ocean asks for a title too, without tools.
-    if let (Some((name, arguments)), true) = (task, request["tools"].is_array()) {
+    if let (Some(task), true) = (task, request["tools"].is_array()) {
         if last["role"] == "tool" {
-            model.heard.lock().unwrap().insert(name, text(last));
+            model.heard.lock().unwrap().insert(task, text(last));
         } else {
+            let (name, arguments) = task.split_once(' ').unwrap();
             *model.asked.lock().unwrap() += 1;
             let mut may_answer = model.may_answer.clone();
             may_answer.wait_for(|may| *may).await.unwrap();
@@ -158,8 +159,12 @@ impl Lab {
             "name": "work", "adapter_id": "adapter", "executable": "/bin/cat",
             "cwd": root.join("dead/work"), "operation": "launch", "target": {"program": "x"},
         }]);
+        // The language server that the project has.
+        let path = std::env::var("PATH").unwrap();
+        let path = format!("{}:{path}", root.join("bin").display());
         start(root, |command| {
             command
+                .env("PATH", path)
                 .env("OCEAN_MODEL", "glm/glm-5.4")
                 .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4")
                 .env("OCEAN_GLM_API_KEY", "fixture-key")
@@ -203,6 +208,22 @@ impl Lab {
         let turn = json!({"prompt": prompt, "cwd": self.at(folder), "client_type": "test"});
         let turn = self.made("/v1/agent/turns", turn).await;
         turn["session_id"].as_str().unwrap().to_owned()
+    }
+
+    /// One more turn of a chat, which does what the first did.
+    async fn again(&self, folder: &str, chat: &str) {
+        let turn = json!({
+            "prompt": "Again.", "cwd": self.at(folder), "session_id": chat, "client_type": "test",
+        });
+        let turn = self.made("/v1/agent/turns", turn).await;
+        let path = format!("/v1/sessions/{chat}");
+        let is_done = async || {
+            let (_, detail) = self.ask("GET", &path, Value::Null).await;
+            let finished = detail["session"]["finished_requests"].as_array().unwrap();
+            finished.contains(&turn["turn_id"])
+        };
+        self.wait_for("the next turn is done", IN_TIME, is_done)
+            .await;
     }
 
     async fn wait_for(&self, what: &str, limit: Duration, is_so: impl AsyncFn() -> bool) {
@@ -262,9 +283,10 @@ fn project(folder: &Path) {
 async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let home = tempfile::tempdir().unwrap();
     let root = fixture_root(&home);
-    for folder in ["real", "dead", "agents/helper"] {
+    for folder in ["real", "dead", "agents/helper", "bin"] {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
+    std::os::unix::fs::symlink("/bin/false", root.join("bin/rust-analyzer")).unwrap();
     for folder in ["real/work", "real/other", "healthy"] {
         project(&root.join(folder));
     }
@@ -329,15 +351,42 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         .unwrap()
         .to_owned();
 
+    // A chat elsewhere that has used a file there. Its history names that for good.
+    let file = lab.at("dead/work/src/lib.rs");
+    tell.send_replace(true);
+    let used = format!("CALL read {}", json!({ "path": file }));
+    let used = lab.turn("healthy", &used).await;
+    lab.completes(&used, IN_TIME).await;
+    let said = std::mem::take(&mut *model.heard.lock().unwrap());
+    assert!(said.values().all(|said| said.contains("main")), "{said:?}");
+    tell.send_replace(false);
+    *model.asked.lock().unwrap() = 0;
+
     // Each of these is at the model when the disk goes silent.
     let tools = [
-        "read {\"path\": \"src/lib.rs\"}",
-        "grep {\"pattern\": \"main\"}",
-        "bash {\"command\": \"echo hello\"}",
-        "write {\"path\": \"new\", \"content\": \"x\"}",
+        ("dead/work", "read", json!({"path": "src/lib.rs"})),
+        ("dead/work", "grep", json!({"pattern": "main"})),
+        ("dead/work", "bash", json!({"command": "echo hello"})),
+        ("dead/work", "write", json!({"path": "new", "content": "x"})),
+        ("dead/work", "lsp", json!({"action": "status"})),
+        ("healthy", "ls", json!({ "path": lab.at("dead") })),
+        (
+            "healthy",
+            "glob",
+            json!({ "pattern": lab.at("dead/work/**/*.rs") }),
+        ),
+        (
+            "healthy",
+            "lsp",
+            json!({"action": "diagnostics", "file": file}),
+        ),
     ];
-    let turns = tools.map(|tool| format!("CALL {tool}"));
-    let turns = join_all(turns.iter().map(|call| lab.turn("dead/work", call))).await;
+    let turns = tools.each_ref().map(|(folder, name, arguments)| {
+        let call = format!("CALL {name} {arguments}");
+        let lab = &lab;
+        async move { lab.turn(folder, &call).await }
+    });
+    let turns = join_all(turns).await;
     // A thread that nobody gets back: the pipe has no other end.
     let pipe = lab.root.join("healthy/pipe");
     let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
@@ -459,6 +508,14 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         assert!(said.contains(SILENT), "{tool}: {said}");
     }
 
+    // Rounds that name a file there cost no more threads, however many there are.
+    lab.again("healthy", &used).await;
+    let lost = lab.lost_threads().len();
+    for _ in 0..2 {
+        lab.again("healthy", &used).await;
+    }
+    assert_eq!(lab.lost_threads().len(), lost);
+
     // A turn that begins now waits for the disk and holds up nobody.
     let begun = Instant::now();
     let waiting = lab.turn("dead/work", "Hello.").await;
@@ -469,8 +526,9 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     println!("{} threads wait for the disk", lost.len());
 
     // Threads that nobody gets back do not hold up the end, nor the disk the next start.
+    *model.asked.lock().unwrap() = 0;
     lab.turn("healthy", "CALL read {\"path\": \"pipe\"}").await;
-    let is_asked = async || *model.asked.lock().unwrap() > tools.len();
+    let is_asked = async || *model.asked.lock().unwrap() > 0;
     lab.wait_for("the last turn asks the model", IN_TIME, is_asked)
         .await;
     let begun = Instant::now();

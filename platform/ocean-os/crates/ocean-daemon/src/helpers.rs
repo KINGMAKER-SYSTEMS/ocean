@@ -43,6 +43,7 @@ use ocean_runtime::{
     reading,
     types::{AgentTool, AgentToolResult},
 };
+use ocean_spawn::folder::{look_in_time, NoAnswer};
 use ocean_store::{RoomStoreError, SessionMessage, TaskLimits, TaskNews};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -249,7 +250,8 @@ struct Receiver {
     is_new: bool,
     agent: String,
     tools: Vec<String>,
-    cwd: String,
+    /// As it was named; see [`SendingTurn::folder`].
+    cwd: Option<String>,
     /// Set when the agent names no model of its own.
     model: Option<String>,
 }
@@ -293,6 +295,7 @@ impl SendingTurn {
         let turn = Arc::clone(&self);
         let to = spawn_blocking(move || turn.receiver(agent, earlier, cwd));
         let to = to.await.map_err(|error| error.to_string())??;
+        let cwd = self.folder(to.cwd.as_deref()).await?;
 
         let id = AgentTurnId::new_v4();
         let request = AgentTurnRequest {
@@ -300,7 +303,7 @@ impl SendingTurn {
             create_if_missing: to.is_new,
             prompt: task_message(id, self.session, &text, &to.tools),
             title: to.is_new.then(|| title(&to.agent, &text)),
-            cwd: to.cwd,
+            cwd,
             client_type: Some(clients::HELPER.into()),
             agent: Some(to.agent.clone()),
             require_named_agent: true,
@@ -347,22 +350,17 @@ impl SendingTurn {
     }
 
     /// The folder that a task runs in: that of its sender, or one inside it.
-    fn folder(&self, cwd: Option<&str>) -> Result<String, String> {
+    async fn folder(&self, cwd: Option<&str>) -> Result<String, String> {
         let Some(cwd) = cwd else {
             return Ok(self.cwd.clone());
         };
-        let named = Path::new(&self.cwd)
-            .join(cwd)
-            .to_string_lossy()
-            .into_owned();
-        let both = vec![self.cwd.clone(), named.clone()];
-        let folders = self.state.runtime.folders(both);
-        let path = |named: &str| Some(&folders.get(named)?.path);
-        match (path(&self.cwd), path(&named)) {
-            (None, _) => Err(format!("{} is gone, or its disk does not answer", self.cwd)),
-            (Some(root), Some(folder)) if folder.starts_with(root) => {
-                Ok(folder.to_string_lossy().into_owned())
-            }
+        let (own, named) = (Path::new(&self.cwd), Path::new(&self.cwd).join(cwd));
+        let silent = |folder: &Path| format!("{}: {NoAnswer}", folder.display());
+        let (own_look, look) = tokio::join!(look_in_time(own), look_in_time(&named));
+        let root = own_look.map_err(|_| silent(own))?;
+        let root = root.ok_or_else(|| format!("{} is gone", self.cwd))?;
+        match look.map_err(|_| silent(&named))? {
+            Some(folder) if folder.starts_with(root) => Ok(folder.to_string_lossy().into_owned()),
             _ => Err(format!(
                 "`cwd` must be a folder inside {}, and {cwd:?} is none",
                 self.cwd
@@ -425,7 +423,7 @@ impl SendingTurn {
             is_new: earlier.is_none(),
             agent: name,
             tools,
-            cwd: self.folder(cwd.as_deref())?,
+            cwd,
             model: own_model.is_none().then(|| self.model.clone()),
         })
     }
