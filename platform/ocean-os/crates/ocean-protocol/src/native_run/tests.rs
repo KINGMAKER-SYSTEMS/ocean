@@ -143,19 +143,33 @@ fn files_below_a_folder_with_a_random_name_keep_their_names() {
     assert!(!told.contains("sk-"), "{told}");
 }
 
-/// They can look the same once a part of them is hidden.
+/// Different commands can look the same once a part of them is hidden or cut off.
 #[test]
-fn two_commands_with_a_hidden_part_are_both_told() {
-    let command = |name: &str| json!({"command": format!("rm /work/3f9a1c7e5b2d8046/{name}.rs")});
-    let run = run(&[
-        ("shell", command("one")),
-        ("shell", command("two")),
-        ("shell", json!({"command": "ls"})),
-        ("shell", json!({"command": "ls"})),
-    ]);
-    let told = run.told().unwrap();
-    assert_eq!(told.matches("- shell: rm [redacted]").count(), 2, "{told}");
-    assert_eq!(told.matches("- shell: ls").count(), 1, "{told}");
+fn commands_that_look_the_same_are_counted_in_one_line() {
+    let hidden = |name: &str| format!("cd /work/3f9a1c7e5b2d8046/{name} && make");
+    let long = |name: &str| format!("{} {name}", "x".repeat(200));
+    let mut steps = vec![("write", json!({"path": "a.rs"}))];
+    for number in 0..45 {
+        steps.push((
+            "shell",
+            json!({"command": hidden(&format!("part{number}"))}),
+        ));
+    }
+    for command in [&long("one"), &long("two"), "ls", "ls"] {
+        steps.push(("shell", json!({"command": command})));
+    }
+    let told = run(&steps).told().unwrap();
+    let lines: Vec<_> = told.lines().skip(1).collect();
+    let cut = "x".repeat(200);
+    assert_eq!(
+        lines,
+        [
+            "- write: a.rs",
+            "- shell: cd [redacted] && make (the newest of 45 that look the same)",
+            &format!("- shell: {cut} (the newest of 2 that look the same)"),
+            "- shell: ls]",
+        ]
+    );
 }
 
 #[test]

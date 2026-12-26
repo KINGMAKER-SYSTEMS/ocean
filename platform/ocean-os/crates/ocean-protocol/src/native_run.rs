@@ -8,7 +8,8 @@
 //! nothing else: exit code and error text are for people.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
+    fmt::Write as _,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
@@ -132,24 +133,32 @@ impl NativeRun {
     /// One line for each file that the run changed and each command that it ran, for the
     /// models that read the chat later. `None` when it did neither.
     pub fn told(&self) -> Option<String> {
-        let mut told = HashSet::new();
+        let mut told: HashMap<&str, (Option<usize>, usize)> = HashMap::new();
         let mut lines = Vec::new();
         let mut bytes = 0;
         let mut is_full = false;
         let mut earlier = self.earlier_steps;
         for (about, step) in self.steps.iter().rev().filter_map(NativeStep::effect) {
-            // The newest state of a file or a command is the one that counts. Two that hide
-            // something can be different ones that look the same.
-            if !told.insert(about) && !about.contains(MARK) {
+            // The newest state of a file or a command is the one that counts.
+            if let Some((_, steps)) = told.get_mut(about) {
+                *steps += 1;
                 continue;
             }
             let line = format!("- {}: {about}{}", step.tool, step.state.told());
             bytes += line.len() + 1;
             is_full |= lines.len() == TOLD_LINES || bytes > TOLD_BYTES;
+            told.insert(about, ((!is_full).then_some(lines.len()), 1));
             if is_full {
                 earlier += 1;
             } else {
                 lines.push(line);
+            }
+        }
+        // They can be different ones once a part is hidden or cut off.
+        for (about, (line, steps)) in told {
+            let is_whole = !about.contains(MARK) && about.chars().count() < ARGUMENT_CHARS;
+            if let Some(line) = line.filter(|_| steps > 1 && !is_whole) {
+                let _ = write!(lines[line], " (the newest of {steps} that look the same)");
             }
         }
         if lines.is_empty() {

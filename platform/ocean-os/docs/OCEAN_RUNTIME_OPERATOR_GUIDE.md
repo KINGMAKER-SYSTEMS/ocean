@@ -394,7 +394,7 @@ do not limit them. There only the `max_turns` of a request does:
 - Every tool that the program starts is a step, and its answer is one. `model_rounds`
   counts them the same way.
 - When the last step of the limit has ended, or one more begins beside those that still
-  run, Ocean stops the program and all that it started. Text and steps are kept. A file
+  run, Ocean stops the program and its process group. Text and steps are kept. A file
   that it was writing stays as it is, and its step says that it did not finish.
 - A person's own chat is never stopped at a count, also if its client sends `max_turns`.
   The status line of the terminal says `82 steps so far`.
