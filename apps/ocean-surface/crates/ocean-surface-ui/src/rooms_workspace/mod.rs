@@ -55,9 +55,8 @@ use attachments::{AttachmentInput, FilesPanel, RoomAttachmentsState};
 use banners::{AccessStateBanner, InviteResult, OutboxPanel, PendingInviteBanner};
 use composer::{
     clear_confirmed_room_draft, message_send_admitted, normalized_message_body,
-    outbox_matches_failed_message, retire_pending_room_send, room_draft_identity,
-    should_clear_composer, transition_room_draft, ChannelComposer, PendingReplies,
-    PendingRoomSends, RoomDraftIdentity, RoomDrafts,
+    retire_pending_room_send, room_draft_identity, should_clear_composer, transition_room_draft,
+    ChannelComposer, PendingReplies, PendingRoomSends, RoomDraftIdentity, RoomDrafts,
 };
 use format::{author_kind_badge, avatar_identity_class, canonical_wire_clock_time, today_day_key};
 use members::MembersPanel;
@@ -69,7 +68,7 @@ use read_cursor::{
     ReadAdvanceRequest, TranscriptPassAction,
 };
 use room_list::RoomListRail;
-use sent::{forget_sent, is_there, last_sent, send_from, PendingRoomSend};
+use sent::{fate, forget_sent, last_sent, send_from, Fate, PendingRoomSend};
 use threads::{
     is_thread_open, reply_counts, should_show_thread_button, show_transcript_empty, timeline_roots,
     ThreadPanel,
@@ -678,7 +677,7 @@ pub fn RoomsWorkspace(
         rooms.post_message(reply.id, reply.wire, Some(root_seq));
     };
 
-    let became = move |sent: &PendingRoomSend| {
+    let posted = move |sent: &PendingRoomSend| {
         rooms.posted.with(|posted| {
             let (id, posted) = posted.as_ref()?;
             (*id == sent.id).then_some(*posted)
@@ -700,12 +699,11 @@ pub fn RoomsWorkspace(
         rooms.identity_id.track();
         let me = speaker_id(rooms);
         let access = rooms.access.get();
-        let became = became(&sent);
-        let arrived = became == Some(Posted::AlreadyThere)
-            || rooms
-                .transcript
-                .with(|rows| is_there(&sent, None, rows, access.as_ref(), &me));
-        if arrived {
+        let posted = posted(&sent);
+        let fate = rooms
+            .transcript
+            .with(|rows| fate(&sent, None, posted, rows, access.as_ref(), &me));
+        if fate == Some(Fate::Arrived) {
             let mut drafts = room_drafts.get_untracked();
             let mut visible = composer.get_untracked();
             if clear_confirmed_room_draft(
@@ -718,18 +716,11 @@ pub fn RoomsWorkspace(
                 room_drafts.set(drafts);
                 composer.set(visible);
             }
-        } else if !is_pending {
-            return;
         }
-        let failed_outbox = access.is_some_and(|access| {
-            let mut outbox = access.outbox.iter();
-            outbox.any(|item| outbox_matches_failed_message(item, &me, &sent.wire, None))
-        });
-        let is_over = arrived || failed_outbox || became == Some(Posted::Refused);
-        if is_over {
+        if fate.is_some() {
             forget_sent(&place);
         }
-        if is_pending && (is_over || became == Some(Posted::Unknown)) {
+        if is_pending && (fate.is_some() || posted == Some(Posted::Unknown)) {
             pending_room_sends.update(|pending| {
                 pending.remove(&sent_room);
             });
@@ -760,23 +751,14 @@ pub fn RoomsWorkspace(
         let before = pending.len();
         pending.retain(|root_seq, reply| {
             let place = room.thread(*root_seq);
-            let became = became(reply);
-            if became == Some(Posted::AlreadyThere)
-                || is_there(reply, Some(*root_seq), &transcript, access.as_ref(), &me)
-            {
-                reply_arrived(&place, *root_seq, reply);
-                return false;
+            let posted = posted(reply);
+            let root = Some(*root_seq);
+            match fate(reply, root, posted, &transcript, access.as_ref(), &me) {
+                Some(Fate::Arrived) => reply_arrived(&place, *root_seq, reply),
+                Some(Fate::Refused) => forget_sent(&place),
+                None => return posted != Some(Posted::Unknown),
             }
-            let failed_outbox = access.as_ref().is_some_and(|access| {
-                access.outbox.iter().any(|item| {
-                    outbox_matches_failed_message(item, &me, &reply.wire, Some(*root_seq))
-                })
-            });
-            if failed_outbox || became == Some(Posted::Refused) {
-                forget_sent(&place);
-                return false;
-            }
-            became != Some(Posted::Unknown)
+            false
         });
         if pending.len() < before {
             pending_replies.set(pending);
@@ -797,8 +779,8 @@ pub fn RoomsWorkspace(
         };
         rooms.identity_id.track();
         let me = speaker_id(rooms);
-        let arrived = open_thread.with(|rows| is_there(&reply, Some(root_seq), rows, None, &me));
-        if arrived {
+        let arrived = open_thread.with(|rows| fate(&reply, Some(root_seq), None, rows, None, &me));
+        if arrived.is_some() {
             reply_arrived(&place, root_seq, &reply);
         }
     });

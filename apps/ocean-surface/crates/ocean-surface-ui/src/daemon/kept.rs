@@ -30,7 +30,12 @@ pub(crate) fn draft(place: &str) -> String {
     kept(&format!("{DRAFT}{place}")).unwrap_or_default()
 }
 
+/// Other words than those that went out from `place` are another message, also when the
+/// person writes the same again after them.
 pub(crate) fn keep_draft(place: &str, text: &str) {
+    if draft(place).trim() != text.trim() {
+        keep_sent(place, "");
+    }
     keep(&format!("{DRAFT}{place}"), text);
 }
 

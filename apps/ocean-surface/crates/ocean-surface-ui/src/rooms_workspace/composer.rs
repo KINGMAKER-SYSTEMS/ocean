@@ -1,5 +1,4 @@
-//! Channel composer: send admission, draft clearing, failed-outbox matching,
-//! and the room-file attach control.
+//! Channel composer: send admission, draft clearing, and the room-file attach control.
 
 use leptos::prelude::*;
 use std::collections::HashMap;
@@ -10,7 +9,7 @@ use super::mentions::MentionState;
 use super::sent::PendingRoomSend;
 use crate::daemon::kept;
 use crate::device::{Feature, ReadOnlyNote};
-use crate::rooms::{OutboxItemState, Rooms};
+use crate::rooms::Rooms;
 
 /// Whether the composer should clear after the normalized wire body is
 /// confirmed. The current draft must still be the exact original draft so
@@ -134,22 +133,6 @@ pub(super) fn message_send_admitted(
         && !other_in_flight
         && writes_allowed
         && !normalized_message_body(draft).is_empty()
-}
-
-pub(super) fn outbox_matches_failed_message(
-    item: &crate::rooms::RoomOutboxItem,
-    author_member_id: &str,
-    wire: &str,
-    thread_parent_seq: Option<u64>,
-) -> bool {
-    item.state == OutboxItemState::Failed
-        && item.author_member_id == author_member_id
-        && item.payload.get("body").and_then(|body| body.as_str()) == Some(wire)
-        && item
-            .payload
-            .get("thread_parent_seq")
-            .and_then(|value| value.as_u64())
-            == thread_parent_seq
 }
 
 /// Channel composer row (attach, input, mention popup, send) plus the room
@@ -302,43 +285,6 @@ mod tests {
         assert_eq!(open("video"), "");
         room("music").unwrap().keep_draft("");
         assert_eq!(open("music"), "");
-    }
-
-    #[test]
-    fn failed_outbox_matching_discriminates_thread_parent_seq() {
-        let top_level = crate::rooms::RoomOutboxItem {
-            client_event_id: "client-1".into(),
-            source_id: "surface-web".into(),
-            source_sequence: 1,
-            author_member_id: "user".into(),
-            event_type: "room_message".into(),
-            payload: serde_json::json!({"body": "hello"}),
-            mention_member_ids: vec![],
-            state: OutboxItemState::Failed,
-        };
-        assert!(outbox_matches_failed_message(
-            &top_level, "user", "hello", None
-        ));
-        assert!(!outbox_matches_failed_message(
-            &top_level,
-            "user",
-            "hello",
-            Some(7)
-        ));
-
-        let threaded = crate::rooms::RoomOutboxItem {
-            payload: serde_json::json!({"body": "hello", "thread_parent_seq": 7}),
-            ..top_level.clone()
-        };
-        assert!(outbox_matches_failed_message(
-            &threaded,
-            "user",
-            "hello",
-            Some(7)
-        ));
-        assert!(!outbox_matches_failed_message(
-            &threaded, "user", "hello", None
-        ));
     }
 
     #[test]

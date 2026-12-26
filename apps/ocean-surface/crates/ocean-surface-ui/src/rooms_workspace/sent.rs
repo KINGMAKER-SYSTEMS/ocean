@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{kept, new_message_id};
-use crate::rooms::{OutboxItemState, RoomAccessProjection, RoomMessage};
+use crate::rooms::{OutboxItemState, Posted, RoomAccessProjection, RoomMessage, RoomOutboxItem};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PendingRoomSend {
@@ -22,8 +22,9 @@ pub(super) fn last_sent(place: &str) -> Option<PendingRoomSend> {
 }
 
 /// `draft` goes out from `place`. The same words as before are the same message as long
-/// as the room has not shown it.
+/// as the room has not shown it and they still stand in the box.
 pub(super) fn send_from(place: &str, draft: String, newest_seq: u64) -> PendingRoomSend {
+    kept::keep_draft(place, &draft);
     let wire = super::normalized_message_body(&draft);
     let before = last_sent(place).filter(|sent| sent.wire == wire);
     let (id, sent_at_seq) = match before {
@@ -45,26 +46,50 @@ pub(super) fn forget_sent(place: &str) {
     kept::keep_sent(place, "");
 }
 
-/// Whether Ocean has a message sent to the room, or as a reply to `root_seq`: it is
-/// among the `rows`, or waits in this Ocean to go out to the others.
-pub(super) fn is_there(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fate {
+    /// Its row is there, or it waits in this Ocean to go out to the others.
+    Arrived,
+    /// Ocean or the others did not take it.
+    Refused,
+}
+
+/// What became of a message sent to the room, or as a reply to `root_seq`. None while
+/// nobody can say.
+pub(super) fn fate(
     sent: &PendingRoomSend,
     root_seq: Option<u64>,
+    posted: Option<Posted>,
     rows: &[RoomMessage],
     access: Option<&RoomAccessProjection>,
     me: &str,
-) -> bool {
-    let is_queued = access.is_some_and(|access| {
-        let mut outbox = access.outbox.iter();
-        outbox.any(|item| item.client_event_id == sent.id && item.state == OutboxItemState::Pending)
+) -> Option<Fate> {
+    let has_row = rows.iter().any(|row| {
+        row.seq > sent.sent_at_seq
+            && row.body == sent.wire
+            && row.author_id == me
+            && row.thread_parent_seq == root_seq
     });
-    is_queued
-        || rows.iter().any(|row| {
-            row.seq > sent.sent_at_seq
-                && row.body == sent.wire
-                && row.author_id == me
-                && row.thread_parent_seq == root_seq
-        })
+    if has_row {
+        return Some(Fate::Arrived);
+    }
+    let is_it = |item: &&RoomOutboxItem| match posted {
+        Some(Posted::Unnamed) => {
+            item.state == OutboxItemState::Failed
+                && item.author_member_id == me
+                && item.payload["body"] == sent.wire
+        }
+        _ => item.client_event_id == sent.id,
+    };
+    let queued = access.and_then(|access| access.outbox.iter().find(is_it));
+    match (queued.map(|item| item.state), posted) {
+        // Ocean calls it a repeat then, but it will not go out.
+        (Some(OutboxItemState::Failed), _) | (None, Some(Posted::Refused)) => Some(Fate::Refused),
+        (Some(OutboxItemState::Pending), _) | (None, Some(Posted::AlreadyThere)) => {
+            Some(Fate::Arrived)
+        }
+        (None, Some(Posted::Unnamed | Posted::Unknown) | None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -88,30 +113,59 @@ mod tests {
             (test_msg(6, "yes", None), false, true),
         ] {
             let rows = [row];
-            assert_eq!(is_there(&sent, Some(1), &rows, None, "user"), reply);
-            assert_eq!(is_there(&sent, None, &rows, None, "user"), to_room);
-            assert!(!is_there(&sent, Some(1), &rows, None, "another"));
+            let arrived = |root, me| fate(&sent, root, None, &rows, None, me).is_some();
+            assert_eq!(arrived(Some(1), "user"), reply);
+            assert_eq!(arrived(None, "user"), to_room);
+            assert!(!arrived(Some(1), "another"));
         }
+    }
+
+    fn shared(outbox: &[(&str, &str, &str)]) -> RoomAccessProjection {
+        let item = |(id, body, state): &(&str, &str, &str)| {
+            serde_json::json!({
+                "client_event_id": id, "source_id": "s", "source_sequence": 1,
+                "author_member_id": "user", "event_type": "message",
+                "payload": { "body": body }, "state": state,
+            })
+        };
+        let outbox: Vec<_> = outbox.iter().map(item).collect();
+        serde_json::from_value(serde_json::json!({ "state": "live", "outbox": outbox })).unwrap()
     }
 
     #[test]
     fn a_message_that_waits_for_the_others_is_there_until_they_refuse_it() {
         let sent = send_from("shared", "hello".into(), 0);
-        let access = |state: &str, id: &str| {
-            serde_json::from_value::<RoomAccessProjection>(serde_json::json!({
-                "state": "live",
-                "outbox": [{
-                    "client_event_id": id, "source_id": "s", "source_sequence": 1,
-                    "author_member_id": "user", "event_type": "room_message",
-                    "payload": { "body": "hello" }, "state": state,
-                }],
-            }))
-            .unwrap()
-        };
-        let there = |access| is_there(&sent, None, &[], Some(&access), "user");
-        assert!(there(access("pending", &sent.id)));
-        assert!(!there(access("failed", &sent.id)));
-        assert!(!there(access("pending", "another")));
+        let id = sent.id.as_str();
+        let fate =
+            |outbox: &[_], posted| fate(&sent, None, posted, &[], Some(&shared(outbox)), "user");
+        let (waits, failed) = ((id, "hello", "pending"), (id, "hello", "failed"));
+        assert_eq!(fate(&[waits], None), Some(Fate::Arrived));
+        assert_eq!(fate(&[failed], None), Some(Fate::Refused));
+        // Sent again before the page knew that the others had refused it.
+        let repeat = Some(Posted::AlreadyThere);
+        assert_eq!(fate(&[failed], repeat), Some(Fate::Refused));
+        assert_eq!(fate(&[], repeat), Some(Fate::Arrived));
+        assert_eq!(fate(&[], Some(Posted::Refused)), Some(Fate::Refused));
+        assert_eq!(fate(&[], Some(Posted::Unknown)), None);
+    }
+
+    #[test]
+    fn an_older_message_with_the_same_words_says_nothing() {
+        let sent = send_from("shared twice", "hello".into(), 0);
+        let old = ("a1", "hello", "failed");
+        let fate =
+            |outbox: &[_], posted| fate(&sent, None, posted, &[], Some(&shared(outbox)), "user");
+        for posted in [None, Some(Posted::Unknown)] {
+            assert_eq!(fate(&[old], posted), None);
+        }
+        let both = [old, (sent.id.as_str(), "hello", "pending")];
+        assert_eq!(fate(&both, None), Some(Fate::Arrived));
+
+        // An Ocean that takes no id has given the message one of its own.
+        let unnamed = Some(Posted::Unnamed);
+        assert_eq!(fate(&[old], unnamed), Some(Fate::Refused));
+        assert_eq!(fate(&[("a1", "hi", "failed")], unnamed), None);
+        assert_eq!(fate(&[("a1", "hello", "pending")], unnamed), None);
     }
 
     #[test]
@@ -136,5 +190,17 @@ mod tests {
         let next = send_from("room", "hello there".into(), 10);
         assert_ne!(next.id, other.id);
         assert_eq!(next.sent_at_seq, 10);
+    }
+
+    #[test]
+    fn the_same_words_after_others_are_another_message() {
+        let first = send_from("answers", "ok".into(), 5);
+        kept::keep_draft("answers", "ok ");
+        assert_eq!(last_sent("answers").as_ref(), Some(&first));
+        // The person sees that it was sent and empties the box.
+        kept::keep_draft("answers", "");
+        assert_eq!(last_sent("answers"), None);
+        kept::keep_draft("answers", "ok");
+        assert_ne!(send_from("answers", "ok".into(), 90).id, first.id);
     }
 }

@@ -28,6 +28,8 @@ pub(crate) enum Posted {
     AlreadyThere,
     /// Ocean does not have it and never will.
     Refused,
+    /// It went out without its id, so Ocean knows it by its words only.
+    Unnamed,
     /// Nobody knows whether it arrived.
     Unknown,
 }
@@ -78,7 +80,8 @@ impl Rooms {
             }
             // The live tail delivers the posted row; the response starts no
             // competing forward read of `/transcript`.
-            if let Some(posted) = posted {
+            let unnamed = (!takes_once).then_some(Posted::Unnamed);
+            if let Some(posted) = posted.or(unnamed) {
                 me.posted.set(Some((id, posted)));
                 let words = words.or_else(|| (posted == Posted::Unknown).then(|| lost(takes_once)));
                 if let Some(words) = words {

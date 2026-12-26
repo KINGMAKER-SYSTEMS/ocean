@@ -595,9 +595,11 @@ outlines without a browser or canvas.
   shows it, over a reload too. The box keeps the text so long. When the row is there, or
   Ocean says that it has the message, both go. Until then the same words go out under the
   same `message_id`, if `room_messages` in `/health` is 1 or more, so they are in the room
-  once. `rooms/posting.rs` turns a refusal into words; whether it was one is in
+  once. Only the id tells which refused row of a shared room is this message; the words
+  tell only when it went out without one. A box that holds other words is another message
+  (`kept::keep_draft`). `rooms/posting.rs` turns a refusal into words; whether it was one is in
   `Rooms::posted`, never read from the status line. Verify with
-  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- sent posting`.
+  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- sent posting kept`.
 - `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
   reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
   too, before the one in `localStorage`, which another tab can change.
