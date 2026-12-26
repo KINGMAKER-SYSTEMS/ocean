@@ -1856,17 +1856,34 @@ pub fn is_relative_ancestor(parent: &str, child: &str) -> bool {
 
 /// Compare normalized walk-relative paths in depth-first,
 /// contents-before-parent order.
+///
+/// Paths compare segment by segment: the first differing segment decides, and
+/// a path that runs out of segments first is the ancestor, so it sorts after
+/// its descendants. Comparing whole strings instead is not transitive, because
+/// `/` sorts after `-` and `.`: `a/x` < `a` < `a-b` < `a/x` would be a cycle.
 pub fn compare_depth_first_paths(left: &str, right: &str) -> Ordering {
     if left == right {
         return Ordering::Equal;
     }
-    if is_relative_ancestor(left, right) {
-        return Ordering::Greater;
+    let mut left_segments = path_segments(left);
+    let mut right_segments = path_segments(right);
+    loop {
+        match (left_segments.next(), right_segments.next()) {
+            (Some(l), Some(r)) if l == r => {}
+            (Some(l), Some(r)) => return l.cmp(r),
+            (None, Some(_)) => return Ordering::Greater,
+            (Some(_), None) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
     }
-    if is_relative_ancestor(right, left) {
-        return Ordering::Less;
-    }
-    left.cmp(right)
+}
+
+/// Split a normalized walk-relative path into segments; the root is empty.
+fn path_segments(path: &str) -> impl Iterator<Item = &str> {
+    (!path.is_empty())
+        .then(|| path.split('/'))
+        .into_iter()
+        .flatten()
 }
 
 /// Sort collected entries in depth-first, contents-before-parent path order.
@@ -4699,6 +4716,26 @@ mod tests {
             vec!["a", "b/a", "b/c", "b"],
             "siblings should stay in lexical order while descendants precede parents"
         );
+    }
+
+    #[test]
+    fn compare_depth_first_paths_is_a_total_order_for_punctuated_siblings() {
+        // Whole-string comparison made `a/x` < `a` < `a-b` < `a/x`, a cycle, so
+        // the sorted order depended on the input order. Each input order below
+        // must now sort to the same sequence.
+        let expected = vec!["a/x", "a", "a-b", "a.b", "a0"];
+        for input in [
+            vec!["a0", "a.b", "a-b", "a", "a/x"],
+            vec!["a-b", "a/x", "a0", "a", "a.b"],
+            expected.clone(),
+        ] {
+            let mut paths = input;
+            paths.sort_unstable_by(|left, right| compare_depth_first_paths(left, right));
+            assert_eq!(
+                paths, expected,
+                "sorting should not depend on input order for `a/x`, `a`, `a-b`, `a.b`"
+            );
+        }
     }
 
     #[test]
