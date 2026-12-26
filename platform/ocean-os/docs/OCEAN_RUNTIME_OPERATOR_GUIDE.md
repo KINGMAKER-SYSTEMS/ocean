@@ -433,7 +433,7 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 # headful = false                     # per_session: open a visible window
 # max_sessions = 4                    # sessions that may hold a browser at once (then `browser_busy:`)
 # idle_secs = 900                     # close a browser unused this long
-# release_after_turn_secs = 300       # per-session/remote: close a browser this long after the session's last turn finished
+# release_after_turn_secs = 300       # per-session/remote: close a browser this long after the session's last turn finished; shared: end the session's network capture
 # takeover_ttl_secs = 120             # an operator takeover ends this long after its last refresh
 # phones = false                      # remote: offer the phone_* tools (the pool must run a phone runtime)
 ```
@@ -506,7 +506,7 @@ A session keeps every message. When a long one outgrows its model, a turn hides 
 
 So the `sessions` folder only grows, and pictures take most of the room; `du -sh` shows how much. To free some, set `OCEAN_SESSION_TTL_DAYS`, or stop the daemon and delete the files of single chats. A `.kept-` file stays until you delete it. Next to the chats, the [undo record](OPERATIONS.md#undo-record) takes about 2 GB at most, or more after a day with many changes. What a chat changed stays there for up to 14 days, also after you delete the chat.
 
-The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit. The chat keeps them all.
+The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit, and in place of one that is a quarter above the limit by itself. The chat keeps them all.
 
 Six SQLite databases and the files of rooms live beside the sessions:
 
@@ -1071,7 +1071,7 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
-GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); storage null until the first look
+GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, messages, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); messages has a sentence for each problem; storage null until the first look
 GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, and the helpers at work (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
@@ -1084,7 +1084,7 @@ GET    /v1/messages/{id}                  state, pending permissions and result 
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
 POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
-GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=); see Commands in the background below
+GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
 POST   /v1/jobs/{n}/stop                  kill a job; answers with it, unchanged once it has ended
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -1486,8 +1486,10 @@ write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a jo
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,
 `/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
-Zed and the Surface clients cannot show or stop them yet: their Stop ends only the running turn, and the command goes on for up to
-six hours. Ask the agent there, or use the terminal or these routes:
+In Zed, `/jobs` and `/jobs stop 12` do the same. The web app shows the commands below the
+chat and among the running work, each with Stop; Stop beside the message box ends only
+the running turn, and the command goes on for up to six hours. A connected device shows
+no commands. The routes on this computer:
 
 ```bash
 curl -sS 'http://127.0.0.1:4780/v1/jobs?session_id=<session-id>'
@@ -1507,8 +1509,10 @@ own there. `out` and `err` have the first 64 MiB, and files such as `out-6710886
 last one or two MiB. They are deleted after seven days, or sooner once the chat has read
 the result and Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space).
 
-Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
-systemd otherwise kills everything that a service started; launchd leaves them alone.
+Jobs outlive the daemon, also when you stop or uninstall it: see how to
+[end them all](../ops/README.md#commands-in-the-background-after-the-daemon-has-stopped).
+A systemd unit needs `KillMode=process` for that, as in `deploy/ocean-daemon.service`,
+because systemd otherwise kills everything that a service started; launchd leaves them alone.
 A command that is still running when the computer shuts down is `lost`.
 
 ### Helpers
@@ -1526,9 +1530,9 @@ They can also work in rooms. A room approves an agent's folder as it is, and an 
 Ocean can change these two. The agent then stops in the room until you approve it again.
 The web app shows the change under **What changed**. **Approve again** is there only in the
 desktop app on the computer that runs this Ocean, for up to 20 rooms at once.
-`POST /v1/rooms/agents/{package_id}/renewal` does the same for the rooms that you name; `GET`
-on that path lists them. To avoid that, copy the folder under a name of your own, which no
-update changes, and add that agent.
+`POST /v1/rooms/agents/{package_id}/renewal` does the same for the rooms that you name, with
+the header `X-Ocean-Operator` and the digest that `GET` on that path shows. To avoid that,
+copy the folder under a name of your own, which no update changes, and add that agent.
 
 An agent of your own can be a helper too:
 

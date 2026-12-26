@@ -1,5 +1,5 @@
 //! The panel of `/context`, `/diff`, `/spend`, `/extensions`, `/jobs`, `/memory`,
-//! `/rules`, `/lsp` and `/mcp`: what the daemon knows about the session, its folder, the
+//! `/rules`, `/lsp`, `/status` and `/mcp`: what the daemon knows about the session, its folder, the
 //! use of the models, the tool servers or itself, to read and scroll through.
 
 pub mod spend;
@@ -38,7 +38,9 @@ use super::{
 
 mod extensions;
 mod memory;
+mod status;
 pub use memory::NoteKey;
+pub use status::DaemonStatus;
 
 const NOT_MEASURED: &str = "Not measured yet. Ocean measures the window at each answer, except \
                             from models that run in their own command line program.";
@@ -54,6 +56,7 @@ pub enum Topic {
     Memory,
     Rules,
     LanguageServers,
+    Status,
     ToolServers,
 }
 
@@ -68,6 +71,7 @@ impl Topic {
             Self::Memory => "MEMORY",
             Self::Rules => "RULES",
             Self::LanguageServers => "LANGUAGE SERVERS",
+            Self::Status => "STATUS",
             Self::ToolServers => "TOOL SERVERS",
         }
     }
@@ -92,6 +96,7 @@ pub enum Answer {
     Memory(Vec<SavedNote>),
     Rules(FolderRules),
     LanguageServers(Vec<LspServer>),
+    Status(DaemonStatus),
     /// What `ocean mcp` says.
     ToolServers(String),
 }
@@ -310,6 +315,7 @@ impl Panel {
                 Answer::Memory(notes) => page.list_notes(notes, self.selected, &self.search),
                 Answer::Rules(rules) => page.rules(rules, &self.home),
                 Answer::LanguageServers(servers) => page.language_servers(servers),
+                Answer::Status(status) => page.status(status),
                 Answer::ToolServers(said) => {
                     said.lines().for_each(|line| page.say(line, theme::FG));
                 }

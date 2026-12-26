@@ -53,9 +53,39 @@ pub struct ProviderRow {
     pub expires_at_ms: Option<f64>,
     #[serde(default)]
     pub login: Option<LoginAttempt>,
+    /// Every login that works, in the order in which Ocean uses them.
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+}
+
+/// One login of a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Account {
+    #[serde(rename = "account")]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+impl Account {
+    /// How a backup is, if it cannot take over now.
+    fn hint(&self) -> &'static str {
+        match self.status.as_str() {
+            "resting" => "has used up its limit",
+            "rejected" => "refused by the provider",
+            _ => "",
+        }
+    }
 }
 
 impl ProviderRow {
+    /// The logins that take over when the main one cannot.
+    fn backups(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|account| is_backup_name(&account.name))
+    }
+
     /// The name shown for the row; falls back to the provider id rather than
     /// rendering an empty heading.
     pub fn display_label(&self) -> String {
@@ -260,6 +290,32 @@ pub fn error_message(error: &ApiError) -> String {
     }
 }
 
+/// What the daemon takes as the name of a backup login (`ocean_oauth::valid_account_label`).
+/// `main` is the login that is no backup.
+fn is_backup_name(name: &str) -> bool {
+    let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    (1..=32).contains(&name.len()) && name != "main" && name.bytes().all(is_allowed)
+}
+
+/// One login of a provider: its main one, or the backup of this name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub provider: String,
+    pub backup: Option<String>,
+    /// What people read.
+    pub label: String,
+}
+
+impl Login {
+    fn backup(&self, name: String) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            label: format!("{} backup {name}", self.label),
+            backup: Some(name),
+        }
+    }
+}
+
 /// A sign-in attempt's progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptState {
@@ -298,6 +354,10 @@ pub fn attempt_outcome(label: &str, state: AttemptState, error: Option<&str>) ->
                 "state_mismatch" | "invalid_state" => " The browser returned a stale response.",
                 "exchange_failed" => " The provider refused to finish the sign-in.",
                 "write_failed" => " Ocean couldn't save the sign-in on its machine.",
+                "same_account" => {
+                    " This account is signed in already. Use a browser profile that is signed \
+                     in to another one."
+                }
                 _ => " Try again.",
             };
             Notice::err(format!("{label} sign-in didn't finish.{why}"))
@@ -358,10 +418,22 @@ fn encode_segment(raw: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlanRoute {
     List,
-    LoginStart { provider: String },
-    LoginPoll { provider: String, attempt: String },
-    LoginCancel { provider: String, attempt: String },
-    Logout { provider: String },
+    LoginStart {
+        provider: String,
+        backup: Option<String>,
+    },
+    LoginPoll {
+        provider: String,
+        attempt: String,
+    },
+    LoginCancel {
+        provider: String,
+        attempt: String,
+    },
+    Logout {
+        provider: String,
+        backup: Option<String>,
+    },
 }
 
 impl PlanRoute {
@@ -386,7 +458,7 @@ impl PlanRoute {
     fn path(&self) -> String {
         match self {
             Self::List => "/v1/auth/providers".to_string(),
-            Self::LoginStart { provider } => {
+            Self::LoginStart { provider, .. } => {
                 format!("/v1/auth/providers/{}/login", encode_segment(provider))
             }
             Self::LoginPoll { provider, attempt } | Self::LoginCancel { provider, attempt } => {
@@ -396,19 +468,22 @@ impl PlanRoute {
                     encode_segment(attempt)
                 )
             }
-            Self::Logout { provider } => {
+            Self::Logout { provider, .. } => {
                 format!("/v1/auth/providers/{}/logout", encode_segment(provider))
             }
         }
     }
 
-    /// The raw ids the native shell encodes into its own fixed path.
-    fn ids(&self) -> (Option<&str>, Option<&str>) {
+    /// The raw ids the native shell encodes into its own fixed path: provider, attempt
+    /// and the name of a backup.
+    fn ids(&self) -> [Option<&str>; 3] {
         match self {
-            Self::List => (None, None),
-            Self::LoginStart { provider } | Self::Logout { provider } => (Some(provider), None),
+            Self::List => [None; 3],
+            Self::LoginStart { provider, backup } | Self::Logout { provider, backup } => {
+                [Some(provider), None, backup.as_deref()]
+            }
             Self::LoginPoll { provider, attempt } | Self::LoginCancel { provider, attempt } => {
-                (Some(provider), Some(attempt))
+                [Some(provider), Some(attempt), None]
             }
         }
     }
@@ -442,10 +517,12 @@ pub struct CodingPlansState {
     pub providers: RwSignal<Vec<ProviderRow>>,
     pub phase: RwSignal<LoadPhase>,
     pub attempt: RwSignal<Option<ActiveAttempt>>,
-    /// Provider with a request (login start / logout) in flight.
-    pub busy: RwSignal<Option<String>>,
-    /// Provider whose sign-out is armed and waiting for confirmation.
-    pub confirm_logout: RwSignal<Option<String>>,
+    /// The login with a request (login start / logout) in flight.
+    pub busy: RwSignal<Option<Login>>,
+    /// The login whose sign-out is armed and waiting for confirmation.
+    pub confirm_logout: RwSignal<Option<Login>>,
+    /// Provider that is to get a backup, while the person names it.
+    adding: RwSignal<Option<String>>,
     pub notice: RwSignal<Option<Notice>>,
     /// Daemon base URL (same origin behind the proxy).
     base: RwSignal<String>,
@@ -470,6 +547,7 @@ impl CodingPlansState {
             attempt: RwSignal::new(None),
             busy: RwSignal::new(None),
             confirm_logout: RwSignal::new(None),
+            adding: RwSignal::new(None),
             notice: RwSignal::new(None),
             base,
             generation: RwSignal::new(0),
@@ -483,6 +561,7 @@ impl CodingPlansState {
     pub fn show(self) {
         self.notice.set(None);
         self.confirm_logout.set(None);
+        self.adding.set(None);
         self.open.set(true);
         self.refresh();
     }
@@ -559,7 +638,7 @@ impl CodingPlansState {
     /// Start a sign-in. `popup` is a blank tab opened synchronously inside the
     /// click (so the browser does not block it); it is pointed at the
     /// provider once the daemon answers, or closed if it refuses.
-    pub fn sign_in(self, provider: String, label: String, popup: Option<web_sys::Window>) {
+    pub fn sign_in(self, login: Login, popup: Option<web_sys::Window>) {
         if self.busy.get_untracked().is_some() || self.attempt.get_untracked().is_some() {
             if let Some(popup) = popup {
                 let _ = popup.close();
@@ -568,11 +647,11 @@ impl CodingPlansState {
         }
         self.notice.set(None);
         self.confirm_logout.set(None);
-        self.busy.set(Some(provider.clone()));
+        self.busy.set(Some(login.clone()));
         let base = self.base.get_untracked();
         let claimed = self.generation.get_untracked();
         spawn_local(async move {
-            let result = post_login(&base, &provider).await;
+            let result = post_login(&base, &login).await;
             if !self.current(claimed) {
                 if let Some(popup) = popup {
                     let _ = popup.close();
@@ -597,8 +676,8 @@ impl CodingPlansState {
                         return;
                     }
                     self.watch(ActiveAttempt {
-                        provider,
-                        label,
+                        provider: login.provider,
+                        label: login.label,
                         attempt_id: started.attempt_id,
                         authorize_url: (!url.is_empty()).then_some(url),
                     });
@@ -729,24 +808,27 @@ impl CodingPlansState {
         });
     }
 
-    pub fn sign_out(self, provider: String, label: String) {
+    pub fn sign_out(self, login: Login) {
         if self.busy.get_untracked().is_some() {
             return;
         }
         self.confirm_logout.set(None);
         self.notice.set(None);
-        self.busy.set(Some(provider.clone()));
+        self.busy.set(Some(login.clone()));
         let base = self.base.get_untracked();
         let claimed = self.generation.get_untracked();
         spawn_local(async move {
-            let route = PlanRoute::Logout { provider };
+            let route = PlanRoute::Logout {
+                provider: login.provider,
+                backup: login.backup,
+            };
             let result = get_json::<LogoutResult>(&base, &route).await;
             if !self.current(claimed) {
                 return;
             }
             self.busy.set(None);
             let notice = match result {
-                Ok(done) => logout_outcome(&label, done.removed),
+                Ok(done) => logout_outcome(&login.label, done.removed),
                 Err(error) => Notice::err(error_message(&error)),
             };
             self.notice.set(Some(notice));
@@ -763,8 +845,7 @@ impl CodingPlansState {
 /// the browser it is a same-origin fetch the Surface proxy attaches the key
 /// to. The extension has neither and never shows the panel (`supported`).
 async fn call(base: &str, route: &PlanRoute) -> Result<(u16, String), ApiError> {
-    let (provider, attempt) = route.ids();
-    if let Some(reply) = crate::host::coding_plan_request(route.kind(), provider, attempt).await {
+    if let Some(reply) = crate::host::coding_plan_request(route.kind(), route.ids()).await {
         return reply
             .map(|reply| (reply.status, reply.body))
             .map_err(|_| ApiError::transport());
@@ -775,6 +856,8 @@ async fn call(base: &str, route: &PlanRoute) -> Result<(u16, String), ApiError> 
         "DELETE" => gloo_net::http::Request::delete(&url),
         _ => gloo_net::http::Request::get(&url),
     };
+    let [_, _, backup] = route.ids();
+    let request = request.query(backup.map(|name| ("account", name)));
     let response = request.send().await.map_err(|_| ApiError::transport())?;
     let status = response.status();
     let body = response.text().await.map_err(|_| ApiError::transport())?;
@@ -813,9 +896,10 @@ async fn fetch_providers(base: &str) -> Result<Vec<ProviderRow>, ApiError> {
         .map(|body| body.providers)
 }
 
-async fn post_login(base: &str, provider: &str) -> Result<LoginStarted, ApiError> {
+async fn post_login(base: &str, login: &Login) -> Result<LoginStarted, ApiError> {
     let route = PlanRoute::LoginStart {
-        provider: provider.to_string(),
+        provider: login.provider.clone(),
+        backup: login.backup.clone(),
     };
     get_json::<LoginStarted>(base, &route).await
 }
@@ -857,6 +941,14 @@ pub fn CodingPlansPanel(state: CodingPlansState) -> impl IntoView {
                 let _ = element.focus();
             }
         }
+    });
+    crate::components::hold_focus(panel, move || {
+        state.providers.track();
+        state.attempt.track();
+        state.busy.track();
+        state.confirm_logout.track();
+        state.adding.track();
+        state.open.get()
     });
     view! {
         <div
@@ -981,124 +1073,210 @@ fn WaitingForBrowser(state: CodingPlansState) -> impl IntoView {
     }
 }
 
-/// One provider.
+/// One provider: its main login, and below it the backups.
 #[component]
 fn PlanRow(state: CodingPlansState, row: ProviderRow) -> impl IntoView {
     let status = PlanStatus::parse(&row.status);
-    let label = row.display_label();
-    let provider = row.provider.clone();
-    let source = row.source.clone();
-    let hint = source_hint(source.as_deref());
+    let login = Login {
+        provider: row.provider.clone(),
+        backup: None,
+        label: row.display_label(),
+    };
     let expiry = expiry_note(status, row.expires_at_ms, js_sys::Date::now());
-    let detail = [hint.map(str::to_string), expiry]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" \u{00B7} ");
-    let sign_in_text = status.sign_in_label();
-    let sign_out_allowed = can_sign_out(status, source.as_deref());
-
-    let busy = {
-        let provider = provider.clone();
-        move || state.busy.get().as_deref() == Some(provider.as_str())
+    let detail = [
+        source_hint(row.source.as_deref()).map(str::to_string),
+        expiry,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" \u{00B7} ");
+    let sign_out_allowed = can_sign_out(status, row.source.as_deref());
+    // Without a main login a backup would have nothing to stand in for.
+    let may_add = matches!(status, PlanStatus::SignedIn | PlanStatus::Expired);
+    let provider = StoredValue::new(row.provider.clone());
+    let is_adding = move || {
+        provider.with_value(|provider| {
+            state
+                .adding
+                .with(|adding| adding.as_ref() == Some(provider))
+        })
     };
     let blocked = move || state.busy.get().is_some() || state.attempt.get().is_some();
-    let armed = {
-        let provider = provider.clone();
-        move || state.confirm_logout.get().as_deref() == Some(provider.as_str())
-    };
 
-    let sign_in = {
-        let provider = provider.clone();
-        let label = label.clone();
-        move |_| state.sign_in(provider.clone(), label.clone(), open_blank_tab())
+    let backups = row
+        .backups()
+        .map(|account| {
+            let (name, hint) = (account.name.clone(), account.hint());
+            let login = login.backup(account.name.clone());
+            view! {
+                <div class="coding-plans__backup">
+                    <span class="coding-plans__name">"Backup " {name}</span>
+                    <span class="coding-plans__detail">{hint}</span>
+                </div>
+                <SignOut state=state login=login>""</SignOut>
+            }
+        })
+        .collect_view();
+    let main = StoredValue::new(login.clone());
+    let sign_in = move || {
+        let text = status.sign_in_label()?;
+        let busy =
+            move || main.with_value(|main| state.busy.with(|busy| busy.as_ref() == Some(main)));
+        Some(view! {
+            <button
+                class="swipedeck-btn coding-plans__sign-in"
+                type="button"
+                disabled=blocked
+                aria-label=main.with_value(|main| format!("{text} to {}", main.label))
+                on:click=move |_| state.sign_in(main.get_value(), open_blank_tab())
+            >
+                {move || if busy() { "Starting\u{2026}" } else { text }}
+            </button>
+        })
     };
-    let arm_logout = {
-        let provider = provider.clone();
-        move |_| state.confirm_logout.set(Some(provider.clone()))
+    let add = move || {
+        (may_add && !is_adding()).then(|| {
+            view! {
+                <button
+                    class="swipedeck-btn coding-plans__add-backup"
+                    type="button"
+                    disabled=blocked
+                    on:click=move |_| state.adding.set(Some(provider.get_value()))
+                >
+                    "Add backup"
+                </button>
+            }
+        })
     };
-    let confirm_logout = {
-        let provider = provider.clone();
-        let label = label.clone();
-        move |_| state.sign_out(provider.clone(), label.clone())
-    };
-    let confirm_text =
-        format!("Sign out of {label}? This removes the saved sign-in from {MACHINE}.");
-    let busy_for_in = busy.clone();
-    let label_for_actions = label.clone();
-
     view! {
-        <li class="coding-plans__row" data-provider=provider.clone()>
+        <li class="coding-plans__row" data-provider=row.provider.clone()>
             <div class="coding-plans__summary" data-status=status.tone()>
                 <span class="coding-plans__dot" aria-hidden="true"></span>
-                <span class="coding-plans__name">{label.clone()}</span>
+                <span class="coding-plans__name">{login.label.clone()}</span>
                 <span class="coding-plans__detail">{detail}</span>
                 <span class="coding-plans__status" data-status=status.tone()>
                     {status.label()}
                 </span>
             </div>
-            <Show
-                when=armed.clone()
-                fallback=move || {
-                    view! {
-                        <div class="coding-plans__actions">
-                            {sign_in_text
-                                .map(|text| {
-                                    let busy = busy_for_in.clone();
-                                    view! {
-                                        <button
-                                            class="swipedeck-btn coding-plans__sign-in"
-                                            type="button"
-                                            disabled=blocked
-                                            aria-label=format!("{text} to {}", label_for_actions.clone())
-                                            on:click=sign_in.clone()
-                                        >
-                                            {move || if busy() { "Starting\u{2026}" } else { text }}
-                                        </button>
-                                    }
-                                })}
-                            {sign_out_allowed
-                                .then(|| {
-                                    view! {
-                                        <button
-                                            class="swipedeck-btn coding-plans__sign-out"
-                                            type="button"
-                                            disabled=blocked
-                                            on:click=arm_logout.clone()
-                                        >
-                                            "Sign out"
-                                        </button>
-                                    }
-                                })}
-                        </div>
-                    }
-                }
-            >
-                <div class="coding-plans__confirm" role="group" aria-label="Confirm sign out">
-                    <p class="coding-plans__note coding-plans__waiting-line">{confirm_text.clone()}</p>
+            {if sign_out_allowed {
+                view! { <SignOut state=state login=login>{sign_in} {add}</SignOut> }.into_any()
+            } else {
+                view! { <div class="coding-plans__actions">{sign_in} {add}</div> }.into_any()
+            }}
+            <Show when=is_adding>
+                <AddBackup state=state main=main.get_value() />
+            </Show>
+            {backups}
+        </li>
+    }
+}
+
+/// Signs one login out, but only after it has asked. Its button stands behind `children`.
+#[component]
+fn SignOut(state: CodingPlansState, login: Login, children: ChildrenFn) -> impl IntoView {
+    let label = login.label.clone();
+    let login = StoredValue::new(login);
+    let is_this = move |marked: RwSignal<Option<Login>>| {
+        login.with_value(|login| marked.with(|marked| marked.as_ref() == Some(login)))
+    };
+    let busy = move || is_this(state.busy);
+    let blocked = move || state.busy.get().is_some() || state.attempt.get().is_some();
+    let question = format!("Sign out of {label}? This removes the saved sign-in from {MACHINE}.");
+    view! {
+        <Show
+            when=move || is_this(state.confirm_logout)
+            fallback=move || {
+                view! {
                     <div class="coding-plans__actions">
+                        {children()}
                         <button
-                            class="swipedeck-btn"
+                            class="swipedeck-btn coding-plans__sign-out"
                             type="button"
-                            on:click=move |_| state.confirm_logout.set(None)
+                            disabled=blocked
+                            aria-label=format!("Sign out of {label}")
+                            on:click=move |_| state.confirm_logout.set(Some(login.get_value()))
                         >
-                            "Keep"
-                        </button>
-                        <button
-                            class="swipedeck-btn swipedeck-btn--danger coding-plans__confirm-sign-out"
-                            type="button"
-                            disabled=busy.clone()
-                            on:click=confirm_logout.clone()
-                        >
-                            {
-                                let busy = busy.clone();
-                                move || if busy() { "Signing out\u{2026}" } else { "Sign out" }
-                            }
+                            "Sign out"
                         </button>
                     </div>
+                }
+            }
+        >
+            <div class="coding-plans__confirm" role="group" aria-label="Confirm sign out">
+                <p class="coding-plans__note coding-plans__waiting-line">{question.clone()}</p>
+                <div class="coding-plans__actions">
+                    <button
+                        class="swipedeck-btn"
+                        type="button"
+                        on:click=move |_| state.confirm_logout.set(None)
+                    >
+                        "Keep"
+                    </button>
+                    <button
+                        class="swipedeck-btn swipedeck-btn--danger coding-plans__confirm-sign-out"
+                        type="button"
+                        disabled=busy
+                        on:click=move |_| state.sign_out(login.get_value())
+                    >
+                        {move || if busy() { "Signing out\u{2026}" } else { "Sign out" }}
+                    </button>
                 </div>
-            </Show>
-        </li>
+            </div>
+        </Show>
+    }
+}
+
+/// Asks for the name of a backup, and signs it in.
+#[component]
+fn AddBackup(state: CodingPlansState, main: Login) -> impl IntoView {
+    let name = RwSignal::new(String::new());
+    let input: NodeRef<leptos::html::Input> = NodeRef::new();
+    Effect::new(move |_| {
+        if let Some(input) = input.get() {
+            let _ = input.focus();
+        }
+    });
+    let is_good = move || name.with(|name| is_backup_name(name.trim()));
+    let sign_in = move |event: web_sys::SubmitEvent| {
+        event.prevent_default();
+        if !is_good() {
+            return;
+        }
+        let login = main.backup(name.get_untracked().trim().to_string());
+        state.sign_in(login, open_blank_tab());
+        state.adding.set(None);
+    };
+    view! {
+        <form class="coding-plans__naming" on:submit=sign_in>
+            <p class="coding-plans__note coding-plans__waiting-line">
+                "Sign in with another account. Ocean uses it while the main one cannot answer."
+            </p>
+            <div class="coding-plans__actions">
+                <input
+                    class="coding-plans__backup-name"
+                    node_ref=input
+                    type="text"
+                    maxlength="32"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    aria-label="Name of the backup: letters, digits, - and _"
+                    placeholder="Name, such as work"
+                    prop:value=move || name.get()
+                    on:input=move |event| name.set(event_target_value(&event))
+                />
+                <button class="swipedeck-btn" type="button" on:click=move |_| state.adding.set(None)>
+                    "Cancel"
+                </button>
+                <button
+                    class="swipedeck-btn coding-plans__sign-in"
+                    type="submit"
+                    disabled=move || !is_good() || state.busy.get().is_some() || state.attempt.get().is_some()
+                >
+                    "Sign in"
+                </button>
+            </div>
+        </form>
     }
 }
 
@@ -1260,6 +1438,7 @@ mod tests {
             "state_mismatch",
             "exchange_failed",
             "write_failed",
+            "same_account",
             "login_failed",
         ] {
             let notice = attempt_outcome("Claude", AttemptState::Failed, Some(code));
@@ -1350,8 +1529,13 @@ mod tests {
     fn closing_retires_in_flight_work() {
         let state = CodingPlansState::new(RwSignal::new(String::new()));
         state.open.set(true);
-        state.busy.set(Some("claude".into()));
-        state.confirm_logout.set(Some("claude".into()));
+        let login = Login {
+            provider: "claude".into(),
+            backup: None,
+            label: "Claude".into(),
+        };
+        state.busy.set(Some(login.clone()));
+        state.confirm_logout.set(Some(login));
         state.attempt.set(Some(ActiveAttempt {
             provider: "claude".into(),
             label: "Claude".into(),
@@ -1372,24 +1556,61 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_shows_its_backups_and_takes_only_names_that_the_daemon_takes() {
+        let row: ProviderRow = serde_json::from_str(
+            r#"{"provider":"claude","label":"Claude","status":"signed_in","accounts":[
+                {"account":"main","status":"ready","resets_in_secs":null},
+                {"account":"work","status":"resting","resets_in_secs":90},
+                {"account":"2","status":"rejected"},{"account":"login hub"}]}"#,
+        )
+        .unwrap();
+        let backups: Vec<_> = row
+            .backups()
+            .map(|account| (account.name.as_str(), account.hint()))
+            .collect();
+        let used_up = "has used up its limit";
+        assert_eq!(
+            backups,
+            [("work", used_up), ("2", "refused by the provider")]
+        );
+
+        let longest = "a".repeat(32);
+        for name in ["2", "work", "a-b_c", &longest] {
+            assert!(is_backup_name(name), "{name}");
+        }
+        for name in ["", "main", "a b", "a&b", "\u{e9}", &format!("{longest}a")] {
+            assert!(!is_backup_name(name), "{name}");
+        }
+        let main = Login {
+            provider: "claude".into(),
+            backup: None,
+            label: "Claude".into(),
+        };
+        let backup = main.backup("work".into());
+        assert_eq!(backup.label, "Claude backup work");
+        assert_ne!(backup, main);
+    }
+
+    #[test]
     fn routes_are_the_five_contract_shapes_with_ids_encoded() {
         let list = PlanRoute::List;
         assert_eq!((list.kind(), list.method()), ("list", "GET"));
         assert_eq!(list.path(), "/v1/auth/providers");
-        assert_eq!(list.ids(), (None, None));
+        assert_eq!(list.ids(), [None; 3]);
         let start = PlanRoute::LoginStart {
             provider: "claude".into(),
+            backup: None,
         };
         assert_eq!((start.kind(), start.method()), ("login_start", "POST"));
         assert_eq!(start.path(), "/v1/auth/providers/claude/login");
-        assert_eq!(start.ids(), (Some("claude"), None));
+        assert_eq!(start.ids(), [Some("claude"), None, None]);
         let poll = PlanRoute::LoginPoll {
             provider: "co dex".into(),
             attempt: "a/b".into(),
         };
         assert_eq!((poll.kind(), poll.method()), ("login_poll", "GET"));
         assert_eq!(poll.path(), "/v1/auth/providers/co%20dex/login/a%2Fb");
-        assert_eq!(poll.ids(), (Some("co dex"), Some("a/b")));
+        assert_eq!(poll.ids(), [Some("co dex"), Some("a/b"), None]);
         let cancel = PlanRoute::LoginCancel {
             provider: "claude".into(),
             attempt: "a1".into(),
@@ -1398,9 +1619,10 @@ mod tests {
         assert_eq!(cancel.path(), "/v1/auth/providers/claude/login/a1");
         let logout = PlanRoute::Logout {
             provider: "codex".into(),
+            backup: Some("work".into()),
         };
         assert_eq!((logout.kind(), logout.method()), ("logout", "POST"));
         assert_eq!(logout.path(), "/v1/auth/providers/codex/logout");
-        assert_eq!(logout.ids(), (Some("codex"), None));
+        assert_eq!(logout.ids(), [Some("codex"), None, Some("work")]);
     }
 }

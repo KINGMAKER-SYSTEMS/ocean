@@ -211,6 +211,9 @@ them after the page has moved on or the tab is closed. Request headers, request
 bodies and cookies are never kept, and requests of Ocean's own pages are not
 listed.
 
+A capture ends when the chat that began it has not worked for five minutes
+(`release_after_turn_secs`), also in the shared browser, which stays open.
+
 ## Layer 4 — Identity & persistence (makes multi-step workflows real)
 
 | Mechanic | Today | Embedded target |

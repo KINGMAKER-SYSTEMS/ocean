@@ -3700,6 +3700,7 @@ impl ChatComponent {
             }),
             "/spend" => Some(Action::Inspect(Topic::Spend)),
             "/rules" => Some(Action::Inspect(Topic::Rules)),
+            "/status" => Some(Action::Inspect(Topic::Status)),
             "/lsp" => Some(Action::Inspect(Topic::LanguageServers)),
             "/mcp" => Some(Action::Mcp(args.to_string())),
             "/image" => {
@@ -8772,6 +8773,10 @@ mod tests {
         assert!(matches!(
             run("/jobs", " "),
             Some(Action::Inspect(Topic::Jobs))
+        ));
+        assert!(matches!(
+            run("/status", ""),
+            Some(Action::Inspect(Topic::Status))
         ));
         let stop = run("/jobs", "stop 12");
         assert!(matches!(stop, Some(Action::StopJobs(Some(12)))));

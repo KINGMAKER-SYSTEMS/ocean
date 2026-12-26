@@ -572,7 +572,7 @@ impl AgentRuntime {
     }
 
     /// One of [`Self::folders`], and why it is missing.
-    pub(crate) fn folder(&self, named: &str) -> Result<Folder, FolderError> {
+    pub fn folder(&self, named: &str) -> Result<Folder, FolderError> {
         let place = self.git_projects.read(vec![named.into()]).remove(named);
         let place = place.ok_or(FolderError::NoAnswer)?;
         place.folder.ok_or(FolderError::NotFound)

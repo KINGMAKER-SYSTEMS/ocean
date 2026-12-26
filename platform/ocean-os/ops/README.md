@@ -1209,7 +1209,10 @@ A new build starts only six hours after the last update or recovery
 (`OCEAN_UPDATE_MIN_AGE`, default 21600 seconds, reason `updated-recently`) and
 with 10 GB of free disk space (reason `disk-low`).
 The updater releases its run lock before it waits, so a run by hand is possible
-meanwhile.
+meanwhile. Both locks are folders whose file `owner` names the program that holds
+them, so a lock counts only while that program runs: the next run, or the next
+install, takes over what a killed one left. A lock without that file is one of an older
+version, or of the daemon while it deletes the build, and counts for a day.
 
 Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
@@ -1319,6 +1322,18 @@ launchctl bootout gui/$(id -u)/dev.risingtides.ocean-daemon-update
 rm ~/Library/LaunchAgents/dev.risingtides.ocean-daemon-update.plist
 ```
 
+#### Commands in the background after the daemon has stopped
+
+They go on after `systemctl --user stop`, `launchctl bootout` and an uninstall, as after a
+restart. Each ends by itself, after its own limit or six hours. To end them all at once,
+do this before you stop the daemon:
+
+```bash
+curl -s "http://127.0.0.1:4780/v1/jobs?running=true" |
+  python3 -c 'import json, sys; [print(j["job"]) for j in json.load(sys.stdin)["jobs"] if j["state"] == "running"]' |
+  while read -r job; do curl -s -X POST "http://127.0.0.1:4780/v1/jobs/$job/stop"; done
+```
+
 #### Linux user-service updater
 
 The same source updater auto-detects Linux `systemd --user` and exactly one
@@ -1335,12 +1350,12 @@ for a fully unreachable daemon, but disabled labels remain untouched.
 For an existing Linux daemon, first provision the shared installation layout:
 `~/.local/libexec/ocean-daemon/ocean-daemon-<full-40-character-sha>` must be an
 executable artifact whose `--version` reports that revision, and `current` must
-be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
-`ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
-checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
-arguments, environment, credentials and permission posture. Give the unit
-`KillMode=process`: commands that go on in the background outlive a restart of the
-daemon, and with the default systemd kills them. Migrating an ad-hoc
+be a symlink to it. Preserve the previous binary for rollback.
+`deploy/ocean-daemon.service` is a unit for the daemon. One of your own must have
+its `ExecStart`, not an ad-hoc checkout binary, its `WorkingDirectory` (neutral cwd)
+and its `KillMode=process`: with the default, systemd kills the commands that go on in
+the background at every restart of the daemon. Retain the existing
+arguments, environment, credentials and permission posture. Migrating an ad-hoc
 unit and its initial artifact is an operator provisioning step; this timer
 installer deliberately refuses to rewrite a daemon unit or restart it.
 Coordinate the existing quiet-intake and durable-schema compatibility checks

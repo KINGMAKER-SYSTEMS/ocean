@@ -142,6 +142,7 @@ async fn only_the_session_commands_need_a_session() {
         (Topic::Spend, false),
         (Topic::Rules, false),
         (Topic::LanguageServers, false),
+        (Topic::Status, false),
     ] {
         app.status.clear();
         app.dispatch(Action::Inspect(topic));

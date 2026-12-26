@@ -32,6 +32,9 @@
 //! the live agent loop / session SSE code.
 
 mod changes;
+mod posting;
+
+pub(crate) use posting::Posted;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -658,15 +661,6 @@ struct AgentJoinBody<'a> {
     kind: RoomParticipantKind,
 }
 
-/// A human post carries no author id: the daemon authors it as its owner.
-#[derive(Debug, Clone, Serialize)]
-struct PostMessageBody<'a> {
-    author_kind: RoomParticipantKind,
-    body: &'a str,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    thread_parent_seq: Option<u64>,
-}
-
 /// What to do with a message that a shared room refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxSettle {
@@ -804,6 +798,10 @@ pub struct Rooms {
     pub runs: RwSignal<Vec<RoomAgentRun>>,
     /// Free-form status line (errors, in-flight notices).
     pub status: RwSignal<String>,
+    /// What became of the last post, with its id (`rooms/posting.rs`).
+    pub(crate) posted: RwSignal<Option<(String, Posted)>>,
+    /// Whether this Ocean takes a post with the same id once.
+    takes_once: RwSignal<bool>,
     /// Monotonic generation: bumped when the open room changes so a stale
     /// poll/SSE loop retires instead of writing into the wrong room.
     generation: RwSignal<u64>,
@@ -1001,6 +999,8 @@ impl Rooms {
             older: RwSignal::new(OlderRows::None),
             runs: RwSignal::new(Vec::new()),
             status: RwSignal::new(String::new()),
+            posted: RwSignal::new(None),
+            takes_once: RwSignal::new(false),
             generation: RwSignal::new(0),
             identity_id: RwSignal::new(""),
             identity_name: RwSignal::new(""),
@@ -2817,60 +2817,6 @@ impl Rooms {
                     me.status.set("left".into());
                 }
                 Err(error) => me.status.set(error),
-            }
-        });
-    }
-
-    /// Post a message to the open room (`POST .../messages`). `@id` mentions in
-    /// the body drive the daemon's trigger-policy auto-convene.
-    pub fn post_message(&self, body: String, thread_parent_seq: Option<u64>) {
-        if !access_allows_writes(self.access.get_untracked().as_ref()) {
-            return;
-        }
-        let body = body.trim().to_string();
-        if body.is_empty() {
-            return;
-        }
-        let Some(key) = self.open_key.get_untracked() else {
-            return;
-        };
-        let base = self.base();
-        let me = *self;
-        let generation_id = self.generation.get_untracked();
-        spawn_local(async move {
-            let payload = PostMessageBody {
-                author_kind: RoomParticipantKind::Human,
-                body: &body,
-                thread_parent_seq,
-            };
-            let post_url = format!("{base}/v1/rooms/persistent/{}/messages", encode(&key));
-            let result = match Request::post(&post_url)
-                .header("content-type", "application/json")
-                .json(&payload)
-            {
-                Ok(req) => match req.send().await {
-                    Ok(resp) if resp.ok() => Ok(()),
-                    Ok(resp) => {
-                        if resp.status() == 403 {
-                            // This device may have lost the right to send.
-                            me.device.look_for_computer();
-                        }
-                        Err(format!(
-                            "message failed: {}",
-                            resp.text().await.unwrap_or_default()
-                        ))
-                    }
-                    Err(err) => Err(format!("message post error: {err}")),
-                },
-                Err(err) => Err(format!("message encode error: {err}")),
-            };
-            if !me.room_is_current(generation_id, &key) {
-                return;
-            }
-            // The live tail delivers the posted row; the response starts no
-            // competing forward read of `/transcript`.
-            if let Err(error) = result {
-                me.status.set(error);
             }
         });
     }
@@ -5697,39 +5643,6 @@ mod tests {
             federated: None,
             thread_parent_seq: None,
         }
-    }
-
-    #[test]
-    fn post_message_wire_omits_none_thread_parent_and_includes_some() {
-        // P2: the wire carries no author id — the daemon authors as its owner.
-        let root = serde_json::to_value(PostMessageBody {
-            author_kind: RoomParticipantKind::Human,
-            body: "root body",
-            thread_parent_seq: None,
-        })
-        .expect("root post message body should serialize");
-        assert_eq!(
-            root,
-            serde_json::json!({
-                "author_kind": "human",
-                "body": "root body"
-            })
-        );
-
-        let reply = serde_json::to_value(PostMessageBody {
-            author_kind: RoomParticipantKind::Human,
-            body: "reply body",
-            thread_parent_seq: Some(7),
-        })
-        .expect("reply post message body should serialize");
-        assert_eq!(
-            reply,
-            serde_json::json!({
-                "author_kind": "human",
-                "body": "reply body",
-                "thread_parent_seq": 7
-            })
-        );
     }
 
     fn local_room() -> Room {

@@ -54,6 +54,57 @@ except Ended as ended:
 ' "$@"
 }
 
+# Take the lock $1: a folder, because older versions and the daemon take it with a plain
+# `mkdir`. Its file `owner` names the program that holds it, so the lock of one that was
+# killed is free again. A folder without that file counts for a day.
+take_lock() {
+  python3 - "$1" "$$" <<'PY_LOCK'
+import fcntl, os, pathlib, subprocess, sys, time
+
+lock, me = pathlib.Path(sys.argv[1]), sys.argv[2]
+owner = lock / "owner"
+
+def program(pid):
+    # `ps` writes a letter like "é" differently in each language of the terminal.
+    shown = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], stdout=subprocess.PIPE,
+                           env={**os.environ, "LC_ALL": "C"}, encoding="ascii", errors="backslashreplace")
+    return shown.stdout.strip()
+
+def is_held():
+    try:
+        pid, _, held_by = owner.read_text().partition("\n")
+    except FileNotFoundError:
+        return time.time() - lock.stat().st_mtime < 24 * 60 * 60
+    # Another program can have the number of one that is gone.
+    return pid.isdigit() and pid != me and program(pid) == held_by
+
+try:
+    my_program = program(me)
+    if not my_program:
+        raise OSError("`ps` does not show this program")
+    # One at a time, or two could take over the same lock.
+    fcntl.flock(os.open(lock.parent, os.O_RDONLY), fcntl.LOCK_EX)
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        if is_held():
+            sys.exit(1)
+    try:
+        owner.write_text(f"{me}\n{my_program}")
+    except OSError:
+        # The disk is full. The empty folder would count for a day.
+        owner.unlink(missing_ok=True)
+        lock.rmdir()
+        raise
+except OSError as error:
+    sys.exit(f"cannot take {lock}: {error}")
+PY_LOCK
+}
+
+release_lock() {
+  rm -f "$1/owner" && rmdir "$1"
+}
+
 start_idle_deadline() {
   IDLE_DEADLINE="$(python3 -c 'import sys,time; print(time.monotonic() + int(sys.argv[1]))' "$IDLE_MAX_WAIT")"
 }

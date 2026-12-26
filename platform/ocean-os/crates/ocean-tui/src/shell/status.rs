@@ -24,6 +24,7 @@ use super::theme;
 pub struct Health {
     daemon: Option<String>,
     sse: Option<String>,
+    upkeep: Option<String>,
 }
 
 impl Health {
@@ -33,6 +34,7 @@ impl Health {
         match source {
             HealthSource::Daemon => self.daemon = Some(condition),
             HealthSource::Sse => self.sse = Some(condition),
+            HealthSource::Upkeep => self.upkeep = Some(condition),
         }
     }
 
@@ -42,13 +44,15 @@ impl Health {
         match source {
             HealthSource::Daemon => self.daemon = None,
             HealthSource::Sse => self.sse = None,
+            HealthSource::Upkeep => self.upkeep = None,
         }
     }
 
     /// The effective degraded condition, if any. The daemon probe outranks the
     /// SSE transport: a dead daemon explains a dead stream, so it reads first.
     pub fn effective(&self) -> Option<&str> {
-        self.daemon.as_deref().or(self.sse.as_deref())
+        let sources = [&self.daemon, &self.sse, &self.upkeep];
+        sources.into_iter().find_map(|source| source.as_deref())
     }
 }
 
@@ -381,6 +385,14 @@ mod tests {
         assert_eq!(h.effective(), Some("stream reconnecting"));
         // Stream recovers — all healthy, nothing rendered.
         h.recover(HealthSource::Sse);
+        assert_eq!(h.effective(), None);
+        // What the daemon itself reports is behind both.
+        h.degrade(HealthSource::Upkeep, "1 problem, /status".into());
+        assert_eq!(h.effective(), Some("1 problem, /status"));
+        h.degrade(HealthSource::Sse, "stream reconnecting".into());
+        assert_eq!(h.effective(), Some("stream reconnecting"));
+        h.recover(HealthSource::Sse);
+        h.recover(HealthSource::Upkeep);
         assert_eq!(h.effective(), None);
     }
 

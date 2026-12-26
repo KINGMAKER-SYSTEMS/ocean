@@ -918,8 +918,7 @@ pub async fn room_owner_mutation(
 /// daemon.
 pub async fn coding_plan_request(
     kind: &str,
-    provider: Option<&str>,
-    attempt: Option<&str>,
+    [provider, attempt, account]: [Option<&str>; 3],
 ) -> Option<Result<OwnerMutationReply, String>> {
     if !running_in_tauri() {
         return None;
@@ -930,6 +929,7 @@ pub async fn coding_plan_request(
         ("kind", JsValue::from_str(kind)),
         ("provider", opt(provider)),
         ("attempt", opt(attempt)),
+        ("account", opt(account)),
     ] {
         if Reflect::set(&args, &JsValue::from_str(name), &value).is_err() {
             return Some(Err("coding plan arguments".into()));
