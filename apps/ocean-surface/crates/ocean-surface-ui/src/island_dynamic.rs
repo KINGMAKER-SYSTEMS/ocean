@@ -73,6 +73,7 @@ fn agent_view_key(item: &IslandAttentionItem) -> String {
             &item.id,
             item.state,
             &item.request_id,
+            &item.job,
             &item.permission_id,
             &item.session_id,
             &item.session_title,
@@ -256,7 +257,7 @@ fn AgentStage(
                             item.session_title.clone(),
                         ));
                         let request_id = StoredValue::new_local(item.request_id.clone());
-                        let item_state = item.state;
+                        let (item_state, job) = (item.state, item.job);
                         let permission_action = Memo::new(move |_| {
                             permission_view.with(|v| {
                                 permission_action_state(
@@ -317,7 +318,10 @@ fn AgentStage(
                                             type="button"
                                             disabled=move || stop_action.get().unwrap_or(true)
                                             on:click=move |_| {
-                                                daemon.get_value().cancel_request(request_id.get_value());
+                                                match job {
+                                                    Some(number) => daemon.get_value().stop_job(number),
+                                                    None => daemon.get_value().cancel_request(request_id.get_value()),
+                                                }
                                             }
                                         >
                                             {move || if stop_action.get() == Some(true) { "Stopping…" } else { "Stop" }}
@@ -419,6 +423,7 @@ pub fn DynamicIsland(
 
     let session_list = daemon.session_list;
     let request_list = daemon.request_list;
+    let jobs = daemon.jobs;
     let permission_list = daemon.permission_list;
     let projects = daemon.projects;
     let focused_id = daemon.session_id;
@@ -438,7 +443,16 @@ pub fn DynamicIsland(
         )
     });
     let attention_items = Memo::new(move |_| {
-        derive_attention_items(&request_list.get(), &permission_list.get(), &sessions.get())
+        jobs.running.with(|running| {
+            jobs.stopping.with(|stopping| {
+                derive_attention_items(
+                    &request_list.get(),
+                    &permission_list.get(),
+                    (running, stopping),
+                    &sessions.get(),
+                )
+            })
+        })
     });
     let attention_counts = Memo::new(move |_| compact_attention_counts(&attention_items.get()));
     // Distinct projects across the current sessions, for the filter chip row.
@@ -1086,6 +1100,7 @@ mod tests {
         let mut work = IslandAttentionItem {
             id: "request:a".into(),
             request_id: "a".into(),
+            job: None,
             permission_id: None,
             session_id: Some("session-a".into()),
             session_title: "Session A".into(),

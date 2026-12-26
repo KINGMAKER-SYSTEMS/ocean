@@ -31,7 +31,7 @@ Longhouse is the canonical place for:
 3. **Tools and MCP discovery** — what tools exist, when to use them, and which daemon can execute them.
 4. **Skills** — compact, task-specific capability briefs that can be injected into the main Ocean agent.
 5. **Data/memory coordination** — discovers and stages relevant local `ocean-memory` and shared Bedrock knowledge without taking storage ownership.
-6. **Advisory preparation/spec assembly** — compact recommendations that extensions may consume; Longhouse does not spawn or manage general subagents.
+6. **Advisory preparation** — compact recommendations that extensions may consume; Longhouse does not start or manage other sessions.
 7. **Quorum/council workflows** — bounded multi-model propose → endorse/inhibit flows with correlation-capped sequential evidence and cost-sensitive stopping.
 
 ## Deployment modes
@@ -104,7 +104,6 @@ Existing embedded daemon routes (live in `crates/ocean-daemon/src/main.rs`):
 - `POST /v1/longhouse/breach` — breach-of-conduct report (OCEAN-272).
 - `POST /v1/skills/query` — skill-librarian prefilter (OCEAN-281).
 - `POST /v1/skills/fetch` — fetch one skill's full body by id (OCEAN-281).
-- `POST /v1/subagents/spec` — compatibility endpoint that assembles an advisory spec from skills + defaults (OCEAN-282); it starts nothing.
 - `POST /v1/workflows/prepare` — read-only workflow-brief preparation step (OCEAN-340).
 
 Local/remote service shape now starts with:
@@ -164,8 +163,6 @@ inspection is a projection of this same scorer rather than a second debug ranker
 ## Work for other sessions
 
 Longhouse does not start, watch, or stop sessions. A session or a program gives work to another session through a session message, which the daemon saves and delivers; [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) marks what is built. Role definitions, objectives, prompts, model/tool policy, skill selection, graphs, joins, retries, and budgets belong to folder agents and extensions. Here an extension is a separately shipped/runtime-loaded capability provider over Ocean's plugin, MCP, subprocess, or future WASM seams, not another named module compiled into the daemon.
-
-The existing `POST /v1/subagents/spec` assembler is read-only compatibility behavior: it returns an advisory description and starts nothing. Moving or removing that route or the folder-agent `subagents` metadata is a separate change.
 
 ## Current implementation notes
 

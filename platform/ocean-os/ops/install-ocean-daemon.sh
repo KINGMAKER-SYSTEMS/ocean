@@ -38,7 +38,8 @@ fi
 DEST_BIN="$LIBEXEC/ocean-daemon-$SOURCE_SHA"
 mkdir -p "$LIBEXEC" "$(dirname "$PLIST_DST")" "$(dirname "$COMMAND_LINK")"
 LOCK="$LIBEXEC/.install-lock"
-if ! mkdir "$LOCK" 2>/dev/null; then
+source "$UPDATE_HELPER_SRC"
+if ! take_lock "$LOCK"; then
   echo "FATAL: another install owns $LOCK; do not remove a live install lock." >&2
   exit 75
 fi
@@ -193,7 +194,7 @@ finish() {
   if [[ "$retain" == 0 && -n "$STAGE" ]]; then
     rm -rf "$STAGE"
   fi
-  rmdir "$LOCK"
+  release_lock "$LOCK"
   exit "$status"
 }
 trap finish EXIT
@@ -202,11 +203,8 @@ trap 'exit 143' TERM
 STAGE="$(mktemp -d "$LIBEXEC/.install.XXXXXX")"
 
 echo "==> building ocean-daemon $EXPECTED_REV (release, legacy-chromium, locked)"
-(
-  source "$UPDATE_HELPER_SRC"
-  log() { echo "==> $*" >&2; }
-  build_daemon "$REPO" "$SOURCE_SHA" "$STAGE/web-app"
-)
+log() { echo "==> $*" >&2; }
+build_daemon "$REPO" "$SOURCE_SHA" "$STAGE/web-app"
 BUILT_SHA="$(git -C "$REPO" rev-parse HEAD)"
 BUILT_STATUS="$(git -C "$REPO" status --porcelain)"
 if [[ "$SOURCE_SHA" != "$BUILT_SHA" ]] || [[ -n "$BUILT_STATUS" ]]; then

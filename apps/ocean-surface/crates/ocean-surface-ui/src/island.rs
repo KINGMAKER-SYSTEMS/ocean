@@ -6,6 +6,7 @@ use crate::daemon::{
     PendingPermission, PermissionSnapshot, ProjectInfo, RequestSnapshot, RequestSnapshotState,
     SessionSummary,
 };
+use crate::jobs::Job;
 use crate::search::fuzzy_score;
 #[cfg(target_arch = "wasm32")]
 use crate::sessions::is_recent;
@@ -78,6 +79,8 @@ impl IslandAttentionState {
 pub struct IslandAttentionItem {
     pub id: String,
     pub request_id: String,
+    /// The number of the command, if it is one that goes on in the background.
+    pub job: Option<i64>,
     pub permission_id: Option<String>,
     pub session_id: Option<String>,
     pub session_title: String,
@@ -135,6 +138,7 @@ fn request_updated_at(request: &RequestSnapshot) -> String {
 pub(crate) fn derive_attention_items(
     requests: &[RequestSnapshot],
     permissions: &[PermissionSnapshot],
+    (jobs, stopping): (&[Job], &[i64]),
     sessions: &[IslandSession],
 ) -> Vec<IslandAttentionItem> {
     let permission_requests: HashSet<&str> = permissions
@@ -157,6 +161,7 @@ pub(crate) fn derive_attention_items(
         items.push(IslandAttentionItem {
             id: format!("permission:{}", permission.permission_id),
             request_id: permission.request_id.clone(),
+            job: None,
             permission_id: Some(permission.permission_id.clone()),
             session_id: permission.session_id.clone(),
             session_title,
@@ -205,6 +210,7 @@ pub(crate) fn derive_attention_items(
         items.push(IslandAttentionItem {
             id: format!("request:{}", request.request_id),
             request_id: request.request_id.clone(),
+            job: None,
             permission_id: request.permission_id.clone(),
             session_id: request.session_id.clone(),
             session_title,
@@ -213,6 +219,28 @@ pub(crate) fn derive_attention_items(
             detail,
             updated_at: request_updated_at(request),
             state,
+        });
+    }
+
+    for job in jobs {
+        let (session_title, project) =
+            session_attention_metadata(sessions, job.session_id.as_deref());
+        items.push(IslandAttentionItem {
+            id: format!("job:{}", job.job),
+            request_id: String::new(),
+            job: Some(job.job),
+            permission_id: None,
+            session_id: job.session_id.clone(),
+            session_title,
+            project,
+            tool: None,
+            detail: bounded_detail(&job.command),
+            updated_at: job.since(),
+            state: if stopping.contains(&job.job) {
+                IslandAttentionState::Cancelling
+            } else {
+                IslandAttentionState::Running
+            },
         });
     }
 
@@ -634,6 +662,7 @@ mod tests {
         let items = derive_attention_items(
             &requests,
             &[permission("permission-a", "request-a", Some("session-a"))],
+            (&[], &[]),
             &sessions,
         );
 
@@ -644,6 +673,27 @@ mod tests {
         assert_eq!(items[0].session_title, "Focused work");
         assert_eq!(items[1].id, "request:request-b");
         assert_eq!(items[1].state, IslandAttentionState::Running);
+    }
+
+    #[test]
+    fn commands_in_the_background_stand_among_the_running_work() {
+        let jobs = [4, 2].map(|number| {
+            let job = crate::jobs::tests::job(number, "session-a", "running", true);
+            serde_json::from_value(job).unwrap()
+        });
+        let items = derive_attention_items(&[], &[], (&jobs, &[2]), &[]);
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| (item.job, item.state, item.detail.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Some(2), IslandAttentionState::Cancelling, "make 2"),
+                (Some(4), IslandAttentionState::Running, "make 4"),
+            ]
+        );
+        assert_eq!(items[0].session_id.as_deref(), Some("session-a"));
     }
 
     #[test]
@@ -769,7 +819,7 @@ mod tests {
                 "2026-07-14T07:00:00Z",
             ),
         ];
-        let items = derive_attention_items(&requests, &[], &[]);
+        let items = derive_attention_items(&requests, &[], (&[], &[]), &[]);
         assert_eq!(items.len(), 3);
         assert!(items
             .iter()
@@ -788,6 +838,7 @@ mod tests {
                 "2026-07-14T05:00:00Z",
             )],
             &[],
+            (&[], &[]),
             &[],
         )
         .remove(0);
@@ -813,7 +864,7 @@ mod tests {
                 "2026-07-14T04:00:00Z",
             ),
         ];
-        let items = derive_attention_items(&requests, &[], &[]);
+        let items = derive_attention_items(&requests, &[], (&[], &[]), &[]);
         assert_eq!(compact_attention_counts(&items), (0, 0));
     }
 

@@ -125,17 +125,25 @@ async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> 
     let mut choice = json!({"delta": {"content": "done"}, "finish_reason": "stop"});
     // Ocean asks for a title too, without tools.
     if let (Some(task), true) = (task, request["tools"].is_array()) {
-        if last["role"] == "tool" {
+        let (name, arguments) = task.split_once(' ').unwrap();
+        let offered = request["tools"].as_array().unwrap();
+        let is_offered = offered.iter().any(|tool| tool["function"]["name"] == name);
+        let has_searched = last["tool_call_id"] == "search";
+        if last["role"] == "tool" && !has_searched {
             model.heard.lock().unwrap().insert(task, text(last));
         } else {
-            let (name, arguments) = task.split_once(' ').unwrap();
-            *model.asked.lock().unwrap() += 1;
-            let mut may_answer = model.may_answer.clone();
-            may_answer.wait_for(|may| *may).await.unwrap();
-            let call = json!({
-                "index": 0, "id": "call", "type": "function",
-                "function": {"name": name, "arguments": arguments},
-            });
+            // Not every tool is offered at once.
+            let search = json!({ "query": name }).to_string();
+            let search = json!({"name": "search_tools", "arguments": search});
+            let (id, function) = if is_offered || has_searched {
+                *model.asked.lock().unwrap() += 1;
+                let mut may_answer = model.may_answer.clone();
+                may_answer.wait_for(|may| *may).await.unwrap();
+                ("call", json!({"name": name, "arguments": arguments}))
+            } else {
+                ("search", search)
+            };
+            let call = json!({"index": 0, "id": id, "type": "function", "function": function});
             choice = json!({"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"});
         }
     }
@@ -472,7 +480,6 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         ("POST", "/v1/longhouse/prepare".into(), &brief, 200, SILENT),
         ("POST", "/v1/longhouse/inspect".into(), &brief, 200, SILENT),
         ("POST", "/v1/workflows/prepare".into(), &brief, 200, SILENT),
-        ("POST", "/v1/subagents/spec".into(), &brief, 200, "reader"),
         ("POST", of_shared("list"), &look, 200, SILENT_CODE),
         ("POST", of_shared("read"), &look, 200, SILENT_CODE),
     ];

@@ -327,7 +327,7 @@ Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
   `POST /v1/auth/providers/codex/login?account=2` (also `claude` and `chatgpt`), or
-  with `/login codex 2` in the TUI. Use a browser profile signed in to the second
+  with `/login codex 2` in the TUI or "Add backup" under Coding plans in the web app. Use a browser profile signed in to the second
   account: an account that is signed in already is refused (`same_account`), because
   it would share the limits. (A Claude login saved by an earlier Ocean does not say
   which organization it is for, so check that yourself.) The login is stored as `openai-codex#2` next to
@@ -1095,7 +1095,9 @@ the data. That is how it notices that the second disk is not connected.
 `problems` in `/health` and `GET /v1/status` has a code for each thing that needs you,
 and the daemon log has the reason. A code disappears after the next round, or the next
 look at the disk, that finds nothing wrong. A mistake in `[copies]` is in
-`settings_problems` instead.
+`settings_problems` instead. `messages` in `GET /v1/status` has a sentence for each of
+both kinds. The terminal counts them in its bottom row, where `/status` shows the
+sentences, and the web app shows them above the chat, but not on a connected device.
 
 | Code | Meaning |
 |---|---|
@@ -1183,8 +1185,8 @@ older than 7 days goes, then 3 days, one day, 6 hours and one hour, and it stops
 soon as the rest fits. The build stays while an update runs, or when it cannot be
 deleted. Nothing else goes for it then: `problems` has `storage-limit` until a later
 look deletes it. If the code stays although no update runs, the daemon log has the
-reason, or a power failure or a killed program has left the updater's lock behind, which
-also stops all updates; delete the empty folder `~/.local/libexec/ocean-daemon/update/.lock`. What was
+reason. The lock of an updater that was killed goes with the updater's next run, or after a day
+when no program is named in it. What was
 written to the undo record less than an hour ago gives its space back an hour later.
 Another limit, in GB, goes into `<config_dir>/ocean.toml` and counts from the next start:
 
@@ -1223,9 +1225,10 @@ all of them or in none. The new text waits in a file beside the old one, whose n
 with `.ocean-save-`, and takes its place in one step. When somebody else changed the file
 meanwhile, their text stays and the agent is told to read it again.
 
-If Ocean or the computer stops in the middle, each file is still whole, but of several
-that belong together some can have the new text and others the old one. A file that waited
-can stay behind. It is not part of your project. After ten minutes Ocean removes it: when it saves something in that
+If Ocean or the computer stops in the middle, each file is still whole, except one that
+Ocean had to write in place (see below), but of several that belong together some can have
+the new text and others the old one. A file that waited can stay behind. It is not part of
+your project. After ten minutes Ocean removes it: when it saves something in that
 folder again, or, in a Git project with an [undo record](#undo-record), at the next change
 or ten minutes after its next start. You can delete it too.
 
@@ -1276,9 +1279,6 @@ These files are left out of the copies, so they do not come back:
 A plan names those that the turn created or deleted. It also names a file with
 credentials or a file over 32 MiB when the turn wrote it.
 
-What a helper of the `ocean-subagents` plugin changes is recorded under the
-helper's own chat, not under the chat that started it.
-
 On a disk that ignores case, as on most Macs, a rename that only changes the case
 of a name is not recorded.
 
@@ -1297,7 +1297,8 @@ stop the daemon and delete the `undo` folder.
 
 Type `/rewind` in the terminal, pick a turn and press Enter to see the plan. Enter
 again carries it out. The turn need not be the last one, and later turns stay as
-they are. Other clients use `GET /v1/sessions/{id}/changes` and
+they are. `/rewind` in the web app shows the same, but not on a connected device. Other
+clients use `GET /v1/sessions/{id}/changes` and
 `POST /v1/sessions/{id}/undo`: without a `digest` the second one only returns the
 plan, with the plan's `digest` it carries out exactly that plan. When a file of the
 plan has changed meanwhile, it answers 409 and writes nothing.

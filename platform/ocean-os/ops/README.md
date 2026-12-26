@@ -249,8 +249,8 @@ tests has one too: the result is in the summary of the run, and the file is its 
 `compare` returns 1 when a case that passed in the old score does not pass in the new one or
 is gone, or when a case takes over 10% more requests or bytes. A case that is `unfinished` in
 one of the two says nothing about the build: `compare` names it and, when nothing is worse,
-returns 2, no verdict. Take that score again. When the second one gives no verdict either,
-and says that cases took too long, the build hangs. Only 0 means that nothing got worse.
+returns 2, no verdict, and says why. Take that score again on an idle Linux machine: when
+cases take too long there too, the build probably hangs. Only 0 means that nothing got worse.
 Compare scores of the same kind of build, because its features decide which tools a request
 holds. A change for the worse that is wanted gets a line in
 [`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
@@ -273,6 +273,19 @@ and Git, changes nothing, and prints numbers only.
 ```sh
 python3 -B ops/rule_count.py --sessions <config folder>/sessions --repo . --day 2026-12-25
 python3 -B -m unittest discover -s ops -p test_rule_count.py
+```
+
+## Results of the old helpers
+
+The plugin that started helpers before Ocean did left their results in
+`~/.local/state/ocean/subagents/runs.json`, with the secret of each run.
+`archive_subagent_runs.py` writes `runs-archive.json` beside it: every run without
+its secret, and `abandoned` if it never ended. It changes and deletes nothing, writes
+over no earlier archive, and prints counts only. Nothing runs it but a person.
+
+```sh
+python3 ops/archive_subagent_runs.py
+python3 -B -m unittest discover -s ops -p test_archive_subagent_runs.py
 ```
 
 ## Browser pool
@@ -1075,7 +1088,10 @@ A new build starts only six hours after the last update or recovery
 (`OCEAN_UPDATE_MIN_AGE`, default 21600 seconds, reason `updated-recently`) and
 with 10 GB of free disk space (reason `disk-low`).
 The updater releases its run lock before it waits, so a run by hand is possible
-meanwhile.
+meanwhile. Both locks are folders whose file `owner` names the program that holds
+them, so a lock counts only while that program runs: the next run, or the next
+install, takes over what a killed one left. A lock without that file is one of an older
+version, or of the daemon while it deletes the build, and counts for a day.
 
 Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
@@ -1185,6 +1201,18 @@ launchctl bootout gui/$(id -u)/dev.risingtides.ocean-daemon-update
 rm ~/Library/LaunchAgents/dev.risingtides.ocean-daemon-update.plist
 ```
 
+#### Commands in the background after the daemon has stopped
+
+They go on after `systemctl --user stop`, `launchctl bootout` and an uninstall, as after a
+restart. Each ends by itself, after its own limit or six hours. To end them all at once,
+do this before you stop the daemon:
+
+```bash
+curl -s "http://127.0.0.1:4780/v1/jobs?running=true" |
+  python3 -c 'import json, sys; [print(j["job"]) for j in json.load(sys.stdin)["jobs"] if j["state"] == "running"]' |
+  while read -r job; do curl -s -X POST "http://127.0.0.1:4780/v1/jobs/$job/stop"; done
+```
+
 #### Linux user-service updater
 
 The same source updater auto-detects Linux `systemd --user` and exactly one
@@ -1201,12 +1229,12 @@ for a fully unreachable daemon, but disabled labels remain untouched.
 For an existing Linux daemon, first provision the shared installation layout:
 `~/.local/libexec/ocean-daemon/ocean-daemon-<full-40-character-sha>` must be an
 executable artifact whose `--version` reports that revision, and `current` must
-be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
-`ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
-checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
-arguments, environment, credentials and permission posture. Give the unit
-`KillMode=process`: commands that go on in the background outlive a restart of the
-daemon, and with the default systemd kills them. Migrating an ad-hoc
+be a symlink to it. Preserve the previous binary for rollback.
+`deploy/ocean-daemon.service` is a unit for the daemon. One of your own must have
+its `ExecStart`, not an ad-hoc checkout binary, its `WorkingDirectory` (neutral cwd)
+and its `KillMode=process`: with the default, systemd kills the commands that go on in
+the background at every restart of the daemon. Retain the existing
+arguments, environment, credentials and permission posture. Migrating an ad-hoc
 unit and its initial artifact is an operator provisioning step; this timer
 installer deliberately refuses to rewrite a daemon unit or restart it.
 Coordinate the existing quiet-intake and durable-schema compatibility checks

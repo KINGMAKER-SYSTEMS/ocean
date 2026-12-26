@@ -1,0 +1,3 @@
+# One of Ocean's own agents. Ocean keeps it up to date until somebody changes it.
+description = "Looks for mistakes in a change or a plan. It cannot run git, so give it the diff or the paths, and what the change is for."
+tools = ["read", "ls", "glob", "grep", "ast_grep", "session_ask"]

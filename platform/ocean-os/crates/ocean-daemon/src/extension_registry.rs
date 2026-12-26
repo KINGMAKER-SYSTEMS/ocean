@@ -10,11 +10,6 @@
 //! this module is also the only source of supervised activation records consumed
 //! by `extension_service`.
 
-#![cfg_attr(
-    all(feature = "registry-portability-check", not(test)),
-    allow(dead_code)
-)]
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -32,11 +27,9 @@ use std::os::windows::{
     io::{AsRawHandle, FromRawHandle},
 };
 use std::path::{Component, Path as FsPath, PathBuf};
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -50,18 +43,14 @@ use ocean_extension::{
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 use super::{extension_service::RuntimeStatus, AppState};
 
 /// The routes that change the registry.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(crate) mod mutation;
 /// The only writer. It shares this reader's schema and descriptor rules.
 #[cfg(unix)]
@@ -85,15 +74,12 @@ const MAX_PACKAGE_ENTRIES: usize = 10_000;
 const MAX_PACKAGE_DEPTH: usize = 64;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_millis(250);
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 const INSPECTION_CONCURRENCY: usize = 4;
 const TREE_DIGEST_DOMAIN: &[u8] = b"ocean-extension-tree-v1\0";
 const FILE_DIGEST_DOMAIN: &[u8] = b"ocean-extension-file-v1\0";
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 static INSPECTION_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 fn inspection_limiter() -> Arc<Semaphore> {
     INSPECTION_LIMITER
         .get_or_init(|| Arc::new(Semaphore::new(INSPECTION_CONCURRENCY)))
@@ -422,7 +408,6 @@ struct ExtensionInspection {
     diagnostics: Vec<ExtensionDiagnostic>,
 }
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 #[derive(Debug, Clone, Serialize)]
 struct DoctorChecks {
     coherent_state: bool,
@@ -433,7 +418,6 @@ struct DoctorChecks {
     package_code_executed: bool,
 }
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExtensionStateQuery {
@@ -2509,7 +2493,6 @@ fn inspect_extension(
     })
 }
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 #[derive(Debug)]
 enum LoadError {
     BadExtensionId,
@@ -2522,7 +2505,6 @@ enum LoadError {
 }
 
 /// Validate the optional `project_id` against the registered projects.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 fn resolve_project_query(
     state: &AppState,
     query: &ExtensionStateQuery,
@@ -2549,7 +2531,6 @@ fn resolve_project_query(
 
 /// The supervisor's cached statuses. Memory only: this starts, probes and
 /// opens nothing.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 fn cached_statuses(state: &AppState) -> Vec<RuntimeStatus> {
     state
         .extension_supervisor
@@ -2558,7 +2539,6 @@ fn cached_statuses(state: &AppState) -> Vec<RuntimeStatus> {
         .unwrap_or_default()
 }
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 fn package_statuses<'a>(statuses: &'a [RuntimeStatus], id: &str) -> Vec<&'a RuntimeStatus> {
     statuses
         .iter()
@@ -2566,7 +2546,6 @@ fn package_statuses<'a>(statuses: &'a [RuntimeStatus], id: &str) -> Vec<&'a Runt
         .collect()
 }
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 async fn load_inspection(
     state: &AppState,
     id: String,
@@ -2597,7 +2576,6 @@ async fn load_inspection(
 
 /// Every extension id with any registry state, all read from one coherent
 /// generation, with that generation's revision.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 async fn load_listing(
     state: &AppState,
     query: ExtensionStateQuery,
@@ -2630,7 +2608,6 @@ async fn load_listing(
     .map_err(|_| LoadError::Join)?
 }
 
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 fn load_error_response(error: LoadError, doctor: bool) -> (StatusCode, Json<Value>) {
     match error {
         LoadError::BadExtensionId => (
@@ -2682,7 +2659,6 @@ fn load_error_response(error: LoadError, doctor: bool) -> (StatusCode, Json<Valu
 
 /// List every extension with registry state. Executes and probes nothing.
 /// Unlike inspect and doctor, a registry held by a writer is a retryable 503.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(super) async fn list(
     State(state): State<AppState>,
     Query(query): Query<ExtensionStateQuery>,
@@ -2716,7 +2692,6 @@ pub(super) async fn list(
 
 /// Read one extension's cached runtime status. It reads no package, starts
 /// nothing and probes nothing; an id with no cached service is an empty list.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(super) async fn status(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2733,7 +2708,6 @@ pub(super) async fn status(
 }
 
 /// Read one extension's separately persisted install/trust/enablement state.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(super) async fn inspect(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2758,7 +2732,6 @@ pub(super) async fn inspect(
 
 /// Run static package/state diagnostics. No plugin, service, hook, Git, shell,
 /// provider, health probe, or package executable is invoked.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(super) async fn doctor(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2804,7 +2777,6 @@ pub(super) async fn doctor(
 /// anything reads the registry. Fail-soft for the daemon: a failure is logged
 /// by its fixed code and a mixed generation stays unreadable, so no extension
 /// starts from it.
-#[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(crate) async fn recover_at_startup(config_dir: PathBuf) {
     #[cfg(unix)]
     {
@@ -2841,35 +2813,6 @@ pub(crate) async fn recover_at_startup(config_dir: PathBuf) {
     {
         let _ = config_dir;
     }
-}
-
-// The daemon binary is still type-checked when Cargo enables every feature.
-// These inert handlers exist only in the source-inclusion mode; that mode is
-// not a runnable daemon configuration and the isolated harness never mounts a
-// router.
-#[cfg(all(feature = "registry-portability-check", not(test)))]
-pub(super) async fn list() {}
-
-#[cfg(all(feature = "registry-portability-check", not(test)))]
-pub(super) async fn status() {}
-
-#[cfg(all(feature = "registry-portability-check", not(test)))]
-pub(super) async fn inspect() {}
-
-#[cfg(all(feature = "registry-portability-check", not(test)))]
-pub(super) async fn doctor() {}
-
-#[cfg(all(feature = "registry-portability-check", not(test)))]
-pub(crate) async fn recover_at_startup(_config_dir: PathBuf) {}
-
-#[cfg(all(feature = "registry-portability-check", not(test)))]
-pub(crate) mod mutation {
-    pub(crate) async fn install() {}
-    pub(crate) async fn trust() {}
-    pub(crate) async fn enable() {}
-    pub(crate) async fn disable() {}
-    pub(crate) async fn update() {}
-    pub(crate) async fn remove() {}
 }
 
 #[cfg(test)]

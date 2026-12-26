@@ -83,6 +83,29 @@ which also works while no turn of the helper runs. "Cancel" of a chat that waits
 provider leaves its helpers at work. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui helpers`.
 
+## Commands in the background
+
+`jobs.rs` shows the running jobs (`GET /v1/jobs?running=true`): those of the open chat in
+one line each below its helpers, those of all chats among the running work of the Island.
+`Daemon::fetch_attention` keeps the list; a call that its turn still waits for is not in
+it. Stop sends the number to `POST /v1/jobs/{n}/stop`. The door for connected devices
+refuses both routes, so a device does not ask and shows none. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui background`.
+
+## Taking back a turn
+
+`/rewind` (`rewind.rs`) lists the turns that changed files, shows the daemon's plan for
+one and sends that plan's digest back. The daemon decides everything; the dialog shows its
+words. After a refusal the plan is gone, because the project may have changed. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui rewind`.
+
+## When something is wrong with Ocean itself
+
+`upkeep.rs` shows one line below the header while `GET /v1/status` has a sentence about a
+problem, and nothing otherwise. The daemon writes the sentences; keep no list of its codes
+here. It asks once a minute, and never on a connected device, because the door refuses the
+route. Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui upkeep`.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule
@@ -568,6 +591,15 @@ outlines without a browser or canvas.
   count in `Daemon::is_in_use`, or be a dialog, or be in `BUSY`. A closed dialog
   that stays on the page needs `hidden`, or no update loads by itself. Nothing else may
   reload the page, also not a new `sw.js`.
+- `rooms_workspace/sent.rs` keeps what went out from a room or a thread until the room
+  shows it, over a reload too. The box keeps the text so long. When the row is there, or
+  Ocean says that it has the message, both go. Until then the same words go out under the
+  same `message_id`, if `room_messages` in `/health` is 1 or more, so they are in the room
+  once. Only the id tells which refused row of a shared room is this message; the words
+  tell only when it went out without one. A box that holds other words is another message
+  (`kept::keep_draft`). `rooms/posting.rs` turns a refusal into words; whether it was one is in
+  `Rooms::posted`, never read from the status line. Verify with
+  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui -- sent posting kept`.
 - `daemon/kept.rs` keeps the half-typed message of each chat, room and thread over a
   reload, and the open room, in `sessionStorage`. The chat that a tab showed is there
   too, before the one in `localStorage`, which another tab can change.
@@ -1665,13 +1697,17 @@ ships today and are updated slice by slice.
   dot-segment refusal, 4 KiB body cap, key via `owner_operator_key` so
   `OCEAN_SURFACE_AUTH=off` attaches nothing and the daemon keeps refusing;
   upstream built fresh so Cookie/Origin/Referer/forged operator headers never
-  pass); Tauri calls `host::coding_plan_request(kind, provider, attempt)` with
+  pass); Tauri calls `host::coding_plan_request(kind, ids)` with
   a fixed `kind` (`list`, `login_start`, `login_poll`, `login_cancel`,
   `logout`) and the shell (`crates/ocean-tauri/src/coding_plans.rs`) builds
   the method and path itself over the shared `daemon_transport.rs`
   (`Method::Delete` added for cancel; ids restricted to `[A-Za-z0-9_-]{1,64}`).
   The Chrome extension has neither, so `coding_plans::supported()` hides the
   command, the overflow row and the panel there.
+- Below the main login a row shows its backups, from `accounts` in the daemon's list, each
+  with Sign out. "Add backup" asks for a name and signs in with `?account={name}`, the only
+  query that the proxy and the shell pass, and only on login and logout. The daemon refuses
+  an account that is signed in already (`same_account`).
 - Sign-in opens a blank tab synchronously in the click (popup-blocker safe,
   `opener` severed) and points it at `authorize_url` once the daemon
   answers; on Tauri `host::open_external_url` hands the URL to the OS

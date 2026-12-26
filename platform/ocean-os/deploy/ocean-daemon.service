@@ -1,0 +1,13 @@
+[Unit]
+Description=Ocean daemon
+
+[Service]
+WorkingDirectory=%h
+ExecStart=%h/.local/libexec/ocean-daemon/current
+Restart=always
+RestartSec=10
+# Commands in the background outlive a restart of the daemon. Each one ends by itself.
+KillMode=process
+
+[Install]
+WantedBy=default.target

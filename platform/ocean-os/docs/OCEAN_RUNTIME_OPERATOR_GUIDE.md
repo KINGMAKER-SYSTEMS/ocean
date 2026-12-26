@@ -433,7 +433,7 @@ pool_url = "http://<pool-host>:8765"    # required for "remote"; the pool API po
 # headful = false                     # per_session: open a visible window
 # max_sessions = 4                    # sessions that may hold a browser at once (then `browser_busy:`)
 # idle_secs = 900                     # close a browser unused this long
-# release_after_turn_secs = 300       # per-session/remote: close a browser this long after the session's last turn finished
+# release_after_turn_secs = 300       # per-session/remote: close a browser this long after the session's last turn finished; shared: end the session's network capture
 # takeover_ttl_secs = 120             # an operator takeover ends this long after its last refresh
 # phones = false                      # remote: offer the phone_* tools (the pool must run a phone runtime)
 ```
@@ -506,7 +506,7 @@ A session keeps every message. When a long one outgrows its model, a turn hides 
 
 So the `sessions` folder only grows, and pictures take most of the room; `du -sh` shows how much. To free some, set `OCEAN_SESSION_TTL_DAYS`, or stop the daemon and delete the files of single chats. A `.kept-` file stays until you delete it. Next to the chats, the [undo record](OPERATIONS.md#undo-record) takes about 2 GB at most, or more after a day with many changes. What a chat changed stays there for up to 14 days, also after you delete the chat.
 
-The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit. The chat keeps them all.
+The pictures of one request may have 15 MB together, and 5 MB through a login hub. Above that the model gets a note in place of the oldest ones, in steps down to half the limit, and in place of one that is a quarter above the limit by itself. The chat keeps them all.
 
 Six SQLite databases and the files of rooms live beside the sessions:
 
@@ -712,7 +712,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: what a person wrote is resumed after a restart without `on_restart`; `6`: the turn of a person waits for a provider that is at its limit; `7`: a chat is woken for its jobs and helpers, and a message can ask its sender). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `legacy_prompt_calls_total` counts the calls of `POST /v1/prompt` and `POST /v1/requests` since the daemon started. Both are deprecated and go once it stays at `0`.
-- `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
+- `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the open shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [the list of codes](OPERATIONS.md#codes-for-what-is-wrong). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml). `GET /v1/status`
@@ -1073,7 +1073,7 @@ GET    /health                            liveness check
 GET    /v1/identity                      who this daemon says its human is (member.toml, then OCEAN_MEMBER_ID; null when unset)
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
-GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); storage null until the first look
+GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, messages, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); messages has a sentence for each problem; storage null until the first look
 GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, and the helpers at work (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
@@ -1086,7 +1086,7 @@ GET    /v1/messages/{id}                  state, pending permissions and result 
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
 POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
-GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=); see Commands in the background below
+GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
 POST   /v1/jobs/{n}/stop                  kill a job; answers with it, unchanged once it has ended
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -1356,7 +1356,6 @@ POST   /v1/longhouse/prepare              compact briefs of the skills and workf
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
-POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (starts nothing)
 GET    /v1/longhouse/topics               list longhouse topics
 GET    /v1/longhouse/topics/{topic_id}    longhouse topic detail
 POST   /v1/longhouse/claim                ratify a converged outcome against the title registry { title_id, agent_id, token, decision }
@@ -1489,8 +1488,10 @@ write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a jo
 In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,
 `/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
-Zed and the Surface clients cannot show or stop them yet: their Stop ends only the running turn, and the command goes on for up to
-six hours. Ask the agent there, or use the terminal or these routes:
+In Zed, `/jobs` and `/jobs stop 12` do the same. The web app shows the commands below the
+chat and among the running work, each with Stop; Stop beside the message box ends only
+the running turn, and the command goes on for up to six hours. A connected device shows
+no commands. The routes on this computer:
 
 ```bash
 curl -sS 'http://127.0.0.1:4780/v1/jobs?session_id=<session-id>'
@@ -1510,16 +1511,32 @@ own there. `out` and `err` have the first 64 MiB, and files such as `out-6710886
 last one or two MiB. They are deleted after seven days, or sooner once the chat has read
 the result and Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space).
 
-Jobs outlive the daemon. A systemd unit needs `KillMode=process` for that, because
-systemd otherwise kills everything that a service started; launchd leaves them alone.
+Jobs outlive the daemon, also when you stop or uninstall it: see how to
+[end them all](../ops/README.md#commands-in-the-background-after-the-daemon-has-stopped).
+A systemd unit needs `KillMode=process` for that, as in `deploy/ocean-daemon.service`,
+because systemd otherwise kills everything that a service started; launchd leaves them alone.
 A command that is still running when the computer shuts down is `lost`.
 
 ### Helpers
 
 In the terminal, Zed and the Surface clients an agent can give a task to a helper: a
 session of its own that works beside the chat and reports back. Ocean then goes on with
-the chat by itself, except in Zed, where the result comes with your next message. The
-tool for it, `session_send`, exists only while an agent is installed that can be one:
+the chat by itself, except in Zed, where the result comes with your next message.
+
+Every Ocean has two agents for this: `researcher` finds things out, and `reviewer` looks for
+mistakes in a change or a plan. The daemon puts them into the agents folder when it starts and
+keeps them up to date until you change them. What you change or delete stays so;
+`ocean agents install` brings back what you have deleted.
+
+They can also work in rooms. A room approves an agent's folder as it is, and an update of
+Ocean can change these two. The agent then stops in the room until you approve it again.
+The web app shows the change under **What changed**. **Approve again** is there only in the
+desktop app on the computer that runs this Ocean, for up to 20 rooms at once.
+`POST /v1/rooms/agents/{package_id}/renewal` does the same for the rooms that you name, with
+the header `X-Ocean-Operator` and the digest that `GET` on that path shows. To avoid that,
+copy the folder under a name of your own, which no update changes, and add that agent.
+
+An agent of your own can be a helper too:
 
 ```toml
 # <agents root>/reader/agent.toml
@@ -1530,10 +1547,22 @@ tools = ["read", "ls", "glob", "grep", "bash"]
 **A helper only reads**, whatever its agent lists: no tool that writes, sends something
 out or uses the web. It gets `bash` only with `skip-all` permissions, and there only for
 commands that read. It never has a tool that the chat lacks, and nobody is asked for a
-permission while it works. Each helper is an ordinary use of its model, so it costs like a
-chat, and `/spend` says how much helpers used. The helper of a chat that [stays on your own
+permission while it works. Ocean's own two have no `bash`, so they cannot run a command at
+all: the chat runs the build or the test and gives the reviewer the diff.
+
+Each helper is an ordinary use of its model, so it costs like a chat, and `/spend` says how
+much helpers used. It runs on the model of the chat, unless its `agent.toml` has a `model`.
+To give all others a cheaper one, name it in `ocean.toml` and restart the daemon:
+
+```toml
+[roles]
+helper = "deepseek/deepseek-v4-flash"
+```
+
+The helper of a chat that [stays on your own
 computers](OPERATIONS.md#chats-that-stay-on-your-own-computers) stays there too, so it needs
-a local model, and an agent with `local_only = true` helps only such a chat.
+a local model: it takes that of the chat if the one in `[roles]` runs elsewhere. An agent with
+`local_only = true` helps only such a chat.
 
 With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
 day for the answer. The chat answers itself or asks you first. The time that the helper
@@ -1549,6 +1578,14 @@ ends only that wait. Once the terminal no longer shows it, `/stop` ends the help
 is `waiting` meanwhile, and `session_id` the chat of the helper.
 [Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)
 the numbers.
+
+Before that, the plugin `ocean-subagents` started helpers. The daemon removes it and its
+agent `ocean-subagent-worker` when it starts. If you have changed a file of either, that one
+stays, and a warning in the daemon's log names the file. To remove it too, delete its folder
+and restart the daemon. The results of the old helpers stay in
+`~/.local/state/ocean/subagents/runs.json`, which Ocean never touches. The file also has
+secrets of those runs. `python3 ops/archive_subagent_runs.py`, in a copy of the repository,
+writes `runs-archive.json` beside it without them, and prints only how many runs there are.
 
 ### Permission decision
 

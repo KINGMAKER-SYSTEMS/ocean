@@ -114,7 +114,8 @@ impl NoteChat {
 
 /// The files of a working copy, for one short look at its disk.
 pub(crate) struct Files<'a> {
-    /// None when it cannot be read: that says nothing about the files.
+    /// None without a `.git`: a mount point whose disk is gone is an empty folder, and
+    /// says nothing about the files.
     root: Option<&'a Path>,
     begun: Instant,
 }
@@ -122,7 +123,7 @@ pub(crate) struct Files<'a> {
 impl<'a> Files<'a> {
     pub(crate) fn of(root: &'a Path) -> Self {
         Self {
-            root: root.is_dir().then_some(root),
+            root: root.join(".git").exists().then_some(root),
             begun: Instant::now(),
         }
     }
@@ -308,12 +309,27 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().join("root");
         std::fs::create_dir_all(root.join("src")).unwrap();
+        // As in a linked worktree.
+        std::fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
         for file in ["root/src/lib.rs", "root/_a.rs", "secret"] {
             std::fs::write(folder.path().join(file), "").unwrap();
         }
         let text = "See (`src/lib.rs:12`), src/lib.rs and src/gone.rs, _a.rs, ../secret or \
                     /etc/hosts at https://example.com/src/lib.rs.";
         assert_eq!(Files::of(&root).named_in(text), ["src/lib.rs"]);
+    }
+
+    #[test]
+    fn a_disk_is_asked_for_a_short_time_and_only_when_it_is_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        assert_eq!(Files::of(root).has("src/lib.rs"), None);
+
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let mut files = Files::of(root);
+        assert_eq!(files.has("src/lib.rs"), Some(false));
+        files.begun = Instant::now() - LOOKING;
+        assert_eq!(files.has("src/lib.rs"), None);
     }
 
     #[test]

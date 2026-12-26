@@ -15,6 +15,7 @@
 //! - A helper runs as a folder agent, with no tool that its sender lacks and none that
 //!   [`ocean_runtime::reading`] does not allow. The list is saved with the task and holds
 //!   for every later turn of the session.
+//! - Its model is that of its agent, else that of the role `helper`, else that of its sender.
 //! - The helper of a chat that stays on its owner's own computers stays there too, whatever
 //!   its agent says ([`SendingTurn::may_leave`]). A helper or an agent with that mark works
 //!   only for such a chat, because its report becomes a part of the chat.
@@ -24,13 +25,13 @@
 //!
 //! What a helper asks meanwhile is in `questions.rs`.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use ocean_agent::{
     agentdir::{discover, resolve},
-    AgentRuntime,
+    AgentRuntime, FolderError,
 };
 use ocean_agent_sdk::{AgentSessionId, AgentTurnId, AgentTurnRequest, OnRestart};
 use ocean_core::{
@@ -43,7 +44,7 @@ use ocean_runtime::{
     reading,
     types::{AgentTool, AgentToolResult},
 };
-use ocean_spawn::folder::{look_in_time, NoAnswer};
+use ocean_spawn::folder::look_in_time;
 use ocean_store::{RoomStoreError, SessionMessage, TaskLimits, TaskNews};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -158,8 +159,14 @@ pub(crate) struct SendingTurn {
     pub(crate) news: Arc<TurnJobs>,
 }
 
+/// What a chat reads where no installed agent can be a helper.
+const NO_AGENT: &str = "No installed agent can be a helper, so do the work here; the person can \
+    bring back Ocean's own two with the command `ocean agents install`.";
+
+/// The role in `ocean.toml` whose model helpers run on, if their agent names none.
+const ROLE: &str = "helper";
+
 /// The tools with which this turn sends work to helpers and asks whoever gave it its own.
-/// None of the first where no installed agent can be a helper.
 pub(crate) async fn tools(turn: SendingTurn) -> Vec<SharedTool> {
     let turn = Arc::new(turn);
     let mut tools: Vec<SharedTool> = Vec::new();
@@ -171,12 +178,12 @@ pub(crate) async fn tools(turn: SendingTurn) -> Vec<SharedTool> {
     if !sends && !shows && !stops {
         return tools;
     }
-    let agents = spawn_blocking(agents).await.unwrap_or_default();
-    if agents.is_empty() {
-        return tools;
-    }
     if sends {
-        let description = description(&turn, &agents);
+        let agents = spawn_blocking(agents).await.unwrap_or_default();
+        let description = match agents.is_empty() {
+            true => NO_AGENT.to_owned(),
+            false => description(&turn, &agents),
+        };
         let turn = Arc::clone(&turn);
         tools.push(Arc::new(SendTool { turn, description }));
     }
@@ -354,18 +361,23 @@ impl SendingTurn {
         let Some(cwd) = cwd else {
             return Ok(self.cwd.clone());
         };
-        let (own, named) = (Path::new(&self.cwd), Path::new(&self.cwd).join(cwd));
-        let silent = |folder: &Path| format!("{}: {NoAnswer}", folder.display());
-        let (own_look, look) = tokio::join!(look_in_time(own), look_in_time(&named));
-        let root = own_look.map_err(|_| silent(own))?;
-        let root = root.ok_or_else(|| format!("{} is gone", self.cwd))?;
-        match look.map_err(|_| silent(&named))? {
-            Some(folder) if folder.starts_with(root) => Ok(folder.to_string_lossy().into_owned()),
-            _ => Err(format!(
+        let place = |place: PathBuf| async move {
+            let look = look_in_time(&place)
+                .await
+                .map_err(|_| FolderError::NoAnswer);
+            let folder = look.and_then(|folder| folder.ok_or(FolderError::NotFound));
+            folder.map_err(|error| format!("cannot use {}: {error}", place.display()))
+        };
+        let own = PathBuf::from(&self.cwd);
+        let named = own.join(cwd);
+        let (root, folder) = tokio::try_join!(place(own), place(named))?;
+        if !folder.starts_with(root) {
+            return Err(format!(
                 "`cwd` must be a folder inside {}, and {cwd:?} is none",
                 self.cwd
-            )),
+            ));
         }
+        Ok(folder.to_string_lossy().into_owned())
     }
 
     fn receiver(
@@ -374,6 +386,9 @@ impl SendingTurn {
         earlier: Option<SessionMessage>,
         cwd: Option<String>,
     ) -> Result<Receiver, String> {
+        if agents().is_empty() {
+            return Err(NO_AGENT.into());
+        }
         let before = earlier
             .as_ref()
             .and_then(|task| SavedRequest::read(task.settings.as_deref()));
@@ -398,22 +413,31 @@ impl SendingTurn {
             ));
         }
         let own_model = agent.model.filter(|model| !model.trim().is_empty());
-        let model = own_model.as_ref().unwrap_or(&self.model);
-        match self.state.runtime.is_native_cli(model) {
+        let (given_model, by_whom) = match (&own_model, self.model_of_role()) {
+            (Some(_), _) => (None, ""),
+            (None, Some(model)) => (Some(model), ", which `[roles]` in ocean.toml names,"),
+            (None, None) => (Some(self.model.clone()), ""),
+        };
+        let model = own_model
+            .or_else(|| given_model.clone())
+            .unwrap_or_default();
+        match self.state.runtime.is_native_cli(&model) {
             Ok(false) => {}
             Ok(true) => {
                 return Err(format!(
-                    "{name:?} cannot be a helper: its model {model} runs in the command line tool \
-                     of its vendor, where the limits of a helper do not hold"
+                    "{name:?} cannot be a helper: its model {model}{by_whom} runs in the command \
+                     line tool of its vendor, where the limits of a helper do not hold"
                 ))
             }
             Err(error) => {
                 tracing::warn!(%error, model, "the model of a helper cannot run");
-                return Err(format!("the model {model} of {name:?} is not ready"));
+                return Err(format!(
+                    "the model {model}{by_whom} of {name:?} is not ready"
+                ));
             }
         }
         let its = earlier.as_ref().and_then(|task| task.to_session);
-        self.may_leave(&name, model, agent.local_only, its)?;
+        self.may_leave(&name, &model, agent.local_only, its)?;
         let cwd = cwd.or_else(|| before.map(|task| task.request.cwd));
         Ok(Receiver {
             session: match &earlier {
@@ -424,8 +448,17 @@ impl SendingTurn {
             agent: name,
             tools,
             cwd,
-            model: own_model.is_none().then(|| self.model.clone()),
+            model: given_model,
         })
+    }
+
+    /// The model that the owner has chosen for helpers. One that runs elsewhere is none for a
+    /// chat that stays on its owner's own computers.
+    fn model_of_role(&self) -> Option<String> {
+        let model = self.state.roles.get(ROLE)?;
+        let runtime = &self.state.runtime;
+        let leaves = || runtime.stays_local(self.session) && runtime.runs_elsewhere(model);
+        (!model.trim().is_empty() && !leaves()).then(|| model.clone())
     }
 
     /// Whether what this session gives to a helper, and what that reports, may go where

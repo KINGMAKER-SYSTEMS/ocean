@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Read-time structural code summarization (function/body folding) powered by tree-sitter. Ported mechanism from oh-my-pi's pi-ast (MIT)."
+description = "What a source file defines, its outline and structural selection, read with tree-sitter."
 
 [dependencies]
 # Core tree-sitter is pinned workspace-wide (=0.26.9) alongside the two grammar
