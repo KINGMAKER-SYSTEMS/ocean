@@ -14,9 +14,9 @@ pub mod treesitter;
 pub use claim::*;
 pub use extract::{extract_claims, ExtractCtx};
 pub use seams::{
-    Baseline, Borrowed, Borrower, ConfidenceRecencyTrust, FileExistsResolver, NoBorrow, Resolution,
-    Resolver, Retriever, SubstringRetriever, TrustContext, TrustModel, VelocityDecayTrust,
-    VelocityMeter, VELOCITY_WINDOW_DAYS, WORKTREE,
+    is_repo_relative, Baseline, Borrowed, Borrower, ConfidenceRecencyTrust, FileExistsResolver,
+    NoBorrow, Resolution, Resolver, Retriever, SubstringRetriever, TrustContext, TrustModel,
+    VelocityDecayTrust, VelocityMeter, VELOCITY_WINDOW_DAYS, WORKTREE,
 };
 pub use treesitter::TreeSitterResolver;
 

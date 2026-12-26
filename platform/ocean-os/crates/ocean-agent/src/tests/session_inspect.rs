@@ -441,6 +441,41 @@ fn opening_a_handover_says_what_no_longer_holds() {
     );
 }
 
+/// Nobody can check what a claim says of a file whose disk does not answer.
+#[test]
+fn a_silent_disk_that_a_claim_names_holds_up_no_handover() {
+    let (rt, root, _guards) = workspace();
+    let dead = root.join("dead-claims");
+    std::fs::create_dir(&dead).unwrap();
+    std::fs::write(dead.join("far.rs"), "").unwrap();
+    // The other file is outside the folder, where nobody looks.
+    let outside = root.with_file_name("dead-claims-outside/far.md");
+    let said = format!(
+        "The far limits are in dead-claims/far.rs.\nThe notes are in {}.\n\
+         The wait is computed by `backoff` in src/retry.rs.",
+        outside.display()
+    );
+    let said = Message::Assistant(scripted_assistant(&said));
+    let id = seed(&rt, &root, vec![Message::user_text("fix it"), said]);
+    let claims_far = |path: &str| {
+        let text = std::fs::read_to_string(path).unwrap();
+        text.matches("The far limits").count() == 2
+    };
+    let write = || rt.write_handoff(id, None, &SessionDiff::default());
+    let before = write().unwrap().unwrap();
+    assert!(claims_far(&before.path), "in the text and as a claim");
+
+    let disk = crate::dead_disk::DeadDisk::with("/dead-claims");
+    std::fs::remove_file(root.join("src/retry.rs")).unwrap();
+    let opened = rt.latest_handoff(&root).unwrap().unwrap();
+    assert_eq!(opened.path, before.path);
+    let gone = "The wait is computed by `backoff` in src/retry.rs.";
+    assert_eq!(opened.outdated, [gone]);
+    let written = write().unwrap().unwrap();
+    assert!(!claims_far(&written.path));
+    assert_eq!(disk.looks().0, 1, "it is asked once, and never outside");
+}
+
 #[test]
 fn a_long_session_hands_over_a_short_file() {
     let (rt, root, _guards) = workspace();
@@ -623,15 +658,15 @@ async fn a_long_turn_keeps_its_request_and_its_edits() {
     assert!(!text.contains("Summary of the earlier part"), "{text}");
 
     // The record and the rows say what was written, and in which folder.
-    let assert_edits = || {
-        let work = rt.session_work(id).unwrap().unwrap();
+    let assert_edits = async || {
+        let work = rt.session_work(id).await.unwrap().unwrap();
         assert_eq!((work.edits.len(), work.edits_incomplete), (121, false));
         for path in ["src/early.txt", "src/log/119.txt"] {
             let edits = &work.edits[&root.join(path)];
             assert_eq!((edits.count, edits.stored.len()), (1, 1), "{path}");
         }
     };
-    assert_edits();
+    assert_edits().await;
     let response = ask("go on", root.clone()).await;
     assert!(response.ok, "{}", response.stderr);
 
@@ -640,7 +675,7 @@ async fn a_long_turn_keeps_its_request_and_its_edits() {
     assert!(compacted.ok, "{}", compacted.stderr);
     assert!(compacted.elided_messages > 0, "{}", compacted.stderr);
     assert_eq!(rows().len(), before);
-    assert_edits();
+    assert_edits().await;
     let text = handover(&rt, id);
     assert!(
         text.contains("the user asked for\n\n> write early.txt and the logs\n\n> go on\n"),

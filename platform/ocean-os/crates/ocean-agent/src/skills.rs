@@ -19,8 +19,10 @@ use ocean_runtime::tools::resource_uri::{
     ResourceRegistry, ResourceResolver, ResourceUri,
 };
 use ocean_skills::{
-    home_roots, project_roots, Library, SkillBrief, SkillRoot, SkillSource, TurnBrief,
+    home_roots, project_roots, Library, SkillBrief, SkillDiagnostic, SkillIndex, SkillRoot,
+    SkillSource, TurnBrief,
 };
+use ocean_spawn::folder::read_in;
 
 use crate::{
     config::{ProjectCompatibility, ProjectSource},
@@ -36,6 +38,43 @@ const LOOK_EVERY: Duration = Duration::from_secs(60);
 pub fn library() -> &'static Library {
     static LIBRARY: LazyLock<Library> = LazyLock::new(Library::default);
     &LIBRARY
+}
+
+/// Choose among the skills for the work of `brief`, as they are on the disk now. When that
+/// does not answer, among the user's own as they are in memory, without the folder, and
+/// with a word on why the others are missing.
+pub async fn choose<T: Send + 'static>(
+    config_dir: &Path,
+    mut brief: TurnBrief,
+    choose: impl FnOnce(&SkillIndex, &TurnBrief) -> T + Clone + Send + 'static,
+) -> T {
+    brief.cwd = brief.cwd.filter(|cwd| !cwd.trim().is_empty());
+    let folder = brief
+        .cwd
+        .as_deref()
+        .map_or(config_dir, Path::new)
+        .to_owned();
+    let read = {
+        let (config, brief, choose) = (config_dir.to_owned(), brief.clone(), choose.clone());
+        move || {
+            let cwd = brief.cwd.as_deref().map(Path::new);
+            choose(&library().refresh(&roots(&config, cwd)), &brief)
+        }
+    };
+    let silent = match read_in(&folder, read).await {
+        Ok(chosen) => return chosen,
+        Err(silent) => silent,
+    };
+    let own = library().index(&home_roots(config_dir));
+    let problem = SkillDiagnostic {
+        source_path: folder,
+        source: SkillSource::Repo,
+        diagnostic: silent.to_string(),
+    };
+    let problems = own.diagnostics().iter().cloned().chain([problem]);
+    brief.cwd = None;
+    let index = SkillIndex::new(own.skills().to_vec(), problems.collect());
+    choose(&index, &brief)
 }
 
 /// The folders of skills that count for work in `cwd`, the most important first.
@@ -103,12 +142,12 @@ pub(crate) async fn hint(
         client_type: client_type.map(str::to_owned),
         ..TurnBrief::from_prompt(asked)
     };
-    let named: Vec<SkillBrief> = tokio::task::spawn_blocking(move || {
+    let folder = cwd.clone();
+    let find = move || {
         let index = library().index(&roots(&config_dir, Some(&cwd)));
         index.for_turn(&brief)
-    })
-    .await
-    .ok()?;
+    };
+    let named: Vec<SkillBrief> = read_in(&folder, find).await.ok()?;
     if named.is_empty() {
         return None;
     }

@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use ocean_spawn::folder::{ask_about_files, NoAnswer};
+
 use super::*;
 
 /// How often the edit tools wrote each file, by its whole path.
@@ -50,6 +52,8 @@ pub struct SessionWork {
     pub edits: BTreeMap<PathBuf, FileEdits>,
     /// Whether edits from before the record began may be missing.
     pub edits_incomplete: bool,
+    /// How many files are left out of `edits` because their disk does not answer.
+    pub silent: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,31 +65,44 @@ pub struct FileEdits {
 }
 
 impl SessionWork {
-    pub(crate) fn of(session: &Session) -> Self {
+    pub(crate) fn folder_of(session: &Session) -> Option<&Path> {
         let folder = session.cwd.as_ref().or(session.workspace_root.as_ref());
-        let folder = folder.map(|folder| settled(Path::new(folder)));
+        folder.map(Path::new)
+    }
+
+    /// Asks the disks with the folder and the files, which can be on others. This blocks.
+    pub(crate) fn of(session: &Session) -> Result<Self, NoAnswer> {
+        let folder = Self::folder_of(session).map(|folder| ask_one(folder, settled));
+        let folder = folder.transpose()?;
+        let record = &session.edits.files;
+        let real = ask_about_files(record.keys().map(PathBuf::from).collect(), settled);
         let mut edits: BTreeMap<PathBuf, FileEdits> = BTreeMap::new();
-        for (file, count) in &session.edits.files {
-            edits.entry(settled(Path::new(file))).or_default().count += count;
+        let mut silent = 0;
+        for (file, count) in record {
+            match real.get(Path::new(file)) {
+                Some(real) => edits.entry(real.clone()).or_default().count += count,
+                None => silent += 1,
+            }
         }
         for (path, lines) in edits_in(&session.messages) {
             // A session that moved may have written this name in two folders.
             let folders = session.edits.folders.iter();
-            let files: BTreeSet<_> = folders
-                .map(|folder| settled(&Path::new(folder).join(&path)))
-                .filter(|file| edits.contains_key(file))
-                .collect();
-            if let [file] = Vec::from_iter(files).as_slice() {
-                edits.entry(file.clone()).or_default().stored.push(lines);
+            let files = folders.map(|folder| Path::new(folder).join(&path));
+            let files = files.filter(|file| record.contains_key(&*file.to_string_lossy()));
+            let files: Option<BTreeSet<_>> = files.map(|file| real.get(&file)).collect();
+            if let [file] = Vec::from_iter(files.unwrap_or_default()).as_slice() {
+                let edits = edits.entry(file.to_path_buf()).or_default();
+                edits.stored.push(lines);
             }
         }
-        Self {
+        Ok(Self {
             folder,
             start_commit: session.git_commit.clone(),
             created_ms: session.created_ms,
             edits,
             edits_incomplete: session.edits.incomplete,
-        }
+            silent,
+        })
     }
 }
 
@@ -345,7 +362,7 @@ mod tests {
             session.edits.add(&rows, &cwd);
             session.messages.extend(rows);
         }
-        let work = SessionWork::of(&session);
+        let work = SessionWork::of(&session).unwrap();
         let listed: Vec<_> = work.edits.into_iter().collect();
         let edit = |stored: &[&str]| FileEdits {
             count: 1,
@@ -361,6 +378,39 @@ mod tests {
             ],
             "nothing says which file the two texts of both.rs belong to"
         );
+    }
+
+    /// A file on another disk that is gone takes nothing away from the others.
+    #[test]
+    fn a_file_whose_disk_does_not_answer_is_left_out_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut session = session(&root);
+        let there = root.join("dead-edits/there.rs");
+        for path in ["here.rs", there.to_str().unwrap()] {
+            let rows = write(path);
+            session.edits.add(&rows, &root);
+            session.messages.extend(rows);
+        }
+        let _disk = ocean_spawn::folder::dead_disk::DeadDisk::with("/dead-edits");
+        let work = SessionWork::of(&session).unwrap();
+        assert_eq!(work.silent, 1);
+        assert_eq!(Vec::from_iter(work.edits.keys()), [&root.join("here.rs")]);
+    }
+
+    /// What is left out of a handover stays left out.
+    #[test]
+    fn a_file_whose_disk_has_to_wake_up_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut session = session(&root);
+        let there = root.join("waking-edits/there.rs");
+        session.edits.add(&write(there.to_str().unwrap()), &root);
+        let five_seconds = std::time::Duration::from_secs(5);
+        let _disk = ocean_spawn::folder::dead_disk::DeadDisk::waking("/waking-edits", five_seconds);
+        let work = SessionWork::of(&session).unwrap();
+        assert_eq!(Vec::from_iter(work.edits.keys()), [&there]);
+        assert_eq!(work.silent, 0);
     }
 
     #[test]

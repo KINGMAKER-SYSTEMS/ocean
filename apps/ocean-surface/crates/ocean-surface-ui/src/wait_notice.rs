@@ -18,6 +18,8 @@ pub(crate) const WAIT_NOTICE_LINE: &str = "Still waiting on the model.";
 /// The phase of a turn that waits for the disk with its folder, and what is spoken then.
 pub(crate) const FOLDER_PHASE: &str = "folder";
 const FOLDER_NOTICE_LINE: &str = "The disk with this folder does not answer.";
+/// The phase that ends such a wait.
+pub(crate) const OVER_PHASE: &str = "over";
 
 /// Whether the turn `turn_id` has produced any non-blank assistant text yet.
 pub(crate) fn turn_has_text(turns: &[Turn], turn_id: &str) -> bool {
@@ -49,7 +51,8 @@ impl WaitNotice {
         elapsed_s: u64,
         turn_has_text: bool,
     ) -> (Self, Option<&'static str>) {
-        let speak = elapsed_s >= WAIT_NOTICE_GRACE_S
+        let speak = phase != OVER_PHASE
+            && elapsed_s >= WAIT_NOTICE_GRACE_S
             && !turn_has_text
             && self.noticed_turn.as_deref() != Some(turn_id);
         if speak {
@@ -111,6 +114,12 @@ mod tests {
     fn a_turn_with_text_already_arrived_stays_silent() {
         let (_, line) = WaitNotice::default().on_wait("t1", "gate", 60, true);
         assert_eq!(line, None);
+    }
+
+    #[test]
+    fn a_wait_that_is_over_is_silent() {
+        let (state, line) = WaitNotice::default().on_wait("t1", "over", 60, false);
+        assert_eq!((state, line), (WaitNotice::default(), None));
     }
 
     #[test]

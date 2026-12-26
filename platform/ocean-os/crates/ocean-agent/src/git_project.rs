@@ -4,41 +4,27 @@
 //! chats must not start a program for each folder.
 //!
 //! A folder can be on a disk that does not answer, and then whoever asks waits for
-//! ever. So only [`GitProjects::ask`] does, and it leaves out what hangs.
+//! ever. So [`folder::ask`] does, and leaves out what hangs.
 
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
 use std::{
     cmp::Reverse,
-    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs::File,
     io::Read as _,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError},
-    thread,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use ocean_core::{Project, ProjectConfig, ProjectId};
 use ocean_memory::{NoteReach, SqliteMemoryStore};
-use ocean_runtime::{agent_loop::announce_waiting, types::WaitPhase, AgentError};
+use ocean_spawn::folder::{self, NoAnswer};
 use uuid::Uuid;
 
 use crate::{
     git_head_info, paginate_by_id, project, sort_projects_newest_first, AgentRuntime, Page,
-    PromptControl,
 };
-
-#[cfg(any(test, feature = "test-observe"))]
-pub mod dead_disk;
-
-/// A folder that has said nothing for so long does not answer.
-const PATIENCE: Duration = Duration::from_secs(3);
-/// After so long, the folders that still wait for their turn get as many threads again.
-const PAUSE: Duration = Duration::from_millis(200);
-
-/// A turn that waits for its folder looks again after so long.
-const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// Far above any `.git/config`, so that no other file fills the memory.
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -218,7 +204,7 @@ impl std::fmt::Display for FolderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotFound => "Ocean does not find this folder on its computer",
-            Self::NoAnswer => "the disk with this folder does not answer",
+            Self::NoAnswer => return NoAnswer.fmt(f),
         })
     }
 }
@@ -247,29 +233,6 @@ struct Known {
     places: HashMap<String, Place>,
     /// What [`AgentRuntime::unregistered_projects`] found last.
     projects: HashMap<ProjectId, Project>,
-    /// The looks that have not ended, by a number of their own.
-    looks: HashMap<u64, Look>,
-    last_look: u64,
-}
-
-/// A thread looks at this folder.
-#[derive(Debug)]
-struct Look {
-    folder: String,
-    /// It has said nothing for too long, and nobody waits for it any more.
-    hangs: bool,
-}
-
-/// The number of a [`Look`], which ends with this.
-struct Looking {
-    git: GitProjects,
-    number: u64,
-}
-
-impl Drop for Looking {
-    fn drop(&mut self) {
-        self.git.known().looks.remove(&self.number);
-    }
 }
 
 impl GitProjects {
@@ -279,127 +242,14 @@ impl GitProjects {
         lock(&self.0)
     }
 
-    /// Look at these folders now, as [`Self::ask`] does.
+    /// Look at these folders now, as [`folder::ask`] does.
     fn read(&self, folders: Vec<String>) -> HashMap<String, Place> {
         let git = self.clone();
-        self.ask(folders, move |folder| {
+        folder::ask(folders, move |folder: &String| {
             let place = Place::look_at(folder);
-            git.known().places.insert(folder.into(), place.clone());
+            git.known().places.insert(folder.clone(), place.clone());
             place
         })
-    }
-
-    /// Ask the disk the same about each of these folders. One that does not answer is left
-    /// out, now and until it does, and holds up no other. Blocks, but not for ever: never
-    /// call this while you hold what others wait for, such as the store of notes.
-    fn ask<T: Send + 'static>(
-        &self,
-        mut folders: Vec<String>,
-        question: impl Fn(&str) -> T + Send + Sync + 'static,
-    ) -> HashMap<String, T> {
-        {
-            let known = self.known();
-            let hangs = |folder: &String| {
-                let mut looks = known.looks.values();
-                looks.any(|look| look.hangs && look.folder == *folder)
-            };
-            folders.retain(|folder| !hangs(folder));
-        }
-        let mut found = HashMap::new();
-        let question = Arc::new(question);
-        let mut open: HashSet<String> = folders.iter().cloned().collect();
-        let waiting = Arc::new(Mutex::new(VecDeque::from(folders)));
-        let (tell, told) = mpsc::channel();
-        let mut threads = 0;
-        let mut heard = Instant::now();
-        let mut help_at = heard;
-        while !open.is_empty() && heard.elapsed() < PATIENCE {
-            let now = Instant::now();
-            if now >= help_at {
-                help_at = now + PAUSE;
-                let more = lock(&waiting).len().min(threads.max(1));
-                let start = |_: &usize| self.start_asking(&waiting, &question, &tell);
-                let started = (0..more).take_while(start);
-                let started = started.count();
-                threads += started;
-                if started > 0 {
-                    heard = now;
-                }
-                if threads == 0 {
-                    break;
-                }
-            }
-            if let Ok((folder, answer)) =
-                told.recv_timeout(help_at.saturating_duration_since(Instant::now()))
-            {
-                open.remove(&folder);
-                found.insert(folder, answer);
-                heard = Instant::now();
-            }
-        }
-        // Nobody asks for these any more, should a thread come back.
-        lock(&waiting).clear();
-        for look in self.known().looks.values_mut() {
-            if open.contains(&look.folder) && !look.hangs {
-                look.hangs = true;
-                tracing::warn!(look.folder, "the disk with this folder does not answer");
-            }
-        }
-        found
-    }
-
-    /// [`Self::ask`] about one folder. None when its disk does not answer.
-    pub(crate) fn ask_one<T: Send + 'static>(
-        &self,
-        folder: &str,
-        question: impl Fn(&Path) -> T + Send + Sync + 'static,
-    ) -> Option<T> {
-        let question = move |folder: &str| question(Path::new(folder));
-        self.ask(vec![folder.into()], question).remove(folder)
-    }
-
-    /// Ask about one waiting folder after the other, on a new thread. False when there is
-    /// none to be had.
-    fn start_asking<T: Send + 'static>(
-        &self,
-        waiting: &Arc<Mutex<VecDeque<String>>>,
-        question: &Arc<impl Fn(&str) -> T + Send + Sync + 'static>,
-        tell: &mpsc::Sender<(String, T)>,
-    ) -> bool {
-        let (git, waiting, tell) = (self.clone(), waiting.clone(), tell.clone());
-        let question = question.clone();
-        let ask = move || loop {
-            let Some(folder) = lock(&waiting).pop_front() else {
-                return;
-            };
-            let answer = git.look(&folder, &*question);
-            let _ = tell.send((folder, answer));
-        };
-        let thread = thread::Builder::new().name("ocean-folders".into());
-        let started = thread.spawn(ask);
-        started
-            .inspect_err(|error| tracing::warn!(%error, "no thread to look at folders with"))
-            .is_ok()
-    }
-
-    fn look<T>(&self, folder: &str, question: impl Fn(&str) -> T) -> T {
-        let _looking = {
-            let mut known = self.known();
-            known.last_look += 1;
-            let number = known.last_look;
-            let look = Look {
-                folder: folder.into(),
-                hangs: false,
-            };
-            known.looks.insert(number, look);
-            Looking {
-                git: self.clone(),
-                number,
-            }
-        };
-        #[cfg(any(test, feature = "test-observe"))]
-        dead_disk::wait_for(folder);
-        question(folder)
     }
 
     /// The repositories of all folders that somebody asked about, also those that no
@@ -576,34 +426,8 @@ impl AgentRuntime {
         there.collect()
     }
 
-    /// Wait until the disk with the folder of a turn answers, whether the folder is there
-    /// or not. The rest of the turn reads there on async threads, and one that waits for a
-    /// dead disk is lost to the daemon. Clients hear why nothing happens.
-    pub(crate) async fn wait_for_folder(
-        &self,
-        folder: &str,
-        control: &PromptControl,
-    ) -> Result<(), AgentError> {
-        let cancel = control.cancel.clone().unwrap_or_default();
-        let (sink, begun) = (&control.event_sink, Instant::now());
-        let tell = announce_waiting(sink, &None, WaitPhase::Folder, begun, || None);
-        let mut tell = std::pin::pin!(tell);
-        loop {
-            let (git, named) = (self.git_projects.clone(), folder.to_owned());
-            let look = move || git.ask_one(&named, |folder| folder.exists());
-            if !matches!(tokio::task::spawn_blocking(look).await, Ok(None)) {
-                return Ok(());
-            }
-            tokio::select! {
-                () = cancel.cancelled() => return Err(AgentError::Cancelled),
-                () = tokio::time::sleep(LOOK_AGAIN) => {}
-                never = &mut tell => match never {},
-            }
-        }
-    }
-
     /// One of [`Self::folders`], and why it is missing.
-    pub fn folder(&self, named: &str) -> Result<Folder, FolderError> {
+    pub(crate) fn folder(&self, named: &str) -> Result<Folder, FolderError> {
         let place = self.git_projects.read(vec![named.into()]).remove(named);
         let place = place.ok_or(FolderError::NoAnswer)?;
         place.folder.ok_or(FolderError::NotFound)

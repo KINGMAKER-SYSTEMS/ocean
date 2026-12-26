@@ -4,12 +4,13 @@
 //! in `main.rs`. The skills and their ranking belong to `ocean-skills`; what a turn
 //! hears of them belongs to `ocean_agent::skills`.
 
-use std::env;
+use std::{collections::BTreeSet, env};
 
-use super::{skill_index, SkillConfigDir};
+use super::SkillConfigDir;
 use axum::{extract::State, Json};
-use ocean_longhouse::LonghouseMode;
-use serde_json::json;
+use ocean_agent::skills;
+use ocean_longhouse::{LonghouseMode, SkillIndex};
+use serde_json::{json, Value};
 
 /// Whether an agent is told of the skills that a prompt names. Yes, unless
 /// `OCEAN_LONGHOUSE_PREPARE` is `0`, `false`, `no` or `off`, or
@@ -172,8 +173,8 @@ impl From<ocean_longhouse::TurnPrep> for LonghouseInspectPrep {
 /// empty index, or an irrelevant prompt yields `ok: true` with an empty `prep` —
 /// it never errors, so consulting Longhouse can never block a would-be turn.
 ///
-/// The disk scan runs on a blocking thread (`spawn_blocking`) so the index walk
-/// never stalls the async scheduler; the cheap keyword ranking then runs inline.
+/// The disk scan runs on a thread that may wait ([`skills::choose`]). A project whose
+/// disk does not answer adds nothing, and `problems` says so.
 pub(super) async fn longhouse_prepare(
     State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
     Json(req): Json<LonghousePrepareRequest>,
@@ -186,27 +187,16 @@ pub(super) async fn longhouse_prepare(
     };
     let top_n = req.top_n;
 
-    // On a blocking thread, because it looks at the disk. A JoinError (the only way
-    // this can fail) collapses to an empty prep, never a 500.
-    let prep = tokio::task::spawn_blocking(move || {
-        let index = skill_index(&config_dir, brief.cwd.as_deref());
-        let skills_indexed = index.len();
+    let found = skills::choose(&config_dir, brief, move |index, brief| {
         let prep = match top_n {
-            Some(n) => index.prepare_top_n(&brief, n),
-            None => index.prepare(&brief),
+            Some(n) => index.prepare_top_n(brief, n),
+            None => index.prepare(brief),
         };
-        (prep, skills_indexed)
-    })
-    .await;
-
-    let (prep, skills_indexed) = prep.unwrap_or_else(|err| {
-        // spawn_blocking only errors if the closure panicked; the loader and
-        // ranker don't panic, but stay fail-open here regardless.
-        tracing::warn!(error = %err, "longhouse prepare task failed; returning empty prep");
-        (ocean_longhouse::TurnPrep::default(), 0)
+        (prep, index.len(), problems(index))
     });
+    let (prep, skills_indexed, problems) = found.await;
 
-    Json(json!({
+    let answer = json!({
         "ok": true,
         // Advisory contract: Longhouse only recommends. This endpoint executes
         // nothing and bypasses no permission gate.
@@ -215,7 +205,21 @@ pub(super) async fn longhouse_prepare(
         // "no library on disk" from "library present, nothing matched").
         "skills_indexed": skills_indexed,
         "prep": { "skills": prep.skills, "sops": [], "workflows": prep.workflows },
-    }))
+    });
+    with_problems(answer, problems)
+}
+
+/// Why skills are left out. Their paths are nobody's business here.
+fn problems(index: &SkillIndex) -> BTreeSet<String> {
+    let problems = index.diagnostics().iter();
+    problems.map(|problem| problem.diagnostic.clone()).collect()
+}
+
+fn with_problems(mut answer: Value, problems: BTreeSet<String>) -> Json<Value> {
+    if !problems.is_empty() {
+        answer["problems"] = json!(problems);
+    }
+    Json(answer)
 }
 
 /// `POST /v1/longhouse/inspect` — explain the exact deterministic selection that
@@ -237,20 +241,16 @@ pub(super) async fn longhouse_inspect(
 
     // The same skills and workflows as `/prepare`. Source paths remain internal and
     // are redacted from the response below.
-    let inspection = tokio::task::spawn_blocking(move || {
-        let index = skill_index(&config_dir, brief.cwd.as_deref());
-        match top_n {
-            Some(n) => index.inspect_top_n(&brief, n),
-            None => index.inspect(&brief),
-        }
-    })
-    .await
-    .unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "longhouse inspect task failed; returning empty inspection");
-        ocean_longhouse::TurnPrepInspection::default()
+    let found = skills::choose(&config_dir, brief, move |index, brief| {
+        let inspection = match top_n {
+            Some(n) => index.inspect_top_n(brief, n),
+            None => index.inspect(brief),
+        };
+        (inspection, problems(index))
     });
+    let (inspection, problems) = found.await;
 
-    Json(json!({
+    let answer = json!({
         "ok": true,
         "advisory": true,
         "consult_enabled": longhouse_prepare_enabled(),
@@ -269,15 +269,16 @@ pub(super) async fn longhouse_inspect(
             .map(LonghouseInspectWorkflowMatch::from)
             .collect::<Vec<_>>(),
         "prep": LonghouseInspectPrep::from(inspection.prep),
-    }))
+    });
+    with_problems(answer, problems)
 }
 
 // --- Workflow-brief endpoint: POST /v1/workflows/prepare (OCEAN-340) ----------
 //
 // Surfaces the OCEAN-338 WorkflowBrief loader's `workflows` field from
 // `TurnPrep` over HTTP as a thin, advisory, read-only, fail-open shell.
-// Mirrors `longhouse_prepare` exactly: same `spawn_blocking` pattern, same
-// fail-open JoinError collapse, same `advisory: true` wire contract.  Returns
+// Mirrors `longhouse_prepare` exactly, with the same `advisory: true` wire
+// contract.  Returns
 // `{ ok: true, advisory: true, workflows: [...WorkflowBrief] }`.  Until a
 // `docs/orchestrator/workflows/` dir exists in the cwd the array is empty —
 // that is the expected, correct behaviour.
@@ -291,12 +292,9 @@ pub(super) async fn longhouse_inspect(
 /// performs no local side effects, executes nothing, and touches no permission
 /// gate.  The `advisory: true` field makes that contract explicit on the wire.
 ///
-/// **Fail-open**: a missing `docs/orchestrator/workflows/` dir, a garbled
-/// loader, or a JoinError all collapse to `workflows: []` — never a 5xx —
-/// so consulting this endpoint can never block a would-be turn.
-///
-/// The disk scan runs on a blocking thread (`spawn_blocking`) so the workflow
-/// dir walk never stalls the async scheduler, matching `longhouse_prepare`.
+/// **Fail-open**: a missing `docs/orchestrator/workflows/` dir or a garbled
+/// loader collapses to `workflows: []` — never a 5xx — so consulting this
+/// endpoint can never block a would-be turn. `problems` as in `longhouse_prepare`.
 pub(super) async fn workflows_prepare(
     State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
     Json(req): Json<LonghousePrepareRequest>,
@@ -309,32 +307,21 @@ pub(super) async fn workflows_prepare(
     };
     let top_n = req.top_n;
 
-    // Scan the workflow dir on a blocking thread — same rationale as
-    // `longhouse_prepare`: filesystem I/O must not run on the async scheduler.
-    // A missing dir returns an empty index (fail-open), and a JoinError (the
-    // only way this can fail) collapses to workflows:[] — never a 500.
-    let workflows = tokio::task::spawn_blocking(move || {
-        let index = skill_index(&config_dir, brief.cwd.as_deref());
+    let found = skills::choose(&config_dir, brief, move |index, brief| {
         let prep = match top_n {
-            Some(n) => index.prepare_top_n(&brief, n),
-            None => index.prepare(&brief),
+            Some(n) => index.prepare_top_n(brief, n),
+            None => index.prepare(brief),
         };
-        prep.workflows
-    })
-    .await;
-
-    let workflows = workflows.unwrap_or_else(|err| {
-        // spawn_blocking only errors if the closure panicked; the loader
-        // doesn't panic, but stay fail-open here regardless.
-        tracing::warn!(error = %err, "workflows prepare task failed; returning empty list");
-        Vec::new()
+        (prep.workflows, problems(index))
     });
+    let (workflows, problems) = found.await;
 
-    Json(json!({
+    let answer = json!({
         "ok": true,
         // Advisory contract: Longhouse only recommends. This endpoint executes
         // nothing and bypasses no permission gate.
         "advisory": true,
         "workflows": workflows,
-    }))
+    });
+    with_problems(answer, problems)
 }

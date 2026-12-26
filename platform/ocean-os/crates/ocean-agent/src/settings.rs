@@ -29,8 +29,8 @@ use crate::{
     config::{
         AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
         DeleteGuardSection, GithubSection, McpSection, NativeCliSection, OffshoreSection,
-        ProjectCompatibility, ProjectMcpApproval, StorageSection, TitlesSection, VoiceSection,
-        VoiceSttConfig, VoiceTtsConfig, WallsSection, WebSearchConfig,
+        ProjectCompatibility, ProjectMcpApproval, ProjectRoots, StorageSection, TitlesSection,
+        VoiceSection, VoiceSttConfig, VoiceTtsConfig, WallsSection, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -290,8 +290,10 @@ impl<'d> Reader<'d> {
         let servers = self.occurrences(MCP_SERVER, ["name"]);
         let mcp = self.servers(&servers);
         let roots = self.occurrences(PROJECT_COMPATIBILITY, ["root"]);
+        let named = roots.keys().filter_map(|[root]| root.map(PathBuf::from));
+        let on_disk = ProjectRoots::look_at(named.filter(|root| root.is_absolute()).collect());
         let grants = self.list(PROJECT_COMPATIBILITY, |grant: &ProjectCompatibility| {
-            grant.validate()?;
+            grant.validate(&on_disk)?;
             ensure!(
                 roots.get(&[grant.root.to_str()]) == Some(&1),
                 "another entry has this `root`"
@@ -647,7 +649,7 @@ fn plain(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::StartingPack;
+    use crate::{config::StartingPack, dead_disk::DeadDisk};
 
     const GOOD: &str = r#"
 [[hooks.Stop]]
@@ -1032,6 +1034,40 @@ server = "typed"
         ] {
             assert_eq!(parsed(&text).refusal(), None, "{text}");
         }
+    }
+
+    /// Every turn reads them, also one whose folder is on another disk.
+    #[test]
+    fn trusted_projects_on_a_dead_disk_hold_up_nobody() {
+        let folders = Folders::new();
+        let disk = folders.0.path().canonicalize().unwrap().join("dead-trust");
+        let roots: Vec<_> = (0..6).map(|name| disk.join(name.to_string())).collect();
+        roots
+            .iter()
+            .for_each(|root| fs::create_dir_all(root).unwrap());
+        let grants: String = roots.iter().map(|root| grant(root)).collect();
+        let trusted = |settings: Settings| settings.config.project_compatibility.len();
+        assert_eq!(trusted(folders.start_with(&grants)), 6);
+
+        let disk = DeadDisk::with("/dead-trust");
+        let begun = std::time::Instant::now();
+        let settings = folders.start();
+        assert!(begun.elapsed().as_secs() < 9, "it waits once for all");
+        assert_eq!(settings.problems.len(), 6);
+        for problem in &settings.problems {
+            assert!(problem.to_string().contains("does not answer"), "{problem}");
+        }
+        assert_eq!(trusted(settings), 0);
+        let begun = std::time::Instant::now();
+        assert_eq!(trusted(folders.start()), 0);
+        assert!(begun.elapsed().as_secs() < 1, "nobody waits for it again");
+
+        drop(disk);
+        let is_back = || trusted(folders.start()) == 6;
+        while !is_back() && begun.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(is_back());
     }
 
     #[test]

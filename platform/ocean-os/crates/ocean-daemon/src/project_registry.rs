@@ -10,6 +10,7 @@ use axum::{
 use chrono::Utc;
 use ocean_agent::Folder;
 use ocean_core::{Project, ProjectConfig, ProjectId, ProjectResponse};
+use ocean_spawn::folder::{read_in, start_in};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -220,14 +221,19 @@ pub(super) async fn project_create(
 ) -> (StatusCode, Json<ProjectResponse>) {
     let now = Utc::now().timestamp_millis();
 
-    // Off the async threads: one that waits for a disk that does not answer is lost to
-    // the daemon.
-    let made = tokio::task::spawn_blocking(move || made_workspace(req.workspace_root)).await;
-    let workspace_root = match made.unwrap_or_else(|error| Err(error.to_string())) {
+    let named = expand_tilde(&req.workspace_root);
+    let made = read_in(std::path::Path::new(&named), move || {
+        made_workspace(req.workspace_root)
+    });
+    let made = made
+        .await
+        .map_err(|silent| (StatusCode::SERVICE_UNAVAILABLE, silent.to_string()));
+    let made = made.and_then(|made| made.map_err(|error| (StatusCode::BAD_REQUEST, error)));
+    let workspace_root = match made {
         Ok(root) => root,
-        Err(error) => {
+        Err((status, error)) => {
             return (
-                StatusCode::BAD_REQUEST,
+                status,
                 Json(ProjectResponse {
                     ok: false,
                     project: None,
@@ -361,15 +367,16 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut child = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    command
         .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = start_in(cwd, command, tokio::process::Command::spawn)
+        .await
         .map_err(|e| format!("git command failed to start: {e}"))?;
 
     let mut stdout = child.stdout.take().expect("git stdout is piped above");

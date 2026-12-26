@@ -680,7 +680,9 @@ invalid authority or ambient cookies return 403. Inspection remains read-only.
 Keep the key local: it never belongs in Room projections, logs or Bedrock.
 
 A supplied workspace root must resolve to a canonical directory at creation.
-Unbound Rooms refuse execution with `workspace_unavailable`. Scoped history,
+Unbound Rooms refuse execution with `workspace_unavailable`. While the disk with a
+folder does not answer, execution, the root and a grant of the folder are refused with
+`folder_does_not_answer`. Scoped history,
 contributed-folder list/read and Room memory retain their existing isolation;
 current authority is checked when operations start, including after lock waits.
 An already-running synchronous memory operation cannot be atomically revoked.
@@ -1321,7 +1323,7 @@ GET    /v1/sessions/{id}                  session detail / transcript: the whole
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence (409 busy); ?limit=N adds the newest messages with their tool calls as `window`, with &running=true also to the 409
 GET    /v1/sessions/{id}/changes          what each turn changed in the project, newest first
-POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed)
+POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed, 503 the disk does not answer)
 GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
 POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
                                           (403 once a room has used the session, 409 with nothing to hand over)

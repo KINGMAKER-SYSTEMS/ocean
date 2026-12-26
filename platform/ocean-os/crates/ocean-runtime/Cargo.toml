@@ -74,6 +74,7 @@ legacy-chromium = ["dep:ocean-browser", "ocean-browser/legacy-chromium"]
 test-support = []
 
 [dev-dependencies]
+ocean-spawn = { path = "../ocean-spawn", features = ["test-observe"] }
 tokio = { workspace = true, features = ["test-util"] }
 proptest = "1"
 tracing = { workspace = true }

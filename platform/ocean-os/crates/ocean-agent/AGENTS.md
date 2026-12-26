@@ -447,7 +447,8 @@ transcripts by session id.
   Room. The other way round, `confine` in `room_resources.rs` refuses a
   handover below a contributed folder, by its name. Only claims that the files bear out when it
   is written are kept, so one that fails when it is opened says that the code
-  has moved on. Verify `cargo test --locked -p ocean-agent --lib
+  has moved on. A claim can name a link to another disk: `keep_files` leaves out what does
+  not answer, when it is written and when it is opened. Verify `cargo test --locked -p ocean-agent --lib
   session_inspect` and `cargo test --locked -p ocean-agent --lib
   session::edits`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
@@ -526,7 +527,9 @@ transcripts by session id.
   `node_modules`, a nested repository and a folder outside Git bring nothing. Each
   line of a project's text is quoted with `> `. Names such as `lib.rs` or
   `src` match only with a folder that says which one is meant. A new tool that
-  names its file in `path` counts by itself; another one belongs in `used_by`.
+  names its file in `path` counts by itself; another one belongs in `used_by`. A file
+  can be on a dead disk, and its name stays in the history for good: ask about it with
+  `ask_about_files` (`Seen::on_disk`), and read only what answers.
   Verify with `cargo test --locked -p ocean-agent --lib folder_rules`.
 - OMP context comes from the context assembler and rules/config discovery
   mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
@@ -580,18 +583,32 @@ transcripts by session id.
   whole of it. `upsert_project` lets the chats below a newly registered folder keep the
   notes that they could use. `older` of `NoteProject` names the projects that an Ocean from
   before 2026-12-26 may have taken for the folder; it is found when a chat asks. A folder
-  can be on a disk that does not answer. So only `GitProjects::ask` asks about one, on a
-  thread of its own: what says nothing for 3 seconds is left out until it answers, and
-  those that wait behind it get more threads, so a dead disk takes nothing away from the
-  others. It still blocks for that long, so call it off the async threads, never at
-  the start of the daemon, and never while you hold the store of notes: all chats use that
-  one. What was not heard of is not gone. Whoever else wants to know
+  can be on a disk that does not answer. So nothing asks about one but `ocean_spawn::folder`:
+  `ask` and `ask_one` in code that blocks, `read_in` and `look_in_time` in async code, and
+  `start_in` for a program. Each question has a thread of its own and a limit, and
+  what hangs is known, so nobody waits for it again. `ask` leaves out what says nothing for
+  3 seconds and gives those behind it more threads, so a dead disk takes nothing away from
+  the others. A disk may need more to wake up, so whoever refuses or decides something for
+  want of an answer awaits `look_in_time` first, which gives it ten. Work in `read_in` that
+  hangs although the folder answers, as behind a link, does not begin there again. So work
+  that depends on more than the folder, such as a file or a chat, belongs in `read_about`,
+  which says on what: otherwise one file on another disk takes the folder away from
+  everybody. Await `reach` before you read a file that somebody names, and ask about many
+  files with `ask_about_files`, which loses one thread for a folder and not one for each, and
+  gives a disk its ten seconds to wake up, because a handover without a file stays so. Never
+  call one while you hold what others wait for, such as the store of
+  notes. The settings ask too, about all trusted projects at once (`ProjectRoots`), because
+  every turn reads them: one that says nothing counts again once it answers. What was not heard
+  of is not gone. Whoever else wants to know
   something about the folder of a chat or a project (whether it is there, its branch) asks
   `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
-  come back from a dead disk. A turn reads much there on async threads, so `dispatch_turn`
-  first waits in `wait_for_folder` until the disk answers: do nothing with the folder
-  before that. Clients hear it as `ProviderWaiting` with the phase `folder`, and a turn
-  can be stopped while it waits. `dead_disk::DeadDisk` plays one in a test. A
+  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A turn and its
+  hooks do much there on async threads, so both `prompt_inner`, before the hooks, and
+  `dispatch_turn`, before each try, wait in `folder_wait.rs` until the disk answers: do
+  nothing with the folder before that. Only after `ocean_spawn::folder::PATIENCE` is it told,
+  because a disk may have to wake up: clients hear `ProviderWaiting` with the phase `folder`
+  and then `over`, hooks hear that the turn is silent, `TurnSigns::waits_for_disk` says why,
+  and the turn can be stopped (`cargo test --locked -p ocean-agent --lib folder_wait`). A
   `ProjectIndex` is made for the folders that somebody asks about and does not look again.
   `delete_project` lets the chats of the folder keep all notes that they could use, when
   another project is registered for the same folder. Extension scope and the folder of a voice

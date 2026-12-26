@@ -13,8 +13,9 @@ use ocean_agent::Settings;
 use ocean_core::SessionKind;
 use ocean_hooks::{
     payload::{About, News, Outcome, Payload, Waiting},
-    HookCommand, HookEvent,
+    HookEvent,
 };
+use tokio::task::spawn_blocking;
 
 const MAX_TITLE: usize = 100;
 /// The arguments of a hook that shows an alert.
@@ -82,19 +83,19 @@ pub struct AskingChat {
 /// screen, so there is no call from the terminal when one hears of this question.
 /// `told` is `None` when the alert of a hook would appear on another computer than the
 /// one the person sits at.
-pub fn call_for_permission(
-    config_dir: &Path,
+pub async fn call_for_permission(
+    config_dir: PathBuf,
     title: &str,
     told: Option<AskingChat>,
 ) -> Option<Call> {
-    let config = Settings::load(config_dir).config;
-    let told = told.map(payload_for);
-    let speaks = |hook: &HookCommand| {
-        hook.args == HOOK_ARGS && told.as_ref().is_some_and(|told| hook.wants(told))
-    };
-    let hooks = config.hooks.commands_for(HookEvent::Notification);
-    if hooks.iter().any(speaks) {
-        return None;
+    let settings = spawn_blocking(move || Settings::load(&config_dir)).await;
+    let config = settings.ok()?.config;
+    if let Some(told) = told.map(payload_for) {
+        for hook in config.hooks.commands_for(HookEvent::Notification) {
+            if hook.args == HOOK_ARGS && hook.wants(&told).await {
+                return None;
+            }
+        }
     }
     let alerts = config.alerts?;
     let desktop = alerts.desktop.then(|| match one_line(title) {

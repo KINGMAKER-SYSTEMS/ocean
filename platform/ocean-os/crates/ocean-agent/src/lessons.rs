@@ -110,14 +110,13 @@ impl AgentRuntime {
             ..session.id.into()
         };
         // The disk of the job may not answer, so ask it before the store is taken.
-        let (texts, disk) = (lessons.clone(), self.git_projects.clone());
-        let look = move |root: &Path| -> Vec<_> {
-            let files = Files::of(root);
+        let texts = lessons.clone();
+        let look = move || -> Vec<_> {
+            let files = Files::of(Path::new(&root));
             texts.iter().map(|text| files.named_in(text)).collect()
         };
-        let files = tokio::task::spawn_blocking(move || disk.ask_one(&root, look)).await;
-        let files = files.ok().flatten();
-        let files = files.unwrap_or_else(|| vec![Vec::new(); lessons.len()]);
+        let files = tokio::task::spawn_blocking(look).await;
+        let files = files.unwrap_or_else(|_| vec![Vec::new(); lessons.len()]);
         let lessons = lessons.into_iter().zip(files).collect();
         let kept = store
             .with_store(move |store| store.keep_lessons(&reach, lessons, &source, unix_secs()));

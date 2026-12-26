@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ocean_core::private_files::is_private_path;
+use ocean_spawn::folder::read_in;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedMutexGuard};
 
@@ -107,15 +108,22 @@ impl UndoStore {
             })?;
         let place = String::from_utf8(place.stdout)
             .map_err(|_| UndoError::Failed("the folder's name is not valid text".into()))?;
-        let mut place = place.lines().map(|line| cwd.join(line).canonicalize());
-        let (Some(root), Some(common)) = (place.next(), place.next()) else {
-            return Err(UndoError::NoRepository);
-        };
-        let (root, common) = (root?, common?);
-        // A setting may put the project's files somewhere else.
-        if !cwd.canonicalize()?.starts_with(&root) {
-            return Err(UndoError::NoRepository);
-        }
+        let at = cwd.to_owned();
+        let read = read_in(cwd, move || {
+            let mut place = place.lines().map(|line| at.join(line).canonicalize());
+            let (Some(root), Some(common)) = (place.next(), place.next()) else {
+                return Err(UndoError::NoRepository);
+            };
+            let (root, common) = (root?, common?);
+            // A setting may put the project's files somewhere else.
+            if !at.canonicalize()?.starts_with(&root) {
+                return Err(UndoError::NoRepository);
+            }
+            let ignores_case = root.join(".GIT").symlink_metadata().is_ok();
+            let ignored = std::fs::read(common.join("info/exclude")).unwrap_or_default();
+            Ok((root, common, ignores_case, ignored))
+        });
+        let (root, common, ignores_case, ignored) = read.await??;
 
         let home = &self.program.home;
         if home.starts_with(&root) {
@@ -138,7 +146,6 @@ impl UndoStore {
         let user_list = git().args(["config", "--type=path", "--get", "core.excludesFile"]);
         let tracked = git().args(["ls-files", "-z", "-c", "-i", "--exclude-standard"]);
         let (user_list, tracked) = tokio::join!(user_list.line(), tracked.run());
-        let ignores_case = root.join(".GIT").symlink_metadata().is_ok();
         let mut settings = vec![
             "core.precomposeUnicode=false".to_string(),
             format!("core.ignoreCase={ignores_case}"),
@@ -171,7 +178,7 @@ impl UndoStore {
             index: folder.join("index"),
             settings,
             ignores_case,
-            ignored: std::fs::read(common.join("info/exclude")).unwrap_or_default(),
+            ignored,
             tracked: tracked.collect(),
             private: private.collect(),
             private_folders,
