@@ -495,8 +495,9 @@ async fn a_message_that_cannot_be_sent_does_not_end_the_connection() {
 
 /// Closing a room ends its connection, and the next start does not bring it back.
 #[tokio::test]
-async fn a_closed_room_is_left_alone_at_the_start() {
-    let studio = Studio::offline(&Relay::new(vec![])).await;
+async fn a_closed_room_is_left_alone() {
+    let relay = Relay::new(vec![]);
+    let studio = Studio::offline(&relay).await;
     studio
         .rooms
         .write(|store| store.close(&studio.key))
@@ -509,6 +510,15 @@ async fn a_closed_room_is_left_alone_at_the_start() {
         assert!(supervisor.inner.slots.lock().await.is_empty());
         assert!(supervisor.rooms_behind().is_empty());
     }
+
+    // Closed just before its connection starts.
+    studio.supervisor.start_room(studio.key.clone()).await;
+    let slot = studio.supervisor.slot_for(&studio.key).await;
+    let running = slot.state.lock().await.take().unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(60), running.join).await;
+    ended.expect("the task of a closed room ends").unwrap();
+    assert_eq!(relay.connections.load(Ordering::Acquire), 0);
+    assert!(studio.supervisor.rooms_behind().is_empty());
     studio.end().await;
 }
 

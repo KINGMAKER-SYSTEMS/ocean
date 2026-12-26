@@ -2317,7 +2317,7 @@ async fn patch_operator_name(
 }
 
 /// Send one rename for a credential, then settle the pending record and, on
-/// success, the local federated roster of every room on that credential.
+/// success, the local federated roster of every open room on that credential.
 async fn rename_credential(
     inner: &Arc<SupervisorInner>,
     client: &FederationClient,
@@ -2372,7 +2372,7 @@ async fn retry_pending_rename(
     }
 }
 
-/// Mirror an accepted rename into the stored roster of every room on this
+/// Mirror an accepted rename into the stored roster of every open room on this
 /// credential so the snapshot shows it before the next roster refresh. The
 /// read-modify-write holds one store lock; presence is left untouched.
 fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name: &str) {
@@ -2441,14 +2441,15 @@ async fn run_room(
         };
         let credential = inner.rooms.read(|store| {
             let credential = store.room_credential(key)?;
-            let state = store.room_access(key)?.state;
-            Ok::<_, ocean_store::RoomStoreError>((credential, state))
+            let goes_on =
+                store.is_open(key)? && store.room_access(key)?.state != RoomAccessState::Revoked;
+            Ok::<_, ocean_store::RoomStoreError>(credential.filter(|_| goes_on))
         });
         let began = Instant::now();
         let report = match credential {
             Err(_) => EpochReport::failed(Trouble::LocalDatabase),
-            Ok((None, _)) | Ok((_, RoomAccessState::Revoked)) => return,
-            Ok((Some(credential), _)) => {
+            Ok(None) => return,
+            Ok(Some(credential)) => {
                 let report = run_epoch(
                     inner.clone(),
                     client,
