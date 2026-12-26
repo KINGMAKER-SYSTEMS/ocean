@@ -60,8 +60,10 @@ pub struct Played {
 pub fn can_play(chat: &RecordedChat) -> bool {
     let mut env = ProviderEnv::from_process();
     env.vars.insert("OCEAN_MODEL".into(), chat.route.clone());
-    let selection = resolve_model_selection(&env);
-    selection.is_ok_and(|selection| Model::from_selection(&selection).api != "native-cli")
+    resolve_model_selection(&env).is_ok_and(|selection| {
+        let model = Model::from_selection(&selection);
+        ocean_protocol::request_body(&model, &Context::default(), &Default::default()).is_ok()
+    })
 }
 
 /// Play `chat` in `folder`, which is empty and holds nothing but what this writes.
@@ -236,17 +238,22 @@ impl State {
         let lists = ["messages", "input", "contents"];
         let list = lists.into_iter().find(|name| body.get(name).is_some());
         let messages = list.and_then(|name| body[name].as_array_mut());
+        let mut said = 0;
+        let messages = messages.into_iter().flatten().map(|message| {
+            said += message.to_string().len();
+            unmarked(message)
+        });
         let sent = Sent {
             head: json!([context.system_prompt, context.tools]).to_string(),
-            messages: messages.into_iter().flatten().map(unmarked).collect(),
+            messages: messages.collect(),
         };
         let reused = match &self.before {
             Some(before) if before.head == sent.head => {
                 let pairs = before.messages.iter().zip(&sent.messages);
                 let same = pairs.take_while(|(old, new)| old == new).count();
-                let new = &sent.messages[same..];
-                // Each has a comma before it.
-                bytes.saturating_sub(new.iter().map(|message| message.len() + 1).sum())
+                let again: usize = sent.messages[..same].iter().map(String::len).sum();
+                // Each new message has a comma before it.
+                (bytes - said + again).saturating_sub(sent.messages.len() - same)
             }
             _ => 0,
         };
