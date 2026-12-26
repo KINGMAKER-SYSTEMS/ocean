@@ -28,6 +28,9 @@ All four Kingmaker maintainers work from this repository.
 - Automatic Actions test, lint and check every package a pull request can affect, in jobs that run side by side; the required checks `Build Ocean` and `Build Surface` judge them. The owner's plan of 2026-12-22 replaced the older rule against separate test, lint and audit jobs. Permissions stay read-only and every job is bounded.
 - Build Ocean daemon, TUI, CLI, ACP, MCP and their dependencies; Surface builds its real web bundle, proxy, Tauri shell, and editor extension. Release packaging keeps release profiles.
 - While you work, run targeted checks for the actual change; the pull request runs the rest. MSRV and compatibility matrices stay local.
+- A new tool has to show that it is used. It gets a row in `platform/ocean-os/docs/new-tools.toml` with the day it came, the clients that are offered it from the first request on, and the fewest uses a week that make it worth its place. The weekly count (`ops/ocean_week.py`) says how often it was used. After two weeks below that number change its description or its place, once. After four weeks remove it.
+- The longest files only get shorter. `platform/ocean-os/docs/file-size-limits.txt` says how many lines each may have, and its numbers may only fall. Put new code into a file of its own; when a file there needs a line, take one out of it.
+- A pull request that only adds tests names the bug that they reproduce. Without one it is closed.
 - Keep UI minimal: no emoji, sparkle icons, marketing copy, redundant controls, or instructional labels compensating for unclear interaction.
 - Preserve dirty checkouts. Do not archive or delete personal source repositories as part of this migration.
 

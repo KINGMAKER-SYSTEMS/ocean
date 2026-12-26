@@ -1356,6 +1356,8 @@ def compare_scores(args):
     old, new = score.read_score(args.old), score.read_score(args.new)
     worse, unknown = score.compare(old, new, score.read_accepted())
     print(f"Before {score.in_words(old)}\nNow {score.in_words(new)}")
+    if "recordings" in old:
+        print(f"\n{score.in_a_table(old, new)}\n")
     for line in worse + unknown:
         print(f"- {line}")
     code, verdict = (1, "Worse.") if worse else (2, "No verdict.") if unknown else (0, "Not worse.")

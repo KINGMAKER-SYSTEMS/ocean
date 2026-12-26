@@ -12,13 +12,22 @@ default = []
 # Observation-only test seam for dependent crates. A `cfg(test)` item in this
 # crate is not compiled when a dependent crate builds its own tests, so
 # `PromptControl::room_reader_tool_names` and `AgentRuntime::session_file_reads`
-# are gated here instead and enabled solely from dev-dependencies (never by a
-# production build).
+# are gated here instead and enabled solely from dev-dependencies and for
+# `ocean-turn-replay` (never by a production build).
 test-observe = ["ocean-spawn/test-observe"]
 # Legacy chromiumoxide/CDP browser backend. Default-off: without it the 19
 # `browser_*` tools keep their schemas but return `browser_host_unavailable`,
 # and no chromiumoxide enters the build graph.
 legacy-chromium = ["ocean-runtime/legacy-chromium"]
+
+# Not in a release: only `test-observe` lets something else answer for the model.
+[[bin]]
+name = "ocean-turn-replay"
+required-features = ["test-observe"]
+
+[[test]]
+name = "turn_replay"
+required-features = ["test-observe"]
 
 [dependencies]
 anyhow.workspace = true
@@ -68,6 +77,8 @@ rusqlite.workspace = true
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
+# Itself with the seam, so that its own tests build the replay too.
+ocean-agent = { path = ".", features = ["test-observe"] }
 ocean-hashline = { path = "../ocean-hashline" }
 ocean-spawn = { path = "../ocean-spawn", features = ["test-observe"] }
 tracing-subscriber.workspace = true

@@ -20,7 +20,8 @@ use axum::{
 };
 use chrono::{DateTime, TimeZone, Utc};
 use ocean_agent::{
-    skills, AgentRuntime, PromptControl, SessionOperationLease, SessionWindow, TurnProvenance,
+    harness_profile, skills, AgentRuntime, PromptControl, SessionOperationLease, SessionWindow,
+    TurnProvenance,
 };
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
@@ -84,10 +85,6 @@ use ocean_agent_sdk::{AgentRole, Federation};
 /// a boot-time readiness summary. Called once at the top of `main`.
 mod startup;
 
-/// W0 — effective per-surface harness gates. Resolves only the behavior this
-/// seam currently controls (hashline edits and artifact spill); global/unwired
-/// capabilities are intentionally not advertised here.
-mod harness_profile;
 // Work that a chat gives to helpers (sessions of their own), and their results.
 mod helpers;
 // What a helper asks whoever gave it the task, and the answer.
@@ -1486,7 +1483,7 @@ async fn run() -> anyhow::Result<()> {
     let observatory_store = observatory_services.store_handle();
 
     if let Some(store) = observatory_store.as_ref() {
-        observatory_adapter.begin_boot(store, env!("CARGO_PKG_VERSION"));
+        observatory_adapter.begin_boot(store, &build_name());
 
         let (_replay, observatory_rx) = agent_event_bus.subscribe_with_full_replay();
         tokio::spawn(observatory_adapter::run_durability_pump(
@@ -2675,6 +2672,12 @@ fn release_version() -> Option<&'static str> {
         "" => None,
         version => Some(version),
     }
+}
+
+/// What `observatory.db` calls this build, so that each day has the version that wrote it.
+fn build_name() -> String {
+    let version = release_version().unwrap_or(env!("CARGO_PKG_VERSION"));
+    format!("{version}+{}", short_revision())
 }
 
 /// `GET /health` wire payload: the shared [`HealthResponse`] flattened together
@@ -11274,6 +11277,8 @@ mod tests {
         assert!(!super::version_requested(args(&["--versions"])));
         assert!(!super::version_requested(args(&["serve", "--version"])));
         assert!(super::version_line().starts_with("ocean-daemon "));
+        // Two builds of one release are not the same Ocean.
+        assert!(super::build_name().ends_with(&format!("+{}", super::short_revision())));
     }
 
     use super::calls::{call_room_token_allowed, resolve_publish_grant, PUBLISH_TOKEN_ENV};

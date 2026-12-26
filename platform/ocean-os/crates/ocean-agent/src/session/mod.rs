@@ -13,6 +13,8 @@ mod goal;
 mod index;
 mod native_steps;
 mod notices;
+#[cfg(any(test, feature = "test-observe"))]
+pub(crate) mod recorded;
 mod saved_job;
 mod search;
 mod undone;
@@ -24,7 +26,7 @@ pub use edits::{FileEdits, SessionWork};
 pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 pub(crate) use index::SessionIndex;
 pub use index::{BadEnding, SessionOverview};
-pub use saved_job::SavedJob;
+pub use saved_job::{session_files, SavedJob};
 pub(crate) use undone::undone_files_in;
 pub(crate) use unsaved::{Unsaved, UnsavedTurn};
 pub(crate) use window::session_window;

@@ -1,6 +1,7 @@
 """What a build of the daemon scores on the old faults, and whether a later build is worse.
 
-`ocean_eval.py score` and `ocean_eval.py compare` run this.
+`ocean_eval.py score` and `ocean_eval.py compare` run this. `compare` also reads two results
+of `ocean-turn-replay`, which have the same format and say more about each request.
 """
 
 import hashlib
@@ -20,6 +21,10 @@ AT_ONCE = 4
 SECONDS = 100
 # How much more a case may take before it counts as worse, in percent.
 GROWTH = 10
+# What the replay counts of the requests of recorded chats.
+COUNTS = {"rounds": "requests", "bytes": "bytes", "definitions": "of them tool definitions",
+          "results": "of them tool results", "reused": "of them like the start of the request before",
+          "not_called": "calls of tools that the build does not have"}
 
 
 def play_all(runner, daemon, suite, folder):
@@ -97,7 +102,8 @@ def measure(runner, daemon, suite=FIXES):
 
 
 def in_words(score):
-    return (f"{score['revision']}: {score['passed']} of {len(score['cases'])} old faults stay away, "
+    what = "recorded chats play to their end" if "recordings" in score else "old faults stay away"
+    return (f"{score['revision']}: {score['passed']} of {len(score['cases'])} {what}, "
             f"{score['rounds']} requests, {score['bytes']:,} bytes")
 
 
@@ -121,8 +127,26 @@ def read_accepted():
     return lines
 
 
+def in_a_table(old, new):
+    """The sums of the recorded chats and of the jobs that both builds played to their end."""
+    lines = []
+    for kind in ("chat", "job"):
+        names = [name for name, case in old["cases"].items() if name.startswith(f"{kind}-")
+                 and case["status"] == new["cases"].get(name, {}).get("status") == "passed"]
+        if not names:
+            continue
+        lines += ["", f"| {len(names)} {kind}s | before | now | |", "|---|---:|---:|---:|"]
+        for count, words in COUNTS.items():
+            before, now = (sum(score["cases"][name][count] for name in names) for score in (old, new))
+            change = f"{100 * (now - before) / before:+.1f}%" if before else ""
+            lines.append(f"| {words} | {before:,} | {now:,} | {change} |")
+    return "\n".join(lines[1:])
+
+
 def compare(old, new, accepted):
     """What is worse in `new` and nobody wanted, and what cannot be compared, one sentence each."""
+    if old.get("recordings") != new.get("recordings"):
+        raise ValueError("the two are not about the same cases")
     accepted = [line for line in accepted if line["since"] == old["revision"]]
 
     def allowed(what, case, otherwise):
@@ -142,7 +166,12 @@ def compare(old, new, accepted):
             if not allowed("lost", case, False):
                 worse.append(f"{case} passed before, now {now['status']}: {now['error']}")
             continue
-        for what, name in (("rounds", "requests"), ("bytes", "bytes")):
-            if now[what] * 100 > before[what] * (100 + allowed(what, case, GROWTH)):
-                worse.append(f"{case} takes {now[what]:,} {name}, before {before[what]:,}.")
+        sizes = [(what, name, before[what], now[what]) for what, name in (("rounds", "requests"), ("bytes", "bytes"))]
+        if "reused" in before:
+            # A request that is as long as before can cost ten times as much.
+            sizes.append(("bytes", "bytes that no cache can have",
+                          before["bytes"] - before["reused"], now["bytes"] - now["reused"]))
+        for what, name, was, takes in sizes:
+            if takes * 100 > was * (100 + allowed(what, case, GROWTH)):
+                worse.append(f"{case} takes {takes:,} {name}, before {was:,}.")
     return worse, unknown

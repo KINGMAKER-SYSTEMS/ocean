@@ -44,6 +44,28 @@ impl SavedJob {
     }
 }
 
+/// The session files in `folder` and in the folders right below it.
+pub fn session_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut add = |path: PathBuf| {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            files.push(path);
+        }
+    };
+    for entry in folder.read_dir()? {
+        let path = entry?.path();
+        match path.read_dir() {
+            Ok(below) => below.flatten().for_each(|entry| add(entry.path())),
+            Err(_) => add(path),
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,12 @@
+# The files in which most changes meet, and how many lines each may have. A number may
+# only fall: new code goes into a file of its own, and a change that makes one of these
+# shorter lowers its number to what `cargo xtask docs-check` prints. The check fails when
+# a file is longer than its number, and when a number is higher than on main.
+# A line leaves only together with its file.
+
+crates/ocean-agent/src/lib.rs 15675
+crates/ocean-daemon/src/main.rs 39524
+crates/ocean-daemon/src/persistent_rooms.rs 16263
+crates/ocean-store/src/lib.rs 22627
+crates/ocean-tui/src/shell/app.rs 17076
+crates/ocean-tui/src/shell/components/chat.rs 13748

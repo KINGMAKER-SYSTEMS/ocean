@@ -325,7 +325,7 @@ fn request_session_id(options: &StreamOptions) -> String {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
-fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
+pub(crate) fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
     // OCEAN-165: do NOT set `parallel_tool_calls`. The Codex backend speaks the
     // OpenAI Responses API, which accepts this param and defaults it to `true`
     // (parallel tool calls allowed) when omitted. Hardcoding `false` forced every

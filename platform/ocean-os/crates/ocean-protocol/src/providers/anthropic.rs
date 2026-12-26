@@ -478,7 +478,7 @@ fn cache_control() -> Value {
     json!({"type": EPHEMERAL})
 }
 
-fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
+pub(crate) fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
     let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
 
     let mut body = json!({

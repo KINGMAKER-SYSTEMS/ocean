@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::file_sizes;
 use crate::ignored_tests;
 use crate::paths::workspace_root;
 
@@ -15,15 +16,36 @@ pub struct CheckStats {
     pub markdown_files: usize,
     pub local_links: usize,
     pub ignored_tests: usize,
+    /// Files with a number in [`file_sizes::LIST`] that can fall, and to what.
+    pub shorter_files: Vec<String>,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    if !args.is_empty() {
-        eprintln!("docs-check: no arguments are supported");
-        return ExitCode::FAILURE;
-    }
-    match check_repo(&workspace_root()) {
+    let root = workspace_root();
+    let sizes_before = match args {
+        // A copy of the files alone has no origin/main.
+        [] => file_sizes::list_on(&root, "origin/main").or_else(|error| {
+            println!(
+                "docs-check: {} was not compared with origin/main: {error}",
+                file_sizes::LIST
+            );
+            Ok(String::new())
+        }),
+        [flag, main] if flag == "--main" => file_sizes::list_on(&root, main),
+        _ => Err("expected nothing or --main <commit>".into()),
+    };
+    let sizes_before = match sizes_before {
+        Ok(list) => list,
+        Err(error) => {
+            eprintln!("docs-check: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match check_repo(&root, &sizes_before) {
         Ok(stats) => {
+            for file in &stats.shorter_files {
+                println!("docs-check: {} can now say: {file}", file_sizes::LIST);
+            }
             println!(
                 "docs-check: PASS ({} packages, {} active Markdown files, {} local links, {} ignored tests)",
                 stats.packages, stats.markdown_files, stats.local_links, stats.ignored_tests
@@ -40,7 +62,8 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-pub fn check_repo(root: &Path) -> Result<CheckStats, Vec<String>> {
+/// `sizes_before` is [`file_sizes::LIST`] on the main branch.
+pub fn check_repo(root: &Path, sizes_before: &str) -> Result<CheckStats, Vec<String>> {
     let mut errors = Vec::new();
     let cargo = read(&root.join("Cargo.toml"), &mut errors);
     let members = parse_array(&cargo, "members");
@@ -88,6 +111,13 @@ pub fn check_repo(root: &Path) -> Result<CheckStats, Vec<String>> {
     let list = read(&root.join(ignored_tests::LIST), &mut errors);
     ignored_tests::check(&list, &ignored, &mut errors);
 
+    let list = read(&root.join(file_sizes::LIST), &mut errors);
+    let lines_of = |path: &str| {
+        let text = fs::read_to_string(root.join(path)).ok()?;
+        Some(text.lines().count())
+    };
+    let shorter_files = file_sizes::check(&list, sizes_before, lines_of, &mut errors);
+
     let mut markdown = Vec::new();
     collect_files(root, root, "md", &mut markdown, &mut errors);
     markdown.retain(|path| !path.ends_with("events.md"));
@@ -128,6 +158,7 @@ pub fn check_repo(root: &Path) -> Result<CheckStats, Vec<String>> {
         markdown_files: markdown.len(),
         local_links,
         ignored_tests: ignored.len(),
+        shorter_files,
     };
     if errors.is_empty() {
         Ok(stats)
@@ -576,22 +607,25 @@ rust-version = "1.88"
             "crates/alpha/src/lib.rs::on_a_real_screen Needs a screen.\n",
         )
         .expect("write ignored tests");
+        fs::write(root.join(file_sizes::LIST), "crates/alpha/src/lib.rs 4\n")
+            .expect("write file sizes");
         root
     }
 
     #[test]
     fn repository_check_accepts_consistent_fixture() {
         let root = sample_repo("pass");
-        let stats = check_repo(&root).expect("consistent fixture should pass");
+        let stats = check_repo(&root, "").expect("consistent fixture should pass");
         assert_eq!(stats.packages, 1);
         assert_eq!(stats.markdown_files, 3);
         assert_eq!(stats.local_links, 2);
         assert_eq!(stats.ignored_tests, 1);
+        assert_eq!(stats.shorter_files, ["crates/alpha/src/lib.rs 3"]);
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]
-    fn repository_check_reports_index_link_archive_and_ignored_test_drift() {
+    fn repository_check_reports_what_does_not_fit_the_code() {
         let root = sample_repo("fail");
         fs::write(
             root.join("crates/AGENTS.md"),
@@ -605,13 +639,20 @@ rust-version = "1.88"
         .expect("replace guide");
         fs::write(root.join(ignored_tests::LIST), "").expect("empty the ignored tests");
 
-        let errors = check_repo(&root).expect_err("drift must fail").join("\n");
+        fs::write(root.join(file_sizes::LIST), "crates/alpha/src/lib.rs 2\n")
+            .expect("allow too few lines");
+
+        let errors = check_repo(&root, "crates/alpha/src/lib.rs 1\n")
+            .expect_err("drift must fail")
+            .join("\n");
         assert!(errors.contains("workspace package index missing: alpha"));
         assert!(errors.contains("workspace package index has unknown entries: beta"));
         assert!(errors.contains("broken local link `missing.md`"));
         assert!(errors.contains("links into opt-in .agentarchive"));
         assert!(errors
             .contains("docs/ignored-tests.txt missing: crates/alpha/src/lib.rs::on_a_real_screen"));
+        assert!(errors.contains("crates/alpha/src/lib.rs has 3 lines and may have 2"));
+        assert!(errors.contains("a number may only fall"));
         fs::remove_dir_all(root).expect("remove fixture");
     }
 }
