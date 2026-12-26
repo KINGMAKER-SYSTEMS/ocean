@@ -31,10 +31,10 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use ocean_runtime::{capability::SharedTool, AgentTool, AgentToolResult, Concurrency};
+use ocean_spawn::folder::read_in;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,8 +48,8 @@ pub const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Enough room for the largest UTF-8 scalar, ensuring forward progress.
 pub const MIN_READ_CHUNK_BYTES: usize = 4;
 pub const MAX_READ_CHUNK_BYTES: usize = 512 * 1024;
-/// Decision 8: bounded file operation deadline.
-pub const OPERATION_DEADLINE: Duration = Duration::from_secs(30);
+/// The disk of the folder said nothing. No operation waits longer than [`read_in`] does.
+pub const FOLDER_DOES_NOT_ANSWER: &str = "folder_does_not_answer";
 const MAX_ENTRY_NAME_CHARS: usize = 255;
 
 /// Admission evidence for the resource handle. Identical to the history
@@ -610,16 +610,9 @@ impl AgentTool for RoomListTool {
         fact.grant_generation = Some(resolved.grant_generation);
         let root = resolved.local_root.clone();
         let relative = args.path.clone();
-        let listing = tokio::time::timeout(
-            OPERATION_DEADLINE,
-            tokio::task::spawn_blocking(move || list_dir(&root, &relative)),
-        )
-        .await;
-        let outcome = match listing {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(("list_failed", None)),
-            Err(_) => Err(("deadline_exceeded", None)),
-        };
+        let listing = read_in(&resolved.local_root, move || list_dir(&root, &relative));
+        let outcome = listing.await;
+        let outcome = outcome.unwrap_or(Err((FOLDER_DOES_NOT_ANSWER, None)));
         match outcome {
             Ok((entries, truncated)) => {
                 fact.entries = entries.len() as u64;
@@ -789,16 +782,11 @@ impl AgentTool for RoomReadTool {
         let root = resolved.local_root.clone();
         let relative = args.path.clone();
         let offset = args.offset.unwrap_or(0);
-        let read = tokio::time::timeout(
-            OPERATION_DEADLINE,
-            tokio::task::spawn_blocking(move || read_chunk(&root, &relative, offset, max_bytes)),
-        )
-        .await;
-        let outcome = match read {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(("read_failed", None)),
-            Err(_) => Err(("deadline_exceeded", None)),
-        };
+        let read = read_in(&resolved.local_root, move || {
+            read_chunk(&root, &relative, offset, max_bytes)
+        });
+        let outcome = read.await;
+        let outcome = outcome.unwrap_or(Err((FOLDER_DOES_NOT_ANSWER, None)));
         match outcome {
             Ok(chunk) => {
                 fact.bytes = chunk.bytes.len() as u64;

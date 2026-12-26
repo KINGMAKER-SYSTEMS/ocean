@@ -30,13 +30,22 @@ impl Copies {
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<PathBuf>> {
         let now = Utc::now();
-        // Without a look at the disk, which may be asleep or gone again.
-        let last = fs::read_to_string(self.root.join(LAST_TAR)).unwrap_or_default();
-        if last == tar_of(folder, now).to_string_lossy() {
+        if self.has_day(folder, now) {
             return Ok(None);
         }
         on_another_disk(folder, &self.root)?;
         self.write_day(folder, now, stop)
+    }
+
+    /// Whether `folder` still has to get the file of this day. It does not look at the
+    /// disk, which may be asleep or gone again.
+    pub fn has_work_for(&self, folder: &Path) -> bool {
+        !self.has_day(folder, Utc::now())
+    }
+
+    fn has_day(&self, folder: &Path, now: DateTime<Utc>) -> bool {
+        let last = fs::read_to_string(self.root.join(LAST_TAR)).unwrap_or_default();
+        last == tar_of(folder, now).to_string_lossy()
     }
 
     pub(super) fn write_day(

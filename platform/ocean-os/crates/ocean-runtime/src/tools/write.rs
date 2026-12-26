@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::progress::ToolProgress;
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::read::SharedSnapshots;
 use crate::tools::resource_uri::refuse_mutation;
 use crate::tools::save::{save_all, with_notes, Found};
@@ -46,6 +46,9 @@ impl WriteTool {
 
 #[async_trait]
 impl AgentTool for WriteTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(self.cwd.as_deref(), args["path"].as_str())
+    }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)
     }

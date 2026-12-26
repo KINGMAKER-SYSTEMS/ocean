@@ -310,6 +310,29 @@ async fn a_long_list_of_chats_is_answered_without_opening_one() {
     assert!(took < Duration::from_millis(500), "{took:?}");
 }
 
+#[test]
+fn a_silent_turn_says_what_it_waits_for() {
+    let says = |tool: Option<&str>, waits_for_disk| {
+        let turn = Turn {
+            chat: None,
+            id: RequestId::new_v4(),
+            title: String::new(),
+            folder: None,
+        };
+        let signs = TurnSigns {
+            last_heard_ms: 1,
+            tool: tool.map(str::to_owned),
+            question: None,
+            waits_for_disk,
+            silent: true,
+        };
+        silence(turn, &signs, false).unwrap().text
+    };
+    assert!(says(None, false).starts_with("Nothing came from it"));
+    assert!(says(Some("bash"), false).starts_with("`bash` is still at work"));
+    assert!(says(None, true).starts_with("The disk with its folder does not answer."));
+}
+
 /// Nobody wrote it, so whoever finds it here has to know where it comes from.
 #[tokio::test]
 async fn a_turn_that_ocean_started_says_so() {
@@ -391,6 +414,7 @@ async fn a_woken_chat_that_waits_is_one_entry_and_a_helper_needs_nobody() {
         last_heard_ms: 1,
         tool: None,
         question: None,
+        waits_for_disk: false,
         silent: true,
     };
     let of_nobody = || Turn {

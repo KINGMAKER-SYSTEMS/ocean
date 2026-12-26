@@ -25,7 +25,9 @@ const MOST_READERS: usize = 16;
 const SLOW: Duration = Duration::from_millis(100);
 
 /// Every clone uses the same database. Closures are synchronous, so nobody holds it
-/// across an `.await`; a call from inside a closure can wait for itself forever.
+/// across an `.await`; a call from inside a closure can wait for itself forever. No closure
+/// looks at a folder either: one whose disk does not answer would keep the writer or a
+/// reader for ever, and all rooms with it. Read which folder it is, and look outside.
 ///
 /// Both calls may wait or take long. On the daemon's runtime the other tasks of the
 /// thread go on meanwhile on another one.

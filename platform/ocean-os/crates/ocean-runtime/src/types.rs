@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -340,6 +341,12 @@ pub trait AgentTool: Send + Sync + Any {
     fn writes_files_for(&self, _args: &Value) -> bool {
         self.writes_files()
     }
+    /// The folder of this computer in which a call works, and then the files and folders that
+    /// it names. The loop asks their disks first, and one that does not answer ends the call
+    /// with a word on it.
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        Vec::new()
+    }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         default_tool_timeout()
@@ -679,23 +686,31 @@ impl RetryScope {
     }
 }
 
-/// What a local-route turn is waiting on, for [`AgentEvent::ProviderWaiting`].
+/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first and
+/// the last are about a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitPhase {
+    /// The disk with the folder of the turn does not answer. [`Self::Over`] follows when it
+    /// does.
+    Folder,
     /// Loading an idle model, before the request can be fitted to its window.
     Load,
     /// Queued at the local model gate for a free slot.
     Gate,
     /// Admitted and sent, waiting for the model's first token.
     FirstToken,
+    /// Nothing any more, although the model has not said anything yet.
+    Over,
 }
 
 impl WaitPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Folder => "folder",
             Self::Load => "load",
             Self::Gate => "gate",
             Self::FirstToken => "first_token",
+            Self::Over => "over",
         }
     }
 }
@@ -848,9 +863,9 @@ pub enum AgentEvent {
         reason: String,
         scope: RetryScope,
     },
-    /// A local-route turn is waiting at the gate or for its first token. Sent
-    /// when the wait starts and again on an interval while it lasts. Transient
-    /// status: never written to the durable session log.
+    /// A turn is waiting for its folder, or on a local route at the gate or for its
+    /// first token. Sent when the wait starts and again on an interval while it lasts.
+    /// Transient status: never written to the durable session log.
     ProviderWaiting {
         session_id: Option<String>,
         phase: WaitPhase,

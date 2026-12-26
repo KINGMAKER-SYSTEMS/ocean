@@ -20,11 +20,10 @@
 //!    prefix: the relative path is normalized, joined, canonicalized again, and
 //!    refused unless the RESULT is under the root. A symlink inside the folder
 //!    that points outside is an escape, whatever its name says.
-//! 4. **The cwd rule** ([`resolve_turn_cwd`], manifest §5 as ruled in §11.4):
+//! 4. **The cwd rule** ([`turn_folders`], manifest §5 as ruled in §11.4):
 //!    the agent's own `agent_defaults` entry, then the profile's
-//!    `default_resource_id`, then `Room.workspace_root`, else refused. The
-//!    convene path and `inspect` call the same function so what the operator
-//!    sees is what the turn gets.
+//!    `default_resource_id`, then `Room.workspace_root`, else refused.
+//!    [`resolve_turn_cwd`] asks the disk which of them is there.
 //!
 //! 5. **The authority** ([`DurableRoomResourceAuthority`], Stage 2d): what the
 //!    `room_list`/`room_read` tools in `ocean-agent` consult on every call. It
@@ -46,21 +45,24 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use ocean_core::RoomKey;
+use ocean_spawn::folder::{look_in_time, read_in, NoAnswer};
 use ocean_store::{
     GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceGrant, RoomStoreError,
-    SetResourceStatusInput,
+    RoomWriter, SetResourceStatusInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::persistent_rooms::persisted_room_workspace;
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
 
 const MAX_AGENTS_PER_GRANT: usize = 64;
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+/// Why a room gets neither a folder nor a turn in it while nobody can tell what is there.
+pub(super) const FOLDER_DOES_NOT_ANSWER: &str = "folder_does_not_answer";
 
 // ── Request bodies ────────────────────────────────────────────────────────────
 
@@ -200,6 +202,14 @@ pub(super) fn canonical_grant_root(submitted: &str) -> Result<PathBuf, RootRefus
     Ok(canonical)
 }
 
+/// [`canonical_grant_root`], for as long as anybody waits for a disk.
+async fn check_grant_root(submitted: String, root: &FsPath) -> Result<(), ApiError> {
+    let checked = read_in(root, move || canonical_grant_root(&submitted)).await;
+    let checked = checked.map_err(|NoAnswer| ApiError::bad_request(FOLDER_DOES_NOT_ANSWER))?;
+    checked.map_err(|refusal| ApiError::bad_request(refusal.code()))?;
+    Ok(())
+}
+
 /// Path confinement lives in `ocean-agent` beside the tools that use it
 /// (Stage 2d); re-exported so the daemon's tests pin the same rule the tools
 /// enforce.
@@ -238,7 +248,7 @@ pub(super) fn resources_projection(grants: &[RoomResourceGrant]) -> Value {
 
 // ── The cwd rule ──────────────────────────────────────────────────────────────
 
-/// Which manifest §5 rule chose a turn's cwd.
+/// A folder that a turn may run in, and which manifest §5 rule names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TurnCwd {
     /// A live grant that authorizes the agent; the root stays private.
@@ -249,27 +259,41 @@ pub(super) enum TurnCwd {
     },
     /// `Room.workspace_root`, already public on the room record.
     RoomWorkspaceRoot { cwd: String },
-    /// Nothing usable: the turn is refused with `workspace_unavailable`.
-    Unbound,
 }
 
 impl TurnCwd {
-    pub(super) fn cwd(&self) -> Option<&str> {
+    pub(super) fn cwd(&self) -> &str {
         match self {
-            Self::ResourceGrant { cwd, .. } | Self::RoomWorkspaceRoot { cwd } => Some(cwd),
-            Self::Unbound => None,
+            Self::ResourceGrant { cwd, .. } | Self::RoomWorkspaceRoot { cwd } => cwd,
         }
+    }
+
+    /// Whether it still is a directory, and the one that its path says.
+    async fn is_there(&self) -> Result<bool, NoAnswer> {
+        let stored = FsPath::new(self.cwd());
+        Ok(stored.is_absolute() && look_in_time(stored).await?.as_deref() == Some(stored))
     }
 }
 
-/// Manifest §5, as ruled in §11.4. A grant is usable as a cwd only if it is
-/// `available`, authorizes the agent, and its root still canonicalizes to
-/// itself as a directory — the same liveness bar `Room.workspace_root` meets.
-pub(super) fn resolve_turn_cwd(
+/// The first of these folders that is there. `None` means that the turn is refused with
+/// `workspace_unavailable`. One whose disk does not answer is not passed over: the agent
+/// would work in another folder than the room says.
+pub(super) async fn resolve_turn_cwd(folders: Vec<TurnCwd>) -> Result<Option<TurnCwd>, NoAnswer> {
+    for folder in folders {
+        if folder.is_there().await? {
+            return Ok(Some(folder));
+        }
+    }
+    Ok(None)
+}
+
+/// The folders that manifest §5, as ruled in §11.4, names for a turn, the first one first.
+/// A grant is one of them only while it is `available` and authorizes the agent.
+pub(super) fn turn_folders(
     store: &ocean_store::RoomReader,
     room: &RoomKey,
     agent_member_id: &str,
-) -> Result<TurnCwd, RoomStoreError> {
+) -> Result<Vec<TurnCwd>, RoomStoreError> {
     let now = Utc::now();
     let profile = store.room_profile(room)?;
     let candidates = profile
@@ -283,30 +307,34 @@ pub(super) fn resolve_turn_cwd(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let mut folders = Vec::new();
     for resource_id in candidates {
         let Some(grant) = store.room_resource_grant(room, &resource_id)? else {
             continue;
         };
-        if !grant.admits(agent_member_id, ResourceAccessMode::List, now) {
-            continue;
-        }
-        if let Some(cwd) = persisted_room_workspace(&grant.local_root) {
-            return Ok(TurnCwd::ResourceGrant {
+        if grant.admits(agent_member_id, ResourceAccessMode::List, now) {
+            folders.push(TurnCwd::ResourceGrant {
                 resource_id: grant.resource_id,
                 generation: grant.generation,
-                cwd,
+                cwd: grant.local_root,
             });
         }
     }
-    let workspace = store
-        .get(room)?
-        .and_then(|record| record.room.workspace_root)
-        .as_deref()
-        .and_then(persisted_room_workspace);
-    Ok(match workspace {
-        Some(cwd) => TurnCwd::RoomWorkspaceRoot { cwd },
-        None => TurnCwd::Unbound,
-    })
+    let room = store.load_room(room, false)?;
+    let workspace = room.and_then(|room| room.workspace_root);
+    folders.extend(workspace.map(|cwd| TurnCwd::RoomWorkspaceRoot { cwd }));
+    Ok(folders)
+}
+
+/// Whether the room still names this folder, without a look at the disk.
+pub(super) fn names_turn_folder(
+    rooms: &crate::rooms::Rooms,
+    room: &RoomKey,
+    agent_member_id: &str,
+    folder: &TurnCwd,
+) -> bool {
+    let folders = rooms.read(|store| turn_folders(store, room, agent_member_id));
+    folders.is_ok_and(|folders| folders.contains(folder))
 }
 
 // ── Routes ────────────────────────────────────────────────────────────────────
@@ -362,7 +390,7 @@ pub(super) async fn room_resource_grant(
     headers: HeaderMap,
     body: Result<Json<GrantBody>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
-    let result = (|| {
+    let result = async {
         let principal = operator(&state, &headers)?;
         let Json(body) = body.map_err(|_| ApiError::bad_request("invalid_request"))?;
         let room = room_key(&key)?;
@@ -419,33 +447,36 @@ pub(super) async fn room_resource_grant(
             authorized_agent_member_ids: &agents,
             expires_at: expires_text.as_deref(),
         })?;
-        let (grant, created, audit) = state.rooms.write(|store| {
-            // This lookup only selects fresh-request validation. The store's
-            // transaction still decides exact, mismatched and cross-ledger replay.
-            if store.room_decision_consumed(&room, &decision_id)?.is_none() {
+        let input = GrantRoomResourceInput {
+            display_name: display_name.to_string(),
+            local_root,
+            access_mode,
+            authorized_agent_member_ids: agents,
+            expires_at,
+            granted_by: principal.id().to_string(),
+            decision_id,
+            request_digest: digest,
+        };
+        // The store's transaction decides exact, mismatched and cross-ledger replay, also
+        // for a decision that somebody else consumes while the disk is asked.
+        let grant = |store: &mut RoomWriter| {
+            let saved = store.grant_room_resource(&room, input.clone(), Utc::now());
+            saved.map_err(ApiError::from)
+        };
+        let replay = state.rooms.write(|store| {
+            let consumed = store.room_decision_consumed(&room, &input.decision_id)?;
+            consumed.map(|_| grant(store)).transpose()
+        })?;
+        let (grant, created, audit) = match replay {
+            Some(replay) => replay,
+            None => {
                 if expires_at.is_some_and(|expires| expires <= Utc::now()) {
                     return Err(ApiError::bad_request("invalid_expires_at"));
                 }
-                canonical_grant_root(&body.local_root)
-                    .map_err(|refusal| ApiError::bad_request(refusal.code()))?;
+                check_grant_root(body.local_root, &canonical_root).await?;
+                state.rooms.write(grant)?
             }
-            store
-                .grant_room_resource(
-                    &room,
-                    GrantRoomResourceInput {
-                        display_name: display_name.to_string(),
-                        local_root,
-                        access_mode,
-                        authorized_agent_member_ids: agents,
-                        expires_at,
-                        granted_by: principal.id().to_string(),
-                        decision_id,
-                        request_digest: digest,
-                    },
-                    Utc::now(),
-                )
-                .map_err(ApiError::from)
-        })?;
+        };
         if let Some(audit) = audit.as_ref() {
             state.rooms.wakes().message(&room, audit);
         }
@@ -461,8 +492,8 @@ pub(super) async fn room_resource_grant(
                 "resource": resource_projection(&grant, Utc::now()),
             }),
         ))
-    })();
-    match result {
+    };
+    match result.await {
         Ok((status, body)) => (status, Json(body)),
         Err(error) => error.response(),
     }
@@ -1431,8 +1462,17 @@ mod tests {
             .0
     }
 
-    #[test]
-    fn cwd_prefers_authorized_agent_default_then_room_default_then_workspace() {
+    async fn turn_cwd(
+        store: &ocean_store::RoomReader,
+        room: &RoomKey,
+        agent: &str,
+    ) -> Option<TurnCwd> {
+        let folders = turn_folders(store, room, agent).unwrap();
+        resolve_turn_cwd(folders).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn cwd_prefers_authorized_agent_default_then_room_default_then_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         for name in ["agent", "room", "workspace"] {
             std::fs::create_dir(tmp.path().join(name)).unwrap();
@@ -1481,7 +1521,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            matches!(resolve_turn_cwd(&store, &room, "helper").unwrap(), TurnCwd::ResourceGrant { resource_id, .. } if resource_id == agent_grant.resource_id)
+            matches!(turn_cwd(&store, &room, "helper").await, Some(TurnCwd::ResourceGrant { resource_id, .. }) if resource_id == agent_grant.resource_id)
         );
         store
             .set_room_resource_status(
@@ -1497,7 +1537,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            matches!(resolve_turn_cwd(&store, &room, "helper").unwrap(), TurnCwd::ResourceGrant { resource_id, .. } if resource_id == room_grant.resource_id)
+            matches!(turn_cwd(&store, &room, "helper").await, Some(TurnCwd::ResourceGrant { resource_id, .. }) if resource_id == room_grant.resource_id)
         );
         store
             .set_room_resource_status(
@@ -1513,25 +1553,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            resolve_turn_cwd(&store, &room, "helper").unwrap(),
-            TurnCwd::RoomWorkspaceRoot {
+            turn_cwd(&store, &room, "helper").await,
+            Some(TurnCwd::RoomWorkspaceRoot {
                 cwd: workspace.clone()
-            }
+            })
         );
         assert_eq!(
-            resolve_turn_cwd(&store, &room, "different-agent").unwrap(),
-            TurnCwd::RoomWorkspaceRoot { cwd: workspace }
+            turn_cwd(&store, &room, "different-agent").await,
+            Some(TurnCwd::RoomWorkspaceRoot { cwd: workspace })
         );
         std::fs::remove_dir(tmp.path().join("workspace")).unwrap();
-        assert_eq!(
-            resolve_turn_cwd(&store, &room, "helper").unwrap(),
-            TurnCwd::Unbound
-        );
+        assert_eq!(turn_cwd(&store, &room, "helper").await, None);
     }
 
     #[cfg(unix)]
-    #[test]
-    fn readonly_catalog_omits_roots_and_cwd_refuses_root_symlink_substitution() {
+    #[tokio::test]
+    async fn readonly_catalog_omits_roots_and_cwd_refuses_root_symlink_substitution() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
@@ -1566,15 +1603,12 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(matches!(
-            resolve_turn_cwd(&store, &room, "helper").unwrap(),
-            TurnCwd::ResourceGrant { .. }
+            turn_cwd(&store, &room, "helper").await,
+            Some(TurnCwd::ResourceGrant { .. })
         ));
         std::fs::rename(&root, tmp.path().join("moved-root")).unwrap();
         symlink(&outside, &root).unwrap();
-        assert_eq!(
-            resolve_turn_cwd(&store, &room, "helper").unwrap(),
-            TurnCwd::Unbound
-        );
+        assert_eq!(turn_cwd(&store, &room, "helper").await, None);
     }
 
     fn canon(p: &FsPath) -> PathBuf {

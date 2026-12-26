@@ -15,6 +15,7 @@ use ocean_agent::{FileEdits, SessionWork};
 use ocean_core::private_files::is_private_path;
 use ocean_core::{DiffBase, DiffFile, FileChange, LineCounts, SessionDiff};
 use ocean_runtime::tools::save::is_unfinished;
+use ocean_spawn::folder::read_in;
 use tokio::time::{timeout_at, Instant};
 
 use crate::project_registry::bounded_git_output;
@@ -104,9 +105,13 @@ impl Work {
         files: Vec<DiffFile>,
         tracked: HashSet<String>,
     ) -> SessionDiff {
-        tokio::task::spawn_blocking(move || self.selection(&root, files, &tracked))
-            .await
-            .unwrap_or_default()
+        let folder = root.clone();
+        let read = read_in(&folder, move || self.selection(&root, files, &tracked));
+        read.await.unwrap_or_else(|silent| SessionDiff {
+            root: folder.display().to_string(),
+            notes: vec![format!("Nothing is compared: {silent}.")],
+            ..SessionDiff::default()
+        })
     }
 
     /// Picks what belongs to the session out of the `files` Git lists, and adds

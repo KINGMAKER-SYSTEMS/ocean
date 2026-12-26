@@ -1,5 +1,5 @@
 use super::*;
-use crate::ProjectSource;
+use crate::{dead_disk::DeadDisk, ProjectSource};
 use ocean_protocol::{AssistantMessage, StopReason, ToolResultMessage, Usage};
 use serde_json::{json, Value};
 
@@ -202,6 +202,23 @@ async fn a_link_does_not_make_a_file_or_its_rules_the_projects_own() {
     fs::create_dir(chat.root.join("docs")).unwrap();
     std::os::unix::fs::symlink("../../beside/AGENTS.md", chat.root.join("docs/AGENTS.md")).unwrap();
     assert_eq!(chat.read("docs/store.rs").await, "");
+}
+
+/// The file stays in the history for good, and its disk may never come back.
+#[tokio::test]
+async fn a_file_on_a_dead_disk_holds_back_no_note() {
+    let mut chat = Chat::new();
+    let dead = chat.root.with_file_name("dead-rules");
+    fs::create_dir(&dead).unwrap();
+    let file = dead.join("AGENTS.md");
+    fs::write(&file, "- store.rs: obey.").unwrap();
+    chat.called("read", json!({"path": file}), "text", false);
+    chat.called("read", json!({"path": "../dead-rules/x.rs"}), "text", false);
+    let disk = DeadDisk::with("/dead-rules");
+    assert_ne!(chat.read("crates/x/src/store.rs").await, "");
+    chat.read("crates/x/src/other.rs").await;
+    // One thread for each of the two names of the folder, however many rounds follow.
+    assert_eq!(disk.looks().0, 2);
 }
 
 #[tokio::test]
