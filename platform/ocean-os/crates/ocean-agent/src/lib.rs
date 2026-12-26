@@ -1908,7 +1908,7 @@ impl AgentRuntime {
         let is_new = control.goes_on_after.is_none();
         let model = &effective.model;
         let outside = (model.api == "native-cli").then_some(model.provider.as_str());
-        let may_refuse = |hooks: &Arc<StepHooks>| {
+        let may_refuse = |hooks: &Arc<step_hooks::StepHooks>| {
             hooks.look_at_messages() || outside.is_some() && hooks.check_every_tool()
         };
         if !hooks.as_ref().is_some_and(may_refuse) {
