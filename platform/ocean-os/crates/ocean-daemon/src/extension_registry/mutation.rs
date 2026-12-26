@@ -179,6 +179,7 @@ fn describe(code: &str) -> (u16, &'static str) {
             "pinned public Git acquisition is not available in this daemon",
         ),
         "extension_state_busy" => (503, "extension registry is busy; retry shortly"),
+        "folder_does_not_answer" => (503, "the disk with this folder does not answer"),
         "operator_identity_unavailable" => (
             503,
             "no operator identity is configured, so extensions cannot be changed",

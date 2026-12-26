@@ -623,15 +623,15 @@ async fn a_long_turn_keeps_its_request_and_its_edits() {
     assert!(!text.contains("Summary of the earlier part"), "{text}");
 
     // The record and the rows say what was written, and in which folder.
-    let assert_edits = || {
-        let work = rt.session_work(id).unwrap().unwrap();
+    let assert_edits = async || {
+        let work = rt.session_work(id).await.unwrap().unwrap();
         assert_eq!((work.edits.len(), work.edits_incomplete), (121, false));
         for path in ["src/early.txt", "src/log/119.txt"] {
             let edits = &work.edits[&root.join(path)];
             assert_eq!((edits.count, edits.stored.len()), (1, 1), "{path}");
         }
     };
-    assert_edits();
+    assert_edits().await;
     let response = ask("go on", root.clone()).await;
     assert!(response.ok, "{}", response.stderr);
 
@@ -640,7 +640,7 @@ async fn a_long_turn_keeps_its_request_and_its_edits() {
     assert!(compacted.ok, "{}", compacted.stderr);
     assert!(compacted.elided_messages > 0, "{}", compacted.stderr);
     assert_eq!(rows().len(), before);
-    assert_edits();
+    assert_edits().await;
     let text = handover(&rt, id);
     assert!(
         text.contains("the user asked for\n\n> write early.txt and the logs\n\n> go on\n"),

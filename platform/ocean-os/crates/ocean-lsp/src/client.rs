@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use ocean_spawn::{Group, Purpose};
+use ocean_spawn::{folder::start_in, Group, Purpose};
 use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::process::{Child, Command};
@@ -241,12 +241,12 @@ impl LspClient {
         let mut program = Command::from(ocean_spawn::command(command, Purpose::LanguageServer));
         program
             .args(args)
-            .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let started = start_in(root, program, Group::start).await;
         let (mut child, group) =
-            Group::start(&mut program).with_context(|| format!("spawning {server} ({command})"))?;
+            started.with_context(|| format!("spawning {server} ({command})"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
 

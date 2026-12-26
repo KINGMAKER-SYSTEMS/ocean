@@ -53,6 +53,7 @@ through (model prompt, room detail, snapshot, summary) — now emits:
 | --- | --- |
 | `room.agent.admission` (outcome != refused) | `[room agent admission audit] {agent}` |
 | `room.agent.admission` (outcome = refused, reason_code) | `[room agent admission refused: {code}] {agent}` |
+| the same with `folder_does_not_answer` | `{agent} cannot work: the disk with its folder does not answer.` |
 | `room.agent.authority` | `[room agent authority audit] {agent}` |
 | `room.agent.bootstrap` | `[room agent bootstrap audit] {agent}` |
 | `room.agent.output` | `[room agent output audit] {agent}` |

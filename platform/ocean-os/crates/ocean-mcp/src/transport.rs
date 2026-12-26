@@ -13,7 +13,10 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
+use ocean_spawn::folder::start_in;
 use reqwest::header::{HeaderMap, HeaderValue};
+use std::io;
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{ready, Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -292,43 +295,46 @@ const BASIC_ENV: [&str; 28] = [
     "NUMBER_OF_PROCESSORS",
 ];
 
+fn program(command: &str, args: &[String]) -> Command {
+    let mut program = Command::new(command);
+    program
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .env_clear()
+        .kill_on_drop(true);
+    program
+}
+
 impl StdioTransport {
     /// Spawn `command` with `args`, a basic environment and `env` (each
     /// `(name, value)` set on the child only). The explicit `env` entries are the
     /// secrets resolved by name — they are NOT logged here.
     pub fn spawn(command: &str, args: &[String], env: &[(String, String)]) -> Result<Self> {
-        Self::spawn_with_scope(command, args, env, None)
+        let basic = |name| Some((name, std::env::var_os(name)?));
+        let mut program = program(command, args);
+        program.stderr(Stdio::inherit());
+        program.envs(BASIC_ENV.into_iter().filter_map(basic));
+        program.envs(env.iter().cloned());
+        Self::over(program.spawn())
     }
 
-    pub(crate) fn spawn_with_scope(
+    /// The same in the folder of a project, which can be on a disk that does not answer.
+    /// The program gets `env` alone.
+    pub(crate) async fn spawn_in(
+        root: &Path,
         command: &str,
         args: &[String],
         env: &[(String, String)],
-        project: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let mut cmd = tokio::process::Command::new(command);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .env_clear()
-            .kill_on_drop(true);
+        let mut program = program(command, args);
+        program.stderr(Stdio::null()).envs(env.iter().cloned());
+        Self::over(start_in(root, program, Command::spawn).await)
+    }
 
-        match project {
-            Some(root) => {
-                cmd.current_dir(root).stderr(Stdio::null());
-            }
-            None => {
-                let basic = |name| Some((name, std::env::var_os(name)?));
-                cmd.envs(BASIC_ENV.into_iter().filter_map(basic));
-            }
-        }
-
-        let mut child = cmd
-            .envs(env.iter().cloned())
-            .spawn()
-            .context(McpUnavailable("the program could not be started".into()))?;
-
+    fn over(started: io::Result<Child>) -> Result<Self> {
+        let mut child =
+            started.context(McpUnavailable("the program could not be started".into()))?;
         let stdin = child.stdin.take().context("MCP child stdin not captured")?;
         let stdout = child
             .stdout
@@ -1043,13 +1049,9 @@ mod tests {
             "-c".to_owned(),
             r#"printf '%s|%s|%s\n' "$PWD" "$SCOPED" "${CARGO_HOME-unset}"; while read -r line; do :; done"#.to_owned(),
         ];
-        let mut transport = StdioTransport::spawn_with_scope(
-            "/bin/sh",
-            &args,
-            &[("SCOPED".into(), "fixture".into())],
-            Some(&root),
-        )
-        .unwrap();
+        let env = [("SCOPED".into(), "fixture".into())];
+        let transport = StdioTransport::spawn_in(&root, "/bin/sh", &args, &env);
+        let mut transport = transport.await.unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(2), transport.recv())
             .await
             .unwrap()

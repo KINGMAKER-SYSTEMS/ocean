@@ -15,6 +15,12 @@ pub(crate) const WAIT_NOTICE_GRACE_S: u64 = 15;
 /// The one line spoken per turn once a wait passes the grace period.
 pub(crate) const WAIT_NOTICE_LINE: &str = "Still waiting on the model.";
 
+/// The phase of a turn that waits for the disk with its folder, and what is spoken then.
+pub(crate) const FOLDER_PHASE: &str = "folder";
+const FOLDER_NOTICE_LINE: &str = "The disk with this folder does not answer.";
+/// The phase that ends such a wait.
+pub(crate) const OVER_PHASE: &str = "over";
+
 /// Whether the turn `turn_id` has produced any non-blank assistant text yet.
 pub(crate) fn turn_has_text(turns: &[Turn], turn_id: &str) -> bool {
     turns.iter().any(|turn| {
@@ -41,17 +47,23 @@ impl WaitNotice {
     pub(crate) fn on_wait(
         &self,
         turn_id: &str,
+        phase: &str,
         elapsed_s: u64,
         turn_has_text: bool,
     ) -> (Self, Option<&'static str>) {
-        let speak = elapsed_s >= WAIT_NOTICE_GRACE_S
+        let speak = phase != OVER_PHASE
+            && elapsed_s >= WAIT_NOTICE_GRACE_S
             && !turn_has_text
             && self.noticed_turn.as_deref() != Some(turn_id);
         if speak {
             let next = Self {
                 noticed_turn: Some(turn_id.to_string()),
             };
-            (next, Some(WAIT_NOTICE_LINE))
+            let line = match phase {
+                FOLDER_PHASE => FOLDER_NOTICE_LINE,
+                _ => WAIT_NOTICE_LINE,
+            };
+            (next, Some(line))
         } else {
             (self.clone(), None)
         }
@@ -77,7 +89,7 @@ mod tests {
         reports
             .iter()
             .map(|&elapsed| {
-                let (next, line) = state.on_wait("t1", elapsed, false);
+                let (next, line) = state.on_wait("t1", "gate", elapsed, false);
                 state = next;
                 line
             })
@@ -100,16 +112,22 @@ mod tests {
 
     #[test]
     fn a_turn_with_text_already_arrived_stays_silent() {
-        let (_, line) = WaitNotice::default().on_wait("t1", 60, true);
+        let (_, line) = WaitNotice::default().on_wait("t1", "gate", 60, true);
         assert_eq!(line, None);
     }
 
     #[test]
+    fn a_wait_that_is_over_is_silent() {
+        let (state, line) = WaitNotice::default().on_wait("t1", "over", 60, false);
+        assert_eq!((state, line), (WaitNotice::default(), None));
+    }
+
+    #[test]
     fn a_new_turn_gets_its_own_notice() {
-        let (after_t1, first) = WaitNotice::default().on_wait("t1", 20, false);
-        let (_, second) = after_t1.on_wait("t2", 20, false);
+        let (after_t1, first) = WaitNotice::default().on_wait("t1", "gate", 20, false);
+        let (_, second) = after_t1.on_wait("t2", "folder", 20, false);
         assert_eq!(first, Some(WAIT_NOTICE_LINE));
-        assert_eq!(second, Some(WAIT_NOTICE_LINE));
+        assert_eq!(second, Some(FOLDER_NOTICE_LINE));
     }
 
     #[test]

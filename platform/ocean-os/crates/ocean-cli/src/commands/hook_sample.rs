@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 /// A payload of `event` that the hook runs for, if there is one here. `changes` take the
 /// place of its fields.
-pub(super) fn payload(
+pub(super) async fn payload(
     hook: &HookCommand,
     event: HookEvent,
     cwd: &str,
@@ -45,8 +45,13 @@ pub(super) fn payload(
     if named.is_empty() {
         named.extend(&samples);
     }
-    let fitting = named.iter().find(|sample| hook.wants(sample));
-    let sample = fitting.unwrap_or(&named[0]);
+    let mut sample = named[0];
+    for fitting in named {
+        if hook.wants(fitting).await {
+            sample = fitting;
+            break;
+        }
+    }
 
     let mut fields = serde_json::to_value(sample)?;
     for (name, value) in changes {
