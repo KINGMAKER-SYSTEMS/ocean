@@ -10,12 +10,15 @@ use axum::{
 };
 use ocean_agent::{skills, HandoffError, ProjectSource};
 use ocean_core::{FolderRules, HandoffRequest, SessionDiff, SessionId};
+use ocean_spawn::folder::{read_in, NoAnswer};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
     devices::routes::{fields, Body},
+    filesystem::no_answer,
     room_agent_authority::{operator, ApiError},
+    room_resources::FOLDER_DOES_NOT_ANSWER,
     session_diff::Work,
     AppState,
 };
@@ -42,7 +45,8 @@ pub(super) async fn rules(
     State(state): State<AppState>,
     Query(query): Query<FolderQuery>,
 ) -> Answer {
-    let read = tokio::task::spawn_blocking(move || {
+    let folder = query.cwd.clone();
+    let read = read_in(&folder, move || {
         let client = query.client_type.as_deref();
         anyhow::Ok(FolderRules {
             files: state.runtime.rules_files(&query.cwd, client)?,
@@ -56,10 +60,7 @@ pub(super) async fn rules(
             (StatusCode::OK, Json(answer))
         }
         Ok(Err(error)) => refusal(StatusCode::BAD_REQUEST, format!("{error:#}")),
-        Err(_) => refusal(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the rules could not be read",
-        ),
+        Err(silent) => no_answer(silent),
     }
 }
 
@@ -79,13 +80,14 @@ pub(super) async fn trust(
 ) -> Result<Json<Value>, ApiError> {
     operator(&state, &headers)?;
     let Trust { root, sources } = fields(body)?;
-    let write = tokio::task::spawn_blocking(move || {
+    let folder = root.clone();
+    let write = read_in(&folder, move || {
         skills::trust(state.runtime.config_dir(), &root, &sources)
     });
-    let written = write
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|written| written);
+    let written = write.await.map_err(|_| {
+        ApiError::service_unavailable(FOLDER_DOES_NOT_ANSWER)
+            .saying("The disk with this project does not answer. Try again once it does.")
+    })?;
     written.map_err(|error| {
         tracing::warn!(error = format!("{error:#}"), "a project is not trusted");
         ApiError::conflict("project_not_trusted")
@@ -106,18 +108,15 @@ pub(super) async fn diff(
 }
 
 async fn changes(state: &AppState, id: SessionId, patches: bool) -> Result<SessionDiff, Answer> {
-    let runtime = state.runtime.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        let session = runtime.session_work(id)?;
-        anyhow::Ok(session.map(Work::of))
-    });
-    match read.await.unwrap_or_else(|error| Err(error.into())) {
+    let read = state.runtime.session_work(id).await;
+    match read.map(|session| session.map(Work::of)) {
         Ok(Some(Some(work))) => Ok(work.diff(patches).await),
         Ok(Some(None)) => Ok(SessionDiff {
             notes: vec!["This session has no folder.".into()],
             ..SessionDiff::default()
         }),
         Ok(None) => Err(refusal(StatusCode::NOT_FOUND, "session not found")),
+        Err(error) if error.is::<NoAnswer>() => Err(no_answer(NoAnswer)),
         Err(error) => {
             tracing::warn!(session_id = %id, %error, "failed to read session for its diff");
             Err(refusal(
@@ -142,17 +141,18 @@ pub(super) async fn write_handoff(
         Ok(changes) => changes,
         Err(refused) => return refused,
     };
-    let written = tokio::task::spawn_blocking(move || {
-        state
-            .runtime
-            .write_handoff(session_id, request.note.as_deref(), &changes)
+    let folder = PathBuf::from(&changes.root);
+    let written = read_in(&folder, move || {
+        let note = request.note.as_deref();
+        state.runtime.write_handoff(session_id, note, &changes)
     });
-    match written.await.unwrap_or_else(|error| Err(error.into())) {
+    match written.await.unwrap_or_else(|silent| Err(silent.into())) {
         Ok(Some(handoff)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "handoff": handoff })),
         ),
         Ok(None) => refusal(StatusCode::NOT_FOUND, "session not found"),
+        Err(error) if error.is::<NoAnswer>() => no_answer(NoAnswer),
         Err(error) => match error.downcast_ref::<HandoffError>() {
             Some(refused @ HandoffError::RoomSession) => refusal(StatusCode::FORBIDDEN, refused),
             Some(refused) => refusal(StatusCode::CONFLICT, refused),
@@ -172,13 +172,15 @@ pub(super) async fn latest_handoff(
     State(state): State<AppState>,
     Query(query): Query<FolderQuery>,
 ) -> Answer {
-    let read = tokio::task::spawn_blocking(move || state.runtime.latest_handoff(&query.cwd));
-    match read.await.unwrap_or_else(|error| Err(error.into())) {
-        Ok(handoff) => (
+    let folder = query.cwd.clone();
+    let read = read_in(&folder, move || state.runtime.latest_handoff(&query.cwd));
+    match read.await {
+        Err(silent) => no_answer(silent),
+        Ok(Ok(handoff)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "handoff": handoff })),
         ),
-        Err(error) => {
+        Ok(Err(error)) => {
             tracing::warn!(error = %format_args!("{error:#}"), "failed to read the newest handover");
             refusal(
                 StatusCode::INTERNAL_SERVER_ERROR,

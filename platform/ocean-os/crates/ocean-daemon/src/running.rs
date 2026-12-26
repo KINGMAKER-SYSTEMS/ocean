@@ -434,6 +434,9 @@ fn open_question(turn: Turn, signs: &TurnSigns) -> Option<NeedsYou> {
 fn silence(turn: Turn, signs: &TurnSigns, is_helper: bool) -> Option<NeedsYou> {
     let since_ms = (signs.silent && !is_helper).then_some(signs.last_heard_ms)?;
     let text = match &signs.tool {
+        _ if signs.waits_for_disk => {
+            "The disk with its folder does not answer. It goes on when the disk does.".into()
+        }
         Some(tool) => format!("`{tool}` is still at work, and nothing came from it since."),
         None => "Nothing came from it since, and no tool is at work.".into(),
     };

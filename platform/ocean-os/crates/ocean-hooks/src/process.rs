@@ -6,7 +6,11 @@ use std::{
     time::Duration,
 };
 
-use ocean_spawn::{command, stay_if_the_process_ends, Group, Purpose};
+use ocean_spawn::{
+    command,
+    folder::{look_in_time, start_on_a_thread, PATIENCE},
+    stay_if_the_process_ends, Group, Purpose,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -18,6 +22,9 @@ use crate::{Failure, HookCommand, HookEvent};
 /// How long output may still arrive after the program has ended. A program that
 /// it left running can hold the pipe open for longer.
 const LAST_OUTPUT: Duration = Duration::from_millis(200);
+/// How long a killed program may take to end. One that waits for a disk that does not
+/// answer only ends when that does.
+const LAST_BREATH: Duration = Duration::from_secs(1);
 /// How much of the output is kept.
 const MAX_OUTPUT: usize = 1024 * 1024;
 
@@ -92,8 +99,8 @@ async fn run_to_the_end(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // The turn may have removed its own folder.
-    if Path::new(cwd).is_dir() {
+    // The turn may have removed its own folder, or the disk with it does not answer.
+    if let Ok(Some(_)) = look_in_time(Path::new(cwd)).await {
         command.current_dir(cwd);
     }
     if limited {
@@ -106,8 +113,14 @@ async fn run_to_the_end(
     }
     command.env("CLAUDE_PROJECT_DIR", cwd);
 
-    let (mut child, mut group) = Group::start(&mut command).map_err(|error| not_started(&error))?;
     let limit = Duration::from_secs(hook.timeout_secs.max(1));
+    let started = time::timeout(
+        limit.max(PATIENCE),
+        start_on_a_thread(command, Group::start),
+    )
+    .await;
+    let started = started.unwrap_or_else(|late| Err(late.into()));
+    let (mut child, mut group) = started.map_err(|error| not_started(&error))?;
 
     let mut child_stdin = child.stdin.take().expect("hook stdin is piped");
     let child_stdout = child.stdout.take().expect("hook stdout is piped");
@@ -147,14 +160,14 @@ async fn run_to_the_end(
     if !in_time {
         // Without Unix sessions the group has killed nothing.
         let _ = child.start_kill();
+        let _ = time::timeout(LAST_BREATH, child.wait()).await;
+        group.disarm();
+        let secs = limit.as_secs();
+        return Err(Failure::new(format!("it timed out after {secs}s"), ""));
     }
     let status = child.wait().await;
     let status = status.map_err(|error| Failure::new("nobody saw how it ended", error))?;
     group.disarm();
-    if !in_time {
-        let secs = limit.as_secs();
-        return Err(Failure::new(format!("it timed out after {secs}s"), ""));
-    }
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     Ok(Finished {
         status,

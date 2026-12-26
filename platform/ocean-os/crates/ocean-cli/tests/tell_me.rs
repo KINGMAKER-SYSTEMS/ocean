@@ -143,8 +143,8 @@ fn one_command_adds_both_hooks_and_one_removes_them() {
 }
 
 /// One question makes one alert: the hook speaks, or the terminal does.
-#[test]
-fn the_terminal_calls_only_where_the_hook_does_not() {
+#[tokio::test]
+async fn the_terminal_calls_only_where_the_hook_does_not() {
     let home = Home::new();
     let of_kind = |kind| {
         let cwd = "/work/app".to_string();
@@ -153,18 +153,20 @@ fn the_terminal_calls_only_where_the_hook_does_not() {
     };
     let chat = || of_kind(SessionKind::Chat);
     let factory = || of_kind(SessionKind::Factory);
-    let call = |told| call_for_permission(home.path(), "Fix\n the \u{1b}]9;build\u{7}", told);
+    let call = async |told| {
+        call_for_permission(home.path().into(), "Fix\n the \u{1b}]9;build\u{7}", told).await
+    };
     let both = Some(Call {
         bell: true,
         desktop: Some("Ocean needs you: Fix the ]9;build".into()),
     });
-    assert_eq!(call(chat()), both);
+    assert_eq!(call(chat()).await, both);
 
     assert!(home.hooks(&["add", "tell-me"]).status.success());
-    assert_eq!(call(chat()), None);
+    assert_eq!(call(chat()).await, None);
     // The hook hears nothing of this chat, or alerts on another computer.
-    assert_eq!(call(factory()), both);
-    assert_eq!(call(None), both);
+    assert_eq!(call(factory()).await, both);
+    assert_eq!(call(None).await, both);
 
     let settings = home.path().join("ocean.toml");
     let hook = "[[hooks.Notification]]\ncommand = \"ocean\"\nargs = [\"notify\"]\n";
@@ -177,23 +179,25 @@ fn the_terminal_calls_only_where_the_hook_does_not() {
         ("projects = [\"/home\"]", false),
     ] {
         fs::write(&settings, format!("{hook}{more}\n")).unwrap();
-        assert_eq!(call(chat()).is_none(), speaks, "{more}");
+        assert_eq!(call(chat()).await.is_none(), speaks, "{more}");
     }
     // What another program does with the news is its own affair.
     fs::write(&settings, "[[hooks.Notification]]\ncommand = \"x\"\n").unwrap();
-    assert_eq!(call(chat()), both);
+    assert_eq!(call(chat()).await, both);
 
     for (alerts, bell, desktop) in [
         ("desktop = false", true, false),
         ("bell = false", false, true),
     ] {
         fs::write(&settings, format!("[alerts]\n{alerts}\n")).unwrap();
-        let call = call_for_permission(home.path(), " ", chat()).unwrap();
+        let call = call_for_permission(home.path().into(), " ", chat())
+            .await
+            .unwrap();
         let text = desktop.then_some("Ocean needs you");
         assert_eq!((call.bell, call.desktop.as_deref()), (bell, text));
     }
     fs::write(&settings, "[alerts]\nbell = false\ndesktop = false\n").unwrap();
-    assert_eq!(call(chat()), None);
+    assert_eq!(call(chat()).await, None);
 }
 
 #[test]
