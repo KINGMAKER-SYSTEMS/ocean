@@ -1064,7 +1064,7 @@ def tools(native_enabled=False):
         ('ocean_models','List ready Ocean model routes; native CLI workers are not model routes.',{},[]),
         ('ocean_workspaces','List operator-granted workspace names, including repositories discovered under configured workspace roots.',{},[]),
         ('ocean_tasks','List this gateway operator\'s managed tasks.',{},[]),
-        ('ocean_task_start','Start an ordinary Ocean session. Inherits Ocean tools and permission policy. Use its subagent tools to delegate further.',
+        ('ocean_task_start','Start an ordinary Ocean session. Inherits Ocean tools and permission policy.',
          {'workspace':{'type':'string'},'model':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'},'timeout_seconds':{'type':'integer','minimum':30,'maximum':1800}},['workspace','model','instruction','operation_key']),
         ('ocean_task_continue','Continue a terminal managed session, optionally with another Ocean model.',
          {'task_id':{'type':'string'},'model':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'},'timeout_seconds':{'type':'integer','minimum':30,'maximum':1800}},['task_id','instruction','operation_key']),

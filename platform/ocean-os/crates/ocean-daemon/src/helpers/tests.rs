@@ -615,7 +615,7 @@ async fn a_list_that_was_saved_too_wide_gives_a_helper_no_more() {
 }
 
 #[tokio::test]
-async fn only_a_person_in_a_chat_with_agents_has_the_tools() {
+async fn only_a_person_in_a_chat_has_the_tools() {
     let fixture = Fixture::new().await;
     let tools = async |fields: Value| {
         fixture.model.asked.lock().unwrap().clear();
@@ -666,8 +666,60 @@ async fn only_a_person_in_a_chat_with_agents_has_the_tools() {
     // Nobody could be a helper.
     std::fs::remove_dir_all(fixture.dir.path().join("agents")).unwrap();
     fixture.agent("writer", "tools = ['write']\n");
-    let (sends, lists, _) = tools(json!({})).await;
-    assert!(!sends && !lists);
+    let (sends, lists, text) = tools(json!({})).await;
+    assert!(sends && lists);
+    assert_eq!(text, NO_AGENT);
+    fixture.sends(vec![send("writer", "work")], |_| Answer::Says("done"));
+    fixture.say(json!({})).await;
+    assert!(fixture.saved(fixture.chat).contains(NO_AGENT));
+    assert_eq!(fixture.tasks().await, []);
+}
+
+/// The owner names one model for all helpers. An agent with a model of its own keeps that.
+#[tokio::test]
+async fn a_helper_runs_on_the_model_of_its_agent_or_role_or_chat() {
+    let mut fixture = Fixture::new().await;
+    let surface = ocean_runtime::FAKE_SURFACE_MODEL;
+    fixture.agent("own", &format!("model = '{surface}'\ntools = ['read']\n"));
+    let chat = ocean_runtime::FAKE_TOOL_MODEL;
+    for (role, given) in [
+        (None, Ok(chat)),
+        (Some(" "), Ok(chat)),
+        (Some("fake-ok"), Ok("fake-ok")),
+        (
+            Some("grok/grok-4.7"),
+            Err("command line tool of its vendor"),
+        ),
+        (
+            Some("nobody/nothing"),
+            Err("which `[roles]` in ocean.toml names, of"),
+        ),
+    ] {
+        let role = role.map(|model: &str| (ROLE.to_owned(), model.to_owned()));
+        fixture.state.roles = Arc::new(role.into_iter().collect());
+        fixture.next_chat();
+        let calls = vec![send("reader", "work"), send("own", "work")];
+        fixture.sends(calls, |_| Answer::Says("done"));
+        fixture.say(json!({})).await;
+        let tasks = fixture.tasks().await;
+        let model_of = |agent: &str| {
+            let task = tasks.iter().find(|task| agent_of(task) == agent)?;
+            let saved = SavedRequest::read(task.settings.as_deref()).unwrap();
+            Some(saved.request.model_id)
+        };
+        assert_eq!(model_of("own"), Some(None), "{given:?}");
+        match given {
+            Ok(model) => {
+                let its = model_of("reader").unwrap().unwrap();
+                assert_eq!(its.rsplit('/').next(), Some(model), "{its}");
+            }
+            Err(why) => {
+                assert_eq!(model_of("reader"), None);
+                let saved = fixture.saved(fixture.chat);
+                assert!(saved.contains(why), "{saved}");
+            }
+        }
+    }
 }
 
 fn with(mut value: Value, fields: Value) -> Value {

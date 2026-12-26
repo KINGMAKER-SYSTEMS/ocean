@@ -113,6 +113,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_settings("").await
+    }
+
+    /// With this as the `ocean.toml` of the daemon.
+    async fn with_settings(settings: &str) -> Self {
         let servers = Shared::default();
         let routes = Router::new()
             .route("/hosted/chat/completions", post(hosted))
@@ -141,6 +146,7 @@ impl Fixture {
             );
             std::fs::write(folder.join("agent.toml"), config).unwrap();
         }
+        std::fs::write(root.join("config/ocean.toml"), settings).unwrap();
         let daemon = start(&root, |command| {
             command
                 .env("OCEAN_MODEL", HERE)
@@ -292,6 +298,24 @@ async fn a_helper_stays_where_its_chat_stays_whatever_its_agent_says() {
         })
         .await;
     assert_eq!(fixture.hosted(), "");
+}
+
+/// The model that the owner has chosen for helpers is hosted.
+#[tokio::test]
+async fn the_model_for_all_helpers_is_none_for_a_chat_that_stays() {
+    let settings = format!("[roles]\nhelper = '{ELSEWHERE}'\n");
+    let fixture = Fixture::with_settings(&settings).await;
+    let look = [task("reader", "look")];
+    let (chat, _) = fixture.sends(None, &look, None).await;
+    fixture.is_over().await;
+    let saved = fixture.saved(&chat).await;
+    assert!(saved.contains("the secret report"), "{saved}");
+    assert_eq!(fixture.hosted(), "");
+
+    fixture.choose(&chat, ELSEWHERE).await;
+    fixture.sends(Some(&chat), &look, None).await;
+    fixture.is_over().await;
+    assert!(fixture.hosted().contains(HELPER));
 }
 
 /// A report becomes a part of the next request of its chat.

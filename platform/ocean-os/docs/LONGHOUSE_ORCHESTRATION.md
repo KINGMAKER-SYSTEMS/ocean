@@ -216,8 +216,7 @@ The following are target concepts, not current behavior:
 - coupling title recall to request/turn cancellation.
 
 Any of these requires its own approved design, source changes, tests, and migration.
-None should be inferred from the existing `/v1/subagents/spec` compatibility assembler
-or folder-agent `subagents` metadata.
+None should be inferred from the `subagents` metadata of folder agents.
 
 ## Verification
 

@@ -44,7 +44,7 @@ GROUPS = {
         platform/ocean-os/integrations/grokbot          python3 -B -m unittest test_setup.py
         platform/ocean-os/integrations/grokbot          python3 -B -m unittest test_transport.py
         platform/ocean-os/integrations/herdr            python3 -B -m unittest test_start.py
-        platform/ocean-os/integrations/ocean-crew-demo  python3 -B -m unittest test_crew.py
+        platform/ocean-os/ops                           python3 -B -m unittest test_archive_subagent_runs.py
         platform/ocean-os/ops                           python3 -B -m unittest test_auto_release.py
         platform/ocean-os/ops                           python3 -B -m unittest test_browser_pool_image.py
         platform/ocean-os/ops                           python3 -B -m unittest test_ocean_eval.py
@@ -60,8 +60,6 @@ GROUPS = {
         platform/ocean-os/ops/phone-pool                python3 -B -m unittest test_phone_service.py
         platform/ocean-os/packaging                     python3 -B -m unittest test_build_web_bundle.py
         platform/ocean-os/packaging                     python3 -B -m unittest test_license_inventory.py
-        platform/ocean-os/plugins/ocean-subagents       python3 -B -m unittest test_ocean_subagents.py
-        platform/ocean-os/plugins/ocean-subagents       python3 -B test_wire.py
         platform/ocean-os/xtask                         python3 -B -m unittest test_phase3_capacity.py
     ''',
     # Minutes long, so ci.yml leaves them to main when a pull request touches no installer.

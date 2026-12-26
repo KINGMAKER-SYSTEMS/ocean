@@ -21,9 +21,9 @@ judging it, stay outside.
 
 They are core because only the daemon knows who is calling, holds the session
 lease and sees its own restarts. The July manifests gave tasks to an extension,
-and so everything that needed a task built its own: the subagent plugin and the
-crew demo each keep a ledger, and a program that lost an answer had to guess
-whether its turn ran.
+and so everything that needed a task built its own: a plugin for subagents and a
+demo of a crew, both gone now, each kept a ledger, and a program that lost an
+answer had to guess whether its turn ran.
 
 A new feature belongs here when a room mention, a helper and a program such as
 AgentsWorld would all need it, or when a message or a result could be lost
@@ -338,18 +338,34 @@ where Ocean does not ask before commands (`skip-all`), because nobody could answ
 one place that says so is [`reading.rs`](../crates/ocean-runtime/src/reading.rs), which
 holds every turn of a helper to it.
 
-- The tools exist only while an agent is installed that can be a helper. Its `agent.toml`
-  needs a list of `tools` with at least one that a helper may have, and no tools from programs of its
-  own (`subprocess_capability`).
+Ocean brings two agents for this. Neither has a shell, so neither can run a command yet, not
+even `git diff`: a build, a test or a diff stays with the sender.
+
+| Agent | What it is for | What it needs from the sender |
+| --- | --- | --- |
+| `researcher` | Finds out how something works or where it is | The question |
+| `reviewer` | Looks for mistakes in a change or a plan | The diff or the paths, and what the change is for |
+
+They are ordinary folders in the agents folder. The program of the daemon has them inside
+and writes them there when it starts, so each way to install or update Ocean brings them. It
+keeps them up to date until somebody changes one. A copy that was changed or deleted stays
+so, and so does an agent of yours with the same name. `ocean agents install` brings back
+what was deleted. `.ocean-agents.json` in that folder is how Ocean knows what it wrote.
+
+- Any agent can be a helper whose `agent.toml` has a list of `tools` with at least one that a
+  helper may have, and no tools from programs of its own (`subprocess_capability`). The
+  description of `session_send` names them all, so a model needs no search for them. Where
+  there is none, it says so and how to get Ocean's own.
 - A helper gets the tools that its agent and its sender both have. The list is saved with
   the task. It holds for the first turn, a resume, every wake and every later task, and
   what the agent or the sender has lost since is lost.
 - It works in the folder of its sender, or in one inside it (`cwd`).
-- It runs on the model of its agent, or on that of its sender if the agent names none. A
+- It runs on the model of its agent. If the agent names none, as Ocean's own two, it runs on
+  the model of the role `helper` in `ocean.toml`, and without one on that of its sender. A
   model that runs in the command line tool of its vendor is refused.
 - The helper of a chat that stays on its owner's own computers stays there too, from its
   first request on, whatever its agent says. If the model of the agent runs elsewhere, no
-  task is sent. An agent whose `agent.toml` says `local_only`, or a helper that stays there
+  task is sent. A role `helper` that runs elsewhere does not count for such a chat. An agent whose `agent.toml` says `local_only`, or a helper that stays there
   already, works only for such a chat, because its report becomes a part of the chat. When
   the person lets the chat leave while such a helper is at work, the chat hears that it has
   ended or asks, and not what it says. An answer from a chat that stays there goes to no
@@ -599,7 +615,7 @@ moves or deletes what it names.
 
 | Route | What it does today | What becomes of it |
 | --- | --- | --- |
-| `POST /v1/prompt` | Deprecated. Runs a turn and answers when it has ended. The same request again runs it again. Of the programs here only the crew demo calls it | Deleted once `legacy_prompt_calls_total` in `/health` stays at zero |
+| `POST /v1/prompt` | Deprecated. Runs a turn and answers when it has ended. The same request again runs it again. Nothing in this repository calls it | Deleted once `legacy_prompt_calls_total` in `/health` stays at zero |
 | `POST /v1/requests` | Deprecated. The same in the background. Nothing in this repository calls it | Deleted with `POST /v1/prompt` |
 | `POST /v1/agent/turns` | Without a `message_id` it leaves no message | Programs send an id. What a person types needs none, but the web app and the terminal send one, so that they can repeat a message whose answer got lost |
 | `POST /v1/rooms/persistent/{key}/messages` | A mention, or an answer to a room agent, starts the agent from memory. A restart can lose it, and the post waits while the agent is busy | The task is saved together with the room message, and the post returns at once |
@@ -619,8 +635,6 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |
 | `offshore_dispatch`, `offshore_sessions`, `offshore_events` and `offshore_cancel` ([`remote.rs`](../crates/ocean-runtime/src/tools/offshore/remote.rs)) | Start, watch and stop sessions of a daemon on another machine | Retired later. The tools that move files stay |
-| [Subagent plugin](../plugins/ocean-subagents/README.md) | Starts child sessions, polls them and keeps its own ledger. Its children may write | Deleted once helpers can take its place |
-| [Crew demo](../integrations/ocean-crew-demo/README.md) | Uses `POST /v1/prompt` and keeps its own ledger | Deleted with the plugin |
 
 ## Known weak spots
 
@@ -642,6 +656,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Wakes | [`ocean-daemon/src/wakes.rs`](../crates/ocean-daemon/src/wakes.rs), [`ocean-store/src/wakes.rs`](../crates/ocean-store/src/wakes.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon wakes::` and `-p ocean-store --lib wakes` |
 | Helpers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs), [`ocean-store/src/helpers.rs`](../crates/ocean-store/src/helpers.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon helpers::`, `--test helpers` and `-p ocean-store --lib helpers` |
 | Questions | [`ocean-daemon/src/questions.rs`](../crates/ocean-daemon/src/questions.rs), [`ocean-store/src/questions.rs`](../crates/ocean-store/src/questions.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon questions::`, `--test helpers` and `-p ocean-store --lib questions` |
+| Removal of the plugin that started helpers before | [`ocean-agent/src/old_helpers.rs`](../crates/ocean-agent/src/old_helpers.rs), [`ops/archive_subagent_runs.py`](../ops/archive_subagent_runs.py) | `cargo test --locked -p ocean-agent --lib old_helpers`, `-p ocean-daemon --test old_helpers` and `python3 -B -m unittest discover -s ops -p test_archive_subagent_runs.py` |
 | What a helper may do | [`ocean-runtime/src/reading.rs`](../crates/ocean-runtime/src/reading.rs) | `cargo test --locked -p ocean-runtime --lib reading` and `-p ocean-agent --lib helper_tools` |
 | Helpers of chats that stay on the owner's computers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs) | `cargo test --locked -p ocean-daemon --test local_helpers` |
 | Queue, deadlines, stops | [`ocean-daemon/src/message_dispatcher.rs`](../crates/ocean-daemon/src/message_dispatcher.rs) | The same, with `session_messages::tests::queue` |

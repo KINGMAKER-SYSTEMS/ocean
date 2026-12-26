@@ -710,7 +710,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
 - `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured; `4`: a cancel reaches all messages beneath; `5`: what a person wrote is resumed after a restart without `on_restart`; `6`: the turn of a person waits for a provider that is at its limit; `7`: a chat is woken for its jobs and helpers, and a message can ask its sender). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - `legacy_prompt_calls_total` counts the calls of `POST /v1/prompt` and `POST /v1/requests` since the daemon started. Both are deprecated and go once it stays at `0`.
-- `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
+- `room_messages` is the level of what a post in a room may carry (`1`: `message_id`). `rooms_behind` lists the open shared rooms that do not have their newest messages, each with a `reason` and since when: `relay_not_configured`, `relay_unreachable`, `roster_unavailable`, `unexpected_event` (the relay sent what is not this room's, or a number that goes back) or `local_database`. Such a room tries again by itself, at least every five minutes, and at once when somebody sends something. The daemon log names each reason once.
 - `problems` lists what needs you as short codes, such as `copy-failed`; see
   [the list of codes](OPERATIONS.md#codes-for-what-is-wrong). Empty is healthy. Mistakes in
   `ocean.toml` are in [`settings_problems`](#mistakes-in-oceantoml). `GET /v1/status`
@@ -1354,7 +1354,6 @@ POST   /v1/longhouse/prepare              compact briefs of the skills and workf
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
-POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (starts nothing)
 GET    /v1/longhouse/topics               list longhouse topics
 GET    /v1/longhouse/topics/{topic_id}    longhouse topic detail
 POST   /v1/longhouse/claim                ratify a converged outcome against the title registry { title_id, agent_id, token, decision }
@@ -1520,8 +1519,22 @@ A command that is still running when the computer shuts down is `lost`.
 
 In the terminal, Zed and the Surface clients an agent can give a task to a helper: a
 session of its own that works beside the chat and reports back. Ocean then goes on with
-the chat by itself, except in Zed, where the result comes with your next message. The
-tool for it, `session_send`, exists only while an agent is installed that can be one:
+the chat by itself, except in Zed, where the result comes with your next message.
+
+Every Ocean has two agents for this: `researcher` finds things out, and `reviewer` looks for
+mistakes in a change or a plan. The daemon puts them into the agents folder when it starts and
+keeps them up to date until you change them. What you change or delete stays so;
+`ocean agents install` brings back what you have deleted.
+
+They can also work in rooms. A room approves an agent's folder as it is, and an update of
+Ocean can change these two. The agent then stops in the room until you approve it again.
+The web app shows the change under **What changed**. **Approve again** is there only in the
+desktop app on the computer that runs this Ocean, for up to 20 rooms at once.
+`POST /v1/rooms/agents/{package_id}/renewal` does the same for the rooms that you name; `GET`
+on that path lists them. To avoid that, copy the folder under a name of your own, which no
+update changes, and add that agent.
+
+An agent of your own can be a helper too:
 
 ```toml
 # <agents root>/reader/agent.toml
@@ -1532,10 +1545,22 @@ tools = ["read", "ls", "glob", "grep", "bash"]
 **A helper only reads**, whatever its agent lists: no tool that writes, sends something
 out or uses the web. It gets `bash` only with `skip-all` permissions, and there only for
 commands that read. It never has a tool that the chat lacks, and nobody is asked for a
-permission while it works. Each helper is an ordinary use of its model, so it costs like a
-chat, and `/spend` says how much helpers used. The helper of a chat that [stays on your own
+permission while it works. Ocean's own two have no `bash`, so they cannot run a command at
+all: the chat runs the build or the test and gives the reviewer the diff.
+
+Each helper is an ordinary use of its model, so it costs like a chat, and `/spend` says how
+much helpers used. It runs on the model of the chat, unless its `agent.toml` has a `model`.
+To give all others a cheaper one, name it in `ocean.toml` and restart the daemon:
+
+```toml
+[roles]
+helper = "deepseek/deepseek-v4-flash"
+```
+
+The helper of a chat that [stays on your own
 computers](OPERATIONS.md#chats-that-stay-on-your-own-computers) stays there too, so it needs
-a local model, and an agent with `local_only = true` helps only such a chat.
+a local model: it takes that of the chat if the one in `[roles]` runs elsewhere. An agent with
+`local_only = true` helps only such a chat.
 
 With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
 day for the answer. The chat answers itself or asks you first. The time that the helper
@@ -1551,6 +1576,14 @@ ends only that wait. Once the terminal no longer shows it, `/stop` ends the help
 is `waiting` meanwhile, and `session_id` the chat of the helper.
 [Helpers](SESSION_MESSAGES.md#helpers) has the rules and [Limits](SESSION_MESSAGES.md#limits)
 the numbers.
+
+Before that, the plugin `ocean-subagents` started helpers. The daemon removes it and its
+agent `ocean-subagent-worker` when it starts. If you have changed a file of either, that one
+stays, and a warning in the daemon's log names the file. To remove it too, delete its folder
+and restart the daemon. The results of the old helpers stay in
+`~/.local/state/ocean/subagents/runs.json`, which Ocean never touches. The file also has
+secrets of those runs. `python3 ops/archive_subagent_runs.py`, in a copy of the repository,
+writes `runs-archive.json` beside it without them, and prints only how many runs there are.
 
 ### Permission decision
 

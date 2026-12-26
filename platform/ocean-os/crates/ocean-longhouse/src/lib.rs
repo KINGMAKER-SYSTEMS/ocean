@@ -44,7 +44,6 @@ pub mod planner;
 pub mod quorum;
 pub mod registry;
 pub mod replay;
-pub mod subagent;
 
 pub use agent::ModelHandle;
 pub use config::{LonghouseConfig, LonghouseMode};
@@ -74,10 +73,6 @@ pub use quorum::{
 pub use registry::{LonghouseRegistry, TopicSnapshot, TopicState};
 pub use replay::{
     replay, sweep, RecordedMark, RecordedMarkKind, RecordedReviewer, Recording, ReplayResult,
-};
-pub use subagent::{
-    assemble_spec, ModelPolicy, SubagentRequest, SubagentSpec, DEFAULT_BUDGET_TOKENS,
-    DEFAULT_MAX_TURNS, DEFAULT_SKILL_COUNT,
 };
 
 // Re-export the SDK event vocabulary so daemon callers can `use

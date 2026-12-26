@@ -8,6 +8,7 @@
 **Current ratification:** `ocean-os` `529e0ed1de2fb9b3b04b8c44979db8e8406f1ca1`; subagent ownership decision `c5740fd428d3d23f8aea57881c8f6b0c40f4a9ee`
 **Council evidence:** Longhouse topic `21df6975-1d33-4e3c-ad58-43c00a662b78`
 **Amended:** 2026-12-23 — messages and tasks between sessions are core; [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md) is their contract and marks what is built. Each place that this changes carries a dated note, and the text that it replaces is struck through. The amendment accepts no phase and no gate.
+**Amended:** 2026-12-25 — `POST /v1/subagents/spec` is gone, and with it `SubagentSpec`; the `subagents` metadata of folder agents stays.
 
 ## 1. Decision
 

@@ -74,6 +74,19 @@ transcripts by session id.
   Verify with `cargo test --locked -p ocean-agent --lib turn_hooks` and
   `cargo test --locked -p ocean-daemon --test turn_hooks`. What users see is in
   [Hooks](../../docs/HOOKS.md).
+- `src/own_agents.rs` puts the agents of `agents/` into the owner's agents folder when the
+  daemon starts, and for `ocean agents install`. They are in the program, so no installer
+  or package has to know them. It never writes over a file that it did not write itself:
+  the record beside the folders has the hash of each. They are meant to be helpers, so
+  they list only what `ocean_runtime::reading` allows, no shell and no model. Verify with
+  `cargo test --locked -p ocean-agent --lib own_agents` and
+  `cargo test --locked -p ocean-daemon --test helpers`.
+- `src/old_helpers.rs` deletes the plugin `ocean-subagents` and its agent when the daemon
+  starts, before any plugin does. It knows them by the SHA-256 of every version that main
+  ever had, which no longer changes. One changed file, or a link, keeps the whole folder.
+  It must never look into the state folder, where the results of the old helpers are.
+  Verify with `cargo test --locked -p ocean-agent --lib old_helpers` and
+  `cargo test --locked -p ocean-daemon --test old_helpers`.
 - `src/settings_file.rs` changes one named entry and keeps the owner's comments.
   It refuses an edit that would add a problem. Verify all of this with
   `cargo test --locked -p ocean-agent --lib -- settings config:: policy_hook`

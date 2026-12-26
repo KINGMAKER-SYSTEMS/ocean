@@ -772,7 +772,7 @@ impl FederationSupervisor {
         }
     }
 
-    /// Enumerate durable credentials and start one task tree per non-Revoked
+    /// Enumerate durable credentials and start one task tree per open, non-Revoked
     /// room. Missing/invalid config downgrades those rooms to Recovering so a
     /// previous process can never leave stale Live chrome behind.
     pub(super) async fn startup(&self) {
@@ -789,7 +789,12 @@ impl FederationSupervisor {
             // A database that does not answer is no reason to leave a room out: the
             // room's own task asks it again.
             let state = durable_state(&self.inner.rooms, &credential.room_id);
-            if state == Ok(RoomAccessState::Revoked) {
+            // A closed room has nothing left to receive.
+            let open = self
+                .inner
+                .rooms
+                .read(|store| store.is_open(&credential.room_id));
+            if state == Ok(RoomAccessState::Revoked) || matches!(open, Ok(false)) {
                 continue;
             }
             if self.inner.client.is_none() {
@@ -2312,7 +2317,7 @@ async fn patch_operator_name(
 }
 
 /// Send one rename for a credential, then settle the pending record and, on
-/// success, the local federated roster of every room on that credential.
+/// success, the local federated roster of every open room on that credential.
 async fn rename_credential(
     inner: &Arc<SupervisorInner>,
     client: &FederationClient,
@@ -2367,7 +2372,7 @@ async fn retry_pending_rename(
     }
 }
 
-/// Mirror an accepted rename into the stored roster of every room on this
+/// Mirror an accepted rename into the stored roster of every open room on this
 /// credential so the snapshot shows it before the next roster refresh. The
 /// read-modify-write holds one store lock; presence is left untouched.
 fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name: &str) {
@@ -2378,7 +2383,9 @@ fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name:
                 continue;
             }
             let projection = store.room_access(&credential.room_id)?;
-            if projection.state == RoomAccessState::Revoked {
+            if projection.state == RoomAccessState::Revoked
+                || !store.is_open(&credential.room_id)?
+            {
                 continue;
             }
             let mut members = projection.members;
@@ -2434,14 +2441,15 @@ async fn run_room(
         };
         let credential = inner.rooms.read(|store| {
             let credential = store.room_credential(key)?;
-            let state = store.room_access(key)?.state;
-            Ok::<_, ocean_store::RoomStoreError>((credential, state))
+            let goes_on =
+                store.is_open(key)? && store.room_access(key)?.state != RoomAccessState::Revoked;
+            Ok::<_, ocean_store::RoomStoreError>(credential.filter(|_| goes_on))
         });
         let began = Instant::now();
         let report = match credential {
             Err(_) => EpochReport::failed(Trouble::LocalDatabase),
-            Ok((None, _)) | Ok((_, RoomAccessState::Revoked)) => return,
-            Ok((Some(credential), _)) => {
+            Ok(None) => return,
+            Ok(Some(credential)) => {
                 let report = run_epoch(
                     inner.clone(),
                     client,
@@ -9019,6 +9027,30 @@ mod tests {
         wait_for_local_name(&rooms, &key, "Smaths").await;
         assert_eq!(fake.operator_calls.lock().await.len(), 2);
         assert!(supervisor.inner.pending_renames.lock().unwrap().is_empty());
+
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_closed_room_does_not_keep_the_others_from_a_new_owner_name() {
+        let (rooms, key, _fake, supervisor, server) =
+            rename_fixture("rename-open", "rename-open-b").await;
+        let closed = RoomKey::new("closed");
+        let members = rooms.read(|store| store.room_access(&key)).unwrap().members;
+        rooms
+            .write(|store| {
+                store.create(closed.clone(), "Closed", None, chrono::Utc::now())?;
+                store.install_room_credential(&closed, "rename-open-b", RENAME_HUMAN)?;
+                store.update_room_access_safe(&closed, None, Some(&members), None)?;
+                store.close(&closed)
+            })
+            .unwrap();
+
+        supervisor.propagate_owner_rename("Grace").await;
+
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("Grace"));
+        assert_eq!(local_member_name(&rooms, &closed).as_deref(), Some("Ada"));
 
         supervisor.shutdown().await;
         server.abort();
