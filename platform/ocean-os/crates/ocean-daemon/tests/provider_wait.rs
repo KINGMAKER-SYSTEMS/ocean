@@ -365,11 +365,10 @@ async fn a_chat_goes_on_by_itself_when_its_provider_is_back() {
     let transcript = session["transcript"].as_array().unwrap();
     let requests = transcript.iter().filter(|row| row["role"] == "user");
     assert_eq!(requests.count(), 1, "{session}");
-    let message = fixture.message(&turn).await;
-    assert_eq!(
-        (&message["state"], &message["attempt"]),
-        (&json!("done"), &json!(2))
-    );
+    // The chat is saved before the message is.
+    let path = format!("/v1/messages/{turn}");
+    let message = fixture.once(&path, |it| it["state"] == "done").await;
+    assert_eq!(message["attempt"], 2);
     assert_ne!(message["turn_id"], json!(turn));
     fixture.nothing_waits().await;
     // The hooks heard of one end.

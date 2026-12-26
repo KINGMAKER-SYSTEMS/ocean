@@ -1,6 +1,6 @@
 //! Starts the programs that Ocean runs, and stops them together with everything
-//! they started. Of Ocean's crates it uses only ocean-core, so that the others can
-//! use it.
+//! they started. It also asks the disk about a folder in which something is to run. Of
+//! Ocean's crates it uses only ocean-core, so that the others can use it.
 
 use std::ffi::OsStr;
 use std::future::Future;
@@ -14,6 +14,7 @@ use tokio::process::Child;
 #[cfg(unix)]
 use tokio::time::{sleep, timeout};
 
+pub mod folder;
 pub mod walls;
 
 /// How long the pipe filters of a stopped command may take to print.
