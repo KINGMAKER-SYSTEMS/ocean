@@ -15,7 +15,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Native CLI activity events forward to tool lifecycle events without dispatching native calls again. A launch counts as a start for the round retry, which never runs a CLI again; `ocean-agent` lets the turn move on only when the CLI refused before a real step; cancellation/error/timeout closes outstanding native activities. Native execution authority remains Agent-owned explicit skip-all delegation, not a per-tool permission bridge.
 
 - `AgentRun.model_rounds` counts completed provider rounds, including reserved
-  synthesis, rather than transcript rows.
+  synthesis, rather than transcript rows. An answer counts for
+  `AgentConfig::rounds_of`: one, or each step of a native CLI's run in a turn that limits
+  them (`StreamOptions::native_cli_steps`). Such a run gets what the turn has left, and
+  one that ends with `NativeRunEnd::MaxTurns` ends the turn like any other step limit.
+  Whoever counts the rounds of saved rows has to ask `rounds_of`. Verify with
+  `cargo test --locked -p ocean-runtime --lib rounds_of_a_turn_count`.
 - A turn whose provider stopped goes on in a new run on another route.
   `AgentConfig::rounds_done` tells that run how many rounds the saved history already
   has: they count toward the limit and the total, notes they caused are not given
@@ -50,8 +55,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
   for injected and native providers) and a 1,800-second total ceiling per
   attempt by default. Native CLI rounds instead default to 7,200 seconds;
-  stdout progress resets idle and open native commands suspend idle, excluding
-  the synthetic delegation launch marker. The native idle limit is
+  stdout progress resets idle and open native commands suspend idle. The native idle limit is
   `NATIVE_QUIET_SECS` (600 seconds) because a CLI can be silent for a whole
   model request; a longer `OCEAN_PROVIDER_STALL_SECS` raises it and a shorter one
   does not lower it. Other providers use the stall setting as it is (120

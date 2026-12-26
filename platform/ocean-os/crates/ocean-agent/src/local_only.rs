@@ -47,6 +47,20 @@ impl PromptControl {
         self.local_only
     }
 
+    /// Whether the chat stays on its owner's computers with a turn that asked for `asked`.
+    /// `session` is the chat as it was.
+    pub(crate) fn stays_local(
+        &self,
+        session: Option<&session::Session>,
+        asked: &ModelSelection,
+    ) -> bool {
+        let mark = session.and_then(|session| session.local_only);
+        // Several people post in a room, so its own mark decides, or its agent's.
+        let in_a_room = session.is_some_and(|session| session.room_session);
+        let by_model = || !self.only_reads && selection_stays_local(asked);
+        self.local_only || !in_a_room && mark.unwrap_or_else(by_model)
+    }
+
     /// Decide whether the chat stays on its owner's computers from this turn on.
     /// `asked` is the model that the turn asked for, and `session` the chat as it was.
     /// An error says that the turn must not run.
@@ -58,11 +72,8 @@ impl PromptControl {
         serves: &ModelSelection,
     ) -> anyhow::Result<()> {
         let mark = session.and_then(|session| session.local_only);
-        // Several people post in a room, so its own mark decides, or its agent's.
-        let in_a_room = session.is_some_and(|session| session.room_session);
-        let by_model = || !self.only_reads && selection_stays_local(asked);
         let required = self.local_only;
-        self.local_only = required || !in_a_room && mark.unwrap_or_else(by_model);
+        self.local_only = self.stays_local(session, asked);
         if self.local_only && !selection_stays_local(serves) {
             let what = if required { "agent or room" } else { "chat" };
             let model = format!("{}/{}", serves.provider.as_str(), serves.model);

@@ -226,6 +226,7 @@ fn synthetic_history(count: usize) -> Vec<Message> {
                     usage: Usage::default(),
                     stop_reason: StopReason::Stop,
                     error_message: None,
+                    native_run: None,
                     timestamp: 0,
                 })
             } else {
@@ -255,6 +256,7 @@ fn synthetic_round_additions(rounds: usize) -> Vec<(Message, Message)> {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             });
             let result = Message::ToolResult(ToolResultMessage {

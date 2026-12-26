@@ -379,7 +379,77 @@ glm = 1800
 "glm/glm-5.4" = 2400
 ```
 
-Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+
+### How many steps a turn may take
+
+A turn ends after 200 model rounds, or after the number in `OCEAN_AGENT_MAX_TURNS`. A
+request can set its own limit with `max_turns` (`ocean prompt --max-turns 80`). A turn
+that reaches it ends with the stop reason `max_turns`, and its work so far stays in the
+chat.
+
+Grok, Cursor and Antigravity run their own rounds inside of one, so 200 rounds of Ocean
+do not limit them. There only the `max_turns` of a request does:
+
+- Every tool that the program starts is a step, and its answer is one. `model_rounds`
+  counts them the same way.
+- When the last step of the limit has ended, or one more begins beside those that still
+  run, Ocean stops the program and its process group. Text and steps are kept. A file
+  that it was writing stays as it is, and its step says that it did not finish.
+- A person's own chat is never stopped at a count, also if its client sends `max_turns`.
+  The status line of the terminal says `82 steps so far`.
+
+### What Grok, Cursor and Antigravity get of a chat
+
+These programs cut a text that is too long for them, so Ocean sends at most 98,000 bytes
+(150,000 to Antigravity) and chooses what goes. Instructions take at most half of that. The
+`AGENTS.md` files nearest to the turn's folder come first, and one without room is named by
+its path for the program to read. Then come the newest messages. A line in the chat says
+how many older ones were left out, and once which `AGENTS.md` files the program has to read
+itself. If it often leaves out what you need, move such rules nearer to where they apply or
+use another route for that chat.
+
+### One conversation with Grok or Antigravity
+
+Every turn starts a new conversation of the program and sends the chat again. With this in
+`ocean.toml`, a chat that a person leads goes on with one conversation instead, and the
+program gets only what is new:
+
+```toml
+[native_cli]
+resume = true
+```
+
+It is off, because nobody has measured yet what a resumed conversation costs and remembers.
+It counts from the next start of the daemon. Ocean knows a conversation only while the
+daemon runs, so after a restart, and after `ocean restore`, a new one begins with the chat
+as it is then.
+
+- The help of the installed program has to name `--resume` (Grok) or `--conversation`
+  (Antigravity). Cursor always gets the whole chat.
+- Provider, model, folder, instructions and all messages so far have to be the same as when
+  the program last answered. After an edit, a removed message or a turn on another model,
+  a new conversation begins with the chat as it is then.
+- After a turn that failed, was stopped or did not say that it was done, too.
+- If the program refuses before it did anything, for example because it has the conversation
+  open elsewhere, it is started once more with the whole chat.
+- A job always starts afresh.
+
+Ten probes measure what only the real programs can tell. They take small paid turns on the
+accounts that Grok and Antigravity are signed in to, and print what they found:
+
+```bash
+cargo test --locked -p ocean-protocol --lib probes -- --ignored --nocapture --test-threads=1
+```
+
+| Question | Probe, after `probes::` | Grok | Antigravity | Cursor |
+| --- | --- | --- | --- | --- |
+| Does a resumed conversation remember, and what does it cost? | `grok_goes_on`, `antigravity_goes_on` | not measured | not measured | not measured |
+| How does a run end at a step limit? | `grok_ends_at`, `antigravity_ends_at` | not measured | not measured | not measured |
+| How does it end after a stop signal? | `grok_ends_after`, `antigravity_ends_after` | not measured | not measured | not measured |
+| Do project rules reach the model twice? | `grok_reads`, `antigravity_reads_project` | not measured | not measured | not measured |
+| Does `--effort` do the same as the effort in a model's name? | `antigravity_takes` | no such names | not measured | no such names |
+| Does one process answer two messages? | `antigravity_reads_two` | not measured | not measured | not measured |
 
 ### Mistakes in `ocean.toml`
 

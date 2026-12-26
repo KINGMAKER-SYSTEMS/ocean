@@ -6,6 +6,8 @@ pub use ocean_providers::{PromptCache, ThinkingLevel, ThinkingLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::{NativeConversationSlot, NativeRun, NativeRunLog};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Content {
@@ -110,6 +112,14 @@ pub struct AssistantMessage {
     pub stop_reason: StopReason,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error_message: Option<String>,
+    /// What the native CLI did that wrote this answer. No provider gets it: see
+    /// [`crate::native_run`].
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "crate::native_run::if_readable"
+    )]
+    pub native_run: Option<Box<NativeRun>>,
     #[serde(default = "now_ms")]
     pub timestamp: i64,
 }
@@ -263,6 +273,14 @@ pub struct StreamOptions {
     /// daemon-owned skip-all policy. Not inferred from tool schemas or API keys.
     pub native_cli_authorized: bool,
     pub native_cli_cwd: Option<std::path::PathBuf>,
+    /// How many steps ([`NativeRun::steps_taken`]) a native run may take before it is
+    /// stopped. `None`: as many as it needs.
+    pub native_cli_steps: Option<u32>,
+    /// Gets the record of a native run while the program works.
+    pub native_run: Option<NativeRunLog>,
+    /// Lets a native CLI go on with the conversation in it, and gets the one that its
+    /// run leaves. `None`: every run starts with the whole chat.
+    pub native_conversation: Option<NativeConversationSlot>,
     /// The request belongs to a chat, an agent or a room that stays on its owner's own
     /// computers. [`crate::stream_simple`] refuses one that would leave them.
     pub local_only: bool,
@@ -550,6 +568,9 @@ pub enum AssistantMessageEvent {
     NativeProgress {
         usage: Usage,
     },
+    /// A native CLI is about to start. What follows can have effects, so nobody may ask
+    /// for this reply again.
+    NativeRun,
     /// Observational native activity, never an Ocean tool execution request.
     NativeToolStart {
         id: String,
@@ -870,6 +891,7 @@ mod tests {
                 },
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             };
             assert_eq!(message.context_tokens(), expected, "{api}");
@@ -973,6 +995,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 8,
         };
         assert_round_trip(

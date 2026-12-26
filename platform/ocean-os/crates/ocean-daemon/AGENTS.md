@@ -381,7 +381,7 @@ target.
 
 - Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 
-- `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `no answer`, `CLI unavailable`; only the first is ready) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
+- `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `no answer`, `CLI unavailable`; only the first is ready) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). `native_cli_abilities` says per provider what the installed version can do (`version`, `resume`, `step_limit`, `effort`, `tool_server`, `many_messages`, `asks_first`); a provider is absent until a thread has read its help, which the list never waits for. The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
 - `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`), or its provider replaced the model with another (`model_retired`, which names the successor).
 
@@ -440,7 +440,9 @@ target.
   holds a per-id lock through admission, so a repeat gets the first answer. The
   id is also the id of its first turn. The row is written under the session lease
   before `DurableTurnGuard` records the turn, and settled under the same lease
-  through `DurableTurnGuard::finish_message` or its abandoned path. Admission
+  through `DurableTurnGuard::finish_message` or its abandoned path. The guard shares
+  that lease until the end of the turn is saved: a turn that was dropped or panicked
+  still has there what it said and did, and no other turn comes in between. Admission
   refuses only before the session file records the turn, and a refusal deletes the
   row, or ends it when the turn was to be resumed. While that is not saved, the
   next daemon could still run the turn, so the answer is `message_lookup_failed`.
@@ -548,6 +550,7 @@ target.
   identifiers; never log callback descriptions or arbitrary error chains.
 
 - An implicit project (`ocean_agent::git_project`) is listed after the registered ones and never starts Git: `git_dirty` stays null and `worktrees` empty. It has no extension scope, `PATCH` refuses it with 409, and a turn that names it is scoped by its folder alone. So is a turn with an id that no registered project has: the id of an implicit project changes with its `origin`, and clients keep the old one.
+- A route that reads the folder of a chat or a project itself does so on a blocking thread (`read_disk` in `filesystem.rs`): an async thread that waits for a disk that does not answer is lost, and there are only as many as processors.
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. A folder whose disk does not answer (`folders_now`) gets no git call at all: starting one there never comes back, and takes a thread of the daemon with it. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
 - Startup resolves `OCEAN_BIND`, one address or several with commas, once to parsed socket addresses before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes them without re-reading or re-parsing the environment. `listeners.rs` takes them before any store opens and serves them, with `[::1]` beside `127.0.0.1`. Only the first has to be there; a later one that this computer does not have yet is looked for every five seconds. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon listeners` and `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`. Its `clients` is
@@ -1071,6 +1074,9 @@ target.
   wins. A voice model that can't resolve is left out here, because the
   runtime fails a turn whose agent model is missing.
   Verify with `cargo test --locked -p ocean-daemon voice_role`.
+- A `call-voice` turn is admitted through `DurableTurnGuard` like every other, so a
+  failed one leaves its message in the chat. Its origin, `call`, keeps a restart from
+  continuing it: nobody is on the line any more, and it would run with tools.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
   Verify with `cargo test --locked -p ocean-daemon call_runner_`.
@@ -1227,7 +1233,9 @@ target.
   saves the session's terminal outcome, including `max_turns` and
   `last_turn_model_rounds`, before the
   daemon publishes completion. Verify with
-  `cargo test --locked -p ocean-daemon --test agent_turn_max_turns`. The registry's exact terminal
+  `cargo test --locked -p ocean-daemon --test agent_turn_max_turns`; `--test native_step_limit`
+  does it with a script in the place of `grok`, and `--test native_conversation` runs a chat
+  that goes on with one conversation of it. The registry's exact terminal
   transition is authoritative for the agent-rail `TurnFinished`: a cancel race
   must publish `Cancelled` with no failure error even when the runtime result
   was res-derived as failed or completed, and an orphan guard that settles a

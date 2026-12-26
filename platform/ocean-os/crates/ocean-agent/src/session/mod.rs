@@ -10,10 +10,12 @@ mod autotitle;
 mod edits;
 mod goal;
 mod index;
+mod native_steps;
 mod notices;
 mod saved_job;
 mod search;
 mod undone;
+mod unsaved;
 mod window;
 pub(crate) use autotitle::{TitleCall, Titles};
 pub(crate) use edits::{successful_calls, written_by, EditRecord};
@@ -23,6 +25,7 @@ pub(crate) use index::SessionIndex;
 pub use index::{BadEnding, SessionOverview};
 pub use saved_job::SavedJob;
 pub(crate) use undone::undone_files_in;
+pub(crate) use unsaved::{Unsaved, UnsavedTurn};
 pub(crate) use window::session_window;
 pub use window::SessionWindow;
 
@@ -1521,7 +1524,14 @@ pub(crate) fn session_display_title(session: &Session) -> String {
 pub(crate) fn session_detail(session: Session) -> SessionDetail {
     let shown = with_targets(&session.messages);
     let transcript = shown.iter().map(transcript_entry).collect();
-    let tool_context = shown.iter().flat_map(tool_context_entries).collect();
+    let tool_context = (0..)
+        .zip(shown.iter())
+        .flat_map(|(row, message)| {
+            let native = native_steps::steps(row, message).into_iter();
+            let native = native.flat_map(|(call, result)| [call, result]);
+            native.chain(tool_context_entries(message))
+        })
+        .collect();
     let messages = session
         .messages
         .iter()
@@ -1911,6 +1921,7 @@ mod history_search_tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp,
         })
     }
@@ -2153,6 +2164,7 @@ mod title_tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }),
         ];
@@ -2576,6 +2588,7 @@ mod body_strip_tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 1,
             }));
         }

@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::{in_stream_base_resp, in_stream_error, stated_error};
+use crate::failure::{in_stream_base_resp, in_stream_error, stated_error, stream_failure};
 use crate::providers::{effort_name, stable_session_id, Provider};
 use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
@@ -60,7 +60,7 @@ fn describe_stream_error(error: &Value) -> String {
     if !error["code"].is_null() {
         s.push_str(&format!(" (code: {})", error["code"]));
     }
-    s
+    stream_failure(error, s)
 }
 
 #[derive(Deserialize, Debug)]
@@ -540,6 +540,26 @@ fn normalize_glm_messages(messages: &mut Vec<Value>) {
     }
 }
 
+/// A user row with `content`, behind that of the user row `earlier`.
+fn user_row(earlier: Option<Value>, content: Value) -> Value {
+    let content = match (earlier.map(|mut row| row["content"].take()), content) {
+        (None, content) => content,
+        (Some(Value::String(earlier)), Value::String(text)) => {
+            json!(format!("{earlier}\n\n{text}"))
+        }
+        (Some(earlier), content) => {
+            let parts = |content, end| match content {
+                Value::Array(parts) => parts,
+                text => vec![json!({
+                    "type": "text", "text": format!("{}{end}", text.as_str().unwrap_or_default())
+                })],
+            };
+            json!([parts(earlier, "\n\n"), parts(content, "")].concat())
+        }
+    };
+    json!({"role": "user", "content": content})
+}
+
 fn convert_messages(
     system_prompt: Option<&str>,
     messages: &[Message],
@@ -570,8 +590,9 @@ fn convert_messages(
                 // The chat templates of some open models (Gemma, Mistral Nemo)
                 // refuse a user message right after a tool result or another
                 // user message, and the server then fails the request. Any
-                // server that the operator chose can run one, so there a note
-                // joins the result, or the message that follows it.
+                // server that the operator chose can run one. So there a note
+                // joins the result before it, and user messages in a row, such
+                // as one that got no reply and the next, go as one.
                 let result = out
                     .last_mut()
                     .filter(|row| own_server && m.is_runtime_note() && row["role"] == "tool");
@@ -581,16 +602,12 @@ fn convert_messages(
                     result["content"] = json!(format!("{output}\n\n{note}"));
                     continue;
                 }
-                let follows_note = message_index
-                    .checked_sub(1)
-                    .is_some_and(|before| messages[before].is_runtime_note());
-                let note = out
-                    .pop_if(|row| own_server && follows_note && row["role"] == "user")
-                    .and_then(|row| {
-                        let note = row["content"].as_str()?;
-                        Some(Content::text(format!("{note}\n\n")))
-                    });
-                let content: Vec<_> = note.iter().chain(content).collect();
+                let before = message_index.checked_sub(1).map(|it| &messages[it]);
+                let earlier = out.pop_if(|row| {
+                    own_server
+                        && matches!(before, Some(Message::User { .. }))
+                        && row["role"] == "user"
+                });
                 // If any image is present AND the model takes image parts, emit
                 // the content-array form so vision turns survive. Otherwise keep
                 // the text form: a text-only model rejects the image part with a
@@ -611,7 +628,7 @@ fn convert_messages(
                             _ => None,
                         })
                         .collect();
-                    out.push(json!({"role": "user", "content": parts}));
+                    out.push(user_row(earlier, json!(parts)));
                 } else {
                     // Text form. Each image (only reachable on a no-vision
                     // model) degrades to a bracketed note so the model still
@@ -632,7 +649,7 @@ fn convert_messages(
                             _ => {}
                         }
                     }
-                    out.push(json!({"role": "user", "content": text}));
+                    out.push(user_row(earlier, json!(text)));
                 }
             }
             Message::Assistant(a) => {
@@ -1946,6 +1963,7 @@ impl Provider for OpenAiProvider {
                         usage: usage.clone(),
                         stop_reason: StopReason::Error,
                         error_message: Some(msg),
+                        native_run: None,
                         timestamp: now_ms(),
                     };
                     yield Ok(AssistantMessageEvent::Error { reason: StopReason::Error, error: am });
@@ -2172,6 +2190,7 @@ impl Provider for OpenAiProvider {
                     ),
                     usage: usage.clone(),
                     stop_reason: StopReason::Error,
+                    native_run: None,
                     error_message: Some(
                         "the provider's content filter blocked the response".to_string(),
                     ),
@@ -2284,6 +2303,7 @@ impl Provider for OpenAiProvider {
                 usage,
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             };
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
@@ -3204,6 +3224,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -3392,6 +3413,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })
         };
@@ -3451,6 +3473,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })
         };
@@ -3865,6 +3888,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })
     }
@@ -4099,6 +4123,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
             Message::ToolResult(crate::types::ToolResultMessage {
@@ -4123,6 +4148,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
         ];
@@ -4257,6 +4283,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
         let context = Context {
@@ -4384,6 +4411,48 @@ mod tests {
         assert_eq!(parts[0]["text"], format!("{first}\n\n{second}\n\n"));
         assert_eq!(parts[1]["text"], "look");
         assert_eq!(parts[2]["type"], "image_url");
+    }
+
+    #[test]
+    fn user_messages_in_a_row_go_as_one_unless_the_provider_is_known() {
+        let picture = || Content::Image {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        let sent = |provider: &str, first: Vec<Content>| {
+            let mut model = Model::openai_compat(provider, "m", "http://localhost/v1", 32_768, 512);
+            model.supports_images = true;
+            let first = Message::User {
+                content: first,
+                timestamp: 0,
+            };
+            let context = Context {
+                messages: vec![
+                    first,
+                    Message::user_text("two"),
+                    Message::user_text("three"),
+                ],
+                ..Default::default()
+            };
+            let body = test_body(&model, &context, &StreamOptions::default());
+            let rows = body["messages"].as_array().unwrap().clone();
+            assert!(rows.iter().all(|row| row["role"] == "user"), "{rows:?}");
+            rows
+        };
+        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+            let rows = sent(provider, vec![Content::text("one")]);
+            assert_eq!(rows.len(), 1, "{provider}");
+            assert_eq!(rows[0]["content"], "one\n\ntwo\n\nthree");
+        }
+        let rows = sent("ollama", vec![Content::text("one"), picture()]);
+        assert_eq!(rows.len(), 1);
+        let parts = rows[0]["content"].as_array().unwrap();
+        let texts: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        assert_eq!((parts.len(), texts), (4, vec!["one", "two", "three"]));
+        assert_eq!(sent("deepseek", vec![Content::text("one")]).len(), 3);
     }
 
     #[test]

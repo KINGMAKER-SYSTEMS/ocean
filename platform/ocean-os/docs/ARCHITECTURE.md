@@ -194,7 +194,8 @@ who reads the chat, on what screen, and what that screen draws. It is the
 "Current client" section of the system prompt and ends with "Nobody can answer
 here." where the row says so. When to ask and which tool to use is not its
 subject; the base prompt and the tools say that. A name without a row is told
-only that the client is new, and the name itself never reaches the prompt.
+only that the client is new, and the name itself never reaches the prompt. A native CLI
+(Grok, Cursor, Antigravity) does not get the lines about components and browser tools.
 
 An operator can replace the text of a client that has a flag, without a rebuild:
 a non-empty `assistants/<FLAG>/system.md` in the daemon's configuration folder

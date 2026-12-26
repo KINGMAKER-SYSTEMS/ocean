@@ -177,6 +177,9 @@ pub(super) async fn models_list(
             ocean_protocol::providers::native_cli::native_cli_sandbox(p).map(|s| (p, s))
         })
         .collect();
+    let native_abilities = tokio::task::spawn_blocking(native_abilities)
+        .await
+        .unwrap_or_default();
     let models: Vec<_> = models
         .iter()
         .map(|model| {
@@ -211,6 +214,7 @@ pub(super) async fn models_list(
         "provider_accounts": provider_accounts,
         "native_cli_status": native_status,
         "native_cli_sandbox": native_sandbox,
+        "native_cli_abilities": native_abilities,
         // This daemon enforces an agent package's `fallback` allowlist (#952).
         // AgentsWorld refuses to run Foreman through a daemon that does not say so,
         // because an older build silently ignores the key.
@@ -218,6 +222,20 @@ pub(super) async fn models_list(
         // This daemon honors a turn's `exact_model`; an older build ignores it.
         "exact_model": true,
     }))
+}
+
+/// What the installed version of each native CLI can do. One is absent while Ocean does
+/// not know it: the list never waits for a program.
+fn native_abilities() -> std::collections::BTreeMap<String, ocean_providers::NativeAbilities> {
+    use ocean_providers::ProviderId::{Antigravity, Cursor, Grok};
+    [Grok, Cursor, Antigravity]
+        .into_iter()
+        .filter_map(|provider| {
+            let program = ocean_providers::native_cli_executable(&provider)?;
+            let abilities = ocean_providers::native_cli_abilities(&program)?;
+            Some((provider.as_str().to_owned(), abilities))
+        })
+        .collect()
 }
 
 type CatalogLocal = HashMap<String, ocean_providers::LocalModelState>;

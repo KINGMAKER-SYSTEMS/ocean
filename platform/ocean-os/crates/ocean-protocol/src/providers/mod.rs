@@ -3,6 +3,7 @@ pub mod codex;
 pub mod google;
 pub mod hub;
 pub mod native_cli;
+pub mod native_conversation;
 mod native_prompt;
 pub mod openai;
 mod text_tool_calls;

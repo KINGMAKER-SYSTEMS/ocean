@@ -78,6 +78,16 @@ pub struct DaemonConfig {
     pub alerts: Option<AlertsSection>,
     pub code: CodeSection,
     pub walls: WallsSection,
+    pub native_cli: NativeCliSection,
+}
+
+/// The `[native_cli]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCliSection {
+    /// Whether Grok and Antigravity go on with one conversation in a person's chat. Off
+    /// until somebody has measured what they remember of it and what it costs.
+    pub resume: bool,
 }
 
 /// The `[code]` table.

@@ -2,7 +2,9 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ocean_protocol::{Content, Message, Model, Provider, StreamOptions, ThinkingLevel, Tool};
+use ocean_protocol::{
+    AssistantMessage, Content, Message, Model, Provider, StreamOptions, ThinkingLevel, Tool,
+};
 use serde_json::Value;
 
 use crate::artifacts::SharedArtifacts;
@@ -504,8 +506,9 @@ pub struct AgentConfig {
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_options: StreamOptions,
     pub max_turns: u32,
-    /// Rounds of this turn that an earlier run has finished on another route. The
-    /// history ends with them. They count toward `max_turns` and
+    /// Rounds of this turn that an earlier run has finished on another route, counted as
+    /// [`AgentConfig::rounds_of`] does. The history ends with them. They count toward
+    /// `max_turns` and
     /// [`AgentRun::model_rounds`](crate::AgentRun::model_rounds).
     pub rounds_done: u32,
     /// The run goes on with a turn that has waited for its provider, so even its first
@@ -607,6 +610,16 @@ impl AgentConfig {
         self
     }
 
+    /// How many rounds `answer` counts for: one. A native CLI runs its own rounds inside
+    /// of it, and in a turn that limits them (`StreamOptions::native_cli_steps`) each of
+    /// its steps is one.
+    pub fn rounds_of(&self, answer: &AssistantMessage) -> u32 {
+        match &answer.native_run {
+            Some(run) if self.stream_options.native_cli_steps.is_some() => run.steps_taken(),
+            _ => 1,
+        }
+    }
+
     /// Resolved provider round ceiling in seconds (configured value or the default).
     pub fn turn_timeout_secs(&self) -> u32 {
         self.turn_timeout_secs
@@ -679,9 +692,12 @@ impl RetryScope {
     }
 }
 
-/// What a local-route turn is waiting on, for [`AgentEvent::ProviderWaiting`].
+/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first are
+/// about a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitPhase {
+    /// The disk with the folder of the turn does not answer.
+    Folder,
     /// Loading an idle model, before the request can be fitted to its window.
     Load,
     /// Queued at the local model gate for a free slot.
@@ -693,6 +709,7 @@ pub enum WaitPhase {
 impl WaitPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Folder => "folder",
             Self::Load => "load",
             Self::Gate => "gate",
             Self::FirstToken => "first_token",
@@ -848,9 +865,9 @@ pub enum AgentEvent {
         reason: String,
         scope: RetryScope,
     },
-    /// A local-route turn is waiting at the gate or for its first token. Sent
-    /// when the wait starts and again on an interval while it lasts. Transient
-    /// status: never written to the durable session log.
+    /// A turn is waiting for its folder, or on a local route at the gate or for its
+    /// first token. Sent when the wait starts and again on an interval while it lasts.
+    /// Transient status: never written to the durable session log.
     ProviderWaiting {
         session_id: Option<String>,
         phase: WaitPhase,
@@ -866,6 +883,12 @@ pub enum AgentEvent {
         hook: String,
         event: String,
         result: String,
+        message: String,
+    },
+    /// One line for the person about this turn. The chat has the same line when it is
+    /// opened again.
+    Notice {
+        session_id: Option<String>,
         message: String,
     },
     /// The agent wants the client to mount or update an interactive component.
@@ -937,6 +960,7 @@ impl AgentEvent {
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::HookRan { .. }
+            | AgentEvent::Notice { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -980,6 +1004,7 @@ impl AgentEvent {
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::ProviderWaiting { session_id, .. }
             | AgentEvent::HookRan { session_id, .. }
+            | AgentEvent::Notice { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }

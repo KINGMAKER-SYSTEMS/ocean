@@ -18,11 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{home_dir_with, ProviderId, ThinkingLevel};
+use crate::{home_dir_with, native_cli_abilities, ProviderId, ThinkingLevel};
 
 /// Tests wait longer: a loaded machine can take seconds to start a script.
-const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
-const STATUS_OUTPUT_LIMIT: u64 = 32 * 1024;
+pub(crate) const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
+pub(crate) const STATUS_OUTPUT_LIMIT: u64 = 32 * 1024;
 /// How long a probe's result stands. Some CLIs reach their service to answer
 /// (`grok models` takes seconds on a slow link), and the catalog asks once
 /// per provider several times per request. Signing in or out through the CLI
@@ -71,7 +71,13 @@ pub fn native_cli_executable(provider: &ProviderId) -> Option<PathBuf> {
 
 /// Run a bounded, non-inference login/readiness probe using current process env.
 pub fn native_cli_status(provider: &ProviderId) -> NativeCliStatus {
-    native_cli_status_with(provider, &std::env::vars().collect())
+    let vars = std::env::vars().collect();
+    // Every turn asks for the status first. So the program can say what it can do while
+    // it is asked, and the first turn after a start knows that too.
+    if let Some(executable) = native_cli_executable_with(provider, &vars) {
+        native_cli_abilities(&executable);
+    }
+    native_cli_status_with(provider, &vars)
 }
 
 /// Discover the signed-in Antigravity CLI's model IDs and display labels.
@@ -282,12 +288,12 @@ fn command_name(provider: &ProviderId) -> Option<&'static str> {
 }
 
 /// Why a program said nothing.
-enum Silence {
+pub(crate) enum Silence {
     CannotStart,
     TookTooLong,
 }
 
-fn bounded_cli_output(
+pub(crate) fn bounded_cli_output(
     executable: &Path,
     args: &[&str],
     deadline: Duration,
@@ -392,12 +398,12 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
     #[cfg(unix)]
-    fn script(path: &Path, body: &str) {
+    pub(crate) fn script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -406,7 +412,7 @@ mod tests {
     /// Serializes stub-CLI tests. A fork that runs while another test still
     /// holds a stub open for writing makes its exec fail with ETXTBSY, which
     /// the probe reads as Unavailable.
-    fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -840,7 +846,8 @@ esac"#,
         assert!(!status.is_ready());
 
         // That was no answer to go by.
-        fs::write(bin.path().join("grok"), "#!/no/such/shell").unwrap();
+        // Without the line end, macOS would hand the file to `sh`.
+        fs::write(bin.path().join("grok"), "#!/no/such/shell\n").unwrap();
         let status =
             native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO, STATUS_DEADLINE);
         assert_eq!(status, NativeCliStatus::Unavailable);
