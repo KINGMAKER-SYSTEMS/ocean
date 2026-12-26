@@ -153,7 +153,19 @@ pub(super) struct FsDirsQuery {
 /// `PRIVATE_FOLDERS` folder or one of the daemon's own, are left out of
 /// `files[]`, as are hard links to files in the daemon's own.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    fs_dirs_in(std::env::var("HOME").ok().as_deref(), &own_folders(), q)
+    read_disk(|| fs_dirs_in(std::env::var("HOME").ok().as_deref(), &own_folders(), q)).await
+}
+
+/// Off the async threads: one that waits for a disk that does not answer is lost to the
+/// daemon.
+async fn read_disk(
+    read: impl FnOnce() -> (StatusCode, Json<serde_json::Value>) + Send + 'static,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let read = tokio::task::spawn_blocking(read).await;
+    read.unwrap_or_else(|error| {
+        let error = json!({ "ok": false, "error": error.to_string() });
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(error))
+    })
 }
 
 fn fs_dirs_in(
@@ -297,11 +309,14 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// daemon's own, present or not, or a hard link to a file in the daemon's own)
 /// or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    fs_file_in(
-        std::env::var("HOME").ok().as_deref(),
-        &own_folders(),
-        &q.path,
-    )
+    read_disk(move || {
+        fs_file_in(
+            std::env::var("HOME").ok().as_deref(),
+            &own_folders(),
+            &q.path,
+        )
+    })
+    .await
 }
 
 fn fs_file_in(

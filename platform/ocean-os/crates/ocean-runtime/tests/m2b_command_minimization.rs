@@ -904,6 +904,7 @@ fn done(content: Vec<Content>, stop: StopReason) -> AssistantMessageEvent {
             usage: Usage::default(),
             stop_reason: stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         },
     }
@@ -1070,6 +1071,7 @@ async fn run_cleanup_on_error_and_cancel(h: &Harness) {
                 usage: Usage::default(),
                 stop_reason: StopReason::Error,
                 error_message: Some("boom".into()),
+                native_run: None,
                 timestamp: 0,
             },
         }],

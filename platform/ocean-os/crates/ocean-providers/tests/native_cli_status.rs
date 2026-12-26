@@ -3,13 +3,22 @@
 //! environment mutation never races.
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use ocean_providers::{native_cli_status, NativeCliStatus, ProviderId};
 
 /// A CLI that fails if run: a Ready answer must come from the key alone.
 fn write_failing_cli(path: &Path) {
-    fs::write(path, "#!/bin/sh\nexit 1\n").unwrap();
+    write_cli(path, "exit 1");
+}
+
+fn write_cli(path: &Path, does: &str) {
+    fs::write(path, format!("#!/bin/sh\n{does}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -74,6 +83,20 @@ fn native_cli_status_unavailable_without_cli_and_ready_on_api_key() {
         native_cli_status(&ProviderId::DeepSeek),
         NativeCliStatus::Unavailable
     );
+
+    // The program is asked what it can do at the same time, also when a key answers for it.
+    let bin = tempfile::tempdir().unwrap();
+    let asked = bin.path().join("asked");
+    let grok = bin.path().join("grok");
+    write_cli(&grok, &format!("echo \"$1\" >>'{}'", asked.display()));
+    std::env::set_var("PATH", bin.path());
+    std::env::set_var("XAI_API_KEY", "fake-xai-key");
+    assert!(native_cli_status(&ProviderId::Grok).is_ready());
+    let since = Instant::now();
+    while !fs::read_to_string(&asked).is_ok_and(|asked| asked.contains("--help")) {
+        assert!(since.elapsed() < Duration::from_secs(60), "never asked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     for (name, value) in names.iter().zip(saved) {
         restore(name, value);

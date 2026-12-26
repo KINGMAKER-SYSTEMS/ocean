@@ -55,6 +55,7 @@ pub(super) fn agent_to_ocean_event(event: AgentTurnEvent) -> Option<OceanEvent> 
         AgentTurnEvent::SlackCanvas { .. } => None,
         AgentTurnEvent::SteeringDelivered { .. } => None,
         AgentTurnEvent::HookRan { .. } => None,
+        AgentTurnEvent::Notice { .. } => None,
     }
 }
 
@@ -81,6 +82,7 @@ pub(super) fn agent_event_type_name(event: &AgentTurnEvent) -> &'static str {
         AgentTurnEvent::SlackCanvas { .. } => "slack_canvas",
         AgentTurnEvent::SteeringDelivered { .. } => "steering_delivered",
         AgentTurnEvent::HookRan { .. } => "hook_ran",
+        AgentTurnEvent::Notice { .. } => "notice",
     }
 }
 
@@ -143,6 +145,14 @@ mod tests {
                     message: "Hook `block-rm` stopped Bash".into(),
                 },
                 "hook_ran",
+            ),
+            (
+                AgentTurnEvent::Notice {
+                    session_id,
+                    turn_id,
+                    message: "3 older messages left out".into(),
+                },
+                "notice",
             ),
             (
                 AgentTurnEvent::ThinkingDelta {

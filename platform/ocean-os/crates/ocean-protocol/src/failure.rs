@@ -11,8 +11,31 @@ use serde_json::{json, Value};
 
 use crate::error::{reset_secs, Error};
 use crate::providers::hub::HubRefusal;
-use crate::providers::native_cli::{ANTIGRAVITY_QUOTA_SPENT, ANTIGRAVITY_SIGN_IN, OUT_OF_CREDIT};
+use crate::providers::native_cli::{
+    antigravity_reset, ANTIGRAVITY_QUOTA_SPENT, ANTIGRAVITY_SIGN_IN, OUT_OF_CREDIT,
+};
 use crate::retry::NEVER;
+
+/// Start of the error for a reply that the provider refused to give or to finish.
+/// What it had shown by then is to be discarded.
+const DECLINED: &str = "the provider declined to answer";
+
+/// The error text for such a reply, with the provider's own reason if it has one.
+pub(crate) fn declined(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("{DECLINED}: {reason}"),
+        None => DECLINED.into(),
+    }
+}
+
+/// `text` about an `error` value sent inside a stream, marked if it says that the
+/// provider refused the content.
+pub(crate) fn stream_failure(error: &Value, text: String) -> String {
+    match named_class(429, &json!({ "error": error })) {
+        Some(FailureClass::Declined) => declined(Some(&text)),
+        _ => text,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,8 +129,13 @@ impl Error {
             Self::Http(_) => FailureClass::Unreachable,
             Self::Cancelled => FailureClass::Cancelled,
             Self::LeavesOwnComputers { .. } => FailureClass::BadRequest,
+            Self::InvalidResponse(text) if text.starts_with(DECLINED) => FailureClass::Declined,
             Self::Other(text) if text.starts_with(ANTIGRAVITY_QUOTA_SPENT) => {
-                FailureClass::QuotaSpent
+                return Failure {
+                    class: FailureClass::QuotaSpent,
+                    resets_in: antigravity_reset(text),
+                    wait_helps: false,
+                };
             }
             Self::Other(text) if text == OUT_OF_CREDIT => FailureClass::NoBalance,
             Self::Other(text) if text == ANTIGRAVITY_SIGN_IN => FailureClass::LoginRejected,
@@ -915,18 +943,30 @@ mod tests {
 
     #[test]
     fn errors_without_a_response_have_a_class() {
+        let spent = |text: &str| Error::Other(format!("antigravity quota exhausted{text}"));
+        for (text, seconds) in [
+            ("", None),
+            ("; resets in 4h12m3s", Some(15_123)),
+            ("; resets in 2d1h", Some(176_400)),
+            ("; resets in 99999999999999999999h", None),
+        ] {
+            let expected = Failure {
+                class: QuotaSpent,
+                resets_in: seconds.map(Duration::from_secs),
+                wait_helps: false,
+            };
+            assert_eq!(spent(text).failure(), expected, "{text}");
+        }
         for (error, class) in [
             (Error::StreamDropped("cut".into()), Interrupted),
             (Error::Cancelled, Cancelled),
-            (
-                Error::Other("antigravity quota exhausted; resets in 4h12m3s".into()),
-                QuotaSpent,
-            ),
             (Error::Other(OUT_OF_CREDIT.into()), NoBalance),
             (Error::Other(ANTIGRAVITY_SIGN_IN.into()), LoginRejected),
             (Error::Other("boom".into()), Other),
             (Error::MissingApiKey("p".into()), Other),
             (Error::InvalidResponse("garbage".into()), Other),
+            (Error::InvalidResponse(declined(None)), Declined),
+            (Error::InvalidResponse(declined(Some("no"))), Declined),
         ] {
             let expected = Failure {
                 class,

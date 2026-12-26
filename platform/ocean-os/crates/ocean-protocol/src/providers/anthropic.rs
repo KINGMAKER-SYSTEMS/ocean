@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::in_stream_error;
+use crate::failure::{declined, in_stream_error};
 use crate::providers::{stable_session_id, thinking_level, Provider};
 use crate::retry::{with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
@@ -859,6 +859,7 @@ impl Provider for AnthropicProvider {
                     usage: usage.clone(),
                     stop_reason: StopReason::Error,
                     error_message: Some(text),
+                    native_run: None,
                     timestamp: now_ms(),
                 }
             };
@@ -1000,11 +1001,9 @@ impl Provider for AnthropicProvider {
                             // A safety classifier declined, perhaps partway:
                             // whatever arrived is to be discarded, complete
                             // tool calls included.
-                            let text = delta.stop_details["explanation"]
-                                .as_str()
-                                .unwrap_or("Claude declined to answer this request");
+                            let text = declined(delta.stop_details["explanation"].as_str());
                             usage.total_tokens = total_tokens(&usage);
-                            let error = failed(&response_model, &usage, text.to_string());
+                            let error = failed(&response_model, &usage, text);
                             yield Ok(AssistantMessageEvent::Error { reason: StopReason::Error, error });
                             return;
                         }
@@ -1086,6 +1085,7 @@ impl Provider for AnthropicProvider {
                 usage,
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             };
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
@@ -1250,6 +1250,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
             Message::ToolResult(crate::types::ToolResultMessage {
@@ -1535,6 +1536,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })
     }
@@ -1559,6 +1561,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -1598,6 +1601,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -1624,6 +1628,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -1657,6 +1662,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
         ];
@@ -1769,6 +1775,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -2224,6 +2231,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         });
         let ctx = Context {
@@ -2602,6 +2610,7 @@ mod tests {
                     usage: Usage::default(),
                     stop_reason: StopReason::Stop,
                     error_message: None,
+                    native_run: None,
                     timestamp: 0,
                 }),
                 Message::user_text("second"),
@@ -2698,6 +2707,7 @@ mod tests {
                     usage: Usage::default(),
                     stop_reason: StopReason::Stop,
                     error_message: None,
+                    native_run: None,
                     timestamp: 0,
                 }),
                 Message::user_text("second"),

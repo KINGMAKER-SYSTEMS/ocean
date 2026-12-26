@@ -410,6 +410,7 @@ fn done(content: Vec<Content>, stop: StopReason) -> AssistantMessageEvent {
             usage: Usage::default(),
             stop_reason: stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         },
     }

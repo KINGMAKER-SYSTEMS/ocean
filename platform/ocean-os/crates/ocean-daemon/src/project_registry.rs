@@ -200,6 +200,19 @@ async fn enrich_projects(
     projects_json
 }
 
+/// Expand ~ → $HOME, create_dir_all, canonicalize. An empty workspace_root passes through
+/// unchanged (existing behavior — the project is created with an empty string and the
+/// daemon treats it as project-less).
+fn made_workspace(named: String) -> Result<String, String> {
+    if named.is_empty() {
+        return Ok(named);
+    }
+    let expanded = expand_tilde(&named);
+    std::fs::create_dir_all(&expanded)
+        .map_err(|error| format!("cannot create workspace directory: {error}"))?;
+    try_canonicalize(&expanded)
+}
+
 /// `POST /v1/projects` — create a project bound to a directory.
 pub(super) async fn project_create(
     State(state): State<AppState>,
@@ -207,35 +220,20 @@ pub(super) async fn project_create(
 ) -> (StatusCode, Json<ProjectResponse>) {
     let now = Utc::now().timestamp_millis();
 
-    // Expand ~ → $HOME, create_dir_all, canonicalize. An empty workspace_root
-    // passes through unchanged (existing behavior — the project is created with
-    // an empty string and the daemon treats it as project-less).
-    let workspace_root = if req.workspace_root.is_empty() {
-        req.workspace_root
-    } else {
-        let expanded = expand_tilde(&req.workspace_root);
-        if let Err(e) = std::fs::create_dir_all(&expanded) {
+    // Off the async threads: one that waits for a disk that does not answer is lost to
+    // the daemon.
+    let made = tokio::task::spawn_blocking(move || made_workspace(req.workspace_root)).await;
+    let workspace_root = match made.unwrap_or_else(|error| Err(error.to_string())) {
+        Ok(root) => root,
+        Err(error) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ProjectResponse {
                     ok: false,
                     project: None,
-                    error: Some(format!("cannot create workspace directory: {e}")),
+                    error: Some(error),
                 }),
             );
-        }
-        match try_canonicalize(&expanded) {
-            Ok(canon) => canon,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ProjectResponse {
-                        ok: false,
-                        project: None,
-                        error: Some(e),
-                    }),
-                );
-            }
         }
     };
 

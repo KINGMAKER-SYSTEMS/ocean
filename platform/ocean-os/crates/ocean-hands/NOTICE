@@ -5,8 +5,8 @@
 
 - `src/lines/` and `tests/lines_*.rs` from `clients/brain/lines`
 - `src/gate/` and `tests/gate_*.rs` from `clients/brain/gate`
-- `src/redact.rs` and `src/instant.rs`, rewritten in Rust from
-  `src/freefall/redact.py`, `instant.py` and `open_links.py`
+- `src/instant.rs`, rewritten in Rust from `src/freefall/instant.py` and
+  `open_links.py`; so is `ocean-core/src/redact.rs` from `redact.py`
 - `src/routines.rs`, rewritten in Rust from `src/freefall/tasks/routines.py` and
   `server/routines.py`, with the word list of `safety/gate.py`
 - `src/pycompat/` from `clients/brain/pycompat`

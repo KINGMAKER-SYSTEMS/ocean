@@ -504,6 +504,7 @@ impl GoogleProvider {
                         usage: usage.clone(),
                         stop_reason: StopReason::Error,
                         error_message: Some(message),
+                        native_run: None,
                         timestamp: now_ms(),
                     },
                 }
@@ -687,6 +688,7 @@ impl GoogleProvider {
                 usage,
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             };
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
@@ -1007,6 +1009,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             })],
             "gemini-3-pro",
@@ -1134,6 +1137,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             });
             let out = convert_messages(&[reply], model);
@@ -1170,6 +1174,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: now_ms(),
         })];
 
@@ -1593,6 +1598,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: now_ms(),
             }),
             // Their results come back (order intentionally swapped).

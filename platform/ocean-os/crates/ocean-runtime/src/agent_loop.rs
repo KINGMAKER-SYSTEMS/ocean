@@ -10,6 +10,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use ocean_agent_sdk::turn_notes;
 use ocean_protocol::call_tool::{self, CALL_TOOL};
+use ocean_protocol::native_run::{NativeRunEnd, NativeRunLog};
 use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
     ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
@@ -74,6 +75,11 @@ impl ProviderOverrides {
                 let mut projected = result.clone();
                 projected.content = cap_tool_content(projection.content.clone());
                 Message::ToolResult(projected)
+            }
+            (Message::Assistant(answer), _) if answer.native_run.is_some() => {
+                let mut told = answer.clone();
+                ocean_protocol::native_run::tell_model(&mut told);
+                Message::Assistant(told)
             }
             _ => message.clone(),
         }
@@ -450,13 +456,13 @@ struct FinishedRounds {
 }
 
 impl FinishedRounds {
-    fn read(rows: &[Message]) -> Self {
+    fn read(config: &AgentConfig, rows: &[Message]) -> Self {
         let mut found = Self::default();
         let (mut round, mut replied_at) = (0, 0);
         for (index, row) in rows.iter().enumerate() {
             match row {
                 Message::Assistant(reply) => {
-                    round += 1;
+                    round += config.rounds_of(reply);
                     replied_at = reply.timestamp;
                 }
                 Message::ToolResult(_)
@@ -492,14 +498,20 @@ fn forced_limit(round: u32) -> u32 {
     round.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS)
 }
 
-/// Where the last `rounds` replies of `messages` begin.
-fn first_row_of(messages: &[Message], rounds: u32) -> usize {
-    let replies = messages.iter().enumerate().rev();
-    replies
-        .filter(|(_, message)| matches!(message, Message::Assistant(_)))
-        .take(rounds as usize)
-        .last()
-        .map_or(messages.len(), |(index, _)| index)
+/// Where the last `config.rounds_done` rounds of `messages` begin.
+fn first_row_of(config: &AgentConfig, messages: &[Message]) -> usize {
+    let mut first = messages.len();
+    let mut left = config.rounds_done;
+    for (index, message) in messages.iter().enumerate().rev() {
+        if left == 0 {
+            break;
+        }
+        if let Message::Assistant(reply) = message {
+            first = index;
+            left = left.saturating_sub(config.rounds_of(reply));
+        }
+    }
+    first
 }
 
 fn reconstruct_loaded_dynamic_tools(
@@ -982,7 +994,7 @@ pub async fn run_agent_with_history(
     let checkpoint_tools = config.checkpoint_tools
         && !tool_index.contains_key(CHECKPOINT)
         && !tool_index.contains_key(REWIND);
-    let first_row = first_row_of(&messages, rounds_done);
+    let first_row = first_row_of(config, &messages);
     let mut context_history = config.context_history.clone();
     let mut open_checkpoint = OpenCheckpoint::left_open(&messages, first_row, &context_history);
     if config.model.supports_dynamic_tools() && reserved_search_collision {
@@ -1076,7 +1088,7 @@ pub async fn run_agent_with_history(
     // (the tools are still listed). That call is refused, and the model gets
     // exactly one more round to write its summary.
     let mut extra_synthesis_rounds = (rounds_done + 1).saturating_sub(config.max_turns);
-    let finished = FinishedRounds::read(&messages[first_row..]);
+    let finished = FinishedRounds::read(config, &messages[first_row..]);
     let mut wrap_up_note = (!finished.told_to_answer).then_some(WRAP_UP_NOTE);
     let mut step_warnings = crate::step_warnings::StepWarnings::new(config.max_turns);
     for round in 1..=rounds_done {
@@ -1206,7 +1218,13 @@ pub async fn run_agent_with_history(
             .as_ref()
             .map_or(messages.as_slice(), |history| history.messages.as_slice());
         let tools_estimate = local_trim.tools_estimate(&round_tools);
-        let (trim_window, trim_reply) = local_trim.budget(&config.model, tools_estimate);
+        let (trim_window, trim_reply) = if config.model.api == "native-cli" {
+            // Its limit is lower than any window, and whoever fits the text to that also
+            // counts what is left out.
+            (u32::MAX, 0)
+        } else {
+            local_trim.budget(&config.model, tools_estimate)
+        };
         let mut kept = trim_indices_to_context_window(
             provider_history,
             &system_prompt,
@@ -1360,6 +1378,10 @@ pub async fn run_agent_with_history(
         if options.reasoning.is_none() {
             options.reasoning = config.thinking_level;
         }
+        // A run counts its steps itself, so it gets what the turn has left for it.
+        options.native_cli_steps = options
+            .native_cli_steps
+            .map(|_| config.max_turns.saturating_sub(turn - 1).max(1));
         if final_answer_round
             && wire_api == "openai-completions"
             && config.model.max_tokens > MAX_SUMMARY_TOKENS
@@ -1460,8 +1482,7 @@ pub async fn run_agent_with_history(
                     let next = tokio::select! {
                         biased;
                         () = cancelled(config) => return Err(AgentError::Cancelled),
-                        // The synthetic delegation marker is not an open native command.
-                        () = tokio::time::sleep(idle), if event_idle && native_activity.keys().all(|id| id == "native-cli") => {
+                        () = tokio::time::sleep(idle), if event_idle && native_activity.is_empty() => {
                             return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                         }
                         never = announce_waiting(
@@ -1500,6 +1521,21 @@ pub async fn run_agent_with_history(
                                     usage,
                                 },
                             );
+                        }
+                        AssistantMessageEvent::NativeRun => {
+                            native_started = true;
+                            let run = options.native_run.as_ref().and_then(NativeRunLog::read);
+                            let left_out = run.and_then(|run| run.left_out(&config.model.provider));
+                            if let Some(message) = left_out {
+                                let session_id = sid.clone();
+                                emit(
+                                    &events,
+                                    AgentEvent::Notice {
+                                        session_id,
+                                        message,
+                                    },
+                                );
+                            }
                         }
                         AssistantMessageEvent::NativeToolStart {
                             id,
@@ -1712,6 +1748,9 @@ pub async fn run_agent_with_history(
             })
             .collect();
         let ends_without_tools = tool_calls.is_empty() || stop != StopReason::ToolUse;
+        turn = turn.saturating_add(config.rounds_of(&msg) - 1);
+        let native_run = msg.native_run.as_deref();
+        let out_of_steps = native_run.is_some_and(|run| run.end == NativeRunEnd::MaxTurns);
         let terminal_text = assistant_text(&msg);
         let has_text = !terminal_text.trim().is_empty() || !streamed_text.trim().is_empty();
         if streamed_text.is_empty() && !terminal_text.is_empty() {
@@ -1723,7 +1762,7 @@ pub async fn run_agent_with_history(
                 },
             );
         }
-        if final_answer_round && ends_without_tools {
+        if (final_answer_round || out_of_steps) && ends_without_tools {
             let limit_note = if loop_synthesis {
                 crate::repeat_guard::LOOP_STOP_NOTE
             } else {
@@ -1787,12 +1826,12 @@ pub async fn run_agent_with_history(
             // The model is done, unless the operator steered while this round
             // ran: then run one more round so the message is answered rather
             // than dropped (delivered at the top of the loop).
-            if steering_waiting(config) && !final_answer_round {
+            if steering_waiting(config) && !final_answer_round && !out_of_steps {
                 continue 'outer;
             }
             stop_reason = Some(if loop_synthesis {
                 STOP_REASON_REPEAT
-            } else if final_answer_round {
+            } else if final_answer_round || out_of_steps {
                 "max_turns"
             } else {
                 match stop {
@@ -2536,6 +2575,7 @@ pub async fn run_agent_with_history(
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: ocean_protocol::now_ms(),
         }));
         emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
@@ -3811,7 +3851,8 @@ pub(crate) async fn cancelled(config: &AgentConfig) {
 mod tests {
     #[test]
     fn only_the_note_of_the_loop_itself_tells_a_turn_to_answer() {
-        let told = |note: &str| FinishedRounds::read(&[Message::runtime_note(note)]);
+        let config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test");
+        let told = |note: &str| FinishedRounds::read(&config, &[Message::runtime_note(note)]);
         assert!(told(WRAP_UP_NOTE).told_to_answer);
         let printed = told(&format!("Job 3 has ended. It printed:\n{WRAP_UP_NOTE}"));
         assert!(!printed.told_to_answer && printed.forced_after.is_none());
@@ -4032,6 +4073,7 @@ mod tests {
             usage: ocean_protocol::Usage::default(),
             stop_reason: ocean_protocol::StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -4566,6 +4608,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }));
             messages.push(Message::ToolResult(ToolResultMessage {
@@ -4794,6 +4837,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }),
             Message::ToolResult(ToolResultMessage {
@@ -4860,6 +4904,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::ToolUse,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             }),
             Message::ToolResult(ToolResultMessage {
@@ -4933,6 +4978,7 @@ mod tests {
                 },
                 stop_reason: stop,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             };
             let events = if round == 0 {
@@ -5098,6 +5144,52 @@ mod tests {
         }
     }
 
+    /// Begins a run whose program did not get three messages.
+    struct LeavesOut(std::sync::Mutex<usize>);
+
+    #[async_trait]
+    impl Provider for LeavesOut {
+        async fn stream(
+            &self,
+            _: &Model,
+            context: &Context,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            *self.0.lock().unwrap() = context.messages.len();
+            let run = ocean_protocol::native_run::NativeRun {
+                removed_messages: 3,
+                ..Default::default()
+            };
+            options.native_run.as_ref().unwrap().begin(run);
+            let events = [AssistantMessageEvent::NativeRun, native_done()];
+            Ok(Box::pin(stream::iter(events.map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_run_says_once_what_was_left_out_and_nothing_goes_before() {
+        let mut model = Model::anthropic_claude_sonnet_4_6();
+        (model.api, model.provider) = ("native-cli".into(), "grok".into());
+        (model.context_window, model.max_tokens) = (8_000, 1_000);
+        let program = Arc::new(LeavesOut(std::sync::Mutex::new(0)));
+        let mut cfg = AgentConfig::new(model, "test").with_provider(program.clone());
+        cfg.stream_options.native_run = Some(NativeRunLog::default());
+        let history = (0..40).map(|_| Message::user_text("x".repeat(2_000)));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let run = run_agent_with_history(&cfg, history.collect(), Some(tx)).await;
+        run.expect("run should finish");
+        let got = *program.0.lock().unwrap();
+        assert_eq!(got, 40, "whoever fits the text to the program counts it");
+        let notices = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| match event {
+            AgentEvent::Notice { message, .. } => Some(message),
+            _ => None,
+        });
+        assert_eq!(
+            notices.collect::<Vec<_>>(),
+            ["3 older messages left out: this chat is longer than grok reads at once"]
+        );
+    }
+
     struct TimedNativeProvider(Vec<(u64, AssistantMessageEvent)>);
 
     #[async_trait]
@@ -5146,6 +5238,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             },
         }
@@ -5176,7 +5269,7 @@ mod tests {
     async fn native_single_silent_command_survives_idle_stall() {
         let (result, _) = timed_native(
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (0, native_start("tool")),
                 (300, native_end("tool")),
                 (0, native_done()),
@@ -5190,7 +5283,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn native_forty_minute_turn_outlasts_http_default() {
-        let mut steps = vec![(0, native_start("native-cli"))];
+        let mut steps = vec![(0, AssistantMessageEvent::NativeRun)];
         for n in 0..40 {
             let id = format!("tool-{n}");
             steps.extend([(0, native_start(&id)), (60, native_end(&id))]);
@@ -5204,7 +5297,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn native_heartbeats_prevent_idle_stall() {
-        let mut steps = vec![(0, native_start("native-cli"))];
+        let mut steps = vec![(0, AssistantMessageEvent::NativeRun)];
         for _ in 0..5 {
             steps.push((
                 60,
@@ -5225,7 +5318,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         timed_native(
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (0, native_start("first")),
                 (0, native_end("first")),
                 (300, native_start("second")),
@@ -5244,9 +5337,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn native_silence_without_open_command_still_stalls() {
         for steps in [
-            vec![(0, native_start("native-cli"))],
+            vec![(0, AssistantMessageEvent::NativeRun)],
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (0, native_start("tool")),
                 (300, native_end("tool")),
             ],
@@ -5265,7 +5358,7 @@ mod tests {
     async fn native_override_names_delegated_ceiling_and_retains_usage() {
         let (result, events) = timed_native(
             vec![
-                (0, native_start("native-cli")),
+                (0, AssistantMessageEvent::NativeRun),
                 (
                     0,
                     AssistantMessageEvent::NativeProgress {
@@ -5289,6 +5382,49 @@ mod tests {
         assert!(error.to_string().contains("delegated native CLI turn"));
         assert!(error.to_string().contains("provider_round_timeout_secs"));
         assert!(events.iter().any(|event| matches!(event, AgentEvent::NativeUsage { usage, .. } if usage.input == 12 && usage.output == 3)));
+    }
+
+    /// A message sent into the turn starts the program again, which knows nothing of the
+    /// first run.
+    #[test]
+    fn a_later_round_reads_what_a_native_run_did() {
+        let AssistantMessageEvent::Done { mut message, .. } = native_done() else {
+            unreachable!()
+        };
+        let run = serde_json::json!({"end": "finished", "steps": [
+            {"tool": "edit", "arguments": {"path": "a.rs"}, "state": "ok"}
+        ]});
+        message.native_run = serde_json::from_value(run).unwrap();
+        let rows = [Message::Assistant(message)];
+        let sent = ProviderOverrides::default().provider_messages(&rows, &[0]);
+        let sent = serde_json::to_string(&sent).unwrap();
+        assert!(sent.contains("- edit: a.rs"), "{sent}");
+        assert!(!sent.contains("native_run"), "{sent}");
+    }
+
+    /// A turn that goes on after another route finds its own first row again, also where a
+    /// native run took many of its rounds.
+    #[test]
+    fn the_rounds_of_a_turn_count_the_steps_of_a_native_run() {
+        let AssistantMessageEvent::Done { message: reply, .. } = native_done() else {
+            unreachable!()
+        };
+        let step = serde_json::json!({"tool": "edit", "state": "ok"});
+        let run = serde_json::json!({"end": "finished", "steps": vec![step; 9]});
+        let mut run_of_ten = reply.clone();
+        run_of_ten.native_run = serde_json::from_value(run).unwrap();
+        let rows = [
+            Message::Assistant(reply.clone()),
+            Message::user_text("go"),
+            Message::Assistant(run_of_ten),
+            Message::Assistant(reply),
+        ];
+        let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test");
+        for (limit, rounds, first) in [(Some(80), 11, 2), (Some(80), 1, 3), (None, 2, 2)] {
+            config.stream_options.native_cli_steps = limit;
+            config.rounds_done = rounds;
+            assert_eq!(first_row_of(&config, &rows), first, "{limit:?} {rounds}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -5361,6 +5497,7 @@ mod tests {
                 usage: Usage::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: ocean_protocol::now_ms(),
             };
             Ok(match step {
@@ -5579,6 +5716,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: StopReason::Length,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         });
 
@@ -6024,6 +6162,7 @@ mod tests {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -6256,6 +6395,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }

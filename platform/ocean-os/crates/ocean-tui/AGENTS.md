@@ -316,7 +316,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   activity · processed tokens/rate. Layout order and survival are SEPARATE: on
   overflow, segments drop by rank (processed tokens/rate, then activity, then
   branch; health/error/recording outlive extras; the model never drops). Do not
-  resurrect key legends, counters, or branding.
+  resurrect key legends, counters, or branding. While a native CLI works the activity is
+  its number of steps (`components/chat/native_steps.rs`), because no limit stops it in a
+  person's chat; a chat that was opened in the middle of a run names the tool instead.
 - Mouse text selection is pane-scoped (2026-07-11, owner-directed): Down arms
   only inside a content pane (sessions/tree/center/terminal — never title,
   status, breadcrumb, or splitters); the drag head clamps into that pane; the

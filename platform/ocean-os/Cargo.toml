@@ -158,6 +158,10 @@ globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+# The rules of ocean-hands and `ocean_core::redact` use look-around, which `regex` does
+# not have. This is the version they were measured with: on 0.16 two rules slow down
+# faster than the text grows (`crates/ocean-hands/tests/gate_backtracking.rs`).
+fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
 rayon = "1.12"
 libc = "0.2"
 windows-sys = "0.61"
