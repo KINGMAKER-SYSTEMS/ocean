@@ -1497,7 +1497,7 @@ commit on GitHub or a time, ends its turn, and Ocean goes on with the chat when 
 happened. Such a [wait](SESSION_MESSAGES.md#waits)
 is a job without a command, with a number and all the ways to stop one. For checks the
 daemon needs the [GitHub CLI](https://cli.github.com) `gh` on its PATH and its login for
-github.com (`gh auth login`), and the agent needs your permission.
+github.com (`gh auth login`). For checks and for an address the agent needs your permission.
 
 In the terminal, `/jobs` lists the commands and waits of the chat, `/jobs stop 12` ends one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,

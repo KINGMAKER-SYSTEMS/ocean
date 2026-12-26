@@ -476,7 +476,8 @@ on. A runner that was killed leaves its job `lost`.
 
 Jobs exist for `tui`, `acp-zed`, `agentsworld-chat` and the three Surface clients, and
 for turns from connected devices, which run as `surface-web`. Other clients where a
-person writes hear of the jobs of their chat and can stop them, but start none. A named
+person writes hear of the jobs of their chat and can stop them, but start no command in
+the background. Some of them can [wait](#waits). A named
 agent has jobs, and hears of them, only if it lists the tool `jobs`. Everywhere else a command ends with its
 call, as before: a worker has one turn, and nobody would read what comes after it.
 
@@ -521,7 +522,8 @@ Which one to use:
   that may only be asked now and then.
 
 What happened before the call counts, and is the result of the call. Of a file, its last
-1 MiB from before the call is searched. After `limit_secs`, an hour if the call names none
+1 MiB from before the call is searched. A file that is written anew is searched from its
+start, also when it stays the same file and becomes as long as before. After `limit_secs`, an hour if the call names none
 and seven days at the most, the chat hears that it did not happen. It hears at once when it
 can no longer happen, because the job has ended, the file was gone for ten seconds or a
 commit had no checks for five minutes.
@@ -533,7 +535,9 @@ answer yet is no mistake; when the time is over, the chat hears what it answered
 For checks, Ocean asks the installed `gh`, with the login that its owner gave to it, and
 holds no token itself. It asks once in 30 seconds for one commit, however many chats wait,
 and pauses when GitHub says so. A check is done when it passed, failed, was skipped or was
-cancelled. A cancelled one does not count when a later one of the same name took its place.
+cancelled. A cancelled one is named but not counted when a later one has the same name,
+because GitHub does not say whether that took its place. A workflow that ended before its
+first job, for example because a newer commit cancelled it, counts as one that did not pass.
 While a workflow still goes on, or somebody has started it again, the wait goes on too, even
 if every job that GitHub shows is done. The chat reads how many passed, which did not, and
 how long ago the last one was done. Without a name the commit is taken from the folder when
@@ -554,13 +558,19 @@ for it: the daemon looks once a second at a line or a file, less often at what o
 computers know, and at the clock every 30 seconds. So it goes on after a restart, also one of the computer, and looks first whether
 it happened meanwhile. After the computer slept it is half a minute late at the most.
 
-`wait_for` reaches nothing that the agent could not ask for itself. It reads what the tools
-`read` and `web_fetch` read and asks for as little, and [hooks](HOOKS.md#tools) for those
-tools are asked about it too. For `checks` it needs permission, because it uses a login. It
-knows only the jobs of its own chat. A named agent has it if it lists `wait_for` and `jobs`,
-and can wait for a `url` only with `web_fetch` and for `checks` only with `bash`. The same
-holds for a chat that stays on its owner's own computers. Without `wait_for`, long sleeps
-stay commands.
+`wait_for` reaches nothing that the agent could not ask for itself. It reads files as `read`
+does, without a question. A `url` needs permission, because a chat has no other way to an
+address without one: only rooms offer `web_fetch`, and rooms have no waits. `checks` need it
+too, because they use a login. [Hooks](HOOKS.md#tools) for `read` and `web_fetch` are asked
+about such waits. It knows only the jobs of its own chat. A named agent has it if its
+`tools` and its `capabilities`, where it has them, name `wait_for` and `jobs`. It can wait
+for a `url` only if they also name `web_fetch`, and for `checks` only with `bash`. A chat
+that stays on its owner's own computers follows the same rules. Without `wait_for`, long
+sleeps stay commands.
+
+If an agent asks for more in the same step after a call that waits, the rest is not started,
+because it may need what the agent waits for. The turn then goes on for one more round, so
+that the agent hears of it and can ask again, for example for a second wait.
 
 In a chat with jobs, a command that does nothing but `sleep` for more than two minutes
 becomes a wait for that time. If more comes after the sleep and Ocean may wake the chat, it
