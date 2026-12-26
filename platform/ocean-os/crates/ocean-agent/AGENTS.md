@@ -474,7 +474,9 @@ transcripts by session id.
   `node_modules`, a nested repository and a folder outside Git bring nothing. Each
   line of a project's text is quoted with `> `. Names such as `lib.rs` or
   `src` match only with a folder that says which one is meant. A new tool that
-  names its file in `path` counts by itself; another one belongs in `used_by`.
+  names its file in `path` counts by itself; another one belongs in `used_by`. A file
+  outside the turn's folder can be on a dead disk, and its name stays in the history: only
+  those whose folder answers are read.
   Verify with `cargo test --locked -p ocean-agent --lib folder_rules`.
 - OMP context comes from the context assembler and rules/config discovery
   mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
@@ -533,9 +535,12 @@ transcripts by session id.
   `start_in` for a program. Each question has a thread of its own and a limit, and
   what hangs is known, so nobody waits for it again. `ask` leaves out what says nothing for
   3 seconds and gives those behind it more threads, so a dead disk takes nothing away from
-  the others. Never call one while you hold what others wait for, such as the store of
-  notes. `ProjectCompatibility::validate` asks too, because every turn reads the settings:
-  a trusted project that says nothing counts again once it answers. What was not heard
+  the others. A disk may need more to wake up, so whoever refuses or decides something for
+  want of an answer awaits `look_in_time` first, which gives it ten. Work in `read_in` that
+  hangs although the folder answers, as behind a link, does not begin there again. Never
+  call one while you hold what others wait for, such as the store of
+  notes. The settings ask too, about all trusted projects at once (`ProjectRoots`), because
+  every turn reads them: one that says nothing counts again once it answers. What was not heard
   of is not gone. Whoever else wants to know
   something about the folder of a chat or a project (whether it is there, its branch) asks
   `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never

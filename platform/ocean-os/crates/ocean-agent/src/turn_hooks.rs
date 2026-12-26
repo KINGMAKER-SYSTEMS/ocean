@@ -145,7 +145,11 @@ impl TurnHooks {
     pub(crate) async fn for_turn(&self) -> Result<HooksConfig, String> {
         let hooks = self.clone();
         let read = spawn_blocking(move || hooks.read()).await;
-        read.unwrap_or_else(|error| Err(format!("ocean.toml could not be read: {error}")))
+        match read {
+            Ok((hooks, None)) => Ok(hooks),
+            Ok((_, Some(refusal))) => Err(refusal),
+            Err(error) => Err(format!("ocean.toml could not be read: {error}")),
+        }
     }
 
     /// [`Self::config`] for a caller that must not wait for a disk.
@@ -158,13 +162,14 @@ impl TurnHooks {
     /// The hooks of the file as it is now, so `ocean hooks add` counts at once.
     /// While it is not TOML, the last ones stay in effect. A new mistake is logged.
     pub(crate) fn config(&self) -> HooksConfig {
-        let _ = self.read();
-        lock(&self.in_effect).hooks.clone()
+        self.read().0
     }
 
-    fn read(&self) -> Result<HooksConfig, String> {
-        let mut in_effect = lock(&self.in_effect);
+    /// And why no turn can start, if none can.
+    fn read(&self) -> (HooksConfig, Option<String>) {
+        // This asks the disks of the trusted projects, so nobody may wait for it.
         let now = Settings::load_and_keep(&self.config_dir, self.state_dir.as_deref());
+        let mut in_effect = lock(&self.in_effect);
         let problems = now.hook_problems();
         let broken = now.broken();
         if problems != in_effect.problems {
@@ -184,10 +189,7 @@ impl TurnHooks {
             in_effect.hooks = now.config.hooks;
         }
         in_effect.problems = problems;
-        match refusal {
-            Some(reason) => Err(reason),
-            None => Ok(in_effect.hooks.clone()),
-        }
+        (in_effect.hooks.clone(), refusal)
     }
 
     /// What was wrong with the hooks, or with the whole file, when it was last read.
