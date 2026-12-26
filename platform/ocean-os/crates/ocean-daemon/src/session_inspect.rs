@@ -86,7 +86,7 @@ pub(super) async fn trust(
     });
     let written = write.await.map_err(|_| {
         ApiError::service_unavailable(FOLDER_DOES_NOT_ANSWER)
-            .saying("Nothing is changed: the disk with this project does not answer.")
+            .saying("The disk with this project does not answer. Try again once it does.")
     })?;
     written.map_err(|error| {
         tracing::warn!(error = format!("{error:#}"), "a project is not trusted");

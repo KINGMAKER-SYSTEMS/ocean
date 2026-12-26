@@ -11039,16 +11039,19 @@ fn resolved_lifecycle_project_id(
     }
     if authoritative.is_none() {
         let both = [workspace, &declared.workspace_root].map(std::path::PathBuf::from);
-        let places = ask(both.into(), |folder| folder.canonicalize().ok());
-        // The turn waits for a disk that does not answer, and its name has to do for now.
-        let real = |named: &str| {
-            let named = std::path::Path::new(named);
-            places.get(named).map_or(Some(named.into()), Clone::clone)
+        let places = ask(both.to_vec(), |folder| folder.canonicalize().ok());
+        let [Some(workspace), Some(declared_root)] = both.map(|folder| places.get(&folder)) else {
+            // Its disk does not answer. The turn waits for that, and is in no project's scope
+            // for as long as nobody can tell.
+            return Ok(None);
         };
-        let workspace = real(workspace).ok_or("resolved workspace is inaccessible")?;
-        let declared_root =
-            real(&declared.workspace_root).ok_or("project workspace is inaccessible")?;
-        if !workspace.starts_with(&declared_root) {
+        let workspace = workspace
+            .as_ref()
+            .ok_or("resolved workspace is inaccessible")?;
+        let declared_root = declared_root
+            .as_ref()
+            .ok_or("project workspace is inaccessible")?;
+        if !workspace.starts_with(declared_root) {
             return Err("project_id does not own the resolved workspace/session scope".into());
         }
     }

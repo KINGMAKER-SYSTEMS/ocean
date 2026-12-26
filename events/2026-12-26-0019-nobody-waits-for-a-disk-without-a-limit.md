@@ -1,0 +1,8 @@
+time:      [00:19] [12-26-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/turns-wait-for-their-disk
+type:      [bug-report]
+area:      [backend]
+
+The rest of what waited for a disk that does not answer, found by asking every route, tool and background job of the real daemon beside a stopped mount and reading what each lost thread was doing. The worst was not on any list: every turn reads the settings, and reading them looked at each trusted project, so one of those on a dead disk stopped the whole daemon and kept a new one from starting. Twenty routes gave no answer and cost a thread per request, every file tool kept a thread, and its turn for up to ten minutes, the search for folder rules kept another after each round, trusting a project held the lock of the settings, the second disk of the copies could end all copies, and a single lost thread kept the daemon from ending. Now `ocean_spawn::folder` is the one place that asks: `ask` moved there from `git_project` and shares what hangs with `look_in_time`, `read_in` reads and `start_in` starts a program, each with a limit. Routes answer 503 with a reason, tools end with "the disk with this folder does not answer", a list leaves out what it could not hear, and advice on skills goes on with the user's own. Beginning a turn in such a folder took 14 to 20 seconds and now takes none once it is known. The daemon starts in 3 seconds beside a dead disk and stops in as many. `tests/dead_disk.rs` repeats the measurement in 21 seconds on every pull request that touches Ocean, with a mount that needs no rights, and fails loudly on GitHub without one.
+_________________________________________________________________________________
