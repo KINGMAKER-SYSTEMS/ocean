@@ -84,7 +84,10 @@ async fn only_a_word_from_somebody_starts_the_count_of_wakes_again() {
         goes_on: true,
         ..wake()
     };
-    assert_eq!(wakes_after(same_wake, control()).await, 2);
+    let session = session::load(&runtime.config_dir, id).unwrap();
+    let request = session.durable_turn.unwrap().accepted_user_boundary;
+    let goes_on = control().going_on_after(request);
+    assert_eq!(wakes_after(same_wake, goes_on).await, 2);
     let session = session::load(&runtime.config_dir, id).unwrap();
     let saved = serde_json::to_string(&session.messages).unwrap();
     assert_eq!(saved.matches("run the tests").count(), 5, "{saved}");

@@ -8,12 +8,14 @@ use sha2::{Digest, Sha256};
 
 /// The text about a turn's client, and which text that is. A non-empty
 /// `assistants/<FLAG>/system.md`, read afresh so that an edit needs no restart,
-/// takes the place of Ocean's own. `None` when the turn names no client.
+/// takes the place of Ocean's own. `None` when the turn names no client. A model without
+/// `ocean_tools` is not told what a client does with them.
 pub(crate) fn load(
     client_type: Option<&str>,
+    ocean_tools: bool,
     config_dir: &Path,
 ) -> Option<(String, ClientProfile)> {
-    load_from(client_type, &assistants_dir(config_dir))
+    load_from(client_type, ocean_tools, &assistants_dir(config_dir))
 }
 
 /// The file whose text [`load`] gives, if it is not Ocean's own.
@@ -28,13 +30,20 @@ fn assistants_dir(config_dir: &Path) -> PathBuf {
         .map_or_else(|| config_dir.join("assistants"), PathBuf::from)
 }
 
-fn load_from(client_type: Option<&str>, assistants: &Path) -> Option<(String, ClientProfile)> {
+fn load_from(
+    client_type: Option<&str>,
+    ocean_tools: bool,
+    assistants: &Path,
+) -> Option<(String, ClientProfile)> {
     let client = clients::client(client_type);
     let (text, source) = match read_file(client.flag, assistants) {
         Some(file) => (file.text, ProfileSource::File),
         None if client.text.is_empty() => return None,
         None => {
-            let mut text = client.text.trim_end().to_owned();
+            let mut text = match ocean_tools {
+                true => client.text.trim_end().to_owned(),
+                false => client.text_without_tools(),
+            };
             if !client.answers {
                 text.push_str("\n\nNobody can answer here.");
             }
@@ -61,6 +70,7 @@ fn read_file(flag: &str, assistants: &Path) -> Option<Instructions> {
             loaded_bytes: text.len() as u64,
             problem: None,
         },
+        label: path.display().to_string(),
         text: text.to_owned(),
     })
 }
@@ -72,7 +82,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn built_in(client_type: Option<&str>) -> Option<(String, ClientProfile)> {
-        load_from(client_type, TempDir::new().unwrap().path())
+        load_from(client_type, true, TempDir::new().unwrap().path())
     }
 
     #[test]
@@ -117,7 +127,7 @@ mod tests {
         let file = assistants.path().join("CLI").join("system.md");
         std::fs::create_dir(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "\nPrinted on labels.\n").unwrap();
-        let load = || load_from(Some("cli"), assistants.path()).unwrap();
+        let load = || load_from(Some("cli"), true, assistants.path()).unwrap();
 
         let (text, profile) = load();
         assert_eq!(text, "Printed on labels.");
@@ -139,6 +149,9 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("system.md"), "For whom?").unwrap();
         let factory = Some("factory");
-        assert_eq!(load_from(factory, assistants.path()), built_in(factory));
+        assert_eq!(
+            load_from(factory, true, assistants.path()),
+            built_in(factory)
+        );
     }
 }

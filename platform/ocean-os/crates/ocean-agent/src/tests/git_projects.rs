@@ -1,5 +1,6 @@
 //! A Git repository in which somebody chats is a project.
 
+use super::session_goal::{goal_runtime, turn_in, Requests};
 use super::*;
 use crate::dead_disk::DeadDisk;
 use std::{fs, time::Duration};
@@ -357,6 +358,57 @@ async fn nobody_waits_long_for_a_disk_that_does_not_answer() {
     };
     let is_back = tokio::time::timeout(Duration::from_secs(60), is_back());
     is_back.await.expect("the disk answers again");
+}
+
+/// A turn reads in its folder on async threads, so it waits for the disk before that. It
+/// says why, it can be stopped, and it goes on when the disk answers.
+#[tokio::test]
+async fn a_turn_waits_for_its_folder() {
+    let fixture = Fixture::new();
+    fixture.repository("asleep", None);
+    let folder = fixture.path("asleep");
+    let requests = Arc::<Requests>::default();
+    let runtime = goal_runtime(&fixture.runtime.config_dir, &requests);
+    let asked = || requests.0.lock().unwrap().len();
+    let disk = DeadDisk::with("/asleep");
+
+    let cancel = CancellationToken::new();
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let control = PromptControl::yolo(true)
+        .with_cancel(cancel.clone())
+        .with_event_sink(sink);
+    let mut request = prompt_req("go", None);
+    request.cwd = folder.clone();
+    let stop = async {
+        let mut phase = None;
+        while phase.is_none() {
+            if let AgentEvent::ProviderWaiting { phase: it, .. } = events.recv().await.unwrap() {
+                phase = Some(it.as_str());
+            }
+        }
+        cancel.cancel();
+        phase
+    };
+    let both = async { tokio::join!(runtime.prompt(request, control), stop) };
+    let both = tokio::time::timeout(Duration::from_secs(60), both);
+    let (answer, phase) = both.await.expect("a stopped turn ends");
+    assert_eq!((&*answer.stop_reason, phase), ("cancelled", Some("folder")));
+
+    let turn = turn_in(
+        &runtime,
+        SessionId::new_v4(),
+        "go",
+        "tui",
+        Path::new(&folder),
+    );
+    let wakes = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((asked(), disk.looks().0), (0, 1));
+        drop(disk);
+    };
+    let both = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(turn, wakes) });
+    both.await.expect("the turn goes on");
+    assert_eq!(asked(), 1);
 }
 
 /// Each folder of a slow disk answers before anybody would lose patience with it.

@@ -68,6 +68,7 @@ impl Provider for Script {
             usage: Usage::default(),
             stop_reason: reason,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         let done = AssistantMessageEvent::Done { reason, message };
@@ -142,6 +143,7 @@ async fn a_listener_sees_what_the_model_sees() {
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     };

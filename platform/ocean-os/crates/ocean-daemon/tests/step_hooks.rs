@@ -122,6 +122,15 @@ async fn a_hook_refuses_a_tool_or_has_a_person_asked_when_nothing_else_would() {
     assert_eq!(session["last_turn_status"], "failed");
     let why = session["last_turn_error"].as_str().unwrap();
     assert!(why.contains("hook `check`: not today"), "{why}");
+
+    // People see the message in the chat, and what the hook said to it.
+    let id = turn["session_id"].as_str().unwrap();
+    let window = daemon.get(&format!("/v1/sessions/{id}?limit=9")).await;
+    let shown = window.unwrap()["session"]["transcript"].clone();
+    assert_eq!(shown[0]["role"], "user", "{shown}");
+    assert_eq!(shown[0]["text"], "write", "{shown}");
+    assert_eq!(shown[1]["role"], "notice", "{shown}");
+    assert_eq!(session["messages"], json!([]));
 }
 
 #[tokio::test]

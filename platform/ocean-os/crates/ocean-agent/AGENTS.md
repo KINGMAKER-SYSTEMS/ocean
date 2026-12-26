@@ -143,7 +143,7 @@ transcripts by session id.
 - The qualified `xai/grok-*` API selections use Ocean's Chat Completions
   tool loop and preserve the xAI route in session pins. Verify the routing and
   native admission guard with `cargo test --locked -p ocean-agent --lib xai_`.
-- Native Cursor and Antigravity CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Native Grok runs inside its kernel sandbox (`--sandbox enabled`), so instead of skip-all it takes one `native_cli` permission decision per launch; every launch includes a unique `launch_id` in permission args to prevent permission-ID deduplication (skip-all allows it unasked, a denial fails the attempt before any subprocess). Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Antigravity readiness may run only the bounded `agy login --status` probe. Verify with `cargo test -p ocean-agent native_cli`.
+- Native Cursor and Antigravity CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Native Grok runs inside its kernel sandbox (`--sandbox enabled`), so instead of skip-all it takes one `native_cli` permission decision per launch; every launch includes a unique `launch_id` in permission args to prevent permission-ID deduplication (skip-all allows it unasked, a denial fails the attempt before any subprocess). Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean sends the whole chat again, except with `[native_cli] resume = true`, which is off by default: then a turn whose client is a person's continues the program's own conversation, which `AgentRuntime::native_conversations` keeps in memory and in no file. Every turn takes it out, and only the end of a completed turn puts one back, so a turn that is stopped or killed leaves none, and after a new start of the daemon the next turn begins a new one (`cargo test --locked -p ocean-daemon --test native_conversation`). Antigravity readiness may run only the bounded `agy login --status` probe. Verify with `cargo test -p ocean-agent native_cli`.
 - Agent passes the daemon-approved structural edit gate to the per-turn
   capability registry before tool discovery and allowlist filtering.
 - Agent enables standard-route tool discovery after the profile, Room admission
@@ -210,6 +210,29 @@ transcripts by session id.
   writer shutdown. Verify with
   `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery` and
   `cargo test --locked -p ocean-agent --lib first_turn_of_a_session`.
+- `src/session/unsaved.rs` keeps what a turn has said and shown that its session does
+  not hold yet, on the lease and in the `PromptControl`. `record_turn_completed_with_lease`
+  saves it, and the sweep after a restart, so it is there however the turn ends, also
+  when its future was dropped. Every way for a turn to end goes through one of them, so
+  do not save such a thing anywhere else. Before its first request a turn can wait, be
+  stopped or be refused; its message is then saved once.
+  - The message becomes a row only after `may_go_to_models`: its hooks let it through
+    (or there are none), and it is known whether the chat stays on its owner's
+    computers. Any other message, such as one that a hook refused, is an unsent
+    `Notice`: people see it in the chat, and nothing that a model reads may hold it.
+    That is also why a handover names no message of an ended turn that is not a row.
+  - The text of a round that failed or was stopped becomes an answer of its own: the
+    last 16,000 characters and a line that it was cut off, without thinking and tool
+    calls. A reply that the provider declined is dropped, because it takes back what it
+    has shown.
+  - A native CLI's run of which no answer came is on record there too (`NativeRunLog`),
+    with the usage that it reported. A run with a step but without a word becomes an
+    answer that only says that it was cut off; one with neither leaves no row. Every such
+    answer has the record, because only that says why the program failed. A wake
+    that never began leaves nothing.
+  - `Session::is_unasked` tells whether any request was built from the chat, for what
+    only the first one gets.
+  Verify with `cargo test --locked -p ocean-agent --lib tests::unsaved`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget, and `"repeat"` when it ends a turn that kept repeating the same step
@@ -230,6 +253,12 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
   the daemon `agent_turn_max_turns` integration test covers a turn of more than 200 rows.
+- The steps of a native CLI count toward `max_turns` only when the sender has set it
+  (`PromptControl::limits_rounds`) and the turn does not run as a person's client
+  (`clients::Client::person`). In a person's own chat a run is one round, whatever number
+  the client sends, and nothing stops it at a count. Ocean's own default limits no run,
+  also not when a Stop hook or a wait for a provider hands on what is left of it. Verify
+  with `cargo test --locked -p ocean-agent --lib native_runs::limits`.
 - In `ocean.toml`, `[browser]` picks where each session's browser runs:
   `backend = "local"` (default) or `"remote"`. Local has `local_mode =
   "shared"` (default: one visible Chrome on `<config_dir>/chrome-profile` for
@@ -256,8 +285,9 @@ transcripts by session id.
   `native-cli` turn waits at least 600 seconds, and only a longer setting
   changes that. Native heartbeat lines reset it and open native commands
   suspend it (not the ceiling).
-  Native failures retain the latest CLI-reported usage snapshot without saving
-  a partial assistant transcript. Unreported usage cannot be reconstructed.
+  Native failures retain the latest CLI-reported usage snapshot. Unreported usage
+  cannot be reconstructed. The text that the CLI had shown is saved like that of any
+  other round, with the record of its steps (`ocean_protocol::native_run`).
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
@@ -396,7 +426,7 @@ transcripts by session id.
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
 - `src/starting_pack.rs` puts the code that a task names in front of the first message
   of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
-  message: only a chat without messages gets one, a turn that goes on (`carried`) and a
+  message: only a chat that has asked no model gets one, a turn that goes on (`carried`) and a
   wake none, and it never changes. The work runs in a thread of its own and goes on when the
   message stops waiting, so a slow repository is ready for the next chat. A request that
   a summary repeats is without it, and it does not count where a trim asks how long the
@@ -410,7 +440,7 @@ transcripts by session id.
   `<workspace>/.ocean/handoffs` from the session record alone, without a model
   call: the user's requests word for word, the last answer, open tasks, the goal,
   the changed files and those that an undo changed since that answer, each with a
-  size limit. A request without a row yet is
+  size limit. The request of a running turn without a row yet is
   taken from `durable_turn`, and only a real compaction counts as a summary of
   the earlier part. A runtime note and the daemon's continuation of a turn are
   no requests. A room session is refused, because a Room's words stay in the
@@ -469,6 +499,15 @@ transcripts by session id.
   workspace root. `ocean_agent_sdk::turn_notes` defines the frames of these notes
   and drops them for every reader of saved messages. Verify with
   `cargo test --locked -p ocean-agent --lib steady_prompt`.
+- `src/native_instructions.rs` writes the system text of a turn on a native CLI: a base
+  text of its own, the workspace rules, the instruction files, the client and the folder
+  agent. It names no tool of Ocean, because such a program has none, and leaves out what
+  `system_prompt.rs` says about memory and missing tools. It gets at most half of what
+  the program reads. The files nearest to the turn's folder come first; one that has no
+  room, or that Ocean itself did not read whole, becomes its path with "Read this first".
+  Never drop one without that line. The person hears once per chat which files those
+  are. Verify with `cargo test --locked -p ocean-agent --lib native_instructions` and, with
+  the real daemon, `cargo test --locked -p ocean-daemon --test native_prompt`.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
   When native guidance is absent, one opted-in fallback can supply the
@@ -549,7 +588,10 @@ transcripts by session id.
   one. What was not heard of is not gone. Whoever else wants to know
   something about the folder of a chat or a project (whether it is there, its branch) asks
   `AgentRuntime::folders` and starts Git only in what that returns: `stat` and `git` never
-  come back from a dead disk. `dead_disk::DeadDisk` plays one in a test. A
+  come back from a dead disk. A turn reads much there on async threads, so `dispatch_turn`
+  first waits in `wait_for_folder` until the disk answers: do nothing with the folder
+  before that. Clients hear it as `ProviderWaiting` with the phase `folder`, and a turn
+  can be stopped while it waits. `dead_disk::DeadDisk` plays one in a test. A
   `ProjectIndex` is made for the folders that somebody asks about and does not look again.
   `delete_project` lets the chats of the folder keep all notes that they could use, when
   another project is registered for the same folder. Extension scope and the folder of a voice
@@ -637,7 +679,8 @@ transcripts by session id.
   long as a later one, and an outage beyond that puts it back to waiting. So does a
   route that is not ready before the turn for a reason that passes by itself
   (`failover::is_out_of_reach`): a login hub that does not answer, or a login that could
-  not be renewed just now. Such a turn takes over the request all the same.
+  not be renewed just now. The marker of such a turn has the boundary from its admission
+  on (`TurnProvenance::goes_on`), so its message is never saved twice, however early it ends.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
 - `src/local_only.rs` decides whether a chat stays on its owner's own computers.
@@ -758,7 +801,8 @@ transcripts by session id.
 - What a chat tells people about itself is one line in the live chat and the same
   line when it is read again. `ocean_agent_sdk::notices` words it for both, and
   `src/session/notices.rs` puts it before the row it belongs to, in windows only.
-  A switch of model or login and what hooks stopped are saved once in `Session.notices`;
+  A switch of model or login, what hooks stopped, and a message that no model may read
+  are saved once in `Session.notices`;
   jobs, summaries and changes that `/rewind` made follow from rows that are saved anyway. Verify with
   `cargo test --locked -p ocean-agent --lib notice`.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
@@ -888,6 +932,17 @@ transcripts by session id.
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
   text.
+- `src/session/native_steps.rs` shows the steps of a native CLI's run like the calls of
+  any other model, under the names that they had live, so no client needs code for them:
+  before its answer in a `SessionWindow`, and in the `tool_context` of a whole session.
+  After an answer whose program failed a `SessionWindow` has a notice with its exit code
+  and the first 400 characters of what it said, and one that was cut off or never said that
+  it was done has a notice about that. One before its steps says how many older messages
+  the program did not get. Models read none of them: `sent_history::shape`
+  prepares the rows of a chat for a request. The rows of the turn under way keep their
+  records on the way to the agent loop (`shape_for_turn`), which counts the turn's rounds
+  by them and tells models of those itself. Verify with
+  `cargo test --locked -p ocean-agent --lib native_runs`.
 - `SessionDetail.transcript` of a whole session has one entry for each saved
   message, because an entry's index is its message's index (search hits and
   accepted-user boundaries use it). A `SessionWindow` leaves out what no longer

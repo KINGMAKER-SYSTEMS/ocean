@@ -1427,7 +1427,7 @@ async fn a_spent_native_cli_hands_over_only_before_its_first_step() {
                 name: "fixture".into(),
                 arguments: serde_json::json!({}),
             };
-            let mut events = vec![Ok(start("native-cli"))];
+            let mut events = vec![Ok(ocean_protocol::AssistantMessageEvent::NativeRun)];
             match self.got {
                 Got::Step => events.push(Ok(start("edit-1"))),
                 Got::Tokens => {
@@ -1744,4 +1744,52 @@ fn a_new_runtime_takes_over_the_old_refusal_file() {
     assert!(!old.exists());
     let health = std::fs::read_to_string(dir.path().join("provider-health.json")).unwrap();
     assert!(health.contains(&reset.to_string()), "{health}");
+}
+
+/// The program keeps its login to itself. Its limits still count here, and no turn of
+/// another provider may move to it.
+#[tokio::test]
+async fn a_native_cli_that_refused_for_its_quota_rests_until_the_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = Model::openai_compat("antigravity", "auto", "http://localhost", 10, 5);
+    model.api = "native-cli".into();
+    let options = ocean_protocol::StreamOptions {
+        readiness_provider: Some("antigravity".into()),
+        readiness_observer: Some(readiness_observer(
+            dir.path(),
+            ProviderId::Antigravity,
+            true,
+        )),
+        ..Default::default()
+    };
+    let observe = async |event| {
+        let events: ocean_protocol::AssistantMessageEventStream =
+            Box::pin(futures::stream::iter([event]));
+        let mut events = ocean_protocol::observe(&model, &options, Ok(events))
+            .await
+            .unwrap();
+        futures::StreamExt::next(&mut events).await.unwrap().is_ok()
+    };
+    let health = HealthStore::in_config_dir(dir.path());
+    let login = LoginKey::of_native_cli(&ProviderId::Antigravity);
+    let now = ocean_protocol::now_ms() / 1_000;
+
+    let spent = "antigravity quota exhausted; resets in 4h12m".to_owned();
+    assert!(!observe(Err(ocean_protocol::Error::Other(spent))).await);
+    let refusal = *health.table().resting(&login, "auto").expect("it rests");
+    let rest = refusal.ready_again_at - now;
+    assert_eq!(
+        refusal.reason,
+        ocean_providers::UnreadyReason::QuotaExhausted
+    );
+    assert!((15_120..=15_125).contains(&rest), "{rest}");
+
+    let done = ocean_protocol::AssistantMessageEvent::Done {
+        reason: ocean_protocol::StopReason::Stop,
+        message: scripted_assistant("done"),
+    };
+    assert!(observe(Ok(done)).await);
+    assert!(health.table().resting(&login, "auto").is_none());
+    let file = std::fs::read_to_string(dir.path().join("provider-health.json")).unwrap();
+    assert!(!file.contains("last_success"), "{file}");
 }

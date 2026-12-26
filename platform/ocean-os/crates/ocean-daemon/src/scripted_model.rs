@@ -63,6 +63,7 @@ impl ocean_protocol::Provider for Script {
             usage: Default::default(),
             stop_reason: reason,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         Ok(Box::pin(futures::stream::iter([Ok(
