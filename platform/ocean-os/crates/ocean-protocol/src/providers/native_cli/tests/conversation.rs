@@ -145,9 +145,7 @@ impl Chat {
                 crate::native_run::tell_model(answer);
             }
         }
-        // The next turn reads it from the saved chat.
-        let saved = serde_json::to_string(&slot.take()).unwrap();
-        self.kept = serde_json::from_str(&saved).unwrap();
+        self.kept = slot.take();
         let starts = before + 1..=self.starts_so_far();
         let read = |name: String| fs::read_to_string(cwd.join(name)).unwrap();
         let starts = starts.map(|n| {

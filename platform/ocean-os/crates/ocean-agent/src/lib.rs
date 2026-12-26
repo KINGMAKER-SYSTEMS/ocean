@@ -17,7 +17,8 @@ use ocean_core::{
     TURN_ORIGIN_ROOM, TURN_ORIGIN_WAKE,
 };
 use ocean_protocol::{
-    AssistantMessage, AuthMethod, Content, Message, Model, StopReason, Usage, WindowLookup,
+    AssistantMessage, AuthMethod, Content, Message, Model, NativeConversation, StopReason, Usage,
+    WindowLookup,
 };
 use ocean_providers::{
     resolve_provider_config, HealthStore, LoginKey, ProviderConfig, ProviderId, ProviderReadiness,
@@ -758,6 +759,9 @@ pub struct AgentRuntime {
     session_locks: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     /// See [`AgentRuntime::session_freed`].
     session_freed: Arc<tokio::sync::Notify>,
+    /// By chat: what the native CLI of its last turn can go on with. Every turn takes it.
+    /// It is in no file, because a chat that is put back from a copy is older than it.
+    native_conversations: Arc<std::sync::Mutex<HashMap<SessionId, NativeConversation>>>,
     /// Open mid-turn steering inboxes, one per session whose operator turn is
     /// running (see [`AgentRuntime::open_steering`]). Entries live exactly as
     /// long as the turn's [`SteeringRegistration`].
@@ -863,6 +867,7 @@ impl AgentRuntime {
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
+            native_conversations: Default::default(),
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             turn_hooks: TurnHooks::new(config_dir, &settings),
@@ -1113,6 +1118,13 @@ impl AgentRuntime {
     pub fn is_in_use(&self, id: SessionId) -> bool {
         let locks = self.session_locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.get(&id).is_some_and(|it| Arc::strong_count(it) > 1)
+    }
+
+    fn native_conversations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SessionId, NativeConversation>> {
+        let conversations = self.native_conversations.lock();
+        conversations.unwrap_or_else(|p| p.into_inner())
     }
 
     /// Wait until some session was given up since the last call. For one caller
@@ -1775,8 +1787,7 @@ impl AgentRuntime {
         ) {
             Ok(state) => state,
             Err(error) => {
-                self.wait_until_ready(&env, &requested, &control, lease)
-                    .await;
+                Self::wait_until_ready(&env, &requested, &control).await;
                 self.keep_for_models(lease, &control, &requested.selection);
                 return provider_unavailable(error);
             }
@@ -1836,7 +1847,12 @@ impl AgentRuntime {
                     .filter(|turn| admitted && turn.request_id == request_id)
                     .map_or(req.prompt.as_str(), |turn| turn.prompt.as_str())
                     .to_owned();
-                self.admit_turn(session, request_id, &prompt)?;
+                self.admit_turn(
+                    session,
+                    request_id,
+                    &prompt,
+                    control.goes_on_after.is_some(),
+                )?;
             }
             if let Some(request) = control.goes_on_after {
                 failure.earlier_rows = Some(self.take_over_request(lease, request)?);
@@ -2557,8 +2573,13 @@ impl AgentRuntime {
         session: session::Session,
         request_id: RequestId,
         prompt: &str,
+        goes_on: bool,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(session, request_id, prompt, None, TurnProvenance::default())
+        let provenance = TurnProvenance {
+            goes_on,
+            ..Default::default()
+        };
+        self.admit_provenanced_turn(session, request_id, prompt, None, provenance)
     }
 
     fn admit_provenanced_turn(
@@ -2575,10 +2596,11 @@ impl AgentRuntime {
                 // over and is never re-admitted as itself. That is what lets
                 // a restart continuation succeed it. An OPEN marker may be
                 // re-admitted only as the very same turn (same request id,
-                // not yet accepted, same prompt).
+                // same prompt, and not yet accepted unless it goes on with an
+                // accepted request).
                 turn.request_id != request_id
                     || (turn.finished_ms.is_none()
-                        && turn.accepted_user_boundary.is_none()
+                        && (turn.accepted_user_boundary.is_none() || provenance.goes_on)
                         && turn.prompt == prompt)
             }),
             "turn identity conflicts with admission"
@@ -2612,7 +2634,10 @@ impl AgentRuntime {
         {
             return;
         }
-        let before = session.durable_turn.as_ref().map_or(0, |turn| turn.wakes);
+        let before = session.durable_turn.as_ref();
+        let continued = before.filter(|_| provenance.goes_on);
+        let accepted_user_boundary = continued.and_then(|turn| turn.accepted_user_boundary);
+        let before = before.map_or(0, |turn| turn.wakes);
         let wakes = match provenance.origin.as_deref() {
             _ if provenance.goes_on => before,
             Some(TURN_ORIGIN_WAKE) => before + 1,
@@ -2625,7 +2650,7 @@ impl AgentRuntime {
             started_ms: now,
             finished_ms: None,
             prompt: prompt.to_owned(),
-            accepted_user_boundary: None,
+            accepted_user_boundary,
             origin: provenance.origin,
             cwd,
             agent: provenance.agent,
@@ -3688,6 +3713,11 @@ impl AgentRuntime {
             }
         }
 
+        // The rows from here on are this turn's.
+        let turn_start = match carried {
+            Some(_) => session.turn_start()?,
+            None => session.messages.len(),
+        };
         // `history` is this request's copy, row for row; the saved rows are only
         // ever added to. A session with a context history is append-only in
         // earlier versions too.
@@ -3695,7 +3725,7 @@ impl AgentRuntime {
         let mut history = session.messages.clone();
         let selection = &snapshot.provider_config.selection;
         strip_unsent_thinking(&selection.provider, control.thinking_level, &mut history);
-        sent_history::shape(&mut history);
+        sent_history::shape_for_turn(&mut history, turn_start);
         // Rows that a summary stands for are not sent. They must not count here,
         // or a compacted chat would lose its newer tool output.
         if !native_cli
@@ -3720,7 +3750,7 @@ impl AgentRuntime {
         }
         keep_hook_lines(&mut session, control.hooks.as_deref());
         // A turn that ends early leaves a conversation that is ahead of the chat.
-        let native_conversation = session.native_conversation.take();
+        let native_conversation = self.native_conversations().remove(&session_id);
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
@@ -3731,11 +3761,6 @@ impl AgentRuntime {
         if let (None, Some(jobs), [.., news, _]) = (carried, &control.jobs, &session.messages[..]) {
             jobs.saved(std::slice::from_ref(news)).await;
         }
-        // The rows from here on are this turn's.
-        let turn_start = match carried {
-            Some(_) => session.turn_start()?,
-            None => session.messages.len(),
-        };
         let FailedTurnOutput {
             mut stdout,
             mut stderr,
@@ -4472,11 +4497,8 @@ impl AgentRuntime {
         // The terminal round has already been persisted through TurnCheckpoint.
         debug_assert_eq!(session.messages.len(), run.messages.len());
         let slot = cfg.stream_options.native_conversation.as_ref();
-        session.native_conversation = slot.and_then(|slot| slot.take());
-        if session.native_conversation.is_some() {
-            if let Err(error) = session::save(&self.config_dir, &session) {
-                tracing::warn!(%session_id, %error, "the next turn sends the whole chat again");
-            }
+        if let Some(conversation) = slot.and_then(|slot| slot.take()) {
+            self.native_conversations().insert(session_id, conversation);
         }
 
         if stdout.trim().is_empty() {
@@ -12387,6 +12409,7 @@ done
             tool_servers: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_freed: Default::default(),
+            native_conversations: Default::default(),
             steering: SteeringRegistry::default(),
             titles: Arc::default(),
             settings,

@@ -379,7 +379,7 @@ glm = 1800
 "glm/glm-5.4" = 2400
 ```
 
-Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
+Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
 
 ### How many steps a turn may take
 
@@ -421,7 +421,9 @@ resume = true
 ```
 
 It is off, because nobody has measured yet what a resumed conversation costs and remembers.
-It counts from the next start of the daemon.
+It counts from the next start of the daemon. Ocean knows a conversation only while the
+daemon runs, so after a restart, and after `ocean restore`, a new one begins with the chat
+as it is then.
 
 - The help of the installed program has to name `--resume` (Grok) or `--conversation`
   (Antigravity). Cursor always gets the whole chat.

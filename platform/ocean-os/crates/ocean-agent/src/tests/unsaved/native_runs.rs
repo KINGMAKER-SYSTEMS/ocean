@@ -65,12 +65,15 @@ fn three_steps() -> Events {
 
 fn native(replies: Vec<Events>) -> Chat {
     let chat = Chat::new(replies);
+    goes_native(&chat);
+    chat
+}
+
+fn goes_native(chat: &Chat) {
     let mut state = chat.runtime.state.write().unwrap();
     state.model.api = "native-cli".into();
     // Its sandbox asks once, and no person has to allow everything.
     state.model.provider = "grok".into();
-    drop(state);
-    chat
 }
 
 fn last_answer(chat: &Chat) -> AssistantMessage {
@@ -162,6 +165,23 @@ async fn a_failed_run_leaves_its_steps_in_the_chat() {
     assert!(chat.session().messages[1..]
         .iter()
         .any(|row| matches!(row, Message::Assistant(answer) if answer.native_run.is_some())));
+}
+
+/// The error of the turn only says that the program failed.
+#[tokio::test]
+async fn a_run_that_fails_after_a_word_and_no_step_says_why() {
+    let events = vec![
+        Ok(AssistantMessageEvent::NativeRun),
+        shows("half"),
+        Err(Error::Other("native CLI failed".into())),
+    ];
+    let chat = native(vec![events]);
+    assert!(!chat.say("go").await.ok);
+    let why = "fixture 1.2 ended with exit code 3: no room left";
+    let shown = [row("user", "go"), cut("half"), row(NOTICE_ROLE, why)];
+    assert_eq!(chat.shown(), shown);
+    let run = last_answer(&chat).native_run.unwrap();
+    assert_eq!((run.end, run.exit_code), (NativeRunEnd::Failed, Some(3)));
 }
 
 #[tokio::test]

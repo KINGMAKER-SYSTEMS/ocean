@@ -100,27 +100,15 @@ impl AgentRuntime {
     /// A turn cannot begin, because `asked` is not ready. One that has waited waits
     /// again if that passes by itself.
     pub(crate) async fn wait_until_ready(
-        &self,
         env: &ProviderEnv,
         asked: &ProviderConfig,
         control: &PromptControl,
-        lease: &SessionOperationLease,
     ) {
-        let Some(request) = control.goes_on_after else {
-            return;
-        };
-        if !failover::is_out_of_reach(env, asked).await {
-            return;
-        }
-        // The turn after this one goes on where this one would have.
-        match self.take_over_request(lease, request) {
-            Ok(_) => {
-                control.resting.set(Resting {
-                    limits: Vec::new(),
-                    own: Some(RestingRoute::out_of_reach(&asked.selection)),
-                });
-            }
-            Err(error) => tracing::warn!(%error, "a turn cannot wait for its provider again"),
+        if control.goes_on_after.is_some() && failover::is_out_of_reach(env, asked).await {
+            control.resting.set(Resting {
+                limits: Vec::new(),
+                own: Some(RestingRoute::out_of_reach(&asked.selection)),
+            });
         }
     }
 

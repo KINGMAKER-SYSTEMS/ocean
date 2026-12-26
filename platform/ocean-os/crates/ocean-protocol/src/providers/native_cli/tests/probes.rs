@@ -223,9 +223,7 @@ async fn resume(provider: &'static str) {
         ..Context::default()
     };
     let slot = NativeConversationSlot::default();
-    let id = |kept: &Option<crate::NativeConversation>| {
-        serde_json::to_value(kept).unwrap()["id"].clone()
-    };
+    let id = |kept: Option<crate::NativeConversation>| kept.map(|kept| kept.id);
     let first = "Remember the word harbour-42 and say yes.";
     lab.turn(&mut context, first, Some(slot.clone()), None)
         .await;
@@ -236,7 +234,7 @@ async fn resume(provider: &'static str) {
     let question = "Which word did I ask you to remember?";
     lab.turn(&mut context, question, Some(slot.clone()), None)
         .await;
-    let has_gone_on = kept.is_some() && id(&kept) == id(&slot.take());
+    let has_gone_on = kept.is_some() && id(kept) == id(slot.take());
     println!("it kept its conversation: {has_gone_on}");
     println!("-- the whole chat again, in a new conversation");
     lab.turn(&mut again, question, None, None).await;

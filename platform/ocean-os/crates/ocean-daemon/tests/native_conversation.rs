@@ -59,28 +59,33 @@ impl Fixture {
         fs::write(root.join("bin/help"), HELP).unwrap();
         fs::write(root.join("bin/grok"), GROK).unwrap();
         fs::set_permissions(root.join("bin/grok"), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
-        let daemon = start(&root, |command| {
-            command.env("PATH", &path).env("OCEAN_YOLO", "1");
-        })
-        .await;
         let fixture = Self {
-            daemon,
+            daemon: serve(&root).await,
             root,
             _folder: folder,
         };
-        // Until the help is read, no run is asked to go on.
+        fixture.reads_the_help().await;
+        fixture
+    }
+
+    async fn restart(&mut self) {
+        self.daemon.stop().await;
+        self.daemon = serve(&self.root).await;
+        self.reads_the_help().await;
+    }
+
+    /// Until the help is read, no run is asked to go on.
+    async fn reads_the_help(&self) {
         let reads = async {
-            while !fixture.knows_the_help().await {
+            while !self.knows_the_help().await {
                 // A busy computer can need too long for the first answer. Ocean asks again
                 // at once only if the file is a new one.
-                let program = fs::File::open(fixture.root.join("bin/grok")).unwrap();
+                let program = fs::File::open(self.root.join("bin/grok")).unwrap();
                 program.set_modified(SystemTime::now()).unwrap();
             }
         };
         let reads = tokio::time::timeout(Duration::from_secs(120), reads).await;
         reads.expect("the help is read");
-        fixture
     }
 
     async fn knows_the_help(&self) -> bool {
@@ -159,6 +164,14 @@ impl Fixture {
     }
 }
 
+async fn serve(root: &Path) -> Daemon {
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    start(root, |command| {
+        command.env("PATH", &path).env("OCEAN_YOLO", "1");
+    })
+    .await
+}
+
 fn read(folder: &Path, name: &str) -> Option<String> {
     fs::read_to_string(folder.join(name)).ok()
 }
@@ -205,6 +218,20 @@ async fn a_persons_chat_goes_on_in_one_conversation_and_a_stopped_turn_ends_it()
     assert_eq!(before, starts);
     assert!(after[0].0.is_empty() && after[0].1 >= 8, "{after:?}");
     assert_eq!(after[1..], [start_of("talk-4", 1)]);
+}
+
+/// `ocean restore` needs a stopped daemon. The program may know more than the chat that
+/// was put back.
+#[tokio::test]
+async fn a_new_daemon_begins_a_new_conversation() {
+    let mut fixture = Fixture::new("[native_cli]\nresume = true\n").await;
+    let chat = fixture.say("tui", &Value::Null, "One").await;
+    fixture.restart().await;
+    for prompt in ["Two", "Three"] {
+        fixture.say("tui", &chat, prompt).await;
+    }
+    let starts = [start_of("", 1), start_of("", 3), start_of("talk-1", 1)];
+    assert_eq!(fixture.starts(), starts);
 }
 
 #[tokio::test]

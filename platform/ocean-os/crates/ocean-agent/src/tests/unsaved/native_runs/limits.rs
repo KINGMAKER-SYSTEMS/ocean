@@ -104,6 +104,55 @@ async fn a_hook_that_sends_the_program_back_shares_the_limit() {
     assert_eq!(limits(&chat), [None, None]);
 }
 
+/// An earlier turn of the chat has reached its own limit. The next one moves to another
+/// route after a run of many steps.
+#[tokio::test]
+async fn the_steps_of_a_run_are_not_looked_for_in_earlier_turns() {
+    let call = Content::ToolCall {
+        id: "1".into(),
+        name: "read".into(),
+        arguments: json!({"path": "missing"}),
+        thought_signature: None,
+    };
+    let mut chat = Chat::new(vec![
+        answers(vec![call]),
+        answers(vec![Content::text("Enough.")]),
+    ]);
+    chat.runtime.test_env = Some(provider_env(&[
+        ("OCEAN_PROVIDER_FALLBACK", "deepseek/deepseek-v4-pro"),
+        ("DEEPSEEK_API_KEY", "deepseek"),
+    ]));
+    let response = sent_by(&chat, "factory", Some(2)).await;
+    assert_eq!(response.stop_reason, "max_turns", "{}", response.stderr);
+    let note = "this turn's tool budget is used up";
+    assert!(chat.asked().1.contains(note));
+
+    goes_native(&chat);
+    chat.script.replies.lock().unwrap().extend([
+        run_of(6, "One.", NativeRunEnd::Finished),
+        vec![Err(Error::Other("antigravity quota exhausted".into()))],
+        answers(vec![Content::text("It goes well.")]),
+    ]);
+    let inbox = Arc::new(ocean_runtime::SteeringInbox::new());
+    let message = ocean_runtime::SteeringMessage {
+        id: "steer".into(),
+        text: "How is it going?".into(),
+    };
+    inbox.push(message).unwrap();
+    let mut request = chat.request("go");
+    request.client_type = Some("factory".into());
+    request.max_turns = Some(20);
+    let control = PromptControl::yolo(true).with_steering(inbox);
+    let response = chat.send(request, control).await;
+    assert_eq!(limits(&chat)[2..], [Some(20), Some(13), Some(13)]);
+    assert_eq!(response.stop_reason, "completed", "{}", response.stderr);
+    assert_eq!(response.model_rounds, 8);
+    let (_, words) = chat.asked();
+    assert_eq!(words.matches("- shell: ").count(), 6, "{words}");
+    let answer = row("assistant", "It goes well.");
+    assert_eq!(chat.shown().last().unwrap(), &answer);
+}
+
 #[tokio::test]
 async fn a_chat_says_how_a_run_ended_that_did_not_say_so_itself() {
     for (end, says) in [

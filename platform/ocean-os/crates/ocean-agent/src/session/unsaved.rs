@@ -26,8 +26,6 @@ const CUT_OFF: &str = "[This reply was cut off before it finished.]";
 
 #[derive(Debug, Default)]
 pub(crate) struct Unsaved {
-    /// The turn goes on with the request of an earlier one.
-    is_request_saved: bool,
     images: Option<Vec<PromptImage>>,
     title: Option<String>,
     hooks: Option<Arc<StepHooks>>,
@@ -62,7 +60,6 @@ impl UnsavedTurn {
 
     pub(crate) fn begin(&self, request: &PromptRequest, control: &PromptControl) {
         *self.lock() = Unsaved {
-            is_request_saved: control.goes_on_after.is_some(),
             images: request.images.clone(),
             title: control.display_title.clone(),
             ..Unsaved::default()
@@ -132,7 +129,6 @@ impl Reply {
     /// has no thinking, because its signature is missing, and no tool call, because
     /// nothing answered it.
     fn into_row(self, native_run: Option<Box<NativeRun>>) -> Option<Message> {
-        let native_run = native_run.filter(|run| !run.steps.is_empty());
         let text = [&self.text, &self.before]
             .map(|text| text.trim())
             .into_iter()
@@ -143,8 +139,8 @@ impl Reply {
                 let end = &text[start.map_or(0, |(start, _)| start)..];
                 format!("{end}\n\n{CUT_OFF}")
             }
-            None if native_run.is_some() => CUT_OFF.into(),
-            None => return None,
+            None if native_run.as_ref()?.steps.is_empty() => return None,
+            None => CUT_OFF.into(),
         };
         let model = self.model?;
         Some(Message::Assistant(AssistantMessage {
@@ -166,7 +162,7 @@ impl Session {
     pub(crate) fn keep_unsaved(&mut self, unsaved: Unsaved) {
         let turn = self.durable_turn.as_ref();
         let request = turn
-            .filter(|turn| turn.accepted_user_boundary.is_none() && !unsaved.is_request_saved)
+            .filter(|turn| turn.accepted_user_boundary.is_none())
             // Nobody wrote it, and the next wake says why it comes.
             .filter(|turn| !turn.is_wake())
             .map(|turn| turn.prompt.clone())

@@ -227,7 +227,8 @@ transcripts by session id.
     has shown.
   - A native CLI's run of which no answer came is on record there too (`NativeRunLog`),
     with the usage that it reported. A run with a step but without a word becomes an
-    answer that only says that it was cut off; one with neither leaves no row. A wake
+    answer that only says that it was cut off; one with neither leaves no row. Every such
+    answer has the record, because only that says why the program failed. A wake
     that never began leaves nothing.
   - `Session::is_unasked` tells whether any request was built from the chat, for what
     only the first one gets.
@@ -678,7 +679,8 @@ transcripts by session id.
   long as a later one, and an outage beyond that puts it back to waiting. So does a
   route that is not ready before the turn for a reason that passes by itself
   (`failover::is_out_of_reach`): a login hub that does not answer, or a login that could
-  not be renewed just now. Such a turn takes over the request all the same.
+  not be renewed just now. The marker of such a turn has the boundary from its admission
+  on (`TurnProvenance::goes_on`), so its message is never saved twice, however early it ends.
   Verify all of this with `cargo test --locked -p ocean-agent --lib -- carry_on failover`
   and `cargo test --locked -p ocean-daemon --test provider_moves`.
 - `src/local_only.rs` decides whether a chat stays on its owner's own computers.
@@ -937,7 +939,9 @@ transcripts by session id.
   and the first 400 characters of what it said, and one that was cut off or never said that
   it was done has a notice about that. One before its steps says how many older messages
   the program did not get. Models read none of them: `sent_history::shape`
-  prepares the rows of a chat for a request. Verify with
+  prepares the rows of a chat for a request. The rows of the turn under way keep their
+  records on the way to the agent loop (`shape_for_turn`), which counts the turn's rounds
+  by them and tells models of those itself. Verify with
   `cargo test --locked -p ocean-agent --lib native_runs`.
 - `SessionDetail.transcript` of a whole session has one entry for each saved
   message, because an entry's index is its message's index (search hits and

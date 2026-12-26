@@ -155,7 +155,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   each is about, and up to 2,000 characters of what a failed program said. `native_cli.rs`
   writes it into `StreamOptions::native_run` while the program works, because a run that
   is stopped has no answer to hold it. Arguments and error text go through
-  `ocean_core::redact` whole, before they are cut, since half a key is not found.
+  `ocean_core::redact` whole, before they are cut, since half a key is not found. The path
+  of a file loses only known shapes of keys: a folder can be named by a hash, and without
+  the path nobody knows which file was changed.
   No provider ever gets the record: `tell_model` puts the files that were changed and
   the commands that ran into the text of the answer, at most 40 lines and 8,000 bytes,
   and takes the record out. Every place that builds a request from saved rows has to
@@ -180,7 +182,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   program's name for the conversation, and a hash of the route, the folder, the
   instructions and every message as `lean` sent it, the last answer included. Only a chat
   that begins with exactly that sends its new messages alone, so nothing that is gone from
-  the chat can be in a conversation that goes on. A run takes the slot before it starts,
+  the chat can be in a conversation that goes on. That holds only while the slot is in no
+  file: a chat that `ocean restore` puts back would bring its old name and hash along, and
+  the program has gone on since. A run takes the slot before it starts,
   and only one that ends `finished` fills it again: never keep a conversation beside an
   older answer, because it may know more than the chat had there. A program that fails
   for no known reason before `Parser::has_worked`, or names another conversation, is

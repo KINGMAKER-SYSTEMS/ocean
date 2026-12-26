@@ -8,7 +8,9 @@
 //!
 //! There is one [`NativeConversation`] for a chat, and a run takes it before it starts.
 //! Only a run that says that it is done leaves one again: what a program remembers of a
-//! run that failed or was stopped is unknown.
+//! run that failed or was stopped is unknown. It is kept in memory alone. A copy of the
+//! chat that is put back later would otherwise bring back an old name and an old hash, and
+//! the program has gone on since.
 
 use std::{
     path::Path,
@@ -16,7 +18,6 @@ use std::{
 };
 
 use ocean_providers::NativeAbilities;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -30,10 +31,10 @@ use crate::{
 const GOES_ON: &str = "This conversation goes on, and the instructions from its start still \
                        hold. The messages here are new.";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeConversation {
     /// What the program calls it.
-    id: String,
+    pub(super) id: String,
     /// How many messages of the chat it has, its own last answer included.
     messages: usize,
     /// The hash of them, and of what they were sent with.

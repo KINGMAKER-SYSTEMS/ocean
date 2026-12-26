@@ -9,8 +9,14 @@ const KEPT_CHARS: usize = 8_000;
 
 /// The rows of a chat as the provider gets them.
 pub(crate) fn shape(messages: &mut [Message]) {
+    shape_for_turn(messages, messages.len());
+}
+
+/// The same for the agent loop, which counts the rounds of the turn that began at row
+/// `turn_start` by its native runs, and tells models of those itself.
+pub(crate) fn shape_for_turn(messages: &mut [Message], turn_start: usize) {
     shorten_cut_off_answers(messages);
-    ocean_protocol::native_run::tell_models(messages);
+    ocean_protocol::native_run::tell_models(&mut messages[..turn_start]);
 }
 
 /// Sends only the two ends of a very long answer that ran into its output limit:

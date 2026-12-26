@@ -132,19 +132,27 @@ impl Chat {
 
     /// The turn as the daemon admits it, before anything can fail.
     async fn admit(&self, request: &PromptRequest) -> SessionOperationLease {
+        self.admit_as(request, TurnProvenance::default()).await
+    }
+
+    async fn admit_as(
+        &self,
+        request: &PromptRequest,
+        provenance: TurnProvenance,
+    ) -> SessionOperationLease {
         let lease = self.runtime.session_operation(self.id).await;
-        let turn = request.request_id.unwrap();
+        let (turn, prompt) = (request.request_id.unwrap(), &request.prompt);
         if self.runtime.session_exists_with_lease(&lease).unwrap() {
             self.runtime
-                .record_turn_started_with_lease(&lease, turn, &request.prompt)
+                .record_provenanced_turn_started_with_lease(&lease, turn, prompt, None, provenance)
         } else {
             self.runtime.record_new_provenanced_turn_started_with_lease(
                 &lease,
                 turn,
-                &request.prompt,
+                prompt,
                 "/",
                 request.client_type.clone(),
-                TurnProvenance::default(),
+                provenance,
             )
         }
         .unwrap();
@@ -154,6 +162,15 @@ impl Chat {
     /// Run the turn and end it as the daemon does.
     async fn send(&self, request: PromptRequest, control: PromptControl) -> PromptResponse {
         let lease = self.admit(&request).await;
+        self.run(request, control, lease).await
+    }
+
+    async fn run(
+        &self,
+        request: PromptRequest,
+        control: PromptControl,
+        lease: SessionOperationLease,
+    ) -> PromptResponse {
         let control = control.with_display_title(Some(request.prompt.clone()));
         let turn = self.runtime.prompt_with_lease(request, control, &lease);
         let response = tokio::time::timeout(Duration::from_secs(60), turn);
@@ -649,18 +666,49 @@ async fn a_restart_keeps_the_message_of_a_turn_that_had_not_begun() {
     assert!(owed[0].1.full_request, "it holds the only copy for a model");
 }
 
-/// It has the message of the turn before it.
+/// It has the message of the turn before it, however early it ends itself.
 #[tokio::test]
 async fn a_turn_that_goes_on_after_a_wait_repeats_no_message() {
     let chat = Chat::new(vec![vec![breaks_off()], vec![breaks_off()]]);
     assert!(!chat.say("one").await.ok);
     assert_eq!(chat.shown(), [row("user", "one")]);
+    let request = chat.request("one");
+    let goes_on = || TurnProvenance {
+        goes_on: true,
+        ..Default::default()
+    };
+    let admitted = async || {
+        let mut request = request.clone();
+        request.request_id = Some(RequestId::new_v4());
+        let lease = chat.admit_as(&request, goes_on()).await;
+        (request, lease)
+    };
+
+    drop(admitted().await);
+    assert!(chat.runtime.interrupt_unfinished_turns().is_empty());
+    assert_eq!(chat.shown(), [row("user", "one")], "after a restart");
+
+    let (request, lease) = admitted().await;
+    chat.runtime
+        .record_turn_completed_with_lease(&lease, &stopped(request.request_id))
+        .unwrap();
+    drop(lease);
+    assert_eq!(chat.shown(), [row("user", "one")], "after it was dropped");
+
+    let ready = chat.runtime.snapshot();
     let not_ready = provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false);
     *chat.runtime.state.write().unwrap() = state_from_provider_config(not_ready);
-    let goes_on = PromptControl::yolo(true).going_on_after(Some(1));
-    let response = chat.send(chat.request("one"), goes_on).await;
+    let control = || PromptControl::yolo(true).going_on_after(Some(1));
+    let (request, lease) = admitted().await;
+    let response = chat.run(request, control(), lease).await;
     assert_eq!(response.stop_reason, "provider_unavailable");
     assert_eq!(chat.shown(), [row("user", "one")]);
+
+    *chat.runtime.state.write().unwrap() = ready;
+    let (request, lease) = admitted().await;
+    let response = chat.run(request, control(), lease).await;
+    assert!(response.ok, "{}", response.stderr);
+    assert_eq!(chat.shown(), [row("user", "one"), row("assistant", "done")]);
 }
 
 /// The next wake brings the same news.
