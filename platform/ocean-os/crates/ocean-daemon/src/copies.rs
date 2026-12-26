@@ -230,6 +230,8 @@ fn can_hold_a_key(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_agent::dead_disk::DeadDisk;
+    use std::fs;
 
     #[test]
     fn a_restart_does_not_bring_the_next_copy_forward() {
@@ -238,6 +240,40 @@ mod tests {
         assert_eq!(first_delay(Some(minutes(2))), minutes(13));
         assert_eq!(first_delay(Some(minutes(15))), FIRST_DELAY);
         assert_eq!(first_delay(Some(minutes(600))), FIRST_DELAY);
+    }
+
+    /// Not when it says nothing before a file is written there, and not when it stops
+    /// answering in the middle.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_second_disk_does_not_end_the_copies() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, disk) = (home.path().join("config"), home.path().join("dead-second"));
+        fs::create_dir(&config).unwrap();
+        fs::create_dir(&disk).unwrap();
+        fs::write(config.join("ocean.toml"), "").unwrap();
+        let places = Places::new(&config, &home.path().join("state")).unwrap();
+        let folder = places.copies.clone();
+        let copies = Copies::new(places.copies, places.items, can_hold_a_key);
+        let copies = Arc::new(Mutex::new(copies));
+        let made = || lock(&copies).since_newest().is_some();
+        let silence = DeadDisk::with("/dead-second");
+        let stop = CancellationToken::new();
+
+        let next = |writer| round(&copies, Some(&disk), writer, &stop);
+        assert!(next(None).await.is_none());
+        assert!(made());
+        let failed = |part: &Part| part.failed.load(Relaxed);
+        assert!(failed(&SECOND_DISK) && !failed(&COPY));
+
+        fs::remove_dir_all(&folder).unwrap();
+        let writer = next(Some(tokio::spawn(std::future::pending()))).await;
+        assert!(writer.is_some() && !made());
+        assert!(failed(&SECOND_DISK) && failed(&COPY));
+        writer.unwrap().abort();
+        drop(silence);
+        round(&copies, None, None, &stop).await;
+        assert!(made() && !failed(&COPY));
+        SECOND_DISK.report(Ok(()));
     }
 
     #[test]

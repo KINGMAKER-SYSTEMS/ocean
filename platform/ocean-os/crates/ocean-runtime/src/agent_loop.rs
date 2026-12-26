@@ -4426,6 +4426,38 @@ mod tests {
         assert!(outcome.content[0].as_text().unwrap().contains("exceeded"));
     }
 
+    /// Neither does one that names a file of another disk in an absolute path.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_does_not_begin_on_a_disk_that_does_not_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let [healthy, dead] = ["healthy", "dead-call"].map(|name| root.path().join(name));
+        for folder in [&healthy, &dead] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let _disk = ocean_spawn::folder::dead_disk::DeadDisk::with("/dead-call");
+        let file = dead.join("file");
+        for (folder, path) in [(&dead, Path::new("file")), (&healthy, &file)] {
+            let tool = crate::tools::write::WriteTool::for_cwd(folder.clone());
+            let span = tracing::Span::none();
+            let outcome = run_one(
+                Some(Arc::new(tool)),
+                None,
+                "call".into(),
+                "write".into(),
+                serde_json::json!({"path": path, "content": "x"}),
+                &span,
+                |_, _| {},
+            );
+            let outcome = outcome.await;
+            let text = outcome.content[0].as_text().unwrap();
+            assert!(
+                outcome.is_error && text.contains("does not answer"),
+                "{text}"
+            );
+        }
+        assert!(!file.exists());
+    }
+
     #[tokio::test]
     async fn a_file_is_kept_in_the_runs_store_or_reported_as_not_kept() {
         struct FileTool;

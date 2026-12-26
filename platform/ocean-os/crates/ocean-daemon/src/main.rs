@@ -1229,7 +1229,9 @@ async fn run() -> anyhow::Result<()> {
             // counters and validity-filter rejections trace from
             // ocean_longhouse and must be visible in production logs.
             .add_directive("ocean_longhouse=info".parse()?)
-            .add_directive("ocean_skills=info".parse()?),
+            .add_directive("ocean_skills=info".parse()?)
+            // It says which disk does not answer.
+            .add_directive("ocean_spawn=info".parse()?),
     );
     #[cfg(unix)]
     let subscriber = subscriber

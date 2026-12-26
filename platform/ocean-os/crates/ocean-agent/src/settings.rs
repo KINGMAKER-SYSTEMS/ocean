@@ -643,7 +643,7 @@ fn plain(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::StartingPack;
+    use crate::{config::StartingPack, dead_disk::DeadDisk};
 
     const GOOD: &str = r#"
 [[hooks.Stop]]
@@ -1026,6 +1026,34 @@ server = "typed"
         ] {
             assert_eq!(parsed(&text).refusal(), None, "{text}");
         }
+    }
+
+    /// Every turn reads them, also one whose folder is on another disk.
+    #[test]
+    fn a_trusted_project_on_a_dead_disk_holds_up_nobody() {
+        let folders = Folders::new();
+        let root = folders.0.path().canonicalize().unwrap().join("dead-trust");
+        fs::create_dir(&root).unwrap();
+        let trusted = |settings: Settings| settings.config.project_compatibility.len();
+        assert_eq!(trusted(folders.start_with(&grant(&root))), 1);
+
+        let disk = DeadDisk::with("/dead-trust");
+        let settings = folders.start();
+        let [problem] = &settings.problems[..] else {
+            panic!("{:?}", settings.problems);
+        };
+        assert!(problem.to_string().contains("does not answer"), "{problem}");
+        assert_eq!(trusted(settings), 0);
+        let begun = std::time::Instant::now();
+        assert_eq!(trusted(folders.start()), 0);
+        assert!(begun.elapsed().as_secs() < 1, "nobody waits for it again");
+
+        drop(disk);
+        let is_back = || trusted(folders.start()) == 1;
+        while !is_back() && begun.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(is_back());
     }
 
     #[test]

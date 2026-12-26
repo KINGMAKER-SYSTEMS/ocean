@@ -1097,12 +1097,12 @@ look at the disk, that finds nothing wrong. A mistake in `[copies]` is in
 
 | Code | Meaning |
 |---|---|
-| `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. The older copies stay. |
+| `copy-failed` | There is no new copy, or something in it could not be read and has its last good version; `last-check` names it. Together with `second-disk-failed`: that disk stopped answering while today's file was written, and the copies wait for it. The older copies stay. |
 | `disk-low` | Less than 5 GB are free, so only one copy a day is made; see [Disk space](#disk-space). |
 | `storage-limit` | What Ocean deletes by itself needs more than its limit, and the rest of it cannot go yet. |
 | `usage-not-saved` | What requests to models have used is not written down; see [What requests use](#what-requests-use). |
 | `delete-guard-broken` | Bash refuses every command; see [When it is `broken`](#when-it-is-broken). |
-| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it is full, or the folder is on the disk of the system. |
+| `second-disk-failed` | Today's file is not on the second disk: it is not connected, it does not answer, it is full, or the folder is on the disk of the system. |
 
 ### Databases from a newer Ocean
 
@@ -1410,6 +1410,11 @@ after ten minutes the turn counts as silent, for the
 An agent of a room does not wait for more than these ten seconds: the room is told that its
 agent cannot work because the disk with its folder does not answer. Ask it again once the
 disk does; a schedule tries again at its next time. Nor can such a folder be given to a room.
+A tool of a running turn that would work there ends with
+`the disk with this folder does not answer`, and the model reads that. So does everything
+else that asks about such a folder, such as the changes of a chat, its rules, the folder
+picker and a new project: the first one after ten seconds, the others at once. Ocean itself
+starts, works in other folders and stops as always. Its log names the folder.
 When the disk stops answering during a turn, its agent still finds notes, but none says
 that a file is gone, and a note or a lesson that is saved then does not remember its
 files. If you register or remove a project meanwhile, its chats may not keep the notes

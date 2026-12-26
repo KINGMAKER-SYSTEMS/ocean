@@ -609,6 +609,32 @@ mod tests {
         (403, fs_file_error_body("access denied: file is private"))
     }
 
+    /// Whoever opens it hears why nothing is known of it.
+    #[test]
+    fn a_folder_on_a_dead_disk_is_listed_beside_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["dead-listed/.git", "healthy/.git"] {
+            let folder = home.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+        let _disk = ocean_agent::dead_disk::DeadDisk::with("/dead-listed");
+        let query = FsDirsQuery {
+            path: None,
+            files: None,
+        };
+        let (_, Json(body)) = fs_dirs_in(home.path().to_str(), &default_own(home.path()), query);
+        let listed = body["dirs"].as_array().unwrap().iter();
+        let listed: Vec<_> = listed
+            .map(|dir| (&dir["name"], &dir["git_branch"]))
+            .collect();
+        let (dead, healthy, main) = (json!("dead-listed"), json!("healthy"), json!("main"));
+        assert_eq!(
+            listed,
+            [(&dead, &serde_json::Value::Null), (&healthy, &main)]
+        );
+    }
+
     #[test]
     fn private_names_are_refused_whether_present_or_missing() {
         for name in PRIVATE_NAMES {

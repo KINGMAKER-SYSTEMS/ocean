@@ -58,7 +58,8 @@ impl Disk {
         // Without the kernel's memory of what was there a second ago.
         let options = "attr_timeout=0,entry_timeout=0";
         let mut bindfs = Command::new("bindfs");
-        let bindfs = bindfs.args(["-f", "-o", options]).args([folder, at]);
+        bindfs.args(["-f", "--no-allow-other", "-o", options]);
+        let bindfs = bindfs.args([folder, at]);
         let program = bindfs.spawn().map_err(|error| error.to_string())?;
         let mut disk = Self {
             program,
@@ -177,7 +178,9 @@ impl Lab {
         };
         let reply = request.timeout(IN_TIME).send().await;
         let reply = reply.unwrap_or_else(|error| panic!("{method} {path}: {error}"));
-        (reply.status().as_u16(), reply.json().await.unwrap())
+        let (status, body) = (reply.status().as_u16(), reply.text().await.unwrap());
+        let body = serde_json::from_str(&body).unwrap_or(Value::String(body));
+        (status, body)
     }
 
     async fn made(&self, path: &str, body: Value) -> Value {
@@ -351,11 +354,13 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let command = json!({"prompt": "", "cwd": dead, "project_command": command});
     let trust = json!({"root": dead, "sources": ["codex"]});
     let made = json!({"name": "new", "workspace_root": new});
+    let source = json!({"kind": "local-path", "path": dead});
+    let install = json!({"expected_state_revision": 0, "source": source});
     let github = format!("/v1/repo/github/{project}/commits");
     let none = Value::Null;
     // Who asks, and the status and the word of the answer.
     let questions = [
-        ("GET", cwd("/v1/agent/project-commands"), &none, 503, ""),
+        ("GET", cwd("/v1/agent/project-commands"), &none, 503, SILENT),
         ("GET", cwd("/v1/agent/rules"), &none, 503, SILENT),
         ("GET", cwd("/v1/agent/handoff"), &none, 503, SILENT),
         ("GET", cwd("/v1/lsp"), &none, 503, SILENT),
@@ -395,6 +400,13 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
             503,
             SILENT_CODE,
         ),
+        (
+            "POST",
+            "/v1/extensions/install".into(),
+            &install,
+            503,
+            SILENT_CODE,
+        ),
         ("POST", "/v1/agent/turns".into(), &command, 400, SILENT),
         ("POST", "/v1/skills/query".into(), &brief, 200, SILENT),
         ("POST", "/v1/longhouse/prepare".into(), &brief, 200, SILENT),
@@ -404,10 +416,11 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         ("POST", of_shared("list"), &look, 200, SILENT_CODE),
         ("POST", of_shared("read"), &look, 200, SILENT_CODE),
     ];
+    let own = &lab;
     let asked = questions
         .iter()
-        .map(|(method, path, body, status, word)| async {
-            let (said, answer) = lab.ask(method, path, (*body).clone()).await;
+        .map(|(method, path, body, status, word)| async move {
+            let (said, answer) = own.ask(method, path, (*body).clone()).await;
             let has_word = answer.to_string().contains(word);
             let is_right = said == *status && has_word;
             (!is_right).then(|| format!("{method} {path}: {said} {answer}"))

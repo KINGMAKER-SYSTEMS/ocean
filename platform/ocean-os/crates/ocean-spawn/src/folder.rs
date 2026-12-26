@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     thread,
-    time::Duration,
+    time::{self, Duration},
 };
 
 use tokio::{
@@ -34,7 +34,8 @@ pub mod dead_disk;
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// So long somebody waits for all that [`read_in`] reads.
 const LONGEST: Duration = Duration::from_secs(30);
-/// The same as [`PATIENCE`] for [`ask`], whose folders are only a part of what somebody waits for.
+/// The same as [`PATIENCE`] for [`ask`]: its folders are only a part of what somebody
+/// waits for.
 const SHORT_PATIENCE: Duration = Duration::from_secs(3);
 /// After so long, the folders that still wait for their turn get as many threads again.
 const PAUSE: Duration = Duration::from_millis(200);
@@ -230,10 +231,11 @@ where
     let waiting = Arc::new(Mutex::new(VecDeque::from(folders)));
     let (tell, told) = mpsc::channel();
     let mut threads = 0;
-    let mut heard = Instant::now();
+    // Not Tokio's clock: a test can stop that.
+    let mut heard = time::Instant::now();
     let mut help_at = heard;
     while !unheard.is_empty() && heard.elapsed() < SHORT_PATIENCE {
-        let now = Instant::now();
+        let now = time::Instant::now();
         if now >= help_at {
             help_at = now + PAUSE;
             let more = lock(&waiting).len().min(threads.max(1));
@@ -247,11 +249,11 @@ where
                 break;
             }
         }
-        let pause = help_at.saturating_duration_since(Instant::now());
+        let pause = help_at.saturating_duration_since(time::Instant::now());
         if let Ok((folder, answer)) = told.recv_timeout(pause) {
             unheard.remove(&folder);
             found.insert(folder, answer);
-            heard = Instant::now();
+            heard = time::Instant::now();
         }
     }
     // Nobody asks for these any more, should a thread come back.

@@ -37,6 +37,70 @@ async fn everybody_waits_for_one_look_and_only_the_first_for_long() {
     assert_eq!(look_in_time(&folder).await, Ok(folder.canonicalize().ok()));
 }
 
+/// The others of the runtime go on, although it has one thread and that one asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_question_on_an_async_thread_holds_up_nobody() {
+    let (_root, folder) = folder("spawn-asks");
+    let _disk = DeadDisk::with("/spawn-asks");
+    let begun = Instant::now();
+    let asks = tokio::spawn(async move {
+        let first = ask_one(&folder, |_| ());
+        let begun = Instant::now();
+        assert_eq!(ask_one(&folder, |_| ()), Err(NoAnswer));
+        assert!(begun.elapsed() < Duration::from_secs(1), "it is known now");
+        first
+    });
+    while open().questions.is_empty() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    tokio::spawn(async {}).await.unwrap();
+    assert!(begun.elapsed() < SHORT_PATIENCE);
+    assert_eq!(asks.await.unwrap(), Err(NoAnswer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_begins_in_a_folder_that_does_not_answer() {
+    let (_root, folder) = folder("spawn-never");
+    let disk = DeadDisk::with("/spawn-never");
+    let begin = || panic!("it begins");
+    assert_eq!(read_in(&folder, begin).await, Err(NoAnswer));
+    let begin = |_: &mut Command| panic!("it begins");
+    let started: io::Result<()> = start_in(&folder, Command::new("true"), begin).await;
+    assert_eq!(started.unwrap_err().to_string(), NoAnswer.to_string());
+
+    drop(disk);
+    assert!(look_at(&folder).await.is_some());
+    assert_eq!(read_in(&folder, || 7).await, Ok(7));
+    let mut pwd = Command::new("pwd");
+    pwd.stdout(std::process::Stdio::piped());
+    let child = start_in(&folder, pwd, Command::spawn).await.unwrap();
+    let printed = child.wait_with_output().await.unwrap().stdout;
+    let real = folder.canonicalize().unwrap();
+    assert_eq!(Path::new(String::from_utf8(printed).unwrap().trim()), real);
+}
+
+/// A disk can stop answering in the middle, and a link can lead to another one.
+#[tokio::test(start_paused = true)]
+async fn work_that_never_ends_is_given_up() {
+    let (_root, folder) = folder("endless");
+    let (end, never) = mpsc::channel::<()>();
+    let begun = Instant::now();
+    let work = read_in(&folder, move || never.recv().is_ok());
+    let clock = async {
+        // Tokio's own clock stands still while a blocking thread works.
+        while begun.elapsed() < LONGEST {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        pending::<()>().await;
+    };
+    tokio::select! {
+        done = work => assert_eq!(done, Err(NoAnswer)),
+        () = clock => {}
+    }
+    drop(end);
+}
+
 #[tokio::test]
 async fn what_is_no_folder_is_an_answer_as_well() {
     let (_root, folder) = folder("plain");
