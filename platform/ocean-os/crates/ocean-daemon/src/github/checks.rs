@@ -302,14 +302,19 @@ impl Check {
         matches!(result, Some("success" | "neutral" | "skipped"))
     }
 
-    /// Whoever can start a check gives it its name, so it stays one short line.
     fn name(&self) -> String {
-        let name: String = self.name.chars().filter(|c| !c.is_control()).collect();
-        text::start(&name, NAME_BYTES).to_owned()
+        short(&self.name)
     }
 }
 
-/// A run that was cancelled because a later one took its place says nothing.
+/// Whoever can start a check gives it its name, so it stays one short line.
+fn short(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    text::start(&name, NAME_BYTES).to_owned()
+}
+
+/// Whether a later run seems to have taken the place of this one, which was cancelled. It
+/// can also be one of another workflow with the same name: GitHub does not say.
 fn is_replaced(run: &Run, runs: &[Run]) -> bool {
     let is_later = |other: &Run| other.id > run.id && other.name == run.name;
     run.conclusion.as_deref() == Some("cancelled")
@@ -319,9 +324,10 @@ fn is_replaced(run: &Run, runs: &[Run]) -> bool {
 }
 
 fn state(suites: Vec<Suite>, runs: Vec<Run>, statuses: Vec<Status>) -> State {
-    let mut checks: Vec<_> = runs
-        .iter()
-        .filter(|run| !is_replaced(run, &runs))
+    let (replaced, counted): (Vec<_>, Vec<_>) =
+        runs.iter().partition(|run| is_replaced(run, &runs));
+    let mut checks: Vec<_> = counted
+        .into_iter()
         .map(|run| Check {
             name: run.name.clone(),
             url: run.html_url.clone(),
@@ -341,28 +347,29 @@ fn state(suites: Vec<Suite>, runs: Vec<Run>, statuses: Vec<Status>) -> State {
     }));
     let mut is_open = false;
     for suite in suites {
-        let has_runs = suite.latest_check_runs_count > 0;
         let app = suite.app.and_then(|app| app.slug);
+        // Only GitHub Actions opens none that it does not use.
+        let is_used = app.as_deref() == Some("github-actions");
+        let has_runs = suite.latest_check_runs_count > 0;
         if suite.status.as_deref() != Some("completed") {
-            // Only GitHub Actions opens none that it does not use.
-            is_open |= has_runs || app.as_deref() == Some("github-actions");
+            is_open |= has_runs || is_used;
             continue;
         }
-        let result = suite.conclusion.unwrap_or_default();
-        // Its file has a mistake, or a person has to allow it first.
-        let needs_care = ["failure", "startup_failure", "action_required"];
-        if !has_runs && needs_care.contains(&result.as_str()) {
-            checks.push(Check {
-                name: "a workflow of which no job has started".into(),
-                url: None,
-                result: Some(result),
-                ended: None,
-            });
+        // Its file has a mistake, a person has to allow it first, or it was cancelled while
+        // it waited for another one.
+        let no_job = Check {
+            name: "a workflow of which no job has started".into(),
+            url: None,
+            result: suite.conclusion,
+            ended: None,
+        };
+        if !has_runs && is_used && no_job.result.is_some() && !no_job.has_passed() {
+            checks.push(no_job);
         }
     }
 
     let total = checks.len();
-    let bad: Vec<_> = checks
+    let mut bad: Vec<_> = checks
         .iter()
         .filter(|check| check.result.is_some() && !check.has_passed())
         .map(|check| {
@@ -371,6 +378,10 @@ fn state(suites: Vec<Suite>, runs: Vec<Run>, statuses: Vec<Status>) -> State {
             format!("{result}: {}{}", check.name(), url.collect::<String>())
         })
         .collect();
+    bad.extend(replaced.iter().map(|run| {
+        let name = short(&run.name);
+        format!("not counted, because a later one has the same name: cancelled: {name}")
+    }));
     let bad = some_of(&bad, "\n");
     let open = checks.iter().filter(|check| check.result.is_none());
     let open: Vec<_> = open.map(Check::name).collect();

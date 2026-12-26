@@ -171,6 +171,9 @@ fn a_cancelled_run_counts_unless_a_later_one_took_its_place() {
     let again = json!([cancelled, run(2, "Build", Some("success"))]);
     let seen = done(state_of(suites(), again, json!([])));
     assert_eq!(seen.how, "1 of 1 checks have passed");
+    // It can have been the job of another workflow.
+    let named = "\nnot counted, because a later one has the same name: cancelled: Build";
+    assert!(seen.more.ends_with(named), "{seen:?}");
     let starts_again = json!([cancelled, run(2, "Build", None)]);
     let said = open(state_of(suites(), starts_again, json!([])));
     assert!(said.starts_with("0 of 1 checks are done; not done: Build"));
@@ -190,6 +193,33 @@ fn a_workflow_that_could_not_start_is_no_success() {
     assert_eq!(seen.how, "1 of 2 checks have passed");
     let line = "startup_failure: a workflow of which no job has started";
     assert!(seen.more.ends_with(line), "{seen:?}");
+}
+
+/// A newer commit can cancel a workflow that still waits for its turn.
+#[test]
+fn a_workflow_that_was_cancelled_before_its_first_job_is_no_success() {
+    let ended = |result: &str| {
+        let mut suite = suite(true, 0);
+        suite["conclusion"] = result.into();
+        suite
+    };
+    for result in ["cancelled", "timed_out", "stale", "action_required"] {
+        let alone = done(state_of(json!([ended(result)]), json!([]), json!([])));
+        assert_eq!(alone.how, "0 of 1 checks have passed");
+        let line = format!("{result}: a workflow of which no job has started");
+        assert_eq!(alone.more, line);
+
+        let runs = json!([run(1, "Lint", Some("success"))]);
+        let beside = state_of(json!([ended(result), suite(true, 1)]), runs, json!([]));
+        let beside = done(beside);
+        assert_eq!(beside.how, "1 of 2 checks have passed");
+        assert!(beside.more.ends_with(&line), "{beside:?}");
+    }
+    // All its jobs were skipped, or it is of an app that never used it.
+    let mut unused = ended("stale");
+    unused["app"]["slug"] = "some-app".into();
+    let suites = json!([ended("skipped"), unused]);
+    assert_eq!(state_of(suites, json!([]), json!([])), State::None);
 }
 
 #[test]
