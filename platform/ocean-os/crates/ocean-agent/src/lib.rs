@@ -1906,8 +1906,12 @@ impl AgentRuntime {
         }
 
         let is_new = control.goes_on_after.is_none();
-        let hooks_look = hooks.as_ref().is_some_and(|hooks| hooks.look_at_messages());
-        if !hooks_look {
+        let model = &effective.model;
+        let outside = (model.api == "native-cli").then_some(model.provider.as_str());
+        let may_refuse = |hooks: &Arc<StepHooks>| {
+            hooks.look_at_messages() || outside.is_some() && hooks.check_every_tool()
+        };
+        if !hooks.as_ref().is_some_and(may_refuse) {
             // Also when the turn ends while it waits for its disk.
             control.unsaved.may_go_to_models(control.local_only);
         }
@@ -1916,12 +1920,10 @@ impl AgentRuntime {
         let opened = match (&hooks, there) {
             (_, Err(stopped)) => Err(stopped.into()),
             (Some(hooks), Ok(())) => {
-                let model = &effective.model;
                 hooks.runs_on(&model.id);
                 let source = source.filter(|_| is_new);
                 let prompt = control.display_title.as_deref().unwrap_or(&req.prompt);
                 let prompt = (is_new && !control.is_wake).then_some(prompt);
-                let outside = (model.api == "native-cli").then_some(model.provider.as_str());
                 hooks.open_turn(source, prompt, outside).await
             }
             (None, Ok(())) => Ok(()),
@@ -2203,6 +2205,8 @@ impl AgentRuntime {
                 () = snapshot.refresh_model_facts(&env, WindowLookup::Load) => {}
                 never = loading => match never {},
             }
+            // To load a model can take minutes.
+            folder_wait::wait_for_folder(&req.cwd, &control).await?;
             self.run_prompt(req, control, &snapshot, carried).await
         }
     }
@@ -4085,6 +4089,12 @@ impl AgentRuntime {
                 return Err(error);
             }
         };
+
+        // The tool servers have had their time to start since the last look.
+        if let Err(silent) = look_in_time(Path::new(&req.cwd)).await {
+            project_mcp::close(project_mcp_leases).await;
+            return Err(silent.into());
+        }
 
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
