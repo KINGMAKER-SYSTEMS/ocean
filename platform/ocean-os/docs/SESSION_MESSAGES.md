@@ -522,8 +522,8 @@ Which one to use:
 - When nothing says that it is time, wait for a `time`. That is also right for a service
   that may only be asked now and then.
 
-What happened before the call counts, and is the result of the call. Of a file, its last
-1 MiB from before the call is searched. A file that is written anew is searched from its
+What happened before the call counts, and is the result of the call. Of a file or
+the output of a job, the last 1 MiB from before the call is searched. A file that is written anew is searched from its
 start, also when it stays the same file and becomes as long as before. After `limit_secs`, an hour if the call names none
 and seven days at the most, the chat hears that it did not happen. It hears at once when it
 can no longer happen, because the job has ended, the file was gone for ten seconds or a
