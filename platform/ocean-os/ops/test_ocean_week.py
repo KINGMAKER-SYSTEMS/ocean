@@ -188,6 +188,14 @@ class OceanTest(Fixture):
                      'finished_ms': noon + start + 2_000} for start in (4_000, 8_000)))
         self.assertEqual(self.day()['typed']['ocean'], 1)
 
+    def test_what_the_owner_types_into_a_wake_that_waited_is_typed(self):
+        noon = at(MONDAY)
+        chat = self.chat('tui', said(f'[TUI] {WORDS}', noon),
+                         said('[TUI] [Ocean woke this chat] Job 3 has ended.', noon + 5_000), said(WORDS, noon + 6_000))
+        self.sent({'from_label': 'ocean-wake', 'to_session': chat, 'started_ms': noon + 4_000,
+                   'finished_ms': noon + 7_000})
+        self.assertEqual(self.day()['typed']['ocean'], 2)
+
     def test_a_chat_that_a_restart_renamed_is_the_owners(self):
         noon = at(MONDAY)
         messages = [said(f'[TUI] {WORDS}', noon), said(f'[?] {WORDS}', noon)]

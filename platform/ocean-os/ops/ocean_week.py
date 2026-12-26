@@ -410,6 +410,9 @@ def by_programs(rooms):
             if row.get('kind', 'task') != 'task':
                 continue
             client = row['from_label'].split('/')[0] or 'unknown'
+            # The words of a wake never count as typed, so its time could only take what the owner typed.
+            if client == 'ocean-wake':
+                continue
             if row.get('from_session') or client not in {*PEOPLE, *SHARED, 'unknown', 'headless'}:
                 # A resumed turn began again without a new message.
                 begins = row['created_ms'] if row['attempt'] > 1 else row['started_ms']
