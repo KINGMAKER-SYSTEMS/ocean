@@ -15,7 +15,7 @@ impl Home {
         self.0.path().join(name)
     }
 
-    /// A chat that asked for a file twice, in a home that would make some more.
+    /// A chat of one turn whose calls would each act on the disk or start work.
     fn save(&self, number: usize, client: &str, provider: &str, calls: &[Value]) {
         let assistant = |content: Value, stop: &str| {
             json!({"role": "assistant", "content": content, "api": "a", "provider": "p",
@@ -83,8 +83,9 @@ fn public(text: &str) {
     }
 }
 
+/// By the shell itself, which needs no path to a program for it.
 fn makes(file: &Path) -> Value {
-    json!({"command": format!("touch '{}'", file.display())})
+    json!({"command": format!(": > '{}'", file.display())})
 }
 
 #[test]
