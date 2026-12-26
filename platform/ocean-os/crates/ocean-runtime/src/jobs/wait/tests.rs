@@ -140,7 +140,9 @@ fn a_look_has_an_end_however_long_the_file_is() {
     file.set_len(((LOOK_CHUNKS + 1) * CHUNK_BYTES) as u64)
         .unwrap();
     append(&log, "\nneedle\n");
+    assert!(!watch.is_behind());
     assert_eq!(found(&mut watch), None);
+    assert!(watch.is_behind());
     assert_eq!(found(&mut watch).as_deref(), Some("needle"));
 }
 
@@ -161,6 +163,7 @@ fn a_log_that_begins_anew_is_searched_from_its_start() {
     watch.searched = vec![Searched {
         to: Some(6),
         known: Some(hash(b"ready\n")),
+        is_behind: false,
     }];
     assert_eq!(found(&mut watch), None);
     let saved = serde_json::to_string(watch.searched()).unwrap();
