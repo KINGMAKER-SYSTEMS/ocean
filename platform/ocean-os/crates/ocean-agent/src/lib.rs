@@ -1906,6 +1906,11 @@ impl AgentRuntime {
         }
 
         let is_new = control.goes_on_after.is_none();
+        let hooks_look = hooks.as_ref().is_some_and(|hooks| hooks.look_at_messages());
+        if !hooks_look {
+            // Also when the turn ends while it waits for its disk.
+            control.unsaved.may_go_to_models(control.local_only);
+        }
         // The hooks run in the folder as well.
         let there = folder_wait::wait_for_folder(&req.cwd, &control).await;
         let opened = match (&hooks, there) {
@@ -2148,11 +2153,12 @@ impl AgentRuntime {
         carried: Option<&FailedTurnOutput>,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
-        folder_wait::wait_for_folder(&req.cwd, &control).await?;
         if let Some(hooks) = &control.hooks {
             hooks.runs_on(&snapshot.model.id);
         }
         approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
+        // The answer to that question can take as long as a person does.
+        folder_wait::wait_for_folder(&req.cwd, &control).await?;
         #[cfg(test)]
         self.test_dispatch_attempts
             .lock()
