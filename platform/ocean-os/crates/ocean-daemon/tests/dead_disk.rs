@@ -154,6 +154,10 @@ type Reply = (u16, Value);
 
 impl Lab {
     async fn start(root: &Path, model_url: &str) -> Daemon {
+        let profile = json!([{
+            "name": "work", "adapter_id": "adapter", "executable": "/bin/cat",
+            "cwd": root.join("dead/work"), "operation": "launch", "target": {"program": "x"},
+        }]);
         start(root, |command| {
             command
                 .env("OCEAN_MODEL", "glm/glm-5.4")
@@ -161,6 +165,7 @@ impl Lab {
                 .env("OCEAN_GLM_API_KEY", "fixture-key")
                 .env("OCEAN_GLM_BASE_URL", model_url)
                 .env("OCEAN_AGENTS_DIR", root.join("agents"))
+                .env("OCEAN_DAP_PROFILES", profile.to_string())
                 .env("OCEAN_YOLO", "1")
                 .env("OCEAN_SHUTDOWN_GRACE_SECS", "1")
                 .env_remove("OCEAN_LONGHOUSE_MODE");
@@ -352,6 +357,9 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let look = json!({"agent_member_id": "helper", "path": "."});
     let command = json!({"root": dead, "name": "hello", "arguments": ""});
     let command = json!({"prompt": "", "cwd": dead, "project_command": command});
+    let below = format!("{dead}/src");
+    let below = json!({"prompt": "Hello.", "cwd": below, "project_id": project});
+    let debug = json!({"profile": "work"});
     let trust = json!({"root": dead, "sources": ["codex"]});
     let made = json!({"name": "new", "workspace_root": new});
     let source = json!({"kind": "local-path", "path": dead});
@@ -408,6 +416,9 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
             SILENT_CODE,
         ),
         ("POST", "/v1/agent/turns".into(), &command, 400, SILENT),
+        // It begins, and waits.
+        ("POST", "/v1/agent/turns".into(), &below, 202, "running"),
+        ("POST", "/v1/debug/launch".into(), &debug, 503, SILENT_CODE),
         ("POST", "/v1/skills/query".into(), &brief, 200, SILENT),
         ("POST", "/v1/longhouse/prepare".into(), &brief, 200, SILENT),
         ("POST", "/v1/longhouse/inspect".into(), &brief, 200, SILENT),
