@@ -1,18 +1,21 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
-use axum::extract::State;
+use axum::{extract::State, routing::get, Router};
 use ocean_agent_sdk::AgentTurnStatus;
-use ocean_core::RequestState;
+use ocean_core::{PermissionDecision, RequestState};
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, StopReason,
 };
 use ocean_store::{Job, JobEnd, JobState, SessionMessageState};
 use serde_json::Value;
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 
 use super::*;
 use crate::{
@@ -40,7 +43,12 @@ const ENV: &[&str] = &[
 enum Answer {
     Fails,
     Never,
-    Calls(&'static str, Value),
+    /// All in one step.
+    Calls(Vec<(&'static str, Value)>),
+}
+
+fn call(name: &'static str, arguments: Value) -> Answer {
+    Answer::Calls(vec![(name, arguments)])
 }
 
 /// A model that says "done", unless it is told otherwise.
@@ -70,7 +78,7 @@ impl ocean_protocol::Provider for Model {
         self.thought.lock().unwrap().push(options.reasoning);
         let next = self.next.lock().unwrap().pop_front();
         let (content, reason) = match next {
-            None => (Content::text("done"), StopReason::Stop),
+            None => (vec![Content::text("done")], StopReason::Stop),
             Some(Answer::Never) => std::future::pending().await,
             Some(Answer::Fails) => {
                 return Err(ocean_protocol::Error::ProviderError {
@@ -78,18 +86,18 @@ impl ocean_protocol::Provider for Model {
                     body: "no".into(),
                 })
             }
-            Some(Answer::Calls(name, arguments)) => {
-                let call = Content::ToolCall {
-                    id: "call-1".into(),
-                    name: name.into(),
-                    arguments,
+            Some(Answer::Calls(calls)) => {
+                let calls = (1..).zip(calls).map(|(number, call)| Content::ToolCall {
+                    id: format!("call-{number}"),
+                    name: call.0.into(),
+                    arguments: call.1,
                     thought_signature: None,
-                };
-                (call, StopReason::ToolUse)
+                });
+                (calls.collect(), StopReason::ToolUse)
             }
         };
         let message = AssistantMessage {
-            content: vec![content],
+            content,
             api: "fake".into(),
             provider: "fake".into(),
             model: ocean_runtime::FAKE_TOOL_MODEL.into(),
@@ -413,7 +421,7 @@ async fn a_wake_waits_for_the_person_and_ends_with_his_stop() {
     fixture.say(json!({})).await;
     let file = fixture.dir.path().join("file");
     let write = json!({ "path": file, "content": "x" });
-    fixture.next(Answer::Calls("write", write));
+    fixture.next(call("write", write));
     let job = fixture.job().await;
     fixture.end(job).await;
     wait_for("the question", async || {
@@ -507,7 +515,7 @@ async fn a_wake_that_a_crash_cut_off_is_followed_by_another_one() {
         let mut fixture = Fixture::new().await;
         fixture.say(json!({})).await;
         if answered {
-            fixture.next(Answer::Calls("read", json!({ "path": "/nowhere" })));
+            fixture.next(call("read", json!({ "path": "/nowhere" })));
         }
         fixture.next(Answer::Never);
         let job = fixture.job().await;
@@ -558,7 +566,7 @@ async fn a_wake_that_never_began_does_not_wait_for_the_next_try() {
 async fn a_wake_that_a_shutdown_cut_off_is_followed_by_another_one() {
     let mut fixture = Fixture::new().await;
     fixture.say(json!({})).await;
-    fixture.next(Answer::Calls("read", json!({ "path": "/nowhere" })));
+    fixture.next(call("read", json!({ "path": "/nowhere" })));
     fixture.next(Answer::Never);
     let job = fixture.job().await;
     fixture.end(job).await;
@@ -707,7 +715,7 @@ async fn a_chat_that_ran_as_an_agent_wakes_as_that_agent() {
 async fn a_chat_that_waits_ends_its_turn_and_goes_on_when_it_has_happened() {
     let fixture = Fixture::new().await;
     let file = fixture.dir.path().join("done");
-    let wait = || Answer::Calls("wait_for", json!({ "what": "file", "target": file }));
+    let wait = || call("wait_for", json!({ "what": "file", "target": file }));
     fixture.next(wait());
     fixture.say(json!({})).await;
     assert_eq!(fixture.asked(), 1, "nobody asks the model again");
@@ -729,6 +737,97 @@ async fn a_chat_that_waits_ends_its_turn_and_goes_on_when_it_has_happened() {
     assert_eq!(fixture.asked(), 4);
 }
 
+/// The second one is not started. The model hears of that at once, and not when the first
+/// one is over.
+#[tokio::test]
+async fn a_chat_can_wait_for_two_things_at_once() {
+    let fixture = Fixture::new().await;
+    let wait = |file: &str| {
+        let file = fixture.dir.path().join(file);
+        ("wait_for", json!({ "what": "file", "target": file }))
+    };
+    fixture.next(Answer::Calls(vec![wait("first"), wait("second")]));
+    fixture.next(Answer::Calls(vec![wait("second")]));
+    fixture.say(json!({})).await;
+    assert_eq!(fixture.asked(), 2);
+    assert_eq!(fixture.saved().matches("not started: ").count(), 1);
+    let running = fixture.store(|store| store.running_jobs()).await;
+    assert_eq!(running.len(), 2);
+    std::fs::write(fixture.dir.path().join("second"), "").unwrap();
+    fixture.asked_again(2).await;
+    fixture.is_free().await;
+    let saved = fixture.saved();
+    assert!(
+        saved.contains("/second`, ended: the file is there"),
+        "{saved}"
+    );
+}
+
+/// No chat has `web_fetch`, so a wait must not read an address without a question either.
+#[tokio::test]
+async fn a_chat_asks_before_it_waits_for_an_address() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let page = {
+        let hits = hits.clone();
+        move || async move {
+            hits.fetch_add(1, SeqCst);
+            "version 2"
+        }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let app = Router::new().route("/", get(page));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = || json!({ "what": "url", "target": address, "pattern": "^version" });
+
+    let fixture = Fixture::new().await;
+    for client in ["tui", "acp-zed", "surface-web", "surface-mobile"] {
+        for is_allowed in [false, true] {
+            hits.store(0, SeqCst);
+            fixture.next(call("wait_for", url()));
+            let answer = async {
+                let asked = wait_for("the question", async || {
+                    let waiting = fixture.state.permissions.read().await;
+                    let waiting = waiting.values().next();
+                    waiting.map(|waiter| waiter.status.clone())
+                })
+                .await;
+                assert_eq!(asked.tool, "wait_for url");
+                assert_eq!(hits.load(SeqCst), 0, "{client}");
+                let answer = match is_allowed {
+                    true => PermissionDecision::Allow,
+                    false => PermissionDecision::Deny { reason: None },
+                };
+                let id = asked.permission_id;
+                let proof = crate::DecisionProof::Token(None);
+                let state = &fixture.state;
+                crate::resolve_permission_waiter(state, id, answer, proof, true).await;
+            };
+            tokio::join!(fixture.say(json!({ "client_type": client })), answer);
+            let offered = fixture.offered();
+            assert!(offered.contains(&"wait_for".into()), "{client}");
+            assert!(!offered.contains(&"web_fetch".into()), "{client}");
+            assert_eq!(hits.load(SeqCst) > 0, is_allowed, "{client}");
+        }
+    }
+    let read = "the page has such a line (after ";
+    assert_eq!(fixture.saved().matches(read).count(), 4);
+
+    // An agent whose limits have no `web_fetch` cannot wait for it at all.
+    hits.store(0, SeqCst);
+    let agents = fixture.dir.path().join("agents");
+    let config = "capabilities = ['read', 'jobs', 'wait_for']\n";
+    write_agent_fixture(&agents, "narrow", config, None);
+    let mut fixture = fixture;
+    fixture.chat = SessionId::new_v4();
+    fixture.next(call("wait_for", url()));
+    fixture.say(json!({ "agent": "narrow" })).await;
+    assert_eq!(fixture.offered(), ["jobs", "read", "wait_for"]);
+    let saved = fixture.saved();
+    assert!(saved.contains("this chat cannot wait for that"), "{saved}");
+    assert_eq!(hits.load(SeqCst), 0);
+}
+
 /// Neither a chat in Zed nor the last wake in a row may end its turn for a wait.
 #[tokio::test]
 async fn a_turn_that_no_wake_would_follow_is_held() {
@@ -741,12 +840,12 @@ async fn a_turn_that_no_wake_would_follow_is_held() {
             for _ in 1..MOST_IN_A_ROW {
                 fixture.wake().await;
             }
-            fixture.next(Answer::Calls("wait_for", time));
+            fixture.next(call("wait_for", time));
             let asked = fixture.asked();
             fixture.end(fixture.job().await).await;
             fixture.asked_again(asked + 1).await;
         } else {
-            fixture.next(Answer::Calls("wait_for", time));
+            fixture.next(call("wait_for", time));
             fixture.say(json!({ "client_type": client })).await;
             fixture.asked_again(asked + 1).await;
         }

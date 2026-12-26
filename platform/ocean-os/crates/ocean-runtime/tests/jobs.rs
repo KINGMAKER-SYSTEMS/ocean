@@ -200,9 +200,9 @@ fn the_definition_of_the_wait_is_short() {
     }
 }
 
-/// Only what asks somebody else with the owner's login needs a yes.
+/// What leaves this computer needs a yes.
 #[test]
-fn a_wait_says_what_there_is_and_asks_before_it_uses_a_login() {
+fn a_wait_says_what_there_is_and_asks_before_it_asks_others() {
     let host = new_host();
     host.woken.set(true).unwrap();
     let tool = WaitForTool::new(host, "/".into());
@@ -215,7 +215,7 @@ fn a_wait_says_what_there_is_and_asks_before_it_uses_a_login() {
         ("job", None),
         ("line", None),
         ("file", None),
-        ("url", None),
+        ("url", Some("wait_for url")),
         ("checks", Some("wait_for checks")),
         ("time", None),
         ("moon", None),

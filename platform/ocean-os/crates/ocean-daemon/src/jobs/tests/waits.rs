@@ -358,16 +358,26 @@ async fn an_agent_without_the_tool_does_not_wait() {
             .map(|tool| tool.to_string())
             .collect::<Vec<_>>()
     };
-    let of = |tools: &[&str]| lists_waits(Some(&list(tools)));
-    assert_eq!(lists_waits(None), What::ALL);
-    assert_eq!(of(&["bash", "jobs", "web_fetch"]), []);
-    // Nor does it get further by waiting than its own tools do.
     let here = [What::Job, What::Line, What::File, What::Time];
-    assert_eq!(of(&["jobs", "wait_for"]), here);
-    let web = of(&["jobs", "wait_for", "web_fetch"]);
-    assert!(web.contains(&What::Url) && !web.contains(&What::Checks));
-    let shell = of(&["bash", "jobs", "wait_for"]);
-    assert!(shell.contains(&What::Checks) && !shell.contains(&What::Url));
+    assert_eq!(lists_waits(None, None), What::ALL);
+    for is_list in [true, false] {
+        let of = |names: &[&str]| match is_list {
+            true => lists_waits(Some(&list(names)), None),
+            false => lists_waits(None, Some(&list(names))),
+        };
+        assert_eq!(of(&["bash", "jobs", "web_fetch"]), []);
+        assert_eq!(of(&["bash", "wait_for", "web_fetch"]), []);
+        // Nor does it get further by waiting than its own tools do.
+        assert_eq!(of(&["jobs", "wait_for"]), here);
+        let web = of(&["jobs", "wait_for", "web_fetch"]);
+        assert!(web.contains(&What::Url) && !web.contains(&What::Checks));
+        let shell = of(&["bash", "jobs", "wait_for"]);
+        assert!(shell.contains(&What::Checks) && !shell.contains(&What::Url));
+    }
+    // Both limits hold.
+    let tools = list(&["jobs", "wait_for", "web_fetch"]);
+    let limit = list(&["builtin:jobs", "builtin:wait_for"]);
+    assert_eq!(lists_waits(Some(&tools), Some(&limit)), here);
 
     let fixture = Fixture::new().await;
     let turn = fixture.jobs().of_turn(NewTurn {

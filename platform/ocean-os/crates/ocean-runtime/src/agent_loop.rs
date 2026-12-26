@@ -2079,6 +2079,8 @@ pub async fn run_agent_with_history(
         let mut context_change = None;
         // Set when a command goes on without having been asked to.
         let mut cut_off = false;
+        // Whether that has kept a call from starting. The model does not know it yet.
+        let mut is_held_back = false;
         let mut i = 0usize;
         while i < gated.len() {
             // Ready slots never execute. Permission denials and synthetic
@@ -2117,6 +2119,7 @@ pub async fn run_agent_with_history(
                     continue;
                 }
                 Gated::Run { id, wire_name, .. } if cut_off => {
+                    is_held_back = true;
                     messages.push(Message::ToolResult(ToolResultMessage {
                         tool_call_id: id.clone(),
                         tool_name: wire_name.clone(),
@@ -2487,8 +2490,9 @@ pub async fn run_agent_with_history(
             context_change,
         );
         // A terminating tool ends the turn, unless the operator steered while
-        // it ran: their message supersedes the stop.
-        if any_terminate && !steering_waiting(config) {
+        // it ran: their message supersedes the stop. So does a call that did not start:
+        // the model can only make it again in another round.
+        if any_terminate && !is_held_back && !steering_waiting(config) {
             stop_reason = Some("tool_terminated");
             break;
         }

@@ -35,7 +35,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use ocean_agent::AgentRuntime;
+use ocean_agent::{capability_authorizes_tool, AgentRuntime};
 use ocean_core::{RequestId, SessionId};
 use ocean_protocol::Message;
 use ocean_runtime::{
@@ -1050,18 +1050,21 @@ pub(crate) fn lists_jobs(tools: &[String]) -> bool {
     tools.iter().any(|tool| tool == "jobs")
 }
 
-/// What an agent with these tools can wait for: nothing that it could not ask for itself.
-/// Without a list it has all of them.
-pub(crate) fn lists_waits(tools: Option<&[String]>) -> Vec<What> {
-    let has = |name| tools.is_none_or(|tools| tools.iter().any(|tool| tool == name));
+/// What an agent can wait for that has these limits, if it has any: nothing that its own
+/// tools could not ask for.
+pub(crate) fn lists_waits(tools: Option<&[String]>, capabilities: Option<&[String]>) -> Vec<What> {
+    let has = |name| {
+        tools.is_none_or(|tools| tools.iter().any(|tool| tool == name))
+            && capabilities.is_none_or(|limit| capability_authorizes_tool(limit, name))
+    };
+    if !has("wait_for") || !has("jobs") {
+        return Vec::new();
+    }
     let mut waits = What::ALL.to_vec();
-    waits.retain(|what| {
-        has("wait_for")
-            && match what {
-                What::Url => has("web_fetch"),
-                What::Checks => has("bash"),
-                What::Job | What::Line | What::File | What::Time => true,
-            }
+    waits.retain(|what| match what {
+        What::Url => has("web_fetch"),
+        What::Checks => has("bash"),
+        What::Job | What::Line | What::File | What::Time => true,
     });
     waits
 }

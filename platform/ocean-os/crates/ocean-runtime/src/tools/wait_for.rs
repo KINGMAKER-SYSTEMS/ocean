@@ -26,7 +26,7 @@ impl WaitForTool {
     }
 }
 
-/// It reads what `read` and `web_fetch` read, and asks for as little.
+/// It reads files as `read` does, which asks for nothing.
 #[async_trait]
 impl AgentTool for WaitForTool {
     fn name(&self) -> &str {
@@ -58,10 +58,17 @@ impl AgentTool for WaitForTool {
             "required": ["what"]
         })
     }
-    /// GitHub is asked with the login that the owner gave to `gh`.
+    /// Only rooms offer `web_fetch`, and they have no waits. So whoever can wait for an
+    /// address could reach it only with a tool that asks. GitHub is asked with the login
+    /// that the owner gave to `gh`.
     fn permission_for(&self, args: &Value) -> Option<String> {
-        let what = What::deserialize(&args["what"]).ok()?;
-        (what == What::Checks).then(|| "wait_for checks".into())
+        let what = What::deserialize(&args["what"]).ok();
+        let asked = match what.filter(|what| self.host.waits().contains(what))? {
+            What::Url => "wait_for url",
+            What::Checks => "wait_for checks",
+            What::Job | What::Line | What::File | What::Time => return None,
+        };
+        Some(asked.into())
     }
     fn writes_files(&self) -> bool {
         false

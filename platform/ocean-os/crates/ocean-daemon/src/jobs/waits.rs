@@ -461,8 +461,8 @@ impl TurnJobs {
                 cut_off: true,
             }),
             ..AgentToolResult::text(format!(
-                "Job {number} waits for this, for at most {limit}. Your turn ends here, and a new \
-                 one starts when it is over."
+                "Job {number} waits for this, for at most {limit}. A new turn starts when it is \
+                 over, so this one can end."
             ))
         })
     }
