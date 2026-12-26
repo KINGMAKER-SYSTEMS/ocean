@@ -84,9 +84,8 @@ transcripts by session id.
   `[walls]` offers only `off` and `record`: a wall may block once every start site has
   one. Verify with `cargo test --locked -p ocean-agent walls`.
 - `src/undo.rs` decides which turns the runtime records for undo: all but factory
-  turns, under the session id and the request id. The recorder is also the edit
-  tools' `mutation_sink`. `undo_with_lease` takes turns back while no turn can run
-  in the session. `session/undone.rs` then names the changed files once in the next
+  turns, under the session id and the request id. `undo_with_lease` takes turns back
+  while no turn can run in the session. `session/undone.rs` then names the changed files once in the next
   user message, after the goal block; the transcript view hides that. Verify with `cargo test --locked -p ocean-agent --lib undo`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical

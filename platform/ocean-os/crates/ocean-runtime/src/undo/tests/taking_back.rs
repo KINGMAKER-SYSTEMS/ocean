@@ -8,7 +8,7 @@ use super::*;
 
 impl World {
     /// Plans to take these calls' turns back, and does it.
-    async fn undo(&self, calls: &[&RecordedCall]) -> UndoPlan {
+    pub(super) async fn undo(&self, calls: &[&RecordedCall]) -> UndoPlan {
         let turns: Vec<Uuid> = calls.iter().map(|call| call.turn).collect();
         self.undo_turns(calls[0].session, &turns).await
     }

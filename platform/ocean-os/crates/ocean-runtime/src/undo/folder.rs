@@ -16,6 +16,7 @@ use super::record::Running;
 use super::repository::Repository;
 use super::{lock, Change, LeftOut, Marks, Snapshot, UndoError, UndoStore, Why};
 use crate::private_files::{is_within, PrivateFolders};
+use crate::tools::save::{is_unfinished, remove_if_left_behind};
 
 /// A project with more files than this is not recorded.
 const MAX_FILES: usize = 50_000;
@@ -301,6 +302,9 @@ impl Folder {
                 continue;
             };
             match state {
+                b"!! " | b"?? " if Path::new(path).file_name().is_some_and(is_unfinished) => {
+                    remove_if_left_behind(&self.root.join(path));
+                }
                 b"!! " if unknown.contains(path) => {}
                 b"!! " => leave_out(path.into(), Why::Ignored),
                 b"?? " if path.ends_with('/') => leave_out(path.into(), Why::NestedRepository),

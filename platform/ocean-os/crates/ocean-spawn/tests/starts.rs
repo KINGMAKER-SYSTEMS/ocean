@@ -25,7 +25,6 @@ const BY_ITSELF: &[(&str, usize)] = &[
     ("ocean-daemon/src/startup.rs", 2),
     ("ocean-daemon/src/voice_realtime_codex.rs", 2),
     ("ocean-daemon/src/watchdog.rs", 2),
-    ("ocean-lsp/src/client.rs", 1),
     ("ocean-mcp/src/transport.rs", 1),
     ("ocean-plugin/src/transport.rs", 1),
     ("ocean-protocol/src/providers/native_cli.rs", 2),

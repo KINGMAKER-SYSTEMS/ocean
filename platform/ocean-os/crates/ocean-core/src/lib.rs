@@ -1961,6 +1961,8 @@ pub struct PermissionStatus {
     pub request_id: RequestId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// The tool, or one kind of its calls if the tool tells them apart, such as
+    /// `lsp rename`.
     pub tool: String,
     pub reason: String,
     /// What the call would do. Screens show it through [`permission_details`].
@@ -2044,7 +2046,7 @@ pub struct PermissionSettingsResponse {
 pub enum PermissionDecision {
     Allow,
     /// Allow this call and remember the choice for the rest of the run: the same
-    /// tool will not prompt again until the run ends, or until the connected
+    /// [`tool`](PermissionStatus::tool) will not prompt again until the run ends, or until the connected
     /// device that answered is removed. Wire tag: `"allow_session"`.
     AllowSession,
     Deny {

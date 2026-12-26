@@ -1,5 +1,6 @@
-//! What "always allow" covers: one tool, until the run ends or until the
-//! connected device that said it is removed.
+//! What "always allow" covers: one tool, or one kind of its calls if the tool tells
+//! them apart, until the run ends or until the connected device that said it is
+//! removed.
 //!
 //! The runtime could remember the answer too, but nobody can take it back from
 //! there. So the permission policy of a run keeps it here and gives the runtime

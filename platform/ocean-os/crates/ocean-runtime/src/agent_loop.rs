@@ -33,7 +33,7 @@ use crate::tool_files::StoredFiles;
 use crate::tool_hooks::{BeforeTool, HookedCall, HookedResult};
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, GoesOn, PermissionDecision,
-    ProviderProjection, RetryScope, SharedMutationSink, ToolSideEffect, WaitPhase,
+    ProviderProjection, RetryScope, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -1073,8 +1073,8 @@ pub async fn run_agent_with_history(
     // delta since the previous valid boundary, avoiding a full-history clone on
     // every browser/tool round while preserving provider ordering.
     let mut checkpointed_messages = messages.len();
-    // Budget decisions use the transcript boundary before any deferred
-    // diagnostic note. Delivered operator steering still takes precedence.
+    // Budget decisions use the transcript boundary before any runtime note.
+    // Delivered operator steering still takes precedence.
     let mut round_message_end = messages
         .iter()
         .rposition(|message| !message.is_runtime_note())
@@ -2037,16 +2037,14 @@ pub async fn run_agent_with_history(
                 };
                 said = hooks.before(call).await;
             }
+            let permission = tool_obj
+                .as_ref()
+                .and_then(|tool| tool.permission_for(&args));
+            let requires = context_tool || permission.is_some();
+            let permission = permission.unwrap_or_else(|| name.clone());
             let needs_perm = exists
-                && config.permission.should_check(
-                    &name,
-                    &args,
-                    context_tool
-                        || tool_obj
-                            .as_ref()
-                            .is_some_and(|tool| tool.requires_permission()),
-                )
-                && !session_allowed.contains(&name);
+                && config.permission.should_check(&permission, &args, requires)
+                && !session_allowed.contains(&permission);
             let for_person = match said.ask.take() {
                 Some(why) => {
                     let mut action = explicit_preview.unwrap_or_else(|| args.clone());
@@ -2059,14 +2057,14 @@ pub async fn run_agent_with_history(
                 said.refusal
             } else if for_person.is_some() || needs_perm {
                 let decision = match &for_person {
-                    Some(action) => config.permission.check_explicit(&name, action).await,
-                    None => config.permission.check(&name, &args).await,
+                    Some(action) => config.permission.check_explicit(&permission, action).await,
+                    None => config.permission.check(&permission, &args).await,
                 };
                 match decision {
                     PermissionDecision::Allow => None,
                     PermissionDecision::AllowSession => {
                         if for_person.is_none() {
-                            session_allowed.insert(name.clone());
+                            session_allowed.insert(permission);
                         }
                         None
                     }
@@ -2206,7 +2204,6 @@ pub async fn run_agent_with_history(
                         hooks_say: Vec::new(),
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
-                    record_mutations(config, &outcome);
                     let call = HookedCall { id, name, args };
                     let hooks_started = tokio::time::Instant::now();
                     hear_hooks(config, call, hooked, &mut outcome, Duration::ZERO).await;
@@ -2288,7 +2285,7 @@ pub async fn run_agent_with_history(
                 let (events, sid) = (&events, &sid);
                 let run = run_one(
                     tool.clone(),
-                    config.artifacts.as_ref(),
+                    config,
                     id.clone(),
                     name.clone(),
                     args.clone(),
@@ -2307,7 +2304,8 @@ pub async fn run_agent_with_history(
                 );
                 // The record is about one call at a time, and those that run side by
                 // side only read.
-                let may_write = !is_shared && tool.as_ref().is_some_and(|tool| tool.writes_files());
+                let writes = |tool: &Arc<dyn AgentTool>| tool.writes_files_for(args);
+                let may_write = !is_shared && tool.as_ref().is_some_and(writes);
                 let undo = config.undo.clone().filter(|_| may_write);
                 let (id, name) = (id.clone(), name.clone());
                 futs.push(async move {
@@ -2358,10 +2356,6 @@ pub async fn run_agent_with_history(
                     unreachable!("segment holds only Run entries");
                 };
                 emit_outcome_events(&events, &sid, id, name, &outcome);
-                // IDE01: a committed write is reported to the turn's mutation
-                // sink the moment its tool finishes (completion order), before
-                // its transcript row exists.
-                record_mutations(config, &outcome);
                 if let Some(goes_on) = &outcome.goes_on {
                     cut_off |= goes_on.cut_off;
                     // The record of the call ends after its hooks, and the command does not.
@@ -2504,14 +2498,6 @@ pub async fn run_agent_with_history(
                 return Err(AgentError::Cancelled);
             }
         }
-        // IDE01: the batch's ordered results are all in the transcript — the
-        // "next yield" point. Let the mutation sink settle its deferred work
-        // and append any note for the model, before this round is checkpointed.
-        // The batch itself is already persisted; cancellation during the drain
-        // unwinds here rather than waiting on the sink. A completed rewind is
-        // part of this batch, so it rides the pre-drain checkpoint: its result
-        // row is in that delta, and a drain note appended afterwards must not
-        // be the only row a consumer sees for the round.
         if let Some(ContextChange::Rewound(rewind)) = &context_change {
             context_history.record_rewind(rewind.clone());
         }
@@ -2525,34 +2511,12 @@ pub async fn run_agent_with_history(
             forced_synthesis = true;
             forced_round_limit = forced_limit(turn);
         }
-        if drain_mutations(
-            config,
-            &events,
-            &sid,
-            &mut messages,
-            &mut checkpointed_messages,
-            context_change.clone(),
-        )
-        .await
-        {
-            emit(
-                &events,
-                AgentEvent::TurnEnd {
-                    session_id: sid.clone(),
-                },
-            );
-            return Err(AgentError::Cancelled);
-        }
         emit(
             &events,
             AgentEvent::TurnEnd {
                 session_id: sid.clone(),
             },
         );
-        // Without a bound sink the pre-drain checkpoint never ran, so this call
-        // is the one that publishes the batch (with its context change). With a
-        // sink it finds no new rows unless the drain appended a note, which the
-        // drain already checkpointed on its own.
         emit_turn_checkpoint(
             &events,
             &sid,
@@ -2771,7 +2735,7 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
 /// contents, prompts, or secrets).
 async fn run_one(
     tool: Option<Arc<dyn AgentTool>>,
-    artifacts: Option<&SharedArtifacts>,
+    config: &AgentConfig,
     id: String,
     name: String,
     args: Value,
@@ -2787,7 +2751,8 @@ async fn run_one(
     match tool {
         Some(tool) => {
             let deadline = tool.execute_timeout(&args);
-            let (progress, reporter) = ToolProgress::new();
+            let progress = ToolProgress::heard_by(round_listener::hearers(config));
+            let reporter = progress.reporter();
             let call = tool
                 .execute_reporting(&id, args, progress)
                 .instrument(tool_span);
@@ -2821,7 +2786,8 @@ async fn run_one(
                         projection,
                     ) = execution.into_parts();
                     // `SpillingTool` has stored the files of the tools it wraps.
-                    content.extend(StoredFiles::put(files, &name, artifacts).notice());
+                    content
+                        .extend(StoredFiles::put(files, &name, config.artifacts.as_ref()).notice());
                     Outcome {
                         content,
                         is_error: false,
@@ -3004,68 +2970,8 @@ fn emit_outcome_events(
                     },
                 );
             }
-            // A committed code-tool write never reaches the live event bus
-            // (IDE01). It is handed to the turn's mutation sink at the
-            // batch boundary by `record_mutations`, so one place fences
-            // deferred work and appends any note.
-            ToolSideEffect::FileMutation { .. } => {}
         }
     }
-}
-
-/// Hand every committed code-tool mutation in `outcome` to the turn's
-/// [`MutationSink`](crate::types::MutationSink) and to its undo recorder, in
-/// tool completion order. No-op without either.
-fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
-    let undo = config.undo.clone().map(|undo| undo as SharedMutationSink);
-    for sink in [&config.mutation_sink, &undo] {
-        crate::types::forward_mutations(sink.as_ref(), &outcome.side_effects);
-    }
-}
-
-/// Drain the turn's mutation sink once a batch's results are in the
-/// transcript, and append its deferred note (if any) as a user message after
-/// them — the "next yield" point — so the model reads it on the next round.
-/// The note is checkpointed right away, like a delivered steering message.
-/// No-op without a sink or when the sink has nothing to say.
-///
-/// Returns `true` when cancellation interrupted the drain: the caller must
-/// unwind the turn as cancelled. The batch is checkpointed BEFORE the deferred
-/// work runs, so an outer timeout that drops the turn mid-drain cannot lose
-/// the transcript rows of writes that already completed, and cancellation
-/// never waits on the sink's own timeout.
-///
-/// `context_change` is the batch's completed `checkpoint`/`rewind` outcome.
-/// It belongs to these rows: this is the checkpoint that publishes them, so a
-/// later call with the same change would find no new rows and emit nothing.
-/// A drain note appended afterwards is checkpointed on its own, without it.
-async fn drain_mutations(
-    config: &AgentConfig,
-    events: &Option<mpsc::UnboundedSender<AgentEvent>>,
-    sid: &Option<String>,
-    messages: &mut Vec<Message>,
-    checkpointed_messages: &mut usize,
-    context_change: Option<ContextChange>,
-) -> bool {
-    let Some(sink) = config.mutation_sink.as_ref() else {
-        return false;
-    };
-    // The ordered batch is complete: persist it before any deferred work.
-    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, context_change);
-    // Deferred work runs on the loop's critical path, so it races the cancel
-    // token pre-yield like every other blocking await boundary (biased:
-    // cancellation wins). A sink must still bound its own waits.
-    let note = tokio::select! {
-        biased;
-        () = cancelled(config) => return true,
-        note = sink.drain() => note,
-    };
-    let Some(note) = note else {
-        return false;
-    };
-    messages.push(Message::user_text(note));
-    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, None);
-    false
 }
 
 /// Transcript half of outcome handling, run in ORIGINAL call order after the
@@ -4431,7 +4337,7 @@ mod tests {
             std::time::Duration::from_secs(1),
             run_one(
                 Some(Arc::new(HungTool)),
-                None,
+                &AgentConfig::new(ocean_protocol::Model::anthropic_claude_sonnet_4_6(), ""),
                 "call".into(),
                 "hung".into(),
                 Value::Null,
@@ -4478,13 +4384,15 @@ mod tests {
         }
 
         let store = crate::artifacts::new_shared();
+        let mut config = AgentConfig::new(ocean_protocol::Model::anthropic_claude_sonnet_4_6(), "");
         for (artifacts, end) in [
             (None, "not kept, there is no room for it in this chat"),
-            (Some(&store), "read artifact://"),
+            (Some(store.clone()), "read artifact://"),
         ] {
+            config.artifacts = artifacts;
             let outcome = run_one(
                 Some(Arc::new(FileTool)),
-                artifacts,
+                &config,
                 "call".into(),
                 "export".into(),
                 Value::Null,

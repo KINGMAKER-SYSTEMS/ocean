@@ -1,6 +1,7 @@
 //! What happens to the store between turns: calls that a stopped process left
 //! open, and old data.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use super::repository::Repository;
 use super::take_back::waiting_folder;
 use super::{RecordedCall, UndoError, UndoStore};
 
+/// Why nobody knows what a call did that ran when Ocean stopped.
+const CUT_OFF: &str = "Ocean stopped before this call ended";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP: Duration = Duration::from_secs(14 * DAY.as_secs());
 /// Packing a large project takes a while, but nothing waits for it.
@@ -39,8 +42,10 @@ impl UndoStore {
     /// still runs, that daemon writes it again as soon as it ends.
     ///
     /// Run this again after [`OLD_LOCK`]. A lock that is younger may belong to a
-    /// Git that still runs, and it can keep a call open.
+    /// Git that still runs, and it can keep a call open. The files that a save left
+    /// beside its targets are not removed before that either.
     pub async fn recover(&self) -> Result<(), UndoError> {
+        let mut cut_off = HashSet::new();
         for repository in self.repositories()? {
             let path = repository.path.clone();
             tokio::task::spawn_blocking(move || remove_old_locks(&path)).await?;
@@ -49,12 +54,20 @@ impl UndoStore {
                 Vec::new()
             });
             for call in calls {
+                if call.record.unsure.as_deref() == Some(CUT_OFF) {
+                    cut_off.insert(call.record.folder.clone());
+                }
                 if call.has_ended() || call.n >= self.opened {
                     continue;
                 }
                 if let Err(why) = self.end_unsure(call).await {
                     tracing::warn!(%why, "a call that Ocean left open could not be ended");
                 }
+            }
+        }
+        for folder in cut_off {
+            if let Err(why) = self.snapshot(&folder).await {
+                tracing::debug!(%why, "a project was not searched for unfinished files");
             }
         }
         Ok(())
@@ -67,7 +80,7 @@ impl UndoStore {
             start,
             ..
         } = call;
-        record.unsure = Some("Ocean stopped before this call ended".into());
+        record.unsure = Some(CUT_OFF.into());
         let copied = match self.folder(&record.folder).await {
             Ok(folder) if folder.repository.path == repository.path => {
                 if record.tool == UNDO {
