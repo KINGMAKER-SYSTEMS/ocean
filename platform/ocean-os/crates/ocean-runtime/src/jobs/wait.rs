@@ -237,6 +237,9 @@ pub struct Searched {
     /// there. A program can write a file anew in its place and make it as long as before,
     /// so only this says whether the rest is new.
     known: Option<String>,
+    /// Whether the last look ended before the text did.
+    #[serde(skip)]
+    is_behind: bool,
 }
 
 /// Looks for what a [`Wait`] is about. Nothing here can wait, but the disk.
@@ -275,6 +278,11 @@ impl Watch {
 
     pub fn searched(&self) -> &[Searched] {
         &self.searched
+    }
+
+    /// Whether the last look has left something that is already there to the next one.
+    pub fn is_behind(&self) -> bool {
+        self.searched.iter().any(|text| text.is_behind)
     }
 
     /// Whether it has happened. An error says why nobody can tell now.
@@ -462,6 +470,7 @@ impl Searched {
                 *self = Self {
                     to: Some(0),
                     known: None,
+                    is_behind: true,
                 };
                 at = 0;
                 continue;
@@ -485,6 +494,7 @@ impl Searched {
             *self = Self {
                 to: Some(at),
                 known: Some(hash(known)),
+                is_behind: !is_last,
             };
             if is_last {
                 break;
