@@ -1195,7 +1195,7 @@ restart. Each ends by itself, after its own limit or six hours. To end them all 
 do this before you stop the daemon:
 
 ```bash
-curl -s http://127.0.0.1:4780/v1/jobs |
+curl -s "http://127.0.0.1:4780/v1/jobs?running=true" |
   python3 -c 'import json, sys; [print(j["job"]) for j in json.load(sys.stdin)["jobs"] if j["state"] == "running"]' |
   while read -r job; do curl -s -X POST "http://127.0.0.1:4780/v1/jobs/$job/stop"; done
 ```
