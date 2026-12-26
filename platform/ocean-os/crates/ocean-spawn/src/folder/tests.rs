@@ -88,11 +88,11 @@ async fn work_that_never_ends_is_given_up_and_does_not_begin_again() {
     let begun = Arc::new(Mutex::new(0));
     let (end, never) = mpsc::channel::<()>();
     let never = Arc::new(Mutex::new(never));
-    let work = || {
+    let work = |file: &'static str| {
         let (begun, never) = (begun.clone(), never.clone());
-        read_in(&folder, move || {
+        read_about(&folder, file, move || {
             *lock(&begun) += 1;
-            lock(&never).recv().is_ok()
+            file != "a link" || lock(&never).recv().is_ok()
         })
     };
     let clock = async {
@@ -101,10 +101,11 @@ async fn work_that_never_ends_is_given_up_and_does_not_begin_again() {
         }
         tokio::time::advance(LONGEST).await;
     };
-    assert_eq!(tokio::join!(work(), clock).0, Err(NoAnswer));
-    assert_eq!(work().await, Err(NoAnswer));
+    assert_eq!(tokio::join!(work("a link"), clock).0, Err(NoAnswer));
+    assert_eq!(work("a link").await, Err(NoAnswer));
     assert_eq!(*lock(&begun), 1);
-    // The folder itself answers, and so does other work there.
+    // The folder itself answers, and so do the same work on another file and other work.
+    assert_eq!(work("a file").await, Ok(true));
     assert_eq!(read_in(&folder, || 7).await, Ok(7));
     assert_eq!(ask_one(&folder, |_| 7), Ok(7));
 
@@ -112,7 +113,7 @@ async fn work_that_never_ends_is_given_up_and_does_not_begin_again() {
     while !open().questions.values().all(|it| it.folder != folder) {
         tokio::task::yield_now().await;
     }
-    assert_eq!(work().await, Ok(false));
+    assert_eq!(work("a link").await, Ok(false));
 }
 
 #[tokio::test]
@@ -131,6 +132,23 @@ async fn what_is_no_folder_is_an_answer_as_well() {
         assert_eq!(look_at(&named).await, None, "{}", named.display());
         assert_eq!(reach(&named).await, Ok(()), "{}", named.display());
     }
+}
+
+/// Only the files on a disk that does not answer are left out, for one thread together.
+#[test]
+fn files_in_one_silent_folder_cost_one_thread() {
+    let (_root, folder) = folder("spawn-files");
+    let [silent, healthy] = ["silent", "healthy"].map(|name| folder.join(name));
+    for folder in [&silent, &healthy] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let disk = DeadDisk::with("/spawn-files/silent");
+    let file = healthy.join("file");
+    let files = ["a", "b", "c"].map(|name| silent.join(name));
+    let files = files.into_iter().chain([file.clone()]).collect();
+    let found = ask_about_files(files, |_| 7);
+    assert_eq!(found, HashMap::from([(file, 7)]));
+    assert_eq!(disk.looks().0, 1);
 }
 
 /// The attributes of a folder can come from memory while its disk is gone.

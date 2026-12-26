@@ -141,7 +141,7 @@ impl Repository {
         files: impl Iterator<Item = (usize, &FileState)>,
         dest: &Path,
     ) -> Result<(), UndoError> {
-        std::fs::create_dir_all(dest)?;
+        tokio::fs::create_dir_all(dest).await?;
         let lines = files.map(|(n, file)| format!("{} {}\t{n}\0", file.mode, file.id));
         let lines: String = lines.collect();
         if lines.is_empty() {

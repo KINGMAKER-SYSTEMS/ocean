@@ -488,8 +488,8 @@ transcripts by session id.
   line of a project's text is quoted with `> `. Names such as `lib.rs` or
   `src` match only with a folder that says which one is meant. A new tool that
   names its file in `path` counts by itself; another one belongs in `used_by`. A file
-  can be on a dead disk, and its name stays in the history for good: ask about the folders
-  first and then about the files (`Seen::on_disk`), and read only what answers.
+  can be on a dead disk, and its name stays in the history for good: ask about it with
+  `ask_about_files` (`Seen::on_disk`), and read only what answers.
   Verify with `cargo test --locked -p ocean-agent --lib folder_rules`.
 - OMP context comes from the context assembler and rules/config discovery
   mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
@@ -550,7 +550,11 @@ transcripts by session id.
   3 seconds and gives those behind it more threads, so a dead disk takes nothing away from
   the others. A disk may need more to wake up, so whoever refuses or decides something for
   want of an answer awaits `look_in_time` first, which gives it ten. Work in `read_in` that
-  hangs although the folder answers, as behind a link, does not begin there again. Never
+  hangs although the folder answers, as behind a link, does not begin there again. So work
+  that depends on more than the folder, such as a file or a chat, belongs in `read_about`,
+  which says on what: otherwise one file on another disk takes the folder away from
+  everybody. Await `reach` before you read a file that somebody names, and ask about many
+  files with `ask_about_files`, which loses one thread for a folder and not one for each. Never
   call one while you hold what others wait for, such as the store of
   notes. The settings ask too, about all trusted projects at once (`ProjectRoots`), because
   every turn reads them: one that says nothing counts again once it answers. What was not heard

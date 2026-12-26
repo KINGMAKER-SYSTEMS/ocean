@@ -26,7 +26,7 @@ use ignore::{
 use ocean_core::SessionToolContext;
 use ocean_protocol::{Content, Message, RUNTIME_NOTE_PREFIX};
 use ocean_runtime::round_listener::RoundListener;
-use ocean_spawn::folder::{ask, read_in};
+use ocean_spawn::folder::{ask_about_files, read_in};
 
 use crate::{
     config::ProjectCompatibility,
@@ -133,21 +133,12 @@ impl Seen {
     }
 
     /// The files that are there, without links, the latest first. One that was used stays in
-    /// the history also when its disk does not answer any more. The folders come first, so
-    /// that all that was used in one costs a single thread.
+    /// the history also when its disk does not answer any more.
     fn on_disk(&self) -> Vec<PathBuf> {
-        let ask_all = |paths: HashSet<PathBuf>, is_right: fn(&Path) -> bool| {
-            let look = move |path: &PathBuf| path.canonicalize().ok().filter(|it| is_right(it));
-            ask(paths.into_iter().collect(), look)
-        };
-        let folders = self.files.iter().filter_map(|file| file.parent());
-        let folders = ask_all(folders.map(Path::to_owned).collect(), Path::is_dir);
-        let is_heard = |file: &&PathBuf| {
-            let folder = file.parent().and_then(|folder| folders.get(folder));
-            folder.is_some_and(Option::is_some)
-        };
-        let files = self.files.iter().filter(is_heard).cloned().collect();
-        let real = ask_all(files, Path::is_file);
+        let files: HashSet<_> = self.files.iter().cloned().collect();
+        let real = ask_about_files(files.into_iter().collect(), |file| {
+            file.canonicalize().ok().filter(|real| real.is_file())
+        });
         let mut once = HashSet::new();
         let files = self.files.iter().filter_map(|file| real.get(file)?.clone());
         let is_new = |file: &PathBuf| once.insert(file.clone());

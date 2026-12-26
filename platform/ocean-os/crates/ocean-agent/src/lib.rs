@@ -35,7 +35,7 @@ use ocean_runtime::{
     BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
     SessionContext, SharedTool,
 };
-use ocean_spawn::folder::read_in;
+use ocean_spawn::folder::look_in_time;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 /// The stored session record, re-exported so callers of
@@ -2345,10 +2345,11 @@ impl AgentRuntime {
         let Some(session) = tokio::task::spawn_blocking(load).await?? else {
             return Ok(None);
         };
-        let folder = SessionWork::folder_of(&session).unwrap_or(&self.config_dir);
-        let folder = folder.to_owned();
-        let work = read_in(&folder, move || SessionWork::of(&session)).await?;
-        Ok(Some(work))
+        if let Some(folder) = SessionWork::folder_of(&session) {
+            look_in_time(folder).await?;
+        }
+        let work = tokio::task::spawn_blocking(move || SessionWork::of(&session));
+        Ok(Some(work.await??))
     }
 
     /// Read the persisted model/provider and explicit-pin provenance in one

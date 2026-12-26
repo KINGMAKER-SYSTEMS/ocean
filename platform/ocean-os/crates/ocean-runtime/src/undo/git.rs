@@ -126,9 +126,7 @@ impl Git {
     }
 
     async fn run_to_the_end(mut self) -> Result<Output, UndoError> {
-        look_in_time(&self.folder)
-            .await
-            .map_err(|silent| UndoError::Failed(silent.to_string()))?;
+        look_in_time(&self.folder).await?;
         self.command.stdin(Stdio::piped());
         self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, mut group) =

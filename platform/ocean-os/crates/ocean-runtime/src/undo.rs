@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use ocean_spawn::folder::NoAnswer;
 use serde::{Deserialize, Serialize};
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -68,6 +69,8 @@ pub enum UndoError {
     NoGit,
     #[error("the first copy of this project is still being made")]
     StillCopying,
+    #[error(transparent)]
+    NoAnswer(#[from] NoAnswer),
     #[error("{0}")]
     Failed(String),
 }
@@ -75,7 +78,10 @@ pub enum UndoError {
 impl UndoError {
     /// True when trying again in the same turn would give the same answer.
     fn lasts(&self) -> bool {
-        !matches!(self, Self::StillCopying | Self::Failed(_))
+        !matches!(
+            self,
+            Self::StillCopying | Self::NoAnswer(_) | Self::Failed(_)
+        )
     }
 }
 

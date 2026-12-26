@@ -2,7 +2,7 @@ use super::query_flag_truthy;
 use axum::{extract::Query, http::StatusCode, Json};
 use ocean_core::private_files::is_private_path;
 use ocean_runtime::private_files::PrivateFolders;
-use ocean_spawn::folder::{ask, read_in, NoAnswer};
+use ocean_spawn::folder::{ask, reach, read_about, read_in, NoAnswer};
 use serde_json::json;
 
 /// Expand a leading `~` to `$HOME`. Returns the literal path unchanged when
@@ -333,10 +333,12 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
     let home = std::env::var("HOME").ok();
     let file = std::path::PathBuf::from(expand_tilde(&q.path));
-    let folder = file.parent().unwrap_or(&file).to_owned();
-    let read = read_in(&folder, move || {
-        fs_file_in(home.as_deref(), &own_folders(), &q.path)
-    });
+    let read = async {
+        reach(&file).await?;
+        let folder = file.parent().unwrap_or(&file);
+        let read = move || fs_file_in(home.as_deref(), &own_folders(), &q.path);
+        read_about(folder, &file, read).await
+    };
     read.await.unwrap_or_else(|silent| {
         let refusal = fs_file_error_body(&silent.to_string());
         (StatusCode::SERVICE_UNAVAILABLE, Json(refusal))

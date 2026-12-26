@@ -7,7 +7,7 @@ use std::{
     any::TypeId,
     collections::{HashMap, HashSet, VecDeque},
     fmt,
-    hash::Hash,
+    hash::{DefaultHasher, Hash, Hasher as _},
     io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -32,7 +32,7 @@ pub mod dead_disk;
 /// A folder that has said nothing for so long is on a disk that does not answer. One that
 /// has to wake up first, or a computer with much to do, needs a few seconds.
 pub const PATIENCE: Duration = Duration::from_secs(10);
-/// So long somebody waits for all that [`read_in`] reads. After that it hangs.
+/// So long somebody waits for all that [`read_about`] reads. After that it hangs.
 const LONGEST: Duration = Duration::from_secs(30);
 /// The same as [`PATIENCE`] for [`ask`]: its folders are only a part of what somebody
 /// waits for. Whoever refuses something for want of an answer asks [`look_in_time`] first.
@@ -71,8 +71,9 @@ enum Kind {
     Look(watch::Receiver<Option<Answer>>),
     /// What somebody [`ask`]s.
     Other,
-    /// What [`read_in`] does, by the type of the work. The folder itself has answered.
-    Reading(TypeId),
+    /// What [`read_about`] does: a number for the type of the work and what it is about. The
+    /// folder itself has answered.
+    Reading(u64),
 }
 
 /// The questions without an answer, by a number of their own.
@@ -121,7 +122,7 @@ impl Open {
     }
 
     /// `None` while the same work in this folder hangs: each time costs one more thread.
-    fn add_reading(&mut self, folder: &Path, work: TypeId) -> Option<Asking> {
+    fn add_reading(&mut self, folder: &Path, work: u64) -> Option<Asking> {
         let is_same = |kind: &Kind| matches!(kind, Kind::Reading(other) if *other == work);
         let mut same = self
             .about(folder)
@@ -175,16 +176,29 @@ pub async fn reach(path: &Path) -> Result<(), NoAnswer> {
     Ok(())
 }
 
+/// [`read_about`] for work that depends on nothing but the folder.
+pub async fn read_in<T: Send + 'static>(
+    folder: &Path,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, NoAnswer> {
+    read_about(folder, (), work).await
+}
+
 /// Do `work` that reads in this folder on a thread that may wait for it. It gets
 /// [`LONGEST`], because a disk can also stop answering in the middle, and a link in the
 /// folder can lead to another one. After that the same work does not begin there again
-/// until it has ended.
-pub async fn read_in<T: Send + 'static, W: FnOnce() -> T + Send + 'static>(
+/// until it has ended. The same is only what is `about` the same: one file or one chat that
+/// hangs takes nothing away from the others in the folder. For a file that somebody names,
+/// await [`reach`] first.
+pub async fn read_about<T: Send + 'static, W: FnOnce() -> T + Send + 'static>(
     folder: &Path,
+    about: impl Hash,
     work: W,
 ) -> Result<T, NoAnswer> {
     look_in_time(folder).await?;
-    let asking = open().add_reading(folder, TypeId::of::<W>());
+    let mut same = DefaultHasher::new();
+    (TypeId::of::<W>(), about).hash(&mut same);
+    let asking = open().add_reading(folder, same.finish());
     let asking = asking.ok_or(NoAnswer)?;
     #[cfg(any(test, feature = "test-observe"))]
     let number = asking.0;
@@ -311,6 +325,20 @@ where
         open().give_up(folder.as_ref());
     }
     found
+}
+
+/// [`ask`] about files. The folders around them come first, so that all files in one that
+/// does not answer cost a single thread.
+pub fn ask_about_files<T: Send + 'static>(
+    mut files: Vec<PathBuf>,
+    question: impl Fn(&Path) -> T + Send + Sync + 'static,
+) -> HashMap<PathBuf, T> {
+    let folders: HashSet<&Path> = files.iter().filter_map(|file| file.parent()).collect();
+    let folders = folders.into_iter().map(Path::to_owned).collect();
+    let heard = ask(folders, |folder: &PathBuf| reach_the_disk(folder));
+    let is_heard = |file: &PathBuf| file.parent().is_none_or(|at| heard.contains_key(at));
+    files.retain(is_heard);
+    ask(files, move |file: &PathBuf| question(file))
 }
 
 /// [`ask`] about one folder.

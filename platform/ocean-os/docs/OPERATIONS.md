@@ -1435,8 +1435,12 @@ agent cannot work because the disk with its folder does not answer. Ask it again
 disk does; a schedule tries again at its next time. Nor can such a folder be given to a room.
 A tool of a running turn that would work there, or names a file there, ends with
 `the disk with this folder does not answer`, and the model reads that. So does everything
-else that asks about such a folder, such as the changes of a chat, its rules, the folder
-picker and a new project: the first one after ten seconds, the others at once. Ocean itself
+else that asks about such a folder, such as the changes of a chat, taking a turn back, its
+rules, the folder picker and a new project: the first one after ten seconds, the others at
+once. A file there that is only linked from a folder elsewhere, or that a chat elsewhere
+wrote, takes nothing else away from that folder: the changes of that chat leave the file out
+and say so. When the disk stops answering in the middle of taking a turn back, that waits for
+the disk, because it must not end half done. Ocean itself
 starts, works in other folders and stops as always. Its log names the folder. Only a shell
 command that names a file there runs until its time limit.
 When the disk stops answering during a turn, its agent still finds notes, but none says

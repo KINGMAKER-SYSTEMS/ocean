@@ -295,9 +295,15 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
     std::os::unix::fs::symlink("/bin/false", root.join("bin/rust-analyzer")).unwrap();
-    for folder in ["real/work", "real/other", "healthy"] {
+    for folder in ["real/work", "real/other", "healthy", "linked"] {
         project(&root.join(folder));
     }
+    // A folder on a healthy disk that leads to the other one.
+    let link = |to: &str, name: &str| {
+        std::os::unix::fs::symlink(root.join(to), root.join("linked").join(name)).unwrap();
+    };
+    link("dead/work/src/lib.rs", "link.rs");
+    link("dead/work", "data");
     fs::write(root.join("agents/helper/agent.toml"), "").unwrap();
     let work = root.join("dead/work");
     // The settings of every turn name it, also those of a turn that works elsewhere.
@@ -349,24 +355,50 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         "room_capability_grants": [],
     });
     lab.made(&agents, helper).await;
-    let shared = json!({
-        "decision_id": decision(), "display_name": "Work", "local_root": lab.at("dead/work"),
-        "access_mode": "read", "authorized_agent_member_ids": ["helper"],
-    });
-    let shared = lab.made(&resources, shared).await;
-    let shared = shared["resource"]["resource_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let share = async |folder: &str| {
+        let shared = json!({
+            "decision_id": decision(), "display_name": "Work", "local_root": lab.at(folder),
+            "access_mode": "read", "authorized_agent_member_ids": ["helper"],
+        });
+        let shared = lab.made(&resources, shared).await;
+        let id = shared["resource"]["resource_id"].as_str().unwrap();
+        format!("{resources}/{id}")
+    };
+    let shared = share("dead/work").await;
+    let shared_link = share("linked").await;
 
-    // A chat elsewhere that has used a file there. Its history names that for good.
-    let file = lab.at("dead/work/src/lib.rs");
     tell.send_replace(true);
-    let used = format!("CALL read {}", json!({ "path": file }));
-    let used = lab.turn("healthy", &used).await;
-    lab.completes(&used, IN_TIME).await;
+    let used = async |folder: &str, tool: &str, arguments: Value| {
+        let chat = lab.turn(folder, &format!("CALL {tool} {arguments}")).await;
+        lab.completes(&chat, IN_TIME).await;
+        chat
+    };
+    let file = lab.at("dead/work/src/lib.rs");
+    let write = |path: String| json!({"path": path, "content": "x"});
+    // A chat there that can be taken back.
+    let wrote = used("dead/work", "write", write("wrote".into())).await;
+    // Two that work beside each other, and only one has written there.
+    let wrote_there = used("linked", "write", write(lab.at("dead/work/from-afar"))).await;
+    let wrote_here = used("linked", "write", write("here".into())).await;
+    // The history of a chat elsewhere that has used a file there names that for good.
+    let used = used("healthy", "read", json!({ "path": file })).await;
     let said = std::mem::take(&mut *model.heard.lock().unwrap());
-    assert!(said.values().all(|said| said.contains("main")), "{said:?}");
+    assert_eq!(said.len(), 4);
+    let is_done = |said: &String| said.contains("main") || said.contains("wrote");
+    assert!(said.values().all(is_done), "{said:?}");
+    let changes = format!("/v1/sessions/{wrote}/changes");
+    let recorded = async || {
+        let (_, changes) = lab.ask("GET", &changes, Value::Null).await;
+        let turn = &changes["turns"][0];
+        let is_there = turn["files"][0]["path"] == "wrote";
+        is_there.then(|| json!({ "turns": [turn["turn_id"]] }))
+    };
+    let is_recorded = async || recorded().await.is_some();
+    lab.wait_for("the change is recorded", IN_TIME, is_recorded)
+        .await;
+    let undo = format!("/v1/sessions/{wrote}/undo");
+    let turns_back = recorded().await.unwrap();
+    lab.made(&undo, turns_back.clone()).await;
     tell.send_replace(false);
     *model.asked.lock().unwrap() = 0;
 
@@ -413,9 +445,10 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let new = lab.at("dead/new");
     let cwd = |path: &str| format!("{path}?cwd={dead}");
     let of_chat = |path: &str| format!("/v1/sessions/{chat}/{path}");
-    let of_shared = |path: &str| format!("{resources}/{shared}/{path}");
+    let of_shared = |path: &str| format!("{shared}/{path}");
     let brief = json!({"prompt": "hello", "query": "hello", "role": "reader", "cwd": dead});
     let look = json!({"agent_member_id": "helper", "path": "."});
+    let look_there = json!({"agent_member_id": "helper", "path": "data/AGENTS.md"});
     let command = json!({"root": dead, "name": "hello", "arguments": ""});
     let command = json!({"prompt": "", "cwd": dead, "project_command": command});
     let below = format!("{dead}/src");
@@ -450,7 +483,29 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
             503,
             SILENT,
         ),
+        ("POST", undo, &turns_back, 503, SILENT),
         // Another disk can begin below a folder that answers.
+        (
+            "GET",
+            format!("/v1/fs/file?path={}/link.rs", lab.at("linked")),
+            &none,
+            503,
+            SILENT,
+        ),
+        (
+            "GET",
+            format!("/v1/sessions/{wrote_there}/diff"),
+            &none,
+            200,
+            "1 edited file on a disk that does not answer",
+        ),
+        (
+            "POST",
+            format!("{shared_link}/read"),
+            &look_there,
+            200,
+            SILENT_CODE,
+        ),
         (
             "GET",
             format!("/v1/fs/dirs?path={}", lab.at("")),
@@ -509,6 +564,35 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let (wrong, ()) = tokio::join!(join_all(asked), beside);
     let wrong: Vec<_> = wrong.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // What hung on a link takes nothing away from the folder that it is in.
+    let look_here = json!({"agent_member_id": "helper", "path": "AGENTS.md"});
+    let beside_the_link = [
+        (
+            "GET",
+            format!("/v1/fs/file?path={}/AGENTS.md", lab.at("linked")),
+            &none,
+            "Be good.",
+        ),
+        (
+            "GET",
+            format!("/v1/sessions/{wrote_here}/diff"),
+            &none,
+            "here",
+        ),
+        (
+            "POST",
+            format!("{shared_link}/read"),
+            &look_here,
+            "Be good.",
+        ),
+    ];
+    for (method, path, body, word) in beside_the_link {
+        let (status, answer) = lab.ask(method, &path, body.clone()).await;
+        let answer = answer.to_string();
+        let is_right = status == 200 && answer.contains(word) && !answer.contains("not answer");
+        assert!(is_right, "{method} {path}: {status} {answer}");
+    }
 
     for turn in &turns {
         lab.completes(turn, IN_TIME).await;
