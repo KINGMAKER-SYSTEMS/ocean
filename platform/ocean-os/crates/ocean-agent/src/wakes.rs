@@ -26,6 +26,13 @@ impl AgentRuntime {
         last.is_some_and(|last| last.request_id == turn && last.is_wake())
     }
 
+    /// How many wakes in a row this chat has had, without a word from anybody.
+    pub fn wakes_in_a_row(&self, session: SessionId) -> anyhow::Result<u32> {
+        let session = session::load_resumable(&self.config_dir, session)?;
+        let last = session.and_then(|session| session.durable_turn);
+        Ok(last.map_or(0, |last| last.wakes))
+    }
+
     /// `None` when there is no such chat, or when it never had a turn. The caller holds
     /// its lease, so no turn runs.
     pub fn resting_chat(

@@ -797,8 +797,8 @@ pub enum AgentTurnEvent {
     /// "folder"`), or on a local route while its idle model is loaded (`"load"`), at
     /// the model gate (`"gate"`) or for its first token (`"first_token"`). Sent when
     /// the wait starts and again on an interval.
-    /// Transient status, never persisted; clear it on the next delta or
-    /// `TurnFinished`.
+    /// Transient status, never persisted; clear it on the phase `"over"`, which ends a
+    /// wait for the folder, and on the next delta or `TurnFinished`.
     ProviderWaiting {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,

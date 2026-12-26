@@ -825,9 +825,10 @@ async fn a_wall_changes_neither_the_result_nor_the_priority_nor_the_end() {
     for wall in walls() {
         let start = async {
             let mut shell: tokio::process::Command = command("bash", Purpose::Shell).into();
+            // Until `tail` has started, its process is a shell and no filter.
             shell.args([
                 "-c",
-                "(echo first; echo last; touch ready; sleep 600) | tail -1",
+                "(echo first; echo last; sleep 1; touch ready; sleep 600) | tail -1",
             ]);
             shell.current_dir(home.at("project")).stdout(Stdio::piped());
             Group::start(&mut shell).unwrap()

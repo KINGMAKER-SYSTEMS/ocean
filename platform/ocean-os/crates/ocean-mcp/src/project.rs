@@ -47,7 +47,7 @@ pub async fn connect_project(
         std::path::Path::new(command).is_absolute(),
         "project MCP requires an absolute command"
     );
-    let transport = StdioTransport::spawn_with_scope(command, args, env, Some(root))?;
+    let transport = StdioTransport::spawn_in(root, command, args, env).await?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (client, io) = McpClient::start(Box::new(transport), async move {
         tokio::select! {

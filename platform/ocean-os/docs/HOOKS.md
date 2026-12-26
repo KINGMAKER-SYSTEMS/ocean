@@ -242,7 +242,8 @@ one is lost.
 - `question`: the agent opened a form or a choice and waits for the answer;
 - `silent`: nothing came from the turn for ten minutes, or for thirty while a
   tool is at work, because a long build often prints nothing. It is told once per
-  turn, and not while the turn waits for a permission or an answer.
+  turn, and not while the turn waits for a permission or an answer. A turn whose
+  folder is on a disk that does not answer is silent as well.
   `GET /v1/running` calls the same turn `stuck`. `OCEAN_STUCK_SECONDS` in the
   daemon's environment replaces the ten minutes; with a tool it is three times
   that.
@@ -278,7 +279,11 @@ While the whole file is not TOML, the hooks that were last read from it stay in 
 ## What the program gets
 
 JSON on stdin, and the folder of the turn as its working directory, which
-`CLAUDE_PROJECT_DIR` names as well:
+`CLAUDE_PROJECT_DIR` names as well. When the folder is gone, or its disk says nothing for
+ten seconds, the program runs without it, in the folder of the daemon. Its time limit only
+counts from its start. While the disk does not answer, nobody can tell whether the folder
+is a link into one of the `projects` of an entry; then an entry with
+`on_failure = "block"` runs, and any other only if the path itself says so:
 
 ```json
 {
@@ -329,6 +334,8 @@ A tool that Claude Code has too is told under that name, and `match` accepts bot
 | `edit`, `hashline_edit`, `ast_edit_apply` | `Edit` | `file_path` |
 | `glob`, `grep` | `Glob`, `Grep` | |
 | `web_fetch`, `web_search` | `WebFetch`, `WebSearch` | |
+| `wait_for` a line in a file | `Read` | `file_path` |
+| `wait_for` an address | `WebFetch` | `url` |
 
 The rest of `tool_input` is what the model wrote. `file_path` is always absolute and
 without `..`; a link in it is not followed. An address that `read` opens, such as
@@ -336,6 +343,10 @@ without `..`; a link in it is not followed. An address that `read` opens, such a
 `file_path`. An edit of several files is told once for each file, and one refusal stops all
 of it. For `Bash`, the output is in
 `tool_response.stdout`; any other `tool_response` is text.
+
+An agent that [waits](SESSION_MESSAGES.md#waits) for a line in a file or for an address reads
+that until it matches. The hooks hear of it once, when it begins to wait. `match` accepts
+`wait_for` too.
 
 Tools of tool servers are called `mcp__<server>__<tool>`, as in Claude Code. All other
 tools have only their own name. A tool that the model reaches through `call_tool` is told

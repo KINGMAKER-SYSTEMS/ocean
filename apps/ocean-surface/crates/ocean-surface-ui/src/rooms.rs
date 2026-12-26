@@ -558,6 +558,9 @@ pub(crate) fn create_failure_status(error: &str) -> String {
         "invalid_workspace_root" => {
             "create failed: workspace folder not found on this Ocean".to_string()
         }
+        "folder_does_not_answer" => {
+            "create failed: the disk with this folder does not answer".to_string()
+        }
         other => format!("create failed: {other}"),
     }
 }
@@ -640,6 +643,9 @@ pub(crate) fn workspace_patch_status(status: u16, error: Option<&str>) -> String
     match (status, error) {
         (_, Some("invalid_workspace_root")) => {
             "workspace folder not found on this Ocean".to_string()
+        }
+        (_, Some("folder_does_not_answer")) => {
+            "The disk with this folder does not answer.".to_string()
         }
         (404, _) => "This room is closed.".to_string(),
         (_, Some(code)) if !code.is_empty() => format!("workspace update failed: {code}"),
@@ -5038,6 +5044,7 @@ pub(crate) fn invoke_caller(
 pub(crate) fn invocation_error_text(code: &str) -> String {
     match code {
         "workspace_unavailable" => "This room has no workspace folder for the agent.",
+        "folder_does_not_answer" => "The disk with the agent's folder does not answer.",
         "agent_binding_required" | "agent_binding_not_found" => {
             "This agent is not authorized in this room."
         }
@@ -5271,6 +5278,10 @@ mod tests {
         assert_eq!(
             workspace_patch_status(404, Some("invalid_workspace_root")),
             not_found
+        );
+        assert_eq!(
+            workspace_patch_status(400, Some("folder_does_not_answer")),
+            "The disk with this folder does not answer."
         );
         assert_eq!(
             workspace_patch_status(404, Some("other")),
@@ -5797,6 +5808,10 @@ mod tests {
         assert_eq!(
             create_failure_status("invalid_workspace_root"),
             "create failed: workspace folder not found on this Ocean"
+        );
+        assert_eq!(
+            create_failure_status("folder_does_not_answer"),
+            "create failed: the disk with this folder does not answer"
         );
         assert_eq!(create_failure_status("timeout"), "create failed: timeout");
         // The rail shows only `create `-prefixed status lines.
@@ -7934,6 +7949,10 @@ mod tests {
             (
                 "workspace_unavailable",
                 "This room has no workspace folder for the agent.",
+            ),
+            (
+                "folder_does_not_answer",
+                "The disk with the agent's folder does not answer.",
             ),
             (
                 "agent_binding_required",

@@ -5,7 +5,7 @@ use tokio::time::{interval, sleep, Duration, MissedTickBehavior};
 
 use super::{BashTool, Capture, BACKGROUND, DEFAULT_TIMEOUT_MS, MAX_CAPTURE_BYTES};
 use crate::artifacts::MAX_DURABLE_ENTRY_BYTES;
-use crate::jobs::{folder::ShellExit, text, Folder, How, Job, JobHost, Stream};
+use crate::jobs::{folder::ShellExit, text, Folder, How, Job, JobHost, Stream, What};
 use crate::progress::ToolProgress;
 use crate::types::{AgentToolResult, GoesOn};
 
@@ -28,11 +28,14 @@ pub(super) struct Terms {
     pub(super) reported_limit_ms: u64,
     /// Whether the model asked for a job right away.
     pub(super) background: bool,
+    /// Whether it begins with a sleep that is too long for the call.
+    pub(super) sleeps: bool,
 }
 
 /// Why a call returns before its command is over.
 enum Why {
     Asked,
+    Sleeps,
     Patience,
     Message,
     /// Only something that the shell started still runs.
@@ -67,7 +70,10 @@ impl BashTool {
         progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
         if terms.background {
-            return go_on(job, Why::Asked).await;
+            return go_on(host, job, Why::Asked).await;
+        }
+        if terms.sleeps {
+            return go_on(host, job, Why::Sleeps).await;
         }
         let ended = job.ended();
         let why = {
@@ -104,7 +110,7 @@ impl BashTool {
             }
         };
         match why {
-            Some(why) => go_on(job, why).await,
+            Some(why) => go_on(host, job, why).await,
             None => self.over(job, terms.reported_limit_ms),
         }
     }
@@ -152,13 +158,19 @@ impl BashTool {
 }
 
 /// Return from the call and let the command go on.
-async fn go_on(job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
+async fn go_on(host: &dyn JobHost, job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
     let (number, ended) = (job.number(), job.ended());
     let printed = text::printed(job.folder());
     let log = text::log(job.folder());
-    let cut_off = matches!(why, Why::Patience | Why::Message);
+    let cut_off = matches!(why, Why::Sleeps | Why::Patience | Why::Message);
     let (exit, note) = match why {
         Why::Asked => (None, format!("job {number} runs in the background")),
+        Why::Sleeps => {
+            let note = format!(
+                "it begins with a long sleep, so it runs in the background as job {number}"
+            );
+            (None, note)
+        }
         Why::Patience => {
             let minutes = PATIENCE.as_secs() / 60;
             let note = format!(
@@ -183,12 +195,18 @@ async fn go_on(job: Box<dyn Job>, why: Why) -> Result<AgentToolResult, String> {
         printed if printed.ends_with('\n') => "\n",
         _ => "\n\n",
     };
-    let mut result = AgentToolResult::text(format!(
-        "{printed}{gap}[{note}; {log}; you get its result when it ends: between two \
-         steps, in a turn that starts by itself, or with the next message of this chat. So do not \
-         wait with sleep: when nothing else is left to do, end your turn; `jobs` shows and stops \
-         it]"
-    ));
+    let hears = match host.waits().contains(&What::Job) && !host.goes_on_by_itself() {
+        true => format!(
+            "you get its result when it ends, between two steps or with the next message of this \
+             chat. No turn starts here by itself, so if you need it now, call `wait_for` with job \
+             {number}; `jobs` shows and stops it"
+        ),
+        false => "you get its result when it ends: between two steps, in a turn that starts by \
+             itself, or with the next message of this chat. So do not wait with sleep: when \
+             nothing else is left to do, end your turn; `jobs` shows and stops it"
+            .into(),
+    };
+    let mut result = AgentToolResult::text(format!("{printed}{gap}[{note}; {log}; {hears}]"));
     result.details = json!({ "job": number, "exit_code": exit });
     result.goes_on = Some(GoesOn { ended, cut_off });
     Ok(result.bounded())

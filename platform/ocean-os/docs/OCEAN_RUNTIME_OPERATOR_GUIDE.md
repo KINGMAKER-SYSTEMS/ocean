@@ -680,7 +680,9 @@ invalid authority or ambient cookies return 403. Inspection remains read-only.
 Keep the key local: it never belongs in Room projections, logs or Bedrock.
 
 A supplied workspace root must resolve to a canonical directory at creation.
-Unbound Rooms refuse execution with `workspace_unavailable`. Scoped history,
+Unbound Rooms refuse execution with `workspace_unavailable`. While the disk with a
+folder does not answer, execution, the root and a grant of the folder are refused with
+`folder_does_not_answer`. Scoped history,
 contributed-folder list/read and Room memory retain their existing isolation;
 current authority is checked when operations start, including after lock waits.
 An already-running synchronous memory operation cannot be atomically revoked.
@@ -1142,7 +1144,7 @@ GET    /v1/identity                      who this daemon says its human is (memb
 GET    /v1/host                          load, memory and swap of the daemon's own box from /proc ({ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}; numbers null and available=false where there is no /proc). Credential-free; the TUI FLOW rail draws it
 GET    /v1/host-sessions                 Claude Code, Codex and Pi sessions kept on the daemon's own computer, last changed first, at most 500 ({ok, sessions:[{program, id, title, folder, updated_ms, active, resume}]}; title null when unknown; run resume in folder); 403 not_this_computer unless asked on that computer: over loopback, under a loopback name and without a proxy's Via, Forwarded or X-Forwarded-* header. A front that rewrites Host to loopback and adds no such header is not recognized
 GET    /v1/status                        whether anything needs the owner, and what takes up the disk space ({ok, all_right, rev, problems, settings_problems, messages, storage:{measured_at, limit_bytes, limited_bytes, free_bytes, parts:[{part, what, deleted_by, limited, bytes}]}}); messages has a sentence for each problem; storage null until the first look
-GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, and the helpers at work (see Running turns below)
+GET    /v1/running                       the turns that run now or wait for a provider, what needs a person, the helpers at work, and what chats wait for (see Running turns below)
 POST   /v1/running/seen                  take one entry { id } off needs_you; an id that is not on it is accepted
 GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
@@ -1154,7 +1156,7 @@ GET    /v1/messages/{id}                  state, pending permissions and result 
 POST   /v1/messages/{id}/cancel           stop a message and all messages beneath it; answers with the message, unchanged once it has ended
 POST   /v1/messages/{id}/answer           answer a question that a message has asked {text}; everybody gets the first answer
 POST   /v1/messages/cancel                stop all that a session has running or waiting, its jobs too, and all beneath {session_id}; answers with what it stopped
-GET    /v1/jobs                           commands that run or went on in the background, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
+GET    /v1/jobs                           commands that run or went on in the background and what chats wait for, newest first, at most 200 (?session_id=&running=true); see Commands in the background below
 GET    /v1/jobs/{n}/output                what a job printed, from a byte on (?stream=out|err&offset=&wait=<s>); wait holds up to 55 s until there is more or the job ends
 POST   /v1/jobs/{n}/stop                  kill a job; answers with it, unchanged once it has ended
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -1321,7 +1323,7 @@ GET    /v1/sessions/{id}                  session detail / transcript: the whole
 POST   /v1/sessions/{id}/compact          summarize older messages for the model, keep all saved messages, and return visible snapshot + SSE fence (404 unknown, 409 busy, 429 capacity)
 GET    /v1/sessions/{id}/sync             refresh-only visible snapshot + SSE replay fence (409 busy); ?limit=N adds the newest messages with their tool calls as `window`, with &running=true also to the 409
 GET    /v1/sessions/{id}/changes          what each turn changed in the project, newest first
-POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed)
+POST   /v1/sessions/{id}/undo             take turns back { turns, digest? }; without digest returns the plan (404 no record, 409 busy or the project changed, 503 the disk does not answer)
 GET    /v1/sessions/{id}/diff             what the session changed in its folder, compared by Git with the commit it started at
 POST   /v1/sessions/{id}/handoff          write a handover { note? } into <workspace>/.ocean/handoffs, without a model call
                                           (403 once a room has used the session, 409 with nothing to hand over)
@@ -1504,6 +1506,11 @@ curl -sS -X POST http://127.0.0.1:4780/v1/requests/<request-id>/cancel
     "id": "c3d1...", "chat": "5f0c...", "session": "0b7a...",
     "title": "reader: Find who calls it", "doing": "uses grep",
     "since_ms": 1798152100000
+  }],
+  "waits": [{
+    "job": 14, "chat": "77a2...", "title": "Deploy the site",
+    "text": "wait_for line \"^ready\" in /home/ada/app/server.log",
+    "since_ms": 1798152000000, "until_ms": 1798155600000
   }]
 }
 ```
@@ -1525,6 +1532,10 @@ ended, the oldest first. `chat` is the one that sent it, `session` the helper's 
 `doing` says in a few words what it does now. `POST /v1/requests/{id}/cancel` with its
 `id` stops it. A helper is never among what needs a person: its time runs out, and its
 sender is told.
+
+`waits` has what chats [wait for](SESSION_MESSAGES.md#waits) without a turn, the oldest
+first. After `until_ms` the chat hears that it did not happen. `POST /v1/jobs/{n}/stop` with
+the number in `job` ends the wait.
 
 | `kind` of an entry | Meaning |
 | --- | --- |
@@ -1553,7 +1564,14 @@ chat is idle; in Zed, which would not show that turn, with your next message. St
 write again. [Jobs](SESSION_MESSAGES.md#jobs) has the rules, and what stops a job, and
 [Wakes](SESSION_MESSAGES.md#wakes) says when a chat goes on by itself.
 
-In the terminal, `/jobs` lists the commands of the chat, `/jobs stop 12` kills one, and
+An agent that only waits, for a job, a line in a file, a file, an address, the checks of a
+commit on GitHub or a time, ends its turn, and Ocean goes on with the chat when it has
+happened. Such a [wait](SESSION_MESSAGES.md#waits)
+is a job without a command, with a number and all the ways to stop one. For checks the
+daemon needs the [GitHub CLI](https://cli.github.com) `gh` on its PATH and its login for
+github.com (`gh auth login`). For checks and for an address the agent needs your permission.
+
+In the terminal, `/jobs` lists the commands and waits of the chat, `/jobs stop 12` ends one, and
 `/stop` kills all of them when no turn runs. In a chat that waits for its provider,
 `/stop` ends only that wait. Once the terminal no longer shows it, `/stop` kills the jobs.
 In Zed, `/jobs` and `/jobs stop 12` do the same. The web app shows the commands below the
@@ -1568,8 +1586,9 @@ curl -sS -X POST http://127.0.0.1:4780/v1/jobs/12/stop
 ```
 
 A job has `job` (its number), `command`, `folder`, `state` (`running`, `ended`,
-`stopped` or `lost`), `exit`, `background`, `started_ms` and `finished_ms`. `background`
-is `false` while a call still waits for the command. A command that ends in its call
+`stopped` or `lost`), `exit`, `background`, `started_ms`, `finished_ms` and `wait`. `background`
+is `false` while a call still waits for the command. `wait` is `null` for a command. Otherwise
+it has `what`, `target`, `pattern` and `until_ms`, and the job has no output. A command that ends in its call
 leaves no job. Ask for output again from `next_offset`. When `offset` in the answer is
 higher than what you asked for, the part between is no longer kept.
 

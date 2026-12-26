@@ -77,17 +77,20 @@ impl Plan {
         if !unchanged.await? {
             return Err(Refusal::Changed);
         }
-        let new = tempfile::Builder::new()
-            .prefix(&waiting_folder(turn))
-            .rand_bytes(0)
-            .tempdir_in(&self.folder.root)?;
-        write_out(self, |step| step.then.as_ref(), new.path()).await?;
-        let waiting = new.path().to_path_buf();
+        let new = in_background(self, &seen, move |root, _, _| {
+            tempfile::Builder::new()
+                .prefix(&waiting_folder(turn))
+                .rand_bytes(0)
+                .tempdir_in(root)
+        });
+        let new = new.await??;
+        let written = write_out(self, |step| step.then.as_ref(), new.path()).await;
+        // The folder goes there as well, whatever happened: the disk may not answer any more.
         let failed = in_background(self, &seen, move |root, steps, seen| {
-            files::replace(root, steps, seen, &waiting)
+            written?;
+            Ok::<_, UndoError>(files::replace(root, steps, seen, new.path())?)
         });
         let failed = failed.await??;
-        drop(new);
         if let (Some((_, why)), true) = (failed.first(), failed.len() == self.steps.len()) {
             return Err(Refusal::NotWritten(why.to_string()));
         }

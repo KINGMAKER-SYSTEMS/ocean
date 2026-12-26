@@ -124,11 +124,15 @@ async fn test(name: &str, with: Option<&str>, cwd: &str) -> anyhow::Result<()> {
 
     let several = found.len() > 1;
     // All of them first: a field that only one event has must not let half of them run.
-    let payloads = found.into_iter().map(|(event, hook)| {
-        let payload = hook_sample::payload(hook, event, cwd, &changes)?;
-        Ok((hook, payload))
-    });
-    let mut payloads = payloads.collect::<anyhow::Result<Vec<_>>>();
+    let payloads = async {
+        let mut payloads = Vec::new();
+        for (event, hook) in found {
+            let payload = hook_sample::payload(hook, event, cwd, &changes).await?;
+            payloads.push((hook, payload));
+        }
+        anyhow::Ok(payloads)
+    };
+    let mut payloads = payloads.await;
     if several {
         payloads = payloads.context(
             "this is a hook of several events; name one as well, such as \
@@ -139,7 +143,7 @@ async fn test(name: &str, with: Option<&str>, cwd: &str) -> anyhow::Result<()> {
     for (hook, payload) in payloads? {
         println!("{} gets", payload.news.event().as_str());
         show_text(&serde_json::to_string_pretty(&payload)?);
-        if !hook.wants(&payload) {
+        if !hook.wants(&payload).await {
             println!(
                 "In a chat it would not run for this, because of its `enabled`, `match`, \
                  `projects`, `kinds` or `min_secs`."

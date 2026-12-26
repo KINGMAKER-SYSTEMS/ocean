@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use tokio::fs;
 
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::save::is_unfinished;
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -45,6 +45,9 @@ impl LsTool {
 
 #[async_trait]
 impl AgentTool for LsTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(self.cwd.as_deref(), args["path"].as_str())
+    }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)
     }

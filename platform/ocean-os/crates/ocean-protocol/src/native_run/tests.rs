@@ -239,6 +239,26 @@ fn what_a_model_reads_of_a_long_run_is_bounded() {
 }
 
 #[test]
+fn commands_that_look_the_same_are_bounded_and_counted_too() {
+    let shell = |command: String| ("shell", json!({"command": command}));
+    let hidden = |part| shell(format!("cd /work/3f9a1c7e5b2d8046/part{part} && make"));
+    let mut steps: Vec<_> = (0..45).map(hidden).collect();
+    steps.extend((0..40).map(|number| shell(format!("ls {number}"))));
+    let told = run(&steps).told().unwrap();
+    assert!(told.contains("\n45 earlier steps are not listed.\n- shell: ls 0\n"));
+
+    // Every line gets its note, and the notes count.
+    let long = |number: usize| shell(format!("{} {}", number % 40, "x".repeat(300)));
+    let told = run(&(0..80).map(long).collect::<Vec<_>>()).told().unwrap();
+    assert!(
+        told.contains("(the newest of 2 that look the same)"),
+        "{told}"
+    );
+    let list = told.split_once("not listed.\n").unwrap().1;
+    assert!((7_000..=8_000).contains(&list.len()), "{}", list.len());
+}
+
+#[test]
 fn a_step_that_a_program_tells_of_twice_counts_once() {
     let log = log();
     for _ in 0..2 {

@@ -25,13 +25,13 @@
 //!
 //! What a helper asks meanwhile is in `questions.rs`.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use ocean_agent::{
     agentdir::{discover, resolve},
-    AgentRuntime,
+    AgentRuntime, FolderError,
 };
 use ocean_agent_sdk::{AgentSessionId, AgentTurnId, AgentTurnRequest, OnRestart};
 use ocean_core::{
@@ -44,6 +44,7 @@ use ocean_runtime::{
     reading,
     types::{AgentTool, AgentToolResult},
 };
+use ocean_spawn::folder::look_in_time;
 use ocean_store::{RoomStoreError, SessionMessage, TaskLimits, TaskNews};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -256,7 +257,8 @@ struct Receiver {
     is_new: bool,
     agent: String,
     tools: Vec<String>,
-    cwd: String,
+    /// As it was named; see [`SendingTurn::folder`].
+    cwd: Option<String>,
     /// Set when the agent names no model of its own.
     model: Option<String>,
 }
@@ -300,6 +302,7 @@ impl SendingTurn {
         let turn = Arc::clone(&self);
         let to = spawn_blocking(move || turn.receiver(agent, earlier, cwd));
         let to = to.await.map_err(|error| error.to_string())??;
+        let cwd = self.folder(to.cwd.as_deref()).await?;
 
         let id = AgentTurnId::new_v4();
         let request = AgentTurnRequest {
@@ -307,7 +310,7 @@ impl SendingTurn {
             create_if_missing: to.is_new,
             prompt: task_message(id, self.session, &text, &to.tools),
             title: to.is_new.then(|| title(&to.agent, &text)),
-            cwd: to.cwd,
+            cwd,
             client_type: Some(clients::HELPER.into()),
             agent: Some(to.agent.clone()),
             require_named_agent: true,
@@ -354,20 +357,20 @@ impl SendingTurn {
     }
 
     /// The folder that a task runs in: that of its sender, or one inside it.
-    fn folder(&self, cwd: Option<&str>) -> Result<String, String> {
+    async fn folder(&self, cwd: Option<&str>) -> Result<String, String> {
         let Some(cwd) = cwd else {
             return Ok(self.cwd.clone());
         };
-        let named = Path::new(&self.cwd)
-            .join(cwd)
-            .to_string_lossy()
-            .into_owned();
-        let path = |named: &str| {
-            let folder = self.state.runtime.folder(named);
-            let folder = folder.map_err(|error| format!("cannot use {named}: {error}"));
-            folder.map(|folder| folder.path)
+        let place = |place: PathBuf| async move {
+            let look = look_in_time(&place)
+                .await
+                .map_err(|_| FolderError::NoAnswer);
+            let folder = look.and_then(|folder| folder.ok_or(FolderError::NotFound));
+            folder.map_err(|error| format!("cannot use {}: {error}", place.display()))
         };
-        let (root, folder) = (path(&self.cwd)?, path(&named)?);
+        let own = PathBuf::from(&self.cwd);
+        let named = own.join(cwd);
+        let (root, folder) = tokio::try_join!(place(own), place(named))?;
         if !folder.starts_with(root) {
             return Err(format!(
                 "`cwd` must be a folder inside {}, and {cwd:?} is none",
@@ -444,7 +447,7 @@ impl SendingTurn {
             is_new: earlier.is_none(),
             agent: name,
             tools,
-            cwd: self.folder(cwd.as_deref())?,
+            cwd,
             model: given_model,
         })
     }

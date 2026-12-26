@@ -42,7 +42,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/jobs",
-        desc: "commands in the background (/jobs stop <number>)",
+        desc: "commands and waits in the background (/jobs stop <number>)",
         group: "session",
     },
     SlashCommand {

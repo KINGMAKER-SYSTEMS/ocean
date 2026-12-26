@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use futures::future::maybe_done;
-use ocean_spawn::{command, stay_if_the_process_ends, walls::may_write, Group, Purpose};
+use ocean_spawn::{
+    command, folder::start_in, stay_if_the_process_ends, walls::may_write, Group, Purpose,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
@@ -15,10 +17,11 @@ use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
-use crate::jobs::{folder::STAGES, Job, JobHost, LONGEST};
+use crate::jobs::{folder::STAGES, Job, JobHost, Wait, What, LONGEST};
 use crate::output_meta::OutputMeta;
 use crate::progress::ToolProgress;
 use crate::tools::delete_guard::{self, DeleteGuard, Launch};
+use crate::tools::wait_for::LONGEST_CALL;
 use crate::types::{AgentTool, AgentToolResult, Concurrency, ToolExecutionResult};
 
 mod job;
@@ -26,6 +29,9 @@ mod login_path;
 mod printed;
 mod readers;
 mod script;
+mod sleeps;
+
+use sleeps::Sleep;
 
 /// Retention bound for unbound commands and the separately capped login-PATH
 /// probes. Artifact-enabled executions instead use the durable entry quota.
@@ -133,6 +139,10 @@ impl Invocation<'_> {
             Self::Argv(argv) => readers::argv_only_reads(argv),
         }
     }
+}
+
+fn in_background(args: &Value) -> bool {
+    args.get("background").and_then(Value::as_bool) == Some(true)
 }
 
 /// Validate the argv-mode XOR contract before anything is spawned.
@@ -467,15 +477,21 @@ fn head_and_tail(text: &str) -> (usize, usize) {
 
 #[async_trait]
 impl AgentTool for BashTool {
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        self.cwd.iter().cloned().collect()
+    }
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
         // The first call can wait for the delete guard's self-test.
         let guard_wait = if self.guard().is_some() { 35 } else { 0 };
-        Duration::from_millis(
-            args.get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_MS),
-        )
-        .saturating_add(Duration::from_secs(30 + guard_wait))
+        let limit = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        let limit = match self.long_sleep(args) {
+            Some(_) => LONGEST_CALL,
+            None => Duration::from_millis(limit),
+        };
+        limit.saturating_add(Duration::from_secs(30 + guard_wait))
     }
 
     fn name(&self) -> &str {
@@ -554,6 +570,34 @@ impl BashTool {
         }
     }
 
+    /// The sleep that a command begins with, if that alone would send it to the
+    /// background. A call with a time limit wants its result, and one that asks for the
+    /// background gets it anyway.
+    fn long_sleep(&self, args: &Value) -> Option<Sleep> {
+        self.jobs.as_ref()?;
+        let limit = args.get("timeout_ms").and_then(Value::as_u64);
+        if limit.is_some_and(|limit| limit != DEFAULT_TIMEOUT_MS) || in_background(args) {
+            return None;
+        }
+        let sleep = match self.invocation(args).ok()? {
+            Invocation::Command(command) => Sleep::of(command),
+            Invocation::Argv(tokens) => Sleep::of(&shell_words::join(tokens)),
+        };
+        sleep.filter(|sleep| sleep.time > Duration::from_millis(DEFAULT_TIMEOUT_MS))
+    }
+
+    /// Wait without a process, if the command does nothing but sleep.
+    async fn only_wait(&self, id: &str, sleep: &Sleep) -> Option<AgentToolResult> {
+        let host = self.jobs.as_ref()?;
+        if !sleep.is_all || !host.waits().contains(&What::Time) {
+            return None;
+        }
+        let cwd = self.cwd.clone().unwrap_or_default();
+        let waited = host.wait_for(id, Wait::time(sleep.time), &cwd).await;
+        // If that is not possible, the command sleeps as it always did.
+        waited.ok()
+    }
+
     /// Save what the call is about to start, if this tool has jobs.
     async fn new_job(&self, id: &str, command: &str) -> Result<Option<Box<dyn Job>>, String> {
         let Some(host) = &self.jobs else {
@@ -577,6 +621,12 @@ impl BashTool {
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(DEFAULT_TIMEOUT_MS);
+        let long_sleep = self.long_sleep(args);
+        if let Some(sleep) = &long_sleep {
+            if let Some(waited) = self.only_wait(id, sleep).await {
+                return Ok(waited);
+            }
+        }
         // Removed when this returns. A job has its own.
         let temporary_stages;
         let mut stages = None;
@@ -638,7 +688,9 @@ impl BashTool {
             let terms = job::Terms {
                 limit: own_limit.then(|| Duration::from_millis(execution_timeout_ms)),
                 reported_limit_ms: timeout_ms,
-                background: args.get("background").and_then(Value::as_bool) == Some(true),
+                background: in_background(args),
+                // Nobody waits for it, so its result has to come by itself.
+                sleeps: long_sleep.is_some() && host.goes_on_by_itself(),
             };
             let limit = terms.limit.unwrap_or(LONGEST);
             match job.start(command.into_std(), limit).await? {
@@ -749,9 +801,6 @@ impl BashTool {
         reported_timeout_ms: u64,
         progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
         // stdin is closed, not inherited: a command that prompts interactively
         // (sudo, a pager, `read`) fails fast instead of hanging until timeout.
         command.stdin(Stdio::null());
@@ -761,8 +810,11 @@ impl BashTool {
         // one whose turn is CANCELLED (the loop drops in-flight tool futures on
         // cancel) — kept running as an orphan forever: `sleep 600` outliving the
         // turn, a hung server surviving the session.
-        let (mut child, mut process_tree) =
-            Group::start(&mut command).map_err(|e| format!("spawn: {e}"))?;
+        let started = match &self.cwd {
+            Some(cwd) => start_in(cwd, command, Group::start).await,
+            None => Group::start(&mut command),
+        };
+        let (mut child, mut process_tree) = started.map_err(|e| format!("spawn: {e}"))?;
         if let Some(launch) = launch {
             launch.started(child.id());
         }

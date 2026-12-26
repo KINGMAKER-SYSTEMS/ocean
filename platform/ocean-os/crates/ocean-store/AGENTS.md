@@ -76,6 +76,8 @@ Also the copies of all of Ocean's data (`src/snapshot.rs`).
   runs, and plans the wake for one that has ended under an Ocean without wakes. `told` is 1
   from the moment when the chat hears that the job goes on until its wake is planned, so
   that this happens once. A number is never given out twice.
+  `wait` is set for a job without a command; an older Ocean finds no runner for it and
+  calls it lost.
 - `src/wakes.rs` plans when Ocean wakes a chat for a result that it is owed
   (`reply_after_ms`), counts the tries, and keeps when somebody last stopped a chat
   (`stopped_chats`, written by `stop` in its transaction). A result stays `owed` until a

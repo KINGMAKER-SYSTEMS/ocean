@@ -2,6 +2,7 @@ use super::query_flag_truthy;
 use axum::{extract::Query, http::StatusCode, Json};
 use ocean_core::private_files::is_private_path;
 use ocean_runtime::private_files::PrivateFolders;
+use ocean_spawn::folder::{ask, reach, read_about, read_in, NoAnswer};
 use serde_json::json;
 
 /// Expand a leading `~` to `$HOME`. Returns the literal path unchanged when
@@ -153,19 +154,46 @@ pub(super) struct FsDirsQuery {
 /// `PRIVATE_FOLDERS` folder or one of the daemon's own, are left out of
 /// `files[]`, as are hard links to files in the daemon's own.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    read_disk(|| fs_dirs_in(std::env::var("HOME").ok().as_deref(), &own_folders(), q)).await
+    let home = std::env::var("HOME").ok();
+    let folder = expand_tilde(q.path.as_deref().unwrap_or("~"));
+    let read = move || fs_dirs_in(home.as_deref(), &own_folders(), q);
+    let read = read_in(std::path::Path::new(&folder), read).await;
+    read.unwrap_or_else(no_answer)
 }
 
-/// Off the async threads: one that waits for a disk that does not answer is lost to the
-/// daemon.
-async fn read_disk(
-    read: impl FnOnce() -> (StatusCode, Json<serde_json::Value>) + Send + 'static,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let read = tokio::task::spawn_blocking(read).await;
-    read.unwrap_or_else(|error| {
-        let error = json!({ "ok": false, "error": error.to_string() });
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(error))
-    })
+/// What a route says about a folder on a disk that does not answer.
+pub(super) fn no_answer(silent: NoAnswer) -> (StatusCode, Json<serde_json::Value>) {
+    let refusal = json!({ "ok": false, "error": silent.to_string() });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(refusal))
+}
+
+/// One entry of a folder, as it is listed.
+enum Entry {
+    /// See [`ocean_agent::git_head_info`].
+    Folder((bool, Option<String>)),
+    /// Its size, or 0 when nobody can tell.
+    File(u64),
+}
+
+impl Entry {
+    /// `None` for what is not listed.
+    fn look_at(
+        path: &std::path::Path,
+        with_files: bool,
+        private_folders: &PrivateFolders,
+    ) -> Option<Self> {
+        if path.is_dir() {
+            return Some(Self::Folder(ocean_agent::git_head_info(path)));
+        }
+        // An entry whose target cannot be resolved is omitted too.
+        let is_listed = with_files
+            && path.is_file()
+            && !is_private_path(path)
+            && !private_folders.refuses(path)
+            && !private_folders.is_own_hard_link(path)
+            && std::fs::canonicalize(path).is_ok_and(|target| !is_private_path(&target));
+        is_listed.then(|| Self::File(path.symlink_metadata().map_or(0, |entry| entry.len())))
+    }
 }
 
 fn fs_dirs_in(
@@ -206,52 +234,46 @@ fn fs_dirs_in(
         })
     };
 
-    let private_folders = PrivateFolders::under(home.map(std::path::Path::new), own);
-    let mut dirs: Vec<serde_json::Value> = Vec::new();
-    let mut files: Vec<serde_json::Value> = Vec::new();
-    match std::fs::read_dir(&target) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy().to_string();
-                let path = entry.path();
-                if path.is_dir() {
-                    // Dot-directories are skipped (existing behavior).
-                    if name_str.starts_with('.') {
-                        continue;
-                    }
-                    let (is_repo, git_branch) = ocean_agent::git_head_info(&path);
-                    dirs.push(json!({
-                        "name": name_str,
-                        "path": path.to_string_lossy().to_string(),
-                        "is_repo": is_repo,
-                        "git_branch": git_branch,
-                    }));
-                } else if include_files && path.is_file() {
-                    // An entry whose target cannot be resolved is omitted too.
-                    if is_private_path(&path)
-                        || private_folders.refuses(&path)
-                        || private_folders.is_own_hard_link(&path)
-                        || std::fs::canonicalize(&path).map_or(true, |t| is_private_path(&t))
-                    {
-                        continue;
-                    }
-                    // Regular files — dotfiles INCLUDED; the workspace tree
-                    // filters client-side. `size` falls back to 0 if stat fails.
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    files.push(json!({
-                        "name": name_str,
-                        "path": path.to_string_lossy().to_string(),
-                        "size": size,
-                    }));
-                }
-            }
-        }
+    let entries = match std::fs::read_dir(&target) {
+        Ok(entries) => entries,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"ok": false, "error": format!("cannot read directory: {e}")})),
             );
+        }
+    };
+    let entries: Vec<_> = entries.flatten().collect();
+    let private_folders = PrivateFolders::under(home.map(std::path::Path::new), own);
+    // Another disk can begin at each of them.
+    let paths = entries.iter().map(|entry| entry.path()).collect();
+    let mut found = ask(paths, move |path| {
+        Entry::look_at(path, include_files, &private_folders)
+    });
+    let mut dirs: Vec<serde_json::Value> = Vec::new();
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let is_dir = || entry.file_type().is_ok_and(|kind| kind.is_dir());
+        // A folder whose disk does not answer is there, and whoever opens it hears why.
+        let silent = || is_dir().then_some(Entry::Folder((false, None)));
+        let path_text = path.to_string_lossy();
+        match found.remove(&path).unwrap_or_else(silent) {
+            // Dot-directories are skipped (existing behavior).
+            Some(Entry::Folder((is_repo, git_branch))) if !name.starts_with('.') => {
+                dirs.push(json!({
+                    "name": name,
+                    "path": path_text,
+                    "is_repo": is_repo,
+                    "git_branch": git_branch,
+                }));
+            }
+            // Regular files — dotfiles INCLUDED; the workspace tree filters client-side.
+            Some(Entry::File(size)) => {
+                files.push(json!({ "name": name, "path": path_text, "size": size }));
+            }
+            _ => {}
         }
     }
 
@@ -309,14 +331,18 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// daemon's own, present or not, or a hard link to a file in the daemon's own)
 /// or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    read_disk(move || {
-        fs_file_in(
-            std::env::var("HOME").ok().as_deref(),
-            &own_folders(),
-            &q.path,
-        )
+    let home = std::env::var("HOME").ok();
+    let file = std::path::PathBuf::from(expand_tilde(&q.path));
+    let read = async {
+        reach(&file).await?;
+        let folder = file.parent().unwrap_or(&file);
+        let read = move || fs_file_in(home.as_deref(), &own_folders(), &q.path);
+        read_about(folder, &file, read).await
+    };
+    read.await.unwrap_or_else(|silent| {
+        let refusal = fs_file_error_body(&silent.to_string());
+        (StatusCode::SERVICE_UNAVAILABLE, Json(refusal))
     })
-    .await
 }
 
 fn fs_file_in(
@@ -583,6 +609,32 @@ mod tests {
 
     fn refusal() -> (u16, serde_json::Value) {
         (403, fs_file_error_body("access denied: file is private"))
+    }
+
+    /// Whoever opens it hears why nothing is known of it.
+    #[test]
+    fn a_folder_on_a_dead_disk_is_listed_beside_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["dead-listed/.git", "healthy/.git"] {
+            let folder = home.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+        let _disk = ocean_agent::dead_disk::DeadDisk::with("/dead-listed");
+        let query = FsDirsQuery {
+            path: None,
+            files: None,
+        };
+        let (_, Json(body)) = fs_dirs_in(home.path().to_str(), &default_own(home.path()), query);
+        let listed = body["dirs"].as_array().unwrap().iter();
+        let listed: Vec<_> = listed
+            .map(|dir| (&dir["name"], &dir["git_branch"]))
+            .collect();
+        let (dead, healthy, main) = (json!("dead-listed"), json!("healthy"), json!("main"));
+        assert_eq!(
+            listed,
+            [(&dead, &serde_json::Value::Null), (&healthy, &main)]
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -341,6 +342,12 @@ pub trait AgentTool: Send + Sync + Any {
     /// The same for one call, for a tool whose arguments decide it.
     fn writes_files_for(&self, _args: &Value) -> bool {
         self.writes_files()
+    }
+    /// The folder of this computer in which a call works, and then the files and folders that
+    /// it names. The loop asks their disks first, and one that does not answer ends the call
+    /// with a word on it.
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        Vec::new()
     }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
@@ -692,11 +699,12 @@ impl RetryScope {
     }
 }
 
-/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first are
-/// about a local model.
+/// What a turn is waiting on, for [`AgentEvent::ProviderWaiting`]. All but the first and
+/// the last are about a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitPhase {
-    /// The disk with the folder of the turn does not answer.
+    /// The disk with the folder of the turn does not answer. [`Self::Over`] follows when it
+    /// does.
     Folder,
     /// Loading an idle model, before the request can be fitted to its window.
     Load,
@@ -704,6 +712,8 @@ pub enum WaitPhase {
     Gate,
     /// Admitted and sent, waiting for the model's first token.
     FirstToken,
+    /// Nothing any more, although the model has not said anything yet.
+    Over,
 }
 
 impl WaitPhase {
@@ -713,6 +723,7 @@ impl WaitPhase {
             Self::Load => "load",
             Self::Gate => "gate",
             Self::FirstToken => "first_token",
+            Self::Over => "over",
         }
     }
 }

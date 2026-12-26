@@ -970,6 +970,24 @@ async fn a_refusal_says_why_and_names_the_limit() {
         .contains("8 tasks of this session"));
 }
 
+/// The disk of a folder can go to sleep while the model thinks.
+#[tokio::test]
+async fn a_helper_gets_a_folder_whose_disk_has_to_wake_up() {
+    let fixture = Fixture::new().await;
+    let part = fixture.dir.path().canonicalize().unwrap();
+    let part = part.join("waking-part");
+    std::fs::create_dir(&part).unwrap();
+    let task = with(
+        json!({ "agent": "reader", "text": "work" }),
+        json!({ "cwd": "waking-part" }),
+    );
+    fixture.sends(vec![(SEND, task)], |_| Answer::Says("done"));
+    let _disk = DeadDisk::waking("/waking-part", Duration::from_secs(5));
+    fixture.say(json!({})).await;
+    let saved = fixture.saved(fixture.chat);
+    assert_eq!(fixture.tasks().await.len(), 1, "{saved}");
+}
+
 /// It goes on in the same session, with no more tools than before.
 #[tokio::test]
 async fn a_helper_gets_another_task_from_its_own_sender_only() {

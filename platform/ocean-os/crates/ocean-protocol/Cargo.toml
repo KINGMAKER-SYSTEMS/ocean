@@ -17,6 +17,7 @@ tempfile = "3"
 libc.workspace = true
 ocean-core.workspace = true
 ocean-providers = { path = "../ocean-providers" }
+ocean-spawn = { path = "../ocean-spawn" }
 async-stream = "0.3"
 async-trait.workspace = true
 base64.workspace = true
@@ -40,4 +41,5 @@ name = "types_smoke"
 path = "tests/types_smoke.rs"
 
 [dev-dependencies]
+ocean-spawn = { path = "../ocean-spawn", features = ["test-observe"] }
 tokio = { workspace = true, features = ["test-util"] }

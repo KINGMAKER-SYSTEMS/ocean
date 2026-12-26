@@ -428,3 +428,28 @@ async fn a_silent_turn_is_noticed_while_it_runs() {
     };
     assert_eq!(told[0]["notification_type"], "silent");
 }
+
+/// Every turn needs the hooks. While one asks the disk of a trusted project, the others do
+/// not wait behind it.
+#[tokio::test]
+async fn nobody_waits_behind_a_turn_that_asks_a_dead_disk() {
+    let fixture = Fixture::new();
+    let root = fixture.0.path().canonicalize().unwrap().join("dead-hooks");
+    std::fs::create_dir(&root).unwrap();
+    let runtime = fixture.runtime();
+    fixture.settings(&format!(
+        "{}[[project_compatibility]]\nroot = {root:?}\nsources = [\"codex\"]\n",
+        fixture.hook("TurnEnd")
+    ));
+    let disk = crate::dead_disk::DeadDisk::with("/dead-hooks");
+    let hooks = runtime.turn_hooks.clone();
+    let turn = tokio::spawn(async move { hooks.for_turn().await });
+    while disk.looks().0 == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let begun = std::time::Instant::now();
+    assert_eq!(runtime.turn_hooks.problems(), []);
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert!(!turn.is_finished());
+    turn.await.unwrap().unwrap();
+}

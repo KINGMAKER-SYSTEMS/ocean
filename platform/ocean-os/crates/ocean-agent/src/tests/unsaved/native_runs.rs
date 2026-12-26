@@ -313,3 +313,17 @@ async fn a_run_without_a_step_or_a_word_leaves_no_answer() {
     assert!(!chat.say("go").await.ok);
     assert_eq!(chat.shown(), [row("user", "go")]);
 }
+
+/// The hook has to check every tool, and the program runs tools that Ocean does not see.
+#[tokio::test]
+async fn no_model_gets_a_message_that_a_hook_kept_from_the_program() {
+    let chat = Chat::new(Vec::new());
+    chat.settings("[[hooks.PreToolUse]]\ncommand = 'true'\non_failure = 'block'\n");
+    let works = chat.runtime.snapshot();
+    goes_native(&chat);
+    let refused = chat.say("one").await;
+    assert_eq!(refused.stop_reason, "hook_blocked");
+    *chat.runtime.state.write().unwrap() = works;
+    assert!(chat.say("two").await.ok);
+    assert_eq!(chat.asked().0, ["user"]);
+}

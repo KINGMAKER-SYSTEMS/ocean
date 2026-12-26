@@ -1973,7 +1973,8 @@ impl DaemonClient {
         self.ask("/status", request, "").await
     }
 
-    /// `GET /v1/jobs`: the commands that a chat runs or had in the background.
+    /// `GET /v1/jobs`: the commands that a chat runs or had in the background, and what
+    /// it waits for.
     pub async fn jobs(&self, session_id: AgentSessionId) -> Result<Vec<Job>, String> {
         let request = self
             .http
@@ -2502,7 +2503,7 @@ fn ok_or_payload_error(payload: &serde_json::Value) -> Result<(), String> {
     }
 }
 
-/// One command from `GET /v1/jobs`, for the `/jobs` panel.
+/// One command or wait from `GET /v1/jobs`, for the `/jobs` panel.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Job {
     pub job: i64,
@@ -2513,6 +2514,13 @@ pub struct Job {
     pub background: bool,
     pub started_ms: i64,
     pub finished_ms: Option<i64>,
+    /// Set when it is no command: the chat waits for something.
+    pub wait: Option<JobWait>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct JobWait {
+    pub until_ms: i64,
 }
 
 /// One language server from `GET /v1/lsp`, for the `/lsp` panel.

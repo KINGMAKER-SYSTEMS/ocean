@@ -31,10 +31,10 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use ocean_runtime::{capability::SharedTool, AgentTool, AgentToolResult, Concurrency};
+use ocean_spawn::folder::{reach, read_about};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,8 +48,8 @@ pub const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Enough room for the largest UTF-8 scalar, ensuring forward progress.
 pub const MIN_READ_CHUNK_BYTES: usize = 4;
 pub const MAX_READ_CHUNK_BYTES: usize = 512 * 1024;
-/// Decision 8: bounded file operation deadline.
-pub const OPERATION_DEADLINE: Duration = Duration::from_secs(30);
+/// The disk of the folder said nothing. No operation waits longer than [`read_about`] does.
+pub const FOLDER_DOES_NOT_ANSWER: &str = "folder_does_not_answer";
 const MAX_ENTRY_NAME_CHARS: usize = 255;
 
 /// Admission evidence for the resource handle. Identical to the history
@@ -502,6 +502,21 @@ fn path_digest(relative: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Do `work` on what a relative path names, which may be a link to another disk.
+async fn read_below<T: Send + 'static>(
+    root: PathBuf,
+    relative: String,
+    work: impl FnOnce(&Path, &str) -> Result<T, IoFailure> + Send + 'static,
+) -> Result<T, IoFailure> {
+    let named = root.join(normalized_relative(&relative));
+    let read = async {
+        reach(&named).await?;
+        let at = root.clone();
+        read_about(&root, &named, move || work(&at, &relative)).await
+    };
+    read.await.unwrap_or(Err((FOLDER_DOES_NOT_ANSWER, None)))
+}
+
 // ── Tools ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -608,18 +623,7 @@ impl AgentTool for RoomListTool {
             }
         };
         fact.grant_generation = Some(resolved.grant_generation);
-        let root = resolved.local_root.clone();
-        let relative = args.path.clone();
-        let listing = tokio::time::timeout(
-            OPERATION_DEADLINE,
-            tokio::task::spawn_blocking(move || list_dir(&root, &relative)),
-        )
-        .await;
-        let outcome = match listing {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(("list_failed", None)),
-            Err(_) => Err(("deadline_exceeded", None)),
-        };
+        let outcome = read_below(resolved.local_root, args.path.clone(), list_dir).await;
         match outcome {
             Ok((entries, truncated)) => {
                 fact.entries = entries.len() as u64;
@@ -786,19 +790,9 @@ impl AgentTool for RoomReadTool {
             }
         };
         fact.grant_generation = Some(resolved.grant_generation);
-        let root = resolved.local_root.clone();
-        let relative = args.path.clone();
         let offset = args.offset.unwrap_or(0);
-        let read = tokio::time::timeout(
-            OPERATION_DEADLINE,
-            tokio::task::spawn_blocking(move || read_chunk(&root, &relative, offset, max_bytes)),
-        )
-        .await;
-        let outcome = match read {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(("read_failed", None)),
-            Err(_) => Err(("deadline_exceeded", None)),
-        };
+        let read = move |root: &Path, path: &str| read_chunk(root, path, offset, max_bytes);
+        let outcome = read_below(resolved.local_root, args.path.clone(), read).await;
         match outcome {
             Ok(chunk) => {
                 fact.bytes = chunk.bytes.len() as u64;
