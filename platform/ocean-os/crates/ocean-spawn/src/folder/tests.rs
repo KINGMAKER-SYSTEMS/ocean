@@ -151,6 +151,26 @@ fn files_in_one_silent_folder_cost_one_thread() {
     assert_eq!(disk.looks().0, 1);
 }
 
+/// A disk that wakes up says more to whoever has the patience, also when somebody without it
+/// has just given up.
+#[test]
+fn who_waits_longer_is_not_refused_because_somebody_gave_up() {
+    let (_root, folder) = folder("spawn-waking");
+    let file = folder.join("file");
+    let _disk = DeadDisk::waking("/spawn-waking", Duration::from_secs(5));
+    assert_eq!(ask_one(&folder, |_| 7), Err(NoAnswer));
+    let begun = time::Instant::now();
+    assert_eq!(ask_one(&folder, |_| 7), Err(NoAnswer), "at once");
+    assert_eq!(ask_about_file(file.clone(), |_| 7), Err(NoAnswer), "too");
+    assert!(
+        begun.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        begun.elapsed()
+    );
+    let found = ask_about_files(vec![file.clone()], |_| 7);
+    assert_eq!(found, HashMap::from([(file, 7)]));
+}
+
 /// The attributes of a folder can come from memory while its disk is gone.
 #[cfg(target_os = "linux")]
 #[test]

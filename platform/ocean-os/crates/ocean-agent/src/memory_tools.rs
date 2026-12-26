@@ -313,7 +313,7 @@ impl MemoryToolContext {
     /// store is free: all chats use it, and the disk of this one may not answer.
     pub(crate) fn find(&self, query: &NoteQuery<'_>, now: i64) -> Result<Vec<FoundNote>, String> {
         let found = self.lock()?.find_notes(&self.reach, query, now);
-        let found = Arc::new(found.map_err(memory_error)?);
+        let found = found.map_err(memory_error)?;
         let gone = self.chat.gone(&found);
         let taken = self.lock()?.take_notes(&found, &gone, now);
         taken.map_err(memory_error)

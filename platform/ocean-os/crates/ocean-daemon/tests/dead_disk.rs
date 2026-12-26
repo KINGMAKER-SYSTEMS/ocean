@@ -35,6 +35,8 @@ const IN_TIME: Duration = Duration::from_secs(20);
 const AT_ONCE: Duration = Duration::from_secs(5);
 /// How each turn ends. In one folder a link leads there, to the other disk.
 const CLAIM: &str = "The first rule is in data/AGENTS.md:1.";
+/// A saved note that names the same file.
+const NOTE: &str = "The parser rules are in data/AGENTS.md";
 
 /// A folder that shows another one through a program, which is stopped to make the disk
 /// silent.
@@ -105,6 +107,8 @@ struct Model {
     asked: Mutex<usize>,
     /// By the call.
     heard: Mutex<BTreeMap<String, String>>,
+    /// So many requests had the note.
+    noted: Mutex<usize>,
 }
 
 fn text(message: &Value) -> String {
@@ -120,6 +124,8 @@ fn text(message: &Value) -> String {
 async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> impl IntoResponse {
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
+    let has_note = messages.iter().any(|message| text(message).contains(NOTE));
+    *model.noted.lock().unwrap() += usize::from(has_note);
     let asks = messages.iter().filter(|message| message["role"] == "user");
     let task = asks.map(text).find_map(|text| {
         let (_, task) = text.split_once("CALL ")?;
@@ -312,7 +318,10 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     fs::write(root.join("agents/helper/agent.toml"), "").unwrap();
     let work = root.join("dead/work");
     // The settings of every turn name it, also those of a turn that works elsewhere.
-    let trust = format!("[[project_compatibility]]\nroot = {work:?}\nsources = [\"claude\"]\n");
+    let trust = [work, root.join("linked")].map(|root| {
+        format!("[[project_compatibility]]\nroot = {root:?}\nsources = [\"claude\"]\n")
+    });
+    let trust = trust.concat();
     fs::write(root.join("config/ocean.toml"), trust).unwrap();
     let Some(disk) = Disk::mount(&root.join("real"), &root.join("dead")).await else {
         return;
@@ -323,6 +332,7 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
         may_answer,
         asked: Mutex::default(),
         heard: Mutex::default(),
+        noted: Mutex::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -410,6 +420,8 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let handover = handover["handoff"]["path"].as_str().unwrap();
     let claims = |path: &str| fs::read_to_string(path).unwrap().matches(CLAIM).count();
     assert_eq!(claims(handover), 2, "the answer, and what is checked");
+    let note = json!({"text": NOTE, "cwd": lab.at("linked")});
+    lab.made("/v1/memory", note).await;
     tell.send_replace(false);
     *model.asked.lock().unwrap() = 0;
 
@@ -583,9 +595,18 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     let wrong: Vec<_> = wrong.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
 
+    // A new chat there gets the note that names the link.
+    let asks = lab.turn("linked", "Where are the parser rules?").await;
+    lab.completes(&asks, IN_TIME).await;
+    assert!(*model.noted.lock().unwrap() > 0);
+
     // What hung on a link takes nothing away from the folder that it is in.
+    let more = json!({"text": "Deploys take an hour.", "cwd": lab.at("linked")});
+    let commands = format!("/v1/agent/project-commands?cwd={}", lab.at("linked"));
     let look_here = json!({"agent_member_id": "helper", "path": "AGENTS.md"});
     let beside_the_link = [
+        ("POST", "/v1/memory".into(), &more, "saved"),
+        ("GET", commands, &none, "hello"),
         (
             "GET",
             format!("/v1/fs/file?path={}/AGENTS.md", lab.at("linked")),

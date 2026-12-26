@@ -60,8 +60,8 @@ impl std::error::Error for NoAnswer {}
 struct Question {
     folder: PathBuf,
     begun: Instant,
-    /// Somebody has given up waiting for it.
-    hangs: bool,
+    /// Somebody has waited so long for it and given up.
+    given_up: Option<Duration>,
     kind: Kind,
 }
 
@@ -109,7 +109,7 @@ impl Open {
         let question = Question {
             folder: folder.to_owned(),
             begun: Instant::now(),
-            hangs: false,
+            given_up: None,
             kind,
         };
         self.questions.insert(self.last, question);
@@ -132,11 +132,21 @@ impl Open {
         (!hangs).then(|| self.add(folder, Kind::Reading(work)))
     }
 
-    fn give_up(&mut self, folder: &Path) {
-        for question in self.about(folder).filter(|question| !question.hangs) {
-            question.hangs = true;
-            tracing::warn!(folder = %folder.display(), "{NoAnswer}");
+    fn give_up(&mut self, folder: &Path, after: Duration) {
+        for question in self.about(folder) {
+            if question.given_up.is_none() {
+                tracing::warn!(folder = %folder.display(), "{NoAnswer}");
+            }
+            question.given_up = question.given_up.max(Some(after));
         }
+    }
+
+    /// Whether somebody who would wait for `patience` need not even begin.
+    fn hangs(&mut self, folder: &Path, patience: Duration) -> bool {
+        self.about(folder).any(|question| {
+            let is_past = |after| after >= patience || question.begun.elapsed() >= patience;
+            !matches!(question.kind, Kind::Reading(_)) && question.given_up.is_some_and(is_past)
+        })
     }
 }
 
@@ -157,7 +167,7 @@ pub async fn look_in_time(folder: &Path) -> Result<Option<PathBuf>, NoAnswer> {
     let (begun, look) = look(folder);
     let answer = timeout_at(begun + PATIENCE, heard(look)).await;
     answer.ok().flatten().ok_or_else(|| {
-        open().give_up(folder);
+        open().give_up(folder, PATIENCE);
         NoAnswer
     })
 }
@@ -281,9 +291,8 @@ where
     T: Send + 'static,
 {
     {
-        let hangs = |it: &mut Question| it.hangs && !matches!(it.kind, Kind::Reading(_));
         let mut open = open();
-        folders.retain(|folder| !open.about(folder.as_ref()).any(hangs));
+        folders.retain(|folder| !open.hangs(folder.as_ref(), patience));
     }
     let hear = || hear_all(patience, folders, Arc::new(question));
     let runtime = Handle::try_current().map(|runtime| runtime.runtime_flavor());
@@ -335,7 +344,7 @@ where
     // Nobody asks for these any more, should a thread come back.
     lock(&waiting).clear();
     for folder in unheard {
-        open().give_up(folder.as_ref());
+        open().give_up(folder.as_ref(), patience);
     }
     found
 }
@@ -344,15 +353,32 @@ where
 /// stay for good. The folders around them come first, so that all files in one that does
 /// not answer cost a single thread.
 pub fn ask_about_files<T: Send + 'static>(
+    files: Vec<PathBuf>,
+    question: impl Fn(&Path) -> T + Send + Sync + 'static,
+) -> HashMap<PathBuf, T> {
+    ask_for_files(PATIENCE, files, question)
+}
+
+/// The same about one file, for somebody who goes on without it as soon as [`ask`] does.
+pub fn ask_about_file<T: Send + 'static>(
+    file: PathBuf,
+    question: impl Fn(&Path) -> T + Send + Sync + 'static,
+) -> Result<T, NoAnswer> {
+    let found = ask_for_files(SHORT_PATIENCE, vec![file], question);
+    found.into_values().next().ok_or(NoAnswer)
+}
+
+fn ask_for_files<T: Send + 'static>(
+    patience: Duration,
     mut files: Vec<PathBuf>,
     question: impl Fn(&Path) -> T + Send + Sync + 'static,
 ) -> HashMap<PathBuf, T> {
     let folders: HashSet<&Path> = files.iter().filter_map(|file| file.parent()).collect();
     let folders = folders.into_iter().map(Path::to_owned).collect();
-    let heard = ask_for(PATIENCE, folders, |folder: &PathBuf| reach_the_disk(folder));
+    let heard = ask_for(patience, folders, |folder: &PathBuf| reach_the_disk(folder));
     let is_heard = |file: &PathBuf| file.parent().is_none_or(|at| heard.contains_key(at));
     files.retain(is_heard);
-    ask_for(PATIENCE, files, move |file: &PathBuf| question(file))
+    ask_for(patience, files, move |file: &PathBuf| question(file))
 }
 
 /// [`ask`] about one folder.
