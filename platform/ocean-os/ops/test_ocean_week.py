@@ -196,6 +196,17 @@ class OceanTest(Fixture):
                    'finished_ms': noon + 7_000})
         self.assertEqual(self.day()['typed']['ocean'], 2)
 
+    def test_what_the_owner_types_after_a_restart_that_waited_is_typed(self):
+        noon = at(MONDAY)
+        # A request that was not saved before is quoted in full, and is the owner's too.
+        for name, rest in (('excerpt', 'The request began so:'), ('full', ocean_week.IN_FULL)):
+            chat = self.chat('tui', said(f'[TUI] {WORDS}', noon),
+                             said(f'[TUI] {ocean_week.CONTINUED}\n{rest}\n{WORDS}', noon + 5_000),
+                             said(WORDS, noon + 6_000), name=name)
+            self.sent({'from_label': 'ocean-daemon-restart', 'to_session': chat, 'started_ms': noon + 4_000,
+                       'finished_ms': noon + 7_000})
+        self.assertEqual(self.day()['typed']['ocean'], 2 + 3)
+
     def test_a_chat_that_a_restart_renamed_is_the_owners(self):
         noon = at(MONDAY)
         messages = [said(f'[TUI] {WORDS}', noon), said(f'[?] {WORDS}', noon)]
