@@ -1427,15 +1427,17 @@ nothing, and you can remove the one there. A turn that you start in such a folde
 with its hooks, until the disk answers, and you can stop it meanwhile. A disk may need a few
 seconds to wake up. After ten, the terminal and the web app say that it does not answer, and
 after ten minutes the turn counts as silent, for the
-[`Notification` hooks](HOOKS.md#events) and in `GET /v1/running`.
+[`Notification` hooks](HOOKS.md#events) and in `GET /v1/running`. An editor says so once, and
+`ocean prompt` says nothing.
 An agent of a room does not wait for more than these ten seconds: the room is told that its
 agent cannot work because the disk with its folder does not answer. Ask it again once the
 disk does; a schedule tries again at its next time. Nor can such a folder be given to a room.
-A tool of a running turn that would work there ends with
+A tool of a running turn that would work there, or names a file there, ends with
 `the disk with this folder does not answer`, and the model reads that. So does everything
 else that asks about such a folder, such as the changes of a chat, its rules, the folder
 picker and a new project: the first one after ten seconds, the others at once. Ocean itself
-starts, works in other folders and stops as always. Its log names the folder.
+starts, works in other folders and stops as always. Its log names the folder. Only a shell
+command that names a file there runs until its time limit.
 When the disk stops answering during a turn, its agent still finds notes, but none says
 that a file is gone, and a note or a lesson that is saved then does not remember its
 files. If you register or remove a project meanwhile, its chats may not keep the notes
