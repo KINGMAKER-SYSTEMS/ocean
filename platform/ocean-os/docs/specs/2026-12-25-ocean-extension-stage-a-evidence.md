@@ -68,7 +68,7 @@ Rows with several rules name the test of each part.
 | a secret is in no file, answer or log | `startup::a_secret_reaches_its_service_and_no_file_or_log_of_the_daemon`, `writer::acceptance::an_interrupted_change_leaves_no_secret_in_a_file`, `service::spawned_secret_target_is_exact_and_sentinel_never_reaches_status_surfaces` |
 | no process is left, and no foreign one is hit | `service::abrupt_leader_exit_cleans_surviving_grandchild_before_reap`, `service::three_missed_pongs_trigger_ping_timeout_and_full_cleanup`, `service::reaped_real_leader_and_simulated_reused_pgid_issue_no_signal_syscall`; the acceptance tests of `mutation` for a disable, a crash, an open circuit and the end of the daemon |
 | folders of the service | `service::assigned_roots_reject_symlink_replacement`, `service::temp_cleanup_is_descriptor_relative_and_refuses_a_replacement_generation` |
-| Windows | `mutation::a_platform_without_a_writer_refuses_whoever_may_ask`, and the read-only Windows harness in `tests/windows-portability` |
+| Windows | `mutation::a_platform_without_a_writer_refuses_whoever_may_ask`, and `cargo check -p ocean-daemon --target x86_64-pc-windows-gnu` |
 | **19.4** the reader | the tests of `reader`, with `reader::acceptance` for grants out of order or without authority, files over their limit and hard links |
 | revisions and the lock | `writer::acceptance::a_change_for_another_revision_writes_nothing`, `writer::a3a_expected_revision_and_exclusive_lock_serialize_writers`, `writer::a3a_readers_never_observe_a_mixed_generation_during_commits` |
 | four copies at once hold up nobody | `writer::a3a_acquisition_runs_outside_the_state_lock_with_four_permits`, `mutation::a_held_install_leaves_reads_and_the_other_permits_free` |

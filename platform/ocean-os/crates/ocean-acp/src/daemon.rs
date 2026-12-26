@@ -74,6 +74,14 @@ impl DaemonClient {
         &self.base_url
     }
 
+    pub fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.get(format!("{}{path}", self.base_url))
+    }
+
+    pub fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.post(format!("{}{path}", self.base_url))
+    }
+
     /// Fetch the daemon's model roster + currently selected model.
     /// Mirrors `GET /v1/models` — the same endpoint the TUI/surfaces read.
     pub async fn list_models(&self) -> Result<ModelsResponse> {

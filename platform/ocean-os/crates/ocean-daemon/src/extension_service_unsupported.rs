@@ -19,7 +19,6 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-#[cfg(not(feature = "registry-portability-check"))]
 use super::extension_lifecycle::LifecycleDispatcher;
 use super::extension_registry::{
     read_unsupported_service_activations, UnsupportedServiceActivation,
@@ -64,7 +63,6 @@ pub(crate) struct RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    #[cfg(any(test, not(feature = "registry-portability-check")))]
     pub(crate) fn package_id(&self) -> &str {
         &self.package_id
     }
@@ -138,12 +136,10 @@ impl ExtensionSupervisor {
         })
     }
 
-    #[cfg(not(feature = "registry-portability-check"))]
     pub(crate) fn new_with_lifecycle(_lifecycle: Arc<LifecycleDispatcher>) -> Arc<Self> {
         Self::new()
     }
 
-    #[cfg(not(feature = "registry-portability-check"))]
     pub(crate) async fn update_project_snapshot(&self, projects: HashSet<Uuid>) -> Result<(), ()> {
         let config_dir = self
             .config_dir

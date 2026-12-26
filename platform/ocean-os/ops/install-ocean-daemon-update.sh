@@ -38,8 +38,8 @@ fi
 mkdir -p "$STATE_DIR"
 # A run of the updater holds this lock while it switches versions, so the job is
 # never unloaded in the middle of that.
-mkdir "$LOCK" || fail 75 'Another install owns the shared lock.'
-trap 'rmdir "$LOCK"' EXIT
+take_lock "$LOCK" || fail 75 'Another install owns the shared lock.'
+trap 'release_lock "$LOCK"' EXIT
 
 if [[ "$SERVICE_MANAGER" == systemd ]]; then
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -103,7 +103,7 @@ finish() {
     fi
   fi
   [[ "$restored" == 0 || -z "$STAGE" ]] || rm -rf "$STAGE"
-  rmdir "$LOCK"
+  release_lock "$LOCK"
   exit "$status"
 }
 trap finish EXIT

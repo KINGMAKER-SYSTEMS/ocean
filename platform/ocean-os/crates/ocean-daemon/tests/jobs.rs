@@ -334,6 +334,13 @@ async fn a_message_is_read_while_a_command_runs_and_stop_comes_in_two_steps() {
     })
     .await;
     assert!(is_alive(&first), "the job is not the turn's any more");
+    let running = format!("/v1/jobs?session_id={chat}&running=true");
+    let jobs = daemon.get(&running).await.unwrap();
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1, "{jobs}");
+    assert_eq!(jobs["jobs"][0]["background"], true);
+    let other = "7c1d2f9e-1111-4222-8333-944445555666";
+    let jobs = format!("/v1/jobs?session_id={other}&running=true");
+    assert_eq!(daemon.get(&jobs).await.unwrap()["jobs"], json!([]));
     let chat = json!({ "session_id": chat });
     let stopped = send(&daemon, "/v1/messages/cancel", chat).await;
     assert_eq!(stopped["messages"].as_array().unwrap().len(), 1);
@@ -341,6 +348,12 @@ async fn a_message_is_read_while_a_command_runs_and_stop_comes_in_two_steps() {
         (!is_alive(&first)).then_some(())
     })
     .await;
+    wait_for("a list without the job", async || {
+        (daemon.get(&running).await?["jobs"] == json!([])).then_some(())
+    })
+    .await;
+    let all = daemon.get("/v1/jobs").await.unwrap();
+    assert_ne!(all["jobs"], json!([]));
 }
 
 /// A chat that waits for a command goes on by itself when that has ended, also when

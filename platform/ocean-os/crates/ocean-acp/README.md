@@ -28,6 +28,7 @@ Ocean is an ACP *agent/server*.
 | `session/list` | Lists daemon-owned sessions with optional `cwd` filtering and cursor pagination |
 | `session/set_mode` | Pins an Ocean model to that ACP session and sends it as a per-turn override, without mutating the daemon's global model |
 | `session/prompt` | Submits `POST /v1/agent/turns`, pumps SSE to `session/update`, bridges permission requests, and returns the mapped `stopReason` |
+| `available_commands_update` | Offers `/jobs`, which lists the commands of the chat that go on in the background, and `/jobs stop <number>`. The daemon answers both without a turn |
 | `session/cancel` | Cancels the active daemon turn through `POST /v1/requests/{turn_id}/cancel` |
 
 Ocean also accepts an optional per-prompt reasoning override in
@@ -92,7 +93,7 @@ start it):
   "agent_servers": {
     "Ocean": {
       "type": "custom",
-      "command": "/Users/risingtidesdev/dev/ocean-os/target/release/ocean-acp",
+      "command": "/path/to/ocean/platform/ocean-os/target/release/ocean-acp",
       "args": [],
       "env": {}
     }
@@ -122,7 +123,7 @@ To point Zed at a daemon on another host/port:
   "agent_servers": {
     "Ocean": {
       "type": "custom",
-      "command": "/Users/risingtidesdev/dev/ocean-os/target/release/ocean-acp",
+      "command": "/path/to/ocean/platform/ocean-os/target/release/ocean-acp",
       "args": ["--daemon-url", "http://127.0.0.1:4780"],
       "env": { "OCEAN_ACP_LOG": "info" }
     }

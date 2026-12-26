@@ -1976,6 +1976,37 @@
   margin: 0;
 }
 
+.coding-plans__naming {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* A backup stands below its main login, without a dot of its own. */
+.coding-plans__backup {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.coding-plans__backup-name {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: inherit;
+}
+
+.coding-plans__backup-name:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
 .coding-plans__link {
   display: inline-grid;
   place-items: center;

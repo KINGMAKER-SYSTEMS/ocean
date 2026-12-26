@@ -5,6 +5,7 @@ use axum::{
     extract::State,
     http::{Request, StatusCode},
 };
+use ocean_agent::dead_disk::DeadDisk;
 use ocean_agent_sdk::AgentTurnStatus;
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, StopReason,
@@ -902,6 +903,7 @@ async fn a_refusal_says_why_and_names_the_limit() {
     fixture.agent("writer", "tools = ['write']\n");
     fixture.agent("native", "model = 'grok/grok-4.7'\ntools = ['read']\n");
     let outside = tempfile::tempdir().unwrap();
+    let _disk = DeadDisk::with("/silent-helper");
     let stranger = SessionId::new_v4();
     let args = |fields: Value| with(json!({ "agent": "reader", "text": "work" }), fields);
     for (args, reason) in [
@@ -930,6 +932,14 @@ async fn a_refusal_says_why_and_names_the_limit() {
             "must be a folder inside",
         ),
         (args(json!({ "cwd": ".." })), "must be a folder inside"),
+        (
+            args(json!({ "cwd": "nowhere" })),
+            "does not find this folder",
+        ),
+        (
+            args(json!({ "cwd": "silent-helper" })),
+            "the disk with this folder does not answer",
+        ),
         (
             args(json!({ "session_id": stranger })),
             "this session has no helper",

@@ -17,6 +17,9 @@
 //! - `DELETE /v1/auth/providers/{provider}/login/{attempt_id}`
 //! - `POST   /v1/auth/providers/{provider}/logout`
 //!
+//! Login and logout may name a backup login with `?account={name}`. No other query is
+//! passed on.
+//!
 //! The upstream request is built fresh, so the browser's Cookie, Origin and
 //! Referer never reach the daemon — it refuses a request that carries them,
 //! by rule.
@@ -60,6 +63,17 @@ pub(crate) fn allowed(method: &Method, path: &str) -> bool {
     }
 }
 
+/// What goes behind the path: the name of a backup login, or nothing. `None` refuses a
+/// query that is neither.
+fn account_query(method: &Method, query: Option<&str>) -> Option<String> {
+    let Some(query) = query else {
+        return Some(String::new());
+    };
+    let name = query.strip_prefix("account=")?;
+    let is_taken = method == Method::POST && is_segment(name);
+    is_taken.then(|| format!("?account={name}"))
+}
+
 fn json_error(status: StatusCode, code: &'static str) -> Response {
     (
         status,
@@ -77,6 +91,9 @@ pub(crate) async fn forward(state: &AppState, req: Request) -> Response {
     if has_dot_segment(&path) || !allowed(&method, &path) {
         return json_error(StatusCode::NOT_FOUND, "unknown_route");
     }
+    let Some(account) = account_query(&method, req.uri().query()) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_account");
+    };
     let key = match owner_operator_key(state) {
         Ok(key) => key,
         Err(_) => {
@@ -93,7 +110,7 @@ pub(crate) async fn forward(state: &AppState, req: Request) -> Response {
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     }
 
-    let url = format!("{}{path}", state.daemon_url.trim_end_matches('/'));
+    let url = format!("{}{path}{account}", state.daemon_url.trim_end_matches('/'));
     let mut upstream = state.http_json.request(method, &url);
     if let Some(key) = key {
         upstream = upstream.header("X-Ocean-Operator", key);
@@ -114,7 +131,7 @@ pub(crate) async fn forward(state: &AppState, req: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::{account_query, allowed};
     use axum::http::Method;
 
     #[test]
@@ -140,5 +157,18 @@ mod tests {
         ] {
             assert!(!allowed(&method, path), "{method} {path}");
         }
+    }
+    #[test]
+    fn only_the_name_of_a_backup_goes_along() {
+        let post = |query| account_query(&Method::POST, query);
+        assert_eq!(post(None).as_deref(), Some(""));
+        assert_eq!(
+            post(Some("account=work-2")).as_deref(),
+            Some("?account=work-2")
+        );
+        for query in ["", "account=", "account=a&b=c", "account=a%26b", "x=1"] {
+            assert_eq!(post(Some(query)), None, "{query}");
+        }
+        assert_eq!(account_query(&Method::GET, Some("account=work")), None);
     }
 }

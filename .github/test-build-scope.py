@@ -23,7 +23,7 @@ class Selection(unittest.TestCase):
         self.assertEqual({name for name, on in scope.build_scope([path]).items() if on}, set(names), path)
 
     def test_documents_select_nothing(self):
-        for path in ('AGENTS.md', 'events.md', 'events/2026-01-01-0000-x.md', 'platform/ocean-os/docs/OPERATIONS.md',
+        for path in ('AGENTS.md', 'events.md', 'events/2026-01-01-0000-x.md', 'platform/ocean-os/docs/TEAM_ONBOARDING.md',
                      f'{SURFACE}/AGENTS.md', 'packages/ocean-agents/assistants/bonzai/profile.json'):
             self.assertSelects(path)
 
@@ -31,7 +31,7 @@ class Selection(unittest.TestCase):
         self.assertSelects(f'{PLATFORM}/ocean-agent/src/prompt.md', 'ocean')
 
     def test_a_document_that_a_test_reads_is_code(self):
-        for path in ('ARCHITECTURE.md', 'OCEAN_RUNTIME_OPERATOR_GUIDE.md',    # by include_str!
+        for path in ('ARCHITECTURE.md', 'OCEAN_RUNTIME_OPERATOR_GUIDE.md', 'OPERATIONS.md',    # by include_str!
                      'examples/agents/researcher/instructions.md'):           # by its folder
             self.assertSelects(f'platform/ocean-os/docs/{path}', 'ocean')
         self.assertSelects(f'{SURFACE}/docs/OCEAN_ROOMS_PRODUCT.md', 'surface')

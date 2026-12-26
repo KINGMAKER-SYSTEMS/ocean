@@ -168,7 +168,6 @@ pub(crate) struct RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    #[cfg(any(test, not(feature = "registry-portability-check")))]
     pub(crate) fn package_id(&self) -> &str {
         &self.package_id
     }

@@ -477,10 +477,11 @@ person writes hear of the jobs of their chat and can stop them, but start none. 
 agent has jobs, and hears of them, only if it lists the tool `jobs`. Everywhere else a command ends with its
 call, as before: a worker has one turn, and nobody would read what comes after it.
 
-**Only the terminal shows jobs so far.** Zed and the Surface clients have no list of
-them, and their Stop ends only the running turn, while a command goes on for up to six
-hours. A person there asks the agent to stop it, or uses `/jobs` in the terminal or
-`POST /v1/jobs/{n}/stop` on the computer.
+The terminal lists and stops jobs with `/jobs`, and so does an editor over ACP. The web
+app shows those of the open chat below it and those of all chats among the running work,
+each with Stop. Stop beside the message box ends only the running turn, while a command
+goes on for up to six hours. A connected device shows no jobs, because the door lets
+neither the list nor the stop through.
 
 A chat has at most 64 jobs in the background. A `timeout_ms` is the limit of the command
 itself. A job without one, and what a command leaves behind when it has ended, such as a

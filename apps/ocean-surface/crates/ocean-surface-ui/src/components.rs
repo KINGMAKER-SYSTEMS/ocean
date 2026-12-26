@@ -1781,6 +1781,27 @@ pub fn DeviceNotice(notice: RwSignal<Option<String>>) -> impl IntoView {
     }
 }
 
+/// Keeps the focus in an open dialog when the button that had it goes, or Escape would
+/// not reach the dialog any more. `is_open` follows whatever changes in it.
+pub(crate) fn hold_focus(panel: NodeRef<leptos::html::Div>, is_open: impl Fn() -> bool + 'static) {
+    Effect::new(move |_| {
+        if !is_open() {
+            return;
+        }
+        // Not at the next frame: a page behind the sign-in tab gets none.
+        let look = move || {
+            let focused = document().active_element();
+            if focused.is_none_or(|element| element.tag_name() == "BODY") {
+                // The dialog may have closed meanwhile.
+                if let Some(panel) = panel.try_get_untracked().flatten() {
+                    let _ = panel.focus();
+                }
+            }
+        };
+        set_timeout(look, std::time::Duration::ZERO);
+    });
+}
+
 /// Permission-approval overlay (OCEAN-64).
 ///
 /// When the daemon runs with permission-gating on, a mutating tool call
