@@ -5,7 +5,7 @@
 //! `cargo run -p xtask -- <cmd>`.
 //!
 //! Commands:
-//!   docs-check                       Validate active docs and workspace index.
+//!   docs-check [--main COMMIT]       Validate active docs, the workspace index and file sizes.
 //!   ci [LANE] [--dry-run]            Run a repository/compatibility/MSRV gate.
 //!   check-webrtc-cache [--fix]       Detect a poisoned/partial libwebrtc cache.
 //!   clear-webrtc-cache [--rebuild]   Remove poisoned libwebrtc build artifacts.
@@ -17,6 +17,7 @@ use std::process::ExitCode;
 mod check_webrtc_cache;
 mod ci;
 mod docs_check;
+mod file_sizes;
 mod ignored_tests;
 mod paths;
 mod unused;
@@ -56,13 +57,19 @@ USAGE:
     cargo run -p xtask -- <COMMAND> [ARGS]
 
 COMMANDS:
-    docs-check
+    docs-check [--main COMMIT]
         Validate active repository-local Markdown file targets (inline and
         reference-style; not heading fragments), prohibit active links into
         the opt-in docs archive, compare the canonical crates/AGENTS.md
         package index with Cargo.toml, require rationale for non-default
         workspace members, and compare docs/ignored-tests.txt with the tests
-        that carry an ignore attribute.
+        that carry an ignore attribute. Fails when a file of
+        docs/file-size-limits.txt has more lines than its number there, or
+        when a number is higher than on the main branch.
+
+        Flags:
+            --main COMMIT   What to take for the main branch, and fail
+                            without it. Default: origin/main, if it is here.
 
     ci [--compatibility | --msrv] [--dry-run]
         Run one dependency-free Rust quality-gate manifest. With no lane flag,

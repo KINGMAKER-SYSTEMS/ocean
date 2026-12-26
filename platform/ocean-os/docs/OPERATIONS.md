@@ -486,6 +486,8 @@ much of that week [helpers](SESSION_MESSAGES.md#helpers) used, the cost for each
 and what is left of the limits. A helper is the client `ocean-helper`, and a chat that
 Ocean woke counts as itself. Two routes answer the same
 for other programs. They need `usage_rows` of `1` or more in `/health`.
+[`ops/ocean_week.py`](../ops/README.md#counting-how-much-work-runs-in-ocean) counts whole
+days, also how much of the owner's work runs in Ocean at all.
 
 ```bash
 # by=model (the default), login, client or session; since in Unix milliseconds;

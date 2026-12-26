@@ -60,10 +60,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - &checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # The commit before this one, which for a pull request is main.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: rustfmt
@@ -78,7 +79,7 @@ jobs:
           done
       - name: Documentation index
         working-directory: platform/ocean-os
-        run: cargo xtask docs-check
+        run: cargo xtask docs-check --main HEAD^1
       # The installers' own tests take four minutes, so a pull request that
       # touches none of them leaves them to main.
       - name: Script tests
@@ -94,7 +95,10 @@ jobs:
       run:
         working-directory: platform/ocean-os
     steps:
-      - *checkout
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - &rust
         uses: dtolnay/rust-toolchain@1.97.0
       # Only main saves a cache. Each pull request's own copy filled the

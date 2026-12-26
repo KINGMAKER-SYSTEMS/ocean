@@ -255,7 +255,46 @@ Compare scores of the same kind of build, because its features decide which tool
 holds. A change for the worse that is wanted gets a line in
 [`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
 
+### Requests of recorded chats
+
+`ocean-turn-replay` sends saved chats through a build of the agent and measures every
+request. The recorded replies stand in for the model and the recorded results for the
+tools, so no model is asked and no recorded tool runs. Use `score` to see whether a whole
+daemon, with its own tools and routes, still does what invented cases expect of it. Use the
+replay to see what a change to the prompt, the tool definitions, the history or the
+minimizing of command output does to the size of long real chats; a pull request that
+promises a saving quotes it.
+
 ```sh
+cargo build --locked --release -p ocean-agent --features test-observe --bin ocean-turn-replay
+target/release/ocean-turn-replay draw --sessions <config folder>/sessions --to <private folder>
+target/release/ocean-turn-replay run --recordings <private folder> \
+  --revision "$(git rev-parse --short HEAD)" --to new.json
+python3 ops/ocean_eval.py compare old.json new.json
+```
+
+- `draw` copies up to 50 chats of a person and 150 factory jobs, chosen by a hash of their
+  ids. Do it once, and play the same folder with every build: `compare` refuses two results
+  of different recordings. The folder holds whole chats, so `draw` makes it for its owner
+  alone and refuses a place inside a repository. The result has numbers only.
+- `compare` prints a table of the requests, their bytes, what of these are tool definitions
+  and tool results, and how much of each request equals the start of the one before, which
+  a provider's cache can reuse. Nothing counts as equal when the system prompt or the tools
+  changed. It returns 1 as for a score, and also when a chat takes over 10% more bytes that
+  no cache can have. In the file, `requests` has the bytes, definitions, results and reuse
+  of each request.
+- It shows what Ocean sends, not what a model would do with it. The program runs without the
+  owner's settings, logins, skills, notes and tool servers, and in an empty folder without
+  `AGENTS.md`. The daemon's own tools are missing from the definitions. A call of one, or of
+  a tool that the build renamed or did not offer, still counts with its recorded result, and
+  `not_called` says how many there are.
+- Command output is minimized again, as the turn did it for its own requests. But a result
+  that was too long was cut before it was saved, so a change to that cut shows nothing here.
+- Chats on a native CLI cannot be played, because the program builds the requests itself.
+- Take both results on the same computer: the requests name its temporary folder.
+
+```sh
+cargo test --locked -p ocean-agent --test turn_replay
 python3 -B -m unittest discover -s ops -p test_stand_in.py
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
 python3 -B -m unittest discover -s ops -p test_score.py
@@ -273,6 +312,101 @@ and Git, changes nothing, and prints numbers only.
 ```sh
 python3 -B ops/rule_count.py --sessions <config folder>/sessions --repo . --day 2026-12-25
 python3 -B -m unittest discover -s ops -p test_rule_count.py
+```
+
+## Counting how much work runs in Ocean
+
+`ocean_week.py` counts each day that is over: how much the owner typed in Ocean and
+in Claude Code, Codex and Pi, and what Ocean did. It adds the day to
+`~/.local/state/ocean/weeks/<year>-<week>.json`, which only its owner can read, and
+prints the last seven days. It only reads, opens no login and uses no network. What
+it prints and saves are numbers, dates, the version of Ocean and the names of Ocean's
+own tools, which it has from [`docs/new-tools.toml`](../docs/new-tools.toml). Every other
+tool is `(another tool)`, because its name can say something.
+
+```sh
+python3 ops/ocean_week.py                              # the last seven days that are over
+python3 ops/ocean_week.py --from 2026-12-27 --days 7   # seven days from this one on
+python3 -B -m unittest discover -s ops -p test_ocean_week.py
+python3 -B -m unittest discover -s ops -p test_new_tools.py
+```
+
+The first table has a line for each day:
+
+| Column | What it counts |
+|---|---|
+| Ocean | Messages that a person typed in a client for people. Not what Ocean, a hook or a program sent, and nothing in a folder of the factory |
+| share | Their part of all that was typed in the four |
+| Claude Code, Codex, Pi | The same there, without helpers, runs of a program such as `claude -p` and `codex exec`, and the factory. Oh My Pi counts as Pi |
+| unclear | Messages under a name that people and programs share: AgentsWorld's older name `factory-console`, `ocean` with one command, and old chats without a name |
+| work started | Calls of `swarm`, `delegate` and `file_issue`, and tasks for helpers, in a chat in which the owner had typed |
+| version | The versions of Ocean that ran on this day, each with the revision it was built from |
+
+The other two tables have the owner's chats (as in Ocean's own lists, also those of
+`ocean` with one command), factory jobs and all others, such as helpers, rooms and
+background chats: turns and how they ended, rounds, tokens, and the uses of each tool.
+Messages in rooms are not in the first table: people at other computers write there too.
+
+A tool that has a row in that file also gets a line of
+its own: in how many turns it was offered and used, where the turns are those of the clients
+in its row from its first day on, and its uses by all clients beside the number a week that
+is expected. When the last two whole weeks were both below that number, the line says to
+change the description of the tool or its place, once; after four, to remove it. A week
+counts only when each of its days is saved and somebody was offered the tool in it.
+
+Requests and tokens are from `usage.db`, turns and tools from `observatory.db`. A day
+that is not in one of them from its first minute on is counted from the saved chats
+instead, never from both. `requests_from` and `turns_from` in the file say which it was.
+The saved chats do not know how a turn ended, so that day has `null` there, which is not
+zero. A turn that waited for its provider and then went on by itself is two turns in
+`observatory.db` and one in a saved chat.
+
+A saved day never changes, because its rows disappear: `observatory.db` keeps seven days,
+and Claude Code deletes its files after 30 unless it is told otherwise. So run it every
+day, and do not go back further than the files do. To count a day again, delete it from
+its file. When a file or a database is from a newer Ocean than the script knows, it stops
+and saves nothing.
+
+Nothing installs a daily run. On a Mac, save this as
+`~/Library/LaunchAgents/ocean-week.plist`, with your own paths, and start it with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ocean-week.plist`. A Mac that
+sleeps at that time runs it when it wakes.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ocean-week</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/path/to/ocean/platform/ocean-os/ops/ocean_week.py</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>10</integer></dict>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+```
+
+On Linux, save these as `ocean-week.service` and `ocean-week.timer` in
+`~/.config/systemd/user/` and start them with
+`systemctl --user enable --now ocean-week.timer`.
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/ocean/platform/ocean-os/ops/ocean_week.py
+```
+
+```ini
+[Timer]
+OnCalendar=*-*-* 04:10
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 ```
 
 ## Results of the old helpers

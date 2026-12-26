@@ -3645,6 +3645,7 @@ dependencies = [
  "fs2",
  "futures",
  "ignore",
+ "ocean-agent",
  "ocean-agent-sdk",
  "ocean-code",
  "ocean-context",

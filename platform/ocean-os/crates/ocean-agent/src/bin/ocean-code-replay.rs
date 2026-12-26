@@ -7,12 +7,12 @@
 //! a task, because the counts are published. It writes to the index folder only.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use ocean_agent::SavedJob;
+use ocean_agent::{session_files, SavedJob};
 use ocean_code::{Index, Pack, Task, PACK_TIME_LIMIT};
 
 /// Below this share of packs with a file that the job changed, packs are not worth
@@ -92,28 +92,6 @@ fn main() -> Result<()> {
     }
     counts.print(files.len());
     Ok(())
-}
-
-/// The session files in `folder` and in the folders right below it.
-fn session_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut add = |path: PathBuf| {
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "json")
-        {
-            files.push(path);
-        }
-    };
-    for entry in folder.read_dir()? {
-        let path = entry?.path();
-        match path.read_dir() {
-            Ok(below) => below.flatten().for_each(|entry| add(entry.path())),
-            Err(_) => add(path),
-        }
-    }
-    files.sort();
-    Ok(files)
 }
 
 impl Counts {
