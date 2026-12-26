@@ -22,6 +22,7 @@ use ocean_protocol::Content;
 use serde_json::Value;
 
 use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
+use crate::output_economy::{project, Filter};
 use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
 use crate::progress::ToolProgress;
 use crate::source_outline;
@@ -801,6 +802,16 @@ fn builtin<T: 'static>(tool: &SharedTool) -> Option<&T> {
     any.downcast_ref()
 }
 
+/// The `result` that a call of `tool` gave in an earlier turn, as a request of that turn
+/// showed it. Runs nothing. A saved chat has every result as it was before it was
+/// minimized; one that was too long is already cut there.
+pub fn show_again(tool: &SharedTool, args: &Value, result: AgentToolResult) -> ToolExecutionResult {
+    match builtin::<SpillingTool>(tool) {
+        Some(tool) => tool.minimize(tool.filter(args), result),
+        None => ToolExecutionResult::plain(result),
+    }
+}
+
 /// Whether `tool` is the built-in `bash` with argv mode enabled.
 fn is_builtin_argv_bash(tool: &SharedTool) -> bool {
     builtin(tool).is_some_and(BashTool::argv_mode)
@@ -1036,6 +1047,22 @@ impl AgentTool for SpillingTool {
 }
 
 impl SpillingTool {
+    fn filter(&self, args: &Value) -> Option<(&PinBudget, Filter)> {
+        let budget = self.minimization.as_ref()?;
+        Some((budget, Filter::for_args(args)))
+    }
+
+    fn minimize(
+        &self,
+        filter: Option<(&PinBudget, Filter)>,
+        result: AgentToolResult,
+    ) -> ToolExecutionResult {
+        match filter.and_then(|(budget, by)| project(&by, &result, &self.store, budget)) {
+            Some(projection) => ToolExecutionResult::with_projection(result, projection),
+            None => ToolExecutionResult::plain(result),
+        }
+    }
+
     /// Execute the inner tool once and cut a result that is too long.
     async fn run_and_cut(
         &self,
@@ -1059,10 +1086,7 @@ impl SpillingTool {
         // Minimizer M2 identity comes only from the already-authorized direct
         // argv or a strictly tokenized simple single-command string, derived
         // before the single inner execution without altering how bash runs.
-        let filter = self
-            .minimization
-            .as_ref()
-            .map(|budget| (budget, crate::output_economy::Filter::for_args(&args)));
+        let filter = self.filter(&args);
         let mut result = self
             .inner
             .execute_reporting(tool_call_id, args, progress)
@@ -1089,15 +1113,8 @@ impl SpillingTool {
             .iter()
             .any(|c| matches!(c, Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES));
         if !oversized {
-            if let Some((budget, filter)) = &filter {
-                if let Some(projection) =
-                    crate::output_economy::project(filter, &result, &self.store, budget)
-                {
-                    return Ok(ToolExecutionResult::with_projection(result, projection));
-                }
-            }
             result.content.extend(files.notice());
-            return Ok(ToolExecutionResult::plain(result));
+            return Ok(self.minimize(filter, result));
         }
         let tool = self.inner.name().to_string();
         let mut spill_meta: Option<OutputMeta> = None;

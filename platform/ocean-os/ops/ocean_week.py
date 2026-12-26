@@ -62,8 +62,10 @@ WAKE = '[Ocean woke this chat]'
 CONTINUED = '[turn continuation after daemon restart]'
 IN_FULL = 'The request below was never saved to the transcript, so it is quoted in full.'
 COMPACTED = 'The session was compacted. Below is a summary of the '
-NOT_TYPED = (WAKE, COMPACTED, '<environment_context', '<user_instructions', '<cwd>', '# AGENTS.md', '<system',
-             'Caveat:')
+# What the voice of a live chat says, and the task that it hands over.
+SPOKEN, HANDED_OVER = '[voice handoff]', '[voice planner handoff]'
+NOT_TYPED = (WAKE, COMPACTED, SPOKEN, HANDED_OVER, '<environment_context', '<user_instructions', '<cwd>',
+             '# AGENTS.md', '<system', 'Caveat:')
 FLAG = re.compile(r'(?:\[surface switch: [^\n]*\]\n)?\[([A-Z?]+)\] ')
 # What Ocean writes between the flag and the words of a person.
 LAYER = re.compile(r'''(?:
@@ -235,7 +237,7 @@ class Ocean:
             if day and not (row and row.is_note):
                 seen.add(date)
             if row:
-                if day and not day.events and row.flag is not None:
+                if day and not day.events and row.flag is not None and not row.resumes:
                     here['turns'] += 1
                     used = set()
                     for numbers in day.offered_to(client).values():
@@ -307,15 +309,19 @@ class Ocean:
                 event = json.loads(row['envelope_json'])
                 yield row['kind'], ms_of(row['created_at']), event['topology'], event['payload'].get('data') or {}
 
-        begins, turns = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(self.span.starts[0] / 1000)), set()
-        used = set()
+        begins = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(self.span.starts[0] / 1000))
+        turns, used = set(), set()
         for kind, at_ms, topology, data in rows(
-                "created_at >= ? AND kind IN ('execution_admitted', 'execution_finished', 'execution_phase_changed',"
-                " 'tool_started')", begins):
+                "kind = 'execution_admitted' OR created_at >= ? AND kind IN ('execution_finished',"
+                " 'execution_phase_changed', 'tool_started')", begins):
+            turn, session = topology['execution_id'], topology['session_id']
+            # A turn that a restart resumed is admitted again, maybe on the next day.
+            is_new = turn not in turns
+            if kind == 'execution_admitted':
+                turns.add(turn)
             day = self.days.get(self.span.day(at_ms))
             if not day or not day.events:
                 continue
-            turn, session = topology['execution_id'], topology['session_id']
             if kind == 'execution_phase_changed':
                 # Ocean closes what a restart cut off. Only the row of the turn knows its chat.
                 node = events.execute('SELECT session_id, turn_id FROM execution_nodes WHERE execution_id = ?',
@@ -336,8 +342,7 @@ class Ocean:
             elif kind == 'execution_finished':
                 here['failed'] += data['phase'] == 'error'
                 here['stopped'] += data['phase'] == 'canceled'
-            elif topology['turn_id'] and turn not in turns:
-                turns.add(turn)
+            elif topology['turn_id'] and is_new:
                 here['turns'] += 1
                 for numbers in offered.values():
                     numbers['offered'] += 1
@@ -365,8 +370,9 @@ class Row:
         while layer := LAYER.match(words):
             words = words[layer.end():]
         shows = any(part['type'] == 'image' for part in message['content'])
+        self.resumes = words.startswith(CONTINUED) and IN_FULL not in words
         self.asks = (not self.is_note and bool(words.strip() or shows) and not words.startswith(NOT_TYPED)
-                     and (not words.startswith(CONTINUED) or IN_FULL in words))
+                     and not self.resumes)
 
     def is_from(self, windows, at_ms):
         """Whether a program sent it. The first message with a flag in the time of a program's turn began it."""
@@ -390,7 +396,8 @@ def group_of_client(client, asked):
     """Whose chat it is, by the rules of `ocean_core::classify_session` outside a factory folder."""
     if client == 'factory':
         return 'jobs'
-    return 'owner' if client in PEOPLE or client == RENAMED or client in NAMELESS and asked >= 2 else 'others'
+    is_owners = client in PEOPLE or client in ('cli', RENAMED) or client in NAMELESS and asked >= 2
+    return 'owner' if is_owners else 'others'
 
 
 def by_programs(rooms):
@@ -440,10 +447,10 @@ def unread(file, span, days):
 
 
 def count_apps(home, span, days):
-    for app, (folders, words, typed) in APPS.items():
+    for app, (files, words, typed) in APPS.items():
         # Chats that go on in a new file take their messages along.
         seen = set()
-        for file in sorted(file for folder in folders for file in (home / folder).rglob('*.jsonl*')):
+        for file in sorted(file for pattern in files for file in home.glob(pattern)):
             if file.suffix not in ('.jsonl', '.zst') or not file.is_file() or not span.touched(file):
                 continue
             try:
@@ -531,16 +538,20 @@ def typed_in_pi(rows, span, seen):
         return
     for row in rows:
         name = (row.get('id'), row.get('timestamp'))
-        if row.get('type') == 'message' and row['message'].get('role') == 'user' and name not in seen:
+        if row.get('type') != 'message' or row['message'].get('role') != 'user' or name in seen:
+            continue
+        # Oh My Pi says so of what it writes itself.
+        if row['message'].get('attribution') != 'agent':
             seen.add(name)
             yield span.day(ms_of(row.get('timestamp')))
 
 
 APPS = {
-    'claude_code': (['.claude/projects'], (b'"user"', b'"queued_command"'), typed_in_claude_code),
-    'codex': (['.codex/sessions', '.codex/archived_sessions'],
+    'claude_code': (['.claude/projects/**/*.jsonl'], (b'"user"', b'"queued_command"'), typed_in_claude_code),
+    'codex': (['.codex/sessions/**/*.jsonl*', '.codex/archived_sessions/**/*.jsonl*'],
               (b'"session_meta"', b'"UserMessage"', b'"user_message"'), typed_in_codex),
-    'pi': (['.pi/agent/sessions', '.omp/agent/sessions'], (b'"session"', b'"user"'), typed_in_pi),
+    # Oh My Pi keeps the chats of its helpers in a folder below the chat.
+    'pi': (['.pi/agent/sessions/*/*.jsonl', '.omp/agent/sessions/*/*.jsonl'], (b'"session"', b'"user"'), typed_in_pi),
 }
 
 

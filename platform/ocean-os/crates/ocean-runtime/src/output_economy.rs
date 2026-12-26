@@ -90,7 +90,7 @@ impl Filter {
 ///
 /// Only the final `\n[exit N]` suffix is parsed, and only when it round-trips
 /// byte-for-byte through the generator's format. A capture that contains an
-/// exact cap marker is uncertain and rejected.
+/// exact cap marker is uncertain and rejected, and so is one that Bash has cut.
 pub(crate) fn split_envelope(raw: &str) -> Option<(&str, i32, &str)> {
     let start = raw.rfind("\n[exit ")?;
     let suffix = &raw[start..];
@@ -103,7 +103,9 @@ pub(crate) fn split_envelope(raw: &str) -> Option<(&str, i32, &str)> {
         return None;
     }
     let capture = &raw[..start];
-    if CAP_MARKERS.iter().any(|marker| capture.contains(marker)) {
+    if CAP_MARKERS.iter().any(|marker| capture.contains(marker))
+        || crate::tools::bash::is_cut(capture)
+    {
         return None;
     }
     Some((capture, code, suffix))

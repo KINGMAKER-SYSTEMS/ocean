@@ -15,7 +15,8 @@ impl Home {
         self.0.path().join(name)
     }
 
-    /// A chat of one turn whose calls would each act on the disk or start work.
+    /// A chat of one turn whose calls would each act on the disk or start work. A call
+    /// can say what came of it.
     fn save(&self, number: usize, client: &str, provider: &str, calls: &[Value]) {
         let assistant = |content: Value, stop: &str| {
             json!({"role": "assistant", "content": content, "api": "a", "provider": "p",
@@ -28,11 +29,13 @@ impl Home {
         for (id, call) in calls.iter().enumerate() {
             let call = json!([{"type": "toolCall", "id": id.to_string(), "name": call["tool"],
                                "arguments": call["arguments"]}]);
+            let said = calls[id]["result"].as_str().map(str::to_owned);
+            let said = said.unwrap_or_else(|| "secret gate ".repeat(50));
             messages.push(assistant(call.clone(), "toolUse"));
             messages.push(
                 json!({"role": "toolResult", "tool_call_id": id.to_string(), "timestamp": 1,
                 "tool_name": call[0]["name"], "is_error": false,
-                "content": [{"type": "text", "text": "secret gate ".repeat(50)}]}),
+                "content": [{"type": "text", "text": said}]}),
             );
         }
         messages.push(assistant(
@@ -171,4 +174,18 @@ fn drawn_chats_are_played_and_nothing_in_them_runs() {
         result,
         "the same build gives the same numbers"
     );
+}
+
+#[test]
+fn command_output_is_as_short_as_the_model_read_it() {
+    let home = Home(tempfile::tempdir().unwrap());
+    let rows: String = (1..=400).map(|row| format!("row {row}\n")).collect();
+    let make = json!({"tool": "bash", "arguments": {"command": "make"},
+                      "result": format!("{rows}\n[exit 0]")});
+    home.save(1, "factory", "anthropic", &[make]);
+    let (succeeded, said) = home.run(&["draw", "--sessions", "sessions", "--to", "drawn"]);
+    assert!(succeeded, "{said}");
+    let result = home.result("one.json");
+    let results = result["cases"]["job-001"]["results"].as_u64().unwrap();
+    assert!(results > 0 && results < 600, "{results} of {}", rows.len());
 }

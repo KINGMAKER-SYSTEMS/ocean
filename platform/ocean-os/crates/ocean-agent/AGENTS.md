@@ -398,7 +398,9 @@ transcripts by session id.
   through `run_prompt` for the program `ocean-turn-replay` (how to use it:
   [`ops/README.md`](../../ops/README.md)). It exists only under `test-observe`, so no
   release has it. `Recording::take_over` comes after everything that adds a tool to a turn
-  and wraps them all: a recorded call never reaches a tool, whatever its name. Keep it the
+  and wraps them all: a recorded call never reaches a tool, whatever its name. Its result
+  goes through `ocean_runtime::capability::show_again`, because a saved chat has command
+  output as it was before the turn minimized it for the model. Keep `take_over` the
   last step before the loop starts, and let it clear whatever new part of `AgentConfig`
   acts, asks or reads the disk. The program shuts the owner's environment out before its
   first thread, and prints no name, path or word of a chat, not even in an error. Verify

@@ -261,8 +261,9 @@ holds. A change for the worse that is wanted gets a line in
 request. The recorded replies stand in for the model and the recorded results for the
 tools, so no model is asked and no recorded tool runs. Use `score` to see whether a whole
 daemon, with its own tools and routes, still does what invented cases expect of it. Use the
-replay to see what a change to the prompt, the tool definitions, the history or the cut of
-results does to the size of long real chats; a pull request that promises a saving quotes it.
+replay to see what a change to the prompt, the tool definitions, the history or the
+minimizing of command output does to the size of long real chats; a pull request that
+promises a saving quotes it.
 
 ```sh
 cargo build --locked --release -p ocean-agent --features test-observe --bin ocean-turn-replay
@@ -287,6 +288,8 @@ python3 ops/ocean_eval.py compare old.json new.json
   `AGENTS.md`. The daemon's own tools are missing from the definitions. A call of one, or of
   a tool that the build renamed or did not offer, still counts with its recorded result, and
   `not_called` says how many there are.
+- Command output is minimized again, as the turn did it for its own requests. But a result
+  that was too long was cut before it was saved, so a change to that cut shows nothing here.
 - Chats on a native CLI cannot be played, because the program builds the requests itself.
 - Take both results on the same computer: the requests name its temporary folder.
 
@@ -339,10 +342,10 @@ The first table has a line for each day:
 | work started | Calls of `swarm`, `delegate` and `file_issue`, and tasks for helpers, in a chat in which the owner had typed |
 | version | The versions of Ocean that ran on this day, each with the revision it was built from |
 
-The other two tables have the owner's chats, factory jobs and all others, such as
-helpers, rooms and background chats: turns and how they ended, rounds, tokens, and the
-uses of each tool. Messages in rooms are not in the first table: people at other
-computers write there too.
+The other two tables have the owner's chats (as in Ocean's own lists, also those of
+`ocean` with one command), factory jobs and all others, such as helpers, rooms and
+background chats: turns and how they ended, rounds, tokens, and the uses of each tool.
+Messages in rooms are not in the first table: people at other computers write there too.
 
 A tool that has a row in that file also gets a line of
 its own: in how many turns it was offered and used, where the turns are those of the clients

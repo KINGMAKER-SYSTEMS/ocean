@@ -1,5 +1,5 @@
 use ocean_protocol::{AssistantMessage, StopReason, Tool, Usage};
-use ocean_runtime::run_agent_with_history;
+use ocean_runtime::{run_agent_with_history, BuiltinProvider, CapabilityRegistry, SessionContext};
 
 use super::*;
 
@@ -39,6 +39,15 @@ fn result(id: &str, name: &str, text: &str, is_error: bool) -> ToolResultMessage
         content: vec![Content::text(text)],
         is_error,
         timestamp: 1,
+    }
+}
+
+fn bash(id: &str, command: &str) -> Content {
+    Content::ToolCall {
+        id: id.into(),
+        name: "bash".into(),
+        arguments: json!({"command": command}),
+        thought_signature: None,
     }
 }
 
@@ -132,6 +141,68 @@ async fn no_tool_runs_and_the_model_reads_the_recorded_results() {
         "{played:?}"
     );
     assert!(second.bytes > first.bytes + second.results);
+}
+
+/// The saved chat has the output of a command as it was, and the model read less of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replay_sends_the_same_requests_as_the_turn_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = SessionContext {
+        cwd: dir.path().into(),
+        session_id: Some("chat".into()),
+        hashline: false,
+        code_intelligence: false,
+        structural_edits: false,
+        artifacts: true,
+        command_output_minimization: true,
+        context_window: None,
+        local_only: false,
+        resources: Default::default(),
+        jobs: None,
+    };
+    let builtin = BuiltinProvider::with_artifact_state(dir.path());
+    let registry = CapabilityRegistry::new(vec![Arc::new(builtin)]);
+    let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "Be brief.");
+    config.tools = registry.tools_for_session(&context).await;
+
+    let rows = |count| format!("n=0; while [ $n -lt {count} ]; do n=$((n+1)); echo row $n; done");
+    let calls = || vec![bash("1", &rows(400)), bash("2", &rows(4_000))];
+    let replies = |results| vec![reply(calls(), results), reply(vec![], vec![])];
+    let request = || vec![Message::user_text("Count.")];
+
+    // Only its model is played here, so its tools run.
+    let turn = Arc::new(Recording::default());
+    config.provider = Some(turn.clone());
+    let mut live = replies(vec![]);
+    live[0].message.stop_reason = StopReason::ToolUse;
+    turn.begin(live);
+    let run = run_agent_with_history(&config, request(), None).await;
+    let saved = run
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some(result),
+            _ => None,
+        });
+    let saved: Vec<_> = saved.collect();
+    let [minimized, cut] = [0, 1].map(|n| saved[n].content[0].as_text().unwrap());
+    assert!(minimized.ends_with("row 400\n\n[exit 0]"), "{minimized}");
+    assert!(cut.contains("bytes not shown"), "{cut}");
+    let (minimized, cut) = (minimized.len(), cut.len());
+
+    let replay = Arc::new(Recording::default());
+    replay.take_over(&mut config);
+    replay.begin(replies(saved));
+    let run = run_agent_with_history(&config, request(), None).await;
+    run.unwrap();
+
+    let [turn, replay] = [turn, replay].map(|it| std::mem::take(&mut it.state().played.requests));
+    assert_eq!(turn, replay);
+    assert_eq!(turn.len(), 2);
+    // Of the first result only a part was sent, of the second all that was left of it.
+    assert!(turn[1].results > cut && turn[1].results < cut + minimized / 2);
 }
 
 #[test]

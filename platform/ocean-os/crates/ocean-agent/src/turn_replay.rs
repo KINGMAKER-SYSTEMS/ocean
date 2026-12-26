@@ -20,8 +20,12 @@ use ocean_protocol::{
 };
 use ocean_providers::{resolve_model_selection, ProviderEnv};
 use ocean_runtime::{
+    capability::show_again,
     context_checkpoint::{CHECKPOINT, REWIND},
-    types::{AgentConfig, AgentTool, AgentToolResult, SteeringInbox, SteeringMessage},
+    types::{
+        AgentConfig, AgentTool, AgentToolResult, SteeringInbox, SteeringMessage,
+        ToolExecutionResult,
+    },
     SharedTool,
 };
 use serde_json::{json, Value};
@@ -311,8 +315,8 @@ impl Provider for Recording {
     }
 }
 
-/// A tool of this build as a request shows it. Everything that it could do is left at
-/// the default, which does nothing.
+/// A tool of this build as a request shows it, its results too. Everything that it could
+/// do is left at the default, which does nothing.
 struct RecordedTool {
     tool: SharedTool,
     recording: Arc<Recording>,
@@ -334,6 +338,11 @@ impl AgentTool for RecordedTool {
 
     async fn execute(&self, id: &str, _args: Value) -> Result<AgentToolResult, String> {
         self.recording.result_of(id)
+    }
+
+    async fn execute_for_run(&self, id: &str, args: Value) -> Result<ToolExecutionResult, String> {
+        let result = self.recording.result_of(id)?;
+        Ok(show_again(&self.tool, &args, result))
     }
 }
 

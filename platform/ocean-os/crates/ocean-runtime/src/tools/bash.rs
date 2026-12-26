@@ -236,6 +236,12 @@ pub(crate) fn only_reads(args: &Value) -> bool {
     parse_argv_mode_args(args).is_ok_and(|invocation| invocation.only_reads())
 }
 
+/// Whether `render` made this of an output that was too long to show whole. A saved
+/// chat has only the text of a result to tell.
+pub(crate) fn is_cut(text: &str) -> bool {
+    text.starts_with("[stdout]\n") && text.contains("\n[stderr: bytes 0..")
+}
+
 /// The file that a call prints, if it prints one and does nothing else.
 pub(crate) fn printed_file(args: &Value, cwd: &std::path::Path) -> Option<PathBuf> {
     let commands = match parse_argv_mode_args(args).ok()? {

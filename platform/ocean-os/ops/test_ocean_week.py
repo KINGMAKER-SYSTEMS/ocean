@@ -143,15 +143,16 @@ class OceanTest(Fixture):
         self.chat('factory', said(f'[?] {WORDS}', noon), answer(noon, found), cwd=JOB)
         self.chat('tui', said(f'[TUI] {WORDS}', noon), answer(noon, swarm), cwd=JOB)
         self.chat('ocean-helper', said('[?] <session_message kind="task">', noon), answer(noon))
+        self.chat('cli', said(f'[CLI] {WORDS}', noon), answer(noon))
         day = self.day()
-        self.assertEqual((day['typed']['ocean'], day['unclear'], day['started']), (2, 1, 1))
+        self.assertEqual((day['typed']['ocean'], day['unclear'], day['started']), (2, 2, 1))
         owner, jobs, others = (day['groups'][name] for name in ('owner', 'jobs', 'others'))
-        self.assertEqual([group['chats'] for group in (owner, jobs, others)], [1, 2, 2])
-        self.assertEqual([group['turns'] for group in (owner, jobs, others)], [2, 2, 2])
-        self.assertEqual([group['rounds'] for group in (owner, jobs, others)], [3, 2, 2])
+        self.assertEqual([group['chats'] for group in (owner, jobs, others)], [2, 2, 2])
+        self.assertEqual([group['turns'] for group in (owner, jobs, others)], [3, 2, 2])
+        self.assertEqual([group['rounds'] for group in (owner, jobs, others)], [4, 2, 2])
         self.assertEqual(owner['tools'], {'(another tool)': 1, 'bash': 1, 'swarm': 1})
         self.assertEqual(jobs['tools'], {'edit': 1, 'swarm': 1})
-        self.assertEqual([owner[name] for name in ('fresh', 'cached', 'written', 'output')], [30, 300, 60, 15])
+        self.assertEqual([owner[name] for name in ('fresh', 'cached', 'written', 'output')], [40, 400, 80, 20])
         # The saved chats do not say how a turn ended.
         self.assertEqual((owner['failed'], day['turns_from'], day['requests_from']), (None, 'chats', 'chats'))
 
@@ -162,8 +163,11 @@ class OceanTest(Fixture):
                   said('[TUI] [turn continuation after daemon restart] Go on.', noon),
                   said('The session was compacted. Below is a summary of the conversation', noon),
                   said(f'[surface switch: now [WEB] (was [TUI]). Adjust.]\n[WEB] {notes}{WORDS}', noon),
-                  {'role': 'user', 'content': [{'type': 'image', 'data': ''}], 'timestamp': noon})
-        self.assertEqual(self.typed()['ocean'], 2)
+                  {'role': 'user', 'content': [{'type': 'image', 'data': ''}], 'timestamp': noon},
+                  said(f'[voice handoff] {WORDS}', noon), said(f'[voice planner handoff]\n\n{WORDS}', noon))
+        day = self.day()
+        self.assertEqual(day['typed']['ocean'], 2)
+        self.assertEqual(day['groups']['owner']['turns'], 2, 'going on after a restart is no new turn')
 
     def test_a_programs_message_in_a_persons_chat_is_not_typed(self):
         noon = at(MONDAY)
@@ -243,6 +247,18 @@ class OceanTest(Fixture):
         self.assertEqual(day['groups']['owner']['rounds'], 1)
         self.assertEqual(day['versions'], ['0.1.0+0123456789ab'])
 
+    def test_a_turn_that_goes_on_after_midnight_counts_once(self):
+        chat = self.chat('tui', said(f'[TUI] {WORDS}', at(MONDAY, 23)))
+        admitted = {'phase': 'running', 'labels': ['turn']}
+        self.events((at(MONDAY, -1), 'daemon_started', 'boot', '', {'version': '0.1.0'}),
+                    (at(MONDAY, 23), 'execution_admitted', 'one', chat, admitted),
+                    (at(TUESDAY, 1), 'execution_admitted', 'one', chat, admitted),
+                    (at(TUESDAY, 2), 'execution_admitted', 'two', chat, admitted))
+        # Each day in a run of its own, as the daily job does it.
+        days = [self.day(day) for day in (MONDAY, TUESDAY)]
+        self.assertEqual([day['turns_from'] for day in days], ['observatory.db'] * 2)
+        self.assertEqual([day['groups']['owner']['turns'] for day in days], [1, 1])
+
     def test_a_day_keeps_the_version_that_started_long_before_it(self):
         ran = (at(MONDAY, 1), 'daemon_started', 'boot', '', {'version': '0.1.0+0123456789ab'})
         self.events(ran)
@@ -318,8 +334,8 @@ class OtherAppsTest(Fixture):
         self.assertEqual((day['typed']['codex'], day['unread']), (5, 1))
 
     def test_pi(self):
-        def row(name, role='user', day=MONDAY):
-            message = {'role': role, 'content': WORDS}
+        def row(name, role='user', day=MONDAY, **other):
+            message = {'role': role, 'content': WORDS, **other}
             return {'type': 'message', 'id': name, 'timestamp': iso(at(day)), 'message': message}
 
         def chat(path, *rows, cwd=FOLDER):
@@ -328,7 +344,10 @@ class OtherAppsTest(Fixture):
         chat('.pi/agent/sessions/--planted--/1.jsonl', row('a'), row('b'), row('c', 'assistant'), row('d', day=TUESDAY))
         chat('.pi/agent/sessions/--planted--/fork.jsonl', row('a'), row('e'))
         chat('.pi/agent/sessions/--job--/1.jsonl', row('f'), cwd=JOB)
-        chat('.omp/agent/sessions/--planted--/1.jsonl', row('g'))
+        chat('.omp/agent/sessions/--planted--/1.jsonl', row('g', attribution='user'), row('h', attribution='agent'))
+        # Helpers have a folder beside the chat. An older one does not say who wrote to it.
+        chat('.omp/agent/sessions/--planted--/1/Helper.jsonl', row('i', attribution='agent'), row('j'))
+        chat('.omp/agent/sessions/--planted--/1/Helper/Helper.jsonl', row('k'))
         self.assertEqual(self.typed()['pi'], 4)
 
 
@@ -465,12 +484,17 @@ class SameAsOceanTest(unittest.TestCase):
         self.assertEqual({name: flag or '?' for name, flag, group in rows if group == 'PERSON'}, ocean_week.PEOPLE)
         programs = {name for name, _, group in rows if group == 'PROGRAM'}
         self.assertLessEqual(ocean_week.SHARED, programs)
+        chats = {name for name, _, group in rows if group == 'PERSON'} | set(
+            re.findall(r'name: "([^"]+)",.* kind: Some\(Chat\),', table))
+        self.assertIn('cli', chats)
+        self.assertEqual({ocean_week.group_of_client(name, 0) for name in chats}, {'owner'})
 
     def test_the_words_that_ocean_writes_are_known(self):
         code = '\n'.join((CRATES / file).read_text() for file in (
             'ocean-core/src/lib.rs', 'ocean-core/src/wake.rs', 'ocean-protocol/src/types.rs',
-            'ocean-runtime/src/context_checkpoint.rs'))
-        for words in (ocean_week.NOTE, ocean_week.WAKE, ocean_week.CONTINUED, ocean_week.IN_FULL, ocean_week.COMPACTED):
+            'ocean-runtime/src/context_checkpoint.rs', 'ocean-daemon/src/main.rs'))
+        for words in (ocean_week.NOTE, ocean_week.WAKE, ocean_week.CONTINUED, ocean_week.IN_FULL, ocean_week.COMPACTED,
+                      ocean_week.SPOKEN, ocean_week.HANDED_OVER):
             self.assertIn(f'"{words}', code)
 
 
