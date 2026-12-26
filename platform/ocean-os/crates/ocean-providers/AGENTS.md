@@ -49,7 +49,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/native_abilities.rs` reads what the installed version of such a CLI can do from its
   `--version` and `--help`. A name counts only where the help lists it as an option, a
   command or an alias. `native_cli_abilities` never waits: a thread asks the program, and
-  until it has answered the result is `None`. An answer belongs to the path and its
+  until it has answered the result is `None`. `native_cli_status` asks it too, so that the
+  first turn after a start of the daemon finds the answer. An answer belongs to the path and its
   modification time, and is renewed after ten minutes, because the `agy` of Homebrew is a
   wrapper that stays the same when the program behind it updates itself. The fixtures in
   `tests/fixtures` are the real help of Grok 1.0.116 and `agy` 1.6.1; tests start stubs only.

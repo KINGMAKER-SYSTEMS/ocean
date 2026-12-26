@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{home_dir_with, ProviderId, ThinkingLevel};
+use crate::{home_dir_with, native_cli_abilities, ProviderId, ThinkingLevel};
 
 /// Tests wait longer: a loaded machine can take seconds to start a script.
 pub(crate) const STATUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
@@ -71,7 +71,13 @@ pub fn native_cli_executable(provider: &ProviderId) -> Option<PathBuf> {
 
 /// Run a bounded, non-inference login/readiness probe using current process env.
 pub fn native_cli_status(provider: &ProviderId) -> NativeCliStatus {
-    native_cli_status_with(provider, &std::env::vars().collect())
+    let vars = std::env::vars().collect();
+    // Every turn asks for the status first. So the program can say what it can do while
+    // it is asked, and the first turn after a start knows that too.
+    if let Some(executable) = native_cli_executable_with(provider, &vars) {
+        native_cli_abilities(&executable);
+    }
+    native_cli_status_with(provider, &vars)
 }
 
 /// Discover the signed-in Antigravity CLI's model IDs and display labels.

@@ -1033,19 +1033,26 @@ fn start(
     } else {
         model.id.clone()
     };
-    // Not every version of `agy` has the option.
-    let has_option = !antigravity || abilities.as_ref().is_some_and(|installed| installed.effort);
     let effort = effort_option(model, &model_id, options);
+    // Not every version of `agy` has the option.
+    let may_refuse = antigravity && abilities.is_none();
+    let is_in_name = antigravity && split_antigravity_effort(&model_id).is_some();
+    if may_refuse && effort.is_some() && !is_in_name {
+        tracing::warn!(
+            provider = "antigravity",
+            effort,
+            "native CLI runs without --effort: its help is not read yet"
+        );
+    }
     let args = args(
         &model.provider,
         &model_id,
-        effort.filter(|_| has_option),
+        effort.filter(|_| !may_refuse),
         options.native_cli_steps,
         cwd,
         prompt_path,
         abilities.as_ref(),
     )?;
-    let is_in_name = antigravity && split_antigravity_effort(&model_id).is_some();
     let effort = effort.filter(|_| is_in_name || args.iter().any(|arg| arg == "--effort"));
     let run = NativeRun {
         version: abilities.and_then(|abilities| abilities.version),
