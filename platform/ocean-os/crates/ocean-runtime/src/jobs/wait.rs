@@ -7,7 +7,7 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ const BEFORE_BYTES: u64 = 1024 * 1024;
 const CHUNK_BYTES: usize = 1024 * 1024;
 /// The most that one look reads. The next one goes on there.
 const LOOK_CHUNKS: usize = 64;
+/// A look begins no other chunk after so long. What a slow disk has read by then counts.
+const LOOK_TIME: Duration = Duration::from_secs(5);
 /// How much of a longer line is searched together.
 const LINE_BYTES: usize = 64 * 1024;
 /// How much of what has been searched a look reads again, to see that it is still there.
@@ -446,7 +448,11 @@ impl Searched {
         let mut at = self
             .to
             .unwrap_or(text.length().saturating_sub(BEFORE_BYTES));
-        for _ in 0..LOOK_CHUNKS {
+        let begun = Instant::now();
+        for chunk in 0..LOOK_CHUNKS {
+            if chunk > 0 && begun.elapsed() >= LOOK_TIME {
+                break;
+            }
             let before = text.known_before(at);
             // In one piece, so that nobody can write the file anew in between.
             let (from, bytes) = text.read(at - before as u64)?;
