@@ -603,10 +603,12 @@ async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
     // What hung on a link takes nothing away from the folder that it is in.
     let more = json!({"text": "Deploys take an hour.", "cwd": lab.at("linked")});
     let commands = format!("/v1/agent/project-commands?cwd={}", lab.at("linked"));
+    // They also say that the other trusted project is on the silent disk.
+    let (_, commands) = lab.ask("GET", &commands, none.clone()).await;
+    assert_eq!(commands["commands"][0]["name"], "/hello", "{commands}");
     let look_here = json!({"agent_member_id": "helper", "path": "AGENTS.md"});
     let beside_the_link = [
         ("POST", "/v1/memory".into(), &more, "saved"),
-        ("GET", commands, &none, "hello"),
         (
             "GET",
             format!("/v1/fs/file?path={}/AGENTS.md", lab.at("linked")),
