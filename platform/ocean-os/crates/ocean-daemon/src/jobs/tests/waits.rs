@@ -121,9 +121,13 @@ async fn a_wait_goes_on_when_its_disk_answers_again() {
 
     let number = fixture.waits(&turn, args).await;
     let silence = DeadDisk::with("/wait-silent");
+    // An earlier look, which the disk still answered, is over then.
+    wait_for("a look at the silent disk", async || {
+        (silence.looks().0 > 0).then_some(())
+    })
+    .await;
     fixture.write("wait-silent/done", "yes");
-    sleep(Duration::from_millis(2_500)).await;
-    assert!(silence.looks().0 > 0);
+    sleep(Duration::from_millis(1_500)).await;
     assert!(!fixture.is_due().await);
     drop(silence);
     assert_eq!(fixture.ended(number).await.state, JobState::Ended);
