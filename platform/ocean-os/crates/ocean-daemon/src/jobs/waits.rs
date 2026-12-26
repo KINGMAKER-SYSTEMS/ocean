@@ -129,6 +129,8 @@ async fn outcome(mut look: Look, what: What, job: Option<Awaited>, until_ms: i64
         look = looked.0;
         last = match looked.1 {
             Ok(Some(seen)) => return Outcome::Seen(seen),
+            // What a job has printed has an end, so this has one too.
+            Ok(None) if is_over && look.is_behind() => continue,
             Ok(None) => look.last().to_owned(),
             Err(error) => error,
         };
@@ -544,3 +546,6 @@ impl Asked<'_> {
         milliseconds(Utc::now().timestamp_millis() - self.started_ms)
     }
 }
+
+#[cfg(test)]
+mod tests;

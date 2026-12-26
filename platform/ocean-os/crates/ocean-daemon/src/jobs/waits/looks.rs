@@ -106,6 +106,11 @@ impl Look {
         }
     }
 
+    /// Whether the last look has left something that is already there to the next one.
+    pub(super) fn is_behind(&self) -> bool {
+        matches!(self, Self::Disk(watch, _) if watch.is_behind())
+    }
+
     pub(super) fn searched(&self) -> &[Searched] {
         match self {
             Self::Disk(watch, _) => watch.searched(),
