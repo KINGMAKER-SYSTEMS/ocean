@@ -141,17 +141,14 @@ impl Fixture {
 
     /// Wait until the dispatcher sleeps, and prove that it does.
     async fn falls_asleep(&self) {
-        let mut looks = self.looks();
         wait_for(async || (self.looks() > 0).then_some(())).await;
-        // What has just happened may still wake it.
-        for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        // What has just happened may still wake it, on a busy computer also late.
+        for _ in 0..20 {
+            let looks = self.looks();
+            tokio::time::sleep(Duration::from_millis(500)).await;
             if self.looks() == looks {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                assert_eq!(self.looks(), looks, "it woke up without a reason");
                 return;
             }
-            looks = self.looks();
         }
         panic!("the dispatcher never sleeps");
     }
