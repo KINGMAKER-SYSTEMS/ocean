@@ -595,6 +595,21 @@ target.
     A turn from a connected device gets the tools of `surface-web`, unchanged: they are
     the first part of what a provider caches. `end_with_devices` kills its jobs when the
     device is gone.
+  - `jobs/waits.rs` has the jobs without a command, for `wait_for` and for a command that
+    only sleeps. Their rows, limits, notes, wakes and stops are those of jobs: build no
+    second one. `Job::wait` holds what the next daemon needs, `Running::wait` ends one.
+    A chat that no wake would follow must never end its turn for a wait (`is_woken_later`),
+    so its call holds. Look first and ask for the time then, or what happened while no
+    daemon ran is lost. `jobs/waits/looks.rs` has what looks and how often: at a disk on a
+    thread that a dead one may keep, at an address like `web_fetch`, and at GitHub.
+    `lists_waits` keeps an agent from waiting for what its own tools could not ask for, by
+    both of its limits, `tools` and `capabilities`. No chat has `web_fetch`, so waiting for
+    an address asks a person (`WaitForTool::permission_for`).
+  - `github/checks.rs` has the checks of a commit. `Checks` is one for all chats, because
+    nothing may ask about one commit twice in 30 seconds; it never gives an answer from
+    before the call, because somebody may just have started the checks again. Only `gh` is
+    asked, without `[github] use_gh`, so the tool needs permission. Test with the stand-in
+    `Gh`, never with GitHub: `--bin ocean-daemon github::checks`.
   - `main` handles every role of this program before the async runtime starts.
   Verify with `--bin ocean-daemon jobs::` and `--test jobs`, which kills real daemons.
 - `helpers.rs` has the tools `session_send`, `session_list` and `session_cancel` and what
@@ -789,7 +804,7 @@ target.
 - `running.rs` owns `GET /v1/running` and `POST /v1/running/seen`: one entry per
   request that did not end and per chat that waits for a provider, joined with the session index, and what needs a
   person (`question`, `failed`, `stuck`, `plan_empty`). Both say which turns are wakes, also while they wait; a
-  helper never needs a person. It keeps no clock and no
+  helper never needs a person. `waits` is what chats wait for with `wait_for`, from the rows of jobs. It keeps no clock and no
   table of its own: `AgentRuntime::turn_signs` says when a turn was last heard and
   whether that counts as silent, and `session_overview` which last turns ended
   badly. A chat counts as failed for seven days, if it is a person's

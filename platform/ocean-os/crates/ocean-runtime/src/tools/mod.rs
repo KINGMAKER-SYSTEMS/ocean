@@ -28,6 +28,7 @@ pub mod save;
 pub mod slack_canvas;
 pub mod surface;
 pub mod todo;
+pub mod wait_for;
 mod walk_control;
 pub mod web_fetch;
 pub mod write;

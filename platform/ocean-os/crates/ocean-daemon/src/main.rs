@@ -8133,6 +8133,8 @@ pub(crate) async fn agent_turn_admission(
             inbox: steering.inbox(),
             hears_jobs: with_jobs,
             runs_commands: client.jobs,
+            waits: jobs::lists_waits(own_tools.as_deref(), own_capabilities.as_deref()),
+            woken: client.woken,
             runtime: Arc::clone(&state.runtime),
         })
     });

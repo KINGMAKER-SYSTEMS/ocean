@@ -131,7 +131,7 @@ newly discovered target in one batch. Loaded real tools still cross the ordinary
 permission, cancellation, concurrency, and result-persistence boundaries. Other
 models retain the static tool request shape and fail closed if given K3-only
 dynamic declarations. With nine or more tools they get the essential
-ones (`read`, `bash`, `edit`, `write`, `glob`, `grep`, `jobs`, `session_send` and `session_ask`), `search_tools` and
+ones (`read`, `bash`, `edit`, `write`, `glob`, `grep`, `jobs`, `wait_for`, `session_send` and `session_ask`), `search_tools` and
 `call_tool`: a search result in the conversation holds the definitions, and `call_tool` runs them, so the cached start of a request stays the
 same. The two OpenAI routes, and models with a context window under 64K tokens,
 list what a search found in the next round instead.

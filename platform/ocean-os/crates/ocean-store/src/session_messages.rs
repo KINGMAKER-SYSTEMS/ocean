@@ -147,7 +147,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
     }
     tx.execute_batch(COMPLETE)?;
-    tx.execute_batch(super::jobs::DDL)?;
+    super::jobs::migrate(&tx)?;
     tx.execute_batch(wakes::DDL)?;
     tx.commit()?;
     // If this fails, nothing of it stays, the store opens all the same, and the

@@ -19,6 +19,7 @@ const NEVER: &[&str] = &[
     "github_read",
     "slack_canvas",
     "jobs",
+    "wait_for",
     "lsp",
     "device_action",
     "todo",

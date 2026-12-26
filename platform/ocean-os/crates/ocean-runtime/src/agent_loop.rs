@@ -148,6 +148,7 @@ fn essential_tool(name: &str) -> bool {
             | "glob"
             | "grep"
             | "jobs"
+            | "wait_for"
             | "session_send"
             | "session_ask"
     )
@@ -2526,8 +2527,10 @@ pub async fn run_agent_with_history(
             context_change,
         );
         // A terminating tool ends the turn, unless the operator steered while
-        // it ran: their message supersedes the stop.
-        if any_terminate && !steering_waiting(config) {
+        // it ran: their message supersedes the stop. A wait can take days, so the model
+        // first reads what became of the other calls of its step.
+        let is_wait_beside_others = cut_off && gated.len() > 1;
+        if any_terminate && !is_wait_beside_others && !steering_waiting(config) {
             stop_reason = Some("tool_terminated");
             break;
         }
@@ -3064,9 +3067,9 @@ const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget f
      exhausted. Do not call tools. Reply to the user in plain prose with what you did, what you \
      found, and what is left to do.";
 
-/// Result recorded for a call that came after a command in the same step, when that
-/// command went on in the background without having been asked to.
-const NOT_STARTED: &str = "not started: the command before it is not done and went on in the \
+/// Result recorded for a call that came after another one in the same step, when that one
+/// goes on in the background: a command that was not asked to, or a wait.
+const NOT_STARTED: &str = "not started: the call before it is not done and goes on in the \
      background. If this does not need it, call it again.";
 
 /// Last-resort reply for a turn that used every round and still produced no
@@ -6450,6 +6453,7 @@ mod tests {
             "glob",
             "grep",
             "jobs",
+            "wait_for",
             "session_send",
             "session_ask",
         ] {

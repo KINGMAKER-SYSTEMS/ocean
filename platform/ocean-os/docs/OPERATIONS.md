@@ -651,6 +651,9 @@ use_gh = true
 seconds, and uses the login of `gh auth login` for github.com; Ocean never sees a
 token, and `GH_TOKEN` in the daemon's environment does not count.
 
+An agent that [waits for the checks of a commit](SESSION_MESSAGES.md#waits) asks `gh` in the
+same way. That needs no setting, because it asks for your permission instead.
+
 ## Permissions
 
 Mutating tools are gated unless the operator explicitly enables a trusted mode.

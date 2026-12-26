@@ -1,4 +1,4 @@
-//! `jobs` shows and stops the commands that a chat has in the background.
+//! `jobs` shows and stops what a chat has in the background: commands and waits.
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ impl AgentTool for JobsTool {
         "jobs"
     }
     fn description(&self) -> &str {
-        "The commands of this chat that go on in the background. `list` shows them, and `stop` ends one and returns what it printed. You need not ask for results: they come to you by themselves."
+        "The commands and waits of this chat in the background. `list` shows them, and `stop` ends one and returns what it printed. You need not ask for results: they come to you by themselves."
     }
     fn parameters(&self) -> Value {
         json!({

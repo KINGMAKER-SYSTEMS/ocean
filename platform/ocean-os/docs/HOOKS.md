@@ -334,6 +334,8 @@ A tool that Claude Code has too is told under that name, and `match` accepts bot
 | `edit`, `hashline_edit`, `ast_edit_apply` | `Edit` | `file_path` |
 | `glob`, `grep` | `Glob`, `Grep` | |
 | `web_fetch`, `web_search` | `WebFetch`, `WebSearch` | |
+| `wait_for` a line in a file | `Read` | `file_path` |
+| `wait_for` an address | `WebFetch` | `url` |
 
 The rest of `tool_input` is what the model wrote. `file_path` is always absolute and
 without `..`; a link in it is not followed. An address that `read` opens, such as
@@ -341,6 +343,10 @@ without `..`; a link in it is not followed. An address that `read` opens, such a
 `file_path`. An edit of several files is told once for each file, and one refusal stops all
 of it. For `Bash`, the output is in
 `tool_response.stdout`; any other `tool_response` is text.
+
+An agent that [waits](SESSION_MESSAGES.md#waits) for a line in a file or for an address reads
+that until it matches. The hooks hear of it once, when it begins to wait. `match` accepts
+`wait_for` too.
 
 Tools of tool servers are called `mcp__<server>__<tool>`, as in Claude Code. All other
 tools have only their own name. A tool that the model reaches through `call_tool` is told

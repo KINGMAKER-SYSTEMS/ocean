@@ -116,15 +116,31 @@ fn title(
             })
         }
         "web_fetch" | "web_extract" | "browser_navigate" | "browser_open_tab" => {
-            let url = Url::parse(text("url")?).ok()?;
-            let host = url.host_str()?;
-            Some(match url.port() {
-                Some(port) => format!("Open {host}:{port}"),
-                None => format!("Open {host}"),
-            })
+            Some(format!("Open {}", host(text("url")?)?))
         }
+        "wait_for url" => {
+            let host = host(text("target")?)?;
+            Some(format!("Ask {host} again and again until it answers"))
+        }
+        "wait_for checks" => Some(match text("target") {
+            Some(commit) => format!(
+                "Ask GitHub about the checks of {}, with the login of `gh`",
+                visible(commit)
+            ),
+            None => "Ask GitHub about the checks of this commit, with the login of `gh`".into(),
+        }),
         _ => lsp_title(tool.strip_prefix("lsp ")?, args),
     }
+}
+
+/// The computer that an address leads to, and its port if it names one.
+fn host(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.into(),
+    })
 }
 
 /// `asked` is what the tool `lsp` needs permission for in this call.
@@ -299,6 +315,24 @@ mod tests {
         );
         assert_eq!(title("hashline_edit", json!({ "patch": "DEL 4" })), None);
         assert_eq!(lines("hashline_edit", json!({ "patch": patch })).len(), 6);
+    }
+
+    #[test]
+    fn a_wait_says_whom_it_asks_and_with_whose_login() {
+        let url = "http://localhost:3000/health?x=1";
+        let args = json!({ "what": "url", "target": url, "pattern": "^v2" });
+        let shown = title("wait_for url", args.clone());
+        let expected = "Ask localhost:3000 again and again until it answers";
+        assert_eq!(shown.as_deref(), Some(expected));
+        let lines = lines("wait_for url", args);
+        assert!(lines.contains(&format!("target: {url}")), "{lines:?}");
+
+        let args = json!({ "what": "checks", "target": "main\u{202e}" });
+        let shown = title("wait_for checks", args);
+        let expected = r"Ask GitHub about the checks of main\u{202e}, with the login of `gh`";
+        assert_eq!(shown.as_deref(), Some(expected));
+        let shown = title("wait_for checks", json!({ "what": "checks" }));
+        assert!(shown.unwrap().contains("the checks of this commit"));
     }
 
     /// The host is the one that is opened, whatever stands around it.

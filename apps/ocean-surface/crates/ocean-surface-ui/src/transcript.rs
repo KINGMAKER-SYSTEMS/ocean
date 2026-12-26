@@ -69,6 +69,7 @@ fn describe_tool(name: &str) -> &'static str {
         "todo" => "Updating the plan…",
         "component_render" | "component_unmount" | "surface_patch" => "Updating the interface…",
         "component_wait" => "Waiting for input…",
+        "wait_for" => "Waiting…",
         "slack_canvas" => "Working with a Slack canvas…",
         "subagent" => "Delegating a task…",
         "browser_navigate" | "browser_open_tab" => "Opening a web page…",
@@ -1986,6 +1987,7 @@ mod tests {
         assert_eq!(describe_tool("browser_screenshot"), "Capturing the page…");
         assert_eq!(describe_tool("browser_list_tabs"), "Listing open tabs…");
         assert_eq!(describe_tool("browser_switch_tab"), "Switching tabs…");
+        assert_eq!(describe_tool("wait_for"), "Waiting…");
         assert_eq!(describe_tool("browser_close_tab"), "Closing a tab…");
         assert_eq!(describe_tool("browser_open_tab"), "Opening a web page…");
     }
