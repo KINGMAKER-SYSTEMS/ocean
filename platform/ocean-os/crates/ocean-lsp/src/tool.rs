@@ -18,6 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ocean_runtime::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 use ocean_runtime::ToolProgress;
+use ocean_spawn::folder::ask_one;
 use serde_json::{json, Value};
 
 use crate::client::{path_from_uri, uri_for, utf16_col, LspClient, STOPPED};
@@ -72,8 +73,14 @@ impl LspTool {
         }
     }
 
+    /// None while the disk does not answer. A call is asked about before its disk is.
+    fn detect(&self) -> Vec<(&'static ServerDef, PathBuf)> {
+        let servers = Arc::clone(&self.servers);
+        ask_one(&self.cwd, move |cwd| servers.detect(cwd)).unwrap_or_default()
+    }
+
     fn server_for(&self, path: &Path) -> Result<(&'static ServerDef, PathBuf), String> {
-        let detected = self.servers.detect(&self.cwd);
+        let detected = self.detect();
         server_for_file(&detected, path)
             .cloned()
             .ok_or_else(|| format!("no language server available for {}", path.display()))
@@ -81,7 +88,7 @@ impl LspTool {
 
     /// The servers that a symbol search asks, and those for which there is no room.
     fn servers_for_symbols(&self) -> (Vec<(&'static ServerDef, PathBuf)>, Vec<&'static str>) {
-        let mut asked = self.servers.detect(&self.cwd);
+        let mut asked = self.detect();
         asked.sort_by_key(|(def, root)| self.servers.find(def, root).is_none());
         let left_out = asked.split_off(AT_ONCE.min(asked.len()));
         let left_out = left_out.iter().map(|(def, _)| def.name).collect();
@@ -213,8 +220,10 @@ impl<'a> Symbol<'a> {
 
 #[async_trait]
 impl AgentTool for LspTool {
-    fn folder(&self) -> Option<&Path> {
-        Some(&self.cwd)
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        let named = ["file", "new_file"].map(|name| self.resolve_file(args, name).ok());
+        let named = named.into_iter().flatten();
+        std::iter::once(self.cwd.clone()).chain(named).collect()
     }
     fn name(&self) -> &str {
         "lsp"
@@ -314,7 +323,7 @@ impl LspTool {
             .ok_or("missing 'action'")?;
         match action {
             "status" => {
-                let detected = self.servers.detect(&self.cwd);
+                let detected = self.detect();
                 if detected.is_empty() {
                     return Ok(AgentToolResult::text(
                         "no language servers detected (no root marker + binary pair found)",

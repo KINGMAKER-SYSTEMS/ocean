@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::walk_control::WalkControl;
 use crate::progress::ToolProgress;
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::read::SharedSnapshots;
 use crate::tools::resource_uri::refuse_mutation;
 use crate::tools::save::{save_all, with_notes, Found, SaveError};
@@ -62,8 +62,8 @@ impl EditTool {
 
 #[async_trait]
 impl AgentTool for EditTool {
-    fn folder(&self) -> Option<&Path> {
-        self.cwd.as_deref()
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(self.cwd.as_deref(), args["path"].as_str())
     }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)

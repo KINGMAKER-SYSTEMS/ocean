@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -341,10 +341,11 @@ pub trait AgentTool: Send + Sync + Any {
     fn writes_files_for(&self, _args: &Value) -> bool {
         self.writes_files()
     }
-    /// The folder of this computer in which a call works. The loop asks its disk first, and
-    /// one that does not answer ends the call with a word on it.
-    fn folder(&self) -> Option<&Path> {
-        None
+    /// The folder of this computer in which a call works, and then the files and folders that
+    /// it names. The loop asks their disks first, and one that does not answer ends the call
+    /// with a word on it.
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        Vec::new()
     }
     /// Wall-clock limit on execution after permission is granted.
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {

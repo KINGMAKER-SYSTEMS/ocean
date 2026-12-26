@@ -1,6 +1,6 @@
 use super::result_window::{number, ResultWindow};
 use crate::artifacts::SharedArtifacts;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
 use async_trait::async_trait;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use tokio::fs;
 
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::save::is_unfinished;
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -45,8 +45,8 @@ impl LsTool {
 
 #[async_trait]
 impl AgentTool for LsTool {
-    fn folder(&self) -> Option<&Path> {
-        self.cwd.as_deref()
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(self.cwd.as_deref(), args["path"].as_str())
     }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)

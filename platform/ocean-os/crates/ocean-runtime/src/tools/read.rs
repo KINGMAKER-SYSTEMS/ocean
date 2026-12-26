@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::artifacts::SharedArtifacts;
 use crate::artifacts::MAX_DURABLE_ENTRY_BYTES;
 use crate::tools::artifact_resource::registry_for;
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::resource_uri::{
     classify, Reference, ResolvedResource, ResourceFailure, ResourceKind, ResourceOp,
     ResourceRegistry,
@@ -341,8 +341,8 @@ fn byte_range_result(slice: &[u8], start: usize, total: usize) -> AgentToolResul
 
 #[async_trait]
 impl AgentTool for ReadTool {
-    fn folder(&self) -> Option<&Path> {
-        self.cwd.as_deref()
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(self.cwd.as_deref(), args["path"].as_str())
     }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)

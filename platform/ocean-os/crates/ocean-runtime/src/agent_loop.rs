@@ -4,7 +4,6 @@
 //! decisions. Cancellation is honored via `StreamOptions::cancel`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +14,7 @@ use ocean_protocol::{
     stream_simple, AssistantMessage, AssistantMessageEvent, Content, Context, Message, StopReason,
     ToolResultMessage, Usage, RUNTIME_NOTE_PREFIX,
 };
-use ocean_spawn::folder::look_in_time;
+use ocean_spawn::folder::reach;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::unconstrained;
@@ -2687,20 +2686,6 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
     }
 }
 
-/// Where a call of this tool looks at the disk, if it does: in the folder of the turn, or
-/// in another one that the model names.
-fn folder_of(tool: &dyn AgentTool, args: &Value) -> Option<PathBuf> {
-    let folder = tool.folder()?;
-    let named = args["path"].as_str().map(Path::new);
-    let elsewhere = named.filter(|path| path.is_absolute() && !path.starts_with(folder));
-    Some(
-        elsewhere
-            .and_then(Path::parent)
-            .unwrap_or(folder)
-            .to_owned(),
-    )
-}
-
 /// Execute a single tool call, producing its [`Outcome`]. Owns everything it
 /// touches (cloned id/name/args/tool and a child span) so a batch of these can
 /// be polled concurrently by `join_all` with no borrow of the loop's state.
@@ -2730,10 +2715,9 @@ async fn run_one(
             let progress = ToolProgress::heard_by(round_listener::hearers(config));
             let reporter = progress.reporter();
             let call = async {
-                if let Some(folder) = folder_of(tool.as_ref(), &args) {
-                    look_in_time(&folder)
-                        .await
-                        .map_err(|silent| silent.to_string())?;
+                for place in tool.places(&args) {
+                    let silent = |silent| format!("{}: {silent}", place.display());
+                    reach(&place).await.map_err(silent)?;
                 }
                 tool.execute_reporting(&id, args, progress).await
             };
@@ -4332,38 +4316,72 @@ mod tests {
         assert!(outcome.content[0].as_text().unwrap().contains("exceeded"));
     }
 
-    /// Neither does one that names a file of another disk in an absolute path.
+    /// Neither does one that names a place on another disk, however its tool names it.
     #[tokio::test(start_paused = true)]
     async fn a_call_does_not_begin_on_a_disk_that_does_not_answer() {
+        use crate::tools::{
+            glob_tool::GlobTool, grep::GrepTool, hashline_edit::HashlineEditTool, ls::LsTool,
+            write::WriteTool,
+        };
         let root = tempfile::tempdir().unwrap();
         let [healthy, dead] = ["healthy", "dead-call"].map(|name| root.path().join(name));
         for folder in [&healthy, &dead] {
             std::fs::create_dir(folder).unwrap();
         }
-        let _disk = ocean_spawn::folder::dead_disk::DeadDisk::with("/dead-call");
+        let disk = ocean_spawn::folder::dead_disk::DeadDisk::with("/dead-call");
         let file = dead.join("file");
+        let (here, there) = (healthy.clone(), dead.display());
+        let edit = HashlineEditTool::new(Some(here.clone()), Arc::default(), Arc::default());
+        let calls: [(Arc<dyn AgentTool>, Value); 6] = [
+            // The top of a mount is in a folder of the other disk.
+            (
+                Arc::new(LsTool::for_cwd(here.clone())),
+                serde_json::json!({ "path": dead }),
+            ),
+            (
+                Arc::new(GrepTool::for_cwd(here.clone())),
+                serde_json::json!({"path": dead, "pattern": "x"}),
+            ),
+            (
+                Arc::new(GlobTool::for_cwd(here.clone())),
+                serde_json::json!({"pattern": format!("{there}/work/**/*.rs")}),
+            ),
+            (
+                Arc::new(edit),
+                serde_json::json!({"patch": format!("[{there}/file#ABCD]\nDEL 1")}),
+            ),
+            (
+                Arc::new(WriteTool::for_cwd(here)),
+                serde_json::json!({"path": file, "content": "x"}),
+            ),
+            (
+                Arc::new(WriteTool::for_cwd(dead.clone())),
+                serde_json::json!({"path": "file", "content": "x"}),
+            ),
+        ];
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
         let config = AgentConfig::new(model, "");
-        for (folder, path) in [(&dead, Path::new("file")), (&healthy, &file)] {
-            let tool = crate::tools::write::WriteTool::for_cwd(folder.clone());
-            let span = tracing::Span::none();
-            let outcome = run_one(
-                Some(Arc::new(tool)),
+        for (tool, args) in calls {
+            let name = tool.name().to_owned();
+            let (span, id) = (tracing::Span::none(), "call".into());
+            let call = run_one(
+                Some(tool),
                 &config,
-                "call".into(),
-                "write".into(),
-                serde_json::json!({"path": path, "content": "x"}),
+                id,
+                name.clone(),
+                args,
                 &span,
                 |_, _| {},
             );
-            let outcome = outcome.await;
+            let outcome = call.await;
             let text = outcome.content[0].as_text().unwrap();
             assert!(
                 outcome.is_error && text.contains("does not answer"),
-                "{text}"
+                "{name}: {text}"
             );
         }
         assert!(!file.exists());
+        assert_eq!(disk.looks().0, 1, "one thread waits for that disk");
     }
 
     #[tokio::test]

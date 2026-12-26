@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -469,8 +469,8 @@ fn head_and_tail(text: &str) -> (usize, usize) {
 
 #[async_trait]
 impl AgentTool for BashTool {
-    fn folder(&self) -> Option<&Path> {
-        self.cwd.as_deref()
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        self.cwd.iter().cloned().collect()
     }
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
         // The first call can wait for the delete guard's self-test.

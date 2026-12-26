@@ -955,8 +955,8 @@ impl SpillingTool {
 
 #[async_trait]
 impl AgentTool for SpillingTool {
-    fn folder(&self) -> Option<&Path> {
-        self.inner.folder()
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        self.inner.places(args)
     }
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
         self.inner.execute_timeout(args)
