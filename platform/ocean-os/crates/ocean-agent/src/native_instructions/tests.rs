@@ -95,7 +95,7 @@ fn a_file_without_room_leaves_its_path_and_the_others_stay() {
 /// The bytes count as they are sent, where a line break or a quote takes two.
 #[test]
 fn every_file_is_named_however_little_room_there_is() {
-    let project = Project::with_rules(&[10, 10, 10]);
+    let project = Project::with_rules(&[1_000; 3]);
     let quotes = "\"".repeat(24_000);
     let told = project.told(ProviderId::Grok, None, Some(&quotes));
     assert_eq!(told.to_read.len(), 3);

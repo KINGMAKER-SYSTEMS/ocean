@@ -23,7 +23,7 @@ cp "$file" "$sent/$(ls "$sent" | wc -l | tr -d ' ')"
 echo '{"type":"text","data":"ANSWER"}'
 echo '{"type":"end","stopReason":"end_turn"}'
 "#;
-const TURNS: usize = 25;
+const TURNS: usize = 40;
 
 /// Runs one turn of the chat to its end and returns the chat.
 async fn say(daemon: &Daemon, chat: &Value, cwd: &Path, prompt: &str) -> Value {
