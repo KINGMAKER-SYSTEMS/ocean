@@ -4,6 +4,7 @@ use ocean_core::{clients::ClientProfile, wake, ContextBreakdown, SessionGoal, Se
 use ocean_core::{CONTINUATION_IN_FULL, CONTINUATION_MARKER};
 use ocean_protocol::call_tool::with_targets;
 use ocean_runtime::context_checkpoint::COMPACTED_NOTICE;
+use ocean_spawn::folder::ask_one;
 use std::io::{Read, Write};
 
 mod autotitle;
@@ -612,10 +613,13 @@ const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// Git metadata is best-effort. In particular, git can hang in getcwd when a
 /// session's worktree has been deleted. Bound every probe and reap timed-out
 /// children rather than retaining a daemon slot (and a git process) forever.
-fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(cwd).arg("rev-parse").args(args);
-    git_output_with_timeout(&mut command, GIT_PROBE_TIMEOUT)
+fn git_output(cwd: &Path, args: &'static [&'static str]) -> Option<String> {
+    let ask = move |cwd: &Path| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(cwd).arg("rev-parse").args(args);
+        git_output_with_timeout(&mut command, GIT_PROBE_TIMEOUT)
+    };
+    ask_one(cwd, ask).ok()?
 }
 
 fn git_output_with_timeout(

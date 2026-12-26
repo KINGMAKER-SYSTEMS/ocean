@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use futures::future::maybe_done;
-use ocean_spawn::{command, stay_if_the_process_ends, walls::may_write, Group, Purpose};
+use ocean_spawn::{
+    command, folder::start_in, stay_if_the_process_ends, walls::may_write, Group, Purpose,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout, Command};
@@ -467,6 +469,9 @@ fn head_and_tail(text: &str) -> (usize, usize) {
 
 #[async_trait]
 impl AgentTool for BashTool {
+    fn places(&self, _args: &Value) -> Vec<PathBuf> {
+        self.cwd.iter().cloned().collect()
+    }
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
         // The first call can wait for the delete guard's self-test.
         let guard_wait = if self.guard().is_some() { 35 } else { 0 };
@@ -749,9 +754,6 @@ impl BashTool {
         reported_timeout_ms: u64,
         progress: ToolProgress,
     ) -> Result<AgentToolResult, String> {
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
         // stdin is closed, not inherited: a command that prompts interactively
         // (sudo, a pager, `read`) fails fast instead of hanging until timeout.
         command.stdin(Stdio::null());
@@ -761,8 +763,11 @@ impl BashTool {
         // one whose turn is CANCELLED (the loop drops in-flight tool futures on
         // cancel) — kept running as an orphan forever: `sleep 600` outliving the
         // turn, a hung server surviving the session.
-        let (mut child, mut process_tree) =
-            Group::start(&mut command).map_err(|e| format!("spawn: {e}"))?;
+        let started = match &self.cwd {
+            Some(cwd) => start_in(cwd, command, Group::start).await,
+            None => Group::start(&mut command),
+        };
+        let (mut child, mut process_tree) = started.map_err(|e| format!("spawn: {e}"))?;
         if let Some(launch) = launch {
             launch.started(child.id());
         }

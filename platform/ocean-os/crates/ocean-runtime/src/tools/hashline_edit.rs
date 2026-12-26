@@ -17,7 +17,7 @@ use ocean_hashline::{apply_patch, ApplyError, NoopLoopGuard, Patch, Recovery};
 use serde_json::{json, Value};
 
 use crate::progress::ToolProgress;
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::tools::read::SharedSnapshots;
 use crate::tools::save::{save_all, with_notes, Found};
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
@@ -46,6 +46,13 @@ impl HashlineEditTool {
 
 #[async_trait]
 impl AgentTool for HashlineEditTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        let patch = args["patch"].as_str().map(Patch::parse);
+        let sections = patch.and_then(Result::ok).map(|patch| patch.sections);
+        let sections = sections.unwrap_or_default();
+        let files = sections.iter().map(|section| &*section.path);
+        places(self.cwd.as_deref(), files)
+    }
     fn execute_timeout(&self, _args: &Value) -> std::time::Duration {
         std::time::Duration::from_secs(120)
     }

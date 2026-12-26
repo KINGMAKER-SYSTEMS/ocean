@@ -1,0 +1,8 @@
+time:      [02:40] [12-26-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/turns-wait-for-their-disk
+type:      [review]
+area:      [backend]
+
+Four ways were left to lose threads to a disk that does not answer, or to take a waking disk for a dead one. A chat in a healthy folder that had once used a file on such a disk lost a thread after every round, because the search for folder rules looked at each file of the history: it now asks the folders of files elsewhere first, and `read_in` works on a thread of its own and does not begin work again that hangs. A tool was asked only about `path`, and about the folder around it: `ls`, `grep` and `glob` on the top of a mount began and hung for ten minutes, and so did a patch or a question to a language server about a file there. Now every tool names all places of a call (`AgentTool::places`) and those are asked themselves. A disk that needs five seconds to wake up made a new chat lose its project and a helper its folder, since three seconds were enough to give up; whoever decides something waits for ten first. The settings asked one trusted project after the other while every turn waited for the lock; they ask about all at once and hold no lock. A mention in a room counts also when the page that sent it closes while the disk wakes up, and an editor says once that a turn waits for its disk. `tests/dead_disk.rs` has a chat with such a history and the tools that name a place elsewhere. Two tests that failed once on a Mac were wrong about time and not about Ocean: one read a message before it was saved, the other took a late last wake for a dispatcher that never sleeps.
+_________________________________________________________________________________
