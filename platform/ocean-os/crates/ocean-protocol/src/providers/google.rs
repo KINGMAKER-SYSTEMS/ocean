@@ -338,7 +338,7 @@ fn gemini_schema(schema: &Value) -> Value {
     Value::Object(cleaned)
 }
 
-fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
+pub(crate) fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Value {
     let mut body = json!({
         "contents": convert_messages(&context.messages, &model.id),
     });

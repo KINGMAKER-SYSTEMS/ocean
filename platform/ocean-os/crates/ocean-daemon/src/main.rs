@@ -20,7 +20,8 @@ use axum::{
 };
 use chrono::{DateTime, TimeZone, Utc};
 use ocean_agent::{
-    AgentRuntime, PromptControl, SessionOperationLease, SessionWindow, TurnProvenance,
+    harness_profile, AgentRuntime, PromptControl, SessionOperationLease, SessionWindow,
+    TurnProvenance,
 };
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
@@ -83,10 +84,6 @@ use ocean_agent_sdk::{AgentRole, Federation};
 /// a boot-time readiness summary. Called once at the top of `main`.
 mod startup;
 
-/// W0 — effective per-surface harness gates. Resolves only the behavior this
-/// seam currently controls (hashline edits and artifact spill); global/unwired
-/// capabilities are intentionally not advertised here.
-mod harness_profile;
 // Work that a chat gives to helpers (sessions of their own), and their results.
 mod helpers;
 // What a helper asks whoever gave it the task, and the answer.

@@ -101,3 +101,22 @@ pub async fn stream_simple(
     let result = meter::measure(model, options, request).await;
     readiness::observe(model, options, result).await
 }
+
+/// The body that [`stream_simple`] sends for this request, for programs that measure
+/// requests. A route that builds none, such as a native CLI, is an error.
+pub fn request_body(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+) -> Result<serde_json::Value> {
+    let context = &*pictures::within_limits(model, context);
+    match model.api.as_str() {
+        "anthropic-messages" => Ok(providers::anthropic::build_body(model, context, options)),
+        "openai-completions" => providers::openai::build_body(model, context, options),
+        "codex-responses" | "openai-responses" => {
+            Ok(providers::codex::build_body(model, context, options))
+        }
+        "google-generative-ai" => Ok(providers::google::build_body(model, context, options)),
+        other => Err(Error::UnsupportedProvider(other.into())),
+    }
+}

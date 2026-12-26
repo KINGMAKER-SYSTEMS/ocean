@@ -228,6 +228,43 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(line["bytes"], 25)
         self.assertIn(line["case"], {path.stem for path in score.FIXES.glob("*.json")})
 
+    def compare_recordings(self, change, recordings="same"):
+        """Of two results of `ocean-turn-replay`, the new one with `change` in its first job."""
+        case = {"status": "passed", "rounds": 10, "bytes": 1000, "definitions": 300, "results": 400, "reused": 900,
+                "not_called": 0, "requests": [[1000, 300, 400, 900]]}
+        gone = {"status": "failed", "rounds": 0, "bytes": 0, "error": "this build cannot play it"}
+        cases = {"chat-001": case, "job-001": case, "job-002": case, "job-003": gone}
+        for name, rows, of in (("old", cases, "same"), ("new", {**cases, "job-001": {**case, **change}}, recordings)):
+            (self.root / f"{name}.json").write_text(json.dumps({
+                "schema": 1, "revision": name, "recordings": of, "passed": 3, "rounds": 30, "bytes": 3000, "cases": rows,
+            }))
+        return self.run_cli("compare", self.root / "old.json", self.root / "new.json")
+
+    def test_two_replays_are_shown_side_by_side(self):
+        code, out = self.compare_recordings({"bytes": 800, "definitions": 100, "reused": 700})
+        self.assertEqual(code, 0)
+        self.assertIn("Before old: 3 of 4 recorded chats play to their end, 30 requests, 3,000 bytes\n", out)
+        self.assertIn(textwrap.dedent("""
+            | 1 chats | before | now | |
+            |---|---:|---:|---:|
+            | requests | 10 | 10 | +0.0% |
+            """), out)
+        for line in ("| 2 jobs | before | now | |", "| bytes | 2,000 | 1,800 | -10.0% |",
+                     "| of them tool definitions | 600 | 400 | -33.3% |",
+                     "| calls of tools that the build does not have | 0 | 0 |  |"):
+            self.assertIn(f"\n{line}\n", out)
+
+    def test_a_request_that_no_cache_can_reuse_is_worse(self):
+        code, out = self.compare_recordings({"reused": 0})
+        self.assertEqual(code, 1)
+        self.assertIn("- job-001 takes 1,000 bytes that no cache can have, before 100.\n", out)
+        self.assertNotIn("job-002", out)
+
+    def test_only_the_same_recordings_are_compared(self):
+        code, out = self.compare_recordings({}, recordings="others")
+        self.assertEqual(code, 2)
+        self.assertIn("not about the same cases", out)
+
     @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
     def test_real_daemon_is_scored(self):
         cases = ("2589-message-sent-twice", "7a9d36df-commit-between-turns")

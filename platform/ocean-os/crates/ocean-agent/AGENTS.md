@@ -394,6 +394,18 @@ transcripts by session id.
 - `src/session/saved_job.rs` reads a factory job from its session file for
   `src/bin/ocean-code-replay.rs`, which measures a starting pack of `ocean-code`
   (rules in [`crates/AGENTS.md`](../AGENTS.md)). Nothing of it reaches a turn.
+- `src/turn_replay.rs` plays a saved chat, which `src/session/recorded.rs` takes apart,
+  through `run_prompt` for the program `ocean-turn-replay` (how to use it:
+  [`ops/README.md`](../../ops/README.md)). It exists only under `test-observe`, so no
+  release has it. `Recording::take_over` comes after everything that adds a tool to a turn
+  and wraps them all: a recorded call never reaches a tool, whatever its name. Keep it the
+  last step before the loop starts, and let it clear whatever new part of `AgentConfig`
+  acts, asks or reads the disk. The program shuts the owner's environment out before its
+  first thread, and prints no name, path or word of a chat, not even in an error. Verify
+  with `cargo test --locked -p ocean-agent --lib replay` and
+  `cargo test --locked -p ocean-agent --test turn_replay`.
+- `src/harness_profile.rs` says which tools and output rules a client's turns get. The
+  daemon and the replay ask it, so that both send the same requests.
 - `src/starting_pack.rs` puts the code that a task names in front of the first message
   of a chat, when `[code] starting_pack` says so. The pack is part of the accepted
   message: only a chat without messages gets one, a turn that goes on (`carried`) and a

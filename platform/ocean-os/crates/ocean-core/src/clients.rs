@@ -23,8 +23,8 @@ pub const HELPER: &str = "ocean-helper";
 /// The flag of a client that has none of its own.
 pub const NO_FLAG: &str = "?";
 
-/// Which bundle of tools and output rules a client's turns get. The daemon's
-/// `harness_profile` module holds what is in each.
+/// Which bundle of tools and output rules a client's turns get. The
+/// `harness_profile` module of ocean-agent holds what is in each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessProfile {
     /// Ocean's terminal and AgentsWorld's chat.

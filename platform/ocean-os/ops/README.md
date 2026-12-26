@@ -255,7 +255,43 @@ Compare scores of the same kind of build, because its features decide which tool
 holds. A change for the worse that is wanted gets a line in
 [`accepted.toml`](eval-fixtures/accepted.toml) with its reason, for one old score.
 
+### Requests of recorded chats
+
+`ocean-turn-replay` sends saved chats through a build of the agent and measures every
+request. The recorded replies stand in for the model and the recorded results for the
+tools, so no model is asked and no recorded tool runs. Use `score` to see whether a whole
+daemon, with its own tools and routes, still does what invented cases expect of it. Use the
+replay to see what a change to the prompt, the tool definitions, the history or the cut of
+results does to the size of long real chats; a pull request that promises a saving quotes it.
+
 ```sh
+cargo build --locked --release -p ocean-agent --features test-observe --bin ocean-turn-replay
+target/release/ocean-turn-replay draw --sessions <config folder>/sessions --to <private folder>
+target/release/ocean-turn-replay run --recordings <private folder> \
+  --revision "$(git rev-parse --short HEAD)" --to new.json
+python3 ops/ocean_eval.py compare old.json new.json
+```
+
+- `draw` copies up to 50 chats of a person and 150 factory jobs, chosen by a hash of their
+  ids. Do it once, and play the same folder with every build: `compare` refuses two results
+  of different recordings. The folder holds whole chats, so `draw` makes it for its owner
+  alone and refuses a place inside a repository. The result has numbers only.
+- `compare` prints a table of the requests, their bytes, what of these are tool definitions
+  and tool results, and how much of each request equals the start of the one before, which
+  a provider's cache can reuse. Nothing counts as equal when the system prompt or the tools
+  changed. It returns 1 as for a score, and also when a chat takes over 10% more bytes that
+  no cache can have. In the file, `requests` has the bytes, definitions, results and reuse
+  of each request.
+- It shows what Ocean sends, not what a model would do with it. The program runs without the
+  owner's settings, logins, skills, notes and tool servers, and in an empty folder without
+  `AGENTS.md`. The daemon's own tools are missing from the definitions. A call of one, or of
+  a tool that the build renamed or did not offer, still counts with its recorded result, and
+  `not_called` says how many there are.
+- Chats on a native CLI cannot be played, because the program builds the requests itself.
+- Take both results on the same computer: the requests name its temporary folder.
+
+```sh
+cargo test --locked -p ocean-agent --test turn_replay
 python3 -B -m unittest discover -s ops -p test_stand_in.py
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
 python3 -B -m unittest discover -s ops -p test_score.py

@@ -41,8 +41,8 @@ use serde_json::Value;
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
 pub use session::{
-    BadEnding, FileEdits, SavedJob, Session as StoredSession, SessionGoalError, SessionOverview,
-    SessionWindow, SessionWork, TitleSource, SESSION_GOAL_MAX_BYTES,
+    session_files, BadEnding, FileEdits, SavedJob, Session as StoredSession, SessionGoalError,
+    SessionOverview, SessionWindow, SessionWork, TitleSource, SESSION_GOAL_MAX_BYTES,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -75,6 +75,7 @@ mod git_project;
 pub use git_project::ProjectIndex;
 mod failover;
 mod handoff;
+pub mod harness_profile;
 mod hook_log;
 mod lend;
 pub use lend::lend;
@@ -95,6 +96,8 @@ pub use provenance::TurnProvenance;
 pub mod settings_file;
 mod step_hooks;
 mod turn_hooks;
+#[cfg(any(test, feature = "test-observe"))]
+pub mod turn_replay;
 mod wakes;
 pub mod walls;
 mod web_search;
@@ -768,6 +771,9 @@ pub struct AgentRuntime {
     /// some rounds and then fails can be driven through `prompt`.
     #[cfg(any(test, feature = "test-observe"))]
     test_turn_provider: Option<TestCompactProvider>,
+    /// Plays a saved chat in place of the model and of every tool.
+    #[cfg(any(test, feature = "test-observe"))]
+    recording: Option<Arc<turn_replay::Recording>>,
     /// Injected after the accepted-user checkpoint, before any provider/tool work.
     #[cfg(test)]
     test_dispatch_status: HashMap<&'static str, u16>,
@@ -859,6 +865,8 @@ impl AgentRuntime {
             test_compact_provider: None,
             #[cfg(any(test, feature = "test-observe"))]
             test_turn_provider: None,
+            #[cfg(any(test, feature = "test-observe"))]
+            recording: None,
             #[cfg(test)]
             test_dispatch_status: HashMap::new(),
             #[cfg(test)]
@@ -4181,6 +4189,10 @@ impl AgentRuntime {
         #[cfg(any(test, feature = "test-observe"))]
         if let Some(provider) = self.test_turn_provider.as_ref() {
             cfg = cfg.with_provider(provider.0.clone());
+        }
+        #[cfg(any(test, feature = "test-observe"))]
+        if let Some(recording) = &self.recording {
+            recording.take_over(&mut cfg);
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -12302,6 +12314,7 @@ done
             test_env,
             test_compact_provider: None,
             test_turn_provider: None,
+            recording: None,
             test_dispatch_status: HashMap::new(),
             test_dispatch_attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
         }

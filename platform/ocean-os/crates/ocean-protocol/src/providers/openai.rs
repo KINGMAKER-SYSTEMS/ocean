@@ -825,7 +825,11 @@ fn name_tool_call_format(messages: &mut Vec<Value>, model: &Model, has_tools: bo
     }
 }
 
-fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Result<Value> {
+pub(crate) fn build_body(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+) -> Result<Value> {
     if !context.dynamic_tool_declarations.is_empty() && !model.supports_dynamic_tools() {
         return Err(Error::UnsupportedProvider(format!(
             "dynamic tool declarations require a Kimi K3 route, got {}/{}",
