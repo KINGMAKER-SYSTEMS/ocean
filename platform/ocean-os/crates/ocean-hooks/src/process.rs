@@ -8,7 +8,7 @@ use std::{
 
 use ocean_spawn::{
     command,
-    folder::{look_in_time, start_apart, PATIENCE},
+    folder::{look_in_time, start_on_a_thread, PATIENCE},
     stay_if_the_process_ends, Group, Purpose,
 };
 use tokio::{
@@ -114,7 +114,11 @@ async fn run_to_the_end(
     command.env("CLAUDE_PROJECT_DIR", cwd);
 
     let limit = Duration::from_secs(hook.timeout_secs.max(1));
-    let started = time::timeout(limit.max(PATIENCE), start_apart(command, Group::start)).await;
+    let started = time::timeout(
+        limit.max(PATIENCE),
+        start_on_a_thread(command, Group::start),
+    )
+    .await;
     let started = started.unwrap_or_else(|late| Err(late.into()));
     let (mut child, mut group) = started.map_err(|error| not_started(&error))?;
 

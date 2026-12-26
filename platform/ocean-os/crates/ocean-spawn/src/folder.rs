@@ -4,12 +4,12 @@
 //! such a folder in another way.
 
 use std::{
+    any::TypeId,
     collections::{HashMap, HashSet, VecDeque},
     fmt,
-    future::pending,
     hash::Hash,
     io,
-    panic::resume_unwind,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     thread,
@@ -20,7 +20,7 @@ use tokio::{
     process::Command,
     runtime::{Handle, RuntimeFlavor},
     sync::{oneshot, watch},
-    task::{block_in_place, spawn_blocking},
+    task::block_in_place,
     time::{sleep, timeout, timeout_at, Instant},
 };
 
@@ -32,10 +32,10 @@ pub mod dead_disk;
 /// A folder that has said nothing for so long is on a disk that does not answer. One that
 /// has to wake up first, or a computer with much to do, needs a few seconds.
 pub const PATIENCE: Duration = Duration::from_secs(10);
-/// So long somebody waits for all that [`read_in`] reads.
+/// So long somebody waits for all that [`read_in`] reads. After that it hangs.
 const LONGEST: Duration = Duration::from_secs(30);
 /// The same as [`PATIENCE`] for [`ask`]: its folders are only a part of what somebody
-/// waits for.
+/// waits for. Whoever refuses something for want of an answer asks [`look_in_time`] first.
 const SHORT_PATIENCE: Duration = Duration::from_secs(3);
 /// After so long, the folders that still wait for their turn get as many threads again.
 const PAUSE: Duration = Duration::from_millis(200);
@@ -62,8 +62,17 @@ struct Question {
     begun: Instant,
     /// Somebody has given up waiting for it.
     hangs: bool,
-    /// For everybody who only wants to know where the folder is.
-    look: Option<watch::Receiver<Option<Answer>>>,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+enum Kind {
+    /// Where the folder is. Everybody who only wants to know that waits for the same one.
+    Look(watch::Receiver<Option<Answer>>),
+    /// What somebody [`ask`]s.
+    Other,
+    /// What [`read_in`] does, by the type of the work. The folder itself has answered.
+    Reading(TypeId),
 }
 
 /// The questions without an answer, by a number of their own.
@@ -94,13 +103,13 @@ impl Drop for Asking {
 }
 
 impl Open {
-    fn add(&mut self, folder: &Path, look: Option<watch::Receiver<Option<Answer>>>) -> Asking {
+    fn add(&mut self, folder: &Path, kind: Kind) -> Asking {
         self.last += 1;
         let question = Question {
             folder: folder.to_owned(),
             begun: Instant::now(),
             hangs: false,
-            look,
+            kind,
         };
         self.questions.insert(self.last, question);
         Asking(self.last)
@@ -109,6 +118,17 @@ impl Open {
     fn about<'a>(&'a mut self, folder: &'a Path) -> impl Iterator<Item = &'a mut Question> {
         let questions = self.questions.values_mut();
         questions.filter(move |question| question.folder == folder)
+    }
+
+    /// `None` while the same work in this folder hangs: each time costs one more thread.
+    fn add_reading(&mut self, folder: &Path, work: TypeId) -> Option<Asking> {
+        let is_same = |kind: &Kind| matches!(kind, Kind::Reading(other) if *other == work);
+        let mut same = self
+            .about(folder)
+            .filter(|question| is_same(&question.kind));
+        let hangs = same.any(|question| question.begun.elapsed() >= LONGEST);
+        drop(same);
+        (!hangs).then(|| self.add(folder, Kind::Reading(work)))
     }
 
     fn give_up(&mut self, folder: &Path) {
@@ -146,23 +166,40 @@ async fn heard(mut look: watch::Receiver<Option<Answer>>) -> Option<Answer> {
     look.wait_for(Option::is_some).await.ok()?.clone()
 }
 
+/// Whether the disk with this file or folder answers, be it there or not. The folder around
+/// it comes first, so that the next file there is known to hang.
+pub async fn reach(path: &Path) -> Result<(), NoAnswer> {
+    for place in path.parent().into_iter().chain([path]) {
+        look_in_time(place).await?;
+    }
+    Ok(())
+}
+
 /// Do `work` that reads in this folder on a thread that may wait for it. It gets
 /// [`LONGEST`], because a disk can also stop answering in the middle, and a link in the
-/// folder can lead to another one.
-pub async fn read_in<T: Send + 'static>(
+/// folder can lead to another one. After that the same work does not begin there again
+/// until it has ended.
+pub async fn read_in<T: Send + 'static, W: FnOnce() -> T + Send + 'static>(
     folder: &Path,
-    work: impl FnOnce() -> T + Send + 'static,
+    work: W,
 ) -> Result<T, NoAnswer> {
     look_in_time(folder).await?;
-    let work = spawn_blocking(on_another_thread(work));
-    match timeout(LONGEST, work).await.map_err(|_| NoAnswer)? {
-        Ok(done) => Ok(done),
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => resume_unwind(panic),
-            // The process ends.
-            Err(_) => pending().await,
-        },
-    }
+    let asking = open().add_reading(folder, TypeId::of::<W>());
+    let asking = asking.ok_or(NoAnswer)?;
+    #[cfg(any(test, feature = "test-observe"))]
+    let number = asking.0;
+    let reading = on_a_thread("ocean-read", move || {
+        let _asking = asking;
+        work()
+    });
+    #[cfg(any(test, feature = "test-observe"))]
+    dead_disk::stop_the_clock(move || open().questions.contains_key(&number));
+    let read = timeout(LONGEST, reading).await;
+    let read = read.map_err(io::Error::from).and_then(|done| done);
+    read.map_err(|error| {
+        tracing::warn!(folder = %folder.display(), %error, "it could not be read");
+        NoAnswer
+    })
 }
 
 /// Start a program in this folder, if its disk answers.
@@ -173,25 +210,36 @@ pub async fn start_in<T: Send + 'static>(
 ) -> io::Result<T> {
     look_in_time(folder).await.map_err(io::Error::other)?;
     command.current_dir(folder);
-    let started = timeout(PATIENCE, start_apart(command, start)).await;
+    let started = timeout(PATIENCE, start_on_a_thread(command, start)).await;
     started.unwrap_or_else(|_| Err(io::Error::other(NoAnswer)))
 }
 
-/// Start a program on a thread of its own, which can be lost: its file, or its folder in
-/// spite of what was just heard of it, can be on a disk that does not answer. A program
-/// that starts when nobody waits for it any more is dropped at once.
-pub async fn start_apart<T: Send + 'static>(
+/// Start a program on a thread of its own: its file, or its folder in spite of what was
+/// just heard of it, can be on a disk that does not answer. A program that starts when
+/// nobody waits for it any more is dropped at once.
+pub async fn start_on_a_thread<T: Send + 'static>(
     mut command: Command,
     start: impl FnOnce(&mut Command) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    on_a_thread("ocean-start", move || start(&mut command)).await?
+}
+
+/// Do `work` on a new thread, which can be lost. The runtime has only so many for work that
+/// waits, and does not end before they do. An error when there is no thread to be had.
+async fn on_a_thread<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
     let (tell, told) = oneshot::channel();
     let runtime = Handle::current();
-    let thread = thread::Builder::new().name("ocean-start".into());
+    let work = on_another_thread(work);
+    let thread = thread::Builder::new().name(name.into());
     thread.spawn(move || {
         let _runtime = runtime.enter();
-        let _ = tell.send(start(&mut command));
+        let _ = tell.send(catch_unwind(AssertUnwindSafe(work)));
     })?;
-    told.await.map_err(io::Error::other)?
+    let done = told.await.map_err(io::Error::other)?;
+    Ok(done.unwrap_or_else(|panic| resume_unwind(panic)))
 }
 
 /// Ask the disk the same about each of these folders. One that does not answer is left out,
@@ -207,8 +255,9 @@ where
     T: Send + 'static,
 {
     {
+        let hangs = |it: &mut Question| it.hangs && !matches!(it.kind, Kind::Reading(_));
         let mut open = open();
-        folders.retain(|folder| !open.about(folder.as_ref()).any(|question| question.hangs));
+        folders.retain(|folder| !open.about(folder.as_ref()).any(hangs));
     }
     let hear = || hear_all(folders, Arc::new(question));
     let runtime = Handle::try_current().map(|runtime| runtime.runtime_flavor());
@@ -291,7 +340,7 @@ where
             return;
         };
         let answer = {
-            let _asking = open().add(folder.as_ref(), None);
+            let _asking = open().add(folder.as_ref(), Kind::Other);
             #[cfg(any(test, feature = "test-observe"))]
             dead_disk::wait_for(&folder.as_ref().to_string_lossy());
             question(&folder)
@@ -310,12 +359,16 @@ where
 fn look(folder: &Path) -> (Instant, watch::Receiver<Option<Answer>>) {
     let mut open = open();
     let mut questions = open.about(folder);
-    if let Some(look) = questions.find_map(|it| Some((it.begun, it.look.clone()?))) {
+    let looks = questions.find_map(|question| match &question.kind {
+        Kind::Look(told) => Some((question.begun, told.clone())),
+        _ => None,
+    });
+    if let Some(look) = looks {
         return look;
     }
     drop(questions);
     let (tell, told) = watch::channel(None);
-    let asking = open.add(folder, Some(told.clone()));
+    let asking = open.add(folder, Kind::Look(told.clone()));
     let begun = Instant::now();
     drop(open);
     let asked = folder.to_owned();
@@ -328,7 +381,8 @@ fn look(folder: &Path) -> (Instant, watch::Receiver<Option<Answer>>) {
     });
     #[cfg(any(test, feature = "test-observe"))]
     if started.is_ok() {
-        dead_disk::stop_the_clock(told.clone());
+        let told = told.clone();
+        dead_disk::stop_the_clock(move || told.has_changed().is_ok() && told.borrow().is_none());
     }
     // Without a thread the question is gone with what it was to do.
     drop(started);
@@ -346,21 +400,25 @@ fn where_is(folder: &Path) -> Answer {
 /// Ask what the disk has to say itself. The system answers for a network disk that is gone
 /// whatever it still knows: the attributes of a folder for half a minute, and Linux from
 /// version 4 of NFS on also what is in it, but never how full the disk is.
-fn reach_the_disk(folder: &Path) {
-    if let Ok(mut entries) = folder.read_dir() {
+fn reach_the_disk(path: &Path) {
+    if let Ok(mut entries) = path.read_dir() {
         entries.next();
     }
+    // One that is not there gets no answer, but the folder does in which it would be.
     #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-            return;
-        };
-        let mut room = std::mem::MaybeUninit::uninit();
-        // SAFETY: the path ends with a zero, and the system writes to `room` alone, which
-        // nobody reads.
-        unsafe { libc::statvfs(path.as_ptr(), room.as_mut_ptr()) };
-    }
+    let _ = path.ancestors().any(says_how_full_it_is);
+}
+
+#[cfg(unix)]
+fn says_how_full_it_is(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut room = std::mem::MaybeUninit::uninit();
+    // SAFETY: the path ends with a zero, and the system writes to `room` alone, which
+    // nobody reads.
+    unsafe { libc::statvfs(path.as_ptr(), room.as_mut_ptr()) == 0 }
 }
 
 #[cfg(test)]

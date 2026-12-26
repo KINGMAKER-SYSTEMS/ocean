@@ -80,22 +80,46 @@ async fn nothing_begins_in_a_folder_that_does_not_answer() {
     assert_eq!(Path::new(String::from_utf8(printed).unwrap().trim()), real);
 }
 
-/// A disk can stop answering in the middle, and a link can lead to another one.
+/// A disk can stop answering in the middle, and a link can lead to another one. Whoever
+/// waited may have gone away long before.
 #[tokio::test(start_paused = true)]
-async fn work_that_never_ends_is_given_up() {
+async fn work_that_never_ends_is_given_up_and_does_not_begin_again() {
     let (_root, folder) = folder("endless");
-    let (begin, begun) = oneshot::channel();
+    let begun = Arc::new(Mutex::new(0));
     let (end, never) = mpsc::channel::<()>();
-    let work = read_in(&folder, move || {
-        begin.send(()).unwrap();
-        never.recv().is_ok()
-    });
+    let never = Arc::new(Mutex::new(never));
+    let work = || {
+        let (begun, never) = (begun.clone(), never.clone());
+        read_in(&folder, move || {
+            *lock(&begun) += 1;
+            lock(&never).recv().is_ok()
+        })
+    };
     let clock = async {
-        begun.await.unwrap();
+        while *lock(&begun) == 0 {
+            tokio::task::yield_now().await;
+        }
         tokio::time::advance(LONGEST).await;
     };
-    assert_eq!(tokio::join!(work, clock).0, Err(NoAnswer));
+    assert_eq!(tokio::join!(work(), clock).0, Err(NoAnswer));
+    assert_eq!(work().await, Err(NoAnswer));
+    assert_eq!(*lock(&begun), 1);
+    // The folder itself answers, and so does other work there.
+    assert_eq!(read_in(&folder, || 7).await, Ok(7));
+    assert_eq!(ask_one(&folder, |_| 7), Ok(7));
+
     drop(end);
+    while !open().questions.values().all(|it| it.folder != folder) {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(work().await, Ok(false));
+}
+
+#[tokio::test]
+#[should_panic(expected = "as in the work")]
+async fn a_panic_reaches_whoever_waits() {
+    let (_root, folder) = folder("panics");
+    let _ = read_in(&folder, || panic!("as in the work")).await;
 }
 
 #[tokio::test]
@@ -105,6 +129,7 @@ async fn what_is_no_folder_is_an_answer_as_well() {
     std::fs::write(&file, "").unwrap();
     for named in [file, folder.join("gone"), PathBuf::new()] {
         assert_eq!(look_at(&named).await, None, "{}", named.display());
+        assert_eq!(reach(&named).await, Ok(()), "{}", named.display());
     }
 }
 

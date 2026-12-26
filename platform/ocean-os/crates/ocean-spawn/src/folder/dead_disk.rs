@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::watch;
-
 use super::{lock, PATIENCE};
 
 /// A test that is wrong ends all the same.
@@ -21,6 +19,8 @@ pub struct DeadDisk(&'static str);
 struct Asked {
     part: &'static str,
     answers_after: Duration,
+    /// It answers at once from then on.
+    awake_at: Option<Instant>,
     looks: usize,
     now: usize,
     most: usize,
@@ -43,6 +43,16 @@ impl DeadDisk {
         Self(part)
     }
 
+    /// It needs so long to wake up from now on.
+    pub fn waking(part: &'static str, needs: Duration) -> Self {
+        let disk = Self::slow(part, needs);
+        let mut asked = lock(&ASKED);
+        let own = asked.iter_mut().find(|asked| asked.part == part);
+        own.expect("it is new").awake_at = Some(Instant::now() + needs);
+        drop(asked);
+        disk
+    }
+
     /// How often somebody has looked there, and how many at the same time at most.
     pub fn looks(&self) -> (usize, usize) {
         let asked = lock(&ASKED);
@@ -59,9 +69,8 @@ impl Drop for DeadDisk {
 
 /// Tokio's clock runs ahead in a test that has paused it, unless a blocking task runs. A
 /// disk that answers at once must not seem to have taken long.
-pub(super) fn stop_the_clock<T: Send + Sync + 'static>(told: watch::Receiver<Option<T>>) {
+pub(super) fn stop_the_clock(is_open: impl Fn() -> bool + Send + 'static) {
     let begun = Instant::now();
-    let is_open = move || told.has_changed().is_ok() && told.borrow().is_none();
     tokio::task::spawn_blocking(move || {
         while is_open() && begun.elapsed() < PATIENCE {
             sleep(Duration::from_millis(1));
@@ -76,7 +85,9 @@ pub fn wait_for(folder: &str) {
         let there = asked.iter_mut().find(|asked| folder.contains(asked.part));
         there.map(|there| {
             change(there);
-            there.answers_after
+            let now = Instant::now();
+            let left = |at: Instant| at.saturating_duration_since(now);
+            there.awake_at.map_or(there.answers_after, left)
         })
     };
     let begun = Instant::now();
