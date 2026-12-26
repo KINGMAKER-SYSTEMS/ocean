@@ -32,6 +32,8 @@ const UNKNOWN_EVENTS: usize = 20;
 /// What a model reads of a run, at most.
 const TOLD_LINES: usize = 40;
 const TOLD_BYTES: usize = 8_000;
+/// Room for the note that several steps look the same.
+const NOTE_BYTES: usize = 40;
 
 /// Names of arguments, in lower case and without `_`. The first that a call has says
 /// what the call is about.
@@ -139,13 +141,18 @@ impl NativeRun {
         let mut is_full = false;
         let mut earlier = self.earlier_steps;
         for (about, step) in self.steps.iter().rev().filter_map(NativeStep::effect) {
+            // Different ones can look the same once a part is hidden or cut off.
+            let is_whole = !about.contains(MARK) && about.chars().count() < ARGUMENT_CHARS;
             // The newest state of a file or a command is the one that counts.
-            if let Some((_, steps)) = told.get_mut(about) {
-                *steps += 1;
+            if let Some((line, steps)) = told.get_mut(about) {
+                if !is_whole {
+                    *steps += 1;
+                    earlier += usize::from(line.is_none());
+                }
                 continue;
             }
             let line = format!("- {}: {about}{}", step.tool, step.state.told());
-            bytes += line.len() + 1;
+            bytes += line.len() + 1 + if is_whole { 0 } else { NOTE_BYTES };
             is_full |= lines.len() == TOLD_LINES || bytes > TOLD_BYTES;
             told.insert(about, ((!is_full).then_some(lines.len()), 1));
             if is_full {
@@ -154,10 +161,8 @@ impl NativeRun {
                 lines.push(line);
             }
         }
-        // They can be different ones once a part is hidden or cut off.
-        for (about, (line, steps)) in told {
-            let is_whole = !about.contains(MARK) && about.chars().count() < ARGUMENT_CHARS;
-            if let Some(line) = line.filter(|_| steps > 1 && !is_whole) {
+        for (line, steps) in told.into_values() {
+            if let Some(line) = line.filter(|_| steps > 1) {
                 let _ = write!(lines[line], " (the newest of {steps} that look the same)");
             }
         }
