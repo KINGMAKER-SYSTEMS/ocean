@@ -208,8 +208,13 @@ async fn a_question_never_comes_sooner_than_it_may_however_many_wait() {
     gh.has(&[("Build", None)]);
     let checks = gh.checks();
     let begun = Instant::now();
-    let chats = (0..20).map(|_| {
-        let mut chat = CommitChecks::new(&checks, &commit("a")).unwrap();
+    let chats = (0..20).map(|chat| {
+        // Some write the name in another way.
+        let commit = match chat % 2 {
+            0 => commit("a"),
+            _ => commit("a").replace("ada", "Ada"),
+        };
+        let mut chat = CommitChecks::new(&checks, &commit).unwrap();
         tokio::spawn(async move {
             for _ in 0..3 {
                 assert_eq!(chat.look().await, Ok(None));
@@ -327,7 +332,7 @@ async fn whoever_cannot_ask_says_why_and_a_refusal_is_respected() {
     let asked = gh.asked().len();
     let mut third = CommitChecks::new(&checks, &commit("c")).unwrap();
     let error = third.look().await.unwrap_err();
-    assert!(error.contains("wants 1 min "), "{error}");
+    assert!(error.contains("for another 1 min "), "{error}");
     assert_eq!(gh.asked().len(), asked, "nobody asks meanwhile");
 }
 

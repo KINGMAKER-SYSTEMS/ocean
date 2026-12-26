@@ -48,7 +48,7 @@ const NAMED: usize = 20;
 const NAME_BYTES: usize = 100;
 
 /// A commit of a repository on GitHub, written as `owner/repo@hash`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Commit {
     /// With its owner.
     repo: String,
@@ -111,7 +111,8 @@ impl Commit {
 /// Asks GitHub for all chats together.
 pub(crate) struct Checks {
     program: PathBuf,
-    commits: Mutex<HashMap<Commit, Arc<Mutex<Asked>>>>,
+    /// By the commit in small letters, because GitHub takes a name in any.
+    commits: Mutex<HashMap<String, Arc<Mutex<Asked>>>>,
     /// GitHub has refused, and is not asked before this.
     pause: Mutex<Option<Instant>>,
 }
@@ -152,7 +153,8 @@ impl Checks {
                 .is_ok_and(|asked| !asked.at.is_some_and(is_recent));
             Arc::strong_count(asked) > 1 || !has_rested
         });
-        commits.entry(commit.clone()).or_default().clone()
+        let commit = commit.to_string().to_ascii_lowercase();
+        commits.entry(commit).or_default().clone()
     }
 
     /// How far they are now, and not how far they were before the call: somebody may just
@@ -173,7 +175,7 @@ impl Checks {
             if !left.is_zero() {
                 let left = text::duration(left);
                 return Err(format!(
-                    "GitHub was asked too often and wants {left} of peace"
+                    "GitHub was asked too often and is not asked for another {left}"
                 ));
             }
         }
