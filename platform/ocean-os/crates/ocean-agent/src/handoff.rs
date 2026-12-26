@@ -13,7 +13,9 @@ use ocean_context::{
     extract_claims, is_repo_relative, reverify, store, ClaimStatus, ExtractCtx, Handoff, ScopeRing,
     TreeSitterResolver, Velocity, WORKTREE,
 };
-use ocean_core::{DiffFile, FileChange, HandoffFile, SessionDiff, SessionGoalStatus};
+use ocean_core::{
+    DiffFile, DurableSessionTurn, FileChange, HandoffFile, SessionDiff, SessionGoalStatus,
+};
 use ocean_protocol::call_tool::with_targets;
 use ocean_protocol::{Content, Message};
 use ocean_runtime::context_checkpoint::summary_of_deleted_rows;
@@ -286,7 +288,11 @@ fn requests(session: &Session) -> String {
         .map(session::transcript_entry)
         .collect();
     let turn = session.durable_turn.as_ref();
-    if let Some(turn) = turn.filter(|turn| turn.accepted_user_boundary.is_none()) {
+    // Once the turn is over, no model may read a request that is not a row.
+    let is_waiting = |turn: &&DurableSessionTurn| {
+        turn.accepted_user_boundary.is_none() && turn.finished_ms.is_none()
+    };
+    if let Some(turn) = turn.filter(is_waiting) {
         // Its request is not among the rows yet.
         let request = Message::User {
             content: vec![Content::text(&turn.prompt)],

@@ -11,6 +11,7 @@ mod hub_keys;
 mod login_hub;
 mod model_list;
 mod models;
+mod native_abilities;
 mod native_claude;
 mod native_cli;
 mod operator_key;
@@ -35,6 +36,7 @@ pub use models::{
     PromptCache, ThinkingLevel, ThinkingLevels,
 };
 use models::{named_model, NAMED_MODELS};
+pub use native_abilities::{native_cli_abilities, native_cli_version, NativeAbilities};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_executable_with, native_cli_status,

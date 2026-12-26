@@ -125,6 +125,11 @@ fn a_reopened_chat_looks_like_the_live_one() {
             reason: "usage limit reached".into(),
             resets_in_secs: Some(60),
         }),
+        say(AgentTurnEvent::Notice {
+            session_id: SESSION,
+            turn_id: TURN,
+            message: "3 older messages left out".into(),
+        }),
         started(1, "edit", &edit, 1),
         finished(1, "edited", true),
         started(2, "bash", &bash, 2),
@@ -153,6 +158,7 @@ fn a_reopened_chat_looks_like_the_live_one() {
             {"role": "user", "text": "fix it"},
             {"role": "notice", "text":
                 account_switched("anthropic", "main", "2", "usage limit reached")},
+            {"role": "notice", "text": "3 older messages left out"},
             {"role": "assistant", "text": ""},
             result(0, "edit", "edited", false),
             result(1, "bash", "1 test failed", true),
@@ -172,6 +178,7 @@ fn a_reopened_chat_looks_like_the_live_one() {
     assert_eq!(shown, screen(&mut live));
     for part in [
         "anthropic login main: usage limit reached. The turn goes on with login 2",
+        "3 older messages left out",
         "let a = 2;",
         "1 test failed",
         "one: server error. The turn goes on with two",

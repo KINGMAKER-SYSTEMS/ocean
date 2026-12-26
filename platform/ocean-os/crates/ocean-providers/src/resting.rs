@@ -79,7 +79,7 @@ pub fn route_rests(env: &ProviderEnv, route: &RestingRoute) -> bool {
         return true;
     };
     // A login that ended meanwhile is renewed when the turn goes on.
-    let ended = config.credential.is_none();
+    let ended = config.credential.is_none() && !config.selection.provider.is_native_cli();
     let health = HealthStore::for_env(env).table();
     ended || RestingRoute::of(env, &health, &config).is_some()
 }

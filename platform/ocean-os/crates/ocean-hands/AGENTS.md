@@ -52,8 +52,8 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   model wrote. One thing that may not be kept means the whole task is not saved. A replay
   goes through `Hands::act` like any line, never repeats a step that may have been sent,
   and hands over to a model only when nothing was sent for that step.
-- `src/instant.rs` and `src/redact.rs` are ports of Freefall's Python. In `redact` the caller passes the secrets it
-  holds; a pattern that cannot finish hides the rest of the text.
+- `src/instant.rs` is a port of Freefall's Python. Keys and tokens in what the tools say are hidden by
+  `ocean_core::redact`, which was ported with it.
 - `src/pycompat/pyclass.rs` and `src/gate/pypatterns.rs` are generated. Do not edit
   them by hand.
 - Keep the MIT notice in `LICENSE` and `NOTICE`.

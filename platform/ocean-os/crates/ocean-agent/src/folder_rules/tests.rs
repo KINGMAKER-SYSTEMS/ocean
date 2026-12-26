@@ -75,6 +75,7 @@ impl Chat {
             usage: Usage::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 1,
         }));
         self.history.push(Message::ToolResult(ToolResultMessage {

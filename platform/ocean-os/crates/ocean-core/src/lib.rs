@@ -13,6 +13,7 @@ mod inspect;
 mod permission;
 mod permission_card;
 pub mod private_files;
+pub mod redact;
 pub mod speech;
 pub mod usage;
 pub mod usage_answers;
@@ -238,7 +239,8 @@ pub struct PromptResponse {
     pub code: Option<i32>,
     #[serde(default = "default_prompt_stop_reason")]
     pub stop_reason: String,
-    /// Total provider model rounds executed during this turn.
+    /// Total provider model rounds executed during this turn. Where the request limits
+    /// them with `max_turns`, each step of a native CLI is one.
     #[serde(default)]
     pub model_rounds: u32,
     pub wall_ms: u64,
@@ -684,7 +686,7 @@ pub struct DurableSessionTurn {
     /// Admission provenance. `None` (and every legacy file) is an ordinary
     /// operator turn. `"room"` marks a Room agent work card, which keeps its
     /// fail-on-restart sweep and is never continued by ordinary restart
-    /// recovery. `"continuation"` marks a turn the daemon itself submitted to
+    /// recovery, and neither is `"call"`, a turn of a voice call. `"continuation"` marks a turn the daemon itself submitted to
     /// continue an interrupted one, so an interrupted continuation is settled
     /// without scheduling another. `"wake"` marks one that the daemon started
     /// for a result; after a restart it wakes the session again instead. A turn
@@ -786,6 +788,9 @@ pub enum SessionGoalUpdate {
 
 /// [`DurableSessionTurn::origin`] of a Room agent work card.
 pub const TURN_ORIGIN_ROOM: &str = "room";
+/// [`DurableSessionTurn::origin`] of a turn that a voice call waits for. After a
+/// restart nobody is on the line any more.
+pub const TURN_ORIGIN_CALL: &str = "call";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
 pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
 /// [`DurableSessionTurn::origin`] of a turn that Ocean started because something the

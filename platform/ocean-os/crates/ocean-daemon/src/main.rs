@@ -93,6 +93,8 @@ mod helpers;
 // What a helper asks whoever gave it the task, and the answer.
 mod questions;
 
+#[cfg(test)]
+mod abandoned_turns;
 /// Bounded, fail-open post-turn advisor execution and attribution.
 mod advisor;
 /// "Always allow" answers of one run.
@@ -3193,7 +3195,7 @@ async fn prompt(
     req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some(lease),
+            Ok(lease) => Some(Arc::new(lease)),
             Err(_) => {
                 return (
                     StatusCode::CONFLICT,
@@ -3307,7 +3309,7 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
-    terminal_guard.durable.as_mut().unwrap().finish(lease, &res);
+    terminal_guard.durable.as_mut().unwrap().finish(&res);
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -3369,7 +3371,7 @@ async fn create_request(
     req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
-            Ok(lease) => Some(lease),
+            Ok(lease) => Some(Arc::new(lease)),
             Err(_) => {
                 return Json(RequestCreateResponse {
                     ok: false,
@@ -3444,11 +3446,7 @@ async fn create_request(
             }
             None => task_state.runtime.prompt(req, control).await,
         };
-        terminal_guard
-            .durable
-            .as_mut()
-            .unwrap()
-            .finish(session_lease.as_ref().unwrap(), &res);
+        terminal_guard.durable.as_mut().unwrap().finish(&res);
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result_for_registration(
             &task_state,
@@ -6404,12 +6402,11 @@ fn turn_failure(
 
 async fn persist_abandoned_session_turn(
     runtime: Arc<AgentRuntime>,
-    session_id: SessionId,
+    lease: Arc<SessionOperationLease>,
     request_id: RequestId,
     message: helpers::TurnMessage,
 ) {
-    let lease = runtime.session_operation(session_id).await;
-    let result = turn_failure(request_id, session_id, "interrupted");
+    let result = turn_failure(request_id, lease.session_id(), "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
     if let Some(mut message) = message.take().await {
         message.finish(&result).await;
@@ -6434,17 +6431,18 @@ fn persist_session_turn_result(
 /// Owns the durable marker from admission through the terminal callback.
 struct DurableTurnGuard {
     runtime: Arc<AgentRuntime>,
-    session_id: SessionId,
+    /// Kept until the end of the turn is saved: it has what the turn has said and done,
+    /// and no other turn of the session may come before that.
+    lease: Option<Arc<SessionOperationLease>>,
     request_id: RequestId,
     /// The turn's row, if its caller sent a `message_id` or once it has sent a task.
     message: helpers::TurnMessage,
-    armed: bool,
 }
 
 impl DurableTurnGuard {
     fn admit(
         runtime: &Arc<AgentRuntime>,
-        lease: &SessionOperationLease,
+        lease: &Arc<SessionOperationLease>,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
         Self::admit_with_provenance(runtime, lease, req, TurnProvenance::default())
@@ -6452,7 +6450,7 @@ impl DurableTurnGuard {
 
     fn admit_with_provenance(
         runtime: &Arc<AgentRuntime>,
-        lease: &SessionOperationLease,
+        lease: &Arc<SessionOperationLease>,
         req: &PromptRequest,
         provenance: TurnProvenance,
     ) -> Result<Self, &'static str> {
@@ -6496,32 +6494,38 @@ impl DurableTurnGuard {
         })?;
         Ok(Self {
             runtime: runtime.clone(),
-            session_id: lease.session_id(),
+            lease: Some(lease.clone()),
             request_id,
             message: helpers::TurnMessage::default(),
-            armed: true,
         })
     }
 
     async fn abandon(mut self) {
-        if self.armed {
-            self.armed = false;
-            persist_abandoned_session_turn(
-                self.runtime.clone(),
-                self.session_id,
-                self.request_id,
-                self.message.clone(),
-            )
-            .await;
+        if let Some(end) = self.abandoned() {
+            end.await;
         }
     }
 
-    fn finish(&mut self, lease: &SessionOperationLease, result: &ocean_core::PromptResponse) {
-        self.armed = !persist_session_turn_result(&self.runtime, lease, result);
+    /// Saves how a turn ended that [`Self::finish`] did not.
+    fn abandoned(&mut self) -> Option<impl std::future::Future<Output = ()>> {
+        let lease = self.lease.take()?;
+        let (runtime, message) = (self.runtime.clone(), self.message.clone());
+        Some(persist_abandoned_session_turn(
+            runtime,
+            lease,
+            self.request_id,
+            message,
+        ))
     }
 
-    /// Settle the caller's message row after [`Self::finish`], while the same
-    /// lease is still held. Drop the message after the lease.
+    fn finish(&mut self, result: &ocean_core::PromptResponse) {
+        let runtime = &self.runtime;
+        self.lease
+            .take_if(|lease| persist_session_turn_result(runtime, lease, result));
+    }
+
+    /// Settle the caller's message row after [`Self::finish`], while the caller
+    /// still holds the lease. Drop the message after the lease.
     async fn finish_message(
         &mut self,
         result: &ocean_core::PromptResponse,
@@ -6534,14 +6538,9 @@ impl DurableTurnGuard {
 
 impl Drop for DurableTurnGuard {
     fn drop(&mut self) {
-        if self.armed {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(persist_abandoned_session_turn(
-                    self.runtime.clone(),
-                    self.session_id,
-                    self.request_id,
-                    self.message.clone(),
-                ));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Some(end) = self.abandoned() {
+                handle.spawn(end);
             }
         }
     }
@@ -7222,7 +7221,7 @@ pub(crate) async fn agent_turn_admission(
         }
     };
     let session_lease = match session_lease {
-        Ok(lease) => lease,
+        Ok(lease) => Arc::new(lease),
         Err(_) => {
             return refused(
                 StatusCode::CONFLICT,
@@ -7664,6 +7663,13 @@ pub(crate) async fn agent_turn_admission(
                         hook,
                         event,
                         result,
+                        message,
+                    });
+                }
+                AgentEvent::Notice { message, .. } => {
+                    bridge_bus.emit(AgentTurnEvent::Notice {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
                         message,
                     });
                 }
@@ -8216,7 +8222,7 @@ pub(crate) async fn agent_turn_admission(
             .instrument(turn_span)
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
-        durable.finish(&session_lease, &res);
+        durable.finish(&res);
         {
             // It can have one only since it has sent a task.
             let mut slot = durable.message.lock().await;
@@ -11794,6 +11800,7 @@ mod tests {
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::HookRan { .. }
+            | AgentEvent::Notice { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolOutput { .. }
@@ -18327,6 +18334,12 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_list_preserves_picker_shape_and_readiness_fields() {
+        // The programs of this computer are not started.
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_list_preserves_picker_shape_and_readiness_fields",
+        ) {
+            return;
+        }
         let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let state = permission_test_state();
         let (provider, model) = state.runtime.current_model();
@@ -18349,13 +18362,14 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            11,
-            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, agent fallback and exact model"
+            12,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, native abilities, agent fallback and exact model"
         );
         assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
         assert_eq!(top["exact_model"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
+        assert_eq!(top["native_cli_abilities"], json!({}));
         let native = top["native_cli_status"]
             .as_object()
             .expect("native status metadata");
@@ -18474,6 +18488,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_lists_provider_logins_without_credentials() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_provider_logins_without_credentials",
+        ) {
+            return;
+        }
         let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let auth_file = dir.path().join("auth.json");
@@ -18864,6 +18883,77 @@ exit 1
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["native_cli_status"]["grok"], "out of credit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_catalog_says_what_an_installed_program_can_do_without_waiting_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_says_what_an_installed_program_can_do_without_waiting_for_it",
+        ) {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let grok = bin.path().join("grok");
+        // Its help waits for the first list, at most two seconds.
+        std::fs::write(
+            &grok,
+            r#"#!/bin/sh
+case "$*" in
+    models) echo grok-4.7 ;;
+    --version) echo 'grok 9.1' ;;
+    --help)
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [ -e "${0%/*}/listed" ] && break
+            /bin/sleep 0.1
+        done
+        echo '  -r, --resume <ID>  Go on' ;;
+    *) exit 9 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", bin.path());
+
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .with_state(permission_test_state());
+        let abilities = async || {
+            let request = persistent_room_http_request(
+                app.clone(),
+                axum::http::Method::GET,
+                "/v1/models",
+                None,
+                false,
+            );
+            let (status, _, body) = request.await;
+            assert_eq!(status, StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["native_cli_status"]["grok"], "signed in");
+            body["native_cli_abilities"].clone()
+        };
+        assert_eq!(abilities().await, json!({}));
+        std::fs::write(bin.path().join("listed"), "").unwrap();
+        let known = async {
+            loop {
+                let abilities = abilities().await;
+                if abilities != json!({}) {
+                    return abilities;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let known = tokio::time::timeout(limit, known).await;
+        assert_eq!(
+            known.expect("the help is read"),
+            json!({"grok": {
+                "version": "grok 9.1", "resume": true, "step_limit": false, "effort": false,
+                "tool_server": false, "many_messages": false, "asks_first": false,
+            }})
+        );
     }
 
     #[cfg(unix)]
@@ -19323,6 +19413,7 @@ esac
                 "current",
                 "exact_model",
                 "models",
+                "native_cli_abilities",
                 "native_cli_sandbox",
                 "native_cli_status",
                 "ok",
@@ -20091,10 +20182,9 @@ esac
             .record_turn_started_with_lease(&lease, successor, "successor")
             .unwrap();
         let expected = state.runtime.session_detail(session).unwrap();
-        drop(lease);
         persist_abandoned_session_turn(
             state.runtime.clone(),
-            session,
+            Arc::new(lease),
             legacy.request_id,
             helpers::TurnMessage::default(),
         )
@@ -20375,6 +20465,7 @@ esac
                 usage: Default::default(),
                 stop_reason: StopReason::Stop,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             };
             Ok(Box::pin(futures::stream::iter(vec![Ok(
@@ -20909,6 +21000,7 @@ esac
                 usage: Default::default(),
                 stop_reason: reason,
                 error_message: None,
+                native_run: None,
                 timestamp: 0,
             };
             Ok(Box::pin(futures::stream::iter(vec![Ok(
@@ -22514,6 +22606,7 @@ esac
                     usage: Usage::default(),
                     stop_reason: stop,
                     error_message: None,
+                    native_run: None,
                     timestamp: 0,
                 };
                 let evs: Vec<AssistantMessageEvent> = if round == 0 {

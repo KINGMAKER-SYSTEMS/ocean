@@ -36,6 +36,7 @@ impl ocean_protocol::Provider for Runs {
             usage: Default::default(),
             stop_reason: reason,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         let done = AssistantMessageEvent::Done { reason, message };

@@ -7,22 +7,29 @@
 
 use std::time::{Duration, Instant};
 
-use ocean_hands::redact::{MARK, MAX_SCAN, hide_long_tokens, redact, redact_provider_text};
+use ocean_core::redact::{hide_long_tokens, redact, redact_provider_text, MARK, MAX_SCAN};
 
 #[test]
 fn every_recorded_answer_is_the_same() {
     let secrets = ["zz9plural", "zz9plural-synthetic-777", "short"];
-    let cases: Vec<Vec<String>> = serde_json::from_str(include_str!("fixtures/redact_cases.json")).unwrap();
+    let cases: Vec<Vec<String>> =
+        serde_json::from_str(include_str!("fixtures/redact_cases.json")).unwrap();
     assert!(cases.len() > 600, "fixture too small: {}", cases.len());
     let mut wrong = vec![];
     for case in &cases {
         let case: Vec<String> = case.iter().map(|text| text.replace('¦', "")).collect();
         let provider = case.get(2).unwrap_or(&case[1]);
-        if redact(&case[0], &secrets) != case[1] || redact_provider_text(&case[0], &secrets) != *provider {
+        if redact(&case[0], &secrets) != case[1]
+            || redact_provider_text(&case[0], &secrets) != *provider
+        {
             wrong.push((case[0].clone(), redact(&case[0], &secrets), case[1].clone()));
         }
     }
-    assert!(wrong.is_empty(), "{} differ (text, got, want): {wrong:#?}", wrong.len());
+    assert!(
+        wrong.is_empty(),
+        "{} differ (text, got, want): {wrong:#?}",
+        wrong.len()
+    );
 }
 
 #[test]

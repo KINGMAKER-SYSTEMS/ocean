@@ -339,12 +339,12 @@ async fn refused_content_inside_a_stream_stays_final() {
         (
             &chat,
             json!({"error": {"type": "invalid_request_error", "code": "content_policy_violation", "message": "fixture"}}),
-            "invalid_request_error: fixture (code: \"content_policy_violation\")",
+            "the provider declined to answer: invalid_request_error: fixture (code: \"content_policy_violation\")",
         ),
         (
             &chat,
             json!({"error": {"type": "server_error", "code": "content_policy_violation", "message": "fixture"}}),
-            "server_error: fixture (code: \"content_policy_violation\")",
+            "the provider declined to answer: server_error: fixture (code: \"content_policy_violation\")",
         ),
         (
             &chat,
@@ -390,11 +390,14 @@ async fn refused_content_inside_a_stream_stays_final() {
     let failed = |error: Value| json!({"type": "response.failed", "response": {"error": error}});
     let mut refused: Vec<_> = [
         json!({"type": "error", "code": "a_new_code", "message": "fixture"}),
-        json!({"type": "error", "error": {"type": "server_error", "code": "content_policy_violation", "message": "fixture"}}),
         json!({"type": "error", "error": "fixture"}),
     ]
     .map(|frame| (frame, "codex stream error: fixture".to_string()))
     .into();
+    refused.push((
+        json!({"type": "error", "error": {"type": "server_error", "code": "content_policy_violation", "message": "fixture"}}),
+        "the provider declined to answer: codex stream error: fixture".into(),
+    ));
     // The refusal is in the type, or has a broad type beside it.
     for (code, kind) in [
         ("server_error", "invalid_request_error"),
@@ -406,16 +409,26 @@ async fn refused_content_inside_a_stream_stays_final() {
             format!("codex response response.failed: {code} fixture"),
         ));
     }
+    // What the reply had shown by then is to be discarded, which these words tell.
     for code in [
-        "invalid_prompt",
-        "context_length_exceeded",
         "content_policy_violation",
         "cyber_policy",
         "bio_policy",
         "misalignment_policy_violation",
+        "image_content_policy_violation",
+    ] {
+        refused.push((
+            failed(json!({"code": code, "message": "fixture"})),
+            format!(
+                "the provider declined to answer: codex response response.failed: {code} fixture"
+            ),
+        ));
+    }
+    for code in [
+        "invalid_prompt",
+        "context_length_exceeded",
         "model_not_found",
         "data_residency_mismatch",
-        "image_content_policy_violation",
         "invalid_image",
         "invalid_image_format",
         "invalid_base64_image",
@@ -438,6 +451,8 @@ async fn refused_content_inside_a_stream_stays_final() {
     for (frame, text) in refused {
         let error = end_of_stream(&codex, &frame).await.expect_err("an error");
         assert!(!error.is_retryable_availability(), "{frame}: {error:?}");
+        let is_declined = error.failure().class == FailureClass::Declined;
+        assert_eq!(is_declined, text.contains("declined"), "{frame}");
         let Error::InvalidResponse(actual) = error else {
             panic!("{frame}: {error:?}");
         };
@@ -568,9 +583,9 @@ async fn a_reply_claude_declined_ends_as_an_error() {
     for (details, text) in [
         (
             json!({"type": "refusal", "category": "cyber", "explanation": "fixture"}),
-            "fixture",
+            "the provider declined to answer: fixture",
         ),
-        (json!(null), "Claude declined to answer this request"),
+        (json!(null), "the provider declined to answer"),
     ] {
         let mut frames = call.to_vec();
         frames.push(json!({

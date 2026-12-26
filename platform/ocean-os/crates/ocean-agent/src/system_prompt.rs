@@ -30,7 +30,7 @@ Project instructions loaded for the current workspace override or extend this ba
 /// [`ocean_agent_sdk::turn_notes::workspace_line`]. Nothing that differs between
 /// two worktrees of a repository may enter the system prompt: it stays the same
 /// bytes after a commit, and two chats can share a provider's cache of it.
-const ENVIRONMENT: &str = "## Environment\n\
+pub(crate) const ENVIRONMENT: &str = "## Environment\n\
 - The `[workspace: cwd ... | root ... | branch ... @ ...]` line in the user's message says \
 where this turn works. It names the workspace root only if that is another folder.\n\
 - Treat the newest such line as ground truth; never guess or fabricate absolute paths outside it.\n\
@@ -51,6 +51,9 @@ const RETAIN: &str = "\
 convention, how something works. With `personal: true` it is for every project: the operator's \
 preferences. Keep each fact specific and self-contained; never save ephemeral task state. Use the \
 ID and revision from retain or recall for memory_edit.\n";
+
+/// Stands before the instruction files.
+pub(crate) const PROJECT_HEADER: &str = "\n----- project instructions -----\n";
 
 pub(crate) enum PromptMemoryContext {
     None,
@@ -148,7 +151,7 @@ pub(crate) fn append_turn_model_context(
     );
 }
 
-fn serving_route_line(route: &RuntimeState) -> String {
+pub(crate) fn serving_route_line(route: &RuntimeState) -> String {
     let selection = &route.provider_config.selection;
     let provider = selection.provider.as_str();
     let model = route.model.id.replace(char::is_control, "�");
@@ -255,20 +258,26 @@ fn assemble_system_prompt(
         prompt.push_str(RETAIN);
     }
     if !project.is_empty() {
-        prompt.push_str("\n----- project instructions -----\n");
+        prompt.push_str(PROJECT_HEADER);
         prompt.push_str(&project);
     }
+    append_client_text(&mut prompt, client_text);
+    (prompt, project.len())
+}
+
+pub(crate) fn append_client_text(prompt: &mut String, client_text: Option<&str>) {
     if let Some(text) = client_text {
         prompt.push_str("\n\n## Current client\n\n");
         prompt.push_str(text);
         prompt.push('\n');
     }
-    (prompt, project.len())
 }
 
 /// An instruction file, and what it adds to the prompt.
 pub(super) struct Instructions {
     pub(super) file: RulesFile,
+    /// Its path from the root of the workspace, if it is in one.
+    pub(super) label: String,
     pub(super) text: String,
 }
 
@@ -283,13 +292,20 @@ const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 64 * 1024;
 const MAX_PROJECT_PROMPT_TOTAL_BYTES: usize = 192 * 1024;
 
 fn load_project_prompt(start: &Path, grants: &[ProjectCompatibility]) -> String {
-    match project_instructions(start, grants) {
-        Ok(files) => files.into_iter().map(|file| file.text).collect(),
-        Err(error) => {
-            tracing::warn!(cwd = ?start, error = %format_args!("{error:#}"), "project instruction workspace unavailable");
-            String::new()
-        }
-    }
+    let files = usable_project_instructions(start, grants);
+    files.into_iter().map(|file| file.text).collect()
+}
+
+/// The instruction files of `start` as the operator's settings allow them now.
+pub(crate) fn project_instructions_or_none(start: &Path, config_dir: &Path) -> Vec<Instructions> {
+    usable_project_instructions(start, &project_grants(config_dir))
+}
+
+fn usable_project_instructions(start: &Path, grants: &[ProjectCompatibility]) -> Vec<Instructions> {
+    project_instructions(start, grants).unwrap_or_else(|error| {
+        tracing::warn!(cwd = ?start, error = %format_args!("{error:#}"), "project instruction workspace unavailable");
+        Vec::new()
+    })
 }
 
 /// The instructions of each folder from `start` up to its workspace root. A
@@ -317,6 +333,7 @@ fn project_instructions(
                         loaded_bytes: 0,
                         problem: Some(format!("{error:#}")),
                     },
+                    label: String::new(),
                     text: String::new(),
                 });
             }
@@ -356,6 +373,7 @@ fn load_project_instruction(
         file.problem = Some("the file is empty".into());
         return Ok(Some(Instructions {
             file,
+            label,
             text: String::new(),
         }));
     }
@@ -368,7 +386,7 @@ fn load_project_instruction(
         ));
     }
     let text = format!("\n\n----- {label} -----\n{body}");
-    Ok(Some(Instructions { file, text }))
+    Ok(Some(Instructions { file, label, text }))
 }
 
 pub(crate) fn select_project_instruction(

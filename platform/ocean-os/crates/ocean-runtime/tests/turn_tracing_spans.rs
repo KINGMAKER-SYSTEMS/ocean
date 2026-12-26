@@ -110,6 +110,7 @@ fn assistant_msg(content: Vec<Content>, stop: StopReason) -> AssistantMessage {
         usage: Usage::default(),
         stop_reason: stop,
         error_message: None,
+        native_run: None,
         timestamp: 0,
     }
 }

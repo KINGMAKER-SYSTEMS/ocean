@@ -537,6 +537,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: StopReason::ToolUse,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }
@@ -560,6 +561,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         })
     }

@@ -37,6 +37,7 @@ impl ocean_protocol::Provider for Model {
             usage: Default::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
+            native_run: None,
             timestamp: 0,
         };
         let done = AssistantMessageEvent::Done {
@@ -139,11 +140,11 @@ impl Fixture {
         self.state.session_messages.looks.load(Ordering::Relaxed)
     }
 
-    /// Wait until the dispatcher sleeps, and prove that it does.
+    /// Wait until the dispatcher sleeps for half a second. One that wakes itself never does.
     async fn falls_asleep(&self) {
         wait_for(async || (self.looks() > 0).then_some(())).await;
-        // What has just happened may still wake it, on a busy computer also late.
-        for _ in 0..20 {
+        // On a busy computer the end of a turn can wake it late.
+        for _ in 0..40 {
             let looks = self.looks();
             tokio::time::sleep(Duration::from_millis(500)).await;
             if self.looks() == looks {

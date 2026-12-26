@@ -28,8 +28,9 @@ use toml_edit::{
 use crate::{
     config::{
         AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
-        DeleteGuardSection, GithubSection, McpSection, OffshoreSection, ProjectCompatibility,
-        ProjectMcpApproval, ProjectRoots, StorageSection, TitlesSection, VoiceSection,
+        DeleteGuardSection, GithubSection, McpSection, NativeCliSection, OffshoreSection,
+        ProjectCompatibility, ProjectMcpApproval, ProjectRoots, StorageSection, TitlesSection,
+        VoiceSection,
         VoiceSttConfig, VoiceTtsConfig, WallsSection, WebSearchConfig,
     },
     durable,
@@ -38,7 +39,7 @@ use crate::{
 
 pub(crate) const FILE: &str = "ocean.toml";
 const TOP_LEVEL: &str = "top level";
-const SECTIONS: [&str; 19] = [
+const SECTIONS: [&str; 20] = [
     "alerts",
     "browser",
     "code",
@@ -47,6 +48,7 @@ const SECTIONS: [&str; 19] = [
     "github",
     "hooks",
     "mcp",
+    "native_cli",
     "offshore",
     PROJECT_COMPATIBILITY,
     PROJECT_MCP,
@@ -368,6 +370,9 @@ impl<'d> Reader<'d> {
                 .unwrap_or_default(),
             walls: self
                 .table("walls", |_: &WallsSection| Ok(()))
+                .unwrap_or_default(),
+            native_cli: self
+                .table("native_cli", |_: &NativeCliSection| Ok(()))
                 .unwrap_or_default(),
             mcp,
             project_compatibility: grants,
@@ -795,6 +800,7 @@ match = ["silent"]
             .is_empty());
         assert!(settings.config.mcp.server.is_empty());
         assert!(settings.config.web_search.is_none());
+        assert!(!settings.config.native_cli.resume);
     }
 
     #[test]
@@ -812,6 +818,7 @@ match = ["silent"]
             ("[offshore]\nssh_host = \"h\"", "offshore"),
             ("[web_search]\nproviders = 1", "web_search"),
             ("[walls]\nfactory = \"block\"", "walls"),
+            ("[native_cli]\nresume = 'yes'", "native_cli"),
             ("[[hooks.Stop]]\ncommand = \" \"", "hooks.Stop"),
             ("[[hooks.Stopp]]\ncommand = \"x\"", "hooks"),
             ("[[hooks.Stop]]\ncommand = \"./x\"", "hooks.Stop"),

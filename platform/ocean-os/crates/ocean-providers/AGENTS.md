@@ -25,7 +25,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   at most. `renewed` carries the limits over to the token that replaces an
   expired one. When another program renews a Claude token, nothing tells it from the
   login of another account, so its limits start clean and one refused request learns
-  them again. A file that
+  them again. A native CLI has one entry, `LoginKey::of_native_cli`, because it keeps its
+  login to itself. Only refusals are written there: no turn moves to such a CLI, so its
+  answers prove nothing. A file that
   cannot be parsed or has another version is replaced, one that cannot be read is
   left alone. Verify with `cargo test --locked -p ocean-providers health`.
 - `src/resting.rs` names the routes that can serve a turn once their limit is over, from
@@ -44,6 +46,15 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
+- `src/native_abilities.rs` reads what the installed version of such a CLI can do from its
+  `--version` and `--help`. A name counts only where the help lists it as an option, a
+  command or an alias. `native_cli_abilities` never waits: a thread asks the program, and
+  until it has answered the result is `None`. `native_cli_status` asks it too, so that the
+  first turn after a start of the daemon finds the answer. An answer belongs to the path and its
+  modification time, and is renewed after ten minutes, because the `agy` of Homebrew is a
+  wrapper that stays the same when the program behind it updates itself. The fixtures in
+  `tests/fixtures` are the real help of Grok 1.0.116 and `agy` 1.6.1; tests start stubs only.
+  Verify with `cargo test --locked -p ocean-providers native_abilities`.
 
 ## Local Contracts
 

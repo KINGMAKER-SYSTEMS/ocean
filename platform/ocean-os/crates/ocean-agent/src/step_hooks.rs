@@ -132,6 +132,11 @@ impl StepHooks {
         false
     }
 
+    /// Whether a model may get no message before these hooks have been told of it.
+    pub(crate) fn look_at_messages(&self) -> bool {
+        self.listen(HookEvent::UserPromptSubmit) || self.listen(HookEvent::SessionStart)
+    }
+
     pub(crate) fn listen_to_stop(&self) -> bool {
         self.listen(HookEvent::Stop)
     }
@@ -487,23 +492,6 @@ impl AgentRuntime {
         }
         let notices: Vec<_> = verdict.runs.iter().filter_map(HookRun::notice).collect();
         Ok((verdict.context.join("\n\n"), notices.join("\n")))
-    }
-
-    /// Keep what the last hooks of a turn showed, which has no later message to stand
-    /// before.
-    pub(crate) fn keep_last_lines(&self, id: SessionId, hooks: &StepHooks) {
-        let lines = hooks.take_lines();
-        if lines.is_empty() {
-            return;
-        }
-        let kept = session::load_resumable(&self.config_dir, id).and_then(|session| {
-            let mut session = session.context("the session is gone")?;
-            lines.into_iter().for_each(|line| session.add_notice(line));
-            session::save(&self.config_dir, &session)
-        });
-        if let Err(error) = kept {
-            tracing::warn!(session_id = %id, %error, "a line about a hook was not saved");
-        }
     }
 
     /// The last thing the model said in a chat.

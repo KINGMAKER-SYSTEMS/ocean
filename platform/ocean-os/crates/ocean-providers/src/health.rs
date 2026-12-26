@@ -161,7 +161,16 @@ impl LoginKey {
         }
     }
 
-    /// The name of the account in the file, which is a hash.
+    /// The login that a native CLI keeps to itself. Ocean knows it only by its provider.
+    pub fn of_native_cli(provider: &ProviderId) -> Self {
+        let key = format!("{}:own-login", provider.as_str());
+        Self {
+            account: key.clone(),
+            token: key,
+        }
+    }
+
+    /// The name of the account in the file: a hash, or that a CLI has its own.
     pub fn as_str(&self) -> &str {
         &self.account
     }
@@ -547,6 +556,9 @@ impl HealthTable {
     /// Every login that a turn on `config` can use. `None` when it needs none.
     fn logins_of(&self, env: &ProviderEnv, config: &ProviderConfig) -> Option<Vec<LoginKey>> {
         let provider = &config.selection.provider;
+        if provider.is_native_cli() {
+            return Some(vec![LoginKey::of_native_cli(provider)]);
+        }
         let first = LoginKey::new(provider, &config.credential.as_ref()?.secret);
         // The hub's own logins stand behind its key, never the local ones.
         Some(match config.hub {
@@ -578,6 +590,9 @@ impl HealthTable {
             };
             let provider = &selection.provider;
             let logins = accounts.entry(provider.as_str()).or_insert_with(|| {
+                if provider.is_native_cli() {
+                    return Some(vec![LoginKey::of_native_cli(provider)]);
+                }
                 let credential = resolve_credential(env, provider).ok()??;
                 let first = LoginKey::new(provider, &credential.secret);
                 Some(with_backups(env, provider, first))
@@ -1113,6 +1128,55 @@ mod tests {
         );
         assert_eq!(shown(model, "b"), None);
         assert_eq!(shown("k3.1-pro", "a"), None);
+    }
+
+    /// A native CLI has no credential here, and its limits are remembered all the same.
+    #[test]
+    fn a_native_cli_rests_like_any_login_and_stands_in_for_nobody() {
+        let fixture = Fixture::new();
+        let env = fixture.env(&[("OCEAN_MODEL", "antigravity/auto")]);
+        let config = resolve_provider_config(&env).unwrap();
+        assert!(config.credential.is_none());
+        let shown = |now| {
+            let details = fixture.store.at(now).for_config(&env, &config);
+            details.and_then(|details| details.unready_reason)
+        };
+        assert_eq!(shown(NOW), None);
+
+        let login = LoginKey::of_native_cli(&config.selection.provider);
+        let model = wire_model(&config.selection);
+        fixture.refuse(&login, Some(model), QuotaExhausted, Some(NOW + 100), NOW);
+        assert_eq!(shown(NOW), Some(QuotaExhausted));
+        assert_eq!(shown(NOW + 100), None);
+        let now = crate::unix_epoch_secs();
+        fixture.refuse(&login, Some(model), QuotaExhausted, Some(now + 100), now);
+        // As the list of models shows it.
+        let mut listed = [ModelRoute {
+            id: "antigravity/auto".into(),
+            model_id: "auto".into(),
+            provider: "antigravity".into(),
+            label: "Auto".into(),
+            ready: true,
+            effort_levels: Vec::new(),
+            aliases: Vec::new(),
+            unready: UnreadyDetails::default(),
+        }];
+        let table = fixture.store.at(now);
+        table.apply_catalog(&env, &mut [], &mut listed);
+        assert!(!listed[0].ready);
+        assert_eq!(listed[0].unready.ready_again_at, Some(now + 100));
+        let route = crate::RestingRoute {
+            provider: "antigravity".into(),
+            model: "auto".into(),
+            until: now + 100,
+        };
+        assert!(crate::route_rests(&env, &route));
+
+        let store = &fixture.store;
+        store.helper_succeeded(&login, model, now).unwrap();
+        assert_eq!(shown(now), None);
+        assert!(!crate::route_rests(&env, &route));
+        assert!(store.at(now).proven_routes().is_empty());
     }
 
     /// The account pool moves the request to the next login, so a provider is out

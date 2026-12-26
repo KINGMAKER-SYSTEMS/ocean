@@ -3992,6 +3992,7 @@ pub(super) async fn spawn_room_agent_turn(
         authorized_room_agent_session_id(&room, &admission.agent_member_id, admission.generation);
     let is_new = state.runtime.session_detail(core_sid(session_id)).is_err();
     let session_lease = state.runtime.session_operation(core_sid(session_id)).await;
+    let session_lease = Arc::new(session_lease);
     let permission_mode = turn_permission_mode(admission.package.yolo);
     let mut prompt_req = PromptRequest {
         // The Room transcript and work-card context are composed at execution
@@ -4296,11 +4297,7 @@ pub(super) async fn spawn_room_agent_turn(
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
         }
-        terminal
-            .durable
-            .as_mut()
-            .unwrap()
-            .finish(&session_lease, &result);
+        terminal.durable.as_mut().unwrap().finish(&result);
         record_prompt_result(&state, request_id, &result, None, None).await;
         terminal.disarm();
         emit_session_changed(&state.agent_events, session_id);
@@ -15155,7 +15152,7 @@ env = { FIXTURE = "1" }
         let session_id = AgentSessionId::new_v4();
         let cwd = canonical_test_workspace(tmp.path());
         let core_id = core_sid(session_id);
-        let lease = state.runtime.session_operation(core_id).await;
+        let lease = Arc::new(state.runtime.session_operation(core_id).await);
         let req = |id, prompt: &str| PromptRequest {
             prompt: prompt.into(),
             images: None,
@@ -15194,7 +15191,7 @@ env = { FIXTURE = "1" }
             (res.stop_reason.as_str(), res.model_rounds),
             ("cancelled", 2)
         );
-        durable.finish(&lease, &res);
+        durable.finish(&res);
         let detail = state.runtime.session_detail(core_id).unwrap();
         assert_eq!(
             (
