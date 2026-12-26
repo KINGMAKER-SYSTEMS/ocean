@@ -1,4 +1,4 @@
-//! `ocean agents`: checks agent folders, without a daemon.
+//! `ocean agents`: checks agent folders and brings back Ocean's own, without a daemon.
 
 use std::process::ExitCode;
 
@@ -28,6 +28,10 @@ pub enum AgentsCmd {
         #[arg(value_name = "PATH")]
         path: Option<std::path::PathBuf>,
     },
+    /// Bring back Ocean's own agents, `researcher` and `reviewer`, if they are gone. One that
+    /// you have changed stays as it is. The daemon does the same at each start, except for
+    /// those that you have deleted.
+    Install,
 }
 
 /// One printed `ocean agents lint` line per diagnostic.
@@ -45,11 +49,41 @@ fn lint_lines(name: &str, diags: &[ocean_agent::agentdir::Diagnostic]) -> Vec<St
         .collect()
 }
 
-/// Handler for `ocean agents lint [path]` — synchronous, no daemon required.
+/// Synchronous, no daemon required.
 pub(crate) fn run(subcmd: AgentsCmd) -> anyhow::Result<ExitCode> {
-    use ocean_agent::agentdir::{discover, resolve, validate, Severity};
+    match subcmd {
+        AgentsCmd::Lint { path } => lint(path),
+        AgentsCmd::Install => install(),
+    }
+}
 
-    let AgentsCmd::Lint { path } = subcmd;
+fn agents_root() -> std::path::PathBuf {
+    ocean_store::places::agents(&ocean_agent::config_dir_from_env())
+}
+
+fn install() -> anyhow::Result<ExitCode> {
+    use ocean_agent::own_agents::{self, Outcome};
+
+    let root = agents_root();
+    let done = own_agents::install(&root, true)
+        .with_context(|| format!("cannot write to {}", root.display()))?;
+    for (name, outcome) in done {
+        let folder = root.join(name);
+        let folder = folder.display();
+        match outcome {
+            Outcome::Written => println!("{name}: installed in {folder}"),
+            Outcome::UpToDate => println!("{name}: is there already, in {folder}"),
+            Outcome::LeftAlone => println!(
+                "{name}: left as it is, because {folder} is not as Ocean wrote it. Delete or \
+                 rename that folder first to get Ocean's own"
+            ),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn lint(path: Option<std::path::PathBuf>) -> anyhow::Result<ExitCode> {
+    use ocean_agent::agentdir::{discover, resolve, validate, Severity};
 
     // Collect (root, agent_name) pairs to lint.
     let targets: Vec<(std::path::PathBuf, String)> = match path {
@@ -73,7 +107,7 @@ pub(crate) fn run(subcmd: AgentsCmd) -> anyhow::Result<ExitCode> {
             vec![(parent, name)]
         }
         None => {
-            let root = ocean_store::places::agents(&ocean_agent::config_dir_from_env());
+            let root = agents_root();
             let names = discover(&root);
             if names.is_empty() {
                 eprintln!("[ocean agents lint] no agent folders in {}", root.display());

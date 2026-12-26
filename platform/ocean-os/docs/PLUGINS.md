@@ -63,19 +63,6 @@ are made: `ocean extension` on the daemon's machine installs, trusts, enables,
 disables, updates and removes these packages, as
 [Changing extensions](OCEAN_RUNTIME_OPERATOR_GUIDE.md#changing-extensions) describes.
 
-## Shipped plugin: Ocean Subagents
-
-`plugins/ocean-subagents/` is a working first-party plugin that exposes
-permission-gated `spawn`, `status`, `wait`, `send`, `permissions`, `decide`,
-`cancel`, and `list` tools to Ocean itself. It starts ordinary daemon-owned child sessions through
-`POST /v1/agent/turns`, persists bounded lifecycle metadata outside daemon
-session files, and binds every child to a fixed folder-agent profile that omits
-the subagent plugin to prevent recursive fan-out. Install and validation commands
-are in [`../plugins/ocean-subagents/README.md`](../plugins/ocean-subagents/README.md).
-
-The plugin keeps its own ledger of the work that it hands out. Session messages take over that job,
-and the plugin goes when Ocean ships helpers; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
-
 ---
 
 ## 1. The `plugin.toml` manifest

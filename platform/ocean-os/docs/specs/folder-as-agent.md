@@ -114,6 +114,9 @@ daemon.
   turn that was running when the daemon restarted ends as failed with the same
   reason if its agent is gone. Without `agent`, or with a blank one, plain Ocean
   runs.
+- Two agents of Ocean's own, `researcher` and `reviewer`, which the daemon puts into the
+  agents root. They are made to be [helpers](../SESSION_MESSAGES.md#helpers), and their
+  files are in `crates/ocean-agent/agents/`.
 - A tested reference agent at `docs/examples/agents/researcher/` (resolved by the
   `shipped_example_agent_resolves` test) to copy-and-adapt.
 - Tool narrowing: a named agent's `tools` allowlist restricts the turn's toolset

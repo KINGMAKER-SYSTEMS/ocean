@@ -40,7 +40,8 @@ pub struct DaemonConfig {
     /// A turn carrying `role = "fast"` (and no explicit `model_id`) is driven
     /// with the mapped alias. The special `advisor` role, when present, also
     /// activates the post-turn advisor observer. The special `voice` role is the
-    /// default for spoken turns and call answers that pick no model themselves.
+    /// default for spoken turns and call answers that pick no model themselves, and `helper`
+    /// for helpers whose agent names none.
     /// Absent/empty `[roles]` →
     /// behavior is 100% unchanged and the advisor is off (zero cost).
     pub roles: HashMap<String, String>,

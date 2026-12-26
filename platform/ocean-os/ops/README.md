@@ -275,6 +275,19 @@ python3 -B ops/rule_count.py --sessions <config folder>/sessions --repo . --day 
 python3 -B -m unittest discover -s ops -p test_rule_count.py
 ```
 
+## Results of the old helpers
+
+The plugin that started helpers before Ocean did left their results in
+`~/.local/state/ocean/subagents/runs.json`, with the secret of each run.
+`archive_subagent_runs.py` writes `runs-archive.json` beside it: every run without
+its secret, and `abandoned` if it never ended. It changes and deletes nothing, writes
+over no earlier archive, and prints counts only. Nothing runs it but a person.
+
+```sh
+python3 ops/archive_subagent_runs.py
+python3 -B -m unittest discover -s ops -p test_archive_subagent_runs.py
+```
+
 ## Browser pool
 
 `ops/browser-pool/pool_service.py` holds the runtime abstraction, the

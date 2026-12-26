@@ -87,6 +87,8 @@ pub use lessons::{Settled, WorkOutcome, WorkResult};
 mod memory_tools;
 mod meter;
 mod notes;
+pub mod old_helpers;
+pub mod own_agents;
 mod own_notes;
 mod provenance;
 pub use provenance::TurnProvenance;
@@ -5842,7 +5844,7 @@ async fn build_capability_registry(
 
 /// Resolve the plugins directory: `OCEAN_PLUGINS_DIR` if set, else
 /// `<config_dir>/plugins`. Mirrors `config_dir_from_env`'s env-override posture.
-fn plugins_dir(config_dir: &Path) -> PathBuf {
+pub fn plugins_dir(config_dir: &Path) -> PathBuf {
     if let Some(path) = std::env::var_os("OCEAN_PLUGINS_DIR") {
         return PathBuf::from(path);
     }
