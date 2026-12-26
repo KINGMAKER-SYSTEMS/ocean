@@ -65,7 +65,9 @@ lock, me = pathlib.Path(sys.argv[1]), sys.argv[2]
 owner = lock / "owner"
 
 def program(pid):
-    shown = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], stdout=subprocess.PIPE, text=True)
+    # `ps` writes a letter like "é" differently in each language of the terminal.
+    shown = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], stdout=subprocess.PIPE,
+                           env={**os.environ, "LC_ALL": "C"}, encoding="ascii", errors="backslashreplace")
     return shown.stdout.strip()
 
 def is_held():
@@ -77,6 +79,9 @@ def is_held():
     return pid.isdigit() and pid != me and program(pid) == held_by
 
 try:
+    my_program = program(me)
+    if not my_program:
+        raise OSError("`ps` does not show this program")
     # One at a time, or two could take over the same lock.
     fcntl.flock(os.open(lock.parent, os.O_RDONLY), fcntl.LOCK_EX)
     try:
@@ -84,7 +89,13 @@ try:
     except FileExistsError:
         if is_held():
             sys.exit(1)
-    owner.write_text(f"{me}\n{program(me)}")
+    try:
+        owner.write_text(f"{me}\n{my_program}")
+    except OSError:
+        # The disk is full. The empty folder would count for a day.
+        owner.unlink(missing_ok=True)
+        lock.rmdir()
+        raise
 except OSError as error:
     sys.exit(f"cannot take {lock}: {error}")
 PY_LOCK

@@ -1234,7 +1234,8 @@ class MacScheduleInstaller(Fixture):
 
 def shown(pid):
     """The command line of a program, as a lock names it."""
-    return subprocess.check_output(["ps", "-ww", "-o", "command=", "-p", str(pid)], text=True).strip()
+    command = ["ps", "-ww", "-o", "command=", "-p", str(pid)]
+    return subprocess.check_output(command, env={**os.environ, "LC_ALL": "C"}, text=True).strip()
 
 
 class Locks(unittest.TestCase):
@@ -1267,6 +1268,35 @@ class Locks(unittest.TestCase):
                     self.assertEqual([path.read_text() for path in lock.iterdir()], [owner] if owner else [])
                 else:
                     self.assertIn(str(lock), result.stdout.partition("\n")[2])
+
+    def test_a_lock_holds_whatever_the_language_of_the_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "lock"
+            holder = Path(tmp) / "é.sh"
+            holder.write_text(
+                'source "$1"; take_lock "$2" || exit 3\n'
+                'LC_ALL="$3" /bin/bash -c \'source "$1"; ! take_lock "$2"\' _ "$1" "$2"\n')
+            other = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+            command = ["/bin/bash", str(holder), str(HELPER), str(lock), other]
+            result = subprocess.run(command, env={**os.environ, "LC_ALL": "C"},
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_lock_that_cannot_name_its_program_is_not_left_behind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "lock"
+            (Path(tmp) / "sitecustomize.py").write_text(
+                "import pathlib\n"
+                "def full(path, _text):\n"
+                "    path.touch()\n"
+                "    raise OSError(28, 'No space left on device')\n"
+                "pathlib.Path.write_text = full\n")
+            command = ["/bin/bash", "-c", 'source "$1"; take_lock "$2"', "_", str(HELPER), str(lock)]
+            result = subprocess.run(command, env={**os.environ, "PYTHONPATH": tmp},
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("No space left on device", result.stderr)
+            self.assertFalse(lock.exists())
 
 
 class SystemdTemplates(unittest.TestCase):
