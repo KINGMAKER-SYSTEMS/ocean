@@ -10,6 +10,7 @@ use axum::{
     Json,
 };
 use ocean_agent::{AgentRuntime, FolderError, MemoryError, WorkOutcome};
+use ocean_spawn::folder::look_in_time;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -66,6 +67,10 @@ pub(super) async fn save(
 ) -> Answer {
     operator(&state, &headers)?;
     let NewNote { text, cwd } = fields(body)?;
+    if let Some(folder) = &cwd {
+        let look = look_in_time(folder).await;
+        look.map_err(|_| refusal(FolderError::NoAnswer.into()))?;
+    }
     let saved = with_notes(state, move |runtime| {
         runtime.save_memory(&text, cwd.as_deref())
     });
