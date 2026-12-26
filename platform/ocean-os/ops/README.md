@@ -275,6 +275,91 @@ python3 -B ops/rule_count.py --sessions <config folder>/sessions --repo . --day 
 python3 -B -m unittest discover -s ops -p test_rule_count.py
 ```
 
+## Counting how much work runs in Ocean
+
+`ocean_week.py` counts each day that is over: how much the owner typed in Ocean and
+in Claude Code, Codex and Pi, and what Ocean did. It adds the day to
+`~/.local/state/ocean/weeks/<year>-<week>.json`, which only its owner can read, and
+prints the last seven days. It only reads, opens no login and uses no network. What
+it prints and saves are numbers, dates, the version of Ocean and the names of Ocean's
+own tools. Every other tool is `(another tool)`, because its name can say something.
+
+```sh
+python3 ops/ocean_week.py                              # the last seven days that are over
+python3 ops/ocean_week.py --from 2026-12-27 --days 7   # seven days from this one on
+python3 -B -m unittest discover -s ops -p test_ocean_week.py
+```
+
+The first table has a line for each day:
+
+| Column | What it counts |
+|---|---|
+| Ocean | Messages that a person typed in a client for people. Not what Ocean, a hook or a program sent, and nothing in a folder of the factory |
+| share | Their part of all that was typed in the four |
+| Claude Code, Codex, Pi | The same there, without helpers, runs of a program such as `claude -p` and `codex exec`, and the factory. Oh My Pi counts as Pi |
+| unclear | Messages under a name that people and programs share: AgentsWorld's older name `factory-console`, `ocean` with one command, and old chats without a name |
+| work started | Calls of `swarm`, `delegate` and `file_issue`, and tasks for helpers, in a chat in which the owner had typed |
+| version | The versions of Ocean that ran on this day, each with the revision it was built from |
+
+The other two tables have the owner's chats, factory jobs and all others, such as
+helpers, rooms and background chats: turns and how they ended, rounds, tokens, and the
+uses of each tool. Messages in rooms are not in the first table: people at other
+computers write there too.
+
+Requests and tokens are from `usage.db`, turns and tools from `observatory.db`. A day
+that is not in one of them from its first minute on is counted from the saved chats
+instead, never from both. `requests_from` and `turns_from` in the file say which it was.
+The saved chats do not know how a turn ended, so that day has `null` there, which is not
+zero.
+
+A saved day never changes, because its rows disappear: `observatory.db` keeps seven days,
+and Claude Code deletes its files after 30 unless it is told otherwise. So run it every
+day, and do not go back further than the files do. To count a day again, delete it from
+its file. When a file or a database is from a newer Ocean than the script knows, it stops
+and saves nothing.
+
+Nothing installs a daily run. On a Mac, save this as
+`~/Library/LaunchAgents/ocean-week.plist`, with your own paths, and start it with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ocean-week.plist`. A Mac that
+sleeps at that time runs it when it wakes.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ocean-week</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/path/to/ocean/platform/ocean-os/ops/ocean_week.py</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>10</integer></dict>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+```
+
+On Linux, save these as `ocean-week.service` and `ocean-week.timer` in
+`~/.config/systemd/user/` and start them with
+`systemctl --user enable --now ocean-week.timer`.
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/ocean/platform/ocean-os/ops/ocean_week.py
+```
+
+```ini
+[Timer]
+OnCalendar=*-*-* 04:10
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
 ## Results of the old helpers
 
 The plugin that started helpers before Ocean did left their results in

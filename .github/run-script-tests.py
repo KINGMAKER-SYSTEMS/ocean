@@ -48,6 +48,7 @@ GROUPS = {
         platform/ocean-os/ops                           python3 -B -m unittest test_auto_release.py
         platform/ocean-os/ops                           python3 -B -m unittest test_browser_pool_image.py
         platform/ocean-os/ops                           python3 -B -m unittest test_ocean_eval.py
+        platform/ocean-os/ops                           python3 -B -m unittest test_ocean_week.py
         platform/ocean-os/ops                           python3 -B -m unittest test_rule_count.py
         platform/ocean-os/ops                           python3 -B -m unittest test_score.py
         platform/ocean-os/ops                           python3 -B -m unittest test_stand_in.py
@@ -75,7 +76,7 @@ GROUPS = {
     'daemon': '''
         platform/ocean-os                               python3 -B ../../.github/test-daemon-startup.py target/debug/ocean-daemon "$GITHUB_SHA" --mcp target/debug/ocean-mcp
         platform/ocean-os                               python3 -B ../../.github/test-room-package.py target/debug/ocean-daemon "$GITHUB_SHA"
-        platform/ocean-os/ops                           OCEAN_EVAL_TEST_DAEMON="$PWD/../target/debug/ocean-daemon" python3 -B -m unittest test_ocean_eval.py test_score.py -k real_daemon
+        platform/ocean-os/ops                           OCEAN_EVAL_TEST_DAEMON="$PWD/../target/debug/ocean-daemon" python3 -B -m unittest test_ocean_eval.py test_ocean_week.py test_score.py -k real_daemon
     ''',
     # After the job `surface-linux` built both extensions.
     'extensions': '''
