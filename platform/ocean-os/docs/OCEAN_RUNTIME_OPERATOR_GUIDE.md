@@ -1523,9 +1523,10 @@ keeps them up to date until you change them. What you change or delete stays so;
 `ocean agents install` brings back what you have deleted.
 
 They can also work in rooms. A room approves an agent's folder as it is, and an update of
-Ocean can change these two. The agent then stops in the room until you approve it again:
-in the web app with **What changed** and **Approve again**, or with
-`POST /v1/rooms/agents/{package_id}/renewal`. Both can do all its rooms at once. To avoid
+Ocean can change these two. The agent then stops in the room until you approve it again.
+The web app shows the change under **What changed**. **Approve again** is there only in the
+desktop app on the computer that runs this Ocean. `POST /v1/rooms/agents/{package_id}/renewal`
+with the header `X-Ocean-Operator` does the same. Both can do all its rooms at once. To avoid
 that, copy the folder under a name of your own, which no update changes, and add that agent.
 
 An agent of your own can be a helper too:
