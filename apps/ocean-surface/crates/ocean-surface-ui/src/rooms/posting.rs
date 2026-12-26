@@ -71,6 +71,10 @@ impl Rooms {
                         // This device may have lost the right to send.
                         me.device.look_for_computer();
                     }
+                    if status == 422 {
+                        // Perhaps an older Ocean, which does not know the id.
+                        me.takes_once.set(false);
+                    }
                     read(status, &answer.text().await.unwrap_or_default())
                 }
                 Err(_) => (Some(Posted::Unknown), None),
@@ -91,7 +95,8 @@ impl Rooms {
         });
     }
 
-    /// Whether a post may have an id. An Ocean that once knew them goes on knowing.
+    /// Whether a post may have an id. Asked once, and again when a post could not be
+    /// read: an older Ocean may have taken the place of the one that was asked.
     async fn takes_once(&self, base: &str) -> bool {
         if !self.takes_once.get_untracked() {
             let health = in_time(Request::get(&format!("{base}/health"))).await;
